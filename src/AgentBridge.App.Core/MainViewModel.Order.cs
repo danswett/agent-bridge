@@ -18,7 +18,10 @@ public sealed partial class MainViewModel
     public ObservableCollection<GroupHeader> TrailingGroupHeaders { get; } = [];
     public bool HasTrailingGroupHeaders => TrailingGroupHeaders.Count > 0;
 
-    public void SetGroupCollapsed(string id, bool collapsed) { Order.SetGroupCollapsed(id, collapsed); Rearrange(chosen: true); }
+    public void SetGroupCollapsed(string id, bool collapsed) { Order.SetGroupCollapsed(id, collapsed); Refold(); }
+
+    // A group folded or unfolded, or the open session in a folded one changing: rows come and go, and Most recent's holds stand.
+    void Refold() => Rearrange(chosen: Order.Sort != SessionSort.Recent);
 
     public string CreateGroup(string name)
     {
@@ -87,6 +90,41 @@ public sealed partial class MainViewModel
         return true;
     }
 
+    // Most recent's batches (#1858): activity moves rows together, five seconds apart at most, and
+    // not while the person points at the list, has focus in it (Needs you is its header), or types.
+    RecentBatch? recent;
+    DateTimeOffset? recentDue;
+    readonly HashSet<ListHold> holds = [];
+    SessionCardViewModel? focusedRow;
+    bool releasing;
+
+    bool Held => releasing || holds.Count > 0 || Sessions.Any(c => c.Editing);
+
+    // Runs an action once the events already raised have been handled (the view gives its queue).
+    public Action<Action> AfterEvents { get; set; } = then => then();
+
+    // The pointer is over the list, or focus is in it, on this row if on one (the view's calls).
+    public void Hold(ListHold kind, bool on, SessionCardViewModel? row = null)
+    {
+        if (kind == ListHold.Focus) { focusedRow = row; }
+        if (!(on ? holds.Add(kind) : holds.Remove(kind))) { return; }
+        if (!on) { Release(); }
+    }
+
+    // The last hold to end applies what waited, once five seconds have passed since the last batch.
+    // Not at once: passing from one text box to the next ends a hold before the next one begins, so
+    // the list stays held until the events that follow have run, and is then asked again.
+    void Release()
+    {
+        if (releasing) { return; }
+        releasing = true;
+        AfterEvents(() =>
+        {
+            releasing = false;
+            if (Order.Sort == SessionSort.Recent && !Held) { Rearrange(); }
+        });
+    }
+
     void Hook(SessionCardViewModel card)
     {
         card.Row = new RowActions(this, card);
@@ -94,19 +132,29 @@ public sealed partial class MainViewModel
         card.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(SessionCardViewModel.Question) && owner.ContainsKey(card)) { SyncNeedsYou(); }
+            if (e.PropertyName == nameof(SessionCardViewModel.Editing) && !card.Editing && owner.ContainsKey(card)) { Release(); }
         };
+    }
+
+    // Every second, from Tick: what waited for its five seconds moves.
+    void ReleaseRecent()
+    {
+        if (recentDue is { } due && Time.GetUtcNow() >= due) { Rearrange(); }
     }
 
     // The cards shown, in order, with the group headers, the dots and the Ended group. Rows move
     // only when the arrangement says so, and an update never moves one while someone types in any
     // card: moving it then would take the words from under their fingers (in Most recent, where
-    // updates move rows). chosen: the person moved, pinned or sorted, which moves rows anyway.
+    // updates move rows). chosen: the person moved, pinned, grouped or sorted, which moves rows anyway.
     void Rearrange(bool chosen = false)
     {
         var sort = Order.Sort;
-        var a = Arranged();
+        // In Most recent the batches decide what moves while someone types: a row that arrives still does.
+        recent ??= new RecentBatch(Time);
+        var a = recent.Arrange(Arranged(), sort, Held, fresh: chosen);
+        recentDue = recent.Wait is { } wait ? Time.GetUtcNow() + wait : null;
         var (want, waiting) = Sectioned(a);
-        var hold = !chosen && Sessions.Any(c => c.Editing);
+        var hold = !chosen && sort != SessionSort.Recent && Sessions.Any(c => c.Editing);
         foreach (var gone in Sessions.Except(want).ToList()) { Sessions.Remove(gone); }
         for (var i = 0; i < want.Count; i++)
         {
@@ -118,8 +166,10 @@ public sealed partial class MainViewModel
         var pins = a.Pinned.Select(e => byId[e.Key]).ToHashSet();
         foreach (var c in want)
         {
-            c.Pinned = pins.Contains(c);
             var key = KeyOf(c);
+            // A row that moves keeps focus, as after a keyboard or menu move.
+            if (recent.Moved.Contains(key) && c == focusedRow) { c.WantsRowFocus = true; }
+            c.Pinned = pins.Contains(c);
             // The row open in the session pane sees its news as it comes (ui.md §6.1, Unread).
             if (c == open) { Order.MarkSeen(key, c.Session.Activity?.ResponseTurn); }
             c.Unread = Order.Unread(key, c.Session.Activity?.ResponseTurn);
@@ -212,6 +262,9 @@ public sealed partial class MainViewModel
 }
 
 public sealed record EndedRow(string Key, string Title, string Meta);
+
+// What holds Most recent still while it lasts (#1858); typing is the card's Editing.
+public enum ListHold { Pointer, Focus }
 
 // What a card's menu, keyboard and drag do to its place in the list (#164).
 public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
