@@ -4,6 +4,7 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
+using System.Text.RegularExpressions;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -241,9 +242,29 @@ public sealed class DeliveryDispatchPumpTests
         // Released without the host exiting, as a stop the host then abandoned would be (the update apply or the restart handover throws):
         // BeginStop cannot be undone, so the pump stays stopped until the host restarts. That limit is in docs/message-delivery.md (#4519).
         lease.Dispose();
-        f.Offer(); await f.Pump.WhenIdleAsync();
+        var id = f.Offer(); await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
+        Assert.True(f.Lane.HasPending("t"));
+        Assert.Equal(DeliveryOfferState.Pending, f.Lane.Offer(id, "t", new("agent"), "body " + id, () => true).State);
         await f.Pump.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task The_stop_hook_waits_for_the_fence_and_never_runs_for_a_refused_restart()
+    {
+        await using var f = new Fake();
+        var held = 0;
+        var delivery = f.Gate.TryEnterDelivery()!;
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(30), _ => { }) { StopHeld = () => held++ };
+        var token = stops.RestartToken();
+        var stopping = stops.PrepareStopAsync();
+        Assert.False(stops.TryCommitRestart(token, () => { }));
+        Assert.False(stopping.IsCompleted);
+        Assert.Equal(0, held);
+        delivery.Dispose();
+        using var lease = await stopping;
+        Assert.NotNull(lease);
+        Assert.Equal(1, held);
     }
 
     [Fact]
@@ -274,12 +295,17 @@ public sealed class DeliveryDispatchPumpTests
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
-        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")).ReplaceLineEndings("\n");
-        int At(string text) { var i = program.IndexOf(text, StringComparison.Ordinal); Assert.True(i >= 0, text); Assert.Equal(i, program.LastIndexOf(text, StringComparison.Ordinal)); return i; }
-        var created = At("LiteComposition.Create(");
-        var hook = At("plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();");
-        var composition = At("using var laneComposition = liteDeliver.Composition;");
-        var pump = At("await using var lanePump = liteDeliver.Pump;");
+        var source = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")).ReplaceLineEndings("\n");
+        // Commented-out code is not wiring.
+        var program = Regex.Replace(source, @"(?s:/\*.*?\*/)|(?m:^[ \t]*//.*$)", "");
+        int At(string pattern) => Assert.Single(Regex.Matches(program, pattern, RegexOptions.Multiline)).Index;
+        int Line(string statement) => At(@"^[ \t]*" + Regex.Escape(statement));
+        var created = At(@"LiteComposition\.Create\(");
+        var hook = Line("plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();");
+        var composition = Line("using var laneComposition = liteDeliver.Composition;");
+        var pump = Line("await using var lanePump = liteDeliver.Pump;");
         Assert.True(created < hook && hook < composition && composition < pump);
+        // The one assignment: a later one (null, or another hook) would replace it.
+        At(@"\bStopHeld\s*(\?\?|\+|-)?=(?!=)");
     }
 }
