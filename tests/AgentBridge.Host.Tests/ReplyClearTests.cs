@@ -123,6 +123,27 @@ public sealed class ReplyClearTests
     }
 
     [Fact]
+    public async Task A_box_of_more_than_one_row_is_shown_but_never_marked_clearable()
+    {
+        await using var h = await Harness.Create(); h.Draft = "first line\nsecond line";
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true });
+        Assert.Equal(ReplyRefusal.Occupied, result.Refusal);
+        Assert.False(result.Input!.Clearable);
+    }
+
+    [Fact]
+    public async Task A_request_that_adds_the_screen_source_is_never_handed_the_earlier_answer()
+    {
+        await using var h = await Harness.Create(); h.Draft = "rerun the tests";
+        var without = h.Request() with { ClearDraftSource = null, ClearDraftFromScreen = false, ClearConfirmation = _ => null };
+        Assert.Equal(AnswerOutcome.Refused, (await h.Replier.ReplyAsync(without)).Outcome);
+        // The same UUID asking for the screen source is another authorization: it is told so, never handed the cached answer.
+        var other = await h.Replier.ReplyAsync(without with { ClearDraftFromScreen = true });
+        Assert.StartsWith("the request belongs to another", other.Reason);
+        Assert.Equal(0, h.Replies);
+    }
+
+    [Fact]
     public async Task An_empty_box_has_no_input_to_show()
     {
         await using var h = await Harness.Create(); h.Draft = "";
