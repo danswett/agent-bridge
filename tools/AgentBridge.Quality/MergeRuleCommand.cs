@@ -123,8 +123,8 @@ static class MergeRuleCommand
                      [--post] [--target-url URL] [--summary FILE] [--allow-non-main]
               Judges open pull requests into main against quality/merge-rule.yml: those on the
               numbered one's head, those whose head is SHA, or all of them. Main's CI comes
-              first: while the latest completed product evidence isn't green, every pull request fails
-              but one with an exempt label (main_green). Prints each verdict;
+              first: while the newest product evidence isn't green, or a newer finished run without it
+              holds something, every pull request fails but one with an exempt label (main_green). Prints each verdict;
               with --post, also sets each head's merge-rule status to the worst verdict on it
               (unless the workflow already posted the same), and with --summary, appends a
               Markdown table to FILE. A dry run (no --post) changes nothing.

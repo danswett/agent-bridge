@@ -2597,7 +2597,7 @@ public class MergeRuleTests
     [InlineData("matrix-renamed", "failure")]
     [InlineData("invalid-attempt", "error")]
     [InlineData("rerun", "success")]
-    [InlineData("rerun-running", "failure")]
+    [InlineData("rerun-running", "success")]
     [InlineData("missing-run", "failure")]
     [InlineData("installer-red", "success")]
     [InlineData("installer-pending", "success")]
@@ -2636,19 +2636,25 @@ public class MergeRuleTests
         foreach (var name in new[] { "app-installer (win-arm64)", "sign", "publish", "quality-gate" })
             jobs.Add(Job(50 + jobs.Count, name, scenario == "installer-pending" ? "in_progress" : "completed",
                 scenario == "installer-pending" ? null : "failure"));
+        // GitHub shows a run being re-run as in progress; behind that one is an older green run.
+        var older = new[] { "light", "app (win-x64)", "app (win-arm64)", "product (ubuntu-latest)", "plan" }.Select((name, i) => Job(60 + i, name)).ToList();
         var github = new FakeGitHub(GraphQLPullRequest(Head),
-            mainRuns: scenario == "missing-run" ? MainRuns() : MainRuns((5, scenario == "installer-pending" || scenario == "rerun" ? "in_progress" : "completed",
-                scenario == "installer-red" ? "failure" : "success", scenario == "rerun" ? 2 : 1)),
-            mainJobs: JsonSerializer.Serialize(new { total_count = jobs.Count, jobs }), mainHead: "c5".PadRight(40, '0'));
+            mainRuns: scenario == "missing-run" ? MainRuns() : scenario == "rerun-running" ? MainRuns((5, "in_progress", null, 2), (4, "completed", "success", 1))
+                : MainRuns((5, scenario == "installer-pending" || scenario == "rerun" ? "in_progress" : "completed",
+                    scenario == "installer-red" ? "failure" : "success", scenario == "rerun" ? 2 : 1)),
+            mainJobs: JsonSerializer.Serialize(new { total_count = jobs.Count, jobs }), mainHead: "c5".PadRight(40, '0'),
+            jobsByRun: new Dictionary<long, string> { [4] = JsonSerializer.Serialize(new { total_count = older.Count, jobs = older }) });
         var config = WriteConfig();
         try
         {
             var output = new StringWriter();
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain);
             Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
-            // A finished run that owes an unfinished or failed job holds main itself; it isn't passed over.
-            if (scenario is "running" or "plan-failed" or "rerun-running")
+            // A finished run that owes an unfinished or failed job holds main itself; one being re-run is passed over.
+            if (scenario is "running" or "plan-failed")
                 Assert.Contains($"named jobs not green: {(scenario == "plan-failed" ? "plan" : "app (win-arm64)")}.", output.ToString(), StringComparison.Ordinal);
+            else if (scenario == "rerun-running")
+                Assert.Contains("Main: ci.yml run 4 ", output.ToString(), StringComparison.Ordinal);
             else if (scenario is not ("missing-run" or "invalid-attempt"))
                 Assert.Contains("app-installer (win-arm64)", output.ToString(), StringComparison.Ordinal);
         }
@@ -2886,7 +2892,10 @@ public class MergeRuleTests
         foreach (var (id, json) in raw ?? []) jobs[id] = json;
         var ids = runs.Keys.Concat(raw?.Keys ?? Enumerable.Empty<long>()).Concat(pages is null ? [] : [6L]).Distinct().OrderDescending().ToArray();
         var github = new FakeGitHub(GraphQLPullRequest(Head), jobsByRun: jobs, mainJobPages: pages,
-            mainRuns: MainRuns([.. ids.Select(id => (id, id == going ? "in_progress" : "completed", id == going ? null : "success", 1))]),
+            // A finished run concludes as GitHub would: failure or cancelled when one of its jobs did.
+            mainRuns: MainRuns([.. ids.Select(id => (id, id == going ? "in_progress" : "completed", id == going ? null
+                : runs.GetValueOrDefault(id)?.Values is not { } ended ? "success" : ended.Any(c => c is "failure" or "infra") ? "failure"
+                : ended.Contains("cancelled") ? "cancelled" : "success", 1))]),
             planRecords: ids.Where(id => records?.GetValueOrDefault(id) != "").ToDictionary(id => id, id => records?.GetValueOrDefault(id) ?? RelyNone),
             annotations: """[{"annotation_level":"failure","message":"Response status code does not indicate success: 503."}]""");
         var output = new StringWriter();
@@ -2966,6 +2975,7 @@ public class MergeRuleTests
     [InlineData("covers-failed-plan", "success")]
     [InlineData("passed-after-infra", "success")]
     [InlineData("past-a-failed-plan-with-no-record", "success")]
+    [InlineData("on-a-product-run", "failure")]
     public void Only_a_later_finished_runs_own_success_clears_what_a_run_without_product_evidence_holds(string later, string state)
     {
         var runs = new Dictionary<long, Dictionary<string, string?>>
@@ -2973,6 +2983,8 @@ public class MergeRuleTests
             [7] = NoProductRun(), [6] = With(NoProductRun(), "light", "failure"), [5] = ProductRun(),
         };
         if (later == "skipped") With(runs[7], "light", "skipped");
+        // A newer success lifts only what a run without product evidence holds, never a product run's failure.
+        if (later == "on-a-product-run") runs[6] = With(ProductRun(), "light", "failure");
         if (later == "covers-failed-plan") runs[6] = With(With(NoProductRun(), "plan", "failure"), "light", "skipped");
         if (later == "passed-after-infra")
         {
