@@ -12,7 +12,7 @@ proportionate version: 50 consecutive Host launches, at least 10 compared pairs 
 both directions) is the **standard for any later run**. This run is governed by this runbook under the **owner's earlier waiver** (2026-11-23 morning, recorded in the fleet repository's `docs/owner-decisions.md`; the times below, "about 08:27 to 09:10 PT", are that morning's):
 the owner waived the HA comparison, there is no disposable HA, and Quality R9 ruled the reduced bar. So here: **pass-bar items 1, 4 and 5 and the HA-twin cases are
 superseded for this run only** (50 consecutive Host launches; the HA-fallback checks NOT COVERED; no mismatch bar; no parity claim; three hosts, as already approved), and the relay drop is done by the
-elevated relay-drop session below. Whether the 2026-11-30 bar **replaces** this waiver for this run is a separate question put to the owner and not yet answered; until it is
+elevated relay-drop session below. **This runbook's own step floors (S4 to S8: 5 of each refusal, 3 lost responses, 5 long prompts, 6 h over 4 distinct hours with 3 warm-up restarts, three hosts in both directions) govern this run and SUPERSEDE the parent's reduced item 2.** Whether the 2026-11-30 bar **replaces** this waiver for this run is a separate question put to the owner and not yet answered; until it is
 answered this runbook governs this run. The parent design says the same from its side ("Which bar governs the planned run"): neither document is the whole truth without the other.
 
 ## Roles: every step names who presses

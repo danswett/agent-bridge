@@ -178,14 +178,14 @@ Quality sets these floors:
      (and after any natural restart); each induced event is person-only and needs the owner's approval **at run time**; this document grants none.
    - **Late second session**: after each launch, wait 5 minutes and confirm no second session appeared for that request (its launch name).
 3. **0 double launches**: for each request (its unique launch name), at most one session exists on the target, and the live-session, started-row and counter-rise counts agree.
-4. **0 HA fallbacks**: the HA fallback counter stays at zero. Source: the owner-only #1401 audit log (`launches-*.jsonl`, `ha-gate-counters.md`, #3813), whose rows carry a `path` of `relay`, `local` or `legacy-ha`. Reader: Quality/SRE's windowed reader over those files (the run adds no counter of its own). The `legacy-ha` rows are attributed by request id: a row whose id is one of the plan's HA twin ids is the comparison and is expected; every other `legacy-ha` row in the run window, for a target and name of the plan, is a fallback and fails the run. It is read before and after each request and for the whole window. Unreadable is INCONCLUSIVE. (It counts zero for
+4. **0 HA fallbacks**: the HA fallback counter stays at zero. Source: the owner-only #1401 audit log (`launches-*.jsonl`, `ha-gate-counters.md`, #3813), whose rows carry a `path` of `relay`, `local` or `legacy-ha`. Reader: Quality/SRE's windowed reader over those files (the run adds no counter of its own). The `legacy-ha` rows are attributed by request id: a row whose id is one of the plan's HA twin ids is the comparison and is expected; every other `legacy-ha` row in the run window is a fallback and fails the run (audit rows carry the request id and the time, not a launch NAME: attribute by request id and the run window; the reader states how many rows it read in the window, and ZERO rows read is INCONCLUSIVE, never a pass). An HA launch whose audit row could not be written leaves no `legacy-ha` launch row, only an `audit_write_failed` row or a host-log line: the flushed `audit_write_failed` rows in the window count as fallbacks too (see `ha-gate-counters.md`). It is read before and after each request and for the whole window. Unreadable is INCONCLUSIVE. (It counts zero for
    Host-path requests.)
 5. **0 mismatches**: for each compared pair the Host path and the HA comparison agree on outcome, `registered` and refusal reason, and for every other request the Host outcome, `registered` and refusal reason match the expected-outcome table above.
 6. No token, key, credential or prompt text appears in any receipt, log or output the run keeps.
 7. Every case can be recomputed from the raw per-request records SRE keeps (see "Witness and receipt"); the 15 minute launch status store is never relied on after the run.
 
 A failure fails the gate. A run **below any floor** (fewer than 50 Host launches, a case that never ran, a counter
-that was not read) is **INCONCLUSIVE** and is repeated from the start; silence or no activity is never a pass. A result
+that was not read, or any item stated NOT COVERED, such as the HA comparison when there is no disposable HA: the run is then INCONCLUSIVE against THIS bar and E2 is unmet, unless the owner has recorded a waiver for that run, as the runbook does for the planned run) is **INCONCLUSIVE** and is repeated from the start; silence or no activity is never a pass. A result
 the run cannot classify is also a failure. A new run starts from the beginning; a
 failed request is never excused as load or retried until it passes.
 
@@ -196,8 +196,7 @@ The pass bar above is the **standard for this gate**. The run that is planned no
 (2026-11-23 morning, recorded in the fleet repository's `docs/owner-decisions.md`: "#3924 HA twin comparison waived" and "hosts, HA fallback and elevation"; the runbook's own times are "about 08:27 to 09:10 PT")**: three drained fleet hosts with three pairs in both directions, **no HA twin and no disposable HA**, the
 HA-fallback checks stated **NOT COVERED**, no mismatch bar and no parity claim. The 2026-11-30 decision about this document's bar was
 given about this document; whether it **replaces** that earlier waiver for the planned run is a separate question put to the owner and
-not yet answered. Until the owner answers, the runbook governs the planned run and this bar is the standard for any later run. A receipt for the
-planned run says which of the two it was judged against. Neither document is the whole truth without the other.
+not yet answered. Until the owner answers, the runbook governs the planned run INCLUDING ITS OWN STEP FLOORS (5 of each refusal, 3 lost responses, 5 long prompts, 6 h over 4 distinct hours with 3 warm-up restarts, three hosts and three pairs in both directions), which SUPERSEDE this document's item 2 for that run (the floors in item 2 above are the standard for any later run), and this bar is the standard for any later run. The planned run is judged against the runbook unless the owner answers before the first request that the new bar replaces the waiver (recorded in `owner-decisions.md`); a receipt says so. Neither document is the whole truth without the other.
 
 ## Why this bar (owner decision, 2026-11-30)
 
@@ -209,8 +208,10 @@ request (a double launch is the costliest failure); zero HA fallbacks; mismatche
 **reduced**: the HA twin to at least 10 compared pairs (a difference between the two paths is a deterministic mapping, seen within the first cases of each kind); refusal floors from 5 to 2
 (3 for the warm-up); lost response from 3 to 2; long prompts from 5 to 3; the warm-up restarts from three induced restarts to one (the warm-up refusals are requests sent inside the window after that one restart); the window from 6 hours over 4 distinct hours to 3 hours over 3, with builders working;
 the hosts from three hosts and three pairs to one pair in both directions. **The owner accepts the stated residual:** a fault specific to a third host
-or pair would first appear in production; a Host/HA difference outside the compared kinds would be unseen; a refusal that works twice and then fails would
+or pair would first appear in production; a Host/HA difference outside the compared kinds would be unseen (and, with no disposable HA, ALL Host/HA differences would be unseen: see the next paragraph); a refusal that works twice and then fails would
 be unseen. The flip stays reversible by the one-line default, a per-call `-Transport HA` and the HA code kept until E4 (see "Rollback").
+
+**Departure from the owner's wording, and what is not yet confirmed.** The owner's decision text allowed recorded HA outcomes from the #1401 audit log to be used when no disposable HA exists. That cannot work (see "What runs": the audit log has no `registered` field, no row for a launch refused before its intent, and a launch binding that does not pair across the two paths), and the owner did not specify it (it was in the wording of the decision as put to them). This document therefore says the HA comparison is NOT COVERED when there is no disposable HA, and that such a run is INCONCLUSIVE against this bar. **The owner has been asked to accept that or to provide a disposable HA; that answer is not recorded yet, so this paragraph is Quality's rule, not the owner's.**
 
 This document says what the evidence is. It does not say which launches need it: that is decided separately.
 
