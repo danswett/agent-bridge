@@ -129,7 +129,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
         try
         {
             var name = parameters?["name"] is JsonValue n && n.TryGetValue<string>(out var s) ? s : "";
-            var args = parameters?["arguments"] ?? new JsonObject();
+            var args = parameters?.ContainsKey("arguments") == true ? parameters["arguments"] : new JsonObject();
             var tool = Tools.FirstOrDefault(t => t.Name == name);
             if (tool.Name is null) { throw new McpToolException($"Unknown tool {name}."); }
             if (await ensure() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
@@ -152,7 +152,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
     }
 
     // The same rules mcp/src/server.mjs applies, before anything is sent to the host.
-    static JsonObject Validate(string tool, JsonNode args)
+    static JsonObject Validate(string tool, JsonNode? args)
     {
         if (args is not JsonObject a) { throw new McpToolException("Arguments must be an object."); }
         void Str(string key, int max = 512, bool optional = false)
@@ -164,7 +164,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
         void RequestKey(bool optional = false)
         {
             if (!a.ContainsKey("request") && optional) { return; }
-            if (a["request"] is not JsonValue v || !v.TryGetValue<string>(out var s) || !System.Text.RegularExpressions.Regex.IsMatch(s, "^[A-Za-z0-9._:-]{1,128}$"))
+            if (a["request"] is not JsonValue v || !v.TryGetValue<string>(out var s) || !System.Text.RegularExpressions.Regex.IsMatch(s, @"^[A-Za-z0-9._:-]{1,128}\z"))
             {
                 throw new McpToolException("request must be 1 to 128 characters: letters, digits, \"-\", \"_\", \".\" or \":\".");
             }
@@ -172,7 +172,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
         void Uuid(string key, bool optional)
         {
             if (!a.ContainsKey(key) && optional) { return; }
-            if (a[key] is not JsonValue v || !v.TryGetValue<string>(out var s) || !Guid.TryParseExact(s, "D", out _)) { throw new McpToolException($"{key} must be a full UUID."); }
+            if (a[key] is not JsonValue v || !v.TryGetValue<string>(out var s) || !McpHost.Uuid.IsMatch(s)) { throw new McpToolException($"{key} must be a full UUID."); }
         }
         switch (tool)
         {
@@ -186,7 +186,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             case "launch_agent_session":
                 Str("prompt", MaxText, true); RequestKey(true);
                 foreach (var key in new[] { "agent", "workspace", "profile", "resume", "model", "effort", "context", "permissions", "role" }) { Str(key, optional: true); }
-                if (a.ContainsKey("role") && string.IsNullOrWhiteSpace((string?)a["role"])) { throw new McpToolException("role must not be blank; omit it to use the default worker role."); }
+                // Blank as JavaScript's trim() sees it, as in server.mjs: U+FEFF is white space there and U+0085 is not.
+                if (a.ContainsKey("role") && ((string)a["role"]!).All(c => c == '\uFEFF' || (c != '\u0085' && char.IsWhiteSpace(c)))) { throw new McpToolException("role must not be blank; omit it to use the default worker role."); }
                 break;
             case "read_launch_result": RequestKey(); break;
             case "end_agent_session": Uuid("session_id", false); Uuid("request", true); break;

@@ -128,7 +128,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
     static readonly System.Text.RegularExpressions.Regex AnsiSequence = new(@"\u001B\[[0-9;?]*[ -/]*[@-~]", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     static readonly System.Text.RegularExpressions.Regex TokenShaped = new(@"abat1_[A-Za-z0-9_\-]+|[A-Za-z0-9_\-+/]{32,}={0,2}", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-    static readonly System.Text.RegularExpressions.Regex Uuid = new(@"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    internal static readonly System.Text.RegularExpressions.Regex Uuid = new(@"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     static McpToolException Unreachable() => new($"The {Product.HostName} is not reachable.", McpFailure.Unavailable);
 

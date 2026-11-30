@@ -1,7 +1,9 @@
+using System.IO.Pipelines;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host.Mcp;
+using AgentBridge.Local;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -92,6 +94,13 @@ public sealed class McpServerTests
     [InlineData("end_agent_session", "{}")]
     [InlineData("end_agent_session", """{"session_id":"0123456789abcdef"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","request":"not-a-uuid"}""")]
+    [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111 "}""")]
+    [InlineData("end_agent_session", """{"session_id":"0x111111-1111-4111-8111-111111111111"}""")]
+    [InlineData("end_agent_session", """{"session_id":"11111111-+111-4111-8111-111111111111"}""")]
+    [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","request":" 11111111-1111-4111-8111-111111111111"}""")]
+    [InlineData("launch_agent_session", """{"request":"k1\n"}""")]
+    [InlineData("launch_agent_session", """{"role":"\ufeff"}""")]
+    [InlineData("list_agent_sessions", "null")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
     {
         var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage");
@@ -101,11 +110,21 @@ public sealed class McpServerTests
     }
 
     [Fact]
-    public async Task A_text_over_sixteen_kib_is_refused_and_an_unknown_or_unlisted_tool_is_an_error_not_a_call()
+    public async Task A_value_over_its_size_cap_is_refused_for_its_size_before_anything_is_sent()
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch");
+        var big = new string('x', 16 * 1024 + 1);
+        var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"s","text":"{{big}}"}"""),
+            Call(2, "launch_agent_session", $$"""{"prompt":"{{big}}"}"""), Call(3, "read_agent_session", $$"""{"session_id":"{{new string('s', 513)}}"}"""));
+        Assert.All(replies, r => Assert.Contains("is too large", (string?)r["result"]!["content"]![0]!["text"]));
+        Assert.Empty(conn.Ops);
+    }
+
+    [Fact]
+    public async Task An_unknown_or_unlisted_tool_is_an_error_not_a_call()
     {
         var conn = new Conn(null, "sessions.read", "sessions.reply");
-        var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"s","text":"{{new string('x', 16 * 1024 + 1)}}"}"""),
-            Call(2, "reply_to_agent_session", """{"session_id":"s","text":"hi"}"""), Call(3, "end_the_world"), Call(4, "read_agent_usage"));
+        var replies = await RunAsync(With(conn), Call(2, "reply_to_agent_session", """{"session_id":"s","text":"hi"}"""), Call(3, "end_the_world"), Call(4, "read_agent_usage"));
         Assert.All(replies, r => Assert.True((bool?)r["result"]!["isError"]));
         Assert.Empty(conn.Ops);
     }
@@ -120,15 +139,44 @@ public sealed class McpServerTests
     }
 
     [Fact]
-    public async Task A_closed_connection_is_looked_for_again_and_an_unknown_method_or_broken_line_gets_a_json_rpc_error()
+    public async Task An_unknown_method_or_broken_line_gets_a_json_rpc_error()
     {
-        var ensured = 0;
-        var first = new Conn(null, "sessions.read") { Open = false };
-        var replies = await RunAsync(() => Task.FromResult<IMcpConnection?>(++ensured == 1 ? first : new Conn(null, "sessions.read")), List, List, """{"jsonrpc":"2.0","id":3,"method":"nope"}""", "{not json");
-        Assert.Equal(2, ensured);
-        Assert.Equal(-32601, (int?)replies[2]["error"]!["code"]);
-        Assert.Equal(-32700, (int?)replies[3]["error"]!["code"]);
-        Assert.Null(replies[3]["id"]);
+        var replies = await RunAsync(With(null), """{"jsonrpc":"2.0","id":3,"method":"nope"}""", "{not json");
+        Assert.Equal(-32601, (int?)replies[0]["error"]!["code"]);
+        Assert.Equal(-32700, (int?)replies[1]["error"]!["code"]);
+        Assert.Null(replies[1]["id"]);
+    }
+
+    [Fact]
+    public async Task The_stdio_server_waits_for_a_host_proves_the_sessions_token_and_connects_again_after_the_host_goes()
+    {
+        var root = Directory.CreateTempSubdirectory("mcp-stdio-").FullName;
+        var endpoint = LocalEndpoint.For(Directory.CreateDirectory(Path.Combine(root, "default")).FullName);
+        var tokens = new System.Collections.Concurrent.ConcurrentQueue<string?>();
+        LocalServer Serve() => LocalServer.Start(endpoint, (_, op, data) =>
+        {
+            if (op == "agent.hello") { tokens.Enqueue(data.GetProperty("token").GetString()); return Task.FromResult<object?>(new { principal = "agent:m/s" }); }
+            return Task.FromResult<object?>(new { protocol = 1, machine = new { id = "00000000000000000000000000000001", name = "test", os = "windows", hostVersion = "0" }, capabilities = new[] { "sessions.reply" } });
+        });
+        var (input, output) = (new Pipe(), new Pipe());
+        var running = McpServer.RunStdioAsync(k => k == "AGENT_BRIDGE_ROOT" ? root : k == "AGENT_BRIDGE_TOKEN" ? "tok" : null, input.Reader.AsStream(), output.Writer.AsStream());
+        var send = new StreamWriter(input.Writer.AsStream()) { AutoFlush = true };
+        var receive = new StreamReader(output.Reader.AsStream());
+        async Task<string[]> Listed()
+        {
+            await send.WriteLineAsync(List);
+            return Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
+        }
+        Assert.Empty(await Listed());
+        await using (Serve()) { Assert.Equal(["reply_to_agent_session"], await Listed()); }
+        await using (Serve())
+        {
+            for (var i = 0; i < 100 && tokens.Count < 2; i++) { await Task.Delay(50); await Listed(); }
+            Assert.Equal(["tok", "tok"], tokens);
+        }
+        send.Close();
+        Assert.Equal(0, await running.WaitAsync(TimeSpan.FromSeconds(10)));
+        Directory.Delete(root, true);
     }
 
     // Whatever it is asked, the server asks the host only for the ops of an agent's tools; the host classifies the caller by ancestry
