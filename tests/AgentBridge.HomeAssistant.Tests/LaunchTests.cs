@@ -306,13 +306,74 @@ public sealed class LaunchTests : IDisposable
     {
         await using var c = await Ready();
         ha.Choose(Entity("select", "new_agent"), "Claude");
-        ha.Choose(Entity("select", "new_resume"), "Fix the relay - agent-bridge");
+        ha.Choose(Entity("select", "new_resume"), $"{Shared} (6f000000)");
         await Launch(c);
         var r = Assert.Single(launched);
         Assert.Equal("copilot", r.Agent);
         Assert.Equal("6f000000-0000-4000-8000-000000000001", r.Resume);
         Assert.Null(r.Workspace);
-        Assert.Contains(ha.Log, p => p.Topic == HaContract.LaunchResultTopic(Slug) && p.Payload == "Resuming Fix the relay - agent-bridge...");
+        Assert.Contains(ha.Log, p => p.Topic == HaContract.LaunchResultTopic(Slug) && p.Payload == $"Resuming {Shared} (6f000000)...");
+    }
+
+    const string Older = "6f000000-0000-4000-8000-000000000001";
+    const string Newer = "8b000000-0000-4000-8000-000000000002";
+    const string Shared = "Fix the relay - agent-bridge";
+
+    static ResumableSession Stored(string id, string title) => new() { Id = id, Agent = AgentKind.Copilot, Launcher = "copilot", Title = title, Cwd = @"C:\repos\agent-bridge", UpdatedAt = FakeSessions.T0 };
+
+    async Task<string[]> ResumeChoices() => [.. (await ha.GetStateAsync(Entity("select", "new_resume")))!.Attributes.GetProperty("options").EnumerateArray().Select(o => o.GetString()!).Skip(1)];
+
+    [Fact]
+    public async Task A_resume_choice_stays_with_its_session_when_the_list_is_refreshed_before_the_press()
+    {
+        await using var c = await Ready();
+        var chosen = Assert.Single(await ResumeChoices());
+        Assert.Equal($"{Shared} (6f000000)", chosen);
+        ha.Choose(Entity("select", "new_resume"), chosen);
+        // As the host lists two of one title: the newest plain, the older with its id's start.
+        offered = offered with { Resumable = [Stored(Newer, Shared), Stored(Older, $"{Shared} (6f000000)")] };
+        await Pass(c, 31);
+        Assert.Equal([$"{Shared} (8b000000)", chosen], await ResumeChoices());
+
+        await Launch(c);
+
+        Assert.Equal(Older, Assert.Single(launched).Resume);
+    }
+
+    [Theory]
+    [InlineData(Older, Older)]
+    [InlineData(Shared + " (6f000000)", Older)]
+    [InlineData(Shared + " (8b000000)", Newer)]
+    public async Task A_request_resumes_the_one_session_its_id_or_labelled_id_names(string asked, string resumed)
+    {
+        offered = offered with { Resumable = [Stored(Newer, Shared), Stored(Older, $"{Shared} (6f000000)")] };
+        await using var c = await Ready();
+        Payload(new JsonObject { ["request"] = "req-0400-abcd", ["settings"] = new JsonObject { ["resume"] = asked } });
+        await Launch(c, AgentUser);
+        Assert.Equal(resumed, Assert.Single(launched).Resume);
+    }
+
+    [Theory]
+    // A title alone does not identify a session.
+    [InlineData("title")]
+    // One id listed twice, and two sessions whose labels come out the same.
+    [InlineData("idTwice")]
+    [InlineData("sameLabel")]
+    public async Task A_request_that_does_not_name_exactly_one_session_resumes_nothing(string how)
+    {
+        const string twin = "6f000000-0000-4000-8000-000000000009";
+        var asked = how switch { "title" => Shared, "idTwice" => Older, _ => $"{Shared} (6f000000)" };
+        if (how == "idTwice") { offered = offered with { Resumable = [Stored(Older, Shared), Stored(Older, "Another title - scratch")] }; }
+        if (how == "sameLabel") { offered = offered with { Resumable = [Stored(Older, Shared), Stored(twin, Shared)] }; }
+        await using var c = await Ready();
+        if (how == "sameLabel") { Assert.Empty(await ResumeChoices()); }
+        Payload(new JsonObject { ["request"] = "req-0401-abcd", ["settings"] = new JsonObject { ["resume"] = asked } });
+
+        await Launch(c, AgentUser);
+
+        Assert.Empty(launched);
+        Assert.Equal("refused", Outcome()["outcome"]!.GetValue<string>());
+        Assert.StartsWith(how == "idTwice" ? $"'{asked}' names more than one session" : $"No resumable session '{asked}'", Note, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -377,13 +438,16 @@ public sealed class LaunchTests : IDisposable
     {
         var recorded = Loaded.Value["refusals"]![name]!.AsObject();
         await using var c = await Ready();
-        Payload(new JsonObject { ["text"] = "go", ["request"] = "req-0100-abcd", ["settings"] = recorded["settings"]!.DeepClone() });
+        var settings = recorded["settings"]!.DeepClone().AsObject();
+        // Where the recorded request goes on to resume, it names the session as this connector offers it, with its id's start.
+        if (name == "resumeOtherAgent") { settings["resume"] = $"{Shared} (6f000000)"; }
+        Payload(new JsonObject { ["text"] = "go", ["request"] = "req-0100-abcd", ["settings"] = settings });
         await Launch(c, AgentUser);
         if (recorded["refused"]!.GetValue<bool>())
         {
             // The one departure from the daemon's recorded words (#1901): it echoed the rejected workspace, this connector does not. The fixture stays as
             // the daemon recorded it (the parity check compares it with agent-ha-bridge), so this refusal is checked against the closed sentence instead.
-            var expected = name == "unknownWorkspace" ? UnknownWorkspaceNote : recorded["note"]!.GetValue<string>();
+            var expected = name == "unknownWorkspace" ? UnknownWorkspaceNote : recorded["note"]!.GetValue<string>().Replace($"'{Shared}' is", $"'{Shared} (6f000000)' is", StringComparison.Ordinal);
             Assert.Empty(launched);
             Assert.Equal(expected, Note);
             Assert.Equal("refused", Outcome()["outcome"]!.GetValue<string>());

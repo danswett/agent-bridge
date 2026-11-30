@@ -166,15 +166,23 @@ public sealed partial class HaConnector
 
     HaContract.LaunchCard Card(LaunchOptions offered, LaunchAgent? selected)
     {
-        // The host's list is the daemon's already: newest first, cut to newSession.resumeCount,
-        // and each title the label Get-BridgeResumableSessions gives it (LaunchService), so it
-        // is offered as it is.
+        // The host's list is the daemon's already: newest first, cut to newSession.resumeCount.
+        // A title does not identify a session, so every label here ends with its own session's id
+        // start (some of the host's already do). Two sessions that still come out alike are not
+        // offered.
         var resumable = new List<string>();
+        var alike = new HashSet<string>(StringComparer.Ordinal);
         resumeByLabel = new(StringComparer.Ordinal);
         foreach (var r in offered.Resumable)
         {
-            if (r.Title.Length > 0 && resumeByLabel.TryAdd(r.Title, (r.Id, r.Launcher))) { resumable.Add(r.Title); }
+            if (r.Title.Length == 0) { continue; }
+            var suffix = $" ({r.Id[..Math.Min(8, r.Id.Length)]})";
+            var label = r.Title.EndsWith(suffix, StringComparison.Ordinal) ? r.Title : r.Title + suffix;
+            if (resumeByLabel.TryAdd(label, (r.Id, r.Launcher))) { resumable.Add(label); }
+            else if (resumeByLabel[label].Id != r.Id) { alike.Add(label); }
         }
+        resumable.RemoveAll(alike.Contains);
+        foreach (var label in alike) { resumeByLabel.Remove(label); }
         return new HaContract.LaunchCard
         {
             Workspaces = [.. offered.Workspaces.Select(w => w.Label)],
@@ -644,10 +652,13 @@ public sealed partial class HaConnector
         if (wantedResume.Length > 0)
         {
             if (Get("workspace").Length > 0) { return (null, null, "A resumed session reopens in its own folder - name a workspace or a session to resume, not both"); }
-            // As PowerShell's -eq compares them: a label or an id in any case, the offered one sent on.
-            var match = resumeByLabel.FirstOrDefault(r => string.Equals(r.Key, wantedResume, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(r.Value.Id, wantedResume, StringComparison.OrdinalIgnoreCase));
-            if (match.Key is null) { return (null, null, $"No resumable session '{wantedResume}' on this machine - it is not on its resume list"); }
+            // A full id, or the label that ends with its start, in any case; never a title alone,
+            // and never the first of several.
+            var matches = resumeByLabel.Where(r => string.Equals(r.Key, wantedResume, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(r.Value.Id, wantedResume, StringComparison.OrdinalIgnoreCase)).Take(2).ToList();
+            if (matches.Count == 0) { return (null, null, $"No resumable session '{wantedResume}' on this machine - it is not on its resume list"); }
+            if (matches.Count > 1) { return (null, null, $"'{wantedResume}' names more than one session on this machine, so none was resumed"); }
+            var match = matches[0];
             resumeLabel = match.Key;
             var theirs = offered.Agents.FirstOrDefault(x => x.Id == match.Value.Launcher);
             if (agentName.Length > 0 && agent?.Id != match.Value.Launcher)
