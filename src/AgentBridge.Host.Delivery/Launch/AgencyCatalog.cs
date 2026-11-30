@@ -41,7 +41,10 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     }
 
     // Agency's resumable sessions (`agency hub list-local-sessions --json`, can_resume only).
-    // Kept a minute; empty when it could not be asked.
+    // Kept a minute. A scan that times out or fails answers with the last good list, the one
+    // launch.options offers: answering with nothing refused resumes of sessions just offered. Empty
+    // only if no scan ever worked, and that is not kept, so the next ask scans again. Which of
+    // these are running now is the caller's to check.
     public async Task<IReadOnlyList<ResumeEntry>> SessionsAsync(string agency, CancellationToken ct = default)
     {
         await gate.WaitAsync(ct);
@@ -49,8 +52,13 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         {
             if (sessions is { } s && s.Exe == agency && time.GetUtcNow() - s.At < TimeSpan.FromMinutes(1)) { return s.Entries; }
             var found = await ScanAsync(agency, ct);
-            if (found is not null) { lock (scanLock) { scanned = (agency, found); } }
-            var entries = found ?? [];
+            IReadOnlyList<ResumeEntry> entries;
+            lock (scanLock)
+            {
+                if (found is not null) { scanned = (agency, found); }
+                if (scanned is not { } held || held.Exe != agency) { return []; }
+                entries = held.Entries;
+            }
             sessions = (agency, time.GetUtcNow(), entries);
             return entries;
         }

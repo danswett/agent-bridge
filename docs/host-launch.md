@@ -87,8 +87,14 @@ Agency's `hub list-local-sessions --json` took 18.5 s on a cold run against its 
 has not scanned yet answers with its other choices and `resumablePending: true`. The scan runs in
 the background when the host starts and when a session registers or ends (data events, never a
 timer, owner rule #1511), one at a time, and an event during a scan asks for one more after it.
-A scan that times out or fails keeps the last good list. `session.launch` and a restore still wait
-for a real scan, so the host validates every launch. Each call logs one line of phase times
+A scan that times out or fails keeps the last good list. A resume, a restore and handing a
+session to another machine wait for a scan (its cap is 20 s) and are validated against what it
+finds, or against the last good list when it times out or fails (#4104); with no scan that ever worked,
+Agency adds nothing and the next ask scans again. Sessions seen running, or started here and
+still starting, are left out whichever list is used. A listed session that Agency has since
+marked not resumable stays offered until a scan works. A launch that resumes nothing builds no
+resume list at all: no scan, no transcript reads, no resume folder checks. Each `launch.options`
+call logs one line of phase times
 (launcher lookup, profiles, resumable) and each scan one line (count or timed out, milliseconds):
 counts and milliseconds only.
 
