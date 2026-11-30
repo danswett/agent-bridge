@@ -1,17 +1,27 @@
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index aac17bc0..1d0e6be4 100644
+index aac17bc0..9014527c 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
+@@ -127,7 +127,7 @@ jobs:
+       # gated job and step, on every runner, whatever the selector says. A draft keeps its fast
+       # ring; its gate is not the required check. Its own step, so nothing the change runs can
+       # write these outputs, the base included.
+-      # Main's CI base is the newest commit main's CI passed on (a push run, at any attempt) that is
++      # Main's CI base (release debt and the first-parent shortcut, below, aside) is the newest covered commit main's CI passed on that is
+       # an ancestor of this one: a run cancelled before it tested anything proved nothing, and a failed
+       # one proved nothing, so their changes are in this diff. A base found but older than
+       # needed only tests more. None found, or the runs unreadable, never reads as "no change":
 @@ -154,21 +154,48 @@ jobs:
            $base = 'HEAD^1'
            $known = $env:EVENT -eq 'pull_request'
            if ($env:EVENT -eq 'push') {
 -            $passed = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100" --jq '.workflow_runs[] | [.id, .head_sha] | @tsv')
 +            # While the first parent's own run is still going it will test the parent's change (a main commit's run is never cancelled by a later
-+            # push), so this run tests only its own diff, and records the parent as what it relied on (the judges then count this run green only if
++            # push), so this run may test only its own diff, and then records the parent as what it relied on (the judges then count this run green only if
 +            # that parent is). A parent still running after 2 hours is a zombie, not relied on; one that failed or was cancelled carries its change
-+            # forward through the passed base below, as before. Release debt (below) still widens the base: that run then relies on nothing.
++            # forward through the passed base below, as before. The parent replaces that base only when the published release is the parent (below).
 +            $relied = $null
++            $reliedOn = 'none'
 +            $parent = git rev-parse HEAD^1
 +            if ($LASTEXITCODE -eq 0 -and $parent -cmatch '^[0-9a-f]{40}$') {
 +              $parentRuns = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$parent&per_page=20" --jq '.workflow_runs[] | [.status, .created_at] | @tsv')
@@ -25,8 +35,7 @@ index aac17bc0..1d0e6be4 100644
 +                }
 +              }
 +            }
-+            $passed = @()
-+            if (-not $relied) { $passed = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100" --jq '.workflow_runs[] | [.id, .head_sha, .created_at] | @tsv') }
++            $passed = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100" --jq '.workflow_runs[] | [.id, .head_sha, .created_at] | @tsv')
              if ($LASTEXITCODE) {
                "::warning title=plan::couldn't read main's passed CI runs, so the whole ring runs"
              } else {
@@ -57,7 +66,7 @@ index aac17bc0..1d0e6be4 100644
                  if ($note[0] -cmatch '^base=[0-9a-f]{40} relied-parent=(none|[0-9a-f]{40})$') { if ($Matches[1] -ceq 'none') { return $null } else { return $Matches[1] } }
                  return '?'
                }
-@@ -185,13 +212,14 @@ jobs:
+@@ -185,7 +212,7 @@ jobs:
                  return $true
                }
                foreach ($row in $passed) {
@@ -66,24 +75,37 @@ index aac17bc0..1d0e6be4 100644
                  if ($sha -cnotmatch '^[0-9a-f]{40}$') { "::warning title=plan::unreadable run head '$sha', so the whole ring runs"; break }
                  if ($sha -eq $env:SHA) { continue }
                  git merge-base --is-ancestor $sha HEAD
-                 if ($LASTEXITCODE -eq 0 -and (Test-Covered $sha)) { $base = $sha; $known = $true; break }
-               }
+@@ -205,7 +232,10 @@ jobs:
+                 git merge-base --is-ancestor $releaseBase HEAD
+                 if ($LASTEXITCODE -eq 0) {
+                   $releaseKnown = $true
+-                  if ($known) {
++                  # The running parent replaces a proven base only when the release is that parent. A release older or newer than it can carry a
++                  # change no passed run proved, so the base is then worked out as without the shortcut.
++                  if ($known -and $relied -and $releaseBase -ceq $relied) { $base = $relied; $reliedOn = $relied }
++                  elseif ($known) {
+                     $base = git merge-base $base $releaseBase
+                     if ($LASTEXITCODE -ne 0 -or $base -cnotmatch '^[0-9a-f]{40}$') { $known = $false }
+                   }
+@@ -216,7 +246,7 @@ jobs:
+               $known = $false; $base = 'HEAD^1'
+               "::warning title=plan::no proven CI/released ancestor for $env:SHA; the whole ring includes app packaging"
              }
-+            if ($relied) { $base = $relied; $known = $true }
-             # A green run may have skipped publishing because main changed the app again.
-             # Never discard that release debt: include everything since the latest published
-             # version, not a draft or a retained tag whose release has been deleted.
-@@ -231,11 +259,12 @@ jobs:
+-            $said = if ($known) { "Main's change since ``$base``, covering passed CI and published $($latest[0]); unpaid app changes publish from this head." } else { "**No proven CI/released base**, so the whole ring runs." }
++            $said = if ($known) { "Main's change since ``$base``, $(if ($reliedOn -eq 'none') { 'covering passed CI and' } else { 'relying on the running first parent,' }) published $($latest[0]); unpaid app changes publish from this head." } else { "**No proven CI/released base**, so the whole ring runs." }
+             $said | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+           }
+           $out = git diff -z --name-only --no-renames $base HEAD
+@@ -231,11 +261,11 @@ jobs:
            "base-known=$($known.ToString().ToLowerInvariant())" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
            if ($env:EVENT -eq 'push') {
              # What the judges read (merge rule, main_green, the train selector): the commit this run diffed from, and the in-flight parent
 -            # run it relied on to test only its own change. None yet: every main run diffs from a passed base. An annotation, because the
-+            # run it relied on to test only its own change (none when the base is a passed run or release debt widened it). An annotation, because the
++            # run it relied on to test only its own change (none unless that parent replaced the base). An annotation, because the
              # judges already read a plan job's annotations through the API and a job output isn't served.
              $recorded = git rev-parse $base
              if ($LASTEXITCODE -ne 0) { throw "git rev-parse $base failed ($LASTEXITCODE)" }
 -            "::notice title=plan-base::base=$recorded relied-parent=none"
-+            $reliedOn = if ($relied -and $known -and $recorded -ceq $relied) { $relied } else { 'none' }
 +            "::notice title=plan-base::base=$recorded relied-parent=$reliedOn"
            }
            if ($known -and $touched.Count -gt 0) {

@@ -1920,12 +1920,15 @@ public class MergeRuleTests
     [Fact]
     public void A_relied_on_parent_with_no_record_holds_main_and_names_the_run_to_rerun()
     {
-        var runs = MainRunsAged(MainNow, (8, "completed", "success", 1, 20), (7, "completed", "success", 1, 60), (6, "completed", "success", 1, 90));
+        const long Child = 45550581236, Parent = 45550581235;
+        var runs = MainRunsAged(MainNow, (Child, "completed", "success", 1, 20), (Parent, "completed", "success", 1, 60), (6, "completed", "success", 1, 90));
 
-        var (posted, _) = JudgeMain(runs, new Dictionary<long, string>(), plans: new Dictionary<long, string> { [8] = Relies(7), [6] = RelyNone }, recordFrom: "2026-11-01T00:00:00Z");
+        var (posted, _) = JudgeMain(runs, new Dictionary<long, string>(), plans: new Dictionary<long, string> { [Child] = Relies(Parent), [6] = RelyNone }, recordFrom: "2026-11-01T00:00:00Z");
 
-        Assert.Contains(" failure merge-rule ", posted, StringComparison.Ordinal);
-        Assert.Contains("relied on parent c700000 (run 7): HOLD, no plan-base record on run 7", posted, StringComparison.Ordinal);
+        var said = $"Main is red (CI c455505): relied on parent c455505: HOLD, no plan-base record on run {Parent}; rerun its plan job";
+        Assert.Contains($" failure merge-rule {said}", posted, StringComparison.Ordinal);
+        // Whole even behind the number a shared head puts first: the end of the line is what clears the hold.
+        Assert.True($"#99999: {said}".Length <= 140, said);
     }
 
     // A run whose job list has no plan job can't say what it relied on: refused, whether it is main's newest or the parent a run relied on.

@@ -798,6 +798,7 @@ static class MergeRuleCommand
         for (var depth = 0; parent is not null; depth++)
         {
             var name = $"relied on parent {MergeRule.Short(parent)}";
+            var asked = name;
             if (depth >= MaxRelianceDepth) { return (Reliance.Red, $"{name}: its chain of reliance is deeper than {MaxRelianceDepth}"); }
             var listed = session.RestOnce($"repos/{session.Slug}/actions/workflows/{Uri.EscapeDataString(config.MainGreen.Workflow)}/runs?branch={Uri.EscapeDataString(config.Base)}&event=push&head_sha={parent}", RunsCompleted);
             var runs = listed.GetProperty("workflow_runs").EnumerateArray().OrderByDescending(r => r.GetProperty("id").GetInt64()).ToList();
@@ -823,7 +824,8 @@ static class MergeRuleCommand
             var parentJobs = history.Current.Jobs;
             if (!history.Current.Usable || Judge(session, history, [], out _).State != "success") { return (Reliance.Red, $"{name} is not green"); }
             (parent, hold) = ReliedParent(session, parentRun, parentJobs);
-            if (hold is not null) { return (Reliance.Red, $"{name}: {hold}"); }
+            // The hold names the run itself: said without it again, so the line stays whole where it is cut at 140 characters.
+            if (hold is not null) { return (Reliance.Red, $"{asked}: {hold}"); }
         }
         return (Reliance.Covered, "");
     }
