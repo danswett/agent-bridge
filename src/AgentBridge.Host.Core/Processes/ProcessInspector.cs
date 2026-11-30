@@ -53,6 +53,9 @@ public sealed record AgentProcessObservation(IReadOnlyList<AgentProcess> Process
     // Codex executable that is listed too: a launcher (npx, bunx, pnpm dlx, a version manager's
     // shim), whose session, if any, is that executable. Empty where ancestry cannot be read.
     public IReadOnlySet<int> Launchers { get; init; } = new HashSet<int>();
+    // Of Claude's Processes, those Classify takes for a listed parent's searches: discovery holds
+    // nothing for them. Still in Processes, so worktree reclaim counts them as before.
+    public IReadOnlySet<int> SearchHelpers { get; init; } = new HashSet<int>();
 }
 
 // The real machine, on Windows, macOS and Linux. Only reads: it opens a process for
@@ -344,7 +347,22 @@ public sealed partial class SystemProcessInspector : IProcessInspector
                 launchers.Add(above);
             }
         }
-        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers }, kept);
+        // Claude Code 2.1.330 runs ripgrep by starting its own executable again as `rg`, so every
+        // search was listed as one more Claude nothing accounts for, which held discovery (up to the
+        // grace) and refused node-id sends to Claude sessions. Nothing here proves who a process is:
+        // image and arguments are whatever its creator chose. It asks for the agent's own image, that
+        // shape, and a DIRECT parent listed for Claude (it need not be genuine, a session or accounted
+        // for) whose command line was read and lacks the full shape, and which started no later (a
+        // later one only has the parent's pid). Unknown or unmet, this rule does not exempt it.
+        // This is NOT a rule that Claude-shaped processes are fine: it loosens a safety hold for this
+        // one shape, and any proposal to widen it goes to the Chief first.
+        var searches = new HashSet<int>();
+        foreach (var child in kept.Where(p => agent == AgentKind.Claude && p.Candidate == name && CommandLine.IsClaudeSearchHelper(p.CommandLine)))
+        {
+            if (found.Any(p => p.Id == child.Parent && !string.IsNullOrWhiteSpace(p.CommandLine) && !CommandLine.IsClaudeSearchHelper(p.CommandLine)
+                && p.StartedAt <= child.StartedAt)) { searches.Add(child.Id); }
+        }
+        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches }, kept);
     }
 
     // A command line's arguments without its program, which differs between a launcher and
@@ -832,6 +850,12 @@ public static partial class CommandLine
         var at = arguments.Count == 4 && IsRuntime(arguments[0]) ? 2 : arguments.Count == 3 ? 1 : -1;
         return at > 0 && arguments[at] == "auth" && arguments[at + 1] == "status";
     }
+
+    // The shape of Claude Code's search helper: the program given as exactly `rg`, then
+    // `--no-config`. What follows is the search's own flags, pattern and paths, so is not read. Only
+    // half the test: Classify also wants its image and its parent. This rule does not exempt another
+    // shape, as a later Claude Code may use.
+    public static bool IsClaudeSearchHelper(string? commandLine) => Split(commandLine) is ["rg", "--no-config", ..];
 
     // The probe's four options, each once, from first to the end.
     static bool ProbeOptions(IReadOnlyList<string> arguments, int first)
