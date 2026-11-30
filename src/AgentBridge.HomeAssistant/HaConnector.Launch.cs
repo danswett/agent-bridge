@@ -386,8 +386,8 @@ public sealed partial class HaConnector
     const string UnreadRequest = "Launch refused: this machine could not read the launch request, so nothing was started. Publish it again and press Launch.";
     const string StaleRequest = "Launch refused: the launch request was not published just before this press, so nothing was started. Publish it again and press Launch.";
 
-    // Positively read: the sensor answered with its attributes, and is not unavailable. A cleared
-    // slot passes, whatever its state; a request on a payload with no stamp (state unknown) does not.
+    // Positively read: the sensor answered with its attributes, and is neither unavailable nor
+    // empty. A cleared slot then passes; a request on a payload with no stamp (state unknown) does not.
     static bool PayloadWasRead(HaState? payload) =>
         payload is { State: not ("" or "unavailable"), Attributes.ValueKind: JsonValueKind.Object }
         && (payload.State != "unknown" || (!Holds(payload.Attributes, "request") && !Holds(payload.Attributes, "settings")));
@@ -585,12 +585,16 @@ public sealed partial class HaConnector
         Dispatch(request, null, pressed, driver, principal, launched, prompt.Length > 0 ? new Consumed(box, PayloadStamp(payload)) : null);
     }
 
-    // What a card selector holds for a press. A read that fails, or an entity missing or
-    // unavailable, is not an unset selector: the press is refused, said on the note, and null.
+    // What a card selector holds for a press. A read that fails or times out, or an entity missing
+    // or unavailable, is not an unset selector: the press is refused, said on the note, and null.
+    // So is a resume selector holding no value: it does not say a new session was chosen.
     async Task<string?> CardChoiceAsync(string key, CancellationToken ct)
     {
-        var state = (await StateOrNullAsync(LaunchEntity("select", $"new_{key}"), ct))?.State;
-        if (state is not (null or "" or "unavailable")) { return state; }
+        string? state = null;
+        // The client's own time limit ends a read as a cancellation; only the connector's stop is one.
+        try { state = (await ha.GetStateAsync(LaunchEntity("select", $"new_{key}"), ct))?.State; }
+        catch (Exception e) when (e is not AgentHaBridgeRunning && !ct.IsCancellationRequested) { }
+        if (state is not (null or "" or "unavailable") && !(key == "resume" && state == "unknown")) { return state; }
         var refusal = $"Launch refused: the card's {key} selector could not be read, so nothing was started. Press Launch again.";
         log($"Home Assistant connector: {refusal}");
         await LaunchNoteAsync(refusal, ct);

@@ -826,11 +826,18 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
 * **A person's press** launches what the card shows. The prompt is the payload's whole text when
   it has one, else the box's; a tuning value the selected agent does not offer (left from
   another agent) is the machine's default, `Agent default` is the agent's own; only the exact
-  `Allow all` allows all, and a permissions selector holding no value (`unknown`) asks,
-  whatever the machine's default. A selector the launch needs that cannot be read (the read
-  fails, or the entity is missing, `unavailable` or empty) refuses the press, naming it on the
-  note: agent, resume, workspace, profile (Agency only), model, effort, context or permissions.
-  The note says `Starting <agent> in <workspace> (<profile>)...` or
+  `Allow all` allows all, and a press that reads the permissions selector as holding no value
+  (`unknown`) asks, whatever the machine's default. A selector the launch needs that cannot be
+  read (the read fails or times out, or the entity is missing, `unavailable` or empty) refuses
+  the press, naming it on the note: agent, resume, workspace, profile (Agency only), model,
+  effort, context or permissions. A resume selector read as `unknown` refuses the same way; an
+  `unknown` agent, workspace, profile, model, effort or context takes the machine's default.
+  (A 30 s refresh in the same pass first drives an `unknown` selector to its default, as at any
+  refresh, and the press reads that.) The prompt box is not a selector: when its read fails, the
+  press still launches, with the payload's text or no prompt; when it times out, nothing
+  launches and no note is written. A press counts as a person's unless its Home Assistant account
+  is listed in `agentUserIds` (empty by default): **an agent whose account is not listed there is
+  treated as a person, so configure `agentUserIds`.** The note says `Starting <agent> in <workspace> (<profile>)...` or
   `Resuming <label>...`, then goes once the host says the session started, or becomes the
   host's reason when it did not. A prompt that started a session is cleared from each box that
   still holds it once the host says so; a prompt or request written meanwhile is left alone.
@@ -861,8 +868,13 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
   the card, since it may carry a request with settings of its own. An agent's press also
   launches nothing when the sensor is missing, `unavailable`, empty or without attributes, or
   is `unknown` while its attributes carry `request` or `settings` (published without `at`); the
-  note says so, and there is no outcome entry. A cleared slot (no `request` or `settings`) still
-  launches from the card, as does a request already served (see below for the store).
+  note says so. A cleared slot (no `request` or `settings`) still launches from the card, as does
+  a request already served (see the store above) pressed within 60 s of its publish; later than
+  that it is stale. Refusing a stale request or an invalid id clears the slot, so an agent that
+  presses again without publishing again launches from the card. No refusal of a card press (a
+  selector, the payload, a stale request) writes an outcome entry. An agent's press without a
+  fresh request made while a launch is starting, or within 10 s of a taken request, launches
+  nothing and is only in the host's log, with no note.
 - **Launch options (beyond agent-ha-bridge, #1142).** `sensor.agent_bridge_<machine>_launch_options`
   is read-only. Its state is a 12-character `version` (a hash of `default_agent` and the lists, so it
   changes exactly when an answer does); its attributes (`json_attributes_topic` `newsession/options`,
@@ -905,8 +917,8 @@ Where stage 5 knowingly differs from the daemon:
 | Refusals the host makes itself (an unapproved workspace, an agent that is not installed) carry the host's reason, not the daemon's, on the card's path | The host's launcher decides what may start; the connector does not second-guess it |
 | Whether the card is served is decided when the connector starts | The host's launcher does not come and go while it runs |
 | The note is not cleared when the launched session registers, only when the host says it started (or after ten minutes) | The host reports registration as `Started`; there is no separate signal to wait for |
-| An agent's press whose request was not read, or was stale, is refused; the daemon launches it from the card | A request may ask for less than the card allows |
-| A selector that cannot be read refuses the press, and an `unknown` permissions selector asks; the daemon uses defaults | An unread choice is not a choice to take the machine's default, which may allow all |
+| An agent's press whose request was not read, or was stale, is refused rather than launched from the card (agent-ha-bridge's own handling was not verified for this row) | A request may ask for less than the card allows |
+| A selector that cannot be read, or a resume selector read as `unknown`, refuses the press, and a permissions selector read as `unknown` asks (agent-ha-bridge's own handling was not verified for this row) | An unread choice is not a choice to take the machine's default, which may allow all |
 | Outcomes survive a restart (above); the daemon's start over | Beyond parity: otherwise a payload whose clear was lost could be served twice across a restart |
 
 ### Stage 5b: phone notifications

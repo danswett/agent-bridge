@@ -557,13 +557,32 @@ public sealed class LaunchTests : IDisposable
         Assert.Equal(("typed words", LaunchProtocol.Ask), (r.Prompt, r.Permissions));
     }
 
+    [Theory]
+    // Either key alone is a request; both present and null is a cleared slot.
+    [InlineData("""{"request":"req-0301-abcd"}""", false)]
+    [InlineData("""{"settings":{"permissions":"Ask permission"}}""", false)]
+    [InlineData("""{"request":null,"settings":null}""", true)]
+    public async Task An_agents_press_on_a_payload_without_a_stamp_launches_only_when_it_holds_no_request(string payload, bool launches)
+    {
+        await using var c = await Ready();
+        await ha.PublishAsync(HaContract.PromptPayloadTopic(Slug), payload, true);
+        Assert.Equal("unknown", State("sensor", "new_prompt_payload"));
+
+        await Launch(c, AgentUser);
+
+        Assert.Equal(launches ? 1 : 0, launched.Count);
+        if (!launches) { Assert.Equal(PayloadUnread, Note); }
+    }
+
     public static TheoryData<string, string> UnreadSelectors()
     {
         var data = new TheoryData<string, string>();
         foreach (var key in new[] { "new_agent", "new_resume", "new_workspace", "new_profile", "new_model", "new_effort", "new_context", "new_permissions" })
         {
-            foreach (var how in new[] { "fails", "missing", "unavailable", "empty" }) { data.Add(key, how); }
+            foreach (var how in new[] { "fails", "timesOut", "missing", "unavailable", "empty" }) { data.Add(key, how); }
         }
+        // A resume selector holding no value is not a choice of a new session.
+        data.Add("new_resume", "unknown");
         return data;
     }
 
@@ -582,6 +601,9 @@ public sealed class LaunchTests : IDisposable
             case "fails": ha.GetFailsFor = id => id == entity; break;
             case "missing": ha.Loading.Add(entity); break;
             case "unavailable": ha.Unavailable.Add(entity); break;
+            // As the client's own time limit ends a read.
+            case "timesOut": ha.AfterRead = id => { if (id == entity) { throw new TaskCanceledException("the read timed out"); } }; break;
+            case "unknown": ha.States[entity] = held with { State = "unknown" }; break;
             default: ha.States[entity] = held with { State = "" }; break;
         }
 
