@@ -80,26 +80,39 @@ never the machine's defaults (none recorded refuses). The launch record keeps on
 replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
 `busy`; every request is audited. Sessions launched before this shipped have no recorded role, so they cannot resume.
 
-## Answering `launch.options` without waiting for Agency (#1527)
+## Answering `launch.options` without a sessions scan of its own (#1527)
 
 Agency's `hub list-local-sessions --json` took 18.5 s on a cold run against its 20 s cap, so
-`launch.options` no longer waits for it. It answers at once from the last good scan; a host that
-has not scanned yet answers with its other choices and `resumablePending: true`. The scan runs in
-the background when the host starts and when a session registers or ends (data events, never a
-timer, owner rule #1511), one at a time, and an event during a scan asks for one more after it.
-A scan that times out or fails keeps the last good list. A resume, a restore and handing a
-session to another machine wait for a scan (its cap is 20 s), unless one was waited for within
-the last minute, and are validated against the last good list as it is then, a later background
-scan included: the list `launch.options` answers with (#4104). With no scan that ever worked,
-Agency adds nothing and the next ask scans again; a restore waits for one such scan, not two.
-Sessions seen running, or started here and still starting, are left out whichever list is used.
-While scans fail, that list ages: a session Agency has since dropped, or moved to a folder not
-approved, can still be resumed, in the folder the list has, if that folder is still approved. A
-scan that exits 0 with output that cannot be read counts as an empty list. A launch that resumes
-nothing builds no resume list at all (no scan, no transcript reads, no resume folder checks),
-though it can still wait behind another request's scan for Agency's profiles. Each
-`launch.options` call logs one line of phase times (launcher lookup, profiles, resumable) and
-each scan one line (count or timed out, milliseconds): counts and milliseconds only.
+`launch.options` no longer waits for a scan of its own. It takes the sessions from the last scan
+that worked. With `launch.resumeCount` above 0 and Agency installed, while none has worked it
+answers with its other choices and `resumablePending: true`; at 0 it lists nothing to resume, sends
+no `resumablePending` and starts no scan. It is not always immediate: where Agency is installed its
+profile lookup shares the scan's turn, so it waits behind a scan a resume is waiting for, and asks
+Agency for the profiles itself when the copy it keeps is old. The scan runs in the background when
+the host starts and when a session registers or ends (data events, never a timer, owner rule #1511),
+and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one at
+a time, and an event during a scan asks for one more after it. A scan that times out or fails keeps
+the last good list. A resume, a restore and handing a session to another machine wait for a scan
+(its cap is 20 s), unless one was waited for within the last minute, and are validated against the
+list held then, the one `launch.options` answers with (#4104). That is the result of the working
+scan that finished last, not the one that started last: a slower, earlier scan can replace a newer
+result until another scan. With `launch.resumeCount` 0 there is no resume list: only a resume the
+host runs itself (a restore, `fleet.resume`, the deaf-session resume), which looks its session up by
+id, waits for a scan, and a resume from Launch or a hand-over is refused as not listed. While no
+scan has worked for this Agency executable, Agency adds nothing: the next resume that waits for a
+scan scans again, and so does the next `launch.options` when `launch.resumeCount` is above 0; a
+resume the host runs itself waits for one such scan, not two (with resume lists on, its second,
+by-id lookup does not wait, though it can start a background scan). Sessions seen running, or
+started here and still starting, are left out whichever list is used. While scans fail, the held
+list ages: a session Agency has since dropped, or moved to another folder, can still be resumed, in
+the folder the list has, if that folder is approved. A scan that exits 0 with output that cannot be
+read counts as an empty list. A launch that resumes nothing builds no resume list at all (no scan of
+its own, no transcript reads, no resume folder checks), but where Agency is installed its profile
+lookup shares the scan's turn, so it can wait behind other requests' scans even when the profiles
+are already cached: while no scan has worked, each queued resume that waits for a scan runs its own,
+so at most about 20 s of scanning for each. Each `launch.options` call logs one line of phase times
+(launcher lookup, profiles, resumable) and each scan one line (count, timed out or failed,
+milliseconds): counts and milliseconds only.
 
 ## Agent launch readback and cap tuning (#2173, staged C1)
 
@@ -114,7 +127,7 @@ An authenticated local agent repeats the same `session.launch` request, includin
 original settings, to read its own remembered outcome. This only reads: a new request,
 changed content or another principal's request still meets the existing refusal path.
 No new launch operation or agent launch authority is enabled here. Outcomes remain
-in memory for 25 minutes after settling; durable caps and results belong to C2.
+in memory for 25 minutes after settling. The launch caps are under "Tuning the limits".
 Readback removes working-directory, resume, transfer, profile and trust-question data.
 A reason outside the fixed safe list becomes a generic sentence; host paths stay private.
 A busy startup question is never answered, and its details are not disclosed.
@@ -180,8 +193,9 @@ attempts per agent; they may be lowered, never made unlimited. The gate reads ch
 on its next check and records `rate-limited` refusals with the retry delay and caps in
 force. Watch refusal counts and retry delays in the launch audit before and after a
 change. Refusal audit records share the pipe's per-principal windowing: 60 per hour,
-then counted summaries at most once a minute. Live limits, idle ending and restart durability
-are C2 work, not guarantees of this staged readback; the owner's temporary raise of the fleet caps is described under "Tuning the limits".
+then counted summaries at most once a minute. These caps, the live limit included, apply to agent grant launches only; the
+gate's counts reset on restart, while each grant's own counts are kept on disk ([host-config.md](host-config.md),
+`agents.limits.*`). Idle ending is not enforced. The owner's temporary raise covers the fleet caps only (above).
 
 ## Dispatch facts seam (#2788, not wired)
 
@@ -301,7 +315,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
 3. A trust question waiting (`busy`). A resume not on the list while discovery is held
    (`busy`).
 4. The machine's options, resolved for this launch, and the request against them: the
-   launcher installed; a resume on the resume list (built only for a resume, above), its
+   launcher installed; a resume on the resume list (built only for a resume, above; the session of a
+   resume the host runs itself is also looked up by its id, past `launch.resumeCount`), its
    launcher of its kind, its folder still approved; otherwise an approved workspace, existing;
    profile, model, effort and context among those offered, the machine's default for each left
    out; permissions (`refused`, naming what is offered).
@@ -343,13 +358,14 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
 
 ### The PWA keeps the last choices
 
-`launch.options` resolves the agent, profiles and resumable sessions afresh on every call, which
-can take up to a minute on a loaded machine. The PWA therefore keeps the last answer from each
-machine (memory only) and shows it at once, with its age, while it asks again in the background
-(#1527). The kept copy is only for display: the host checks a launch's agent, workspace and
-settings against what it offers then, so a stale choice of those is refused there, never
-launched. A resume is checked against the host's resume list, which can itself be old while
-Agency's scans fail (above).
+`launch.options` puts the agents, profiles and resumable sessions together on each call (Agency's
+profiles kept for up to 10 minutes, its sessions from the last scan that worked, above), which can
+be slow on a loaded machine (its 60 s budget bounds only the resume folder checks). The PWA
+therefore keeps the last answer from each machine (memory only) and shows it at once, with its age,
+while it asks again in the background (#1527). The kept copy is only for display: the host checks a
+launch's agent, workspace and settings against what it offers then, so a stale choice of those is
+refused there, never launched. A resume is checked against the host's resume list, which can itself
+be old while Agency's scans fail (above).
 
 ## Isolation
 
@@ -547,8 +563,8 @@ cannot restore one more than once. A host that stops while a restore waits its t
 running; one still being judged is never let go) unless it is resumed or seen live again, and said in `hello`'s `machine.restore` ([v1-sessions.md](protocol/v1-sessions.md#hello)) for
 this run, at most 24 hours, and in one `restored` notification, sent when every session is judged and
 restored, or 10 minutes after start, and only if this start found any that died. The notification
-says how many were restored (a session restored and then offered as a loop is counted once, as a loop) and counts those offered, and names only those, restored or not, that went mid-turn or with a question waiting; the rest are left to Launch, where they are offered; one an earlier start offered is offered still in
-`hello`, not notified again, and is not restored by a later start: a person resumes it from Launch.
+says how many were restored (a session restored and then offered as a loop is counted once, as a loop) and counts those offered, and names only those, restored or not, that went mid-turn or with a question waiting; the rest are left to Launch, which offers those its resume list holds (the newest `launch.resumeCount`; none at 0); one an earlier start offered is offered still in
+`hello`, not notified again, and is not restored by a later start: a person can resume it from Launch while that list holds it.
 One an earlier start was still judging is judged now, as of this start's cause. Beside agent-ha-bridge,
 or while the machine is read-only or launching is off, nothing is restored: the sessions are only
 offered (design G5), and are restored if the machine takes launches again while this run lasts.
@@ -643,5 +659,5 @@ only `read+reply`, and the durable launch audit records `grant: fleet`.
 (`grants issue`, `scripts grant-fleet`) and refuses every fleet launch (a script's and a grant's), with code `diskLow`, and `host.status` shows
 `diskLow: ... MiB free`. Free some space on the profile's drive; the next launch goes through, with no restart. If the free space cannot be read at all
 the launch is **not** refused: it is allowed, the log says so once, and `host.status` shows `disk unknown`. Fleet workers are not ended for idling:
-a grant-launched fleet worker takes a live slot like any agent-started session, but the 2 hour `agentLaunchedIdleHours` policy never lists it
-(`AgentLimits.IdleSessions` skips sessions bound with `fleet`). Ordinary agent-started sessions are still listed.
+a grant-launched fleet worker takes a live slot like any agent-started session. No session is ended for idling today: the
+2 hour `agentLaunchedIdleHours` list (`AgentLimits.IdleSessions`, which skips sessions bound with `fleet`) has no caller.
