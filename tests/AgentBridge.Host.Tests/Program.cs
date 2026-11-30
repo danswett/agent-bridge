@@ -27,8 +27,10 @@ public static class Program
         // check that a test's isolation holds before anything is written (ProfileRootIsolationTests).
         if (args is ["profile-root-child"])
         {
-            Console.Out.WriteLine(AgentBridge.Transport.ProfileFolders.DefaultRoot);
-            return 0;
+            // The refusal is caught: left unhandled it crashes the child, and CI's crash-dump
+            // collector then writes its own lines to stdout.
+            try { Console.Out.WriteLine(AgentBridge.Transport.ProfileFolders.DefaultRoot); return 0; }
+            catch (InvalidOperationException refused) { Console.Error.WriteLine(refused.Message); return 1; }
         }
         if (args is ["hook-readiness-contention"] && OperatingSystem.IsWindows())
         {
