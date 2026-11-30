@@ -32,6 +32,13 @@ internal static class ScriptTaskXml
         + string.Concat(e.Attributes().Where(a => !a.IsNamespaceDeclaration).OrderBy(a => a.Name.LocalName, StringComparer.Ordinal).Select(a => $" {a.Name.LocalName}=\"{a.Value}\""))
         + ">" + (e.HasElements ? string.Concat(e.Elements().Select(Canon)) : e.Value.Trim()) + "</" + e.Name.LocalName + ">";
 
+    // Whether the task runs only while its user is logged on: ONE principal with ONE LogonType, InteractiveToken. Anything else (a stored password, S4U, which also runs
+    // logged off, a service account, a group, none) is false, as is anything that is not a task (the owner's Q-run-2 answer, 2026-11-24).
+    internal static bool LoggedOnOnly(string xml) =>
+        Root(xml) is { } task && task.Elements().Where(e => e.Name.LocalName == "Principals").ToList() is [{ } principals]
+        && principals.Elements().ToList() is [{ Name.LocalName: "Principal" } principal]
+        && principal.Elements().Where(e => e.Name.LocalName == "LogonType").ToList() is [{ } logon] && logon.Value.Trim() == "InteractiveToken";
+
     // SHA-256 of the task's actions, principal and triggers (not its registration date or settings), or null when the XML is not a task.
     internal static string? Definition(string xml)
     {
@@ -49,7 +56,8 @@ internal static class ScriptTaskXml
         if (Root(xml) is not { } task || Part(task, "Actions")?.Elements().ToList() is not [{ } exec] || exec.Name.LocalName != "Exec") { return null; }
         var program = exec.Elements().FirstOrDefault(e => e.Name.LocalName == "Command")?.Value.Trim().Trim('"');
         if (program is null || !Pinnable(program)) { return null; }
-        var args = Tokens(exec.Elements().FirstOrDefault(e => e.Name.LocalName == "Arguments")?.Value ?? "");
+        if (Launcher.Equals(program[(program.LastIndexOfAny(['\\', '/']) + 1)..], StringComparison.OrdinalIgnoreCase)) { return LauncherFiles(task, exec, program); }
+        if (Tokens(exec.Elements().FirstOrDefault(e => e.Name.LocalName == "Arguments")?.Value ?? "") is not { } args) { return null; }
         if (args.Count == 0) { return [program]; }
         if (!Interpreters.Contains(program[(program.LastIndexOfAny(['\\', '/']) + 1)..])) { return null; }
         for (var i = 0; i < args.Count; i++)
@@ -66,6 +74,38 @@ internal static class ScriptTaskXml
         return null;
     }
 
+    const string Launcher = "script-run.exe";
+
+    // The action of a task bound through the admin-locked launcher (design/script-credentials-run.md sections 2, 3 and 4):
+    // `script-run <name> -- <absolute program> [-NoProfile -NonInteractive -File <absolute script>]`. It pins the launcher, the child program AND the script, never
+    // optionally, and only when the task is logged-on-only (the owner's answer to Q-run-2: no stored password). Anything else, inline code included, is null.
+    static IReadOnlyList<string>? LauncherFiles(XElement task, XElement exec, string launcher)
+    {
+        if (Part(task, "Principals")?.Elements().ToList() is not [{ } principal]
+            || principal.Elements().Where(e => e.Name.LocalName == "LogonType").ToList() is not [{ } logon] || logon.Value.Trim() != "InteractiveToken") { return null; }
+        if (Tokens(exec.Elements().FirstOrDefault(e => e.Name.LocalName == "Arguments")?.Value ?? "") is not { } args) { return null; }
+        if (args.Count < 3 || args[1] != "--" || !ScriptName.IsMatch(args[0]) || args[0] is "." or ".." || !Pinnable(args[2])) { return null; }
+        var child = args[2];
+        if (!Interpreters.Contains(child[(child.LastIndexOfAny(['\\', '/']) + 1)..])) { return args.Count == 3 ? [launcher, child] : null; }
+        bool noProfile = false, nonInteractive = false;
+        for (var i = 3; i < args.Count; i++)
+        {
+            if (args[i].Length < 2 || args[i][0] is not ('-' or '/')) { return null; }
+            var name = args[i][1..].ToLowerInvariant();
+            if (name.Length <= 4 && "file".StartsWith(name, StringComparison.Ordinal))
+            {
+                return noProfile && nonInteractive && i + 1 < args.Count && Pinnable(args[i + 1]) ? [launcher, child, args[i + 1]] : null;
+            }
+            if (name == "noprofile") { noProfile = true; }
+            else if (name == "noninteractive") { nonInteractive = true; }
+            else if (ValuedSwitches.Contains(name)) { i++; }
+            else if (!PlainSwitches.Contains(name)) { return null; }
+        }
+        return null;
+    }
+
+    static readonly System.Text.RegularExpressions.Regex ScriptName = new(@"^[A-Za-z0-9._-]{1,64}\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
     static readonly HashSet<string> Interpreters = new(["pwsh.exe", "powershell.exe"], StringComparer.OrdinalIgnoreCase);
     static readonly HashSet<string> PlainSwitches = ["noprofile", "nologo", "noninteractive", "mta", "sta"];
     static readonly HashSet<string> ValuedSwitches = ["executionpolicy", "windowstyle"];
@@ -76,18 +116,36 @@ internal static class ScriptTaskXml
         && path[2] is '\\' or '/' && path.IndexOfAny(['%', '$', '*', '?', '<', '>', '|', '"'], 2) < 0 && !path.Any(char.IsControl) && path.IndexOf(':', 2) < 0
         && !path[3..].Split('\\', '/').Any(s => s is "." or "..");
 
-    static List<string> Tokens(string line)
+    // The argv Windows' CommandLineToArgvW (which pwsh uses) would hand the program, or null when this reading could differ from it. A backslash-quote is a literal
+    // quote there but a toggle here, so it is refused; a quote may only wrap a WHOLE token (opening at its start, closing at its end), and anything else is refused, so
+    // what the reader pinned is exactly what the program runs (#4524).
+    // CommandLineToArgvW separates arguments on a space or a tab and NOTHING else (not NBSP, a newline, U+0085, U+2003, U+2028, U+3000): the reader must split the same way.
+    static bool IsSeparator(char c) => c is ' ' or '\t';
+
+    static List<string>? Tokens(string line)
     {
+        if (line.Contains("\\\"", StringComparison.Ordinal)) { return null; }
         var tokens = new List<string>();
-        var current = new StringBuilder();
-        var quoted = false;
-        foreach (var c in line)
+        var i = 0;
+        while (i < line.Length)
         {
-            if (c == '"') { quoted = !quoted; }
-            else if (char.IsWhiteSpace(c) && !quoted) { if (current.Length > 0) { tokens.Add(current.ToString()); current.Clear(); } }
-            else { current.Append(c); }
+            if (IsSeparator(line[i])) { i++; continue; }
+            if (line[i] == '"')
+            {
+                var close = line.IndexOf('"', i + 1);
+                if (close < 0 || (close + 1 < line.Length && !IsSeparator(line[close + 1]))) { return null; }
+                tokens.Add(line[(i + 1)..close]);
+                i = close + 1;
+                continue;
+            }
+            var start = i;
+            while (i < line.Length && !IsSeparator(line[i]))
+            {
+                if (line[i] == '"') { return null; }
+                i++;
+            }
+            tokens.Add(line[start..i]);
         }
-        if (current.Length > 0) { tokens.Add(current.ToString()); }
         return tokens;
     }
 }
@@ -101,6 +159,8 @@ public sealed class WindowsScriptTaskReader : IScriptTaskReader
     public string? Definition(string task) => Task(task, t => Get(t, "Xml") as string) is { } xml ? ScriptTaskXml.Definition(xml) : null;
 
     public IReadOnlyList<string>? ActionFiles(string task) => Task(task, t => Get(t, "Xml") as string) is { } xml ? ScriptTaskXml.ActionFiles(xml) : null;
+
+    public bool LoggedOnOnly(string task) => Task(task, t => Get(t, "Xml") as string) is { } xml && ScriptTaskXml.LoggedOnOnly(xml);
 
     // Each running instance's engine and when that process started (UTC); an engine whose start cannot be read is left out.
     public IReadOnlyList<ScriptTaskEngine> RunningEngines(string task)
