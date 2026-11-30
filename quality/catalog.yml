@@ -407,13 +407,13 @@ suites:
     kind: static
     ring: 1
     select: affected
-    # A changed plan or test selects product (quality/** and the tool already select the whole ring). Not "always": docs-only pull requests would build the whole solution for it.
-    triggers: [quality/test-shards.json, tests/**]
+    # A changed plan, test source or test project selects product (quality/** and the tool already select the whole ring). Not "always": docs-only pull requests would build it all.
+    triggers: [quality/test-shards.json, tests/**/*.cs, tests/**/*.csproj]
     security_sensitive: true  # a CI gate (AGENTS.md rule 5): it decides whether a test can be silently dropped from the shards
     # S4 (#4104): a metadata-only, fail-closed check in product's unprivileged Linux leg that each test method runs in exactly one shard (quality/README.md, CI speed).
     platforms: [linux-x64]
     runner: hosted
-    command: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll shard-verify --plan quality/test-shards.json --dll <each tests/*/bin/Release/net10.0/*.Tests.dll>
+    command: see ci.yml "Verify the test shard plan" (shard-verify over every built tests/*/bin/Release/net10.0/*.Tests.dll)
     where: ci.yml product
     status: exists
 

@@ -2,7 +2,7 @@ using System.Diagnostics;
 using AgentBridge.Quality;
 using Xunit;
 
-// S4 (#4104): the verify-only CI gate. A new look-alike of a listed class must FAIL the PR that adds it. The unit is the TEST METHOD as VSTest names it, read from metadata only.
+// S4 (#4104): the verify-only CI gate. A name holding two shards' terms must FAIL the PR that adds it. The unit is the TEST METHOD as VSTest names it, read from metadata only.
 public sealed class ShardVerifyTests
 {
     static readonly string Dll = typeof(ShardVerifyTests).Assembly.Location;
@@ -20,6 +20,7 @@ public sealed class ShardVerifyTests
             "OuterLookTests.Outer", "OuterLookTests+InnerLookTests.Nested",
             "DerivedLookTests.Own", "DerivedLookTests.FromBase", "DerivedLookTests.Generic",   // inherited methods run under the concrete class
             "CustomFactLookTests.Custom",                                                      // a subclass of FactAttribute, by its base chain
+            "GateLeftLookTests.GateRightLookTests.StaticInStaticClass", "HiddenFactLookTests.StaticFact", "HiddenFactLookTests.PrivateFact",
         ];
         Assert.All(expected, name => Assert.Contains(name, found));
         Assert.DoesNotContain(found, n => n.Contains("AbstractNeverRunLookTests", StringComparison.Ordinal));   // abstract, never derived
@@ -103,6 +104,23 @@ public sealed class ShardVerifyTests
 
         // "Ns.TURNTESTS.GrowthTests.A" holds "GrowthTests." as written and "TurnTests." only when case is ignored, as VSTest ignores it.
         Assert.Single(ShardVerify.Check(plan, "P", ["Ns.TURNTESTS.GrowthTests.A"]));
+        Assert.Empty(ShardVerify.Check(plan, "P", ["TURNTESTS.A"]));   // the remainder ignores case too, or this would run there as well as in shard 1
+    }
+
+    [Fact]
+    public void A_static_test_in_two_shards_fails_the_command_and_every_assembly_given_is_judged()
+    {
+        var plan = Path.Combine(Path.GetTempPath(), $"verify-{Guid.NewGuid():N}.json");
+        var project = Path.GetFileNameWithoutExtension(Dll);
+        File.WriteAllText(plan, $$"""{ "shards": 3, "projects": { "{{project}}": { "1": ["GateLeftLookTests"], "2": ["GateRightLookTests"] } } }""");
+        try
+        {
+            var output = new StringWriter();
+            Assert.Equal(1, Program.Run(["shard-verify", "--plan", plan, "--dll", Dll, "--dll", Dll], output));
+            // Twice, once for each assembly given: neither the first --dll nor the first assembly's violations are all that count.
+            Assert.Equal(2, output.ToString().Split('\n').Count(l => l.Contains("GateRightLookTests.StaticInStaticClass would run in shards [1, 2]", StringComparison.Ordinal)));
+        }
+        finally { File.Delete(plan); }
     }
 
     // Fail closed: a gate that passes because it saw nothing is worse than none.

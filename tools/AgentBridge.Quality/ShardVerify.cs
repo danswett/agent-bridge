@@ -5,8 +5,9 @@ namespace AgentBridge.Quality;
 /// <summary>
 /// The verify-only CI gate for the test shards (S4, #4104). It runs in the unprivileged build job (no secrets, no write token), after the build: for every built test assembly it
 /// reads the test METHODS from metadata (<see cref="TestMethodScanner"/>) and asks the plan (<see cref="ShardPlanFile.RunningShards"/>, VSTest's own containment rule, case ignored)
-/// which shards would run each. Exactly one, or the pull request fails, naming the method: a new look-alike of a listed class (<c>XAnswerFlowTests</c> beside <c>AgentAnswerFlowTests</c>)
-/// that would run twice, or a method no shard runs. Fail closed: an unreadable plan, a missing or unloadable assembly, one with no tests, or no assemblies at all, is a failure.
+/// which shards would run each. Exactly one, or the pull request fails, naming the method: a name holding the terms of two shards (it would run twice), or a method no shard runs.
+/// A look-alike of one listed class (<c>XAnswerFlowTests</c> beside a listed <c>AnswerFlowTests</c>) runs once, with it, and passes. Fail closed: an unreadable plan, a missing or
+/// unloadable assembly, one with no tests, or no assemblies at all, is a failure.
 /// </summary>
 internal static class ShardVerify
 {
