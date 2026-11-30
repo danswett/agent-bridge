@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using JobsRead = System.Threading.Tasks.Task<(System.Collections.Generic.List<System.Text.Json.JsonElement> Jobs, bool Unreadable)>;
 
 namespace AgentBridge.Quality;
 
@@ -215,6 +216,29 @@ static class MergeRuleCommand
         public int? GraphQLRemaining { get; private set; }
         public int RestCalls { get; private set; }
         public System.Collections.Concurrent.ConcurrentDictionary<string, (List<string> Files, bool Complete)> FilesBySha { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Main's job lists of COMPLETED runs, one read per run for the whole evaluation (#4604): each reliance hop walks main's history again from
+        /// its newest run, and must not read a finished run's jobs again. A run still going is never kept (its jobs change), nor is a read that
+        /// failed or found the run unreadable (RunJobsTask drops it), so the next walk reads it again. The task is lazy: it starts once, whoever asks first.
+        /// </summary>
+        public System.Collections.Concurrent.ConcurrentDictionary<long, Lazy<JobsRead>> RunJobs { get; } = new();
+
+        readonly System.Collections.Concurrent.ConcurrentDictionary<string, JsonElement> restBodies = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// A REST read of main's CI whose answer the evaluation may reuse (a page of runs, a parent's runs, a plan job's annotations): kept, and
+        /// served from memory, only once <paramref name="settled"/> says the answer can no longer change (the runs in it are all completed). A read
+        /// that failed is not kept. The body is a copy that outlives the response.
+        /// </summary>
+        public JsonElement RestOnce(string path, Func<JsonElement, bool> settled)
+        {
+            if (restBodies.TryGetValue(path, out var known)) { return known; }
+            using var doc = Rest(path);
+            var body = doc.RootElement.Clone();
+            if (settled(body)) { restBodies[path] = body; }
+            return body;
+        }
 
         /// <summary>Main's CI, read once at the start of the run (ReadMain), so every verdict in it sees the same main.</summary>
         public MainFact Main { get; set; } = new("error", "main's CI wasn't read");
@@ -534,16 +558,67 @@ static class MergeRuleCommand
         try
         {
             var skipped = new List<long>();
+            string? relied = null;
             using var evidence = CompletedMain(session, skipped).GetEnumerator();
             var found = false;
+            var waiting = new List<string>();
             while (!found && evidence.MoveNext())
-                found = evidence.Current.Usable;
+            {
+                if (!evidence.Current.Usable) { continue; }
+                // A run that relied on a parent still running is not green yet: the judge reads on to an older run, as for a run still going.
+                var (state, why) = CheckReliance(session, evidence.Current.Run, evidence.Current.Jobs);
+                if (state == Reliance.Pending)
+                {
+                    // Only a run that is green by its own jobs is passed over: a red one holds main red whatever its parent turns out to be.
+                    var runId = evidence.Current.Run.GetProperty("id").GetInt64();
+                    var own = JudgeRun(session, runId, out log);
+                    if (own.State != "success") { return own; }
+                    waiting.Add($"run {runId} {why}");
+                    continue;
+                }
+                found = true;
+                relied = state == Reliance.Red ? why : null;
+            }
             if (!found)
             {
                 log = $"Main: no completed product evidence in {config.MainGreen.Workflow}'s push history.";
                 return new("failure", $"no completed CI product evidence on {config.Base}: waiting for one"
                     + (skipped.Count == 0 ? "" : $" (skipped unreadable run {string.Join(", ", skipped)})"));
             }
+            if (relied is not null)
+            {
+                // The run passed, but what it relied on to test only its own change did not: its pass doesn't stand for that change.
+                var reliedRun = evidence.Current.Run;
+                log = $"Main: {config.MainGreen.Workflow} run {reliedRun.GetProperty("id").GetInt64()}: {relied}.";
+                return new("failure", MergeRule.Printable($"{config.Base} is red (CI {MergeRule.Short(reliedRun.GetProperty("head_sha").GetString() ?? "")}): {relied}"));
+            }
+            var fact = Judge(session, evidence, skipped, out log);
+            if (waiting.Count > 0) { log += $"\nMain: passed over for an older run, waiting on a relied-on parent: {string.Join("; ", waiting)}."; }
+            return fact;
+        }
+        catch (Exception e) when (IsReadFailure(e))
+        {
+            log = $"Main: couldn't read {config.MainGreen.Workflow}'s runs on {config.Base}: {e.Message}";
+            return new MainFact("error", MergeRule.Printable($"couldn't read {config.Base}'s CI: {e.Message}"));
+        }
+    }
+
+    // One main run judged by its own jobs, as main itself is: a fresh walk of main's history to it, so the caller's own walk keeps its place.
+    static MainFact JudgeRun(Session session, long id, out string log)
+    {
+        using var history = CompletedMain(session).GetEnumerator();
+        while (history.MoveNext())
+            if (history.Current.Run.GetProperty("id").GetInt64() == id)
+                return history.Current.Usable ? Judge(session, history, [], out log) : throw new InvalidOperationException($"run {id} is not usable evidence");
+        throw new InvalidOperationException($"run {id} is not in main's recent runs");
+    }
+
+    // The verdict on the run the enumerator stands at: its named jobs, the older runs for a job with no real result, its alerts. It reads what
+    // ReadMain reads, so a relied-on parent is judged by the same rule as main itself. (Its body keeps the indent it had inside ReadMain's try.)
+    static MainFact Judge(Session session, IEnumerator<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> evidence, List<long> skipped, out string log)
+    {
+        var config = session.Config;
+        {
             var (run, latest, all, _) = evidence.Current;
             var sha = run.GetProperty("head_sha").GetString();
             if (!IsCommitSha(sha))
@@ -672,11 +747,81 @@ static class MergeRuleCommand
             // First, ahead of any infra alert: the description shows the first alert and counts the rest, and cuts at 140 characters.
             return fact with { Alerts = skipped.Count == 0 ? alerts : [$"skipped unreadable run {string.Join(", ", skipped)}", .. alerts] };
         }
-        catch (Exception e) when (IsReadFailure(e))
+    }
+
+    /// <summary>A relied-on parent still running after this long is a zombie: it counts as failed, never as passed and never as skipped.</summary>
+    internal static readonly TimeSpan ReliedParentCap = TimeSpan.FromHours(2);
+
+    const int MaxRelianceDepth = 20;
+
+    enum Reliance { Covered, Pending, Red }
+
+    static readonly Regex PlanBase = new(@"^base=[0-9a-f]{40} relied-parent=(?<parent>none|[0-9a-f]{40})$", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
+    // The parent run a main run relied on (item A, #2454): its plan job's "plan-base" notice annotation. Null when it relied on none, or recorded
+    // nothing and is older than main_green.reliance_record_from (from before the record). From then on a missing record is an error: its
+    // annotation may not have landed, and "relied on nothing" would fail open. A record not in the shape, or a second one, is an error too.
+    static string? ReliedParent(Session session, JsonElement run, Dictionary<string, JsonElement> jobs)
+    {
+        if (!jobs.TryGetValue("plan", out var plan)) { return null; }
+        // A plan job that has finished has written its annotations for good.
+        var notes = session.RestOnce($"repos/{session.Slug}/check-runs/{plan.GetProperty("id").GetInt64()}/annotations?per_page=100", _ => plan.GetProperty("status").GetString() == "completed");
+        var records = notes.EnumerateArray().Where(n => n.TryGetProperty("title", out var title) && title.GetString() == "plan-base").ToList();
+        if (records.Count > 1) { throw new InvalidOperationException($"{records.Count} plan-base records on one run"); }
+        if (records.Count == 0)
         {
-            log = $"Main: couldn't read {config.MainGreen.Workflow}'s runs on {config.Base}: {e.Message}";
-            return new MainFact("error", MergeRule.Printable($"couldn't read {config.Base}'s CI: {e.Message}"));
+            var from = session.Config.MainGreen.RelianceRecordFrom;
+            var older = from is not null && run.TryGetProperty("created_at", out var created) && created.ValueKind == JsonValueKind.String
+                && DateTimeOffset.TryParse(created.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at)
+                && at < DateTimeOffset.Parse(from, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
+            return from is null || older ? null : throw new InvalidOperationException($"run {run.GetProperty("id").GetInt64()} has no plan-base record, and main records one from {from}");
         }
+        var text = records[0].TryGetProperty("message", out var message) ? message.GetString() ?? "" : "";
+        var match = PlanBase.Match(text);
+        // The raw text reaches the log: control characters escaped and the length capped, so it can't add a workflow command or fill a line.
+        if (!match.Success) { throw new InvalidOperationException($"unreadable plan-base record '{MergeRule.Printable(text.Length > 80 ? text[..80] + "…" : text)}'"); }
+        return match.Groups["parent"].Value == "none" ? null : match.Groups["parent"].Value;
+    }
+
+    /// <summary>
+    /// A run counts green only if every in-flight parent it relied on, back to a run that relied on none, is green by the same rule: a parent that
+    /// failed, was cancelled or ran past the cap keeps main red even though the child passed, until a later run whose base covers that change passes.
+    /// A parent still running within the cap is no verdict yet (the run is passed over).
+    /// </summary>
+    static (Reliance State, string Why) CheckReliance(Session session, JsonElement run, Dictionary<string, JsonElement> jobs)
+    {
+        var config = session.Config;
+        var parent = ReliedParent(session, run, jobs);
+        for (var depth = 0; parent is not null; depth++)
+        {
+            var name = $"relied on parent {MergeRule.Short(parent)}";
+            if (depth >= MaxRelianceDepth) { return (Reliance.Red, $"{name}: its chain of reliance is deeper than {MaxRelianceDepth}"); }
+            var listed = session.RestOnce($"repos/{session.Slug}/actions/workflows/{Uri.EscapeDataString(config.MainGreen.Workflow)}/runs?branch={Uri.EscapeDataString(config.Base)}&event=push&head_sha={parent}", RunsCompleted);
+            var runs = listed.GetProperty("workflow_runs").EnumerateArray().OrderByDescending(r => r.GetProperty("id").GetInt64()).ToList();
+            if (runs.Count == 0) { return (Reliance.Red, $"{name}, which has no CI run"); }
+            var parentRun = runs[0];
+            var id = parentRun.GetProperty("id").GetInt64();
+            name += $" (run {id})";
+            if (parentRun.GetProperty("status").GetString() != "completed")
+            {
+                var started = parentRun.TryGetProperty("created_at", out var created) && created.ValueKind == JsonValueKind.String
+                    && DateTimeOffset.TryParse(created.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? at : (DateTimeOffset?)null;
+                return started is { } s && session.Now() - s <= ReliedParentCap
+                    ? (Reliance.Pending, $"{name} is still running")
+                    : (Reliance.Red, $"{name} is still running after 2 hours: treated as failed");
+            }
+            if (parentRun.GetProperty("conclusion").GetString() == "cancelled") { return (Reliance.Red, $"{name} was cancelled: its change is not covered"); }
+            // Judged by the rule main itself is, so that "green" means the same for it.
+            using var history = CompletedMain(session).GetEnumerator();
+            var found = false;
+            while (!found && history.MoveNext())
+                found = history.Current.Run.GetProperty("id").GetInt64() == id;
+            if (!found) { return (Reliance.Red, $"{name} is not in main's recent runs"); }
+            var parentJobs = history.Current.Jobs;
+            if (!history.Current.Usable || Judge(session, history, [], out _).State != "success") { return (Reliance.Red, $"{name} is not green"); }
+            parent = ReliedParent(session, parentRun, parentJobs);
+        }
+        return (Reliance.Covered, "");
     }
 
     /// <summary>
@@ -687,7 +832,7 @@ static class MergeRuleCommand
 
     /// <summary>
     /// A run old enough to skip is read once more after this pause before it is: one transient 404 or 5xx must not skip a main run (they take
-    /// 26 to 35 minutes, so most are older than the grace). There is no memory between evaluations: a run unreadable on both reads of one evaluation is skipped.
+    /// 26 to 35 minutes, so most are older than the grace). There is no memory between walks of main's history, or between evaluations: a run unreadable on both reads of one walk is skipped by that walk, and the next walk reads it again.
     /// </summary>
     internal static TimeSpan UnreadableRetryAfter { get; set; } = TimeSpan.FromSeconds(3);
 
@@ -733,6 +878,29 @@ static class MergeRuleCommand
         }
     }
 
+    // Whether every run in a list answer has completed: only then can the answer no longer change, and the evaluation may keep it (Session.RestOnce).
+    static bool RunsCompleted(JsonElement body) =>
+        body.TryGetProperty("workflow_runs", out var runs) && runs.ValueKind == JsonValueKind.Array && runs.GetArrayLength() > 0
+        && runs.EnumerateArray().All(r => r.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String && status.GetString() == "completed");
+
+    // One run's job list, read on a thread of its own: the read blocks on a gh process, and on a busy or small pool it would queue behind other
+    // work and the reads would not overlap after all. A COMPLETED run's task is shared by every walk of the evaluation (#4604), started once; a run
+    // still going is read afresh each time (its jobs change), and so is one whose last read failed or found it unreadable.
+    static JobsRead RunJobsTask(Session session, JsonElement run)
+    {
+        JobsRead Start() => Task.Factory.StartNew(() => ReadRunJobs(session, run), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        if (!run.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String || status.GetString() != "completed") { return Start(); }
+        var id = run.GetProperty("id").GetInt64();
+        var kept = session.RunJobs.GetOrAdd(id, _ => new Lazy<JobsRead>(Start));
+        var task = kept.Value;
+        if (task.IsCompleted && (!task.IsCompletedSuccessfully || task.Result.Unreadable))
+        {
+            session.RunJobs.TryRemove(new KeyValuePair<long, Lazy<JobsRead>>(id, kept));
+            return session.RunJobs.GetOrAdd(id, _ => new Lazy<JobsRead>(Start)).Value;
+        }
+        return task;
+    }
+
     // The runs read ahead (CompletedMainCore) are all finished when this ends, whether the walk reached
     // them or found its answer first: nothing is read, counted or recorded once a caller has its verdict,
     // so what it then enumerates (the reads it made, the points it spent) is not written under it. A read
@@ -758,23 +926,20 @@ static class MergeRuleCommand
         var seen = 0;
         for (var page = 1; ; page++)
         {
-            using var doc = session.Rest($"repos/{session.Slug}/actions/workflows/{Uri.EscapeDataString(config.MainGreen.Workflow)}/runs?branch={Uri.EscapeDataString(config.Base)}&event=push&per_page=20&page={page}");
-            var runs = doc.RootElement.GetProperty("workflow_runs");
+            var doc = session.RestOnce($"repos/{session.Slug}/actions/workflows/{Uri.EscapeDataString(config.MainGreen.Workflow)}/runs?branch={Uri.EscapeDataString(config.Base)}&event=push&per_page=20&page={page}", RunsCompleted);
+            var runs = doc.GetProperty("workflow_runs");
             // The newest run is read alone: it usually answers, and a read is a quota point. Once a run has
             // not, the runs below it are read together, a few at a time, and each answer is used in order,
             // so the answer is the one reading them one after another gave. A failed read of a run not yet
             // reached is raised when that run is, not before.
             var ordered = runs.EnumerateArray().OrderByDescending(r => r.GetProperty("id").GetInt64()).Select(r => r.Clone()).ToList();
-            var ahead = new Task<(List<JsonElement> Jobs, bool Unreadable)>?[ordered.Count];
+            var ahead = new JobsRead?[ordered.Count];
             for (var at = 0; at < ordered.Count; at++)
             {
                 if (ahead[at] is null)
                     for (var next = at; next < Math.Min(ordered.Count, at + (at == 0 ? 1 : RunsAtOnce)); next++)
                     {
-                        var readRun = ordered[next];
-                        // A thread of its own: the read blocks on a gh process, and on a busy or small pool it would
-                        // queue behind other work and the reads would not overlap after all.
-                        started.Add(ahead[next] = Task.Factory.StartNew(() => ReadRunJobs(session, readRun), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default));
+                        started.Add(ahead[next] = RunJobsTask(session, ordered[next]));
                     }
                 var run = ordered[at];
                 var id = run.GetProperty("id").GetInt64();
@@ -821,7 +986,7 @@ static class MergeRuleCommand
                 yield return (run.Clone(), latest, jobs, usable);
             }
             seen += runs.GetArrayLength();
-            if (seen >= doc.RootElement.GetProperty("total_count").GetInt32())
+            if (seen >= doc.GetProperty("total_count").GetInt32())
                 yield break;
             if (runs.GetArrayLength() == 0 || page >= 5)
                 throw new InvalidOperationException("CI run history is incomplete (100-run window)");
