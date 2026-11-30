@@ -12,10 +12,34 @@ public sealed class ConfigOddInputTests
     [InlineData("workspaces")]
     public void An_exclude_list_longer_than_64_names_keeps_every_name(string list)
     {
-        var names = Enumerable.Range(1, 130).Select(i => $"name-{i}").ToArray();
+        // The sessions list takes session ids only.
+        var names = Enumerable.Range(1, 130).Select(i => list == "sessions" ? $"00000000-0000-0000-0000-{i:d12}" : $"name-{i}").ToArray();
         var s = Parse("{\"agents\":{\"inbound\":{\"exclude\":{\"" + list + "\":[\"" + string.Join("\",\"", names) + "\"]}}}}");
         Assert.Equal(names, list == "sessions" ? s.Agents.ExcludedSessions : s.Agents.ExcludedWorkspaces);
         Assert.Empty(s.AgentsProblems);
+    }
+
+    [Theory]
+    [InlineData("""["SG Lead"]""")]
+    [InlineData("""["11111111-2222-3333-4444-555555555555","SG Lead"]""")]
+    [InlineData("""["agent_bridge_1111111122223333"]""")]
+    [InlineData("""["1111111122223333"]""")]
+    [InlineData("""["11111111222233334444555555555555"]""")]
+    [InlineData("""["{11111111-2222-3333-4444-555555555555}"]""")]
+    [InlineData("""["AAAAAAAA-2222-3333-4444-555555555555"]""")]
+    [InlineData("""[" 11111111-2222-3333-4444-555555555555"]""")]
+    [InlineData("""["11111111-2222-3333-4444-555555555555",7]""")]
+    [InlineData("""[""]""")]
+    [InlineData("\"11111111-2222-3333-4444-555555555555\"")]
+    [InlineData("null")]
+    public void An_exclude_sessions_entry_that_is_not_a_session_id_denies_the_whole_policy(string sessions)
+    {
+        var s = Parse("{\"agents\":{\"enabled\":true,\"inbound\":{\"exclude\":{\"sessions\":" + sessions + "}}}}");
+        Assert.Equal(AgentPolicy.Off, s.Agents);
+        Assert.Contains(s.AgentsProblems, p => p.StartsWith("agents.inbound.exclude.sessions holds session ids only", StringComparison.Ordinal));
+        Assert.Contains(s.AgentsProblems, p => p.Contains("is denied until it is fixed"));
+        // The entry is not repeated into the log: it may be anything.
+        Assert.DoesNotContain(s.AgentsProblems, p => p.Contains("SG Lead") || p.Contains("5555"));
     }
 
     [Theory]

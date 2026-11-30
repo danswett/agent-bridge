@@ -65,7 +65,7 @@ public static class GrantCommands
                     Common(agents.Select(a => a.Efforts)), Common(agents.Select(a => a.Contexts)),
                     inbound.AllowAllLaunch ? ["ask", "allowAll"] : ["ask"]);
                 var limits = settings.Agents.Limits.Launch;
-                if (candidate.Subjects.Any(s => settings.Agents.ExcludedSessions.Contains(s.Session)))
+                if (candidate.Subjects.Any(s => settings.Agents.Excludes(s.Session)))
                 { error.WriteLine("refused: excluded subject"); return 4; }
                 policy = new(identity.Account.AccountId, new(device, profile), candidate.Subjects[0], scope,
                     new(Math.Min(limits.LaunchesPerOriginPerHour, limits.LaunchesPerMachinePerHour), 5000, limits.LiveAgentLaunched),
