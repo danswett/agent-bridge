@@ -5,26 +5,26 @@ launch) are not: the end conditions below are their design, and nothing in this 
 
 ## The invariant
 
-A role may only ever refuse, never allow: a same-user-writable field must be able to block and never to unlock. An end is allowed only when the id matches the roster row, the machine is verified or named by the person, the session is idle, there is no hold, the role is not a refused role, AND the caller is a person or the lead that launched that child per the audit, or the person lists the id explicitly.
+A role may only ever refuse, never allow: a same-user-writable field must be able to block and never to unlock. An end is allowed only when the id matches the roster row, the machine is verified or named by the person, the session is idle, there is no hold, the role is not a refused role, AND the caller condition holds: the caller is a person or the lead that launched that child per the audit, or the person lists the id explicitly, a listing that satisfies the caller condition only and overrides no other.
 
 A forgeable (same-user-writable) field can only BLOCK, never UNLOCK.
 
-For S1, the refused roles are `lead` (a coordinator, lead, Chief or SRE session) and unknown (absent); it also refuses the
-caller's own session. `one-shot` only fails to be a refused role: every other condition above still applies.
+For S1, the refused roles are `lead` and unknown (absent); it also refuses the caller's own session. `lead` is a person's
+`coordinatorRole` only: a coordinator successor an agent launches can read `one-shot`, so S1 must not take a role that is
+not `lead` to mean the session is not a coordinator. `one-shot` only fails to be a refused role: every other condition
+above still applies.
 
 ## Why not the name
 
-SRE observed (Nov 29, 2026 PT) one session listed under its worktree folder's name and later under the plain parent folder's:
-session names follow the working folder and change. So "a name is not merely self-set and forgeable, it is not even STABLE
-over the life of a session: identity evidence that mutates cannot gate a destructive action." That is the argument for
-resolving a session id against the roster, and for a role recorded by the host rather than claimed by the session. A folder
-label that carries an id is still evidence, but a label alone is not proof.
+Acceptance criterion (#4745): no decision depends on a name. Every end, send, resume or launch decision must be by full
+session id or node id and by role and roster state read from the host, never by a name, a label, a folder or a regex over
+them; a name is a label for humans only.
 
 ## Name strings and fail-open
 
 Further instances of guards that read a session name, or treat absent input as permission, are tracked privately
 (slipgates-fleet #1462; #4760 points to the private tracker). S1 and S3 must refuse on absent, null, empty or unreadable
-input; treating any of them as permission is a P1.
+input; treating any of them as permission is a P1. A roster reader cannot see a discovery hold for up to 60 s.
 
 ## What S2 does
 

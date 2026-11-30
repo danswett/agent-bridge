@@ -83,6 +83,21 @@ public sealed partial class LaunchFlowTests
     }
 
     [Fact]
+    public void The_host_wires_in_the_session_role_and_sends_it_only_to_a_relay_that_takes_it()
+    {
+        var program = RepositoryText("src", "AgentBridge.Host", "Program.cs");
+        Assert.Contains("sessionRole: launcher.SessionRoleOf", program);
+        Assert.Contains("relaySupportsSessionRole: relay.Capabilities.Contains(SessionRoles.RelayCapability)", program);
+    }
+
+    [Fact]
+    public void The_design_binds_a_listed_id_to_the_caller_condition_only() =>
+        Assert.Contains("or the person lists the id explicitly, a listing that satisfies the caller condition only and overrides no other.",
+            RepositoryText("docs", "design", "session-role.md"));
+
+    static string RepositoryText(params string[] path) => File.ReadAllText(Path.Combine([AgentPipeLaunchTests.RepositoryRoot(), .. path]));
+
+    [Fact]
     public void A_session_role_is_unknown_once_the_launch_record_can_no_longer_be_saved()
     {
         var file = Path.Combine(f.Root, "roles", "launch-provenance.json");
