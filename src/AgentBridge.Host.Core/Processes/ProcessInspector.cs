@@ -352,6 +352,8 @@ public sealed partial class SystemProcessInspector : IProcessInspector
         // node-id sends while it ran. Exempt only on proof: its own image and shape, and a listed
         // Claude above it, command line read and no search itself, that started no later (one that
         // started later only has the parent's pid). Anything unknown holds as before.
+        // This is NOT a rule that Claude-shaped processes are fine: it loosens a safety hold for this
+        // one shape, and any proposal to widen it goes to the Chief first.
         var searches = new HashSet<int>();
         foreach (var child in kept.Where(p => agent == AgentKind.Claude && p.Candidate == name && CommandLine.IsClaudeSearchHelper(p.CommandLine)))
         {
