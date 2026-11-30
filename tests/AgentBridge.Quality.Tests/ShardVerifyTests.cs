@@ -2,8 +2,7 @@ using System.Diagnostics;
 using AgentBridge.Quality;
 using Xunit;
 
-// S4 (#4104): the verify-only CI gate. A new class that is a look-alike of a listed one (AnswerFlowTests inside AgentAnswerFlowTests) must FAIL the pull request that adds it, not
-// be found later. The unit is the TEST METHOD, as VSTest names it ("Ns.Outer+Inner.Method"), read from the built assembly's metadata only (no type loading, no test code run).
+// S4 (#4104): the verify-only CI gate. A new look-alike of a listed class must FAIL the PR that adds it. The unit is the TEST METHOD as VSTest names it, read from metadata only.
 public sealed class ShardVerifyTests
 {
     static readonly string Dll = typeof(ShardVerifyTests).Assembly.Location;

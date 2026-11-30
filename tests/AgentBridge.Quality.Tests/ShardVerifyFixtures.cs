@@ -1,8 +1,7 @@
 using Xunit;
 
-// Fixtures for the shard verifier (S4, #4104): the shapes of test class that make a containment filter ("FullyQualifiedName~Term.") match more than its own class. They live in this
-// assembly so ShardVerifyTests can compare the verifier's matcher with a real `dotnet test --list-tests --filter` on them. The names are global-namespace on purpose: that is the
-// repo's common case, and the one where a term is inside another class's name.
+// Fixtures for the shard verifier (S4, #4104): test class shapes that make "FullyQualifiedName~Term." match more than its own class, here so ShardVerifyTests can compare its matcher
+// with a real `dotnet test --list-tests --filter`. Global namespace on purpose: the repo's common case, and the one where a term is inside another class's name.
 public sealed class AnswerFlowTests
 {
     [Fact]
@@ -55,9 +54,7 @@ public abstract class AbstractNeverRunLookTests
 }
 
 // A custom Fact attribute: the one thing a scan for [Fact] and [Theory] by name misses (73 of Host.Tests' 4860 tests, in the S4 spike).
-public sealed class CustomFactAttribute : FactAttribute
-{
-}
+public sealed class CustomFactAttribute : FactAttribute { }
 
 public sealed class CustomFactLookTests
 {
