@@ -34,7 +34,7 @@ permissions:
 # runs on Nov 22; quality/README.md, "CI: speed, runners and what gates main"). GitHub promises no
 # order between them, so nothing here relies on one: each run plans from the last commit main's CI
 # passed on and the latest published release, so untested and unpaid app changes reach a later run, merge-rule
-# ignores cancelled or unfinished product evidence (quality/README.md ง4.9), and publish's checks keep
+# ignores cancelled or unfinished product evidence (quality/README.md ยง4.9), and publish's checks keep
 # releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
 # its own too, its run id, never cancelled.
 concurrency:
@@ -60,7 +60,7 @@ env:
 
 jobs:
   plan:
-    # What this run tests (quality/README.md ง4): the selector reads quality/catalog.yml and the
+    # What this run tests (quality/README.md ยง4): the selector reads quality/catalog.yml and the
     # change, and each job below runs only when a suite it runs is selected. A ready pull request
     # is ring 1 over what merging it adds. A push to main is ring 1 too, over everything since the
     # last passed CI and latest published release's common ancestor, so replaced, failed or
@@ -138,7 +138,7 @@ jobs:
       # path that still starts with " or holds a control or undecodable character counts as one.
       # A pull request runs its own ci.yml, so it can edit this step too: a .github/ change stays
       # under the standing rule of an independent review and a check that ring 2 ran
-      # (quality/README.md ง4.7).
+      # (quality/README.md ยง4.7).
       - name: Whole ring, when the change touches what decides selection
         id: whole-ring
         shell: pwsh
@@ -259,7 +259,7 @@ jobs:
           BASE_KNOWN: ${{ steps.whole-ring.outputs.base-known }}
           # The jobs gated below; plan.ps1 gives each a true or false output. The catalog check
           # fails when this list, the jobs whose if: reads the plan, the plan's outputs and
-          # quality-gate's needs disagree (quality/README.md ง4.7).
+          # quality-gate's needs disagree (quality/README.md ยง4.7).
           JOBS: product ha-integration app app-installer light
         run: |
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
@@ -404,7 +404,7 @@ jobs:
       # dotnet-coverage follows every process the test hosts start (the host, hook and injector
       # run as real processes in several tests), which a per-project collector would miss, and
       # needs no package in the test projects. Coverage and the TRX timings are only reported
-      # (quality/README.md ง5): nothing here fails the run but the tests themselves. TEST_FILTER is
+      # (quality/README.md ยง5): nothing here fails the run but the tests themselves. TEST_FILTER is
       # ring 0's in-process filter on a draft (the fast ring), and empty otherwise: every test runs.
       - name: dotnet test, with coverage and per-test times
         if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
@@ -443,7 +443,7 @@ jobs:
       - name: Keep the coverage report and test results
         id: keep-results
         # GitHub-hosted runners only: these files can carry details of the machine they ran on, and this repository's
-        # artifacts are public (quality/README.md ง5). An unknown environment uploads nothing.
+        # artifacts are public (quality/README.md ยง5). An unknown environment uploads nothing.
         if: (success() || failure()) && runner.environment == 'github-hosted'
         # upload-artifact does not retry a network error (ECONNRESET) itself: one retry below, only if this upload failed.
         continue-on-error: true
@@ -546,7 +546,7 @@ jobs:
           for _ in $(seq 30); do curl -fsS http://127.0.0.1:8080/healthz && break; sleep 1; done
           curl -fsS http://127.0.0.1:8080/healthz | grep -q '"version":"ci"' || { docker logs relay; exit 1; }
           curl -fsS http://127.0.0.1:8080/readyz
-      # The relay image's scan (quality/README.md ง3.3, container-scan). Blocking on a high or
+      # The relay image's scan (quality/README.md ยง3.3, container-scan). Blocking on a high or
       # critical vulnerability that has a fix, in the base image's packages or the relay's NuGet
       # packages: a rebuild on the fixed base, or a package bump, clears it. One without a fix
       # cannot be cleared here, so it is only reported (code scanning, from main). The image had no
@@ -799,7 +799,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
-      # The package's SBOM (quality/README.md ง3.3, supply-chain): every NuGet package and project
+      # The package's SBOM (quality/README.md ยง3.3, supply-chain): every NuGet package and project
       # in the published folder, read from its .deps.json files, as CycloneDX. On every build, so a
       # pull request shows it still works; publish attests it against the packages it uploads.
       - name: Install Trivy
@@ -1243,7 +1243,7 @@ jobs:
 
   attest:
     # Build provenance and an SBOM attestation for each package publish uploaded (quality/README.md
-    # ง3.3, supply-chain), so anyone can check a download with
+    # ยง3.3, supply-chain), so anyone can check a download with
     # `gh attestation verify <file> -R danswett/agent-bridge` (docs/app-windows.md). The subjects
     # are the release's own assets, downloaded back, since publishing may rebuild a delta after
     # it was packed. Only when this run uploaded them: a re-run that finds its version
@@ -1582,7 +1582,7 @@ jobs:
           fi
 
   quality-gate:
-    # The one check that sums up this workflow (quality/README.md ง4.7), and the one to make
+    # The one check that sums up this workflow (quality/README.md ยง4.7), and the one to make
     # required. Every job the plan marked to run must have succeeded: when the whole ring runs,
     # that is every job here except unselected app and installer; otherwise, those the plan gave
     # true. A pull request skips post-merge jobs (PR_OFF below, quality/catalog.yml tiers, #3209), so they aren't
@@ -1610,7 +1610,7 @@ jobs:
       # still requires both architectures' package artifacts.
       app: ${{ steps.app.outputs.result }}
     steps:
-      # win-arm64 waiver, permanent (owner, Nov 22, #2454; was #2564; quality/README.md ง4.7): only app
+      # win-arm64 waiver, permanent (owner, Nov 22, #2454; was #2564; quality/README.md ยง4.7): only app
       # (win-arm64), app-installer (win-arm64) and product (windows-11-arm) failures count as success
       # below, on main and PRs, with no switch and no date. Raw jobs stay red; x64, every other failure
       # and any API error block. publish-gate needs both architectures' package artifacts.
