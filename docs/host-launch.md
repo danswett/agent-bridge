@@ -76,12 +76,16 @@ Resume (#4318, [agent-resume.md](design/agent-resume.md)): `fleet.resume {versio
 resumes a fleet worker in place for a coordinator, the same pipe guard as `fleet.end`. The caller's own recorded launch role
 must be listed in `agents.resume.roles` (the person sets it; empty = off); the session must be one the launch record shows
 a fleet launch, ended, and not the caller's own; it restarts with the settings the host recorded for it (none recorded
-refuses; a setting the machine no longer offers falls back to its default). The record holds no launch `role`, so a direct
-Copilot worker's `launch.workerMcp` narrowing is not applied again and it can get more MCP servers than before. The launch record keeps one fleet record per session: the resume's
+refuses; a setting the machine no longer offers falls back to its default). It can still be wider than the original: the
+recorded settings hold no launch `role`, so a direct Copilot worker's `launch.workerMcp` narrowing is not applied again; the
+machine's current `extraArgs` are passed (an `--add-dir` gets through, which a fleet-route launch does not allow); and the
+agent worktree check is not repeated. The host holds the recorded settings only while the session lives, for about a minute
+after it ends, and while a restore is owed. The launch record keeps one fleet record per session: the resume's
 replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
-`busy`; every request the handler takes is audited. Only the caller needs a recorded role: a session launched before roles
-were recorded cannot call `fleet.resume`, but can be resumed if it meets the conditions above. Today no session can call
-it: the host issues no session the `read+reply+launch` scope it requires.
+`busy`; the handler writes an audit row for each request it evaluates (none for a remembered repeat, or if the log cannot be
+written). Only the caller needs a recorded role. The other conditions on the session resumed are in
+[agent-resume.md](design/agent-resume.md). Today no session can call it: the host issues no session the
+`read+reply+launch` scope it requires.
 
 ## Answering `launch.options` without waiting for Agency (#1527)
 

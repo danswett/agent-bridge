@@ -88,8 +88,9 @@ the third-party connector API that Home Assistant is the first client of.
   explicitly `ask` (§5.2, §5.3). The owner's opt-ins (§5.7) add a per-message approval, a
   same-account setting the owner enables knowingly, a time-limited coordination group the owner
   approves with presence, and read-only cross-account access.
-* **G4. Owner control per machine.** Each machine's policy is set at that machine (the app's
-  Settings, or `agent-bridge-host config`, refused inside agent sessions, local-pipe.md:85-141).
+* **G4. Owner control per machine.** Each machine's policy is set at that machine, today by editing its
+  `config.json` (`agent-bridge-host config set` accepts no `agents.*` key; a control in the app's
+  Settings is proposed, not built).
 * **G5. Bounded automation.** Hop limits, conversation budgets and rate limits stop agent loops
   (A → B → A → …) and fan-out (an agent launching agents launching agents).
 * **G6. Federation-ready.** The envelope, policy and display carry an account from day one, so
@@ -727,10 +728,11 @@ non-disclosing first). Each refusal is audited with its reason:
 ### 5.1 The per-machine policy
 
 The policy lives in the machine's `config.json` under `agents`. Like `launch.remoteFolderTrust`,
-it is changed only at the machine: in the app's Settings, or with `agent-bridge-host config`,
-both refused inside agent sessions (local-pipe.md:85-141; v1-launch.md:212-215). A remote device
-can read it (so a client can say why something was refused) but never change it. An unreadable or
-malformed policy denies every agent command, inbound and outbound. A setting someone may have
+it is changed only at the machine, today by editing that file: `agent-bridge-host config set`
+accepts no `agents.*` key, and a control in the app's Settings is proposed, not built. A remote
+device never changes it. An unreadable or malformed policy refuses what reads the policy (agent
+grant and script fleet launches, `grants issue`, `fleet.end`, `fleet.resume`); `agent.send` and Home
+Assistant launches carry on ([host-config.md](../host-config.md)). A setting someone may have
 meant as off is never read as on (host-config.md:139-141).
 
 ```json
