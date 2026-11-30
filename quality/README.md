@@ -1003,6 +1003,17 @@ start within about a minute; a queue that grows is the signal to add runners or 
   (those machines also run fleet sessions: a runner uses its own account with none of theirs, and a job that needs a secret gets
   it from the workflow, as now). Tests that bind a fixed port, a named pipe or a machine-wide mutex name must take a
   per-job name: a clash there is a bug this move exposes, not one to retry.
+* **An ab-ci product test step takes a share of its machine, not all of it** (#4104). Several runners share one machine's
+  cores. On a self-hosted runner only, `Invoke-ProductTestRetry` (`quality/product-test-retry.ps1`) sets
+  `DOTNET_PROCESSOR_COUNT` and `dotnet test -m` to one number N, on the first attempt and the retry: at most N test
+  projects run side by side, and each .NET process they start sees N processors, so xunit's default thread count
+  follows. It is not a CPU quota: up to N projects of N threads each.
+  N is read from the machine: its physical cores divided by its runners, rounded down, never under 3 or over 4. The
+  runners are the numbered folders beside the job's own that hold `.ab-ci-ready` (the fleet's runner installer writes
+  it once a runner is verified). When the cores or the runners can't be read, N is 3. The floor is 3 because at 2 the
+  whole solution's test step comes too close to its 20 minute limit. Nothing has to be set on a machine;
+  `AB_TEST_THREADS` (1 to 999) overrides N, and any other value fails the step. Hosted runs are unchanged, and no other
+  step of the job is capped by this.
 * **NuGet on an ab-ci leg goes through the runner's mirror, and only nuget.org's signed bytes.** The ab-ci machines
   can't reach nuget.org. Each runner's `.env` names `AGENT_BRIDGE_NUGET_SOURCE=https://packagefeedproxy.microsoft.io/nuget/v3/index.json`
   (set, with the PATH the jobs need, by the owner's `setup/fix-abci-env.ps1`, #4104). On a self-hosted leg only,
