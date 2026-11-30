@@ -4,7 +4,7 @@ namespace AgentBridge.Host;
 
 // config.json's agents section (docs/host-config.md; design/agent-principals.md 5.1): what this
 // machine lets agents do, in both directions. It is changed only at the machine, so nothing here
-// is ever read from a wire request. Nothing consumes it yet (#720 slice 4 and the audit log do).
+// is ever read from a wire request. Not every key is read yet: docs/host-config.md says which.
 //
 // Fail closed: an absent section is Off (agents are off, every grant off, the design's default
 // limits). A section, or a nested object, that is not what it should be is Off too, and said.
