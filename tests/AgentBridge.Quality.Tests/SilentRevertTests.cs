@@ -43,11 +43,11 @@ public sealed class SilentRevertTests : GitRepoTestBase
         Assert.Equal(["HoldOf_resolves_a_node", "Another_case"], SilentRevert.DeletedTests(deleted).Select(t => t.Name));
     }
 
-    // Each guard on its own: a [Fact] in a source file, a kept line between, and a [Fact] ending another file each stop a following public method from being named.
     [Fact]
     public void A_public_method_is_a_deleted_test_only_in_a_test_file_in_the_same_file_right_after_the_attribute()
     {
         Assert.Empty(SilentRevert.DeletedTests([new DeletedLine("src/Lite.cs", 2, "  [Fact]"), new DeletedLine("src/Lite.cs", 3, "  public void Deliver() { }")]));                                // not a test file
+        Assert.Equal(["Fast"], SilentRevert.DeletedTests([new DeletedLine("tests/X/LiteTests.cs", 2, "  [Fact]"), new DeletedLine("tests/X/LiteTests.cs", 3, "  public static void Fast() { }")]).Select(t => t.Name));
         Assert.Empty(SilentRevert.DeletedTests([new DeletedLine("tests/X/LiteTests.cs", 2, "  [Fact]"), new DeletedLine("tests/X/LiteTests.cs", 4, "  public void Gap() { }")]));          // a kept line between
         Assert.Empty(SilentRevert.DeletedTests([new DeletedLine("tests/X/ATests.cs", 2, "  [Fact]"), new DeletedLine("tests/X/BTests.cs", 3, "  public void Other_file() { }")]));     // the attribute ends another file
     }

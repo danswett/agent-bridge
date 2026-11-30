@@ -31,11 +31,11 @@ internal static partial class SilentRevert
     private static partial Regex BlameHeader();
     [GeneratedRegex(@"\(#(\d+)\)\s*$")]
     private static partial Regex TrailingPr();
-    [GeneratedRegex(@"^\s*(?:public|internal)\s+(?:async\s+)?(?:Task|ValueTask|void)\s+(\w+)\s*[(<]")]
+    [GeneratedRegex(@"^\s*(?:public|internal)\s+(?:static\s+)?(?:async\s+)?(?:Task|ValueTask|void)\s+(\w+)\s*[(<]")]
     private static partial Regex TestMethod();
 
     /// <summary>The deleted lines of a <c>git diff --unified=0</c>, with their line numbers in the OLD file.</summary>
-    public static IReadOnlyList<DeletedLine> DeletedLines(string diff)
+    public static IReadOnlyList<DeletedLine> DeletedLines(string diff, List<string>? unreadable = null)
     {
         var lines = new List<DeletedLine>();
         string? file = null;
@@ -48,7 +48,12 @@ internal static partial class SilentRevert
                 lines.Add(new DeletedLine(file!, next++, line[1..].TrimEnd('\r')));
                 remaining--;
             }
-            else if (remaining == 0 && line.StartsWith("--- ", StringComparison.Ordinal)) { file = line.StartsWith("--- a/", StringComparison.Ordinal) ? line[6..] : null; }
+            else if (remaining == 0 && line.StartsWith("--- ", StringComparison.Ordinal))
+            {
+                file = line.StartsWith("--- a/", StringComparison.Ordinal) ? line[6..].TrimEnd('\t') : null;       // git puts a TAB after a path with a space
+                if (file is null && line != "--- /dev/null") { unreadable?.Add(line[4..]); }                          // a quoted path, or a header this cannot read
+            }
+            else if (remaining == 0 && line.StartsWith("Binary files ", StringComparison.Ordinal)) { unreadable?.Add(line); }
             else if (file is not null && HunkHeader().Match(line) is { Success: true } hunk)
             {
                 next = int.Parse(hunk.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
@@ -88,35 +93,39 @@ internal static partial class SilentRevert
         var mergeBase = ChangedFiles.Git(repo, "merge-base", baseRef, head).Trim();
         // blame calls the edge of the history it can see a "boundary": a shallow clone's grafted commit (lines last changed before it are unknown), but also a repository's real root commit (known).
         var shallow = ChangedFiles.Git(repo, "rev-parse", "--is-shallow-repository").Trim() == "true";
-        var deleted = DeletedLines(ChangedFiles.Git(repo, "diff", "--unified=0", "--no-color", "--no-renames", mergeBase, head));
+        List<string> unreadable = [];
+        var deleted = DeletedLines(ChangedFiles.Git(repo, "diff", "--unified=0", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", mergeBase, head), unreadable);
         var (owner, notes) = (new Dictionary<(string File, int Line), (int Pr, string Subject)>(), new List<string>());
-        int checkedLines = 0, older = 0;
+        int checkedLines = 0, older = 0, lost = 0;
         string? stopped = null;
         foreach (var file in deleted.GroupBy(d => d.File).OrderBy(g => g.Key, StringComparer.Ordinal))
         {
-            if (clock.Elapsed.TotalSeconds >= limits.MaxSeconds) { stopped = $"stopped at the {limits.MaxSeconds} s time box"; break; }
             if (checkedLines >= limits.MaxLines) { stopped = $"stopped at the {limits.MaxLines}-line budget"; break; }
             var take = file.Take(limits.MaxLines - checkedLines).ToList();
             checkedLines += take.Count;
+            var done = 0;
             Dictionary<int, string> byLine = []; Dictionary<string, string> subjects = []; HashSet<string> boundary = [];
             try
             {
                 // At most 500 line ranges per git call: thousands of -L arguments overrun the Windows command-line limit.
                 foreach (var chunk in take.Chunk(500))
                 {
-                    var args = new List<string> { "blame", "--porcelain" };
+                    if (clock.Elapsed.TotalSeconds >= limits.MaxSeconds) { stopped = $"stopped at the {limits.MaxSeconds} s time box"; break; }
+                    var args = new List<string> { "blame", "--porcelain", "--no-root" };
                     foreach (var d in chunk) { args.Add("-L"); args.Add($"{d.OldLine},{d.OldLine}"); }
                     args.AddRange([mergeBase, "--", file.Key]);
                     var parsed = ParseBlame(ChangedFiles.Git(repo, [.. args]));
                     foreach (var (k, v) in parsed.ByLine) { byLine[k] = v; }
                     foreach (var (k, v) in parsed.Subjects) { subjects[k] = v; }
                     boundary.UnionWith(parsed.Boundary);
+                    done += chunk.Length;
                 }
             }
             catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { notes.Add($"git could not blame {file.Key} ({e.Message.Split('\n')[0]}): its {take.Count} deleted lines are not checked"); continue; }
-            foreach (var d in take)
+            checkedLines -= take.Count - done;
+            foreach (var d in take.Take(done))
             {
-                if (!byLine.TryGetValue(d.OldLine, out var sha)) { continue; }
+                if (!byLine.TryGetValue(d.OldLine, out var sha)) { lost++; continue; }
                 if (shallow && boundary.Contains(sha)) { older++; continue; }
                 var subject = subjects.GetValueOrDefault(sha, "");
                 owner[(d.File, d.OldLine)] = (PrOf(subject) ?? 0, subject);
@@ -124,11 +133,20 @@ internal static partial class SilentRevert
         }
         if (stopped is not null || checkedLines < deleted.Count) { notes.Add($"{stopped ?? "stopped early"}: checked {checkedLines} of {deleted.Count} deleted lines; the rest are not checked"); }
         if (older > 0) { notes.Add($"{older} deleted lines were last changed before the fetched history (the shallow boundary), so no pull request is named for them: not checked"); }
-        var tests = DeletedTests(deleted).ToList();
+        if (lost > 0) { notes.Add($"{lost} deleted lines were not in git blame's answer: not checked"); }
+        if (unreadable.Count > 0) { notes.Add($"{unreadable.Count} changes could not be read from the diff (binary, a quoted path or an unknown header; first: {unreadable[0]}): their deleted lines are not checked"); }
+        var tests = DeletedTests(deleted).Where(t => !StillThere(repo, head, t.Name)).ToList();
         var removals = deleted.Where(d => owner.TryGetValue((d.File, d.OldLine), out var o) && (ownPr is null || o.Pr != ownPr)).GroupBy(d => owner[(d.File, d.OldLine)].Pr).OrderBy(g => g.Key)
             .Select(g => new Removal(g.Key, owner[(g.First().File, g.First().OldLine)].Subject, [.. g.Select(d => d.File).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)], g.Count(),
                 [.. tests.Where(t => owner.TryGetValue((t.File, t.Line), out var o) && o.Pr == g.Key)])).ToList();
         return new Report(removals, notes);
+    }
+
+    /// <summary>A method of that name still in the head (a [Fact] turned into a [Theory], a re-indent or a move) is not a deleted test.</summary>
+    static bool StillThere(string repo, string head, string name)
+    {
+        try { ChangedFiles.Git(repo, "grep", "-q", "-w", "-F", name, head); return true; }
+        catch (InvalidOperationException) { return false; }
     }
 
     static (Dictionary<int, string> ByLine, Dictionary<string, string> Subjects, HashSet<string> Boundary) ParseBlame(string porcelain)
@@ -171,21 +189,25 @@ internal static partial class SilentRevert
 
     public static int Run(Dictionary<string, string> options, TextWriter output)
     {
-        var repo = options.GetValueOrDefault("repo") ?? ChangedFiles.RepoRoot(Directory.GetCurrentDirectory());
-        var baseRef = options.GetValueOrDefault("base") ?? throw new ArgumentException("silent-revert needs --base.");
-        int? ownPr = options.TryGetValue("pr", out var pr) ? int.Parse(pr, System.Globalization.CultureInfo.InvariantCulture) : null;
-        var defaults = new Limits();
-        var limits = new Limits(
-            options.TryGetValue("max-seconds", out var s) ? int.Parse(s, System.Globalization.CultureInfo.InvariantCulture) : defaults.MaxSeconds,
-            options.TryGetValue("max-lines", out var n) ? int.Parse(n, System.Globalization.CultureInfo.InvariantCulture) : defaults.MaxLines);
+        // Whatever goes wrong is a note, not a crash and not exit 2: the guard only warns, and it must not say "no lines removed" about a change it could not read.
+        string Clean(Exception e) => options.Values.Concat([Directory.GetCurrentDirectory()]).Where(v => v.Length > 3).Aggregate($"{e.GetType().Name}: {e.Message.Split('\n')[0]}", (m, v) => m.Replace(v, "<path>", StringComparison.OrdinalIgnoreCase));
         Report report;
-        try { report = Check(repo, baseRef, options.GetValueOrDefault("head") ?? "HEAD", ownPr, limits); }
-        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { report = new Report([], [$"git could not read the history ({e.Message.Split('\n')[0]}): nothing was checked"]); }       // a base this clone lacks: a note, not an error
+        try
+        {
+            var repo = options.GetValueOrDefault("repo") ?? ChangedFiles.RepoRoot(Directory.GetCurrentDirectory());
+            var baseRef = options.GetValueOrDefault("base") ?? throw new ArgumentException("silent-revert needs --base.");
+            int? ownPr = options.TryGetValue("pr", out var pr) ? int.Parse(pr, System.Globalization.CultureInfo.InvariantCulture) : null;
+            var limits = new Limits(
+                options.TryGetValue("max-seconds", out var s) ? int.Parse(s, System.Globalization.CultureInfo.InvariantCulture) : new Limits().MaxSeconds,
+                options.TryGetValue("max-lines", out var n) ? int.Parse(n, System.Globalization.CultureInfo.InvariantCulture) : new Limits().MaxLines);
+            report = Check(repo, baseRef, options.GetValueOrDefault("head") ?? "HEAD", ownPr, limits);
+        }
+        catch (Exception e) { report = new Report([], [$"the guard could not run ({Clean(e)}): nothing was checked"]); }
         var text = Render(report);
         output.WriteLine(text);
         // The ::warning and ::notice lines are for the log; in the job summary they would show as literal text.
         try { if (options.TryGetValue("summary", out var summary)) { File.AppendAllText(summary, string.Join('\n', text.Split('\n').Where(l => !l.StartsWith("::", StringComparison.Ordinal))) + "\n"); } }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { output.WriteLine($"::notice title=silent-revert::the job summary could not be written ({e.Message.Split('\n')[0]})"); }
-        return 0;       // it runs and warns: only a missing --base or a malformed number (exit 2, in Program) stops it
+        catch (Exception e) { output.WriteLine($"::notice title=silent-revert::the job summary could not be written ({Clean(e)})"); }
+        return 0;
     }
 }

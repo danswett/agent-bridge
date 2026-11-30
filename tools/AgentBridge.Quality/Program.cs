@@ -21,7 +21,7 @@ static class Program
           silent-revert --base REF [--head REF] [--pr N] [--repo DIR] [--summary FILE] [--max-seconds N] [--max-lines N]
               The silent-revert guard (#4465): for every line this change deletes against its merge base,
               names the merged pull request that last changed it (git blame, the "(#N)" of the squash
-              subject) and the deleted test methods. A warning only: once it runs it exits 0 (a missing --base or a malformed number exits 2). --pr leaves out its own.
+              subject) and the deleted test methods. A warning only: it always exits 0 (what it could not do is a note). --pr leaves out its own.
               Bounded: a hard time box (--max-seconds, 90) and line budget (--max-lines, 20000), and lines older
               than a shallow clone are reported as not checked, not blamed on its boundary commit.
           flakes --results DIR [--issues FILE] [--owner LOGIN] [--run-url URL] [--commit SHA]

@@ -96,6 +96,7 @@ progress pushes often. So a push to a draft PR runs, in CI:
 - ring 0's selected suites on Linux only, with ring 0's in-process test filter (no `Process`,
   `Network` or `HomeAssistantIntegration` tests);
 - the catalog check (the plan job);
+- the silent-revert guard (#4465), a warning-only step of that job;
 - actionlint (Workflow lint) when a workflow changes.
 
 There's nothing on Windows, no browsers, no CodeQL and no dependency review, and the
@@ -1182,10 +1183,10 @@ To roll back, revoke the App's key or suspend it in GitHub settings; nothing els
 
 PR #3968's merge of main silently reverted #4126, its code and its four tests together, and CI stayed green because the tests went with the code. `agent-bridge-quality silent-revert --base REF
 [--head REF] [--pr N]` asks, for every line a change deletes against its base, which MERGED pull request last changed it: `git blame` at the base, the pull request from the trailing `(#N)` of the squash
-subject, the change's own number left out. It names the deleted test methods (a public method right after a deleted `[Fact]` or `[Theory]`, in a test file) and prints a job summary and a
-`::warning` annotation per pull request: "this PR removes lines from #4126". **It only warns, and once it runs it exits 0** (a failing git call, an unreadable history and an unwritable `--summary` are notes, not errors; only a missing `--base` or a malformed number exits 2): the point is that a reader looks. The builder's own rule stays (after a merge of main, run
+subject, the change's own number left out. It names the deleted test methods (a public or internal method, static or not, on the line right after a deleted `[Fact]` or `[Theory]` line, in a test file, and not still in the head; a `[Theory]` with `[InlineData]` lines between its attribute and its method is not named, and a test file that was moved warns for tests that still exist) and prints a job summary and a
+`::warning` annotation per pull request: "this PR removes lines from #4126". **It only warns, and always exits 0** (anything it cannot do, a binary or quoted-path change it cannot read, a failing git call or an unwritable `--summary`, is a note saying what was not checked, never "no lines removed"): the point is that a reader looks. The builder's own rule stays (after a merge of main, run
 `git diff main...HEAD --stat` and confirm it removes nothing that is not yours); this is the automatic backstop. It is **bounded** (#4490): the step fetches only the base's last 1000 commits, a line older than that
-is reported as not checked (never blamed on the shallow boundary), and a 90 s time box and a 20,000-line budget stop it and say what it left.
+is reported as not checked (never blamed on the shallow boundary), and a 90 s time box (read before each blame call of at most 500 lines; a git call itself has no timeout) and a 20,000-line budget stop it and say what it left. A local `blame.showRoot`, `diff.noprefix`, `diff.external` or `GIT_EXTERNAL_DIFF` cannot change what it reads (it passes `--no-root --no-ext-diff --no-textconv` and fixed prefixes). On a pull request it runs as a step of `ci.yml`'s plan job (so on a draft too); through the catalog's command (`run.ps1`, Linux, ring 1) it compares only `HEAD^1` to `HEAD`, without `--pr`.
 
 ## 5. Coverage, timing, flakes and reports
 
