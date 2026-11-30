@@ -77,7 +77,8 @@ public static class Folders
         return Bounded(full, () => Walk(full, 0, localOnly), timeout ?? ResolveBound, out var resolved) ? resolved : new(null, FolderProblem.TimedOut);
     }
 
-    internal static readonly TimeSpan ResolveBound = TimeSpan.FromSeconds(5);
+    // Long, because it is for a disk that does not answer: a loaded machine can be slow on a healthy folder, and git is given 30 s too.
+    internal static readonly TimeSpan ResolveBound = TimeSpan.FromSeconds(30);
     static readonly TimeSpan StalledFor = TimeSpan.FromSeconds(30);
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> stalled = new(StringComparer.OrdinalIgnoreCase);
 
