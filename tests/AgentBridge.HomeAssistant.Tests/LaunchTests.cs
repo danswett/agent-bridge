@@ -506,6 +506,102 @@ public sealed class LaunchTests : IDisposable
         Assert.Equal("req-0008-abcd", Outcome()["request"]!.GetValue<string>());
     }
 
+    const string PayloadUnread = "Launch refused: this machine could not read the launch request, so nothing was started. Publish it again and press Launch.";
+    const string PayloadStale = "Launch refused: the launch request was not published just before this press, so nothing was started. Publish it again and press Launch.";
+
+    [Theory]
+    [InlineData("unavailable", PayloadUnread)]
+    [InlineData("missing", PayloadUnread)]
+    [InlineData("noAttributes", PayloadUnread)]
+    [InlineData("emptyState", PayloadUnread)]
+    [InlineData("noStamp", PayloadUnread)]
+    [InlineData("noPublishTime", PayloadStale)]
+    [InlineData("old", PayloadStale)]
+    public async Task An_agents_press_whose_launch_request_was_not_positively_read_launches_nothing(string how, string note)
+    {
+        await using var c = await Ready();
+        ha.Choose(Entity("select", "new_permissions"), HaContract.PermissionAllowAll);
+        var request = new JsonObject { ["request"] = "req-0300-abcd", ["settings"] = new JsonObject { ["permissions"] = HaContract.PermissionAsk } };
+        // Without the stamp the sensor's value template reads, its state is unknown.
+        if (how == "noStamp") { await ha.PublishAsync(HaContract.PromptPayloadTopic(Slug), HaContract.Serialize(request), true); }
+        else { Payload(request); }
+        var payload = Entity("sensor", "new_prompt_payload");
+        var held = (await ha.GetStateAsync(payload))!;
+        switch (how)
+        {
+            case "unavailable": ha.Unavailable.Add(payload); break;
+            case "missing": ha.Loading.Add(payload); break;
+            case "noAttributes": ha.States[payload] = held with { Attributes = default }; break;
+            case "emptyState": ha.States[payload] = held with { State = "" }; break;
+            case "noPublishTime": ha.States[payload] = held with { LastUpdated = null }; break;
+            case "old": ha.Now = ha.Now.AddMinutes(2); break;
+        }
+
+        await Launch(c, AgentUser);
+
+        Assert.Empty(launched);
+        Assert.Equal(note, Note);
+    }
+
+    [Theory]
+    [InlineData("unavailable")]
+    [InlineData("missing")]
+    public async Task A_persons_press_without_a_readable_prompt_payload_still_launches_what_the_card_shows(string how)
+    {
+        await using var c = await Ready();
+        ha.Type(Entity("text", "new_prompt"), "typed words");
+        var payload = Entity("sensor", "new_prompt_payload");
+        if (how == "unavailable") { ha.Unavailable.Add(payload); } else { ha.Loading.Add(payload); }
+        await Launch(c);
+        var r = Assert.Single(launched);
+        Assert.Equal(("typed words", LaunchProtocol.Ask), (r.Prompt, r.Permissions));
+    }
+
+    public static TheoryData<string, string> UnreadSelectors()
+    {
+        var data = new TheoryData<string, string>();
+        foreach (var key in new[] { "new_agent", "new_resume", "new_workspace", "new_profile", "new_model", "new_effort", "new_context", "new_permissions" })
+        {
+            foreach (var how in new[] { "fails", "missing", "unavailable", "empty" }) { data.Add(key, how); }
+        }
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(UnreadSelectors))]
+    public async Task A_press_with_a_card_selector_that_cannot_be_read_launches_nothing(string key, string how)
+    {
+        offered = offered with { Defaults = offered.Defaults with { Permissions = LaunchProtocol.AllowAll } };
+        await using var c = await Ready();
+        // Agency, so that the profile selector is one the launch reads.
+        ha.Choose(Entity("select", "new_agent"), "Agency");
+        var entity = Entity("select", key);
+        var held = (await ha.GetStateAsync(entity))!;
+        switch (how)
+        {
+            case "fails": ha.GetFailsFor = id => id == entity; break;
+            case "missing": ha.Loading.Add(entity); break;
+            case "unavailable": ha.Unavailable.Add(entity); break;
+            default: ha.States[entity] = held with { State = "" }; break;
+        }
+
+        await Launch(c);
+
+        Assert.Empty(launched);
+        Assert.Equal($"Launch refused: the card's {key[4..]} selector could not be read, so nothing was started. Press Launch again.", Note);
+    }
+
+    [Fact]
+    public async Task A_permissions_selector_holding_no_value_asks_even_where_the_machines_default_allows_all()
+    {
+        offered = offered with { Defaults = offered.Defaults with { Permissions = LaunchProtocol.AllowAll } };
+        await using var c = await Ready();
+        var entity = Entity("select", "new_permissions");
+        ha.States[entity] = (await ha.GetStateAsync(entity))! with { State = "unknown" };
+        await Launch(c);
+        Assert.Equal(LaunchProtocol.Ask, Assert.Single(launched).Permissions);
+    }
+
     [Fact]
     public async Task A_prompt_written_while_a_launch_starts_is_not_cleared_when_that_launch_is_done()
     {
