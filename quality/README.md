@@ -405,8 +405,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      has no such log, and the name is "unknown". When only the console shows the kill (no readable
      TRX holds the message), every log with an unfinished test is listed, each marked "not paired".
      Kills the console shows beyond those the TRX files hold are counted in one more "unknown" line.
-     Console output that prints the collector's whole line is read as a kill too: that run stays
-     red and is not retried. If the check itself fails on Windows, the step fails and says so.
+     Only a console line or run message that starts with the collector's message counts. A test
+     that prints it at the start of a console line is read as a kill too: that run stays red and is
+     not retried. If the check itself fails on Windows, the step fails and says so. A hang in the
+     Windows retry gets the annotation and the report line; the step's own failure does not name it.
      Windows retries only failed cases once after checking complete TRX evidence, never a killed run.
      xUnit's run-level `[FAIL]` error diagnostic is accepted only when its exact name
      matches a failed result with error details; other run errors still fail closed.

@@ -4,9 +4,10 @@
 # the Blame collector's own message (console, and a TRX run message) and its execution sequence,
 # Sequence_<guid>.xml, where a test still in progress has Completed="False".
 
-# The collector's whole message counts, not the bare words a failed test may quote. Console output that prints the
-# whole line is read as a kill all the same: that run stays red.
-$script:InactivityKill = "Data collector 'Blame' message: The specified inactivity time of (?<time>[0-9]+(?:\.[0-9]+)? (?:minute|second)s?) has elapsed"
+# Only a console line, or a TRX run message, that starts with the collector's message counts, so a failure that quotes
+# it after other words is not a kill. A test that prints it at the start of a console line still reads as one, and
+# that run stays red.
+$script:InactivityKill = "\AData collector 'Blame' message: The specified inactivity time of (?<time>[0-9]+(?:\.[0-9]+)? (?:minute|second)s?) has elapsed"
 
 # One line for each watchdog kill, or nothing when the watchdog did not fire.
 function Get-WatchdogKill([string]$ResultsDirectory, [object[]]$Output = @()) {

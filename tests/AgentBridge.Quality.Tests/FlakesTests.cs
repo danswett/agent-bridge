@@ -194,9 +194,9 @@ public sealed class FlakesTests : IDisposable
         // The words are VSTest's: the Blame collector warns, then the run reads as any crash does.
         Abort(Run("windows-latest", "AgentBridge.App.Tests", 1, 1, ("A.Pass", "Passed")),
             "Data collector 'Blame' message: The specified inactivity time of 5 minutes has elapsed. Collecting hang dumps from testhost and its child processes.");
-        // A failed assertion that merely quotes those words is not a kill.
+        // A message that merely quotes the collector's, whole, is not a kill.
         Abort(Run("windows-latest", "AgentBridge.Host.Tests", 1, 1, ("T.Quotes", "Failed")),
-            "Expected: The specified inactivity time of 5 minutes has elapsed");
+            "Expected: Data collector 'Blame' message: The specified inactivity time of 5 minutes has elapsed");
 
         var hunt = FlakeHunt.Load(root);
 

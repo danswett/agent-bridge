@@ -324,6 +324,7 @@ try {
     Assert ($kill.Count -eq 1 -and $kill[0] -ceq "${says}Example.Tests.Stuck [Example.Tests]$unpaired") 'a watchdog kill names the watchdog and the test that never finished'
     Assert (-not @(Get-WatchdogKill $logs (Get-HostLogOutput)).Count) 'a crash with an unfinished test is not called a watchdog kill'
     Assert (-not @(Get-WatchdogKill $logs 'Assert failed: The specified inactivity time of 5 minutes has elapsed').Count) 'words quoted by a test, without the collector, are not a kill'
+    Assert (-not @(Get-WatchdogKill $logs "   Expected: $script:KilledText").Count) 'the whole message quoted inside a failure''s line is not a kill'
     [void](Write-BlameSequence (Join-Path $logs 'run/In/runner') @(@{ Name = 'Example.Tests.Stuck' }) -File $file)
     Assert (@(Get-WatchdogKill $logs (Get-HostLogOutput -Watchdog)).Count -eq 1) 'a sequence log the TRX logger copied is counted once'
     [void](Write-BlameSequence (Join-Path $logs 'b') @(@{ Name = 'Other.Tests.First' }, @{ Name = 'Other.Tests.Row'; Display = "Other.Tests.Row(text: `"50%`nnext`")" }) 'Other.Tests')
@@ -375,17 +376,24 @@ try {
     $consoleOnly = @(Get-WatchdogKill (Join-Path $scratch 'watchdog-none') (Get-HostLogOutput -Watchdog))
     Assert ($consoleOnly.Count -eq 1 -and $consoleOnly[0] -ceq "${says}unknown (no blame sequence log names an unfinished test)") 'a kill with no logs at all is unknown'
     $report = Join-Path $PSScriptRoot '..\build\test-report.ps1'
+    # The report writes its annotation to the console's error stream, since CI takes stdout for the summary. Captured
+    # here: left on this run's stderr, a passing test would put a watchdog annotation on a green job.
+    function Invoke-Report([string]$Results) {
+        $console = [Console]::Error
+        $captured = [IO.StringWriter]::new()
+        [Console]::SetError($captured)
+        try { $summary = @(& $report -TestResults $Results) -join "`n" }
+        finally { [Console]::SetError($console) }
+        [pscustomobject]@{ Summary = $summary; Errors = $captured.ToString() }
+    }
     $file = Write-BlameSequence (Join-Path $bare 'blame') @(@{ Name = 'Example.Tests.Stuck' })
     Write-StoppedTrx $bare -Watchdog -Logs $file
-    $text = @(& $report -TestResults $bare) -join "`n"
-    Assert ($text.Contains('### Killed by the inactivity watchdog') -and $text.Contains("${says}Example.Tests.Stuck")) 'the test report says the watchdog killed the run, and which test'
-    # A child process, as CI runs it: stdout is the summary, so the annotation has to come out on stderr.
-    $streams = @(& (Get-Process -Id $PID).Path -NoProfile -File $report -TestResults $bare 2>&1)
-    $errors = @($streams | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
-    Assert (@($errors | Where-Object { $_.StartsWith("::error title=Inactivity watchdog::${says}Example.Tests.Stuck") }).Count -eq 1) 'the test report annotates the job on stderr'
+    $made = Invoke-Report $bare
+    Assert ($made.Summary.Contains('### Killed by the inactivity watchdog') -and $made.Summary.Contains("${says}Example.Tests.Stuck")) 'the test report says the watchdog killed the run, and which test'
+    Assert ($made.Errors.StartsWith("::error title=Inactivity watchdog::${says}Example.Tests.Stuck") -and -not $made.Summary.Contains('::error')) 'the test report annotates the job on stderr, apart from the summary'
     Write-StoppedTrx $bare
-    $text = @(& $report -TestResults $bare) -join "`n"
-    Assert (-not $text.Contains('inactivity watchdog')) 'the test report does not blame the watchdog for a crash'
+    $made = Invoke-Report $bare
+    Assert (-not $made.Summary.Contains('inactivity watchdog') -and -not $made.Errors.Contains('::error')) 'the test report does not blame the watchdog for a crash'
     $script:annotated = [Collections.Generic.List[string]]::new()
     function Write-WatchdogAnnotation([string[]]$Lines) { foreach ($line in $Lines) { $script:annotated.Add($line) } }
     $r = Run-Case 'hung'
