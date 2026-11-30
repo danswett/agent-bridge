@@ -571,6 +571,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // all when push.enabled is off (the shadow host beside agent-ha-bridge, which already notifies
     // the phones): no subscription is taken and nothing is sent.
     var agentAudit = new AgentAuditLog(identity.Folder, log: Log) { DeviceKey = identity.Key };
+    // A temporary fleet raise starts its 4 hours at the host's first read of it, and its lapse is recorded, with no launch needed (#2768).
+    _ = LimitRaise.WatchAsync(identity.Folder, LimitRaise.ReadEvery, TimeProvider.System, agentAudit, Log, stop.Token);
     await using var phoneNotices = new PhoneNoticeRecorder(agentAudit, Log);
     await using var push = settings.Push
         ? new PushNotifier(source, machine, PushStore.Load(Path.Combine(identity.Folder, "push-subscriptions.json"), identity.Account?.AccountId, Log), log: Log, trust: trustedPeers)
@@ -1282,8 +1284,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         HooksNotSetUp = hooksNotSetUp,
         Config = settings.Launch,
         // The fleet route's hourly and live caps, read fresh for each launch from the owner's config.json (#2770).
-        FleetAdmission = () => serveFolder is not null && HostSettings.CurrentAgents(serveFolder) is { Problem: null } current
-            ? new AgentBridge.Host.Delivery.Launch.FleetLimits(current.Policy.Limits.Launch.FleetPerHour, current.Policy.Limits.Launch.LiveFleetWorkers) : null,
+        FleetAdmission = () => serveFolder is null ? null : LimitRaise.Admission(serveFolder, DateTimeOffset.UtcNow, audit),
         HomeAssistantEnabled = settings.HomeAssistant.Enabled || settings.HomeAssistant.EnabledRequested,
         HomeAssistantBaseUrl = settings.HomeAssistant.BaseUrl,
         // A session waiting to be restored keeps its worktree as a live one does (#780).
