@@ -499,6 +499,7 @@ const NOT_REPLAYED = {
 
   AgentHelloRequest: 'agent.hello is local pipe only; no PWA or relay channel serves it (#720)',
   AgentHelloResult: 'agent.hello is local pipe only; no PWA or relay channel serves it (#720)',
+  AgentRenewResult: 'agent.renew is local pipe only; no PWA or relay channel serves it (#4287)',
   AgentAdoptRequest: 'agent.adopt is local pipe only; no PWA or relay channel serves it (#721)',
   AgentAdoptResult: 'agent.adopt is local pipe only; no PWA or relay channel serves it (#721)',
   AgentRevokeRequest: 'agent.adopt is local pipe only; no PWA or relay channel serves it (#721)',
