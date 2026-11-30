@@ -31,7 +31,12 @@ function New-Machine([int[]]$Cores, [string[]]$Ready, [string[]]$Unready = @()) 
     $script:cores = $Cores
     $root = Join-Path $scratch "runners-$([guid]::NewGuid().ToString('N'))"
     foreach ($name in @($Ready) + @($Unready)) { New-Item -ItemType Directory -Force (Join-Path $root $name) | Out-Null }
-    foreach ($name in $Ready) { Set-Content (Join-Path (Join-Path $root $name) '.ab-ci-ready') 'ready' }
+    foreach ($name in $Ready) {
+        $marker = Join-Path (Join-Path $root $name) '.ab-ci-ready'
+        Set-Content $marker 'ready'
+        # A dot file is hidden on Linux, where CI runs this: hidden on Windows too, so both clean up the same files.
+        if ($IsWindows -ne $false) { (Get-Item -LiteralPath $marker).Attributes = 'Hidden' }
+    }
     $env:RUNNER_TEMP = Join-Path $root '1/_work/_temp'
 }
 $script:cases = @(
@@ -308,6 +313,6 @@ finally {
     Pop-Location
     $env:GITHUB_STEP_SUMMARY = $originalSummary
     foreach ($name in $capNames) { [Environment]::SetEnvironmentVariable($name, $originalCap[$name]) }
-    Remove-Item -LiteralPath $scratch -Recurse
+    Remove-Item -LiteralPath $scratch -Recurse -Force
 }
 if ($script:failures) { throw "$script:failures retry assertions failed." }
