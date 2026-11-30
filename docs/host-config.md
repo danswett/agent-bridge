@@ -7,6 +7,12 @@ on Windows, `~/.agent-bridge/<profile>/config.json` elsewhere (`default` unless
 takes a restart unless noted below. `fleetNames.launchRule` is read fresh for each launch.
 Nothing another device sends can change it.
 
+Meant for tests and diagnostics: `AGENT_BRIDGE_PROFILE_ROOT` (an absolute folder) replaces
+the folder the profiles live in, for a host, app or launcher process that has it in its
+environment. Do not use `LOCALAPPDATA` for this: Windows' own folder lookup ignores it. A
+relative value is never read as the default: the host and the launcher say one fixed line
+and exit 2, with no profile read or written. The app does not make that check (#4520).
+
 Until the app has a settings screen, it is edited with the host's own commands, at the
 machine (below), or by hand. The app will edit the same file; this page is the schema both
 follow.
