@@ -89,17 +89,23 @@ the background when the host starts and when a session registers or ends (data e
 timer, owner rule #1511), one at a time, and an event during a scan asks for one more after it.
 A scan that times out or fails keeps the last good list. A resume, a restore and handing a
 session to another machine wait for a scan (its cap is 20 s), unless one was waited for within
-the last minute, and are validated against the last good list as it is then, a later background
-scan included: the list `launch.options` answers with (#4104). With no scan that ever worked,
-Agency adds nothing and the next ask scans again; a restore waits for one such scan, not two.
-Sessions seen running, or started here and still starting, are left out whichever list is used.
-While scans fail, that list ages: a session Agency has since dropped, or moved to a folder not
-approved, can still be resumed, in the folder the list has, if that folder is still approved. A
+the last minute, and are validated against the list held then, the one `launch.options` answers
+with (#4104). That is the result of the scan that finished last, not the one that started last: a
+slower, earlier scan can replace a newer result until another scan. With `launch.resumeCount` 0
+there is no resume list: only a restore, looking its session up by id, waits for a scan, and a
+resume from Launch or a hand-over is refused as not listed. While no scan has worked for this
+Agency executable, Agency adds nothing and the next ask scans again; a restore waits for one such
+scan, not two (with resume lists on, its second, by-id lookup does not wait, though it can start a
+background scan). Sessions seen running, or started here and still starting, are left out whichever
+list is used. While scans fail, the held list ages: a session Agency has since dropped, or moved to
+another folder, can still be resumed, in the folder the list has, if that folder is approved. A
 scan that exits 0 with output that cannot be read counts as an empty list. A launch that resumes
-nothing builds no resume list at all (no scan, no transcript reads, no resume folder checks),
-though it can still wait behind another request's scan for Agency's profiles. Each
-`launch.options` call logs one line of phase times (launcher lookup, profiles, resumable) and
-each scan one line (count or timed out, milliseconds): counts and milliseconds only.
+nothing builds no resume list at all (no scan of its own, no transcript reads, no resume folder
+checks), but where Agency is installed its profile lookup shares the scan's turn, so it can wait
+behind other requests' scans even when the profiles are already cached: while no scan has worked,
+each resume queued ahead runs its own, up to about 20 s each. Each `launch.options` call logs one
+line of phase times (launcher lookup, profiles, resumable) and each scan one line (count or timed
+out, milliseconds): counts and milliseconds only.
 
 ## Agent launch readback and cap tuning (#2173, staged C1)
 
@@ -301,7 +307,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
 3. A trust question waiting (`busy`). A resume not on the list while discovery is held
    (`busy`).
 4. The machine's options, resolved for this launch, and the request against them: the
-   launcher installed; a resume on the resume list (built only for a resume, above), its
+   launcher installed; a resume on the resume list (built only for a resume, above; a restore's
+   session is also looked up by its id, past `launch.resumeCount`), its
    launcher of its kind, its folder still approved; otherwise an approved workspace, existing;
    profile, model, effort and context among those offered, the machine's default for each left
    out; permissions (`refused`, naming what is offered).
@@ -343,7 +350,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
 
 ### The PWA keeps the last choices
 
-`launch.options` resolves the agent, profiles and resumable sessions afresh on every call, which
+`launch.options` puts the agents, profiles and resumable sessions together on each call (Agency's
+profiles kept for up to 10 minutes, its sessions from the last scan, above), which
 can take up to a minute on a loaded machine. The PWA therefore keeps the last answer from each
 machine (memory only) and shows it at once, with its age, while it asks again in the background
 (#1527). The kept copy is only for display: the host checks a launch's agent, workspace and
