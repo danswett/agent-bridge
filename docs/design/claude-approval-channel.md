@@ -44,9 +44,7 @@ relay or at the machine. That a hook asking over the pipe is the real hook of th
 
 - **B (the pipe op, this change; the hook client is C): `approval.wait`.** Request `{ "event": "<the hook's raw PermissionRequest event, JSON text, at most 16 KiB>" }`;
   reply `{ "verdict": "allow" | "deny" | "none", "reason"?: one word }`: **none means the hook shows Claude's own prompt at the machine, never an allow**. The host, not the
-  hook, derives the session, tool, input and request id (16 hex digits of SHA-256 over `session
-tool
-input`, as `ClaudeApproval.RequestId`) and builds the text shown
+  hook, derives the session, tool, input and request id (16 hex digits of SHA-256 over `session\ntool\ninput`, as `ClaudeApproval.RequestId`) and builds the text shown
   (`tool: command`, or the raw input, after `ShownText.Reveal`); the broker digests it. The caller check is `agent.hello`'s (#4287, #4302, #4303), reused, and the event's
   `session_id` must be that credential's session. `none` reasons: `bad-event`, `caller`, `busy`, `truncated` (at once), `timeout`. Off: the op is offered only if the host is
   handed it; nothing hands it and the setting does not exist. Still to close in C: the hook verifying the pipe server is the host.
