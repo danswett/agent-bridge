@@ -197,7 +197,7 @@ public sealed class AgentAdoptionPipeTests : IAsyncLifetime
     public async Task A_persons_cli_revoke_removes_launch_scope_and_refuses_the_sessions_next_launch()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var token = store.Mint(Session, "launch1", Environment.ProcessId, Started, AgentProtocol.ScopeReadReplyLaunch);
+        var token = store.Mint(Session, "launch1", Environment.ProcessId, Started, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
         await using var agent = await LocalClient.ConnectAsync(LocalEndpoint.For(root));
         await agent.CallAsync(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
         var ancestry = new ProcessAncestry([new PeerProcess(Environment.ProcessId, Started, "fixture")], true);

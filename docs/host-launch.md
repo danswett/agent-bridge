@@ -47,6 +47,10 @@ This reconciles the predecessor provenance work for
 [agent stopping](https://github.com/danswett/agent-bridge/issues/2741) with the current
 host-owned fleet grant; it does not itself enable fleet launch admission.
 
+The same record keeps each launch's `depth`, and the session's credential is issued with it: 0 only
+for a person's new session, or a resume of one whose every record says 0; anything else, and anything
+unknown, is 1 ([agent-launch-scope.md](design/agent-launch-scope.md) §4).
+
 Stopping (#2741): `fleet.end` with the all-zero grant id ends a session with no grant, only when
 `IsFleetWorker` holds, that is, this launch record shows an agent started this exact process through the
 fleet route. A person-started session, no record, an unfinished or unreadable record, a derived (16-hex)
