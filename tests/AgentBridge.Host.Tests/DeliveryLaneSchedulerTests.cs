@@ -16,6 +16,7 @@ public sealed class DeliveryLaneSchedulerTests
         public readonly FakeTimeProvider Clock = new();
         public readonly List<byte[]> Disk = [];
         public readonly List<(string Id, string Reason)> Notices = [];
+        public readonly List<(string Id, DeliveryNoticeCause Cause)> Causes = [];
         public readonly List<DeliveryHeader> Sent = [];
         public readonly DeliveryGate Gate;
         public readonly DeliveryJournal Journal;
@@ -42,7 +43,7 @@ public sealed class DeliveryLaneSchedulerTests
                     Journal.State("other", header.Id));
                 await Sending();
                 Sent.Add(header);
-            }, n => { Assert.Equal("system", n.From); Notices.Add((n.Item.Id, n.Reason)); Noticing?.Invoke(); }, Clock)
+            }, n => { Assert.Equal("system", n.From); Notices.Add((n.Item.Id, n.Reason)); Causes.Add((n.Item.Id, n.Cause)); Noticing?.Invoke(); }, Clock)
             {
                 Dispatch = dispatch ? async (request, cancellation) =>
                 {
@@ -79,6 +80,76 @@ public sealed class DeliveryLaneSchedulerTests
         public DeliveryJournalRecord[] Records => Disk.Select(b =>
             JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)!).ToArray();
         public void Dispose() => Journal.Dispose();
+    }
+
+    // S5: the sink reads only the closed cause, so each lost-item notice must carry the right one.
+    [Fact]
+    public void An_evicted_or_refused_item_is_told_with_its_own_cause()
+    {
+        using var evicted = new Fake();
+        for (var i = 0; i < 50; i++) { evicted.Add("f" + i, priority: "fyi"); }
+        Assert.True(evicted.Add("normal"));
+        Assert.Contains(("f0", DeliveryNoticeCause.Overflow), evicted.Causes);
+
+        using var full = new Fake();
+        for (var i = 0; i < 50; i++) { full.Add("n" + i); }
+        Assert.False(full.Add("new"));
+        Assert.False(full.Add("new-fyi", priority: "fyi"));
+        Assert.Contains(("new", DeliveryNoticeCause.LaneFull), full.Causes);
+        Assert.Contains(("new-fyi", DeliveryNoticeCause.Overflow), full.Causes);
+
+        // Owner overflow demotes the newest system urgent, and with the queueable lane full that item is dropped instead.
+        using var demoted = new Fake();
+        for (var i = 0; i < 50; i++) { demoted.Add("n" + i); }
+        for (var i = 0; i < 10; i++) { demoted.Add("s" + i, DeliveryClass.System); }
+        Assert.True(demoted.Add("owner", DeliveryClass.Owner));
+        Assert.Equal(("s9", DeliveryNoticeCause.Overflow), Assert.Single(demoted.Causes));
+    }
+
+    [Theory]
+    [InlineData("throws")]
+    [InlineData("journal")]
+    [InlineData("result")]
+    public async Task A_handoff_that_cannot_be_confirmed_is_told_with_the_unconfirmed_cause(string failure)
+    {
+        using var f = new Fake(dispatch: true);
+        if (failure == "result") { f.DispatchResult = new(AnswerOutcome.Unconfirmed); }
+        var id = Guid.NewGuid();
+        f.Scheduler.Offer(id, "target", new("user"), "body", () => true);
+        f.Sending = () =>
+        {
+            if (failure == "throws") { throw new IOException("injector"); }
+            f.FailWrite = failure == "journal"; return Task.CompletedTask;
+        };
+        if (failure == "throws") { await Assert.ThrowsAsync<IOException>(() => f.Next()); }
+        else { Assert.Equal(LaneResult.Unconfirmed, await f.Next()); }
+        Assert.Equal((id.ToString("D"), DeliveryNoticeCause.Unconfirmed), Assert.Single(f.Causes));
+    }
+
+    [Fact]
+    public async Task A_confirmed_delivery_raises_no_notice()
+    {
+        using var f = new Fake(dispatch: true);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("user"), "body", () => true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Empty(f.Causes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_direct_send_path_tells_an_unconfirmed_handoff_with_the_same_cause(bool throws)
+    {
+        using var f = new Fake();
+        f.Add("direct");
+        f.Sending = () =>
+        {
+            if (throws) { throw new IOException("injector"); }
+            f.FailWrite = true; return Task.CompletedTask;
+        };
+        if (throws) { await Assert.ThrowsAsync<IOException>(() => f.Next()); }
+        else { Assert.Equal(LaneResult.Unconfirmed, await f.Next()); }
+        Assert.Contains(("direct", DeliveryNoticeCause.Unconfirmed), f.Causes);
     }
 
     [Fact]

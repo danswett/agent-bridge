@@ -7,6 +7,12 @@ on Windows, `~/.agent-bridge/<profile>/config.json` elsewhere (`default` unless
 takes a restart unless noted below. `fleetNames.launchRule` is read fresh for each launch.
 Nothing another device sends can change it.
 
+Meant for tests and diagnostics: `AGENT_BRIDGE_PROFILE_ROOT` (an absolute folder) replaces
+the folder the profiles live in, for a host, app or launcher process that has it in its
+environment. Do not use `LOCALAPPDATA` for this: Windows' own folder lookup ignores it. A
+relative value is never read as the default: the host and the launcher say one fixed line
+and exit 2, with no profile read or written. The app does not make that check (#4520).
+
 Until the app has a settings screen, it is edited with the host's own commands, at the
 machine (below), or by hand. The app will edit the same file; this page is the schema both
 follow.
@@ -205,13 +211,14 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `agentMessaging.laneDelivery` | `false` | Owner-gated switch for the lane delivery path ([message-delivery.md](message-delivery.md#phase-1-path-owner-decisions-nov-22-2026-1413-and-1414-pt)). It counts only with an explicit on (`remote: "own-account"` or `scope: "same-person"`), and its consumer must also AND it with `liteKill.On`. Invalid or non-boolean values are false and an unreadable file is false. Read afresh, no restart. Nothing reads it yet; enabling it later needs a separate owner go. Fleet flag registry: [#651](https://github.com/danswett/slipgates-fleet/issues/651) |
 | `agentMessaging.claudeBusyQueue` | `false` | Lets a busy (working) Claude session be typed once so Claude Code queues the message, instead of refusing `busy` ([message-delivery.md](message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending), #3828). Counts only with an explicit on (`remote: "own-account"` or `scope: "same-person"`) and is ANDed with `liteKill.On`. Copilot is unchanged. Invalid or non-boolean values are false and an unreadable file is false. Read afresh, no restart. Do not enable it before all of these have landed: the composer slice C (#3865; owner decision a: today's Claude composer check refuses only `/` and `!` commands, not a real draft), D2a (#3869, an unconfirmed reply is no longer acked delivered), D2b (#3876, #3926, #3952, #3968 and #3973: the status store, the watcher, the derived slot and the arm keeper, which give the queued, unconfirmed and held states, the depth cap and the `queueHeld` and `statusFull` refusals), slice E with its exit-6 caller fixes (slipgates-fleet #1148, so senders do not resend an accepted message), and the option-2 slice (#3901). With `agentMessaging.laneDelivery` on, a Claude keeps this busy-queue typing path (owner option 2, #3901); the lane serves Copilot and does not replace it. Arming is a separate owner act. |
 | `agentMessaging.allowAllLaunchedTargets` | `false` | Owner-set, per-machine boolean messaging switch: only with an explicit on (`remote: "own-account"` or `scope: "same-person"`), every live allow-all session recorded as launched by this host can receive without a per-id list or the existing list-path master switch. The existing `allowAllTargets` plus exact-list path is unchanged. Hand-started sessions never qualify; off and kill still refuse everything. Invalid/non-boolean values are false. The launch file is atomic and same-user-only. No remote launch authority or new trust level. Read afresh for each message |
-| `agents.enabled` | `false` | The agents policy (#720, [design](design/agent-principals.md), "The per-machine policy"): master switch for agent-to-agent commands on this machine, both directions. **Changed only at the machine**, in this file or with `agent-bridge-host config` (refused inside agent sessions); no request from another device or an agent reads or changes it. Absent section: agents are off, every grant below is off, and the limits are the defaults. This slice only parses and validates it; nothing consumes it yet |
+| `agents.enabled` | `false` | The agents policy (#720, [design](design/agent-principals.md), "The per-machine policy"): master switch for agent-to-agent commands on this machine, both directions. **Changed only at the machine**, in this file or with `agent-bridge-host config` (refused inside agent sessions); no request from another device or an agent reads or changes it. Absent section: agents are off, every grant below is off, and the limits are the defaults. Agent launches, fleet launches and grants, `fleet.end` and `fleet.resume` read it; with the other fleet launch settings already in place, turning it on admits script fleet launches |
 | `agents.credentialDays` | `7` | How long an agent's credential lives, from 1 to 7 |
 | `agents.issue.launched`, `agents.issue.adopted` | `none` | The scope a credential gets at issue: `none`, `read`, `read+reply` or `read+reply+launch` |
 | `agents.launch.enabled` | `false` | Default-off agent launch policy switch, read afresh with `agents.enabled` on every gate check. B2 (#2172) adds in-process hourly caps and request memory; the pipe still refuses agent launches until the later enforcement slices land |
 | `agents.outbound.remote` | `false` | Whether this machine's agents may reach other machines |
 | `agents.outbound.allowAgentLaunchedToLaunch` | `false` | Whether a session an agent launched may itself launch |
 | `agents.inbound.local.*`, `agents.inbound.remote.*` | all off | Agents on this machine, and on the account's other machines. `read`: `any`, `agent-launched` or `none` (`none`). `reply`: `forced-ask`, `agent-launched` or `none` (`none`). `gate`: `off`, `quiet` or `push` (`off`). `allowAllTargets`: `false` or `{ "workspaces": "same" or "any" }` (`false`). `coordinationGroups`: `false` or `{ "maxHours": 4 to 24, "perMemberPerDay", "perGroupPerMinute" }` (`false`). `launch`: `false` or `{ "workspaces": "approved" or [labels], "permissions": "ask", "agents": [ids], "profiles": [names] }`, with `permissions` stated (`false`). `inbound.remote.fromMachines`: `"any"` or a list; none by default |
+| `agents.resume.roles` | `[]` | **Leave unset: resume is on HOLD** ([agent-resume.md](design/agent-resume.md)). Role names (letters, digits and hyphens, up to 64) whose recorded launch role may call `fleet.resume`; empty means off. No session can hold the scope that operation needs today, and the owner's own-lane limit is not enforced |
 | `agents.inbound.exclude` | `{ "sessions": [], "workspaces": [] }` | Session ids and workspace labels no agent may reach |
 | `agents.limits.*` | `maxDepth` 3, `conversationMessages` 20, `conversationMinutes` 60, `perPairPerMinute` 6, `perTargetPerMinute` 12 | Each can only be lowered: the default is also the ceiling, and zero, a negative, or a larger number is read as the default and said |
 | `agents.limits.launchesPerOriginPerHour`, `launchesPerMachinePerHour`, `liveAgentLaunched`, `agentLaunchedIdleHours` | `3`, `10`, `6`, `2` | Whole numbers from 1 to their respective default ceilings. All four must be stated when `agents.launch.enabled` is true. Invalid, null or missing required values are reported at load and refuse launch; never unlimited. Changes apply on the next gate check without restarting the agent or clearing existing hits. B2 enforces the hourly launch caps in memory, with `rate-limited` and retry seconds; refusals spend no launch slot. Live/idle enforcement, durable caps and time-boxed overrides are later slices |
@@ -532,7 +539,7 @@ unsupported major version or read failure returns nonzero with a content-free er
 earlier output may be partial. An incomplete final JSON prefix is ignored with a warning.
 Archive, durable chain heads and pruning changes remain separate #1401 A6 slices.
 Optional `gate` metadata is versioned and allow-listed by the same reader. Its host-only
-ids, sequence, route, actor kind and bounded reason code contain no action text or hashes.
+ids, sequence, route, actor kind and bounded reason code contain no action text or hashes. A person's `session.launch` rows may also carry `coordinatorRole`, the plain role name the person gave the session (agent-resume.md); no other row can.
 The internal per-run projection reports observed totals and incomplete evidence, never
 a qualifying run or retirement verdict; it creates no profile, writer or lock.
 An unterminated final record also warns on stderr. A malformed record stops the read:
@@ -628,7 +635,7 @@ share, a removable or optical drive; folders approved before this are not remove
 (`WorkspaceApproval`) with one closed code per refusal, so a later in-app Add folder can ask the
 same check. Every command takes `--profile <name>`.
 
-`workspace add` and `remove`, `config set` and `unset`, `ha token set` and `clear`,
+`workspace add` and `remove`, `config set` and `unset`, `ha off` and `ha on`, `ha token set` and `clear`,
 `sign-in`, `scripts add|revoke` and `host-sign init` are for a person. They refuse to run
 (exit code 4) inside an agent session: when
 anything they run inside is an agent CLI (`copilot`, `claude`, `codex`, `agency`, or Node or Bun

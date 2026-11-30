@@ -42,6 +42,8 @@ public sealed class LiteDeliver(
     internal BusyQueueStore? BusyStore { get; init; }
     // Watches held sends for the prompt Claude takes, up to the 120 s watch; null means no active watch (a taken prompt is still found when the slot is next checked).
     internal BusyQueueWatcher? Watcher { get; init; }
+    // S5: what to tell a sender about an item the lane dropped or could not confirm; only a re-offer or replay through this class reads it.
+    internal LaneNoticeSink? Notices { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
 
@@ -101,6 +103,10 @@ public sealed class LiteDeliver(
         var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId :
             $"{body.Principal.Machine}/{body.Principal.SenderId}");
         var request = Guid.Parse(body.Request);
+        // The notice is kept by request id alone, so only a dropped or unconfirmed answer takes it: a refused reuse of the id learns nothing.
+        LiteDelivery Told(DeliveryOfferStatus status) =>
+            status.State is DeliveryOfferState.Dropped or DeliveryOfferState.Unconfirmed && Notices?.Describe(request) is { } notice
+                ? FromLane(status) with { Code = notice } : FromLane(status);
         // Journal NFKC must not restore an escaped attachment token.
         var laneBody = safe.Replace("\uFF20", "(at)", StringComparison.Ordinal);
         // The text was signed for one account, and a local send checks it only before this await (#3595): an account
@@ -113,8 +119,8 @@ public sealed class LiteDeliver(
             if (history.BoundTarget(request, sender) is { } bound && HaContract.NodeId(bound) == target) { id = bound; }
             var prior = history.Query(request, id, sender);
             // A false fence forbids new admission while Offer verifies the existing body's HMAC.
-            if (prior.State != DeliveryOfferState.Refused) { return FromLane(Offer(request, id, sender, laneBody, () => false)); }
-            if (query) { return FromLane(prior); }
+            if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false)); }
+            if (query) { return Told(prior); }
         }
         if (lane is not null) { Resolve(); }
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
@@ -140,7 +146,7 @@ public sealed class LiteDeliver(
                 source.Get(id) is { Agent: AgentKind.Copilot, Question: null } live && live.ProcessId == pid &&
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
             if (!WithinRate(id)) { return Refused(LiteCodes.Busy); }
-            return FromLane(Offer(request, id, sender, laneBody, Current, Revoked));
+            return Told(Offer(request, id, sender, laneBody, Current, Revoked));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy); }
         if (!await ComposerEmptyAsync(session.Agent, pid, busyQueue, ct)) { return Refused(LiteCodes.ComposerNotEmpty); }

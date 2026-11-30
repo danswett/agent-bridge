@@ -142,7 +142,7 @@ internal sealed partial class DeliveryLaneScheduler
                 {
                     Record(session, head.Header, head.Body, DeliveryState.Dropped, "revoked authority");
                     RemoveItem(session, head.Header.Id); fences.Remove((session, head.Header.Id));
-                    notices.Add(new(session, head.Header, $"Target {session}: dropped id={head.Header.Id} reason=revoked authority."));
+                    notices.Add(new(session, head.Header, $"Target {session}: dropped id={head.Header.Id} reason=revoked authority.", DeliveryNoticeCause.RevokedAuthority));
                     return LaneResult.Waiting;
                 }
                 if (GrantLapsed(session, head, authority.Sender))
@@ -186,22 +186,30 @@ internal sealed partial class DeliveryLaneScheduler
                 Text = item.Body, RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, QueueSubmit = submit == SubmitKey.Queue,
                 StillCurrent = Current, HandoffText = Handoff }, cancellation);
             if (handedOff is null) { return LaneResult.Waiting; }
+            DeliveryState written;
             lock (sync)
             {
                 var state = result.Outcome == AnswerOutcome.Delivered ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
-                var written = journal.Write(session, handedOff, item.Body, state, reason: result.Reason);
+                written = journal.Write(session, handedOff, item.Body, state, reason: result.Reason);
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
-                return written == DeliveryState.Delivered ? LaneResult.HandedOff : LaneResult.Unconfirmed;
             }
+            if (written == DeliveryState.Delivered) { return LaneResult.HandedOff; }
+            Unconfirmed(handedOff);
+            return LaneResult.Unconfirmed;
         }
         catch
         {
             if (handedOff is not null)
             {
                 lock (sync) { uncertain = true; gate.MarkWorkerUncertain(null); journal.Write(session, handedOff, item.Body, DeliveryState.Unconfirmed); }
+                Unconfirmed(handedOff);
             }
             throw;
         }
         finally { lock (sync) { dispatching.Remove(session); if (handedOff is not null) fences.Remove((session, item.Header.Id)); } }
+
+        // Raised after this method has left the scheduler lock; the sink keeps it for a later re-offer (S5).
+        void Unconfirmed(DeliveryHeader header) =>
+            notice(new(session, header, $"Target {session}: handoff unconfirmed; no retry.", DeliveryNoticeCause.Unconfirmed));
     }
 }
