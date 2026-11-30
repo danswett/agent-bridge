@@ -57,13 +57,11 @@ public sealed class ShardVerifyTests
         Assert.True(process.WaitForExit(180_000), "dotnet test --list-tests took over 3 minutes");
         var lines = output.Result.Split('\n').Select(l => l.Trim()).SkipWhile(l => !l.StartsWith("The following Tests are available", StringComparison.Ordinal)).Skip(1).ToArray();
         Assert.True(lines.Length > 0, $"no tests listed: {output.Result}{errors.Result}");
-        // The display name carries a theory's arguments and a generic method's type arguments ("Themed(value: 1)", "Generic<Int32>"): both come after the method name, and a term ends in
-        // a dot after a CLASS name, so they cannot change a match; the comparison drops them.
+        // Dropped here: a theory's arguments and a generic method's type arguments ("(value: 1)", "<Int32>") follow the method name, and a term ends in a dot after a CLASS name.
         return [.. lines.Where(l => l.Length > 0).Select(l => l[..(l.IndexOfAny(['(', '<']) is var cut and >= 0 ? cut : l.Length)]).Distinct().Order(StringComparer.Ordinal)];
     }
 
-    // With the remainder a method cannot run in no shard (the term that keeps it out of the remainder puts it in its own), so the plan cannot produce this; the guard is pinned directly,
-    // so a future change to the plan model cannot turn a dropped test into a pass.
+    // The plan model cannot run a method in no shard (what keeps it out of the remainder puts it in its own), so the guard is pinned directly against a future change to that model.
     [Theory]
     [InlineData(new int[0], false)]       // runs nowhere: dropped
     [InlineData(new[] { 2 }, true)]       // exactly one
@@ -77,7 +75,7 @@ public sealed class ShardVerifyTests
     }
 
     [Fact]
-    public void A_new_unlisted_look_alike_of_a_listed_class_runs_in_two_shards_and_is_named()
+    public void A_new_unlisted_name_holding_two_listed_classes_terms_runs_in_two_shards_and_is_named()
     {
         // AnswerTests (shard 1) and FlowTests (shard 2) are listed. A NEW class FlowTests in a namespace called AnswerTests holds both terms.
         var plan = ShardPlanFile.Parse("""{ "shards": 3, "projects": { "P": { "1": ["AnswerTests"], "2": ["FlowTests"] } } }""");
@@ -108,19 +106,26 @@ public sealed class ShardVerifyTests
     }
 
     [Fact]
-    public void A_static_test_in_two_shards_fails_the_command_and_every_assembly_given_is_judged()
+    public void A_static_test_in_two_shards_is_named_for_each_assembly_given_one_beside_its_own_build_of_a_framework_assembly()
     {
-        var plan = Path.Combine(Path.GetTempPath(), $"verify-{Guid.NewGuid():N}.json");
-        var project = Path.GetFileNameWithoutExtension(Dll);
-        File.WriteAllText(plan, $$"""{ "shards": 3, "projects": { "{{project}}": { "1": ["GateLeftLookTests"], "2": ["GateRightLookTests"] } } }""");
+        var dir = Directory.CreateTempSubdirectory("verify-").FullName;
         try
         {
+            // A second assembly whose folder holds its own build (another MVID) of one the ASP.NET Core framework has too, as a NuGet package leaves it. The Hub fixture needs it.
+            foreach (var file in Directory.EnumerateFiles(Path.GetDirectoryName(Dll)!, "*.dll")) { File.Copy(file, Path.Combine(dir, Path.GetFileName(file))); }
+            var other = Path.Combine(dir, "Other.Tests.dll");
+            File.Copy(Dll, other);
+            var framework = typeof(Microsoft.AspNetCore.SignalR.Hub).Assembly;
+            var bytes = File.ReadAllBytes(framework.Location);
+            bytes[bytes.AsSpan().IndexOf(framework.ManifestModule.ModuleVersionId.ToByteArray())] ^= 1;
+            File.WriteAllBytes(Path.Combine(dir, Path.GetFileName(framework.Location)), bytes);
+            var (plan, project) = (Path.Combine(dir, "plan.json"), Path.GetFileNameWithoutExtension(Dll));
+            File.WriteAllText(plan, $$"""{ "shards": 3, "projects": { "{{project}}": { "1": ["GateLeftLookTests"], "2": ["GateRightLookTests"] }, "Other.Tests": { "1": ["GateLeftLookTests"], "2": ["GateRightLookTests"] } } }""");
             var output = new StringWriter();
-            Assert.Equal(1, Program.Run(["shard-verify", "--plan", plan, "--dll", Dll, "--dll", Dll], output));
-            // Twice, once for each assembly given: neither the first --dll nor the first assembly's violations are all that count.
-            Assert.Equal(2, output.ToString().Split('\n').Count(l => l.Contains("GateRightLookTests.StaticInStaticClass would run in shards [1, 2]", StringComparison.Ordinal)));
+            Assert.Equal(1, Program.Run(["shard-verify", "--plan", plan, "--dll", Dll, "--dll", other], output));
+            foreach (var name in new[] { project, "Other.Tests" }) { Assert.Contains($"{name}: GateLeftLookTests.GateRightLookTests.StaticInStaticClass would run in shards [1, 2]", output.ToString(), StringComparison.Ordinal); }
         }
-        finally { File.Delete(plan); }
+        finally { Directory.Delete(dir, true); }
     }
 
     // Fail closed: a gate that passes because it saw nothing is worse than none.

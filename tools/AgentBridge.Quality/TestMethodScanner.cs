@@ -16,8 +16,8 @@ internal static class TestMethodScanner
 
     public static IReadOnlyList<string> Scan(string dll)
     {
-        var runtime = RuntimeEnvironment.GetRuntimeDirectory();
-        var resolver = new PathAssemblyResolver(Directory.EnumerateFiles(Path.GetDirectoryName(Path.GetFullPath(dll))!, "*.dll").Concat(Directory.EnumerateFiles(runtime, "*.dll")).Concat(AspNet(runtime)));
+        var runtime = RuntimeEnvironment.GetRuntimeDirectory();   // One path per file name below, the assembly's own folder first: two builds of one assembly cannot both load.
+        var resolver = new PathAssemblyResolver(Directory.EnumerateFiles(Path.GetDirectoryName(Path.GetFullPath(dll))!, "*.dll").Concat(Directory.EnumerateFiles(runtime, "*.dll")).Concat(AspNet(runtime)).DistinctBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase));
         using var context = new MetadataLoadContext(resolver);
         var assembly = context.LoadFromAssemblyPath(Path.GetFullPath(dll));
         var found = new SortedSet<string>(StringComparer.Ordinal);
