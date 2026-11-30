@@ -97,9 +97,8 @@ this proposal adds the launch-scope check.
 
 **Who grants it.** Two keys, both needed:
 * **Machine switch:** `agents.launch.enabled` in that machine's `config.json`, **default
-  `false`**. Changed only at the machine (the app's Settings, or `agent-bridge-host config`).
-  `LocalApi.Handler`'s `host.*` gate refuses settings inside agent sessions;
-  the new key is one more setting under that rule.
+  `false`**. Changed only at the machine. **Today that means editing the file:** `agent-bridge-host config set` accepts no
+  `agents.*` key. A control in the app's Settings is proposed, not built.
 * **Per session:** a person's launch may set `agentScope` (additive field on `session.launch`, as
   agent-principals.md §3.3 planned). Only a person client (the app, the PWA, the Windows app) may
   set it. An agent connection or a connector that sends `agentScope` is refused. With the switch
@@ -107,11 +106,15 @@ this proposal adds the launch-scope check.
   launch in v1**: their permission mode is unknown (agent-principals.md §5.3), so adoption gives
   at most `read+reply`.
 
-**Turning it off.** Setting the switch off re-scopes every live `read+reply+launch` credential on
-that machine to `read+reply` at once (the stored record changes; agent-principals.md §3.4,
-"Revocation"), and the next launch is refused. Per session: "Stop this session starting agents"
-in the app, or `agent-bridge-host agents revoke <session>`. The kill switch for all agent
-acts is `agents.enabled: false`, which makes every agent connection `read`.
+**Turning it off.** With the switch off the next agent launch is refused: the gate reads the file on every check.
+`agent-bridge-host agents revoke <session>` removes that session's credential altogether, not only its launch scope; it
+does not stop the running session. `agents.enabled: false` refuses agent launches, fleet launches and grants, `fleet.end`
+and `fleet.resume`. It does **not** make agent connections `read`, and it does not stop `agent.send`, which follows
+`agentMessaging.*` ([host-config.md](../host-config.md)).
+
+**Proposed, not built:** turning the switch off re-scoping every live `read+reply+launch` credential on that machine to
+`read+reply` at once (agent-principals.md §3.4, "Revocation"); a "Stop this session starting agents" control in the app;
+and `agents.enabled: false` making every agent connection `read`. No code does any of these.
 
 ## 2. Enforcement point
 

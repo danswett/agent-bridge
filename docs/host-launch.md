@@ -75,10 +75,13 @@ at another repository), is pointed at the session's folder with `-C`, and its ma
 Resume (#4318, [agent-resume.md](design/agent-resume.md)): `fleet.resume {version:1, request, session}` on the agent's pipe
 resumes a fleet worker in place for a coordinator, the same pipe guard as `fleet.end`. The caller's own recorded launch role
 must be listed in `agents.resume.roles` (the person sets it; empty = off); the session must be one the launch record shows
-a fleet launch, ended, and not the caller's own; it restarts with the settings the host recorded for it, never wider and
-never the machine's defaults (none recorded refuses). The launch record keeps one fleet record per session: the resume's
+a fleet launch, ended, and not the caller's own; it restarts with the settings the host recorded for it (none recorded
+refuses; a setting the machine no longer offers falls back to its default). The record holds no launch `role`, so a direct
+Copilot worker's `launch.workerMcp` narrowing is not applied again and it can get more MCP servers than before. The launch record keeps one fleet record per session: the resume's
 replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
-`busy`; every request is audited. Sessions launched before this shipped have no recorded role, so they cannot resume.
+`busy`; every request the handler takes is audited. Only the caller needs a recorded role: a session launched before roles
+were recorded cannot call `fleet.resume`, but can be resumed if it meets the conditions above. Today no session can call
+it: the host issues no session the `read+reply+launch` scope it requires.
 
 ## Answering `launch.options` without waiting for Agency (#1527)
 

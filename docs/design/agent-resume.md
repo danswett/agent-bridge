@@ -42,8 +42,12 @@ since workers legitimately name a worker role such as `default`, it just records
 agent's action is the same session resumed in place, which keeps the role its own earlier record carries (also across a
 reboot restore). A session can never set or raise its own role. Each is a test.
 
-**Known limit:** sessions launched before this ships have NO recorded role, so nobody can resume them by this op (fail
-closed) until they are relaunched; the owner resumes those by hand meanwhile.
+**Known limit:** the role is checked on the CALLER only. A session with no recorded role, including every one launched
+before this shipped, cannot resume others. The session being resumed needs no role: it can be resumed if every launch
+record for it is a fleet launch bound to a process and the host holds the settings it was launched with, even if it was
+launched before this shipped. Without those it is refused (fail closed) and the owner resumes it by hand.
+**Today no session can call it at all:** the host issues no session the `read+reply+launch` scope it requires (a launched
+session gets `read`, a fleet worker `read+reply`, an adopted one at most `read+reply`).
 
 ## Rules (each is a test)
 
@@ -53,7 +57,7 @@ closed) until they are relaunched; the owner resumes those by hand meanwhile.
 2. **Refused:** an unknown id; a session only a person launched; any session another person's host record names (nothing
    crosses people: this host's record is one person's); a derived (16-hex) id; a session already running (`running`; no
    force, no kill-and-restart, stop it first); the caller's own session; a kill switch, read-only host, excluded caller, session, fleet name or workspace (the lists fleet.end honours), or a workspace not approved.
-3. **Never wider than the original.** The resume uses the settings the host recorded when the session was launched
+3. **Never wider than the original, except MCP servers (see Known limits).** The resume uses the settings the host recorded when the session was launched
    (agent, profile, model, effort, context, and permissions as launched), never anything the caller supplies, and never
    wider: a setting the machine no longer offers falls back to its default, and settings that cannot be read refuse the
    resume. The "Ask permission only" rule in agent-launch-scope.md (lines 29 and 33) is a design-document line for NEW agent
@@ -65,7 +69,9 @@ closed) until they are relaunched; the owner resumes those by hand meanwhile.
    single-launch gate hold, and one request id resumes once. **Known limit (follow-up):** a resume does not yet take a slot
    under the host's live agent-launch limit; the shared builder cap (26) is the dispatcher's, outside the host.
 5. **Logged and audited (durable intent row NOT built).** One audit row per request under the agent's principal and chain (`fleet.resume`: session,
-   outcome, closed reason code) and a host log line. A repeat of a request id returns the first answer from memory and
+   outcome, closed reason code). The handler writes no log line of its own, so for a request it refuses before the launcher
+   that row is the record (a caller with no live agent session credential is refused earlier, at the pipe, which logs it and
+   writes no such row). A repeat of a request id returns the first answer from memory and
    resumes nothing twice; after a host restart the session is simply running, which refuses. (No durable intent row: the
    resume is not an op the gate audit knows; a follow-up if Quality wants it.)
 6. **Receipt.** `{request, outcome: resumed | refused | unconfirmed, reason?, session}`. Closed reasons reuse the fleet set
@@ -79,8 +85,11 @@ closed) until they are relaunched; the owner resumes those by hand meanwhile.
   session, one request id resumes once); the shared builder cap (26) is the dispatcher's, outside the host.
 - **Rule 5's durable intent row.** A repeat of a request id is answered from memory; after a host restart the session is simply
   running, which refuses. Not an op the gate audit knows; a follow-up if Quality wants it.
-- **Sessions launched before this ships have no recorded role,** so nobody can resume them by this op (fail closed) until
-  they are relaunched by a person; the owner resumes those by hand meanwhile.
+- **MCP servers can be wider on a resume.** The recorded settings hold no launch `role` (`RestoreLaunch`), and the resume
+  request carries none, so a direct Copilot worker that was launched with a role is resumed without the
+  `launch.workerMcp` narrowing: the host passes no MCP disable arguments.
+- **Sessions with no recorded role, including every one launched before this shipped, cannot call `fleet.resume`.** They
+  can still be resumed by a coordinator if they meet the target conditions under "Who is a coordinator".
 - **`agents.resume.roles` is the owner's step:** empty (the default) means resume is off.
 - **No new coordinators:** a coordinator session is only ever started by a person (owner decision, item 2).
 
@@ -95,6 +104,7 @@ closed) until they are relaunched; the owner resumes those by hand meanwhile.
 
 ## Where it runs, what happens when the node leaves, where state lives
 
-The host on the machine that owns the session (one machine; nothing crosses machines). If the host stops, nothing is
-pending: a resume is one request and its intent row is in the host's audit log. State: the launch record and audit log in
-the host's own folder, as for launch and stop.
+The host on the machine that owns the session (one machine; nothing crosses machines). A resume is one request and
+nothing is saved to run it later. It has no durable intent row (rule 5): its one audit row is written after the outcome, so
+a request that a host stop interrupts may have none. State: the launch record and audit log in the host's own folder, as
+for launch and stop.
