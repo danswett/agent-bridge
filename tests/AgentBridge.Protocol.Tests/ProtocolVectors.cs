@@ -918,7 +918,8 @@ public static class ProtocolVectors
 
         f.Record<TrustQuestion>(Host)
             .Valid("full", Trust)
-            .Valid("answered-at-the-machine", new TrustQuestion { Id = "trust-2", Agent = "copilot", Kind = AgentKind.Copilot, Label = "Copilot CLI", Folder = "/home/dev/x", AskedAt = T0, Answerable = false, AtMachine = "launch.trust is off on this machine" });
+            .Valid("answered-at-the-machine", new TrustQuestion { Id = "trust-2", Agent = "copilot", Kind = AgentKind.Copilot, Label = "Copilot CLI", Folder = "/home/dev/x", AskedAt = T0, Answerable = false, AtMachine = "launch.trust is off on this machine" })
+            .Valid("waiting-after-following", new TrustQuestion { Id = "trust-3", Agent = "claude", Kind = AgentKind.Claude, Label = "Claude", Folder = "/home/dev/x", AskedAt = T0, Answerable = false, AtMachine = "Waiting at a question: answer at the machine dev.", WasAskingAt = T0 });
         f.Record<TrustAnswerRequest>(Client)
             .Valid("trust", new TrustAnswerRequest { Question = "trust-1", Choice = TrustProtocol.Trust, Command = Signed })
             .Valid("quit", new TrustAnswerRequest { Question = "trust-1", Choice = TrustProtocol.Quit, Command = Signed });
