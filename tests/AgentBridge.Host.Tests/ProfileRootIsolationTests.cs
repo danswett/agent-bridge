@@ -31,7 +31,8 @@ public sealed class ProfileRootIsolationTests
     }
 
     // The read-only check made before the host is asked to write: the folder a child's config would
-    // use for the default profile is under the given root.
+    // use for the default profile is under the given root. It asks Identity.DefaultRoot in a child of
+    // this test assembly, not through the host's own LoadIdentity, and it binds no later start.
     static async Task AssertRootIsHonouredAsync(string root)
     {
         var start = Child("profile-root-child");
@@ -109,12 +110,15 @@ public sealed class ProfileRootIsolationTests
     // test of it must still be safe the day it fails: so this does what a bypassed guard would, a
     // config set from a process that is not told it is an agent's, and checks the machine's real
     // config.json files are as they were. The read-only check comes first: if the root were not
-    // honoured, the test fails there, before the host is asked to write. Should a write reach a real
-    // file anyway, it only sets usage.idleIntervalSeconds to its documented default.
+    // honoured, the test fails there, before the host is asked to write; and the start that writes
+    // must itself carry the root, or it is never run. A write that reached a real file anyway would
+    // do harm: config set rewrites the whole config.json, losing its comments and formatting, adding
+    // "version" if absent and overwriting a customised usage.idleIntervalSeconds; loading the
+    // identity also makes the profile's folder and key if there are none.
     // Inside an agent's own process tree the host refuses (exit 4) and writes no config.json; the
     // test accepts that, and the write itself is then not exercised.
     [Fact]
-    public async Task A_config_set_the_guard_does_not_refuse_writes_only_the_given_root_and_never_the_real_profile()
+    public async Task A_config_set_the_guard_does_not_refuse_writes_under_the_given_root_and_leaves_real_config_files_unchanged()
     {
         var root = HostProcessIsolation.NewRoot("config-bypass-");
         Directory.CreateDirectory(root);
@@ -130,6 +134,8 @@ public sealed class ProfileRootIsolationTests
             foreach (var arg in new[] { "config", "set", "usage.idleIntervalSeconds", "900" }) { start.ArgumentList.Add(arg); }
             HostProcessIsolation.Isolate(start, root);
             start.Environment.Remove(AgentBridge.Local.AgentAncestry.SessionVariable);
+            Assert.True(start.Environment.TryGetValue(HostProcessIsolation.RootVariable, out var bound) && bound == root,
+                "the start that writes does not carry the root, so it is not run");
             var (exit, _, error) = await RunAsync(start);
 
             Assert.Equal(before, HostProcessIsolation.RealConfigSnapshot());
@@ -140,14 +146,15 @@ public sealed class ProfileRootIsolationTests
         finally { try { Directory.Delete(root, true); } catch (DirectoryNotFoundException) { } }
     }
 
-    // A reminder with limits, not a guarantee. It reads this test project's .cs files (except this one
-    // and HostProcessIsolation.cs) and fails one that has the text ProcessStartInfo, names
-    // agent-bridge-host.dll or the assembly Location of HostSettings or AgentCredentials, and nowhere
-    // calls HostProcessIsolation.Isolate. It misses a host started any other way (the .exe, another
-    // type, the entry point), a second start left unisolated in a file that calls the helper once,
-    // and every other test project.
+    // A reminder with limits, not a guarantee: a text match. It reads this test project's .cs files
+    // (except this one and HostProcessIsolation.cs) and fails one that has the text ProcessStartInfo,
+    // has the text agent-bridge-host.dll or typeof(HostSettings).Assembly.Location (or the same for
+    // AgentCredentials), and does not contain the text "HostProcessIsolation.Isolate(". So a
+    // commented-out call, or that text in a string, passes. It also misses a host started any other
+    // way (the .exe, another type, the entry point), a second start left unisolated in a file that
+    // has the text once, and every other test project.
     [Fact]
-    public void A_host_test_file_that_names_the_host_in_a_known_way_calls_the_isolation_helper()
+    public void A_host_test_file_that_names_the_host_in_a_known_way_contains_the_isolation_call_text()
     {
         var root = AppContext.BaseDirectory;
         while (!File.Exists(Path.Combine(root, "AgentBridge.slnx"))) { root = Path.GetDirectoryName(root)!; }
