@@ -80,8 +80,9 @@ the session by hand.
 1. **Provenance, not a name.** Only a session the host's own launch record shows an agent started through the fleet route
    (`LaunchProvenance`, every record for the session `Grant == "fleet"`). Unlike stop, the process is gone, so the record is
    matched by session id alone (a new `WasFleetLaunched`); an unfinished or unreadable record refuses (fail closed). A
-   record is unfinished from before the process starts until it is bound to it. If the host stops in between, it stays, and
-   every later `fleet.resume` of that session is refused (`scope`). An unfinished record with no session id yet (a new Codex
+   record is unfinished from before the process starts until it is bound to it. If the host stops in between, it stays. It
+   also stays, with no host stop, when a started resume never registers its session (a failed launch releases only a new fleet
+   launch's reservation, which a resume does not take). Every later `fleet.resume` of that session is then refused (`scope`). An unfinished record with no session id yet (a new Codex
    launch) refuses every resume (`policy`), since the caller's role cannot be read either.
 2. **Refused:** an unknown id; a session only a person launched; any session another person's host record names (nothing
    crosses people: this host's record is one person's); a derived (16-hex) id; a session already running (`running`; no
@@ -147,4 +148,4 @@ the session by hand.
 The host on the machine that owns the session (one machine; nothing crosses machines). A resume is one request and
 nothing is saved to run it later. It has no durable intent row (rule 5): its audit row is written after the outcome, so a
 request that a host stop interrupts may have none. State: the launch record and audit log in the host's own folder, as
-for launch and stop.
+for launch and stop, and the host's restore record, which holds the settings a resume uses.

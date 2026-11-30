@@ -113,7 +113,7 @@ to another machine: the sender reads neither this switch nor `agents.enabled`, a
 (such a launch needs a `read+reply+launch` credential, which the host issues to no session today).
 `agent-bridge-host agents revoke <session>`
 removes that session's credential altogether, not only its launch scope; it does not stop the running session.
-`agents.enabled: false` refuses, on this machine: agent grant launches it receives, script fleet launches, `grants issue`,
+`agents.enabled: false` refuses, on this machine: agent grant launches it receives, script fleet launches, `scripts grant-fleet`, `grants issue`,
 `fleet.end` and `fleet.resume`. It does **not** refuse Home Assistant launches (agent presses included), the outbound grant launch above,
 `grants list`, `grants revoke` or `agent.send` (which follows `agentMessaging.*`,
 [host-config.md](../host-config.md)), and it does not make agent connections `read`.
