@@ -25,6 +25,23 @@ elevated relay-drop session below. The parent design is updated in a follow-up s
 - **Quality** attests the receipt against the bars; **the lead** approves the flip from the attested receipt.
 - A builder who wrote the code never witnesses the run.
 
+### What is SRE's and what stays a person's
+
+A deploy is SRE's. A trust, folder-trust, bypass or permission question is a person's. Issuing or repairing a
+credential, key or ACL is a person's. The F7 hand cycle is a person's because the host refuses it inside any agent
+session.
+
+The steps of this runbook that stay a person's:
+
+- **The launch grant (S1):** the owner reviews it, types its digest and issues it.
+- **Elevation:** the owner's approval of each elevated session (dry run, main run, recovery), and starting that session with any UAC
+  prompt or administrator credential, by the person the approval names (see "Who starts it" below).
+- **Trust or permission questions:** this run plans no trust press. Any such question that appears is a person's.
+- **The drain approval:** the owner confirms the hour on the day, through the Chief.
+- **The go to launch:** the Chief's go and the owner's go.
+- **Every other approval in the Approvals table**, each induced event included.
+- **Every restart this runbook gives to the OWNER** (S-2, S-1, S5, S8 and the warm-up restarts).
+
 ## Approvals: the only changes this run may make
 
 No host, trust, credential, key, ACL or permission change is made unless it is in this table with the owner's explicit approval at run
