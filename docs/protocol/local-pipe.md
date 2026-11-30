@@ -313,15 +313,17 @@ then an agent connection is refused the acting ops exactly as before.
 
 ### Renewing: `agent.renew`
 
-`{ "id": 3, "op": "agent.renew", "data": {} }` on a connection that has passed `agent.hello`; the reply is
-`{ "principal", "scope", "expiresAt", "renewed" }`, never a token. Rules: design/agent-principals.md §3.3. `renewed` is
-`false`, and nothing is written, when there is too little to gain. Refused with nothing changed: `this connection has no agent
-credential`, `script credentials do not renew`, `this scope is not renewable`, `the credential is no longer live`, `the
-credential store is unavailable`, `the caller could not be read again`, the `agent.hello` binding reasons, `the session's
-process has ended or could not be read`, `the renewal policy could not be read`, `the renewal could not be saved`, or an
-audit log that cannot be written. An older host refuses the op. host.log records a renewal (id, principal, old and new
-expiry) and a refusal (reason, id, principal), never a token or hash.
-
+`{ "id": 3, "op": "agent.renew", "data": {} }` after `agent.hello` replies `{ "principal", "scope", "expiresAt", "renewed" }`,
+never a token; `data` is not read (any shape, nothing widened). Rules: design/agent-principals.md §3.3. `renewed` is `false`,
+nothing written, when there is too little to gain. Refused with nothing changed: `this connection has no agent credential`,
+`this scope is not renewable`, `the credential is no longer live`, `the credential store is unavailable`, `the caller could not
+be read again`, the `agent.hello` binding reasons, `the session's process has ended or could not be read`, `the renewal policy
+could not be read`, `the renewal could not be saved`, or an unwritable audit log. It removes no ended record; an older host
+refuses the op. host.log records a renewal (id, principal, old and new expiry) and a refusal (reason, id, principal); the audit
+log gets `attempted` before the store is written, then `accepted`, or `refused` on a connection that said hello. A script never
+reaches the op: the script scope gate answers first, `refused: script credentials have read+reply scope: only fleet.list,
+fleet.find and agent.send are allowed; a script cannot raise its own scope`, with host.log `refused script.operation from
+<principal>: ...` and a refused `script.operation` audit row.
 ### Adopting a session the host did not launch
 
 Windows only, local pipe only: none of these ops is served or offered over the relay.

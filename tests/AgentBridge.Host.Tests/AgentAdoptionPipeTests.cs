@@ -75,7 +75,10 @@ public sealed class AgentAdoptionPipeTests : IAsyncLifetime
         Assert.True(renewed.Renewed);
         Assert.Equal((hello.Principal, hello.Scope, clock.GetUtcNow().AddDays(7)), (renewed.Principal, renewed.Scope, renewed.ExpiresAt));
         Assert.DoesNotContain(logs, l => l.Contains(token));
-        Assert.Contains(Directory.EnumerateFiles(Path.Combine(root, "audit"), "agents-*.jsonl").SelectMany(File.ReadLines), l => l.Contains(AgentProtocol.Renew));
+        store.RevokeSession(Session, "stopped");
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(AgentProtocol.Renew));
+        var rows = Directory.EnumerateFiles(Path.Combine(root, "audit"), "agents-*.jsonl").SelectMany(File.ReadLines).Where(l => l.Contains(AgentProtocol.Renew));
+        Assert.Equal(["attempted", "accepted", "refused"], rows.Select(l => JsonDocument.Parse(l).RootElement.GetProperty("outcome").GetString()));
     }
 
     [Fact]

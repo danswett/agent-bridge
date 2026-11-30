@@ -192,6 +192,7 @@ public static class LocalApi
                 if (credentials is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: agent.renew isn't available on this host"); }
                 var caller = (channel as LocalChannel)?.Peer?.Ancestry ?? ProcessAncestry.Unknown;
                 var renewal = credentials.Renew(channel, caller, held => AuditAgentAction(credentials, held, op, credentials.PrincipalOf(held), "attempted", audit));
+                if ((renewal.Renewed || renewal.Refusal is not null) && credentials.PrincipalOn(channel) is { } on) { AuditRenewal(on, renewal.Renewed ? "accepted" : "refused", audit, log); }
                 if (renewal.Credential is not { } extended) { throw new InvalidOperationException($"refused: {renewal.Refusal}"); }
                 return new AgentRenewResult(credentials.PrincipalOf(extended), extended.Scope, extended.ExpiresAt, renewal.Renewed);
             }
@@ -403,6 +404,13 @@ public static class LocalApi
         try { written = audit?.Append(entry) == true; }
         catch (Exception) { throw AgentActionAuditUnavailable(); }
         if (!written) { throw AgentActionAuditUnavailable(); }
+    }
+
+    static void AuditRenewal(string principal, string outcome, AgentAuditLog? audit, Action<string>? log)
+    {
+        try { if (audit?.Append(new("local", Guid.NewGuid().ToString("D"), principal, [], AgentProtocol.Renew, principal, outcome)) == true) { return; } }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+        log?.Invoke($"local pipe: the audit row for agent.renew ({outcome}) for {principal} could not be written");
     }
 
     static void AuditScriptAction(string? principal, string op, string outcome, AgentAuditLog? audit, string? refusal = null)

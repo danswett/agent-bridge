@@ -202,8 +202,10 @@ The credential replaces `AGENT_HA_AGENT_TOKEN`, as design.md:495 planned.
   to at most `min(7, agents.credentialDays)` days from now, never added up, and only for a day's gain (half a one-day length).
   Scripts do not renew. **Deliberate narrowing:** only `read` and `read+reply` renew. There is no outer cap. An attacker gains
   **time only**: a token held inside the session's process tree can renew while the root lives, so "every credential ends within
-  7 days without a person" no longer holds; remedies: revoke at the machine, or end the session. An expired or removed record is
-  never recreated. This replaces the person-press renewal for the session's own case.
+  7 days without a person" no longer holds; remedies: `agent-bridge-host agents revoke <session>` at the machine, or end the
+  session. An expired or removed record is never recreated. This replaces the person-press renewal for the session's own case.
+  Renewal reads only `agents.credentialDays` (any problem in the `agents` section refuses it), not `agents.enabled` or
+  `agents.issue.*`: nothing implements §3.4's revocation on a policy change, and 7 days no longer bounds that gap.
 
 ### 3.4 Local agent → host authentication
 

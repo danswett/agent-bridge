@@ -88,6 +88,7 @@ public sealed partial class AgentCredentialsTests
     [InlineData("outside", "the session's process isn't among the caller's ancestors")]
     [InlineData("reused root pid", "the process with the session's id is not the one that started it")]
     [InlineData("root gone", "the session's process has ended or could not be read")]
+    [InlineData("faulted", "the credential store is unavailable")]
     public void A_binding_or_record_that_cannot_be_verified_is_refused_and_nothing_changes(string what, string why)
     {
         var clock = new Clock(Started);
@@ -107,6 +108,7 @@ public sealed partial class AgentCredentialsTests
             case "partial ancestry": now = Inside(complete: false); break;
             case "outside": now = new([caller], true); break;
             case "reused root pid": now = Inside(started: Started.AddHours(3)); break;
+            case "faulted": Fault(store); break;
             default: alive = false; break;
         }
         var (saved, count) = (StoreBytes(), store.Count);
@@ -136,29 +138,74 @@ public sealed partial class AgentCredentialsTests
         Assert.Equal("script credentials do not renew", Renew(scripts, script).Refusal);
     }
 
+    // Something lands while a renewal is under way: during the audit when there is a day to gain, else while the policy is read.
     [Theory]
-    [InlineData("revoke", "the credential is no longer live")]
-    [InlineData("resume", "the credential is no longer live")]
-    [InlineData("root ends", "the session's process has ended or could not be read")]
-    public void A_revoke_a_resume_or_an_ended_root_that_lands_during_the_audit_wins(string what, string why)
+    [InlineData("revoke", true, "the credential is no longer live")]
+    [InlineData("resume", true, "the credential is no longer live")]
+    [InlineData("expiry", true, "the credential is no longer live")]
+    [InlineData("fault", true, "the credential store is unavailable")]
+    [InlineData("root ends", true, "the session's process has ended or could not be read")]
+    [InlineData("revoke", false, "the credential is no longer live")]
+    [InlineData("fault", false, "the credential store is unavailable")]
+    [InlineData("root ends", false, "the session's process has ended or could not be read")]
+    public void Whatever_lands_while_a_renewal_is_under_way_wins(string what, bool gain, string why)
     {
         var clock = new Clock(Started);
         var alive = true;
-        var store = Renewing(clock, alive: () => alive);
-        var (_, channel, _) = Connected(store);
-        clock.Now = Started.AddDays(6);
         byte[] after = [];
-        var decision = store.Renew(channel, Inside(), _ =>
+        Action meanwhile = () => { };
+        var store = Renewing(clock, days: () => { if (!gain) { meanwhile(); } return 7; }, alive: () => alive);
+        var (_, channel, _) = Connected(store);
+        clock.Now = Started.AddDays(gain ? 6 : 0);
+        meanwhile = () =>
         {
             if (what == "revoke") { store.RevokeSession("sess-1", "stopped"); }
             if (what == "resume") { store.Mint("sess-1", "launch-2", 100, Started, AgentProtocol.ScopeRead); }
+            if (what == "expiry") { clock.Now = Started.AddDays(7); }
+            if (what == "fault") { Fault(store); }
             alive = what != "root ends";
             after = StoreBytes();
-        });
-
-        Assert.Equal(why, decision.Refusal);
+        };
+        Assert.Equal(new AgentRenewDecision(null, false, why), store.Renew(channel, Inside(), _ => meanwhile()));
         Assert.Equal(after, StoreBytes());
     }
+
+    void Fault(AgentCredentials store)
+    {
+        store.Mint("sess-2", "launch-9", 101, Started, AgentProtocol.ScopeRead);
+        Directory.CreateDirectory(Path.Combine(root, AgentCredentials.FileName + ".tmp"));
+        store.RevokeSession("sess-2", "stopped");
+        Assert.NotNull(store.Problem);
+    }
+
+    [Fact]
+    public void A_caller_that_only_the_session_job_places_inside_renews()
+    {
+        var clock = new Clock(Started);
+        var member = false;
+        var store = new AgentCredentials(root, "machine1", clock, said.Add, (_, _) => true, reread: _ => new([Inside().Processes[0]], true), jobs: new RenewJobs(() => member));
+        var (_, channel, _) = Connected(store);
+        clock.Now = Started.AddDays(6);
+        Assert.Equal("the session's process isn't among the caller's ancestors", Renew(store, channel).Refusal);
+        member = true;
+        Assert.True(Renew(store, channel).Renewed);
+    }
+
+    // Absent, the root check would say alive and the policy 7 days: the host must pass both.
+    [Fact]
+    public void The_host_gives_the_credential_store_its_root_check_and_its_renewal_policy()
+    {
+        var at = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!Directory.Exists(Path.Combine(at.FullName, "src", "AgentBridge.Host"))) { at = at.Parent!; }
+        var program = File.ReadAllText(Path.Combine(at.FullName, "src", "AgentBridge.Host", "Program.cs"));
+        var made = Assert.Single(System.Text.RegularExpressions.Regex.Matches(program, @"new AgentCredentials\([\s\S]*?: null;")).Value;
+        Assert.Contains("rootAlive: AgentCredentials.SameProcessAlive", made);
+        Assert.Contains("renewalDays: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: var policy } ? policy.CredentialDays : null", made);
+    }
+
+    sealed class RenewJobs(Func<bool> member) : ISessionJobs
+    { public void Enroll(string k, int p, DateTimeOffset s) { } public void Release(string k) { }
+      public bool Contains(string k, int root, DateTimeOffset rootAt, int p, DateTimeOffset? s) => member(); }
 
     [Fact]
     public void Nothing_changes_when_the_audit_or_the_save_fails()
