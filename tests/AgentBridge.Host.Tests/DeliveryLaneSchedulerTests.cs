@@ -97,28 +97,42 @@ public sealed class DeliveryLaneSchedulerTests
         Assert.False(full.Add("new-fyi", priority: "fyi"));
         Assert.Contains(("new", DeliveryNoticeCause.LaneFull), full.Causes);
         Assert.Contains(("new-fyi", DeliveryNoticeCause.Overflow), full.Causes);
+
+        // Owner overflow demotes the newest system urgent, and with the queueable lane full that item is dropped instead.
+        using var demoted = new Fake();
+        for (var i = 0; i < 50; i++) { demoted.Add("n" + i); }
+        for (var i = 0; i < 10; i++) { demoted.Add("s" + i, DeliveryClass.System); }
+        Assert.True(demoted.Add("owner", DeliveryClass.Owner));
+        Assert.Equal(("s9", DeliveryNoticeCause.Overflow), Assert.Single(demoted.Causes));
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_handoff_that_cannot_be_confirmed_is_told_with_the_unconfirmed_cause(bool throws)
+    [InlineData("throws")]
+    [InlineData("journal")]
+    [InlineData("result")]
+    public async Task A_handoff_that_cannot_be_confirmed_is_told_with_the_unconfirmed_cause(string failure)
     {
         using var f = new Fake(dispatch: true);
+        if (failure == "result") { f.DispatchResult = new(AnswerOutcome.Unconfirmed); }
         var id = Guid.NewGuid();
         f.Scheduler.Offer(id, "target", new("user"), "body", () => true);
-        // The notice is raised after the delivery call returns, so wait for it.
-        var told = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        f.Noticing = () => told.TrySetResult();
         f.Sending = () =>
         {
-            if (throws) { throw new IOException("injector"); }
-            f.FailWrite = true; return Task.CompletedTask;
+            if (failure == "throws") { throw new IOException("injector"); }
+            f.FailWrite = failure == "journal"; return Task.CompletedTask;
         };
-        if (throws) { await Assert.ThrowsAsync<IOException>(() => f.Next()); }
+        if (failure == "throws") { await Assert.ThrowsAsync<IOException>(() => f.Next()); }
         else { Assert.Equal(LaneResult.Unconfirmed, await f.Next()); }
-        await told.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Contains((id.ToString("D"), DeliveryNoticeCause.Unconfirmed), f.Causes);
+        Assert.Equal((id.ToString("D"), DeliveryNoticeCause.Unconfirmed), Assert.Single(f.Causes));
+    }
+
+    [Fact]
+    public async Task A_confirmed_delivery_raises_no_notice()
+    {
+        using var f = new Fake(dispatch: true);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("user"), "body", () => true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Empty(f.Causes);
     }
 
     [Theory]

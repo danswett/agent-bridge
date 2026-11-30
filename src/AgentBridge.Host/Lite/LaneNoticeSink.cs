@@ -1,9 +1,9 @@
 namespace AgentBridge.Host.Lite;
 
-// S5: the one subscriber of LaneComposition.Notices. When the lane drops an item, or cannot confirm a handoff, it keeps one
-// line about it so the sender can read it through the pull path (Query and Status); it types into no session. The record is
-// memory for the host run, bounded, and holds ids and closed causes only: never the reason text and never message text.
-// The journal keeps the drop itself.
+// S5: a subscriber of LaneComposition.Notices (the dispatch pump is another). When the lane drops an item, or cannot confirm a
+// handoff, it keeps one line about it, which LiteDeliver returns if the same request is offered or replayed again; the
+// composition's Query and Status do not carry it. It types into no session. The record is memory for the host run, bounded, and
+// holds ids and closed causes only: never the reason text and never message text. The journal keeps the drop itself.
 internal sealed class LaneNoticeSink : IDisposable
 {
     readonly LaneComposition? lane;

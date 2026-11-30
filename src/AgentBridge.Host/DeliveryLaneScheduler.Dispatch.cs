@@ -208,7 +208,7 @@ internal sealed partial class DeliveryLaneScheduler
         }
         finally { lock (sync) { dispatching.Remove(session); if (handedOff is not null) fences.Remove((session, item.Header.Id)); } }
 
-        // Told outside the lock, as every notice is: the sender learns of it through the pull path (S5).
+        // Raised after this method has left the scheduler lock; the sink keeps it for a later re-offer (S5).
         void Unconfirmed(DeliveryHeader header) =>
             notice(new(session, header, $"Target {session}: handoff unconfirmed; no retry.", DeliveryNoticeCause.Unconfirmed));
     }

@@ -253,6 +253,34 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal($"dropped id={Req} reason=revoked authority", again.Code);
         Assert.Empty(f.Typed);
     }
+    [Theory]
+    [InlineData("OTHER", "sess-9", "hi")]
+    [InlineData("SENDER", "sess-10", "hi")]
+    [InlineData("SENDER", "sess-9", "changed")]
+    public async Task A_refused_reuse_of_a_dropped_id_is_never_given_the_first_messages_notice(string machine, string session, string text)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        using var sink = new LaneNoticeSink(lane);
+        var heard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lane.Notices += _ => heard.TrySetResult(); // after the sink's own handler
+        var deliver = f.Build(composition: lane, notices: sink);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        f.ProcessAt = DateTimeOffset.UnixEpoch.AddMinutes(1);
+        await lane.Resolve().Scheduler!.DeliverNextAsync(Target);
+        await heard.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        f.Launch(LaunchProtocol.Ask); // the new incarnation is allowed, so a fresh send reaches the lane
+        var other = Envelope(text, sender: machine, session: session);
+        var replayed = await ((ILiteReplayQuery)deliver).QueryAsync(other, text, default);
+        var sent = await deliver.DeliverAsync(other, text, default);
+        Assert.All([replayed, sent], answer =>
+        {
+            Assert.Equal(LiteKind.Refused, answer.Outcome);
+            Assert.DoesNotContain("dropped id=", answer.Code);
+        });
+        Assert.Contains("UUID belongs", sent.Code);
+        Assert.Empty(f.Typed);
+    }
     sealed class LaneRig : IDisposable
     {
         public readonly List<byte[]> Disk = [];

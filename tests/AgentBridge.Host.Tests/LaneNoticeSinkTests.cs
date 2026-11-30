@@ -3,12 +3,13 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
+using System.Text.RegularExpressions;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-// S5: what the lane tells the sender about an item it dropped or could not confirm. The sender reads it through the
-// pull path (Query and Status); nothing is typed into any session, and no message text is ever kept.
+// S5: what is kept to tell a sender about an item the lane dropped or could not confirm. LiteDeliver returns it on a re-offer
+// or replay; nothing is typed into any session, and no message text is ever kept.
 public sealed class LaneNoticeSinkTests
 {
     static LaneNoticeEvent Event(Guid id, DeliveryNoticeCause cause, string reason = "") =>
@@ -83,7 +84,7 @@ public sealed class LaneNoticeSinkTests
     }
 
     // LiteComposition.Create needs a live host to call, so this pins the wiring (#2568 S5): the composition makes the sink and hands it to
-    // LiteDeliver, and the host disposes it with the lane.
+    // LiteDeliver, and the host disposes it before the pump and the composition (declared after them).
     [Fact]
     public void The_host_builds_one_sink_for_its_lane_hands_it_to_the_receiver_and_disposes_it()
     {
@@ -93,7 +94,12 @@ public sealed class LaneNoticeSinkTests
         var gate = Source("Lite", "LiteReplyGate.cs");
         Assert.Contains("notices = new LaneNoticeSink(lane);", gate);
         Assert.Contains("Notices = notices };", gate);
-        Assert.Contains("using var laneNotices = liteDeliver.Notices;", Source("Program.cs"));
+        var program = Source("Program.cs");
+        int Declared(string statement) => Assert.Single(Regex.Matches(program, @"^[ \t]*" + Regex.Escape(statement), RegexOptions.Multiline)).Index;
+        var composition = Declared("using var laneComposition = liteDeliver.Composition;");
+        var pump = Declared("await using var lanePump = liteDeliver.Pump;");
+        var notices = Declared("using var laneNotices = liteDeliver.Notices;");
+        Assert.True(composition < pump && pump < notices);
     }
 
     [Fact]
