@@ -181,6 +181,7 @@
                 x:Name="List"
                 Grid.Row="3"
                 Padding="0,0,0,16"
+                Background="Transparent"
                 SelectionMode="Single"
                 SingleSelectionFollowsFocus="False"
                 AutomationProperties.AutomationId="Rows"

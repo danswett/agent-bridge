@@ -154,20 +154,20 @@ public sealed class MainTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(RowHold.Pointer)]
-    [InlineData(RowHold.Focus)]
-    public async Task A_pointer_over_a_row_or_focus_in_one_holds_pending_activity_until_it_ends(RowHold hold)
+    [InlineData(ListHold.Pointer)]
+    [InlineData(ListHold.Focus)]
+    public async Task A_pointer_over_the_list_or_focus_in_it_holds_pending_activity_until_it_ends(ListHold hold)
     {
         await SnapshotAsync();
         ui.Post(() =>
         {
             main.SortIndex = (int)SessionSort.Recent;
-            Card("asking").Row!.Hold(hold, true);
+            main.Hold(hold, true);
         });
         await Update("old", 2);
         Pass(TimeSpan.FromSeconds(6));
         Assert.Equal(["asking", "old"], Order());
-        ui.Post(() => Card("asking").Row!.Hold(hold, false));
+        ui.Post(() => main.Hold(hold, false));
         Assert.Equal(["old", "asking"], Order());
     }
 
@@ -178,7 +178,7 @@ public sealed class MainTests : IAsyncLifetime
         ui.Post(() =>
         {
             main.SortIndex = (int)SessionSort.Recent;
-            Card("old").Row!.Hold(RowHold.Focus, true);
+            main.Hold(ListHold.Focus, true, Card("old"));
         });
         await host.SendAsync(Events.SessionUpsert, Make.Session("old", question: Make.Choice() with { Id = "other" }, updated: Make.T0));
         await Wait.UntilAsync(() => Card("old").Session.Question?.Id == "other", "the question");
@@ -186,20 +186,50 @@ public sealed class MainTests : IAsyncLifetime
         Assert.True(TestUi.Read(() => Card("old").WantsRowFocus));
     }
 
-    [Fact]
-    public async Task Focus_in_Needs_you_holds_pending_activity_until_it_leaves()
+    // A view ends one hold before the next begins (LostFocus before GotFocus): the release waits for
+    // the events that follow, and asks again.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Passing_from_one_hold_to_the_next_applies_nothing(bool typing)
     {
         await SnapshotAsync();
+        var queued = new Queue<Action>();
+        void Set(string id, bool on)
+        {
+            if (typing) { Card(id).Editing = on; } else { main.Hold(ListHold.Focus, on); }
+        }
         ui.Post(() =>
         {
+            main.AfterEvents = queued.Enqueue;
             main.SortIndex = (int)SessionSort.Recent;
-            main.HoldNeedsYou(true);
+            Set("asking", true);
         });
         await Update("old", 2);
         Pass(TimeSpan.FromSeconds(6));
+        ui.Post(() => Set("asking", false));
+        // News between the two events moves nothing either.
+        await Update("old", 3);
+        Pass(TimeSpan.FromSeconds(1));
         Assert.Equal(["asking", "old"], Order());
-        ui.Post(() => main.HoldNeedsYou(false));
+        ui.Post(() => { Set("old", true); queued.Dequeue()(); });
+        Assert.Equal(["asking", "old"], Order());
+        ui.Post(() => { Set("old", false); queued.Dequeue()(); });
         Assert.Equal(["old", "asking"], Order());
+    }
+
+    [Fact]
+    public async Task A_new_session_after_the_interval_goes_to_the_top_alone()
+    {
+        await SnapshotAsync();
+        ui.Post(() => main.SortIndex = (int)SessionSort.Recent);
+        await Update("old", 2);
+        await Update("asking", 3);
+        Assert.Equal(["old", "asking"], Order());
+        clock.Advance(TimeSpan.FromSeconds(6));
+        await host.SendAsync(Events.SessionUpsert, Make.Session("new", updated: Make.T0));
+        await Wait.UntilAsync(() => main.Sessions.Count == 3, "the new row");
+        Assert.Equal(["new", "old", "asking"], Order());
     }
 
     async Task Update(string id, int minute)

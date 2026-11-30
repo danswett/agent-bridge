@@ -81,33 +81,38 @@ public sealed partial class MainViewModel
     }
 
     // Most recent's batches (#1858): activity moves rows together, five seconds apart at most, and
-    // not while the person points at a row, has focus in one or in Needs you, or types.
+    // not while the person points at the list, has focus in it (Needs you is its header), or types.
     RecentBatch? recent;
     DateTimeOffset? recentDue;
-    readonly HashSet<(SessionCardViewModel Card, RowHold Kind)> holds = [];
-    bool needsYouHeld;
+    readonly HashSet<ListHold> holds = [];
+    SessionCardViewModel? focusedRow;
+    bool releasing;
 
-    bool Held => needsYouHeld || holds.Any(h => Sessions.Contains(h.Card)) || Sessions.Any(c => c.Editing);
+    bool Held => releasing || holds.Count > 0 || Sessions.Any(c => c.Editing);
 
-    // Focus is in Needs you, or has left it (the view's call).
-    public void HoldNeedsYou(bool on)
+    // Runs an action once the events already raised have been handled (the view gives its queue).
+    public Action<Action> AfterEvents { get; set; } = then => then();
+
+    // The pointer is over the list, or focus is in it, on this row if on one (the view's calls).
+    public void Hold(ListHold kind, bool on, SessionCardViewModel? row = null)
     {
-        if (needsYouHeld == on) { return; }
-        needsYouHeld = on;
+        if (kind == ListHold.Focus) { focusedRow = row; }
+        if (!(on ? holds.Add(kind) : holds.Remove(kind))) { return; }
         if (!on) { Release(); }
     }
 
-    // The pointer is over a row, or focus is in it (a view's call, as the pointer and focus come and
-    // go). The last hold to end applies what waited, once five seconds have passed since the last batch.
-    public void Hold(SessionCardViewModel card, RowHold kind, bool on)
-    {
-        if (!(on ? holds.Add((card, kind)) : holds.Remove((card, kind)))) { return; }
-        if (!on) { Release(); }
-    }
-
+    // The last hold to end applies what waited, once five seconds have passed since the last batch.
+    // Not at once: passing from one text box to the next ends a hold before the next one begins, so
+    // the list stays held until the events that follow have run, and is then asked again.
     void Release()
     {
-        if (Order.Sort == SessionSort.Recent && !Held) { Rearrange(); }
+        if (releasing) { return; }
+        releasing = true;
+        AfterEvents(() =>
+        {
+            releasing = false;
+            if (Order.Sort == SessionSort.Recent && !Held) { Rearrange(); }
+        });
     }
 
     void Hook(SessionCardViewModel card)
@@ -153,7 +158,7 @@ public sealed partial class MainViewModel
         {
             var key = KeyOf(c);
             // A row that moves keeps focus, as after a keyboard or menu move.
-            if (recent.Moved.Contains(key) && holds.Contains((c, RowHold.Focus))) { c.WantsRowFocus = true; }
+            if (recent.Moved.Contains(key) && c == focusedRow) { c.WantsRowFocus = true; }
             c.Pinned = pins.Contains(c);
             // The row open in the session pane sees its news as it comes (ui.md §6.1, Unread).
             if (c == open) { Order.MarkSeen(key, c.Session.Activity?.ResponseTurn); }
@@ -212,7 +217,7 @@ public sealed partial class MainViewModel
 public sealed record EndedRow(string Key, string Title, string Meta);
 
 // What holds Most recent still while it lasts (#1858); typing is the card's Editing.
-public enum RowHold { Pointer, Focus }
+public enum ListHold { Pointer, Focus }
 
 // What a card's menu, keyboard and drag do to its place in the list (#164).
 public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
@@ -225,5 +230,4 @@ public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
     public bool MoveDown() => main.Move(card, 1);
     public void TogglePin() => main.SetPinned(card, !card.Pinned);
     public bool Drop(string dragged, bool after) => main.Place(dragged, card, after);
-    public void Hold(RowHold kind, bool on) => main.Hold(card, kind, on);
 }
