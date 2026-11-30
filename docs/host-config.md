@@ -61,8 +61,16 @@ never create the key.
 The host's compiled reaper uses Fleet's lifecycle policy, with one idle reviewer
 kept on each machine. `reaper.live` defaults to false. `reaper.machineId` must
 match this host, with explicit `isVm: true` and `ownerLaptop: false`; unknown
-classification never permits ending. Keep the actual IDs and `protectedIds` /
-`protectedNames` lists in this private profile config, never in the repository.
+classification never permits ending. Keep the actual IDs and the `protectedIds`
+list in this private profile config, never in the repository.
+The policy decides by ID only ([#4745](https://github.com/danswett/agent-bridge/issues/4745)):
+a session's name never protects it, ends it or gives it a role. A row needs a whole
+session id (8-4-4-4-12 hex, either case) and a recorded builder or reviewer role,
+which the adapter still to be built must take from the host's launch record for that
+id. To keep a session, list its id in `protectedIds`. Every session is kept when the
+protected ids, `protectedNames` or the recorded stop intents were not read, when an
+entry of `protectedIds` or of the stop intents is not a whole session id, or when
+`protectedNames` has any entry: move those to `protectedIds`.
 `approvedReceipt` and `approvedSha256` bind SRE approval to a first dry-run receipt.
 Missing tool, custody, completion or PR evidence means KEEP, not a safe default.
 Builders require clean, unstashed, non-operation git state and HEAD contained in

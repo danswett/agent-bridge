@@ -651,7 +651,12 @@ Power-loss durability is not established. Beyond that queue it does not change t
 publish acks, or provide native receipt. Slice a stores it in the host identity folder and drains each node only
 from that session's reply pass; the crash window between typing and recording delivery remains (see above).
 
-**`tools/agents/reply-session.ps1`** is the in-repo sender. It posts the payload with a rid, waits
+**`tools/agents/reply-session.ps1`** is the in-repo sender. Its target is a full session id
+(8-4-4-4-12 hex, either case; its node id is the first 16 hex digits) or the exact
+`agent_bridge_<16 lowercase hex>` node id. A session's name, a folder name, a shortened or undashed
+id, or any other text is not sent (exit 1) before Home Assistant is asked anything: a name is not an
+identity, so none is looked up ([#4745](https://github.com/danswett/agent-bridge/issues/4745)).
+It posts the payload with a rid, waits
 for the reply sensor to show its own stamp (there is one slot per node, so rapid sends can overwrite
 each other), presses Send, then waits for the host's ack for its own rid. It prints `sent to <node>`
 (exit 0) only on `delivered` followed by a turn on the session's status sensor within `-StatusSeconds`
@@ -662,7 +667,7 @@ is held through this wait, so another send from the machine cannot start a turn 
 the host said `delivered` but no turn showed (or the status could not be read), so the reply is treated as not
 delivered (#150); check the session before resending. Exit 2: `unconfirmed` (it may have arrived), or a
 `duplicate` ack (the host handled the rid earlier and typed nothing now, so it is never reported as sent). Exit 3: `refused`, or no ack within `-AckSeconds` (default 20); retry with `-Rid` so the
-host drops a duplicate. Exit 1: not sent (bad input, no token, Home Assistant unreachable). Exit 4: the reply is
+host drops a duplicate. Exit 1: not sent (bad input or target, no token, Home Assistant unreachable). Exit 4: the reply is
 stuck in the session's input box (#150): refused because text is already typed there, or `unconfirmed` because
 the host typed it but its Enter never went and its words are still in the box. Every later reply is refused
 too, so stop retrying until it is sent or cleared at the machine. Sends from one machine are serialized by a
