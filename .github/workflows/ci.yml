@@ -247,6 +247,20 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
+      # #4465: the silent-revert guard. A warning, never a failure: for every line this pull request deletes against its base it names the merged pull request that last changed it (git blame at the
+      # base, which on a pull request is HEAD^1 of the merge commit) and the public or internal test method on the line right after a deleted [Fact] or [Theory] line, static or not (a method whose attribute line the diff keeps, a [Theory] with [InlineData] between, or another attribute between is not named; see quality/README.md). The plan job has no secrets; blame needs history, so the 2-commit checkout is deepened first.
+      - name: Silent-revert guard (a warning only, #4465)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # Blame needs history only for the deleted lines: the base's last 1000 commits, not every branch (git fetch --unshallow origin deepens them all). A fetch that fails or runs over
+          # 60 s is skipped, and the tool then says what it could not check; the tool has its own caps (--max-seconds is checked only between git calls, --max-lines bounds the blame), so this step's 5-minute timeout is the only hard bound and a killed step prints no note.
+          timeout 60 git fetch --no-tags --depth=1000 origin "$(git rev-parse HEAD^1)" || echo "::notice title=silent-revert::history fetch skipped: older lines are not checked"
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll silent-revert --base HEAD^1 --head HEAD --pr "$PR" --summary "$GITHUB_STEP_SUMMARY" --max-seconds 90 --max-lines 20000
       - name: What runs and why
         id: select
         shell: pwsh
