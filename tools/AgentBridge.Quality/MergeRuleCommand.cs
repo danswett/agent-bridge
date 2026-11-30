@@ -205,6 +205,8 @@ static class MergeRuleCommand
         public bool CodexWaiver { get; init; }
         /// <summary>The time, for how long a main run has been unreadable.</summary>
         public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
+        /// <summary>Starts one run's job-list read. A test passes one that has finished before the walk looks at it (#4704).</summary>
+        public Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead> StartRead { get; init; } = OnOwnThread;
         public IGitHub GitHub { get; } = github;
         public MergeRuleConfig Config { get; } = config;
         public string Slug { get; } = slug;
@@ -296,7 +298,8 @@ static class MergeRuleCommand
     }
 
     public static int Run(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout = null,
-        Func<DateTimeOffset>? utcNow = null, Func<string, string?>? variable = null)
+        Func<DateTimeOffset>? utcNow = null, Func<string, string?>? variable = null,
+        Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead = null)
     {
         var options = ParseOptions(args);
         var modes = new[] { "pr", "sha", "all" }.Count(options.ContainsKey);
@@ -326,6 +329,7 @@ static class MergeRuleCommand
         var session = new Session(github, config, slug, config.Arm64Waiver?.Active() == true)
         {
             Now = utcNow ?? (() => DateTimeOffset.UtcNow),
+            StartRead = startRead ?? OnOwnThread,
             CodexWaiver = config.CodexWaiver is { } codexWaiver && codexWaiver.Switch == "CODEX_WAIVER" && (variable ?? Environment.GetEnvironmentVariable)(codexWaiver.Switch) == "on",
             PostMerge = PostMergeJobs(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "catalog.yml"), output),
         };
@@ -883,22 +887,26 @@ static class MergeRuleCommand
         body.TryGetProperty("workflow_runs", out var runs) && runs.ValueKind == JsonValueKind.Array && runs.GetArrayLength() > 0
         && runs.EnumerateArray().All(r => r.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String && status.GetString() == "completed");
 
-    // One run's job list, read on a thread of its own: the read blocks on a gh process, and on a busy or small pool it would queue behind other
-    // work and the reads would not overlap after all. A COMPLETED run's task is shared by every walk of the evaluation (#4604), started once; a run
+    // A job-list read has a thread of its own: it blocks on a gh process, and on a busy or small pool it would queue behind other work and the
+    // reads would not overlap after all.
+    static JobsRead OnOwnThread(Func<(List<JsonElement> Jobs, bool Unreadable)> read) =>
+        Task.Factory.StartNew(read, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+    // One run's job list. A COMPLETED run's task is shared by every walk of the evaluation (#4604), started once; a run
     // still going is read afresh each time (its jobs change), and so is one whose last read failed or found it unreadable.
     static JobsRead RunJobsTask(Session session, JsonElement run)
     {
-        JobsRead Start() => Task.Factory.StartNew(() => ReadRunJobs(session, run), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        JobsRead Start() => session.StartRead(() => ReadRunJobs(session, run));
         if (!run.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String || status.GetString() != "completed") { return Start(); }
         var id = run.GetProperty("id").GetInt64();
-        var kept = session.RunJobs.GetOrAdd(id, _ => new Lazy<JobsRead>(Start));
-        var task = kept.Value;
-        if (task.IsCompleted && (!task.IsCompletedSuccessfully || task.Result.Unreadable))
+        // Only a read that was here before this call is judged. One started now is this walk's own, however fast it ends: judging it too read
+        // a run again whenever the read finished first, so a run unreadable on both reads could answer a third and not be skipped (#4704).
+        if (session.RunJobs.TryGetValue(id, out var earlier) && earlier.IsValueCreated && earlier.Value is { IsCompleted: true } done
+            && (!done.IsCompletedSuccessfully || done.Result.Unreadable))
         {
-            session.RunJobs.TryRemove(new KeyValuePair<long, Lazy<JobsRead>>(id, kept));
-            return session.RunJobs.GetOrAdd(id, _ => new Lazy<JobsRead>(Start)).Value;
+            session.RunJobs.TryRemove(new KeyValuePair<long, Lazy<JobsRead>>(id, earlier));
         }
-        return task;
+        return session.RunJobs.GetOrAdd(id, _ => new Lazy<JobsRead>(Start)).Value;
     }
 
     // The runs read ahead (CompletedMainCore) are all finished when this ends, whether the walk reached

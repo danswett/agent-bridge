@@ -76,6 +76,9 @@ public sealed class LaunchServiceOptions
     // here. Null: not known, and nothing is refused. Only Codex is asked (see CodexHooksMissing).
     public Func<string, bool>? HooksNotSetUp { get; init; }
     public LaunchConfig Config { get; init; } = LaunchConfig.Default;
+    // The coordinator roles the person listed in agents.resume.roles, read when a launch names one. Null or empty: not checked (the role is
+    // recorded and has no authority until a person lists it). Listed: a person's launch naming another role is a typo, refused with the list.
+    public Func<IReadOnlyList<string>>? CoordinatorRoles { get; init; }
     public bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
     public bool HomeAssistantEnabled { get; init; }
     public Uri? HomeAssistantBaseUrl { get; init; }
@@ -339,10 +342,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // executable and each resumable session's entry.
     internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null);
 
-    // cached: answer from the last sessions scan without waiting for one (launch.options); a launch
-    // waits for a scan, since it validates a resume against the list. Only launch.options is logged.
+    // cached: answer from the last sessions scan without waiting for one (launch.options); a resume
+    // waits for a scan, since it is validated against the list. Only launch.options is logged.
     // budget: expires the folder checks of launch.options; a launch has none.
-    async Task<Resolved> ResolveAsync(CancellationToken ct, bool cached = false, CancellationToken budget = default)
+    // listResumable: false for a launch that resumes nothing. The list is all it would be used for,
+    // and building it (Agency's scan, every store's transcripts, each folder's check) held new
+    // sessions for most of a minute on a busy machine.
+    async Task<Resolved> ResolveAsync(CancellationToken ct, bool cached = false, CancellationToken budget = default, bool listResumable = true)
     {
         var clock = TimeProvider.System;
         var phase = clock.GetTimestamp();
@@ -388,7 +394,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             .ToList();
 
         Lap();
-        var (entries, pending, omitted) = await ResumableAsync(executables, live, cached, ct, budget);
+        var (entries, pending, omitted) = listResumable ? await ResumableAsync(executables, live, cached, ct, budget) : ([], false, null);
         if (omitted is not null)
         {
             // Off the caller's path: a slow log writer must not hold the reply the budget exists to bound.
@@ -660,7 +666,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     async Task<ResumeEntry?> FindAsync(IReadOnlyDictionary<string, string> executables, string id, CancellationToken ct)
     {
         bool Same(ResumeEntry e) => string.Equals(e.Id, id, StringComparison.OrdinalIgnoreCase);
-        if ((await CandidatesAsync(executables, false, ct)).Entries.FirstOrDefault(Same) is { } listed) { return listed; }
+        // Building the resume list just waited for a scan, so the list is taken as held: with no
+        // scan that ever worked, waiting again doubled a restore's delay. With resume lists off
+        // (resumeCount 0) nothing has scanned yet, and this does.
+        if ((await CandidatesAsync(executables, Config.ResumeCount > 0, ct)).Entries.FirstOrDefault(Same) is { } listed) { return listed; }
         var kinds = new HashSet<string>(StringComparer.Ordinal);
         if (executables.ContainsKey("claude")) { kinds.Add("claude"); }
         if (executables.ContainsKey("codex")) { kinds.Add("codex"); }
@@ -888,7 +897,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
-        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null);
+        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null);
 
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
@@ -912,12 +921,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 return Refused("Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo");
             }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
+            // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
+            if (request.CoordinatorRole is not null && (fleet || peer.StartsWith("agent:", StringComparison.Ordinal)))
+            { return Refused("a coordinator role is for a person's launch, not an agent's or a script's"); }
+            if (request.CoordinatorRole is { } named && options.CoordinatorRoles?.Invoke() is { Count: > 0 } listed && !listed.Contains(named, StringComparer.Ordinal))
+            { return Refused($"'{named}' is not a coordinator role this machine lists in agents.resume.roles; use one of: {string.Join(", ", listed)}"); }
             var settings = string.Join(", ", new[] { ("agent", request.Agent), ("workspace", request.Workspace), ("resume", request.Resume), ("profile", request.Profile), ("model", request.Model), ("effort", request.Effort), ("context", request.Context), ("permissions", request.Permissions) }
                 .Where(x => x.Item2 is not null).Select(x => $"{x.Item1}={x.Item2}"));
             log($"launch {Short(key)} received ({(settings.Length > 0 ? settings : "machine defaults")}; prompt of {(request.Prompt ?? "").Length} chars{((request.Attachments?.Count ?? 0) > 0 ? $", {request.Attachments!.Count} attachment(s)" : "")})");
             if (BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
 
-            var resolved = await ResolveAsync(ct);
+            // Settle reads the resume list for a resume only; a transfer brings its own session.
+            var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null);
             // A resume not on the list while discovery is held may be of a session that is
             // running unseen; that cannot be told until a complete pass, so it waits.
             if (request.Resume is { } resumeId && source.Held is { } held
@@ -1116,7 +1131,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var allowAll = (r.Permissions ?? Config.Permissions) == LaunchProtocol.AllowAll;
 
         return (new Plan(launcher, resolved.Executables[launcher.Id], directory, workspace?.Label, workspace?.Isolate == true ? workspace : null, resume, where,
-            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role), null);
+            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole), null);
     }
 
     // No account checker is a refusal, not a pass: production always wires one, and a launch must
@@ -1352,13 +1367,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 // Atomic and durable: counted and reserved in the launch record's own lock (#2770).
                 if (options.FleetAdmission?.Invoke() is not { } fleetLimits) { return Refused("the fleet launch limits could not be read"); }
-                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.Role, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id)) is { } full)
+                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id)) is { } full)
                 { return Refused(full); }
             }
             else
             {
                 provenance.Preparing(key, sessionId, fleet ? "fleet" : null,
-                    provenance.RoleFor(plan.Role, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume);
+                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume);
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;
@@ -1513,6 +1528,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         catch (Exception) { screen = new ConsoleScreen(null, "unreadable"); }
                     }
                     var question = StartupQuestions.Read(screen.Rows);
+                    // A window that can't be read has not shown that its question went away.
+                    if (screen.Rows is not null) { p.LastRead = question; }
                     p.Ready = p.Launcher.RegistersBeforeReady && StartupQuestions.CopilotReady(screen.Rows);
                     // Read again on every look while it waits: what is shown to a person is what
                     // the window shows now.
@@ -1565,7 +1582,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // only seen by following, so stopping now would read a session that started as not.
                 if (now - p.At >= followFor && Volatile.Read(ref p.Answering) == 0)
                 {
-                    log(p.RegisteredAt is null
+                    // #4710: one left waiting for a person must not read as one that was merely slow.
+                    var at = p.LastRead switch
+                    {
+                        StartupQuestion.Trust => "a folder-trust question",
+                        StartupQuestion.BypassPermissions => "a Bypass Permissions question",
+                        StartupQuestion.HooksReview => "a hooks-review question",
+                        _ => null,
+                    };
+                    log(at is not null
+                        ? $"launch {Short(p.Key)}: {label}: pid {p.Window ?? p.Started.ProcessId} was still at {at} when last read; stopped watching"
+                        : p.RegisteredAt is null
                         ? $"launch {Short(p.Key)}: {label} (pid {p.Started.ProcessId}) did not register within {followFor.TotalMinutes:0} minutes; stopped watching"
                         : $"launch {Short(p.Key)}: {label} in {p.Where} registered, but its window was not seen ready within {followFor.TotalMinutes:0} minutes; stopped watching");
                     return;
@@ -2131,6 +2158,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public Action<string>? AuditRegistered;
         public TaskCompletionSource<LaunchResult> Decided { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public volatile StartupQuestion Question;
+        // The question in the last window that could be read, said when following ends (#4710).
+        public StartupQuestion LastRead;
         // Seen to close after a person's Quit: it asks nothing from then on, whatever Question
         // says. Never unset, so a reader needs no lock against the follower's write (Asks).
         public volatile bool Closed;
