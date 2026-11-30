@@ -5,7 +5,8 @@ using Xunit;
 public sealed class SessionReaperPolicyTests
 {
     static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-11-18T05:00:00Z");
-    internal static ReaperSession Builder(string id = "fixture-1") => new(id, $"SG Builder {id}", "fixture-vm")
+    const string First = "0000000a-0000-4000-8000-00000000000a", Second = "0000000b-0000-4000-8000-00000000000b";
+    internal static ReaperSession Builder(string id = First) => new(id, $"SG Builder {id}", "fixture-vm")
     {
         Role = ReaperRole.Builder, State = "idle", At = Now, IdleSince = Now.AddMinutes(-60),
         RunningTools = 0, AskingQuestion = false, Held = false, Private = false, Keep = false,
@@ -13,7 +14,8 @@ public sealed class SessionReaperPolicyTests
         Git = new(true, true, true, false, new('a', 40), new('b', 40), 0, 0),
     };
     internal static ReaperSnapshot Snapshot(params ReaperSession[] rows) => new("fixture-vm", Now, true, true, false, rows);
-    static IReadOnlyList<ReaperDecision> Plan(params ReaperSession[] rows) => SessionReaperPolicy.Plan(Snapshot(rows), Now);
+    static IReadOnlyList<ReaperDecision> Plan(params ReaperSession[] rows) => Plan(Snapshot(rows));
+    static IReadOnlyList<ReaperDecision> Plan(ReaperSnapshot snapshot) => SessionReaperPolicy.Plan(snapshot, Now, [], [], []);
 
     [Fact]
     public void Same_name_remote_ancestry_needs_no_tracking_upstream()
@@ -23,17 +25,66 @@ public sealed class SessionReaperPolicyTests
     }
 
     [Theory]
-    [InlineData("Lead")]
-    [InlineData("Chief")]
-    [InlineData("Reader")]
-    [InlineData("F-Chain")]
-    [InlineData("Builder 618")]
-    [InlineData("Builder KEEP")]
-    [InlineData("Builder held")]
-    [InlineData("Builder private")]
-    [InlineData("Builder Reviewer")]
-    public void Protected_or_ambiguous_names_stay(string name) =>
-        Assert.False(Assert.Single(Plan(Builder() with { Name = $"SG {name}" })).Eligible);
+    [InlineData("SG Team Lead")]
+    [InlineData("SG Builder KEEP held private")]
+    [InlineData("SG Builder 618")]
+    [InlineData("SG Reviewer")]
+    [InlineData("")]
+    public void A_name_never_protects_a_session_or_changes_its_role(string name) =>
+        Assert.True(Assert.Single(Plan(Builder() with { Name = name })).Eligible);
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData((ReaperRole)7)]
+    public void A_name_never_grants_a_role_that_is_not_recorded(ReaperRole? role) =>
+        Assert.False(Assert.Single(Plan(Builder() with { Name = "SG Builder", Role = role })).Eligible);
+
+    [Fact]
+    public void Two_sessions_with_one_name_are_two_sessions() =>
+        Assert.All(Plan(Builder() with { Name = "same" }, Builder(Second) with { Name = "same" }), row => Assert.True(row.Eligible));
+
+    [Theory]
+    [InlineData("SG Builder 7")]
+    [InlineData("0000000a")]
+    [InlineData("agent_bridge_0000000a00004000")]
+    [InlineData("0000000a00004000800000000000000a")]
+    [InlineData(First + " ")]
+    public void An_id_that_is_not_a_whole_session_id_is_unknown(string id) =>
+        Assert.False(Assert.Single(Plan(Builder(id))).Eligible);
+
+    [Fact]
+    public void One_id_in_two_letter_cases_is_one_session_protected_or_already_stopped()
+    {
+        var upper = First.ToUpperInvariant();
+        Assert.All(Plan(Builder(), Builder(upper) with { Name = "other" }), row => Assert.False(row.Eligible));
+        Assert.False(Assert.Single(SessionReaperPolicy.Plan(Snapshot(Builder()), Now, [upper], [], [])).Eligible);
+        Assert.False(Assert.Single(SessionReaperPolicy.Plan(Snapshot(Builder()), Now, [], [], [upper])).Eligible);
+        Assert.True(Assert.Single(SessionReaperPolicy.Plan(Snapshot(Builder()), Now, [Second], [], [Second])).Eligible);
+    }
+
+    [Theory]
+    [InlineData("ids absent")]
+    [InlineData("ids hold a name")]
+    [InlineData("ids hold a node id")]
+    [InlineData("ids hold a null")]
+    [InlineData("names absent")]
+    [InlineData("names listed")]
+    [InlineData("stops absent")]
+    [InlineData("stops hold a name")]
+    public void An_absent_or_unreadable_list_keeps_every_session(string bad)
+    {
+        string[]? ids = bad switch
+        {
+            "ids absent" => null, "ids hold a name" => ["SG Builder 7"], "ids hold a node id" => ["agent_bridge_0000000b00004000"],
+            "ids hold a null" => [null!], _ => [],
+        };
+        string[]? names = bad switch { "names absent" => null, "names listed" => ["SG Builder 7"], _ => [] };
+        string[]? stops = bad switch { "stops absent" => null, "stops hold a name" => ["SG Builder 7"], _ => [] };
+        Assert.False(Assert.Single(SessionReaperPolicy.Plan(Snapshot(Builder()), Now, ids, names, stops)).Eligible);
+    }
+
+    [Fact]
+    public void Absent_sessions_plan_nothing() => Assert.Empty(Plan(Snapshot() with { Sessions = null! }));
 
     [Theory]
     [InlineData("tools")]
@@ -71,17 +122,17 @@ public sealed class SessionReaperPolicyTests
         var snapshot = Snapshot(Builder());
         foreach (var bad in new[] { snapshot with { IsVm = null }, snapshot with { OwnerLaptop = true },
             snapshot with { Complete = false }, snapshot with { At = Now.AddSeconds(-91) } })
-            Assert.False(Assert.Single(SessionReaperPolicy.Plan(bad, Now)).Eligible);
+            Assert.False(Assert.Single(Plan(bad)).Eligible);
         Assert.All(Plan(Builder(), Builder()), row => Assert.False(row.Eligible));
-        Assert.False(Assert.Single(SessionReaperPolicy.Plan(snapshot, Now, ["fixture-1"])).Eligible);
+        Assert.False(Assert.Single(SessionReaperPolicy.Plan(snapshot, Now, [First], [], [])).Eligible);
     }
 
     [Fact]
     public void Each_machine_keeps_one_local_reviewer_and_requires_an_explicit_verdict()
     {
-        var a = Builder("a") with { Name = "SG Reviewer a", Role = ReaperRole.Reviewer,
+        var a = Builder() with { Name = "SG Reviewer a", Role = ReaperRole.Reviewer,
             Verdict = ReaperVerdict.Clean, VerdictAt = Now };
-        var b = a with { Id = "b", Name = "SG Reviewer b" };
+        var b = a with { Id = Second, Name = "SG Reviewer b" };
         Assert.Single(Plan(a, b), row => row.Eligible);
         Assert.False(Assert.Single(Plan(a)).Eligible);
         Assert.DoesNotContain(Plan(a, b with { Machine = "elsewhere" }), row => row.Eligible);
