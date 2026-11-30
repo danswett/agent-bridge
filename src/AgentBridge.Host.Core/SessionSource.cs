@@ -709,6 +709,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsCodexAppServer(p.CommandLine)).Select(p => p.Id));
             HoldForPidless(observed, accounted, pidless!, holds);
         }
+        // Nor is a search a listed Claude is running: the classifier says which (Claude only).
+        accounted.UnionWith(observed.SearchHelpers);
         // The host's own usage probe is nobody's session (#200), and nor is the `claude auth status`
         // it asks before one, though only when this host started it: a person's own run of it holds
         // as any Claude process does.
