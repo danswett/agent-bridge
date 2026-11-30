@@ -154,6 +154,8 @@ public sealed class LaunchServiceOptions
     public Func<FleetLimits?>? FleetAdmission { get; init; }
     public Func<WorkspaceConfig, WorktreeResult, string, string?>? AgentWorktreeCheck { get; init; }
     public Func<Guid, string, string, bool>? AgentWorktreeRefusalAudit { get; init; }
+    // The most launches left waiting at a question that are listed at once (#4742); a test lowers it.
+    internal int MostLeftListed { get; init; } = 16;
 
     // Brings sessions from the account's other machines (session.launch's transfer). Null: none.
     public ISessionFetcher? Transfers { get; init; }
@@ -1547,6 +1549,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     }
                     if (question != p.Question && !p.Closed)
                     {
+                        // Before the question is listed: when it first asked is what its one notice is kept by.
+                        if (question == StartupQuestion.Trust) { p.TrustAt ??= now; }
                         p.Question = question;
                         if (question == StartupQuestion.Trust)
                         {
@@ -1618,11 +1622,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var alive = unready is null ? null : AgentHeld(p, unready);
             // What waits for a person stays listed until they act or its process dies (#4742).
             var asking = p.RegisteredAt is null && p.LastRead != StartupQuestion.None ? LeftAsking(p) : null;
+            if (asking is not null) { DropAnswered(); }
+            var full = false;
             lock (pendingGate)
             {
-                // In one step, so no list sees it twice or not at all.
                 pending.Remove(p);
-                if (asking is not null) { leftAsking.Add((p, asking)); }
+                if (asking is not null) { leftAsking.Add((p, asking)); full = leftAsking.Count > options.MostLeftListed; }
                 if (unready is not null && alive is not null && !p.RegisteredLate)
                 {
                     neverReady[unready] = new Unready(alive, p.Launcher.Label, p.Launcher.RegistersBeforeReady,
@@ -1630,6 +1635,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     holding = true;
                 }
             }
+            if (full) { log($"launch {Short(p.Key)}: pid {p.Started.ProcessId} is waiting at a question but is not listed: {options.MostLeftListed} launches already are; it is listed once one of them goes"); }
             if (holding) { log($"launch {Short(p.Key)}: replies to session {Short(unready!)} wait for its own transcript activity or it exits"); }
             if (p.Reservation is { } token && p.Worktree is { } worktree)
             {
@@ -1890,17 +1896,22 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     const int MostTrustQuestions = 4;
 
     // Folder-trust questions launched agents are waiting on now, newest first; then every launch left at a question
-    // when the host stopped reading its window. Those are never cut by age or count, so none can push another off.
+    // when the host stopped reading its window, oldest first and at most MostLeftListed: a newer one waits for a place,
+    // so none can push another off.
     public IReadOnlyList<TrustQuestion> TrustQuestions()
     {
         DropAnswered();
         List<Pending> waiting;
         List<TrustQuestion> left;
+        int more;
         lock (pendingGate)
         {
             waiting = [.. pending.Where(x => x.Asks(StartupQuestion.Trust) && x.Trust is not null).OrderByDescending(x => x.TrustAt)];
-            left = [.. leftAsking.Select(x => x.Listed)];
+            left = [.. leftAsking.Take(options.MostLeftListed).Select(x => x.Listed)];
+            more = leftAsking.Count - left.Count;
         }
+        // Nothing that waits is silent: the last one listed says how many more there are, in a label every client shows.
+        if (more > 0) { left[^1] = left[^1] with { Label = $"{left[^1].Label} ({more} more waiting, not listed)" }; }
         return [.. waiting.Take(MostTrustQuestions).Select(Question), .. left];
     }
 
@@ -1909,7 +1920,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         List<(Pending Launch, TrustQuestion Listed)> left;
         lock (pendingGate) { left = [.. leftAsking]; }
-        // Outside pendingGate: the source is read with no lock of this one's held.
         var over = left.Where(x => !starter.Running(x.Launch.Started) || Appeared(x.Launch)).ToHashSet();
         if (over.Count > 0) { lock (pendingGate) { leftAsking.RemoveAll(over.Contains); } }
     }
@@ -1920,7 +1930,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : source.Snapshot().Any(s => s.Agent == p.Launcher.Kind && source.ProcessOf(s.Id) is { } process && starter.Owns(p.Started, process.Id) == true);
 
     // How a launch is listed once its window is no longer read: for the machine only, and as of the last read.
-    // A folder-trust question keeps its id, so the notice already sent for it stays the only one.
+    // A folder-trust question keeps its id, and when it first asked, which its one notice is kept by.
     TrustQuestion LeftAsking(Pending p)
     {
         var asking = p.LastRead switch

@@ -501,7 +501,6 @@ test.describe('a folder-trust question', () => {
     await expect(card(page).getByRole('button')).toHaveCount(0);
   });
 
-  // #4742: the machine stopped reading that window, so nothing is offered, whatever else the question says.
   test('a launch left waiting at a question names the machine and when it was asking, and offers nothing to press', async ({ page }) => {
     await openDemo(page);
     await ask(page, { ...QUESTION, answerable: true, wasAskingAt: '2026-11-30T03:06:00Z' });

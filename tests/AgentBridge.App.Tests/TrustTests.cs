@@ -502,7 +502,6 @@ public sealed class TrustTests : IAsyncLifetime
         await Wait.UntilAsync(() => page.TrustQuestions[0].CanAnswer, "Trust offered");
     }
 
-    // #4742: the host no longer reads that window, so there is nothing to answer or to allow from here.
     [Fact]
     public async Task A_launch_waiting_at_a_question_names_the_machine_and_when_it_was_asking_and_offers_nothing_to_press()
     {

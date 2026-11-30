@@ -244,8 +244,9 @@ public sealed partial class LaunchReplyActivityTests
         public bool Registers = true;
         // True: the started process (4001) exits at once and the session runs in another (4002).
         public bool HandsOn;
-        // The started agent's process has gone.
         public bool Gone;
+        public readonly HashSet<DateTimeOffset> Exited = [];
+        public DateTimeOffset LastStartedAt;
         // This machine lets the device "phone" answer folder-trust questions.
         public bool Remote;
         public DateTimeOffset Now => f.Time.GetUtcNow();
@@ -268,7 +269,7 @@ public sealed partial class LaunchReplyActivityTests
 
         public Rig() : this(false) { }
 
-        public Rig(bool remote)
+        public Rig(bool remote, int mostListed = 16)
         {
             Remote = remote;
             workspace = Directory.CreateDirectory(Path.Combine(f.Root, "workspace")).FullName;
@@ -280,6 +281,7 @@ public sealed partial class LaunchReplyActivityTests
             {
                 Time = f.Time,
                 MachineName = "Test box",
+                MostLeftListed = mostListed,
                 Config = LaunchConfig.Default with { Workspaces = [new("App", workspace, false)], RemoteFolderTrust = remote, RemoteFolderTrustDevices = remote ? ["phone"] : [] },
                 CopilotHome = f.CopilotHome,
                 ClaudeHome = f.ClaudeHome,
@@ -324,10 +326,10 @@ public sealed partial class LaunchReplyActivityTests
         }
 
         // A Codex launch has no session id to hold replies for, so its following ends with no line of its own after.
-        public async Task EndCodexFollowingAsync()
+        public async Task EndCodexFollowingAsync(Func<bool>? until = null)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            while (!Launcher.TrustQuestions().Any(q => q.WasAskingAt is not null))
+            while (!(until?.Invoke() ?? Launcher.TrustQuestions().Any(q => q.WasAskingAt is not null)))
             {
                 f.Time.Advance(TimeSpan.FromMinutes(1));
                 await Task.Delay(5, timeout.Token);
@@ -337,7 +339,6 @@ public sealed partial class LaunchReplyActivityTests
 
         public void Advance(TimeSpan by) => f.Time.Advance(by);
 
-        // Discovery no longer finds the session, while the process started still runs.
         public async Task LeaveAsync()
         {
             f.Processes.Exit(AgentKind.Copilot, 4001);
@@ -345,7 +346,6 @@ public sealed partial class LaunchReplyActivityTests
             Assert.Null(source.Get(Id));
         }
 
-        // The session appears in the process given.
         public async Task RegisterAsync(int pid = 4001, bool codex = false)
         {
             if (codex)
@@ -384,10 +384,10 @@ public sealed partial class LaunchReplyActivityTests
         public string? Find(Launcher launcher, AgentConfig config) => launcher.Id is "copilot" or "codex" ? $@"C:\fake\{launcher.Id}.exe" : null;
         public bool? Owns(Started started, int processId) => processId == started.ProcessId;
         public string? CommandLine(StartSpec spec, out string? problem) { problem = null; return "synthetic copilot"; }
-        public bool Running(Started started) => !Gone && (!HandsOn || started.ProcessId != 4001);
+        public bool Running(Started started) => !Gone && !Exited.Contains(started.StartedAt) && (!HandsOn || started.ProcessId != 4001);
         public Started Start(StartSpec spec)
         {
-            var began = f.Time.GetUtcNow().AddSeconds(-2);
+            var began = LastStartedAt = f.Time.GetUtcNow().AddSeconds(-2);
             if (Registers)
             {
                 var pid = HandsOn ? 4002 : 4001;

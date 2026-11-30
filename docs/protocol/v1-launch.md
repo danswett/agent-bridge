@@ -69,7 +69,7 @@ Request `data`: `{}`. Result, what `session.launch` can name on this machine now
 | `resumablePending` | `true` only while this host has not yet finished its first scan of Agency's sessions, so `resumable` may be missing Agency's sessions for now: the list a client shows is not the whole list. Absent otherwise. The host answers `launch.options` at once from its last scan and rescans in the background when it starts and when a session registers or ends (never on a timer); a client lists again later. `session.launch` and a restore still wait for a real scan |
 | `defaults` | `agent` and `workspace` a launch gets when it names none, and `permissions`, `ask` or `allowAll` |
 | `busy` | Present when a launch now would be `busy`, saying why, as what the machine is waiting on rather than as a launch turned away: the person reading it may be the one whose launch is waiting. A folder-trust or Bypass Permissions busy lasts at most two minutes from the newest such question (see `session.launch` below), and ends sooner once its agent starts (for Claude and Codex, when its session registers); a client lists again then |
-| `trust` | Present when launched agents are waiting on a question: at most 4 folder-trust [`TrustQuestion`s](#folder-trust), newest first, then every launch [left waiting](#left-waiting-at-a-question) |
+| `trust` | Present when launched agents are waiting on a question: at most 4 folder-trust [`TrustQuestion`s](#folder-trust), newest first, then up to 16 launches [left waiting](#left-waiting-at-a-question) |
 
 The result fits 40 KiB: a host drops the oldest resumable sessions, then the longest model
 lists, until it does.
@@ -197,22 +197,23 @@ A client that does not know these fields ignores them, as it ignores any; old ho
 
 ### Left waiting at a question
 
-A host follows a launch for a limited time (10 minutes; 30 for a folder-trust question devices may
-answer). When it stops while the last window it could read showed a folder-trust, Bypass Permissions
-or Codex hook-review question, the process still runs and no session has registered, the launch stays
-in `launch.options`' `trust`, because a person is still being waited for:
+When the host stops following a launch (10 minutes; 30 for a folder-trust question devices may answer)
+whose last readable window showed a folder-trust, Bypass Permissions or Codex hook-review question,
+its process still runs and no session has registered, it stays in `launch.options`' `trust`:
 
-- `wasAskingAt` is set, `answerable` is false, and `root`, `rootNote` and `warning` are absent: the
-  window is no longer read, so nothing says what it shows now. `atMachine` says "Waiting at a
-  question: answer at the machine <name>", when it was asking, and which question. A client names the
-  machine, says it "was asking at" that time in the viewer's local time, and offers no buttons.
-- A folder-trust question keeps its `id`. `launch.trust.answer` for it is `refused`.
+- `wasAskingAt` is set, `answerable` is false and `root`, `rootNote` and `warning` are absent, as the
+  window is no longer read. `atMachine` says "Waiting at a question: answer at the machine <name>",
+  when and what it was asking. A client names the machine, says it "was asking at" that time in the
+  viewer's local time, and offers no buttons. `launch.trust.answer` for its `id` is `refused`.
 - It goes only when the process exits or the session appears (for Codex, one running in that process
-  or under it). It is never dropped by age or count. It is held in memory, so a host restart forgets it.
-- It sends no notice: only the folder-trust notice, sent while the launch was followed, ever goes.
+  or under it), never by age. It is held in memory, so a host restart forgets it.
+- At most 16 are listed, those the host stopped following first, so the list stays inside the 40 KiB.
+  A further one is not dropped: the host's log says it is not listed, naming its process, the last
+  entry's `label` ends "(N more waiting, not listed)", a count with no names, and it is listed once
+  one of the 16 goes. A newer launch never pushes an older one off.
+- It sends no notice. A launch gets one notice for a folder-trust question, only while followed,
+  however often the question's `id` changes; a Bypass Permissions or hooks-review question gets none.
 - It makes no launch `busy`, and is not a session: there is no roster row.
-
-A client that does not know `wasAskingAt` shows it as a question to answer at the machine.
 
 ### `launch.trust.answer`
 

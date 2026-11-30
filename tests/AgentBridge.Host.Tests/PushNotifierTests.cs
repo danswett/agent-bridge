@@ -1011,8 +1011,28 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Single(sender.Sent);
 
         // The same question, now unread, and one never listed while it was followed (Bypass Permissions, hooks review).
-        asks = [TrustAsk("t1") with { WasAskingAt = T }, TrustAsk("w1") with { WasAskingAt = T }];
+        asks = [TrustAsk("t1") with { WasAskingAt = T }, TrustAsk("w1", T.AddSeconds(1)) with { WasAskingAt = T }];
         await After(TimeSpan.FromHours(3));
+
+        Assert.Single(sender.Sent);
+    }
+
+    // #4742: a window that can't be read in full gives its question a new id on every look. The notice is the launch's, not the id's.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_launch_whose_question_has_a_new_id_on_every_look_is_told_once_even_across_a_look_that_missed_it(bool connected)
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Connected = connected;
+        var (look, seen) = (0, true);
+        notifier.TrustQuestions = () => seen ? [TrustAsk($"look-{++look}")] : [];
+        for (var minute = 0; minute < 10; minute++) { await After(TimeSpan.FromMinutes(1)); }
+        seen = false;
+        await After(TimeSpan.FromMinutes(1));
+        (seen, sender.Connected) = (true, true);
+        for (var minute = 0; minute < 10; minute++) { await After(TimeSpan.FromMinutes(1)); }
 
         Assert.Single(sender.Sent);
     }
