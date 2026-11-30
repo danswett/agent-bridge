@@ -646,6 +646,8 @@ async Task<int> ServeAsync(HostHandover handover)
     Func<string, bool> hooksNotSetUp = static _ => false;
     var launcher = Launcher(source, g5, attachments, transfers, deliveryGate, restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id));
     launcher.SessionStarted += restore.Launched;
+    // A Codex's registration that names no process is told to be a launch's by what the launch knows (#3644).
+    source.PendingCodexLaunches = launcher.PendingCodexLaunches;
     // Who launched each session, from the authenticated launch principal, for the session watch (#4262); kept 7 days past the last live look.
     var launchOwners = new LaunchOwnerLog(identity.Folder, identity.Key, Log);
     launchOwners.Prune(id => source.Get(id) is not null, DateTimeOffset.UtcNow);
@@ -694,6 +696,9 @@ async Task<int> ServeAsync(HostHandover handover)
     Log(settings.EscapedApproval == EscapedApproval.Confirm
         ? $"an approval with escaped characters is approved from a device by a two-step confirmation, from {(settings.EscapedApprovalDevices is null ? "the folder-trust devices while folder trust is on (launch.remoteFolderTrustDevices)" : $"{settings.EscapedApprovalDevices.Count} device(s) (permissions.escapedApprovalDevices)")}"
         : "an approval with escaped characters is approved only at the machine (permissions.escapedApproval)");
+    // Clear and send (#804): the same approved devices, and off unless replies.clearAndSend is confirm.
+    var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
+        EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
     // Before the connector, which launches from the card through it.
     // The host's own updates, from the machine's update entity: through the app's package, which
     // carries the host (Windows only: elsewhere nothing packages it yet). Installing ends this
@@ -800,6 +805,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var loadService = new LoadService(source, () => load.Current, () => settings.LoadEnabled, Log);
     var service = new SessionService(source, machine, Log, answers, replies, push, attachments, stops, usageMonitor is null ? null : new UsageService(usageMonitor, Log, peerUsage), launcher, transfers)
     {
+        FleetLaunchSwitch = () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null } fleet && fleet.Policy.FleetLaunchEnabled,
         LoadEnabled = () => settings.LoadEnabled,
         Load = loadService,
         Drivers = drivers,
@@ -810,6 +816,7 @@ async Task<int> ServeAsync(HostHandover handover)
         G5 = g5,
         TrustAnswers = trustAnswers,
         EscapedApprovals = escapedApprovals,
+        ReplyClear = replyClear,
         Updates = updates,
         Restore = () => restore.Notice,
         SignIn = signIn,
@@ -934,7 +941,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Dev = IsDevBuild(),
         Elevated = PeerPolicy.SelfElevated(),
         Machine = machine,
-        Running = HostControl.Settings(settings, HostConfigFile.ReadName(identity.Folder)),
+        Running = HostControl.Settings(settings, HostConfigFile.ReadName(identity.Folder), identity.Folder),
         LocalOnly = localOnly,
         Log = HostLog.FilePath,
         ApplyRemoteFolderTrust = on =>
@@ -1014,6 +1021,7 @@ async Task<int> ServeAsync(HostHandover handover)
     launcher.NamedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log).RunAsync;
     AgentPipeLaunch? grantPipe = null;
     FleetStopCommands? fleetStop = null;
+    FleetResumeCommands? fleetResume = null;
     AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null;
     if (agentCredentials is { } grantCredentials)
     {
@@ -1036,8 +1044,11 @@ async Task<int> ServeAsync(HostHandover handover)
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
                 Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper);
         }
+        // Resume in place for a coordinator (#4318): the launch record decides who is a coordinator and what the session was.
+        fleetResume = new FleetResumeCommands(identity.Folder, grantCredentials, launcher.LaunchRole, launcher.WasFleetLaunched,
+            id => source.Get(id) is not null, restore.RecordedLaunch, (ask, ct) => launcher.ResumeFleetAsync(ask, ct), fleetNames.Get);
     }
-    try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, AgentBridge.Host.Lite.AgentLiteSender.ForHost(identity.Folder, liteKill, liteLink, agentCredentials, identity.Key.Public), new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster), audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, remoteLaunch: remoteLaunch,
+    try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, AgentBridge.Host.Lite.AgentLiteSender.ForHost(identity.Folder, liteKill, liteLink, agentCredentials, identity.Key.Public), new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster), audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit)), Log); }
     catch (EndpointInUseException e)
     {
@@ -1142,6 +1153,7 @@ async Task<int> ServeAsync(HostHandover handover)
             usagePeers?.Attach(relay, hub);
             trustAnswers.Attach(relay);
             escapedApprovals.Attach(relay);
+            replyClear.Attach(relay);
             updates.Attach(relay);
             manage.Attach(relay);
             Log($"connected as {relay.Login} on {relayUri.Host}{(reconnects > 0 ? $", reconnect {reconnects}" : "")}");
@@ -1204,6 +1216,7 @@ async Task<int> ServeAsync(HostHandover handover)
             usagePeers?.Attach(null, null);
             trustAnswers.Attach(null);
             escapedApprovals.Attach(null);
+            replyClear.Attach(null);
             updates.Attach(null);
             manage.Attach(null);
         }
@@ -1266,6 +1279,9 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         // The cached readiness scan, not the Codex home: a launch never reads the agent's files.
         HooksNotSetUp = hooksNotSetUp,
         Config = settings.Launch,
+        // The fleet route's hourly and live caps, read fresh for each launch from the owner's config.json (#2770).
+        FleetAdmission = () => serveFolder is not null && HostSettings.CurrentAgents(serveFolder) is { Problem: null } current
+            ? new AgentBridge.Host.Delivery.Launch.FleetLimits(current.Policy.Limits.Launch.FleetPerHour, current.Policy.Limits.Launch.LiveFleetWorkers) : null,
         HomeAssistantEnabled = settings.HomeAssistant.Enabled || settings.HomeAssistant.EnabledRequested,
         HomeAssistantBaseUrl = settings.HomeAssistant.BaseUrl,
         // A session waiting to be restored keeps its worktree as a live one does (#780).
