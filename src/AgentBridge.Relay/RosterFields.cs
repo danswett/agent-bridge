@@ -24,7 +24,7 @@ public static class RosterFields
     // a half-open socket is the case this covers.
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
-    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig"];
+    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "markersComplete"];
     static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "startedAt", "sessionId", .. SessionEvidence.Members];
     static readonly HashSet<string> States = ["working", "waiting", "idle", "ending"];
 
@@ -51,6 +51,7 @@ public static class RosterFields
         var truncated = record.GetProperty("truncated");
         if (truncated.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) { return "bad-record"; }
         if (seen.Contains("sig") && (!Is(record.GetProperty("sig"), JsonValueKind.String) || record.GetProperty("sig").GetString() is not { Length: > 0 and <= 256 } sig || !sig.All(IsBase64Url))) { return "bad-record"; }
+        if (seen.Contains("markersComplete") && record.GetProperty("markersComplete").ValueKind is not (JsonValueKind.True or JsonValueKind.False)) { return "bad-record"; }
         var sessions = record.GetProperty("sessions");
         if (sessions.ValueKind != JsonValueKind.Array || sessions.GetArrayLength() > MaxSessions) { return "bad-record"; }
         if (seen.Contains("total") && (!truncated.GetBoolean() || !Int(record.GetProperty("total"), out var total) || total <= sessions.GetArrayLength())) { return "bad-record"; }

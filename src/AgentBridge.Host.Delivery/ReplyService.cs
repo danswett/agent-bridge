@@ -440,7 +440,7 @@ public sealed partial class ReplyService : ISessionReplier
         // refused here: a screen without one may be asking something (a permission prompt, or
         // the folder-trust question before a transcript exists), which the checks in the turn
         // name better, and still refuse before any key.
-        if (await InputBoxAsync(pid) is { Seen: true, Problem: { } early } occupied && request.ClearConfirmation is null) { return Done(Unverified(request, early, occupied.State)); }
+        if (await InputBoxAsync(pid) is { Seen: true, Problem: { } early } occupied && request.ClearConfirmation is null) { return Done(Unverified(request, early, occupied.State) with { ComposerProblem = occupied.Cause }); }
         // Caught up before the typing turn is taken, so the first reply to a session with a
         // long transcript reads it without holding up every other delivery; the read in the
         // turn only covers what has been written since.
@@ -493,7 +493,12 @@ public sealed partial class ReplyService : ISessionReplier
             var noTranscriptYet = !before.Readable && NotYetWritten(transcript, now);
             if (noTranscriptYet)
             {
-                if (await FirstReplyHoldAsync(pid, "Copilot", input, target.StartedAt) is { } hold) { return Done(Refused(hold)); }
+                if (await FirstReplyHoldAsync(pid, "Copilot", input, target.StartedAt) is { } hold)
+                {
+                    // A startup question waits on a person and names no cause; a window not read, or with no box, does.
+                    var why = hold == FirstReplyWords.NoInputBox ? DeliveryRefusedCodes.NoBox : hold == FirstReplyWords.ScreenUnreadable ? DeliveryRefusedCodes.Screen : null;
+                    return Done(Refused(hold) with { ComposerProblem = why });
+                }
                 before = input.Read();
                 noTranscriptYet = !before.Readable && NotYetWritten(transcript, now);
                 if (!before.Readable && !noTranscriptYet) { return Done(Refused("the session's transcript could not be read, so nothing is typed; reply at the machine")); }
@@ -515,11 +520,11 @@ public sealed partial class ReplyService : ISessionReplier
             // first key, stop them in the worker, with nothing typed (#825). Their Enter is a send
             // of its own, held to the box's bottom edge: a box that moved or went (a dialog drawn
             // in its place while the words were typed) gets no Enter, and the words stay in it.
-            var (box, problem, _, state) = await InputBoxAsync(pid);
+            var (box, problem, _, state, cause) = await InputBoxAsync(pid);
             Func<string?>? clearFence = null;
             if (box is null)
             {
-                if (request.ClearConfirmation is null) { return Done(Unverified(request, problem!, state)); }
+                if (request.ClearConfirmation is null) { return Done(Unverified(request, problem!, state) with { ComposerProblem = cause }); }
                 (box, problem, clearFence) = await ClearComposerAsync(session, pid, process, input, request, state, rememberClear, Freshness);
                 if (box is null) { return Done(retryChanged ? Stale(retryChangedReason) : Unverified(request, problem!)); }
             }
@@ -611,7 +616,7 @@ public sealed partial class ReplyService : ISessionReplier
             InjectionStatus.NothingTyped when retryChanged => Done(Stale(retryChangedReason)),
             InjectionStatus.NothingTyped => Done(Refused(result.Detail == WorkerInjector.ScreenChanged
                 ? "Copilot's input box changed just as the reply was to be typed, so nothing was typed; try again, or reply at the machine"
-                : DeliveryReasons.Of(result.Detail))),
+                : DeliveryReasons.Of(result.Detail)) with { ComposerProblem = DeliveryRefusedCodes.Unknown }),
             InjectionStatus.Interrupted when result.Detail == WorkerInjector.ScreenChangedPartway =>
                 new Attempt(Unconfirmed("reply delivery is uncertain after the input box changed; automatic recovery has ended and will not type further keys"), null, KeysWent: true),
             InjectionStatus.Interrupted => new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; part of the reply may have reached the session"), null, KeysWent: true),
@@ -633,7 +638,7 @@ public sealed partial class ReplyService : ISessionReplier
         try
         {
             if (Proceed() is not null) return;
-            var (_, _, _, box) = await InputBoxAsync(process.Id, cleanup.Token);
+            var (_, _, _, box, _) = await InputBoxAsync(process.Id, cleanup.Token);
             // Any empty, unsafe or ambiguous observation relinquishes ownership permanently.
             if (box is not { Main: true, Complete: true, Shell: false, Working: false,
                 Vim: not CopilotVimMode.Normal, Content.Length: > 0, Lines: 1 }) return;
@@ -703,13 +708,14 @@ public sealed partial class ReplyService : ISessionReplier
 
     // Copilot's input box, as the session's screen shows it now, or why no reply can be typed
     // into it: a screen that cannot be read cannot say the box is empty.
-    async Task<(CopilotInputBox? Box, string? Problem, bool Seen, CopilotInputBoxState? State)> InputBoxAsync(int pid, CancellationToken cancellationToken = default)
+    async Task<(CopilotInputBox? Box, string? Problem, bool Seen, CopilotInputBoxState? State, string? Cause)> InputBoxAsync(int pid, CancellationToken cancellationToken = default)
     {
         ConsoleScreen screen;
         try { screen = await injector.ReadScreenAsync(pid, cancellationToken); }
-        catch (Exception e) { return (null, Logged($"could not read the screen of pid {pid} for a reply", e), false, null); }
-        if (screen.Rows is not { } rows) { return (null, DeliveryReasons.Of(screen.Problem ?? "the host could not read the session's screen; reply at the machine"), false, null); }
-        return CopilotInputBoxReader.Read(rows);
+        catch (Exception e) { return (null, Logged($"could not read the screen of pid {pid} for a reply", e), false, null, DeliveryRefusedCodes.Screen); }
+        if (screen.Rows is not { } rows) { return (null, DeliveryReasons.Of(screen.Problem ?? "the host could not read the session's screen; reply at the machine"), false, null, DeliveryRefusedCodes.Screen); }
+        var (box, problem, seen, state) = CopilotInputBoxReader.Read(rows);
+        return (box, problem, seen, state, box is null ? CopilotInputBoxReader.Problem(state) : null);
     }
 
     // A reply to Claude Code or Codex, typed as agent-ha-bridge types one (Invoke-DaemonReply):
@@ -778,20 +784,20 @@ public sealed partial class ReplyService : ISessionReplier
             working = now.Status == SessionStatus.Working;
             ConsoleScreen screen;
             try { screen = await injector.ReadScreenAsync(pid); }
-            catch (Exception e) { return Done(Failed(AnswerOutcome.Refused, $"could not read the screen of {name} {Short(session.Id)} for a reply", e)); }
-            if (screen.Rows is not { } rows) { return Done(Refused(DeliveryReasons.Of(screen.Problem ?? "the host could not read the session's screen; reply at the machine"))); }
+            catch (Exception e) { return Done(Failed(AnswerOutcome.Refused, $"could not read the screen of {name} {Short(session.Id)} for a reply", e) with { ComposerProblem = DeliveryRefusedCodes.Screen }); }
+            if (screen.Rows is not { } rows) { return Done(Refused(DeliveryReasons.Of(screen.Problem ?? "the host could not read the session's screen; reply at the machine")) with { ComposerProblem = DeliveryRefusedCodes.Screen }); }
             var box = Find(agent, rows);
             if (box is null)
             {
-                return Done(Refused($"{name}'s input box is not on its screen, so it may be asking something at the machine; answer it there, or reply at the machine") with { Refusal = ReplyRefusal.Asking });
+                return Done(Refused($"{name}'s input box is not on its screen, so it may be asking something at the machine; answer it there, or reply at the machine") with { Refusal = ReplyRefusal.Asking, ComposerProblem = DeliveryRefusedCodes.NoBox });
             }
             // Codex shows whether its box is empty in its footer. Claude shows a suggested next
             // prompt in an empty box, which a screen read cannot tell from typed words, so its
             // box is typed into whatever it shows: words someone left there would go with the
             // reply, and Claude's record of them would leave the reply unconfirmed.
             // claudeBusyQueue (#3828, slice C): Claude's suggestion cannot be told from typed words, so the box must be positively empty or show exactly the known hint.
-            if (agent == AgentKind.Claude && requireEmptyBox && !box.Empty) { return Done(Refused($"something is already typed in {name}'s input box at the machine, or it shows words that cannot be told from a draft; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
-            if (agent == AgentKind.Codex && !box.Empty) { return Done(Refused($"something is already typed in {name}'s input box at the machine; send or clear it there first")); }
+            if (agent == AgentKind.Claude && requireEmptyBox && !box.Empty) { return Done(Refused($"something is already typed in {name}'s input box at the machine, or it shows words that cannot be told from a draft; send or clear it there first") with { Refusal = ReplyRefusal.Occupied, ComposerProblem = DeliveryRefusedCodes.Occupied }); }
+            if (agent == AgentKind.Codex && !box.Empty) { return Done(Refused($"something is already typed in {name}'s input box at the machine; send or clear it there first") with { ComposerProblem = DeliveryRefusedCodes.Occupied }); }
             // A box whose words start with / or ! holds a command waiting for Enter, and a reply
             // typed after it would send it, with whatever the reply adds. Claude Code drops
             // invisible characters from what it is given and leaves the rest in its box unsent,
@@ -800,7 +806,7 @@ public sealed partial class ReplyService : ISessionReplier
             // too, which only sends the person to the machine.
             if (Invisible.First(box.Content) is '/' or '!')
             {
-                return Done(Refused($"{name}'s input box at the machine holds a command that a reply would run; send or clear it there first"));
+                return Done(Refused($"{name}'s input box at the machine holds a command that a reply would run; send or clear it there first") with { ComposerProblem = DeliveryRefusedCodes.Occupied });
             }
             // The agent only appends, and a line still being written at this point is not a
             // prompt typed now: reading from here, it does not parse.
@@ -854,7 +860,7 @@ public sealed partial class ReplyService : ISessionReplier
             case InjectionStatus.NothingTyped when !sent:
                 return Done(Refused(result.Detail == WorkerInjector.ScreenChanged
                     ? $"{name}'s screen changed just as the reply was to be typed, so nothing was typed; try again, or reply at the machine"
-                    : DeliveryReasons.Of(result.Detail)));
+                    : DeliveryReasons.Of(result.Detail)) with { ComposerProblem = DeliveryRefusedCodes.Unknown });
             case InjectionStatus.NothingTyped or InjectionStatus.Interrupted:
                 return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; part of the reply may have reached the session"), null, KeysWent: true);
         }

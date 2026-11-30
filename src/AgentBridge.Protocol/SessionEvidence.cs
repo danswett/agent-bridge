@@ -8,8 +8,10 @@ public sealed class SessionEvidence
 {
     // The relay advertises this in ready.capabilities when its allow-list takes the evidence members; a host sends them only then.
     public const string RelayCapability = "rosterEvidence";
+    // Listed by a relay whose allow-list takes deliveryRefused and the record's markersComplete; a host sends them only then.
+    public const string RefusalCapability = "rosterDeliveryRefused";
     public static IReadOnlyCollection<string> Members { get; } = Array.AsReadOnly(new[]
-        { "stale", "attention", "openAsks", "unsentLength", "unsentHash", "observedAt", "lastReplyAt", "provenance", "senderVerified", "owner", "pr", "finished" });
+        { "stale", "attention", "openAsks", "unsentLength", "unsentHash", "observedAt", "lastReplyAt", "provenance", "senderVerified", "owner", "pr", "finished", "deliveryRefused" });
     readonly Dictionary<string, JsonElement> fields;
     SessionEvidence(Dictionary<string, JsonElement> fields) => this.fields = fields;
     public Dictionary<string, JsonElement> Copy() => new(fields);
@@ -26,10 +28,11 @@ public sealed class SessionEvidence
                 "stale" => Boolean(v),
                 "openAsks" or "unsentLength" => v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) && n >= 0,
                 "unsentHash" => Hash(v),
-                "observedAt" or "lastReplyAt" => v.ValueKind == JsonValueKind.String && v.GetString() is { } stamp
-                    && (stamp.Length == 20 || stamp.Length is >= 22 and <= 28 && stamp[19] == '.' && stamp[20..^1].All(char.IsAsciiDigit))
-                    && DateTimeOffset.TryParseExact(stamp,
-                    ["yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _),
+                "observedAt" or "lastReplyAt" => Stamp(v),
+                // A reader (futureAttention) keeps a later code as unknown, so the session stays marked.
+                "deliveryRefused" => Only(v, "code", "since") && v.TryGetProperty("since", out var from) && Stamp(from)
+                    && v.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String
+                    && code.GetString() is { Length: > 0 and <= 32 } refusal && (futureAttention || DeliveryRefusedCodes.IsKnown(refusal)),
                 "senderVerified" => Boolean(v) || Text(v, "unknown"),
                 "attention" => Only(v, "kind") && v.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String
                     && k.GetString() is { Length: > 0 and <= 32 } && (futureAttention || Kind(k)),
@@ -43,6 +46,10 @@ public sealed class SessionEvidence
             if (p.Name == "attention" && !Kind(v.GetProperty("kind")))
             {
                 result[p.Name] = JsonSerializer.SerializeToElement(new { kind = "unknown" });
+            }
+            if (p.Name == "deliveryRefused" && !DeliveryRefusedCodes.IsKnown(v.GetProperty("code").GetString()))
+            {
+                result[p.Name] = JsonSerializer.SerializeToElement(new { code = DeliveryRefusedCodes.Unknown, since = v.GetProperty("since").GetString() });
             }
         }
         if (result.TryGetValue("provenance", out var proof) && proof.TryGetProperty("unsentHash", out var proofHash)
@@ -74,6 +81,10 @@ public sealed class SessionEvidence
             _ => false,
         };
 
+    static bool Stamp(JsonElement v) => v.ValueKind == JsonValueKind.String && v.GetString() is { } stamp
+        && (stamp.Length == 20 || stamp.Length is >= 22 and <= 28 && stamp[19] == '.' && stamp[20..^1].All(char.IsAsciiDigit))
+        && DateTimeOffset.TryParseExact(stamp,
+            ["yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _);
     static bool Boolean(JsonElement v) => v.ValueKind is JsonValueKind.True or JsonValueKind.False;
     static bool Text(JsonElement v, params string[] choices) => v.ValueKind == JsonValueKind.String && choices.Contains(v.GetString(), StringComparer.Ordinal);
     static bool Kind(JsonElement v) => Text(v, "none", "question", "approval", "trust", "permission", "unknown");

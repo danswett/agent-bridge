@@ -56,6 +56,15 @@ public sealed class BusyQueueStore(TimeProvider time)
         }
     }
 
+    // Told the session when a held send is settled delivered, however that was learned.
+    public Action<string>? SlotDelivered { get; set; }
+
+    // Before the slot goes, while its session is still known.
+    void Taken(string key, string state)
+    {
+        if (state == Delivered && sessionOf.TryGetValue(key, out var session)) { SlotDelivered?.Invoke(session); }
+    }
+
     // The keys went: from now the prompt may sit in Claude's own queue.
     public void KeysWent(string request, string? principal = null)
     {
@@ -70,6 +79,7 @@ public sealed class BusyQueueStore(TimeProvider time)
             if (Find(request, principal) is not { } key) { return; }
             var r = records[key];
             records[key] = r with { State = state, Reason = reason, Held = held, Until = state == Queued ? time.GetUtcNow() + Watch : r.Until };
+            Taken(key, state);
             if (!held) { FreeSlot(key); }
         }
     }
@@ -83,6 +93,7 @@ public sealed class BusyQueueStore(TimeProvider time)
             if (Find(request, principal) is not { } key || !still(records[key])) { return false; }
             var r = records[key];
             records[key] = r with { State = state, Reason = reason, Held = held, Until = state == Queued ? time.GetUtcNow() + Watch : r.Until };
+            Taken(key, state);
             if (!held) { FreeSlot(key); }
             return true;
         }

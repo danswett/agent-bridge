@@ -396,6 +396,7 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
 
         Assert.Equal(AnswerOutcome.Refused, result.Outcome);
         Assert.Contains("input box is not on its screen", result.Reason);
+        Assert.Equal(DeliveryRefusedCodes.NoBox, result.ComposerProblem);
         Assert.Empty(console.Plans);
     }
 
@@ -404,7 +405,10 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
     {
         console.Rows = CodexIdle("half a thought");
 
-        Assert.Contains("already typed in Codex's input box", (await ReplyAsync(CodexId, "hello")).Reason);
+        var result = await ReplyAsync(CodexId, "hello");
+
+        Assert.Contains("already typed in Codex's input box", result.Reason);
+        Assert.Equal(DeliveryRefusedCodes.Occupied, result.ComposerProblem);
         Assert.Empty(console.Plans);
     }
 
@@ -419,6 +423,7 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
             var result = await ReplyAsync(ClaudeId, "clear");
             Assert.Equal(AnswerOutcome.Refused, result.Outcome);
             Assert.Contains("holds a command that a reply would run", result.Reason);
+            Assert.Equal(DeliveryRefusedCodes.Occupied, result.ComposerProblem);
         }
         Assert.Empty(console.Plans);
     }
@@ -749,6 +754,7 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
 
         Assert.Equal(AnswerOutcome.Refused, result.Outcome);
         Assert.Contains("input box is not on its screen", result.Reason);
+        Assert.Equal(DeliveryRefusedCodes.NoBox, result.ComposerProblem);
         Assert.Empty(console.Plans);
     }
 

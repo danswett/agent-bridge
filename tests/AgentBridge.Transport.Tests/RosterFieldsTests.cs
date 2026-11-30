@@ -495,6 +495,7 @@ public sealed class RosterFieldsTests
         await using var relay = await TestRelay.StartAsync();
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "dev-box", "host");
         Assert.Contains(AgentBridge.Protocol.SessionEvidence.RelayCapability, host.Relay.Capabilities);
+        Assert.Contains(AgentBridge.Protocol.SessionEvidence.RefusalCapability, host.Relay.Capabilities);
         Assert.Contains(AgentBridge.Protocol.FleetSessionId.RelayCapability, host.Relay.Capabilities);
     }
 

@@ -193,8 +193,11 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   derives from state it already holds) only when `ready` lists `"rosterEvidence"`. `attention.kind` is a closed set carrying no question text; `observedAt`
   is the publish time, refreshed by the existing 20 s republish and never the reason for a publish.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
-  observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished`, with the bounded types and
+  observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished, deliveryRefused`, with the bounded types and
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
+  `deliveryRefused` and the record's boolean `markersComplete` need their own capability,
+  `"rosterDeliveryRefused"`: a host sends neither without it, because an older relay would refuse the whole record and
+  every session would leave the roster. Deploy the relay first.
 * **Same account only; memory only.** Records are never logged, never in the roster blob, and
   are dropped when the host's socket closes. `online` is false, and `record` null, when the host
   is gone or has sent nothing for 60 seconds.

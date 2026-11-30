@@ -17,6 +17,8 @@ public sealed record FleetMachine(string Id, bool Online, IReadOnlyList<FleetSes
     [property: JsonIgnore] (string Epoch, long Seq, DateTimeOffset At)? Order = null)
 {
     [JsonIgnore] internal string? MessagingTrust { get; init; }
+    // The record left out a delivery refusal marker, so any of this machine's sessions may be marked (#4791).
+    [JsonIgnore] public bool MarkersIncomplete { get; init; }
 }
 
 public sealed record FleetSession(string Node, string? Name, string State, DateTimeOffset Since, string? Id = null,
@@ -167,10 +169,13 @@ public sealed class RelayFleetRoster : IScopedFleetRoster
             var truncated = false;
             var hasRegistryRecord = false;
             (string, long, DateTimeOffset)? order = null;
+            var markersIncomplete = false;
             if (f.TryGetProperty("record", out var rec) && rec.ValueKind == JsonValueKind.Object && rec.TryGetProperty("sessions", out var list) && list.ValueKind == JsonValueKind.Array)
             {
                 hasRegistryRecord = true;
                 truncated = rec.TryGetProperty("truncated", out var tr) && tr.ValueKind == JsonValueKind.True;
+                // Anything but absent or true reads as incomplete.
+                markersIncomplete = rec.TryGetProperty("markersComplete", out var mc) && mc.ValueKind != JsonValueKind.True;
                 // The relay's own format (RosterFields): a 16-digit lowercase hex epoch and seq from 1.
                 if (rec.TryGetProperty("epoch", out var ep) && ep.ValueKind == JsonValueKind.String && ep.GetString() is { Length: 16 } epoch && epoch.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))
                     && rec.TryGetProperty("seq", out var sq) && sq.ValueKind == JsonValueKind.Number
@@ -186,7 +191,7 @@ public sealed class RelayFleetRoster : IScopedFleetRoster
                         s.TryGetProperty("sessionId", out var fullId) && fullId.ValueKind == JsonValueKind.String ? fullId.GetString() : null));
                 }
             }
-            machines.Add(new FleetMachine(id, f.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions, truncated, Name: name, LastSeen: LastSeen(f), HasRegistryRecord: hasRegistryRecord, Order: order));
+            machines.Add(new FleetMachine(id, f.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions, truncated, Name: name, LastSeen: LastSeen(f), HasRegistryRecord: hasRegistryRecord, Order: order) { MarkersIncomplete = markersIncomplete });
         }
         foreach (var entry in known)
         {
@@ -252,7 +257,8 @@ public sealed record FleetListSession(string Machine, string Node, string State,
 
 public sealed record FleetListMachine(string Machine, string State,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? MachineName,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? LastSeen, bool Complete);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? LastSeen, bool Complete,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? MarkersComplete = null);
 
 // The fleet.list pipe op (#1412, design/fleet-session-registry.md slice 4): an agent that passed
 // agent.hello lists its own account's sessions. The reply is built field by field from
@@ -379,7 +385,7 @@ public sealed class FleetList(AgentCredentials? credentials, IFleetRoster? roste
             sessions = machines.SelectMany(m => m.Sessions.Select(s => new FleetListSession(
                 m.Id, s.Node, s.State, s.Since, Math.Max(0, (long)(now - s.Since).TotalSeconds), m.Online, withNames ? s.Name : null, m.Name, s.Evidence, m.MessagingTrust))).ToList(),
             machines = machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => new FleetListMachine(
-                m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated)).ToList(),
+                m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated, m.MarkersIncomplete ? false : null)).ToList(),
         };
     }
 }

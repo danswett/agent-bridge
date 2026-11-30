@@ -10,7 +10,7 @@ namespace AgentBridge.Host.Fleet;
 
 // Keep one instance for the host's lifetime, including across relay reconnects.
 public sealed class FleetPublisher(ISessionSource source, string machine, Func<string, string?>? name = null, TimeProvider? time = null,
-    Func<JsonElement, JsonElement>? sign = null)
+    Func<JsonElement, JsonElement>? sign = null, DeliveryRefusals? refusals = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -24,7 +24,7 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
     // Called at least every two seconds; force the first snapshot on each new connection.
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
-        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false)
+        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsRefusals = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -33,6 +33,8 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
             if (share && source.Held is not null) { return false; }
             IReadOnlyList<Session> snapshot = share ? source.Snapshot() : [];
             if (share && source.Held is not null) { return false; }
+            if (share) { refusals?.Prune((id, refusal) => source.Get(id) is { } listed && listed.ProcessId == refusal.ProcessId); }
+            var marks = share && relaySupportsRefusals ? refusals : null;
             var usable = snapshot.Select(s => (Session: s, Node: HaContract.NodeId(s.Id))).Where(entry =>
                 entry.Node["agent_bridge_".Length..] is { Length: 16 } id
                 && id.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))).ToArray();
@@ -42,12 +44,13 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
             if (!force && !removed && elapsed < TimeSpan.FromSeconds(2)) { return false; }
             var ordered = usable.OrderByDescending(e => e.Session.StatusSince).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
-            (string Id, object Item) Project((Session Session, string Node) entry, string? observedAt)
+            (string Id, object Item, bool Marked) Project((Session Session, string Node) entry, string? observedAt, bool withMarker = true)
                 {
                     var (s, node) = entry;
                     var id = node["agent_bridge_".Length..];
                     var displayName = name?.Invoke(s.Id)?.Trim();
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
+                    var refused = withMarker ? marks?.Get(s.Id) : null;
                     return (id, new
                     {
                         id, node, name = displayName is not null && FleetNames.IsValidName(displayName) ? displayName : null,
@@ -57,7 +60,11 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),
                         attention = evidence?.Attention, openAsks = evidence?.OpenAsks, observedAt = evidence is null ? null : observedAt,
-                    });
+                        deliveryRefused = refused is null ? null : new
+                        {
+                            code = refused.Code, since = refused.Since.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+                        },
+                    }, refused is not null);
                 }
             var sessions = ordered.Select(e => Project(e, null).Item).ToList();
             var truncated = usable.Length > 64;
@@ -68,16 +75,25 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
             var at = clock.GetUtcNow();
             var observed = at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
             var published = ordered.Select(e => Project(e, observed)).ToList();
+            // Every refused session: one cut from the record, or left without its marker, makes the record say so.
+            var refusedIds = usable.Where(e => marks?.Get(e.Session.Id) is not null).Select(e => e.Node["agent_bridge_".Length..]).ToArray();
             JsonElement record;
             while (true)
             {
                 record = JsonSerializer.SerializeToElement(new
                 {
                     v = 1, machine, epoch, seq, at, truncated, total, sessions = published.Select(p => p.Item).ToList(),
+                    markersComplete = refusedIds.All(id => published.Any(p => p.Id == id && p.Marked)) ? (bool?)null : false,
                 }, ProtocolJson.Options);
                 record = sign?.Invoke(record) ?? record;
                 if (Encoding.UTF8.GetByteCount(record.GetRawText()) <= 16 * 1024) { break; }
                 if (published.Count == 0) { throw new InvalidDataException("registry publication exceeds the 16 KiB record limit"); }
+                // Markers go before any row: a cut row would also make the machine's list incomplete for routing.
+                if (published.Any(p => p.Marked))
+                {
+                    published = [.. ordered.Take(published.Count).Select(e => Project(e, observed, withMarker: false))];
+                    continue;
+                }
                 // Fit the completed signed record, dropping the least-recent state change first.
                 published.RemoveAt(published.Count - 1);
                 truncated = true;

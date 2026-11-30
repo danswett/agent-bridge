@@ -7,6 +7,7 @@ using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Host.Delivery.Copilot;
+using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Lite;
@@ -44,6 +45,8 @@ public sealed class LiteDeliver(
     internal BusyQueueWatcher? Watcher { get; init; }
     // S5: what to tell a sender about an item the lane dropped or could not confirm; only a re-offer or replay through this class reads it.
     internal LaneNoticeSink? Notices { get; init; }
+    // Told of each refusal for the target's box or held slot, and of each delivery, for the roster; unset, nothing is kept.
+    internal DeliveryRefusals? Refusals { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
 
@@ -149,12 +152,18 @@ public sealed class LiteDeliver(
             return Told(Offer(request, id, sender, laneBody, Current, Revoked));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy); }
-        if (!await ComposerEmptyAsync(session.Agent, pid, busyQueue, ct)) { return Refused(LiteCodes.ComposerNotEmpty); }
+        if (await ComposerProblemAsync(session.Agent, pid, busyQueue, ct) is { } problem)
+        {
+            Refusals?.Refused(id, problem, pid);
+            return Refused(LiteCodes.ComposerNotEmpty);
+        }
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.
         // A node id is resolved again: a sibling or a hold that appeared while the composer was read
         // makes it ambiguous now, whatever it named a moment ago.
-        if (source.Get(id) is not { } now || now.ProcessId != pid || (byNode && FromNodeId(target) != id)) { return Refused(byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession); }
-        if (!Ready(now, busyQueue)) { return Refused(LiteCodes.Busy); }
+        // The box read ready: from here a refusal that says nothing of the window clears an old marker (#4791).
+        LiteDelivery ReadReady(string code) { Refusals?.Clear(id); return Refused(code); }
+        if (source.Get(id) is not { } now || now.ProcessId != pid || (byNode && FromNodeId(target) != id)) { return ReadReady(byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession); }
+        if (!Ready(now, busyQueue)) { return ReadReady(LiteCodes.Busy); }
         // Busy-Claude queue (#3856): one relay message per session at a time. A held slot or a full store refuses before any key, with its own code
         // (never busy, which would allow the one HA fallback and so bypass the cap).
         var store = busyQueue ? BusyStore : null;
@@ -166,14 +175,16 @@ public sealed class LiteDeliver(
             if (begin == BusyQueueStore.Begin.Held && LateTaken(store, id)) { begin = store.TryBegin(body.Request, peer, id); }
             switch (begin)
             {
-                case BusyQueueStore.Begin.Held: return Refused(LiteCodes.QueueHeld);
-                case BusyQueueStore.Begin.Full: return Refused(LiteCodes.StatusFull);
+                case BusyQueueStore.Begin.Held:
+                    Refusals?.Refused(id, DeliveryRefusedCodes.Held, pid);
+                    return Refused(LiteCodes.QueueHeld);
+                case BusyQueueStore.Begin.Full: return ReadReady(LiteCodes.StatusFull);
             }
             var transcript = source.Files(id)?.Transcript;
             store.Track(body.Request, transcript, transcript is null ? 0 : ClaudeQueue.Mark(transcript), peer);
         }
         // The slot is taken before the rate token is spent, so a held or full refusal never burns the window and so never turns into busy (receipt 7110190967 P1-1).
-        if (!WithinRate(id)) { store?.Release(body.Request, peer); return Refused(LiteCodes.Busy); }
+        if (!WithinRate(id)) { store?.Release(body.Request, peer); return ReadReady(LiteCodes.Busy); }
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         // An older order that comes after a newer one from the same sender is still typed, and says so (#4435). The time is when the sender
@@ -229,6 +240,7 @@ public sealed class LiteDeliver(
         if (result.Outcome != AnswerOutcome.Delivered) { Unarm(); }
         else { Delivered(peer, id, sent); }
         Record(result);
+        Mark(id, pid, result);
         return result.Outcome switch
         {
             // With the flag on, a reply only the agent's own queue holds is accepted, not delivered: acked queued, and the arm stays for the prompt it will record.
@@ -346,18 +358,32 @@ public sealed class LiteDeliver(
         }
     }
 
-    // Claude's box is found by its rules; it shows a suggested prompt in an empty box that a screen read
-    // cannot tell from typed words, so it is held to what the replier checks: on screen, no command waiting.
-    async Task<bool> ComposerEmptyAsync(AgentKind agent, int pid, bool strictClaude, CancellationToken ct)
+    // The roster's marker (#4791), after a send whose pre-check read the box ready: only a cause the replier named about the
+    // window sets it again; a delivery and every other ending clear it.
+    void Mark(string target, int pid, ReplyResult result)
+    {
+        if (result is { Outcome: AnswerOutcome.Refused, ComposerProblem: { } problem }) { Refusals?.Refused(target, problem, pid); }
+        else { Refusals?.Clear(target); }
+    }
+
+    // Null when the box may be typed into, else why not (DeliveryRefusedCodes). Claude's box is found by its rules; it shows a
+    // suggested prompt in an empty box that a screen read cannot tell from typed words, so it is held to what the replier
+    // checks: on screen, no command waiting.
+    async Task<string?> ComposerProblemAsync(AgentKind agent, int pid, bool strictClaude, CancellationToken ct)
     {
         try
         {
             var screen = await injector.ReadScreenAsync(pid, ct);
-            return screen.Rows is { } rows && (agent == AgentKind.Claude
-                ? ClaudeComposer.Find(rows) is { } box && (strictClaude ? box.Empty : !box.Content.StartsWith('/') && !box.Content.StartsWith('!'))
-                : CopilotInputBoxReader.Read(rows).Box is not null);
+            if (screen.Rows is not { } rows) { return DeliveryRefusedCodes.Screen; }
+            if (agent == AgentKind.Claude)
+            {
+                if (ClaudeComposer.Find(rows) is not { } box) { return DeliveryRefusedCodes.NoBox; }
+                return (strictClaude ? box.Empty : !box.Content.StartsWith('/') && !box.Content.StartsWith('!')) ? null : DeliveryRefusedCodes.Occupied;
+            }
+            var read = CopilotInputBoxReader.Read(rows);
+            return read.Box is not null ? null : CopilotInputBoxReader.Problem(read.State);
         }
-        catch (Exception e) when (e is not OperationCanceledException) { return false; }
+        catch (Exception e) when (e is not OperationCanceledException) { return DeliveryRefusedCodes.Screen; }
     }
 
     // The arm this delivery made, to put back only while it is still the one waiting.

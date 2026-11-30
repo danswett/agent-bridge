@@ -67,7 +67,7 @@ public sealed partial class ReplyService
             CopilotInputBox? box;
             var remaining = TimeSpan.FromSeconds(2) - options.Time.GetElapsedTime(started);
             if (remaining <= TimeSpan.Zero) break;
-            try { (box, _, _, _) = await InputBoxAsync(pid).WaitAsync(remaining, options.Time); }
+            try { (box, _, _, _, _) = await InputBoxAsync(pid).WaitAsync(remaining, options.Time); }
             catch (TimeoutException) { return (null, NotEmpty, null); }
             empty = box is { Empty: true } ? empty + 1 : 0;
             if (empty == 2) return (box, null, Fence);

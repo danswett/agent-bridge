@@ -1,3 +1,5 @@
+using AgentBridge.Protocol;
+
 namespace AgentBridge.Host.Delivery.Copilot;
 
 // Copilot CLI's input box as its screen shows it, read before a reply is typed into it (#825).
@@ -124,6 +126,11 @@ public static partial class CopilotInputBoxReader
         }
         return (box, null, true, state);
     }
+
+    // Why a box that Read would not give cannot be typed into (DeliveryRefusedCodes), from what the screen shows of it.
+    public static string Problem(CopilotInputBoxState? state) => state is not { Complete: true, Main: true } ? DeliveryRefusedCodes.NoBox
+        : state is { Shell: false, Vim: not CopilotVimMode.Normal, Content.Length: > 0 } ? DeliveryRefusedCodes.Occupied
+        : DeliveryRefusedCodes.NotReady;
 
     // What is in the box, as a person is shown it: hidden characters escaped (ShownText.Reveal),
     // and no more than ShownLength characters of it.

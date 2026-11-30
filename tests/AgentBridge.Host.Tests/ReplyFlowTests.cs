@@ -783,6 +783,25 @@ public sealed class ReplyFlowTests : IAsyncLifetime
         await HostWait.UntilAsync(() => replier.InputOf(Id)?.BytesRead == length, "the write to be read ahead", Patience);
     }
 
+    // #4791: the replier names the cause where it decides, for the roster's marker.
+    [Theory]
+    [InlineData("draft", "occupied")]
+    [InlineData("noBox", "noBox")]
+    [InlineData("unreadable", "screen")]
+    [InlineData("changed", "unknown")]
+    public async Task A_Copilot_refusal_about_the_window_names_its_cause(string window, string cause)
+    {
+        if (window == "draft") { injector.Screen = _ => CopilotBox("half a thought"); }
+        if (window == "noBox") { injector.Screen = _ => ["  Starting"]; }
+        if (window == "unreadable") { injector.Screen = _ => null; }
+        if (window == "changed") { injector.Result = new InjectionResult(InjectionStatus.NothingTyped, AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged); }
+        var replier = new ReplyService(source, f.Processes, probe, new NoGuard(), injector, new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true }, gate: gate);
+
+        var result = await replier.ReplyAsync(new ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString("D"), Text = "go on" });
+
+        Assert.Equal((AnswerOutcome.Refused, cause), (result.Outcome, result.ComposerProblem));
+    }
+
     // Long enough that only a write can wake a confirmation within the client's 15 s.
     static readonly TimeSpan SlowPoll = TimeSpan.FromSeconds(30);
 
