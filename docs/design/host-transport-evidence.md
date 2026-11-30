@@ -7,6 +7,11 @@ calls. Those are cutover rows 1 and 2 in [fleet-grants.md](fleet-grants.md) ("G9
 rows"); the remote launch it proves is described there and in [fleet-grants-cli.md](fleet-grants-cli.md)
 ("Remote authority", "Refusal codes", "Uncertain outcomes: never auto-retry").
 
+> **Owner decision, 2026-11-30 (between 00:45 and 01:05 PT):** this document's pass bar is the proportionate version below
+> ("Pass bar", "Why this bar"). **The run that is planned now is governed by
+> [host-transport-evidence-runbook.md](host-transport-evidence-runbook.md) under the owner's earlier waiver of 2026-11-29 (no HA twin, no
+> disposable HA, the HA-fallback checks stated NOT COVERED), not by this bar:** see "Which bar governs the planned run".
+
 ## What this gate is, and is not
 
 - It gates a **switch**: the default becomes `Host` and the dispatcher calls the host verb. The HA code
@@ -27,16 +32,18 @@ rows"); the remote launch it proves is described there and in [fleet-grants-cli.
 3. The target host holds a receiver-side grant for the source agent session, with caps and a kill switch the run can
    read back. The grant is **person-issued** for the run; no builder or script creates, widens or reuses one. Any
    person action the run needs (the grant, an induced restart or reconnect) is approved by that person **at run time**.
-4. Disposable hosts and a disposable HA only. No run uses a person's own grant, a person's session, a machine in daily
-   use, or the owner's real Home Assistant.
+4. Disposable hosts only, and a disposable HA only when the HA twin pairs run live against HA (otherwise recorded HA outcomes, see
+   "What runs"). No run uses a person's own grant, a person's session, a machine in daily use, or the owner's real Home Assistant.
 
 ## What runs
 
 Each case is one `fleet launch --target <node>` from an agent on the source host, driven by a script
-that records the request id, the receipt and both hosts' own logs. The HA transport is run for the same
-inputs in the same window, for comparison only. **The HA transport in this run is a disposable HA instance made for
-the run, never the owner's real Home Assistant** (AGENTS.md, first rule): no HA comparison press, payload or entity
-write goes to the real one, and the receipt names the disposable HA used.
+that records the request id, the receipt and both hosts' own logs. For the about 12 compared pairs (see "Pass bar"), the HA
+transport is run for the same inputs in the same window, for comparison only. **The HA transport for those pairs is a
+disposable HA instance made for the run, never the owner's real Home Assistant** (AGENTS.md, first rule): no HA comparison
+press, payload or entity write goes to the real one, and the receipt names the disposable HA used. **If no disposable HA
+exists, the comparison uses the recorded HA outcomes in the #1401 audit log for the same inputs, and the receipt says so**:
+that is a weaker comparison (HA's behaviour may have drifted since), and it is never replaced by a press on the real HA.
 
 | Case | Expected on the Host path |
 |---|---|
@@ -85,7 +92,7 @@ the replacement is G10 and G11 B and removal is E4.
 
 ### Which cases have an HA twin, and how a pair is compared
 
-**With an HA twin** (compared, counted in the 100): granted launch, same request id again, response lost, long prompts,
+**With an HA twin** (compared, counted in the about 12 compared pairs, one or two of each kind): granted launch, same request id again, response lost, long prompts,
 and the concurrent bursts. Each HA twin is the same inputs sent over the HA transport to the same target in the same
 window, with its own request id. The three less obvious twins are:
 
@@ -101,7 +108,7 @@ window, with its own request id. The three less obvious twins are:
   on the HA side the response read to the disposable HA is cut after the press. The fault is injected by a person at run time
   (see "Person steps") and the run plan records when it was injected relative to the send.
 
-**Host only, no twin** (counted against their own floors, not the 100): replay of the sealed envelope, the warm-up
+**Host only, no twin** (counted against their own floors, not the compared pairs): replay of the sealed envelope, the warm-up
 refusal, grant revoked, kill switch, scope or cap exceeded, peer not trusted or not own-account, target offline, and
 source credential revoked. HA has no equivalent of these, so they are judged against the table above, not a twin.
 
@@ -118,7 +125,7 @@ hash, the source and target, and the time. A request without its twin is not com
 | `accepted` or `unconfirmed` (may have started) | 7 | HA `unconfirmed`; both are resolved with `launches status` before they are counted |
 | receiver busy (Host) / host busy (HA) | 5, `refused`, with the busy reason | HA: the wrapper waits and resubmits up to 5 times 30 s apart. The pair matches on the **final** outcome and reason; every HA resubmit that starts a session is counted by the double check, and a Host busy is never resent automatically |
 
-**Denominators.** The 100 is compared pairs. A pair that ends exit 7 is counted only after it is resolved to one of the
+**Denominators.** The compared pairs are the about 12 of the Pass bar. A pair that ends exit 7 is counted only after it is resolved to one of the
 other rows. A mismatch is any pair that lands in different rows, or in the same row with a different reason. Pairs
 dropped for a run fault (a host down for a reason outside the case) are listed in the receipt and replaced; they are
 never silently excluded, and more than the plan's stated number dropped makes the run INCONCLUSIVE.
@@ -146,26 +153,29 @@ A run passes only if **all** of the following hold. Quality/SRE sets the numbers
 **run plan before the first request is sent**; a number chosen or changed after a request is sent voids the run.
 Quality sets these floors:
 
-1. **N = 50 consecutive compared launches**: 50 launches, each issued on the Host path and compared with the same
-   inputs on the HA transport, with no hidden retry and no gaps. Fewer than 50 compared launches is
-   **INCONCLUSIVE**, not a pass, and the run is repeated.
-   The run holds at least **100 compared requests** in all, each with an HA twin; the 50 consecutive count is
-   inside that total, never in place of it.
+1. **N = 50 consecutive Host launches**: 50 launches issued on the Host path with no hidden retry and no gaps, each
+   checked by the three-way double-launch count and the 5 minute late wait below. Fewer than 50 is
+   **INCONCLUSIVE**, not a pass, and the run is repeated. One failed launch ends the count: it restarts from zero.
+   **The HA twin covers a subset, about 12 compared pairs** (one or two of each kind: granted launch, same request id
+   again, response lost, a concurrent burst, a long prompt), inside the 50 or beside them; the other Host launches are
+   judged against the expected-outcome table above, not against HA. Why 50 and not fewer: with no failure in n launches,
+   the true failure rate is below about 3/n at 95 percent confidence, so 20 launches only bound it below 15 percent, 50 below 6.
 
 2. **Coverage floors**, each also INCONCLUSIVE if missed:
 
-   - **Refusal cases (Host only, no HA twin)**: 5 of each Host-only case in the table above (the cases with no HA twin), and 3 for the warm-up case.
-   - **Lost response**: 3 cases, each resolved with `launches status`.
+   - **Refusal cases (Host only, no HA twin)**: 2 of each Host-only case in the table above (the cases with no HA twin), and 3 for the warm-up case.
+   - **Lost response**: 2 cases, each resolved with `launches status`.
    - **Concurrent bursts**: 3, with launches issued at the same time; the double-launch and counter checks cover them.
-   - **Long prompts**: 5, including one near 60 KB.
-   - **Hosts**: at least 3 disposable hosts, with 3 source-target pairs, each pair run in both directions.
-   - **Window**: at least 6 h across at least 4 distinct hours, including one induced host restart and one relay
-     reconnect. The 3 warm-up restarts are induced events too: each is person-only and needs the owner's approval **at run time**; this document grants none.
+   - **Long prompts**: 3, including one near 60 KB.
+   - **Hosts**: at least 2 disposable hosts: ONE source-target pair, run in both directions.
+   - **Window**: at least 3 h across at least 3 distinct hours, including a period when builders are working, one induced host restart
+     and one relay reconnect. The 3 warm-up refusals are requests sent inside the warm-up window after that one induced restart
+     (and after any natural restart); each induced event is person-only and needs the owner's approval **at run time**; this document grants none.
    - **Late second session**: after each launch, wait 5 minutes and confirm no second session appeared for that request (its launch name).
 3. **0 double launches**: for each request (its unique launch name), at most one session exists on the target, and the live-session, started-row and counter-rise counts agree.
 4. **0 HA fallbacks**: the HA fallback counter stays at zero. Source: the owner-only #1401 audit log (`launches-*.jsonl`, `ha-gate-counters.md`, #3813), whose rows carry a `path` of `relay`, `local` or `legacy-ha`. Reader: Quality/SRE's windowed reader over those files (the run adds no counter of its own). The `legacy-ha` rows are attributed by request id: a row whose id is one of the plan's HA twin ids is the comparison and is expected; every other `legacy-ha` row in the run window, for a target and name of the plan, is a fallback and fails the run. It is read before and after each request and for the whole window. Unreadable is INCONCLUSIVE. (It counts zero for
    Host-path requests.)
-5. **0 mismatches**: for each request the Host path and the HA comparison agree on outcome, `registered` and refusal reason.
+5. **0 mismatches**: for each compared pair the Host path and the HA comparison agree on outcome, `registered` and refusal reason, and for every other request the Host outcome, `registered` and refusal reason match the expected-outcome table above.
 6. No token, key, credential or prompt text appears in any receipt, log or output the run keeps.
 7. Every case can be recomputed from the raw per-request records SRE keeps (see "Witness and receipt"); the 15 minute launch status store is never relied on after the run.
 
@@ -173,6 +183,31 @@ A failure fails the gate. A run **below any floor** (fewer than 50 compared laun
 that was not read) is **INCONCLUSIVE** and is repeated from the start; silence or no activity is never a pass. A result
 the run cannot classify is also a failure. A new run starts from the beginning; a
 failed request is never excused as load or retried until it passes.
+
+## Which bar governs the planned run
+
+The pass bar above is the **standard for this gate**. The run that is planned now is written in
+[host-transport-evidence-runbook.md](host-transport-evidence-runbook.md), and that runbook states, for that run only, an **owner waiver given earlier
+(2026-11-29, about 08:27 to 09:10 PT)**: three drained fleet hosts with three pairs in both directions, **no HA twin and no disposable HA**, the
+HA-fallback checks stated **NOT COVERED**, no mismatch bar and no parity claim. The 2026-11-30 decision about this document's bar was
+given about this document; whether it **replaces** that earlier waiver for the planned run is a separate question put to the owner and
+not yet answered. Until the owner answers, the runbook governs the planned run and this bar is the standard for any later run. A receipt for the
+planned run says which of the two it was judged against. Neither document is the whole truth without the other.
+
+## Why this bar (owner decision, 2026-11-30)
+
+The owner reduced the bar to the version above after being shown what each element catches. What is **kept** and why: 50 consecutive Host
+launches (every fault met so far was intermittent: discovery freezing for seconds, a registration in a bad window, a launch reported started while
+parked at a question, and such a fault appears on the fifth attempt, not the first; with no failure in n launches the true failure rate is below about 3/n at
+95 percent confidence, so 20 launches only bound it below 15 percent and 50 below 6 percent); the three-way double-launch count with the 5 minute late wait on every
+request (a double launch is the costliest failure); zero HA fallbacks; mismatches against the table; and the run-plan numbers fixed before the first request. What is
+**reduced**: the HA twin to about 12 pairs (a difference between the two paths is a deterministic mapping, seen within the first cases of each kind); refusal floors from 5 to 2
+(3 for the warm-up); lost response from 3 to 2; long prompts from 5 to 3; the window from 6 hours over 4 distinct hours to 3 hours over 3, with builders working;
+the hosts from three hosts and three pairs to one pair in both directions. **The owner accepts the stated residual:** a fault specific to a third host
+or pair would first appear in production; a Host/HA difference outside the compared kinds would be unseen; a refusal that works twice and then fails would
+be unseen. The flip stays reversible by the one-line default, a per-call `-Transport HA` and the HA code kept until E4 (see "Rollback").
+
+This document says what the evidence is. It does not say which launches need it: that is decided separately.
 
 ## Witness and receipt
 
@@ -221,8 +256,8 @@ The run needs a person at run time; an agent, a script or a builder does none of
 
 ## Names, and ending the sessions the run starts
 
-A run starts at least 100 Host sessions and as many HA-twin sessions (200 or more in all), so the names and the
-live count are planned, not left to chance.
+A run starts about 90 sessions in all (the 50 Host launches, the bursts, the long prompts, the lost-response cases and the
+HA twins), so the names and the live count are planned, not left to chance.
 
 - **Names.** Each request's unique launch name is taken from the fixed `SG Builder <n>` / `SG Worker <n>` list that the
   existing name gate (`FleetLaunchNames`, a format and collision rule) accepts; the run plan assigns every name before
@@ -247,5 +282,6 @@ over a longer window (ha-gate-counters.md). This run only reads the fallback cou
 
 ## Doc status
 
-New file. `fleet-grants.md` and `fleet-grants-cli.md` are unchanged: they own the cutover order and the
+Pass bar reduced to the proportionate version by owner decision, 2026-11-30; cross-reference to the runbook's earlier waiver added in the
+same change. Originally: new file. `fleet-grants.md` and `fleet-grants-cli.md` are unchanged: they own the cutover order and the
 exit codes this document relies on.

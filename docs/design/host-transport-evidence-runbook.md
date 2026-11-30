@@ -7,11 +7,13 @@ it runs **after the G9 PRs land**, on disposable hosts SRE picks, with the owner
 restart and reconnect **at run time**. This document grants none of those approvals and changes no host, trust, credential, key or
 permission. No machine name appears here or in any record the run keeps.
 
-**What this runbook overrides in the parent design, for this run only.** The parent still requires, as its pass bar, 50 compared launches inside 100 compared
-requests with an HA twin (items 1 and 5), 0 HA fallbacks (item 4) and 0 mismatches, against a disposable HA, and its "Person steps" give the relay drop to a person.
-The owner waived the HA comparison and there is no disposable HA, and Quality R9 ruled the reduced bar. So here: **pass-bar items 1, 4 and 5 and the HA-twin cases are
-superseded for this run only** (50 consecutive Host launches; the HA-fallback checks NOT COVERED; no mismatch bar; no parity claim), and the relay drop is done by the
-elevated relay-drop session below. The parent design is updated in a follow-up so a reader of the parent is not misled; until then this runbook wins for this run.
+**What this runbook overrides in the parent design, for this run only.** The parent's pass bar (reduced by an owner decision of 2026-11-30 to the
+proportionate version: 50 consecutive Host launches, about 12 compared pairs with an HA twin or with recorded HA outcomes, 0 HA fallbacks, 0 mismatches, one pair of hosts in
+both directions) is the **standard for any later run**. This run is governed by this runbook under the **owner's earlier waiver** (2026-11-29, about 08:27 to 09:10 PT):
+the owner waived the HA comparison, there is no disposable HA, and Quality R9 ruled the reduced bar. So here: **pass-bar items 1, 4 and 5 and the HA-twin cases are
+superseded for this run only** (50 consecutive Host launches; the HA-fallback checks NOT COVERED; no mismatch bar; no parity claim; three hosts, as already approved), and the relay drop is done by the
+elevated relay-drop session below. Whether the 2026-11-30 bar **replaces** this waiver for this run is a separate question put to the owner and not yet answered; until it is
+answered this runbook governs this run. The parent design says the same from its side ("Which bar governs the planned run"): neither document is the whole truth without the other.
 
 ## Roles: every step names who presses
 
@@ -318,5 +320,5 @@ An `unconfirmed` request is never resent by a rollback: it is resolved with `lau
 
 ## Doc status
 
-New file. `host-transport-evidence.md` and `fleet-grants.md` are unchanged: they own the pass bar, the receipt and the cutover order this
-runbook follows.
+New file. `fleet-grants.md` is unchanged: it owns the cutover order this runbook follows. `host-transport-evidence.md` owns the pass bar and the receipt; it was
+reduced by an owner decision of 2026-11-30 and now cross-references this runbook (see the top of this file).
