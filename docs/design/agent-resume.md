@@ -67,9 +67,12 @@ A person's Resume from Launch records no role, and the session then has none: it
 being resumed needs no role. It can be resumed only if all of these hold: every launch record for it is a fleet launch bound
 to a process; no launch record that rule 1 counts as unfinished stands; the host still holds the settings it was launched
 with; it is not running, not the caller's own and not excluded; its workspace is still approved; and the launcher accepts
-it. The host holds those settings while the session lives, for 60 seconds after it ends (`RestoreRecorder.GoneKept`), and while a restore is owed
-after a reboot or crash (in memory and in its restore record). After that they are dropped, the resume is refused, and the
-owner resumes the session by hand.
+it. The host holds those settings while the session lives and while a restore is owed after a reboot or crash (in memory
+and in its restore record), and otherwise drops them 60 seconds after it sees the session gone
+(`RestoreRecorder.GoneKept`). A host restart changes that: the settings of every session in the restore file the last run
+left, live or owed, are loaded again, and stay until the next restart, or until the bound on launches not yet seen (256)
+clears them, even once the session is judged ended. Where the host holds none, the resume is refused and the owner resumes
+the session by hand.
 **Today no session can call it at all:** the host issues no session the `read+reply+launch` scope it requires.
 
 ## Rules (each is a test)
@@ -95,10 +98,11 @@ owner resumes the session by hand.
    single-launch gate hold, and one request id resumes once. **Known limit (follow-up):** a resume does not yet take a slot
    under the host's live agent-launch limit; the shared builder cap (26) is the dispatcher's, outside the host.
 5. **Logged and audited (durable intent row NOT built).** An audit row under the agent's principal and chain (`fleet.resume`:
-   session, outcome, closed reason code) is written for each request the handler evaluates. A repeat of a remembered request
-   returns that answer and writes none; each retry after `busy`, and each malformed request, writes one. If the row cannot
-   be written there is none: a refusal is still returned, any other outcome is returned as `unconfirmed`,
-   `audit-unavailable`, and a repeat of that request writes no row either. The handler writes no log line of its own, not even
+   session, outcome, closed reason code) is written for each request the handler evaluates. A repeat of a request id returns
+   the remembered first answer (the host keeps the last 256) and writes no new row; each retry after `busy`, and each
+   malformed request, writes one. If the row cannot be written there is none: a refusal is still returned, and any other
+   outcome is first returned as `unconfirmed`, `audit-unavailable`; the repeat then returns the outcome the resume really
+   had, still with no row. The handler writes no log line of its own, not even
    for that failed write, so for a request it refuses before the launcher the row is the only record, and without it nothing
    records the refusal (a caller with no live agent session credential is refused earlier, at the pipe, which logs it and writes
    no such row). A repeat resumes nothing twice while it is remembered; after a host restart a session still running refuses.

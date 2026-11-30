@@ -730,9 +730,11 @@ non-disclosing first). Each refusal is audited with its reason:
 The policy lives in the machine's `config.json` under `agents`. Like `launch.remoteFolderTrust`,
 it is changed only at the machine, today by editing that file: `agent-bridge-host config set`
 accepts no `agents.*` key, and a control in the app's Settings is proposed, not built. A remote
-device never changes it. An unreadable or malformed policy refuses what reads the policy (agent
-grant and script fleet launches, `grants issue`, `fleet.end`, `fleet.resume`); `agent.send` and Home
-Assistant launches carry on ([host-config.md](../host-config.md)). A setting someone may have
+device never changes it. A malformed `agents` section refuses what reads the policy (agent grant and
+script fleet launches, `grants issue`, `fleet.end`, `fleet.resume`); `agent.send` and Home Assistant
+launches carry on. A `config.json` that cannot be read or parsed as a whole goes further: agent
+messaging is off at once, and after a restart so is launching, Home Assistant launches included
+([host-config.md](../host-config.md)). A setting someone may have
 meant as off is never read as on (host-config.md:139-141).
 
 ```json
