@@ -212,6 +212,26 @@ public sealed class MainTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_list_with_every_session_folded_away_does_not_say_there_are_none()
+    {
+        await SnapshotAsync();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("asking", updated: Make.T0.AddMinutes(3)));
+        await Wait.UntilAsync(() => Card("asking").Question is null, "the answer");
+        var empty = TestUi.Read(() =>
+        {
+            var told = new List<bool>();
+            main.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(MainViewModel.Empty)) { told.Add(main.Empty); } };
+            var work = main.CreateGroup("Work");
+            foreach (var c in main.Sessions.ToList()) { main.MoveToGroup(c, work); }
+            main.SetGroupCollapsed(work, true);
+            Assert.Empty(main.Sessions);
+            Assert.NotEmpty(told);
+            return told[^1] || main.Empty;
+        });
+        Assert.False(empty);
+    }
+
+    [Fact]
     public async Task Headings_follow_the_cards_on_screen_while_an_update_is_held_for_someone_typing()
     {
         await SnapshotAsync();

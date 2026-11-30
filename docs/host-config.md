@@ -7,6 +7,12 @@ on Windows, `~/.agent-bridge/<profile>/config.json` elsewhere (`default` unless
 takes a restart unless noted below. `fleetNames.launchRule` is read fresh for each launch.
 Nothing another device sends can change it.
 
+Meant for tests and diagnostics: `AGENT_BRIDGE_PROFILE_ROOT` (an absolute folder) replaces
+the folder the profiles live in, for a host, app or launcher process that has it in its
+environment. Do not use `LOCALAPPDATA` for this: Windows' own folder lookup ignores it. A
+relative value is never read as the default: the host and the launcher say one fixed line
+and exit 2, with no profile read or written. The app does not make that check (#4520).
+
 Until the app has a settings screen, it is edited with the host's own commands, at the
 machine (below), or by hand. The app will edit the same file; this page is the schema both
 follow.
@@ -212,6 +218,7 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `agents.outbound.remote` | `false` | Whether this machine's agents may reach other machines. **Not read yet:** `false` does not stop `agent.send` reaching the account's other machines; `agentMessaging.*` above governs that |
 | `agents.outbound.allowAgentLaunchedToLaunch` | `false` | Whether a session an agent launched may itself launch. **Not read yet:** changing it changes nothing |
 | `agents.inbound.local.*`, `agents.inbound.remote.*` | all off | Agents on this machine, and on the account's other machines. `read`: `any`, `agent-launched` or `none` (`none`). `reply`: `forced-ask`, `agent-launched` or `none` (`none`). `gate`: `off`, `quiet` or `push` (`off`). `allowAllTargets`: `false` or `{ "workspaces": "same" or "any" }` (`false`). `coordinationGroups`: `false` or `{ "maxHours": 4 to 24, "perMemberPerDay", "perGroupPerMinute" }` (`false`). `launch`: `false` or `{ "workspaces": "approved" or [labels], "permissions": "ask", "agents": [ids], "profiles": [names] }`, with `permissions` stated (`false`). `inbound.remote.fromMachines`: `"any"` or a list; none by default. **Only `inbound.local.launch` is read** (by agent launches on the pipe, agent grant launches and `grants issue`). No other key here is read yet, so `none`, `false` or an empty `fromMachines` does not stop `agent.send` |
+| `agents.resume.roles` | `[]` | **Leave unset: resume is on HOLD** ([agent-resume.md](design/agent-resume.md)). Role names (letters, digits and hyphens, up to 64) whose recorded launch role may call `fleet.resume`; empty means off. No session can hold the scope that operation needs today, and the owner's own-lane limit is not enforced |
 | `agents.inbound.exclude` | `{ "sessions": [], "workspaces": [] }` | Session ids and workspace labels no agent may reach. **Read only by** agent grant launches, `grants issue`, `fleet.end` and `fleet.resume`. `agent.send`, other agent launches on the pipe, script launches and Home Assistant launches do not read it, so an excluded session can still be sent messages |
 | `agents.limits.*` | `maxDepth` 3, `conversationMessages` 20, `conversationMinutes` 60, `perPairPerMinute` 6, `perTargetPerMinute` 12 | Each can only be lowered: the default is also the ceiling, and zero, a negative, or a larger number is read as the default and said. **Not read yet:** changing these five changes nothing |
 | `agents.limits.launchesPerOriginPerHour`, `launchesPerMachinePerHour`, `liveAgentLaunched`, `agentLaunchedIdleHours` | `3`, `10`, `6`, `2` | Whole numbers from 1 to their respective default ceilings. All four must be stated when `agents.launch.enabled` is true. Invalid, null or missing required values are reported at load and refuse launch; never unlimited. Changes apply on the next gate check without restarting the agent or clearing existing hits. B2 enforces the hourly launch caps in memory, with `rate-limited` and retry seconds; refusals spend no launch slot. Live/idle enforcement, durable caps and time-boxed overrides are later slices |
@@ -532,7 +539,7 @@ unsupported major version or read failure returns nonzero with a content-free er
 earlier output may be partial. An incomplete final JSON prefix is ignored with a warning.
 Archive, durable chain heads and pruning changes remain separate #1401 A6 slices.
 Optional `gate` metadata is versioned and allow-listed by the same reader. Its host-only
-ids, sequence, route, actor kind and bounded reason code contain no action text or hashes.
+ids, sequence, route, actor kind and bounded reason code contain no action text or hashes. A person's `session.launch` rows may also carry `coordinatorRole`, the plain role name the person gave the session (agent-resume.md); no other row can.
 The internal per-run projection reports observed totals and incomplete evidence, never
 a qualifying run or retirement verdict; it creates no profile, writer or lock.
 An unterminated final record also warns on stderr. A malformed record stops the read:

@@ -46,7 +46,7 @@ public sealed record AgentHelloRequest
     public required string Token { get; init; }
 }
 
-public sealed record AgentHelloResult(string Principal, string Scope);
+public sealed record AgentHelloResult(string Principal, string Scope, DateTimeOffset? ExpiresAt = null);
 
 // agent.adopt: the person's choice, for one session the host found. Scope defaults to read.
 public sealed record AgentAdoptRequest
