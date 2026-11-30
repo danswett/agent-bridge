@@ -130,4 +130,10 @@ public sealed class FoldersBoundedTests : IDisposable
         Assert.False(Folders.IsLocalFixed(@"\\server\share"));
         Assert.False(Folders.IsLocalFixed(unused + @":\none"));
     }
+
+    // A healthy folder on a loaded machine can take many seconds to resolve. The bound is for a disk that does not answer, so it is no
+    // shorter than what git itself is given: a shorter one refuses a launch, and goes on refusing it, for a folder that was only slow.
+    [Fact]
+    public void The_resolve_bound_is_for_a_disk_that_does_not_answer_not_for_a_slow_machine() =>
+        Assert.True(Folders.ResolveBound >= TimeSpan.FromSeconds(30), $"{Folders.ResolveBound}");
 }

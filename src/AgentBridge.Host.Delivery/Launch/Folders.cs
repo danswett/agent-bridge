@@ -77,7 +77,7 @@ public static class Folders
         return Bounded(full, () => Walk(full, 0, localOnly), timeout ?? ResolveBound, out var resolved) ? resolved : new(null, FolderProblem.TimedOut);
     }
 
-    static readonly TimeSpan ResolveBound = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan ResolveBound = TimeSpan.FromSeconds(5);
     static readonly TimeSpan StalledFor = TimeSpan.FromSeconds(30);
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> stalled = new(StringComparer.OrdinalIgnoreCase);
 
