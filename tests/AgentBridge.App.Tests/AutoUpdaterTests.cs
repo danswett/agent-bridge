@@ -32,7 +32,9 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     readonly FakeTimeProvider held = new(Make.T0);
     readonly List<string> log = [];
     readonly string app = Path.Combine(Path.GetTempPath(), "abu-" + Guid.NewGuid().ToString("N")[..8]);
-    AppPreferences prefs = new();
+    // An update window open all day (#4468): these tests are of what happens inside it, at Make.T0 (21:00 Pacific, outside
+    // the default 02:00-05:00). The window's own tests set the default back (DefaultWindow).
+    AppPreferences prefs = new() { InstallWindowStart = "00:00", InstallWindowEnd = "00:00" };
     HostConnection connection = null!;
     HostManager manager = null!;
     AutoUpdater auto = null!;
@@ -76,6 +78,8 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         public bool ReportsDownloadFacts { get; set; }
         public Action<Action<int>, Action<long, long?>>? DownloadWithBytes;
         public TaskCompletionSource? DownloadGate;
+        // As Velopack's: a download completes the release it began with, whatever a check finds while it runs.
+        public bool DownloadsWhatItBeganWith;
         public string? InstalledVersion { get; set; } = "0.1.0";
         public HaltPolicySnapshot? HaltPolicy { get; set; }
         public DateTimeOffset? DiscoveredAt { get; set; }
@@ -96,12 +100,13 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         public async Task DownloadAsync(Action<int> progress, Action<long, long?> bytes)
         {
             Downloads++;
+            var began = Found;
             OnDownload?.Invoke();
             DownloadWithBytes?.Invoke(progress, bytes);
             if (DownloadGate is { } gate) { await gate.Task; }
             if (DownloadFails is { } e) { throw e; }
             progress(100);
-            Ready = Found;
+            Ready = DownloadsWhatItBeganWith ? began : Found;
         }
         public string? AppliedVersion;
         // As VelopackUpdater: only the release named, while it is the one ready.
@@ -650,12 +655,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         var holds = 0;
         var holdsAtStop = -1;
         host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(Interlocked.Increment(ref holds) < 3, "finishing"));
-        host.On(HostOps.Stop, data =>
-        {
-            holdsAtStop = Volatile.Read(ref holds);
-            _ = Task.Run(async () => { await Task.Delay(50); await host.StopAsync(); });
-            return new { stopping = true };
-        });
+        host.StopsWhenAsked(_ => holdsAtStop = Volatile.Read(ref holds));
 
         await manager.StopAsync();
 
@@ -734,12 +734,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         var otherHoldsAtStop = -1;
         other.On(HostOps.ProbeHold, _ => new ProbeHoldResult(Interlocked.Increment(ref otherHolds) < 3, "finishing"));
         elsewhere.Status = FakeHost.StatusOf() with { ProcessId = 5151 };
-        host.On(HostOps.Stop, data =>
-        {
-            otherHoldsAtStop = Volatile.Read(ref otherHolds);
-            _ = Task.Run(async () => { await Task.Delay(50); await host.StopAsync(); });
-            return new { stopping = true };
-        });
+        host.StopsWhenAsked(_ => otherHoldsAtStop = Volatile.Read(ref otherHolds));
         other.Status = FakeHost.StatusOf() with { ProcessId = 6161 };
         var updating = Manager(others: [other.Folder, elsewhere.Folder, Path.Combine(app, "no-host-here")], package: [4242, 6161]);
         var applied = false;
@@ -800,11 +795,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
             return new ProbeHoldResult(n < 4, "finishing");
         });
         late.On(HostOps.ProbeHold, _ => new ProbeHoldResult(false));
-        host.On(HostOps.Stop, data =>
-        {
-            _ = Task.Run(async () => { await Task.Delay(50); await host.StopAsync(); });
-            return new { stopping = true };
-        });
+        host.StopsWhenAsked();
         var updating = Manager(others: [busy.Folder, late.Folder], packageNow: () => Volatile.Read(ref started) ? [4242, 6161, 7171] : [4242, 6161]);
         var applied = false;
 
@@ -847,11 +838,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
             }
             return new ProbeHoldResult(false);
         });
-        host.On(HostOps.Stop, data =>
-        {
-            _ = Task.Run(async () => { await Task.Delay(50); await host.StopAsync(); });
-            return new { stopping = true };
-        });
+        host.StopsWhenAsked();
         var updating = Manager(others: [first.Folder, last.Folder], package: [4242, 6161, 7171], startsKnown: false);
         var applied = false;
 
@@ -926,11 +913,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
             waiting.TrySetResult();
             return new ProbeHoldResult(true, "finishing");
         });
-        host.On(HostOps.Stop, data =>
-        {
-            _ = Task.Run(async () => { await Task.Delay(50); await host.StopAsync(); });
-            return new { stopping = true };
-        });
+        host.StopsWhenAsked();
         // Waits as long as a real update would for that probe.
         var updating = Manager(others: [other.Folder], package: [4242, 6161], probeWait: TimeSpan.FromMinutes(11));
         var applied = false;
@@ -1485,6 +1468,199 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Contains(log, l => l.StartsWith("auto-update: installing 0.2.0, as it installs between turns", StringComparison.Ordinal));
     }
+
+    // #4468 (owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between turns (its gap and its
+    // backstop) and the host's heal, goes only inside the update window, 02:00-05:00 Pacific Time by default. Outside it a
+    // ready release waits, and says why. A person's press is never held: Restart to update here, a device's Install.
+    void DefaultWindow() => prefs = prefs with { InstallWindowStart = null, InstallWindowEnd = null, InstallWindowZone = null };
+
+    // Make.T0, 2026-10-28 04:00 UTC, is 21:00 PDT the evening before; the window opens at 09:00 UTC (02:00 PDT) and closes
+    // at 12:00 UTC (05:00 PDT).
+    static readonly DateTimeOffset WindowOpens = new(2026, 10, 28, 9, 0, 0, TimeSpan.Zero);
+
+    void AdvanceTo(DateTimeOffset at) => time.Advance(at - time.GetUtcNow());
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Set_to_install_between_turns_a_release_outside_the_update_window_waits_for_it_says_so_and_installs_inside_it()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync();
+        await QuietTicksAsync(3);
+
+        Assert.Equal("0.2.0", auto.Pending);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Equal((UpdatePhase.Waiting, true), (auto.State.Phase, auto.State.Automatic));
+        Assert.Contains("waits for the update window 02:00-05:00 Pacific Time", auto.State.Waiting);
+
+        AdvanceTo(WindowOpens);
+        await QuietTicksAsync(2);
+        await Wait.UntilAsync(() => updater.Applied, "the install inside the window", TimeSpan.FromSeconds(5));
+        Assert.Single(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Set_to_install_between_turns_the_backstop_over_a_turn_running_waits_for_the_update_window_too()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        // Past WaitAtMost from T0, but after the window has closed (13:00 UTC is 06:00 PDT): the backstop would install
+        // over the turn now, and the window holds it.
+        AdvanceTo(WindowOpens.AddHours(4));
+        Assert.True(time.GetUtcNow() - Make.T0 > AutoUpdater.WaitAtMost);
+        await auto.TickAsync();
+        await auto.TickAsync();
+
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Contains("waits for the update window 02:00-05:00 Pacific Time", auto.State.Waiting);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Restart_to_update_outside_the_update_window_installs_at_once()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync();
+        await auto.TickAsync();
+        Assert.False(updater.Applied);
+
+        Assert.Null(await auto.RestartToUpdateAsync());
+
+        Assert.True(updater.Applied);
+        Assert.True(time.GetUtcNow() < WindowOpens);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_devices_Install_outside_the_update_window_installs_as_it_does_inside_it()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        await StartAsync();
+
+        await AskedAsync(UpdateAskKind.Install);
+        await TwoIdleTicksAsync();
+
+        await Wait.UntilAsync(() => updater.Applied, "the device's Install outside the window", TimeSpan.FromSeconds(5));
+        Assert.True(time.GetUtcNow() < WindowOpens);
+    }
+
+    // #4509's review (P2): the gap path itself, outside the window. A session goes idle and the gap settles: unasked, nothing installs.
+    // The settle timer's posted tick is kept (Recording), so the ticks here are the ones that act, not one racing the asserts.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Set_to_install_between_turns_a_settled_gap_outside_the_update_window_installs_nothing()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        await GoIdleAsync("s1");
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        await auto.TickAsync();
+        await auto.TickAsync();
+
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Contains("waits for the update window 02:00-05:00 Pacific Time", auto.State.Waiting);
+    }
+
+    // #4509's review (P3): Update now is a person's press, and goes outside the window as inside it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_Update_now_outside_the_update_window_installs_at_once()
+    {
+        DefaultWindow();
+        prefs = prefs with { AutoUpdate = false };
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        Departs(Committed);
+
+        await NowAsync(accept: OneTurn);
+
+        Assert.True(updater.Applied);
+        Assert.True(time.GetUtcNow() < WindowOpens);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task The_host_restart_onto_the_apps_installed_files_waits_for_the_update_window_in_either_mode(bool betweenTurns)
+    {
+        DefaultWindow();
+        await StartOldHostAsync(betweenTurns);
+        await QuietTicksAsync(3);
+        Assert.Empty(host.Sent(HostOps.Restart));
+
+        AdvanceTo(WindowOpens);
+        await QuietTicksAsync();
+        Assert.Single(host.Sent(HostOps.Restart));
+    }
+
+    // #4468 slice 2: the window and the hold are the person's, per machine (Settings). A hold keeps what installs unasked
+    // waiting at every hour, the window's own included; a person's press still installs.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_hold_keeps_a_ready_release_waiting_even_inside_the_window_and_Restart_to_update_still_installs()
+    {
+        InstallBetweenTurns();
+        DefaultWindow();
+        prefs = prefs with { InstallHold = true };
+        await StartAsync();
+        await QuietTicksAsync(3);
+        AdvanceTo(WindowOpens);
+        await QuietTicksAsync(3);
+
+        Assert.Equal("0.2.0", auto.Pending);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Equal((UpdatePhase.Waiting, true), (auto.State.Phase, auto.State.Automatic));
+        Assert.Contains("updates are held on this machine", auto.State.Waiting);
+
+        Assert.Null(await auto.RestartToUpdateAsync());
+        Assert.True(updater.Applied);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_hold_keeps_the_host_restart_waiting_inside_the_window_in_either_mode(bool betweenTurns)
+    {
+        DefaultWindow();
+        prefs = prefs with { InstallHold = true };
+        await StartOldHostAsync(betweenTurns);
+        AdvanceTo(WindowOpens);
+        await QuietTicksAsync(3);
+
+        Assert.Empty(host.Sent(HostOps.Restart));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_window_a_person_set_decides_when_a_release_installs_at_the_fake_clock()
+    {
+        InstallBetweenTurns();
+        prefs = prefs with { InstallWindowStart = "03:00", InstallWindowEnd = "04:00", InstallWindowZone = null };
+        await StartAsync();
+        await QuietTicksAsync(3);
+        Assert.False(updater.Applied);
+        Assert.Contains("waits for the update window 03:00-04:00 Pacific Time", auto.State.Waiting);
+
+        // 21:00 Pacific is inside a window set to 21:00-23:00, so the same release goes at once.
+        prefs = prefs with { InstallWindowStart = "21:00", InstallWindowEnd = "23:00" };
+        await QuietTicksAsync(2);
+        await Wait.UntilAsync(() => updater.Applied, "the install inside the person's window", TimeSpan.FromSeconds(5));
+    }
+
 
     // #3307: unasked, nothing installs over bad-release protection this machine could not check
     // (stale or unreadable); it holds and says why. A fresh policy installs as before.
@@ -3458,6 +3634,156 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(AppUpdateViewModel.DidNotInstall("the update downloaded changed while the host stopped (0.2.0 is no longer the one ready): 0.3.0 is ready now, so choose Restart to update again", again: true), banner.Message);
         await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the host back");
     }
+    // Updater robustness (owner, Nov 23: a machine failed 8040 -> 8050 when 8051 landed minutes later). A download or an
+    // apply under way completes: a newer release found meanwhile (Settings' check, a tick's) is not looked for until
+    // it has finished, so it can neither replace the package being applied nor leave the install to abort or restart.
+    // The newer one is checked for afterwards.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_newer_release_found_by_Settings_while_the_host_stops_does_not_abort_the_install_being_applied()
+    {
+        shared = new ObservedUpdater(updater, time);
+        // As Velopack's: a check that finds another release drops the one downloaded.
+        updater.CheckDropsReady = true;
+        await StartAsync();
+        processes.OnStart = () => host.Start();
+        var (stopAsked, letGo) = HeldStop();
+        await auto.TickAsync();
+        var banner = AppUpdateViewModel.For(auto);
+        Assert.Equal("0.2.0", banner.Version);
+        var checks = updater.Checks;
+
+        var press = Task.Run(() => banner.RestartAsync(_ => Task.FromResult(true)));
+        await stopAsked;
+        updater.Found = "0.3.0";
+        var seen = await shared.CheckAsync();
+        letGo();
+        await press;
+
+        Assert.Equal("0.2.0", seen);
+        Assert.Equal(checks, updater.Checks);
+        Assert.True(updater.Applied, string.Join("\n", log));
+        Assert.Equal("0.2.0", updater.AppliedVersion);
+        Assert.DoesNotContain(log, l => l.Contains("package ready changed"));
+        // Applied, not restarted: the host stays down for the installer.
+        Assert.Empty(processes.Started);
+    }
+
+    [Fact]
+    public async Task A_download_under_way_finishes_though_a_newer_release_is_found_and_the_newer_is_checked_for_afterwards()
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.CheckDropsReady = true;
+        updater.DownloadsWhatItBeganWith = true;
+        updater.DownloadGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await StartAsync();
+
+        var tick = Task.Run(() => auto.TickAsync());
+        await Wait.UntilAsync(() => updater.Downloads == 1, "the download to begin");
+        updater.Found = "0.3.0";
+        var seen = await shared.CheckAsync();
+        Assert.Equal("0.2.0", seen);
+        Assert.Equal(1, updater.Checks);
+        updater.DownloadGate.SetResult();
+        await tick;
+
+        Assert.Equal("0.2.0", shared.Ready);
+        Assert.Equal("0.2.0", auto.Pending);
+        Assert.True(shared.CheckDeferred);
+        // Afterwards, the next tick that can asks, and the newer release is downloaded and offered.
+        updater.DownloadGate = null;
+        time.Advance(AutoUpdater.CheckAgainAfter + TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+        Assert.False(shared.CheckDeferred);
+        Assert.Equal("0.3.0", auto.Pending);
+        Assert.Equal("0.3.0", shared.Ready);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_install_that_failed_leaves_the_newer_release_found_meanwhile_to_be_checked_for_afterwards()
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.CheckDropsReady = true;
+        await StartAsync();
+        processes.OnStart = () => host.Start();
+        var (stopAsked, letGo) = HeldStop();
+        await auto.TickAsync();
+        updater.ApplyFails = new IOException("the installer could not start");
+
+        var press = Task.Run(() => auto.RestartToUpdateAsync());
+        await stopAsked;
+        updater.Found = "0.3.0";
+        await shared.CheckAsync();
+        Assert.Equal(1, updater.Checks);
+        letGo();
+        await press;
+
+        Assert.False(updater.Applied);
+        Assert.True(shared.CheckDeferred);
+        updater.ApplyFails = null;
+        time.Advance(AutoUpdater.CheckAgainAfter + TimeSpan.FromSeconds(1));
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the host back");
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+        Assert.Equal("0.3.0", shared.Found);
+    }
+
+    [Fact]
+    public async Task A_hold_for_an_apply_defers_checks_and_other_downloads_until_it_ends()
+    {
+        var observed = new ObservedUpdater(updater, time);
+        updater.CheckDropsReady = true;
+        Assert.Equal("0.2.0", await observed.CheckAsync());
+        await observed.DownloadAsync(_ => { });
+        Assert.Equal("0.2.0", observed.Ready);
+        var (checks, downloads) = (updater.Checks, updater.Downloads);
+
+        var hold = await observed.ApplyingAsync();
+        updater.Found = "0.3.0";
+        Assert.Equal("0.2.0", await observed.CheckAsync());
+        await observed.DownloadAsync(_ => { });
+        Assert.Equal((checks, downloads), (updater.Checks, updater.Downloads));
+        Assert.Equal("0.2.0", observed.Ready);
+        Assert.True(observed.CheckDeferred);
+
+        hold.Dispose();
+        Assert.Equal("0.3.0", await observed.CheckAsync());
+        Assert.False(observed.CheckDeferred);
+        Assert.Equal(checks + 1, updater.Checks);
+    }
+
+    [Fact]
+    public async Task A_check_put_off_and_then_attempted_clears_the_deferral_even_when_it_fails()
+    {
+        var observed = new ObservedUpdater(updater, time);
+        var hold = await observed.ApplyingAsync();
+        await observed.CheckAsync();
+        Assert.True(observed.CheckDeferred);
+        hold.Dispose();
+
+        // A failing feed is asked at the next check, not at every tick.
+        updater.CheckFails = new InvalidOperationException("the feed refused");
+        await Assert.ThrowsAsync<InvalidOperationException>(observed.CheckAsync);
+        Assert.False(observed.CheckDeferred);
+    }
+
+    [Fact]
+    public async Task A_Changed_handler_that_throws_does_not_leave_an_install_hold_behind()
+    {
+        var observed = new ObservedUpdater(updater, time);
+        void Throws() => throw new InvalidOperationException("a handler failed");
+        observed.Changed += Throws;
+        await Assert.ThrowsAsync<InvalidOperationException>(observed.ApplyingAsync);
+        observed.Changed -= Throws;
+
+        // Nothing is held: a check goes to the feed, and is not put off.
+        await observed.CheckAsync();
+        Assert.Equal(1, updater.Checks);
+        Assert.False(observed.CheckDeferred);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Quitting_after_the_host_stopped_for_an_update_but_before_it_was_applied_starts_the_host_again()
@@ -4228,12 +4554,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         var taken = false;
         preflight = () => Volatile.Read(ref taken) ? "an outside fixture (pid 42)" : null;
         host.On(HostOps.UpdateDepart, _ => Committed);
-        host.On(HostOps.Stop, data =>
-        {
-            Volatile.Write(ref taken, true);
-            _ = Task.Run(() => host.StopAsync());
-            return new { stopping = true };
-        });
+        host.StopsWhenAsked(_ => Volatile.Write(ref taken, true));
 
         if (departing) { await NowAsync(); }
         else { await auto.RestartToUpdateAsync(_ => Task.FromResult(true)); }
@@ -4701,7 +5022,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_new_release_found_during_a_download_has_none_of_the_old_releases_counts()
+    public async Task A_new_release_found_after_a_download_has_none_of_the_old_releases_counts()
     {
         updater.ReportsDownloadFacts = true;
         updater.DownloadGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -4711,14 +5032,18 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         var downloading = observed.DownloadAsync(_ => { });
         Assert.Equal(3, observed.Bytes);
 
+        // A download under way completes first: the check is put off, so the release downloading keeps its own counts.
         updater.Found = "0.3.0";
         await observed.CheckAsync();
-        var counts = (observed.Bytes, observed.Total);
+        var during = (observed.Found, observed.Bytes, observed.Total);
         updater.DownloadGate.SetResult();
         await downloading;
+        Assert.Equal(("0.2.0", (long?)3, (long?)10), during);
 
+        // The newer release is found once it has ended, and none of the old release's counts go with it.
+        await observed.CheckAsync();
         Assert.Equal("0.3.0", observed.Found);
-        Assert.Equal(((long?)null, (long?)null), counts);
+        Assert.Equal(((long?)null, (long?)null), (observed.Bytes, observed.Total));
     }
 
     // Copilot's review of 8898ae93: a check on the old source, then Include pre-releases changed
