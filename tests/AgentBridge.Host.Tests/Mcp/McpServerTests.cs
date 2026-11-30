@@ -243,7 +243,7 @@ public sealed class McpServerTests
             },
             new JsonObject { ["machine"] = "NOT-AN-ID", ["node"] = Node, ["state"] = "idle", ["since"] = "2026-11-23T10:00:00Z", ["secondsInState"] = 1, ["machineOnline"] = true },
             new JsonObject { ["machine"] = Machine, ["node"] = "someone-elses", ["state"] = "idle", ["since"] = "2026-11-23T10:00:00Z", ["secondsInState"] = 1, ["machineOnline"] = true }),
-        ["machines"] = new JsonArray(new JsonObject { ["machine"] = Machine, ["state"] = "online", ["machineName"] = "Desk", ["lastSeen"] = "2026-11-23T10:00:00Z", ["complete"] = true }),
+        ["machines"] = new JsonArray(new JsonObject { ["machine"] = Machine, ["state"] = "online", ["machineName"] = "Desk", ["lastSeen"] = "2026-11-23T10:00:00Z", ["complete"] = true }, new JsonObject { ["machine"] = "Desk", ["state"] = "online", ["complete"] = true }),
     };
 
     [Fact]
@@ -269,6 +269,7 @@ public sealed class McpServerTests
         var conn = new Conn("agent:m/s", "sessions.read") { Answer = op => FleetAnswer() };
         var replies = await RunAsync(With(conn), Call(1, "list_agent_sessions", """{"scope":"fleet"}"""));
         Assert.Single(replies[0]["result"]!["structuredContent"]!["sessions"]!.AsArray());
+        Assert.Single(replies[0]["result"]!["structuredContent"]!["machines"]!.AsArray());
     }
 
     [Fact]
