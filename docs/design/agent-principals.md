@@ -2531,7 +2531,7 @@ list.
 | Display | `driverFrom.account`, `login` and `federated` defined, never set. Client vectors render a federated sender with the external marker, so the UI exists before it is reachable | Live |
 | Relay | No change | `guest` admission and link records |
 | Projection | Defined in the protocol doc as a named type, unused | Served |
-| Tests | A foreign-account envelope is refused, a non-empty `links` is a policy problem that refuses what the Policy row says, and a federated `driverFrom` renders as external | Full matrix |
+| Tests | A foreign-account envelope is refused, a non-empty `links` is a policy problem that refuses what the Policy row says (no test pins this yet), and a federated `driverFrom` renders as external | Full matrix |
 
 ### 7.10 Full-design slices (after owner approval and a separate security review)
 

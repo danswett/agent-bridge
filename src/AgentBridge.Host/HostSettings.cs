@@ -52,7 +52,7 @@ namespace AgentBridge.Host;
 //
 // agents (#1295): the agents policy (AgentPolicy, docs/host-config.md). Absent means agents are off;
 // a section that cannot be read turns that policy off and is said (agent.send and Home Assistant launches do not read it and
-// carry on); a bad key takes its narrowest value.
+// carry on); a bad key takes its default.
 //
 // sessions.restoreOnStart: whether sessions a reboot or a crash took are kept offered to resume,
 // and later (#780) resumed, idle, when the host starts again (docs/host-launch.md). On when absent.

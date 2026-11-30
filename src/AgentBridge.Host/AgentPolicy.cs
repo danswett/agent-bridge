@@ -8,8 +8,8 @@ namespace AgentBridge.Host;
 //
 // Fail closed: an absent section is Off (agents are off, every grant off, the design's default
 // limits). A section, or a nested object, that is not what it should be is Off too, and said.
-// A single bad key falls back to that key's own safe default, which is always the narrowest
-// value, so an error never widens a grant. Limits can only be lowered: the design's number is
+// A single bad key falls back to that key's own default; docs/host-config.md says which cases are
+// not reported and which do not narrow. Limits can only be lowered: the design's number is
 // both the default and the ceiling. Invalid launch limits refuse launch rather than silently
 // using defaults; all four are required when launch is enabled. Unknown keys are said and ignored.
 public sealed record AgentPolicy
