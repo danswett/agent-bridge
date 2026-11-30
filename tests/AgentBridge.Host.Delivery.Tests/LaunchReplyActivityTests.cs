@@ -188,11 +188,63 @@ public sealed class LaunchReplyActivityTests
         Assert.Equal(asking ? 0 : 1, r.Typed.Count);
     }
 
+    // #4710: a launch left waiting at a startup question for four hours was logged like a merely slow one.
+    [Theory]
+    [InlineData(true, "trust", "a folder-trust question")]
+    [InlineData(false, "trust", "a folder-trust question")]
+    [InlineData(false, "bypass", "a Bypass Permissions question")]
+    [InlineData(false, "hooks", "a hooks-review question")]
+    [InlineData(false, "trust-then-unreadable", "a folder-trust question")]
+    [InlineData(true, "handed-on", "a folder-trust question")]
+    public async Task Following_that_ends_at_a_startup_question_logs_that_the_process_was_still_at_it(bool registers, string screen, string question)
+    {
+        await using var r = new Rig { Registers = registers, HandsOn = screen == "handed-on" };
+        r.Rows = screen switch
+        {
+            "bypass" => [" WARNING: Claude Code running in Bypass Permissions mode", " ❯ 1. No, exit", "   2. Yes, I accept"],
+            "hooks" => ["Hooks need review"],
+            _ => Rig.Trust,
+        };
+        await r.BeginAsync(followed: false);
+        // A window that can't be read has not shown that the question went away.
+        if (screen == "trust-then-unreadable") { r.Rows = null; }
+
+        await r.EndFollowingAsync();
+
+        var line = Assert.Single(r.Logged, l => l.EndsWith("stopped watching", StringComparison.Ordinal));
+        // A launcher that handed its session on and exited: the process asking is the session's.
+        var pid = screen == "handed-on" ? 4002 : 4001;
+        Assert.EndsWith($": Copilot: pid {pid} was still at {question} when last read; stopped watching", line);
+    }
+
+    [Theory]
+    [InlineData(true, "registered, but its window was not seen ready within 1 minutes")]
+    [InlineData(false, "(pid 4001) did not register within 1 minutes")]
+    public async Task Following_that_ends_after_the_question_left_the_window_logs_the_generic_line(bool registers, string words)
+    {
+        await using var r = new Rig { Registers = registers };
+        r.Rows = Rig.Trust;
+        await r.BeginAsync(followed: false);
+        r.Rows = [];
+
+        await r.EndFollowingAsync();
+
+        var line = Assert.Single(r.Logged, l => l.EndsWith("stopped watching", StringComparison.Ordinal));
+        Assert.Contains(words, line);
+        Assert.DoesNotContain("still at", line);
+    }
+
     // LaunchFlow's synthetic registration and Reply fixture's transcript confirmation, no relay or real console.
     sealed class Rig : IAsyncDisposable, IAgentStarter, IAgentLocator, ICommandRunner, IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard, ILaunchAccount
     {
         public const string Id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
         public static readonly string[] Ready = ["╻▄▄▄▄▄▄▄▄", "┃", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab"];
+        public static readonly string[] Trust = ["Confirm folder trust", "Do you trust the files in this folder?", "❯ 1. Yes"];
+        // False: the agent runs, but no session of it ever appears.
+        public bool Registers = true;
+        // True: the started process (4001) exits at once and the session runs in another (4002).
+        public bool HandsOn;
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> Logged = new();
         readonly Fixture f = new();
         readonly SessionSource source;
         readonly TaskCompletionSource firstRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -226,11 +278,13 @@ public sealed class LaunchReplyActivityTests
                 RegistrationWait = TimeSpan.FromSeconds(5),
                 ReadyWait = TimeSpan.Zero,
                 ScreenAfter = TimeSpan.Zero,
-                ScreenEvery = TimeSpan.FromDays(1),
+                // Once at the start, and once more when a test runs the following out.
+                ScreenEvery = TimeSpan.FromSeconds(30),
                 PollInterval = TimeSpan.FromSeconds(1),
                 FollowFor = TimeSpan.FromMinutes(1),
+                ExitGrace = TimeSpan.Zero,
                 ProvenanceFile = Path.Combine(f.Root, "provenance.json"),
-            }, log: line => { if (line.Contains("replies to session", StringComparison.Ordinal) || line.Contains("registered as session", StringComparison.Ordinal) && !line.Contains("but its window", StringComparison.Ordinal)) { followDone.TrySetResult(); } }, account: this);
+            }, log: line => { Logged.Enqueue(line); if (line.Contains("replies to session", StringComparison.Ordinal) || line.Contains("registered as session", StringComparison.Ordinal) && !line.Contains("but its window", StringComparison.Ordinal)) { followDone.TrySetResult(); } }, account: this);
             Replier = new(gate, source, f.Processes, this, this, this, new ReplyOptions
             {
                 CopilotHome = f.CopilotHome,
@@ -250,6 +304,8 @@ public sealed class LaunchReplyActivityTests
             if (followed) { await FinishFollowingAsync(); }
         }
 
+        public async Task EndFollowingAsync() => await FinishFollowingAsync();
+
         async Task FinishFollowingAsync()
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -266,12 +322,16 @@ public sealed class LaunchReplyActivityTests
         public string? Refuse(int pid) => null;
         public string? Find(Launcher launcher, AgentConfig config) => launcher.Id == "copilot" ? @"C:\fake\copilot.exe" : null;
         public string? CommandLine(StartSpec spec, out string? problem) { problem = null; return "synthetic copilot"; }
-        public bool Running(Started started) => true;
+        public bool Running(Started started) => !HandsOn || started.ProcessId != 4001;
         public Started Start(StartSpec spec)
         {
             var began = f.Time.GetUtcNow().AddSeconds(-2);
-            f.CopilotSession(Id, 4001, lockWrite: f.Time.GetUtcNow());
-            f.Processes.Run(AgentKind.Copilot, 4001, $"copilot --session-id {Id}", began);
+            if (Registers)
+            {
+                var pid = HandsOn ? 4002 : 4001;
+                f.CopilotSession(Id, pid, lockWrite: f.Time.GetUtcNow());
+                f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {Id}", began);
+            }
             return new(4001, began);
         }
         public Task<LaunchAccount> CheckAsync(string? login, CancellationToken ct) => Task.FromResult(LaunchAccount.Allowed("synthetic-test-token"));

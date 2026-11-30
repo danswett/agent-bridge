@@ -1513,6 +1513,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         catch (Exception) { screen = new ConsoleScreen(null, "unreadable"); }
                     }
                     var question = StartupQuestions.Read(screen.Rows);
+                    // A window that can't be read has not shown that its question went away.
+                    if (screen.Rows is not null) { p.LastRead = question; }
                     p.Ready = p.Launcher.RegistersBeforeReady && StartupQuestions.CopilotReady(screen.Rows);
                     // Read again on every look while it waits: what is shown to a person is what
                     // the window shows now.
@@ -1565,7 +1567,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // only seen by following, so stopping now would read a session that started as not.
                 if (now - p.At >= followFor && Volatile.Read(ref p.Answering) == 0)
                 {
-                    log(p.RegisteredAt is null
+                    // #4710: one left waiting for a person must not read as one that was merely slow.
+                    var at = p.LastRead switch
+                    {
+                        StartupQuestion.Trust => "a folder-trust question",
+                        StartupQuestion.BypassPermissions => "a Bypass Permissions question",
+                        StartupQuestion.HooksReview => "a hooks-review question",
+                        _ => null,
+                    };
+                    log(at is not null
+                        ? $"launch {Short(p.Key)}: {label}: pid {p.Window ?? p.Started.ProcessId} was still at {at} when last read; stopped watching"
+                        : p.RegisteredAt is null
                         ? $"launch {Short(p.Key)}: {label} (pid {p.Started.ProcessId}) did not register within {followFor.TotalMinutes:0} minutes; stopped watching"
                         : $"launch {Short(p.Key)}: {label} in {p.Where} registered, but its window was not seen ready within {followFor.TotalMinutes:0} minutes; stopped watching");
                     return;
@@ -2131,6 +2143,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public Action<string>? AuditRegistered;
         public TaskCompletionSource<LaunchResult> Decided { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public volatile StartupQuestion Question;
+        // The question in the last window that could be read, said when following ends (#4710).
+        public StartupQuestion LastRead;
         // Seen to close after a person's Quit: it asks nothing from then on, whatever Question
         // says. Never unset, so a reader needs no lock against the follower's write (Asks).
         public volatile bool Closed;
