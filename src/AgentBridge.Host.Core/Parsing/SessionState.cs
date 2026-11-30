@@ -9,6 +9,8 @@ internal sealed class SessionState
     public string? FirstUserMessage;
     // A title the agent generated itself (Claude's ai-title), better than the first message.
     public string? AgentTitle;
+    // The name the person gave the session (Claude's custom-title): no agent title replaces it.
+    public string? CustomTitle;
     public string? UserMessage;
     // Who wrote UserMessage when it was not the person, and its label (activity.userMessageFrom,
     // #489). Only Copilot's transcripts say so; null is the person.
@@ -134,7 +136,7 @@ internal sealed class SessionState
     public void Reset()
     {
         FirstUserMessage = null;
-        AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
+        CustomTitle = null; AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
         ResponseBy = null; ReasoningBy = null; OwnResponse = null; OwnResponseCut = false; OwnReasoning = null; OwnAt = null;
         Notice = null; ResponseId = null;
         Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null;

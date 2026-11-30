@@ -1989,7 +1989,7 @@ is for disposable evaluation, not production service enrollment.
 | `pr` | object? | `{"state":"unknown"}`, confirmed `{"state":"none"}`, or `{"state":"known","number":...}` |
 | `finished` | object? | `{"state":"unknown"}` until known; otherwise `{"state":"known","value":true\|false}`. Idle, merged PRs and closed-unmerged PRs do not establish this evidence |
 | `agent` | `"copilot"` \| `"claude"` \| `"codex"` | Hosts send only these. A client reads anything else as `unknown` |
-| `title` | string? | The session's name if it has one (Copilot's `workspace.yaml` `name`). Otherwise the first user message, cut to 240 bytes |
+| `title` | string? | The session's name if it has one: Copilot's `workspace.yaml` `name`; for Claude, the person's rename (the transcript's last non-blank `custom-title`), else Claude's own title (`ai-title`), which never replaces a rename. Otherwise the first user message. Cut to 240 bytes. Display text only: it is never the session's name in the fleet roster |
 | `cwd` | string? | Working directory |
 | `repository` | string? | `owner/name`, if known |
 | `branch` | string? | |

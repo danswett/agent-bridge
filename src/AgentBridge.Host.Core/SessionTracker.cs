@@ -356,7 +356,7 @@ internal sealed class SessionTracker
         var title = d.Agent switch
         {
             AgentKind.Copilot => ws?.Name ?? _state.FirstUserMessage,
-            AgentKind.Claude => _state.AgentTitle ?? _state.FirstUserMessage,
+            AgentKind.Claude => _state.CustomTitle ?? _state.AgentTitle ?? _state.FirstUserMessage,
             _ => _state.FirstUserMessage,
         };
         var (response, responseCut) = Limits.KeepEnd(_state.Response, Limits.Response);
