@@ -359,7 +359,27 @@ is `failed` with code `restarted`, and one still queued is `failed` with code `u
 
 ### `fleet.resume` (#4318)
 
-`{ version: 1, request: <uuid>, session: <session id> }` on a connection that has passed `agent.hello` with a live session credential of `read+reply+launch` scope at depth 0 (not adopted). The caller's own recorded launch role must be listed in `agents.resume.roles` (off while empty; [host-config.md](../host-config.md)). Resumes an ended fleet worker in place with its recorded launch settings; a running session is refused, never restarted. Receipt `{ request, outcome, reason?, sessionId? }`: `resumed`, `refused` or `unconfirmed`. Closed reasons: `scope` (not a resumable fleet worker, the caller's own session, excluded session, fleet name or workspace, or a workspace not approved), `policy` (caller not a coordinator, bad credential, unreadable settings or record), `kill-switch`, `bad-argument`, `running`, `busy` (try again), `audit-unavailable`. A repeat of a request id returns its first answer, except `busy`. Every request is audited. Design: [agent-resume.md](../design/agent-resume.md).
+**Not usable today:** it needs a session credential of `read+reply+launch` scope, which no session on this version can hold, and
+it enforces no per-coordinator lane. See [agent-resume.md](../design/agent-resume.md).
+
+`{ "version": 1, "request": "<uuid>", "session": "<full session id>" }`, only from a live agent session credential (not a script, the
+app or the CLI), at depth 0 and not adopted, whose own recorded launch role is listed in `agents.resume.roles`. It resumes an ended
+fleet worker in place with its recorded launch settings; a running session is refused, never restarted. Receipt:
+`{ request, outcome, reason?, sessionId? }`, `outcome` being `resumed`, `refused` or `unconfirmed`. Reasons:
+
+| Reason | When |
+|---|---|
+| `bad-argument` | The request is not that shape |
+| `policy` | The caller fails the credential or role check, the host settings are unreadable or have problems, there are no recorded launch settings, or the launcher refused |
+| `kill-switch` | The host is read-only, or `agents.enabled` or `launch.enabled` is off |
+| `scope` | The caller's own session; an excluded caller, session, fleet name or workspace; a workspace not approved; or not a fleet-launched session |
+| `running` | The session is running |
+| `busy` | The launcher is busy; a repeat of the same request id is tried again |
+| `failed` | With `unconfirmed`: the launcher did not confirm the start |
+| `audit-unavailable` | With `unconfirmed`: the audit row or a file could not be written or read |
+
+A repeat of a request id (except after `busy`) returns the first answer from memory and writes no new audit row. A refusal is
+returned even if its audit row cannot be written.
 
 ### `fleet.list` and `fleet.find`
 
