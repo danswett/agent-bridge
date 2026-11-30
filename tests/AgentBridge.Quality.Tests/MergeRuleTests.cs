@@ -3110,11 +3110,13 @@ public class MergeRuleTests
     [InlineData("empty-end", "failure", "HOLD, no plan-base record on run 6;")]
     [InlineData("no-runner", "failure", "HOLD, no plan-base record on run 6;")]
     [InlineData("runner-never-assigned", "failure", "HOLD, no plan-base record on run 6;")]
+    // Plan ran again and lost its note: an earlier attempt's note, on a job whose execution can't be told, is not borrowed.
+    [InlineData("earlier-untraceable", "failure", "HOLD, no plan-base record on run 6;")]
     public void A_rerun_whose_plan_record_cannot_be_traced_and_read_is_never_green(string broken, string state, string says)
     {
         (string? Start, string? End, long? Runner) ran = broken switch
         {
-            "no-start" => (null, FirstPlan.End, FirstPlan.Runner),
+            "no-start" or "earlier-untraceable" => (null, FirstPlan.End, FirstPlan.Runner),
             "empty-start" => ("", FirstPlan.End, FirstPlan.Runner),
             "no-end" => (FirstPlan.Start, null, FirstPlan.Runner),
             "empty-end" => (FirstPlan.Start, "", FirstPlan.Runner),
@@ -3127,6 +3129,7 @@ public class MergeRuleTests
             "other-start" => (SecondPlan.Start, ran.End, ran.Runner),
             "other-end" => (ran.Start, SecondPlan.End, ran.Runner),
             "other-runner" => (ran.Start, ran.End, SecondPlan.Runner),
+            "earlier-untraceable" => SecondPlan,
             _ => ran,
         };
         var list = Attempts(6, ProductRun(), ran, latest);
