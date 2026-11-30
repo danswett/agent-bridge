@@ -16,8 +16,8 @@ rows"); the remote launch it proves is described there and in [fleet-grants-cli.
 
 - It gates a **switch**: the default becomes `Host` and the dispatcher calls the host verb. The HA code
   stays in place and selectable, so the switch is reversible.
-- It is the evidence named **E1** (Host launch proof) in the G12 inventory, plus the per-request
-  comparison named **E2**, both in `fleet-grants-g12-inventory.md` (#3864). It is **not** slice 11
+- It is the evidence named **E1** (Host launch proof) in the G12 inventory, plus a reduced per-request
+  comparison named **E2** (at least 10 compared pairs, not every launch: see "Pass bar"), both in `fleet-grants-g12-inventory.md` (#3864). It is **not** slice 11
   (the 24 h session-registry dual run) and **not** E4 (the connector-removal gate). Nothing is deleted
   on the strength of this document.
 - It adds no code and asks the owner for nothing in this document. The run itself needs a few **person steps at run time**,
@@ -32,18 +32,21 @@ rows"); the remote launch it proves is described there and in [fleet-grants-cli.
 3. The target host holds a receiver-side grant for the source agent session, with caps and a kill switch the run can
    read back. The grant is **person-issued** for the run; no builder or script creates, widens or reuses one. Any
    person action the run needs (the grant, an induced restart or reconnect) is approved by that person **at run time**.
-4. Disposable hosts only, and a disposable HA only when the HA twin pairs run live against HA (otherwise recorded HA outcomes, see
+4. Disposable hosts only, and a disposable HA only when the HA twin pairs run live against HA (otherwise the HA comparison is NOT COVERED, see
    "What runs"). No run uses a person's own grant, a person's session, a machine in daily use, or the owner's real Home Assistant.
 
 ## What runs
 
 Each case is one `fleet launch --target <node>` from an agent on the source host, driven by a script
-that records the request id, the receipt and both hosts' own logs. For the about 12 compared pairs (see "Pass bar"), the HA
+that records the request id, the receipt and both hosts' own logs. For the compared pairs (at least 10, see "Pass bar"), the HA
 transport is run for the same inputs in the same window, for comparison only. **The HA transport for those pairs is a
 disposable HA instance made for the run, never the owner's real Home Assistant** (AGENTS.md, first rule): no HA comparison
 press, payload or entity write goes to the real one, and the receipt names the disposable HA used. **If no disposable HA
-exists, the comparison uses the recorded HA outcomes in the #1401 audit log for the same inputs, and the receipt says so**:
-that is a weaker comparison (HA's behaviour may have drifted since), and it is never replaced by a press on the real HA.
+exists, the HA comparison is NOT COVERED**: the receipt says "no HA comparison" and makes no parity claim, as the runbook does for the
+planned run, and the pass bar items that need a twin (the compared pairs and the HA-fallback attribution by twin id) are stated NOT COVERED, never passed. The #1401
+audit log is **not** a substitute for a live twin: at the time of writing (gate audit code, `GateLaunchAudit.cs`, main a91cca61) a launch refused before its intent
+writes no row, a launch writes a `reserved` intent row and, only if it started, a `started` terminal row, and a row has no `registered` field, so a recorded
+outcome cannot say what the comparison needs (`registered`, the refusal reason). The real Home Assistant is never the substitute.
 
 | Case | Expected on the Host path |
 |---|---|
@@ -92,7 +95,7 @@ the replacement is G10 and G11 B and removal is E4.
 
 ### Which cases have an HA twin, and how a pair is compared
 
-**With an HA twin** (compared, counted in the about 12 compared pairs, one or two of each kind): granted launch, same request id again, response lost, long prompts,
+**With an HA twin** (compared, counted in the compared pairs: at least 10): granted launch, same request id again, response lost, long prompts,
 and the concurrent bursts. Each HA twin is the same inputs sent over the HA transport to the same target in the same
 window, with its own request id. The three less obvious twins are:
 
@@ -125,7 +128,7 @@ hash, the source and target, and the time. A request without its twin is not com
 | `accepted` or `unconfirmed` (may have started) | 7 | HA `unconfirmed`; both are resolved with `launches status` before they are counted |
 | receiver busy (Host) / host busy (HA) | 5, `refused`, with the busy reason | HA: the wrapper waits and resubmits up to 5 times 30 s apart. The pair matches on the **final** outcome and reason; every HA resubmit that starts a session is counted by the double check, and a Host busy is never resent automatically |
 
-**Denominators.** The compared pairs are the about 12 of the Pass bar. A pair that ends exit 7 is counted only after it is resolved to one of the
+**Denominators.** The compared pairs are the at least 10 of the Pass bar. A pair that ends exit 7 is counted only after it is resolved to one of the
 other rows. A mismatch is any pair that lands in different rows, or in the same row with a different reason. Pairs
 dropped for a run fault (a host down for a reason outside the case) are listed in the receipt and replaced; they are
 never silently excluded, and more than the plan's stated number dropped makes the run INCONCLUSIVE.
@@ -155,11 +158,13 @@ Quality sets these floors:
 
 1. **N = 50 consecutive Host launches**: 50 launches issued on the Host path with no hidden retry and no gaps, each
    checked by the three-way double-launch count and the 5 minute late wait below. Fewer than 50 is
-   **INCONCLUSIVE**, not a pass, and the run is repeated. One failed launch ends the count: it restarts from zero.
-   **The HA twin covers a subset, about 12 compared pairs** (one or two of each kind: granted launch, same request id
-   again, response lost, a concurrent burst, a long prompt), inside the 50 or beside them; the other Host launches are
-   judged against the expected-outcome table above, not against HA. Why 50 and not fewer: with no failure in n launches,
-   the true failure rate is below about 3/n at 95 percent confidence, so 20 launches only bound it below 15 percent, 50 below 6.
+   **INCONCLUSIVE**, not a pass, and the run is repeated. One failed launch fails the run (see below): the run is repeated from the start, so
+   the 50 are always one clean run.
+   **The HA twin covers a subset: at least 10 compared pairs**: at least 2 each of granted launch, same request id again, response lost
+   and a long prompt, and at least 2 concurrent bursts (a burst of K launches issued at the same moment counts as ONE pair), inside the 50 or beside
+   them; the other Host launches are judged against the expected-outcome table above, not against HA. The twin needs a live disposable HA: without one this part
+   is NOT COVERED (see "What runs"). Why 50 and not fewer: for the clean run of n launches the true failure rate is below about 3/n at 95 percent confidence,
+   so 20 launches only bound it below 15 percent, 50 below 6.
 
 2. **Coverage floors**, each also INCONCLUSIVE if missed:
 
@@ -179,7 +184,7 @@ Quality sets these floors:
 6. No token, key, credential or prompt text appears in any receipt, log or output the run keeps.
 7. Every case can be recomputed from the raw per-request records SRE keeps (see "Witness and receipt"); the 15 minute launch status store is never relied on after the run.
 
-A failure fails the gate. A run **below any floor** (fewer than 50 compared launches, a case that never ran, a counter
+A failure fails the gate. A run **below any floor** (fewer than 50 Host launches, a case that never ran, a counter
 that was not read) is **INCONCLUSIVE** and is repeated from the start; silence or no activity is never a pass. A result
 the run cannot classify is also a failure. A new run starts from the beginning; a
 failed request is never excused as load or retried until it passes.
@@ -201,8 +206,8 @@ launches (every fault met so far was intermittent: discovery freezing for second
 parked at a question, and such a fault appears on the fifth attempt, not the first; with no failure in n launches the true failure rate is below about 3/n at
 95 percent confidence, so 20 launches only bound it below 15 percent and 50 below 6 percent); the three-way double-launch count with the 5 minute late wait on every
 request (a double launch is the costliest failure); zero HA fallbacks; mismatches against the table; and the run-plan numbers fixed before the first request. What is
-**reduced**: the HA twin to about 12 pairs (a difference between the two paths is a deterministic mapping, seen within the first cases of each kind); refusal floors from 5 to 2
-(3 for the warm-up); lost response from 3 to 2; long prompts from 5 to 3; the window from 6 hours over 4 distinct hours to 3 hours over 3, with builders working;
+**reduced**: the HA twin to at least 10 compared pairs (a difference between the two paths is a deterministic mapping, seen within the first cases of each kind); refusal floors from 5 to 2
+(3 for the warm-up); lost response from 3 to 2; long prompts from 5 to 3; the warm-up restarts from three induced restarts to one (the warm-up refusals are requests sent inside the window after that one restart); the window from 6 hours over 4 distinct hours to 3 hours over 3, with builders working;
 the hosts from three hosts and three pairs to one pair in both directions. **The owner accepts the stated residual:** a fault specific to a third host
 or pair would first appear in production; a Host/HA difference outside the compared kinds would be unseen; a refusal that works twice and then fails would
 be unseen. The flip stays reversible by the one-line default, a per-call `-Transport HA` and the HA code kept until E4 (see "Rollback").
@@ -256,8 +261,8 @@ The run needs a person at run time; an agent, a script or a builder does none of
 
 ## Names, and ending the sessions the run starts
 
-A run starts about 90 sessions in all (the 50 Host launches, the bursts, the long prompts, the lost-response cases and the
-HA twins), so the names and the live count are planned, not left to chance.
+A run starts well over 50 sessions (the 50 Host launches plus the bursts, the long prompts, the lost-response cases and the
+HA twins), so the names and the live count are planned, not left to chance: the run plan states the session count and the live cap before the first request.
 
 - **Names.** Each request's unique launch name is taken from the fixed `SG Builder <n>` / `SG Worker <n>` list that the
   existing name gate (`FleetLaunchNames`, a format and collision rule) accepts; the run plan assigns every name before

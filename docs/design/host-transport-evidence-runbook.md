@@ -8,7 +8,7 @@ restart and reconnect **at run time**. This document grants none of those approv
 permission. No machine name appears here or in any record the run keeps.
 
 **What this runbook overrides in the parent design, for this run only.** The parent's pass bar (reduced by an owner decision of 2026-11-30 to the
-proportionate version: 50 consecutive Host launches, about 12 compared pairs with an HA twin or with recorded HA outcomes, 0 HA fallbacks, 0 mismatches, one pair of hosts in
+proportionate version: 50 consecutive Host launches, at least 10 compared pairs with an HA twin (NOT COVERED when there is no disposable HA), 0 HA fallbacks, 0 mismatches, one pair of hosts in
 both directions) is the **standard for any later run**. This run is governed by this runbook under the **owner's earlier waiver** (2026-11-23 morning, recorded in the fleet repository's `docs/owner-decisions.md`; the times below, "about 08:27 to 09:10 PT", are that morning's):
 the owner waived the HA comparison, there is no disposable HA, and Quality R9 ruled the reduced bar. So here: **pass-bar items 1, 4 and 5 and the HA-twin cases are
 superseded for this run only** (50 consecutive Host launches; the HA-fallback checks NOT COVERED; no mismatch bar; no parity claim; three hosts, as already approved), and the relay drop is done by the
@@ -214,7 +214,7 @@ the dead-man task runs that removal after N minutes.
    reads in S0 to S11, and the stop condition on an HA fallback cannot be observed without one. The evidence and the receipt say **NOT COVERED** for each,
    in those words, so the lead's approval of the flip reads it. Nothing is improvised and the real Home Assistant is never used. **The HA twin comparison is
    WAIVED by the owner (about 09:10 PT).** With no HA there is nothing to compare against, so the run proves the **Slipgates launch path on its own bars** and
-   claims no parity with HA: the receipt says **"no HA comparison"**, makes **no parity claim**, and no compared pairs, no 100-pair count and no mismatch bar are claimed. **Quality R9 ruled this reduced bar** (HA comparison waived by the owner): the run is judged on the Slipgates launch path alone and makes no parity claim.
+   claims no parity with HA: the receipt says **"no HA comparison"**, makes **no parity claim**, and no compared pairs and no mismatch bar are claimed. **Quality R9 ruled this reduced bar** (HA comparison waived by the owner): the run is judged on the Slipgates launch path alone and makes no parity claim.
 4. The launch grant is person-issued at S1; no script or builder creates, widens or reuses one.
 5. **The run plan is frozen before request 1** (it names the drop host) and attached to the receipt: **50 consecutive Host launches** (the HA comparison is waived: no "compared" launches and no pairs),
    every coverage floor, the live-session cap, the unique launch names (from the fixed `SG Builder <n>` / `SG Worker <n>` list), the batch
