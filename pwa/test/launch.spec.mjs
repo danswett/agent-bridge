@@ -501,6 +501,16 @@ test.describe('a folder-trust question', () => {
     await expect(card(page).getByRole('button')).toHaveCount(0);
   });
 
+  // #4742: the machine stopped reading that window, so nothing is offered, whatever else the question says.
+  test('a launch left waiting at a question names the machine and when it was asking, and offers nothing to press', async ({ page }) => {
+    await openDemo(page);
+    await ask(page, { ...QUESTION, answerable: true, wasAskingAt: '2026-11-30T03:06:00Z' });
+    await openPanel(page);
+    await expect(card(page).locator('h3')).toHaveText('Codex is waiting at a question: answer at the machine Demo machine');
+    await expect(card(page).locator('.trust-at-machine')).toHaveText(/^It was asking at .*\d:06.*\. Its window is no longer read, so it can't be answered from here\.$/);
+    await expect(card(page).getByRole('button')).toHaveCount(0);
+  });
+
   test('a machine from before launch.trust shows it read-only', async ({ page }) => {
     await openDemo(page, '&trust=0');
     await ask(page, QUESTION);

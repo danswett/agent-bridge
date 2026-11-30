@@ -331,7 +331,9 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    to two minutes. Codex's hook review: `unconfirmed`. Nothing in 60 s: `unconfirmed`. It is
    followed for up to 10 minutes in all (30 while a trust question a person may answer from
    their devices waits); its worktree lock is lifted once it registers, and left for a person
-   to look at if it never does.
+   to look at if it never does. If following stops while the last window read showed a startup
+   question, the process still runs and no session has registered, the launch stays listed for a
+   person ([left waiting](protocol/v1-launch.md#left-waiting-at-a-question)).
 8. A trust question answered from a person's device (`launch.trust.answer`, with
    `launch.remoteFolderTrust` on): the host checks the signed command and that its signer is a
    person's device on the relay that was approved at the machine (`launch.remoteFolderTrustDevices`), reads the agent's window again, and types only into that
@@ -616,6 +618,9 @@ launch 2b6e1f0a: started pid 41208 in C:\Users\me\repos\wt\bridge-20261028-13144
 launch 2b6e1f0a: Agency in Bridge registered as session 0f3c1a2b after 3.4 s
 launch 2b6e1f0a: started session 0f3c1a2b
 ```
+
+Following that stops at a startup question logs `…: pid 41208 was still at a folder-trust question
+when last read; stopped watching` (or a Bypass Permissions or hooks-review question).
 
 A trust question logs `… is asking whether to trust the folder; left for a person at the
 machine` (or `a person can answer it here or from their devices`) and `…: unconfirmed session …

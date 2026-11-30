@@ -999,6 +999,24 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(2, sender.Sent.Count);
     }
 
+    // #4742: a question the host no longer reads stays listed for hours. It is told once or not at all: nagging is worse than silence.
+    [Fact]
+    public async Task A_question_that_stays_listed_after_the_host_stopped_reading_it_sends_no_further_notice()
+    {
+        Start();
+        Subscribe(Phone);
+        var asks = new List<TrustQuestion> { TrustAsk("t1") };
+        notifier.TrustQuestions = () => asks;
+        await After(TimeSpan.FromMinutes(2));
+        Assert.Single(sender.Sent);
+
+        // The same question, now unread, and one never listed while it was followed (Bypass Permissions, hooks review).
+        asks = [TrustAsk("t1") with { WasAskingAt = T }, TrustAsk("w1") with { WasAskingAt = T }];
+        await After(TimeSpan.FromHours(3));
+
+        Assert.Single(sender.Sent);
+    }
+
     // Session watch S2 (docs/design/session-watch.md): ONE host-built digest per machine per pass, in the existing needs-you class and
     // question kind (the pair the folder-trust notice uses), visible and never silent, one slot per device so a newer digest replaces
     // an older one that has not gone yet.

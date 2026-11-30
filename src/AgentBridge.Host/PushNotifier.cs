@@ -1215,6 +1215,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // A folder-trust question waiting TrustWaitAfter is told once, to every device, in the needs-you class and the question kind, in words
     // the host builds (the agent's name and the machine's, nothing the agent said, no folder). One answered or gone before it went is
     // forgotten with anything of it still waiting; a later question is a new episode. With no device to tell, nothing has been said.
+    // One listed after the host stopped reading it (WasAskingAt, #4742) is never told anew: it was told while followed, or not at all.
     void Trusts(DateTimeOffset now)
     {
         if (TrustQuestions is not { } read) { return; }
@@ -1226,7 +1227,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         }
         foreach (var q in waiting.Values)
         {
-            if (trustSent.ContainsKey(q.Id) || now < q.AskedAt + options.TrustWaitAfter || !store.All.Any(MayNotify)) { continue; }
+            if (q.WasAskingAt is not null || trustSent.ContainsKey(q.Id) || now < q.AskedAt + options.TrustWaitAfter || !store.All.Any(MayNotify)) { continue; }
             trustSent[q.Id] = now;
             EnqueueTrust(q, now);
         }

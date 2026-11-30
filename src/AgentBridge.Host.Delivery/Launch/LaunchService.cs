@@ -219,6 +219,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly ILaunchCredentials? credentials;
     readonly ILaunchAccount? launchAccount;
     readonly List<Pending> pending = [];
+    // Launches no longer followed whose process still runs with no session, at a question only a person at the
+    // machine answers (#4742), each as it is listed from then on. Under pendingGate.
+    readonly List<(Pending Launch, TrustQuestion Listed)> leftAsking = [];
     // Every session id a launch has started an agent on (given, resumed, or the Codex session
     // bound to it), with its process: while that process runs, the session is not resumed
     // again, even after its launch has stopped being followed, and a Codex session bound to
@@ -1529,7 +1532,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     }
                     var question = StartupQuestions.Read(screen.Rows);
                     // A window that can't be read has not shown that its question went away.
-                    if (screen.Rows is not null) { p.LastRead = question; }
+                    if (screen.Rows is not null) { (p.LastRead, p.LastReadAt) = (question, now); }
                     p.Ready = p.Launcher.RegistersBeforeReady && StartupQuestions.CopilotReady(screen.Rows);
                     // Read again on every look while it waits: what is shown to a person is what
                     // the window shows now.
@@ -1582,7 +1585,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // only seen by following, so stopping now would read a session that started as not.
                 if (now - p.At >= followFor && Volatile.Read(ref p.Answering) == 0)
                 {
-                    // #4710: one left waiting for a person must not read as one that was merely slow.
+                    // #4742: one left waiting for a person must not read as one that was merely slow.
                     var at = p.LastRead switch
                     {
                         StartupQuestion.Trust => "a folder-trust question",
@@ -1613,9 +1616,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var holding = false;
             // Outside pendingGate: the session's own process is read from the source.
             var alive = unready is null ? null : AgentHeld(p, unready);
+            // What waits for a person stays listed until they act or its process dies (#4742).
+            var asking = p.RegisteredAt is null && p.LastRead != StartupQuestion.None ? LeftAsking(p) : null;
             lock (pendingGate)
             {
+                // In one step, so no list sees it twice or not at all.
                 pending.Remove(p);
+                if (asking is not null) { leftAsking.Add((p, asking)); }
                 if (unready is not null && alive is not null && !p.RegisteredLate)
                 {
                     neverReady[unready] = new Unready(alive, p.Launcher.Label, p.Launcher.RegistersBeforeReady,
@@ -1882,12 +1889,60 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // The most a list carries: each is a few KiB, inside launch.options' budget.
     const int MostTrustQuestions = 4;
 
-    // Folder-trust questions launched agents are waiting on now, newest first.
+    // Folder-trust questions launched agents are waiting on now, newest first; then every launch left at a question
+    // when the host stopped reading its window. Those are never cut by age or count, so none can push another off.
     public IReadOnlyList<TrustQuestion> TrustQuestions()
     {
+        DropAnswered();
         List<Pending> waiting;
-        lock (pendingGate) { waiting = [.. pending.Where(x => x.Asks(StartupQuestion.Trust) && x.Trust is not null).OrderByDescending(x => x.TrustAt)]; }
-        return [.. waiting.Take(MostTrustQuestions).Select(Question)];
+        List<TrustQuestion> left;
+        lock (pendingGate)
+        {
+            waiting = [.. pending.Where(x => x.Asks(StartupQuestion.Trust) && x.Trust is not null).OrderByDescending(x => x.TrustAt)];
+            left = [.. leftAsking.Select(x => x.Listed)];
+        }
+        return [.. waiting.Take(MostTrustQuestions).Select(Question), .. left];
+    }
+
+    // A launch left asking goes only when its process has gone, or its session has appeared.
+    void DropAnswered()
+    {
+        List<(Pending Launch, TrustQuestion Listed)> left;
+        lock (pendingGate) { left = [.. leftAsking]; }
+        // Outside pendingGate: the source is read with no lock of this one's held.
+        var over = left.Where(x => !starter.Running(x.Launch.Started) || Appeared(x.Launch)).ToHashSet();
+        if (over.Count > 0) { lock (pendingGate) { leftAsking.RemoveAll(over.Contains); } }
+    }
+
+    // By the id it was given; Codex, which picks its own, only by a session in the process started or one under it.
+    bool Appeared(Pending p) => p.SessionId.Length > 0
+        ? source.Get(p.SessionId) is not null
+        : source.Snapshot().Any(s => s.Agent == p.Launcher.Kind && source.ProcessOf(s.Id) is { } process && starter.Owns(p.Started, process.Id) == true);
+
+    // How a launch is listed once its window is no longer read: for the machine only, and as of the last read.
+    // A folder-trust question keeps its id, so the notice already sent for it stays the only one.
+    TrustQuestion LeftAsking(Pending p)
+    {
+        var asking = p.LastRead switch
+        {
+            StartupQuestion.Trust => "to trust its folder",
+            StartupQuestion.BypassPermissions => "to confirm Bypass Permissions mode (Allow all)",
+            _ => "for its hooks to be trusted",
+        };
+        var at = TimeZoneInfo.ConvertTime(p.LastReadAt, options.Time.LocalTimeZone);
+        return new TrustQuestion
+        {
+            Id = p.LastRead == StartupQuestion.Trust && p.Trust is { } shown ? shown.Id : p.Key.ToString(),
+            Agent = p.Launcher.Id,
+            Kind = p.Launcher.Kind,
+            Label = p.Launcher.Label,
+            Workspace = p.Launched.Workspace,
+            Folder = p.Launched.Cwd ?? p.Where,
+            AskedAt = p.TrustAt ?? p.At,
+            Answerable = false,
+            AtMachine = $"Waiting at a question: answer at the machine {options.MachineName}. It was asking at {at:HH:mm} (that machine's time) {asking}; its window is no longer read, so it can't be answered from here.",
+            WasAskingAt = p.LastReadAt,
+        };
     }
 
     // Why a folder-trust question cannot be answered from a person's device now, and what would
@@ -2158,8 +2213,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public Action<string>? AuditRegistered;
         public TaskCompletionSource<LaunchResult> Decided { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public volatile StartupQuestion Question;
-        // The question in the last window that could be read, said when following ends (#4710).
+        // The question in the last window that could be read, and when: said when following ends (#4742).
         public StartupQuestion LastRead;
+        public DateTimeOffset LastReadAt;
         // Seen to close after a person's Quit: it asks nothing from then on, whatever Question
         // says. Never unset, so a reader needs no lock against the follower's write (Asks).
         public volatile bool Closed;
