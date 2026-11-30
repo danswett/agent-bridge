@@ -144,7 +144,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
     {
         if (!OperatingSystem.IsWindows()) { return; }
         await using var ch = await ConnectAsync(Serve(on: true));
-        const string command = "echo ok‮; rm -rf /";
+        const string command = "echo ok‮ א; rm -rf /";
         var asking = ch.CallAsync(Op, new { @event = Event(command), request = "forged", session = "forged", principal = Person });
         await Waiting(Id(command));
 
@@ -166,6 +166,30 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
 
         Assert.Equal(ClaudeApprovalBroker.Result.Shown, broker.Resolve(Person, Session, Id("", "Write", input: input), Shown(input, "Bash"), "allow"));
         Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id("", "Write", input: input), Shown(input, "Write"), "allow"));
+        Assert.Equal("allow", Verdict(await asking));
+    }
+
+    // The person must be shown everything they allow: the command alone only for a shell tool whose other fields cannot change what runs.
+    [Theory]
+    [InlineData("Bash", """{"command":"echo hi","dangerouslyDisableSandbox":true}""", false)]
+    [InlineData("Bash", """{"command":"echo hi","run_in_background":true}""", false)]
+    [InlineData("Bash", """{"command":"rm x","command":"echo hi"}""", false)]
+    [InlineData("Bash", """{"command":"echo hi","description":{"delete":true}}""", false)]
+    [InlineData("Bash", """{"command":"echo hi","timeout":"never"}""", false)]
+    [InlineData("mcp__x__run", """{"command":"echo hi","delete":true}""", false)]
+    [InlineData("mcp__x__run", """{"command":"echo hi"}""", false)]
+    [InlineData("Bash", """{"command":"echo hi","description":"says hi","timeout":5000}""", true)]
+    [InlineData("PowerShell", """{"command":"echo hi"}""", true)]
+    public async Task Only_a_known_shell_tool_with_harmless_other_fields_is_shown_as_its_command_alone(string tool, string input, bool commandAlone)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var asking = ch.CallAsync(Op, new { @event = Event("", tool: tool, input: input) });
+        var id = Id("", tool, input: input);
+        await Waiting(id);
+
+        Assert.Equal(ClaudeApprovalBroker.Result.Shown, broker.Resolve(Person, Session, id, Shown(commandAlone ? input : "echo hi", tool), "allow"));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, id, Shown(commandAlone ? "echo hi" : input, tool), "allow"));
         Assert.Equal("allow", Verdict(await asking));
     }
 

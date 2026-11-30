@@ -11,7 +11,7 @@ namespace AgentBridge.Host;
 public sealed record ApprovalWaitReply(string Verdict, string? Reason = null);
 
 // #1003 PR B (docs/design/claude-approval-channel.md): the pipe op approval.wait. The hook sends the raw PermissionRequest event ({ "event": "<JSON text>" }, at most
-// 16 KiB); the HOST reads the session, tool and input from it, derives the request id (the hook's formula) and builds the text shown (after escaping, as the app shows
+// 16384 characters); the HOST reads the session, tool and input from it, derives the request id (the hook's formula) and builds the text shown (after escaping, as the app shows
 // it), which the broker digests, so a person's answer is bound to what the host showed. The caller check is agent.hello's (a live session credential, classified an agent),
 // not a new process walk, and the event must name THAT session. Off: LocalApi is handed this only when the host is; nothing hands it today.
 public sealed class ClaudeApprovalWait
@@ -55,7 +55,7 @@ public sealed class ClaudeApprovalWait
         return await verdict is { } answer ? new ApprovalWaitReply(answer) : None("timeout");
     }
 
-    // The session, tool and raw input of a PermissionRequest event, and the command when the input is an object holding one; null for anything else.
+    // The session, tool and raw input of a PermissionRequest event, and the command where it may be shown alone; null for any other event.
     static (string Session, string Tool, string Input, string? Command)? Read(string json)
     {
         try
@@ -66,11 +66,30 @@ public sealed class ClaudeApprovalWait
             if (root.ValueKind != JsonValueKind.Object || Text("hook_event_name") != Hook || Text("session_id") is not { Length: > 0 } session
                 || Text("tool_name") is not { Length: > 0 } tool) { return null; }
             var input = root.TryGetProperty("tool_input", out var i) ? i.GetRawText() : "";
-            var command = root.TryGetProperty("tool_input", out var t) && t.ValueKind == JsonValueKind.Object
-                && t.TryGetProperty("command", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+            var command = root.TryGetProperty("tool_input", out var t) ? ShellCommand(tool, t) : null;
             return (session, tool, input, command);
         }
         catch (JsonException) { return null; }
+    }
+
+    // The command, only where it alone says what will run: a known shell tool whose other fields are a description and a time limit, each once.
+    // Anything else (another tool, another field such as dangerouslyDisableSandbox, a repeated one) is null, so the person is shown the whole input.
+    static string? ShellCommand(string tool, JsonElement input)
+    {
+        if (tool is not ("Bash" or "PowerShell") || input.ValueKind != JsonValueKind.Object) { return null; }
+        string? command = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var field in input.EnumerateObject())
+        {
+            if (!seen.Add(field.Name)) { return null; }
+            switch (field.Name, field.Value.ValueKind)
+            {
+                case ("command", JsonValueKind.String): command = field.Value.GetString(); break;
+                case ("description", JsonValueKind.String) or ("timeout", JsonValueKind.Number): break;
+                default: return null;
+            }
+        }
+        return command;
     }
 
     // 16 hex digits of a hash over the session, tool and input: the hook's own formula (ClaudeApproval.RequestId), so a prompt is named alike on both sides.
