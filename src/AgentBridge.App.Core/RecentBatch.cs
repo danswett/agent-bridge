@@ -1,11 +1,11 @@
 namespace AgentBridge.App.Core;
 
-// Most recent re-sorts in batches (#1858, #1578 S3b): pwa/js/recent-order.js, rule for rule, so both
-// clients agree. Activity moves rows together, no sooner than Interval after the last batch. While
-// the person holds the list (a pointer over a row, focus in one, typing) nothing moves, except a
-// session or question that has just arrived: that row alone goes to the top of its group.
-// Pinned and the rest are separate groups. A change of sort, or a move the person made, shows the
-// order as it is and starts afresh; a row that ended leaves at once.
+// Most recent re-sorts in batches (#1858, #1578 S3b), following pwa/js/recent-order.js. Activity
+// moves rows together, no sooner than Interval after the last batch. While the person holds the list
+// (a pointer over a row, focus in one, typing) nothing moves, except a session or question that has
+// just arrived: that row alone goes to the top of its group. Pinned and the rest are separate groups.
+// A change of sort, or a pin or group action the person made (unlike the PWA, even while held), shows
+// the order as it is and starts afresh; a row that ended leaves at once.
 public sealed class RecentBatch(TimeProvider time)
 {
     public static readonly TimeSpan Interval = TimeSpan.FromSeconds(5);

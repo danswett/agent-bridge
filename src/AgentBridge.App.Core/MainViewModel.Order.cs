@@ -18,7 +18,10 @@ public sealed partial class MainViewModel
     public ObservableCollection<GroupHeader> TrailingGroupHeaders { get; } = [];
     public bool HasTrailingGroupHeaders => TrailingGroupHeaders.Count > 0;
 
-    public void SetGroupCollapsed(string id, bool collapsed) { Order.SetGroupCollapsed(id, collapsed); Rearrange(chosen: true); }
+    public void SetGroupCollapsed(string id, bool collapsed) { Order.SetGroupCollapsed(id, collapsed); Refold(); }
+
+    // A group folded or unfolded, or the open session in a folded one changing: rows come and go, and Most recent's holds stand.
+    void Refold() => Rearrange(chosen: Order.Sort != SessionSort.Recent);
 
     public string CreateGroup(string name)
     {
@@ -142,7 +145,7 @@ public sealed partial class MainViewModel
     // The cards shown, in order, with the group headers, the dots and the Ended group. Rows move
     // only when the arrangement says so, and an update never moves one while someone types in any
     // card: moving it then would take the words from under their fingers (in Most recent, where
-    // updates move rows). chosen: the person moved, pinned or sorted, which moves rows anyway.
+    // updates move rows). chosen: the person moved, pinned, grouped or sorted, which moves rows anyway.
     void Rearrange(bool chosen = false)
     {
         var sort = Order.Sort;

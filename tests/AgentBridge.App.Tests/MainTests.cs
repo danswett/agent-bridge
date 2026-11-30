@@ -232,6 +232,50 @@ public sealed class MainTests : IAsyncLifetime
         Assert.Equal(["new", "old", "asking"], Order());
     }
 
+    // Opening, leaving or ending a session in a collapsed group, and unfolding one, arrange the list again: under a hold that
+    // moves nothing, and the group keeps its header.
+    [Theory]
+    [InlineData("open")]
+    [InlineData("leave")]
+    [InlineData("end")]
+    [InlineData("unfold")]
+    public async Task Most_recent_with_a_collapsed_group_keeps_a_held_batch_waiting(string action)
+    {
+        await SnapshotAsync();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("third", updated: Make.T0.AddMinutes(2)));
+        await Wait.UntilAsync(() => main.Sessions.Count == 3, "the third row");
+        var work = "";
+        ui.Post(() =>
+        {
+            main.SortIndex = (int)SessionSort.Recent;
+            work = main.CreateGroup("Work");
+            main.MoveToGroup(Card("asking"), work);
+            main.SetGroupCollapsed(work, true);
+            if (action is "leave" or "end") { main.Selected = Card("asking"); }
+            main.Hold(ListHold.Pointer, true);
+        });
+        await Update("old", 10);
+        Pass(TimeSpan.FromSeconds(6));
+        Assert.Equal(["asking", "third", "old"], Order());
+        if (action == "end")
+        {
+            await host.SendAsync(Events.SessionRemove, new SessionRemoved("asking"));
+            await Wait.UntilAsync(() => main.Sessions.Count == 2, "the session's end");
+        }
+        else
+        {
+            ui.Post(() =>
+            {
+                if (action == "unfold") { main.SetGroupCollapsed(work, false); }
+                else { main.Selected = Card(action == "open" ? "asking" : "old"); }
+            });
+        }
+        Assert.Equal(action == "end" ? ["third", "old"] : ["asking", "third", "old"], Order());
+        Assert.Equal(work, TestUi.Read(() => Assert.Single(main.Sessions[0].GroupHeaders).Id));
+        ui.Post(() => main.Hold(ListHold.Pointer, false));
+        Assert.Equal(action == "end" ? ["old", "third"] : ["asking", "old", "third"], Order());
+    }
+
     async Task Update(string id, int minute)
     {
         await host.SendAsync(Events.SessionUpsert, Make.Session(id, status: SessionStatus.Working, response: $"update {minute}", updated: Make.T0.AddMinutes(minute)));
