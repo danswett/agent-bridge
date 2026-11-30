@@ -19,14 +19,14 @@ follow.
 
 ## What is read at start, and what is read again
 
-A setting is read **once, when `serve` starts**, unless it is listed below. Editing it, breaking
-`config.json` or deleting the file changes nothing for that setting until the host restarts. In
-particular the launcher keeps the `launch` settings it started with: after `launch.enabled` is
-turned off, a workspace is removed, or the file stops being readable, a running host still
-launches for a person's devices and for Home Assistant as before (a launch that asks for a fleet
-name is refused, below). **Restart the host to apply such a change.** The same holds for
-`permissions.*`, `push`, `delivery.readOnly`, `sessions`, `fleet.share`, `load`,
-`homeAssistant.*`, `usage`, `security.roster` and `replies.clearAndSend`.
+A setting is read **once, when `serve` starts**, unless it is listed below. Editing it, breaking `config.json` or deleting
+the file changes nothing for that setting until the host restarts. In particular the launcher keeps the `launch` settings it
+started with: after `launch.enabled` is turned off, a workspace is removed, or the file stops being readable, a running host
+still launches for a person's devices and for Home Assistant as before. A launch that asks for a fleet name reads only
+`fleetNames.launchRule` again: it is refused if the file is there but cannot be read or parsed, or `fleetNames` is bad or its
+rule `off`; not for `launch.enabled` off, a removed workspace or a deleted file. **Restart the host to apply such a change.**
+The same holds for `permissions.*`, `push`, `delivery.readOnly`, `sessions`, `fleet.share`, `load`, `homeAssistant.*`,
+`usage`, `security.roster` and `replies.clearAndSend`.
 
 Read again while the host runs:
 
@@ -293,8 +293,8 @@ is not an object, leaves keep-awake off; an interval that is not a whole number 
 that is not an object, or a section without `remote` or `scope` that has any problem, is off (never the default
 on), and an `allowAllTargets` that is not `true` or `false` is `false`.
 An `allowAllTargetSessions` that is not a list enables no allow-all sessions; invalid entries are
-ignored and said. `config set` refuses to write any of these values. A setting
-someone may have meant as off is never read as on.
+ignored and said. `config set` refuses to write any of these values. By these rules a setting someone may have meant
+as off is not read as on; a misspelt or misplaced name is caught only as far as the next paragraphs say.
 
 A misspelt key or section turns messaging off, and every `agentMessaging` flag with it, whatever
 else the file says, and is reported:
@@ -304,11 +304,11 @@ else the file says, and is reported:
 - any other top-level name that, ignoring case, spaces and punctuation, contains `messag` or is at
   most two single-character edits from `agentMessaging`, even beside a correct section.
 
-A name further from it than that is ignored without a report. A key added by a newer host
-is unknown to an older one, which then reads messaging as off. While such a name is in the file,
-`config set`, `config unset` and `workspace add` and `remove` write nothing, as for any section
-problem, and fleet launches, fleet grants, `fleet.end` and `fleet.resume` are refused, as they are
-for any section problem: correct or delete the name by hand.
+A top-level name further from it than that is ignored without a report, and one nested in another section leaves messaging on
+(`agents.agentMessaging` is only reported as an unknown `agents` key). A newer host's new key reads as off on an older one. While
+such a name is in the file, `config set` and `unset`, `workspace add` and `remove` and `ha on` and `off` write nothing; grant
+and script fleet launches, `grants issue`, `fleet.end` and `fleet.resume` are refused (`scripts grant-fleet` is not); a lite
+kill is [held](protocol/agent-lite.md#turn-it-off); and the app's off writes nothing, as the scope already reads off. Fix by hand, then set off if meant.
 
 An unreadable, invalid or newer-schema file also turns relay load sharing off. A `load` that
 is not an object, or `load.enabled` that is neither boolean nor null, reports a configuration
