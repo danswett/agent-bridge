@@ -357,6 +357,31 @@ one that expired, one never sent) is refused. A pipe launch that was launching w
 is `failed` with code `restarted`, and one still queued is `failed` with code `unconfirmed`
 (`AgentPipeLaunch.Restore`, at host start), so neither is ever launched again.
 
+### `fleet.resume` (#4318)
+
+**Not usable today:** it needs a session credential of `read+reply+launch` scope, which no session on this version can hold, and
+it enforces no per-coordinator lane. See [agent-resume.md](../design/agent-resume.md).
+
+`{ "version": 1, "request": "<uuid>", "session": "<full session id>" }`, only from a live agent session credential (not a script, the
+app or the CLI), at depth 0 and not adopted, whose own recorded launch role is listed in `agents.resume.roles`. It resumes an ended
+fleet worker in place with its recorded launch settings; a running session is refused, never restarted. Receipt:
+`{ request, outcome, reason?, sessionId? }`, `outcome` being `resumed`, `refused` or `unconfirmed`. Reasons:
+
+| Reason | When |
+|---|---|
+| `bad-argument` | The request is not that shape |
+| `policy` | The caller fails the credential or role check, the host settings are unreadable or have problems, there are no recorded launch settings, or the launcher refused |
+| `kill-switch` | `delivery.readOnly` is set, or `agents.enabled` or `launch.enabled` is off. A host held because agent-ha-bridge is active answers `policy` |
+| `scope` | The caller's own session; an excluded caller, session, fleet name or workspace; a workspace not approved; or not a fleet-launched session |
+| `running` | The session is running |
+| `busy` | The launcher is busy; a repeat of the same request id is tried again |
+| `failed` | With `unconfirmed`: the launcher did not confirm the start |
+| `audit-unavailable` | With `unconfirmed`: the audit row or a file could not be written or read |
+
+A repeat of a request id returns the remembered first answer (the host keeps the last 256) and writes no new audit row. A `busy`
+or `bad-argument` answer is not remembered. If the first reply was `audit-unavailable` because the audit row could not be written,
+the repeat returns the outcome the resume really had. A refusal is returned even if its audit row cannot be written.
+
 ### `fleet.list` and `fleet.find`
 
 Agent-only reads of the account's cross-machine session list, on a connection that has passed `agent.hello` with at least the `read` scope. Described in [agent-operations.md](agent-operations.md).
