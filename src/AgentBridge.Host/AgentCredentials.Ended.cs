@@ -6,7 +6,8 @@ namespace AgentBridge.Host;
 
 // Why a credential stopped being live, kept so the host log can say so when its token is presented again; no caller is
 // told (design/agent-principals.md §3.4). A file of its own, never a field in the credential store: it admits nothing,
-// accepting a token never reads it, and one that can't be read or written is dropped without faulting the store.
+// accepting a token never reads it, and a failure on it never faults the store: unreadable, the list starts empty;
+// unwritable, new endings are kept in memory and saved by the next write that succeeds.
 sealed class EndedCredentials
 {
     public const string FileName = "agent-credentials-ended.json";

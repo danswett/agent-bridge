@@ -292,10 +292,15 @@ A token no live record holds is refused `refused: no live credential matches tha
 never knew it or knows how it ended: a caller learns nothing more. The host log line for that refusal adds the caller's chain
 (pids and image file names) and, when known, how the record ended (expired, replaced at a resume, relaunch, adoption or
 rotation, its process had ended, or revoked), its time, credential id and principal, never the token or its hash. Those
-endings are the newest 256, kept in `agent-credentials-ended.json` beside the store: it admits nothing, and if it can't be
-read or written the log line is the shorter one and the store carries on. A bound process that has ended is refused
-`...: the session's process has ended` and its record removed; one the host only cannot read is refused
-`...: the session's process could not be read` and the record kept.
+endings are the newest 256, kept in `agent-credentials-ended.json` beside the store: it admits nothing, and the store carries
+on if it fails. If it can't be read at host start the list starts empty, so a refusal for an earlier ending logs the shorter
+line. If it can't be written, new endings stay in memory and are logged in full; a later write that succeeds saves the whole
+list (still the newest 256), and what no write has saved is lost when the host restarts. When the token's session record is
+still held and unexpired and its bound session process has ended, a hello that passes the ancestry check is refused
+`...: the session's process has ended` and the record removed. An expired record is removed first, and a record may already
+be gone (issuing a session credential removes those whose process has ended, as does the next request on that session's open
+connection that checks its credential): the answer is then `refused: no live credential matches that token`. A hello whose
+bound session process the host only cannot read is refused `...: the session's process could not be read` and the record kept.
 
 A script credential (`kind` `script`) refuses an agent in its caller's ancestry. Unbound, it needs
 that ancestry read in full, so a scheduled task (SYSTEM service host) is refused. Minted with
