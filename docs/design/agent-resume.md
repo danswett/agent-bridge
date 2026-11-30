@@ -23,12 +23,14 @@ narrows that row (and the grant-launch refusal in `FleetLaunchGrant.cs`, which s
 
 - **No session can hold the scope it requires.** It needs a live session credential with `read+reply+launch` scope. A launched
   session gets `read`, a fleet worker `read+reply`, and a session can be adopted only as `read` or `read+reply`. The
-  `agents.issue.launched` setting is read from the file but nothing uses it. So every real caller is refused with `policy`.
-- **The owner's "own lane" limit is NOT enforced.** Owner decision, Nov 24 (about 08:15 PT, recorded in slipgates-fleet
-  `docs/owner-decisions.md`): resume roles are "Leads only": the Chief, Engineering and Quality leads may resume sessions in their
-  own lane; builders may not. The host checks no lane: a caller that passed every other check could resume any eligible fleet worker.
+  `agents.issue.launched` setting is read from the file but nothing uses it. So a well-formed request from an agent session is
+  refused with `policy` (a script, the app or the CLI gets an error instead; a malformed request gets `bad-argument`).
+- **The owner's "own lane" limit is NOT enforced.** Owner decision, Nov 24 (about 08:15 PT, slipgates-fleet
+  `docs/owner-decisions.md`): the owner chose "Leads only (Recommended)". The meaning, as relayed there: the Chief, Engineering and
+  Quality leads may resume sessions in their own lane; builders may not. The host checks no lane: a caller that passed every other check could resume any eligible fleet worker.
 - **Not built:** a launch field, app control or tick that makes a coordinator session (open pull requests #4433 and #4460), and a
-  launch path that records a worker's lane (draft #4517).
+  launch path that records a worker's lane (draft #4517 checks a lane but is blocked, since no production launch path records one;
+  merging it alone would not lift the HOLD).
 - **HOLD** (Chief ruling relayed on #4318, Nov 29): nobody gives the owner a step to set `agents.resume.roles` until a real lane
   source exists. Leave it unset; empty means off.
 
@@ -49,7 +51,7 @@ The host keeps no coordinator marker today: the launch record keeps no launcher 
 display text. This change records, at launch, the launch's `role` (the validated role name the request already carries, in
 `LaunchProvenance`), and adds a person-set host setting `agents.resume.roles` (the role names that count as coordinators on
 this machine). A caller is a coordinator only when its own session's recorded role is in that list. The default is an empty
-list, so resume is off until the person lists the roles (fail closed; setting `agents.resume.roles` is the owner's step); a caller with no recorded role, or one launched by a
+list, so resume is off until the person lists the roles (fail closed; setting `agents.resume.roles` is the owner's step, on HOLD, see above); a caller with no recorded role, or one launched by a
 person without a role, is refused. No name, title or fleet-name lookup is ever used.
 
 A role is recorded only by a PERSON launch. The owner decision above, item 2, says NEW coordinator sessions still need the
@@ -82,8 +84,8 @@ closed) until they are relaunched; the owner resumes those by hand meanwhile.
    single-launch gate hold, and one request id resumes once. **Known limit (follow-up):** a resume does not yet take a slot
    under the host's live agent-launch limit; the shared builder cap (26) is the dispatcher's, outside the host.
 5. **Logged and audited (durable intent row NOT built).** One audit row per request under the agent's principal and chain (`fleet.resume`: session,
-   outcome, closed reason code) and a host log line. A repeat of a request id returns the first answer from memory (a `busy`
-   answer is not remembered; a repeat adds no audit row) and
+   outcome, closed reason code) and a host log line. A repeat of a request id returns the remembered answer and adds no audit
+   row (not after `busy` or a malformed request, which are tried again) and
    resumes nothing twice; after a host restart the session is simply running, which refuses. (No durable intent row: the
    resume is not an op the gate audit knows; a follow-up if Quality wants it.)
 6. **Receipt.** `{request, outcome: resumed | refused | unconfirmed, reason?, sessionId?}`. Closed reasons reuse the fleet set
@@ -95,15 +97,15 @@ closed) until they are relaunched; the owner resumes those by hand meanwhile.
 - **Rule 4's live-limit slot.** A resume does not take a slot under the host's live agent-launch limit: that gate is tied to the
   person-launch policy and is a follow-up. Double launches are still prevented (a running session refuses, one start per
   session, one request id resumes once); the shared builder cap (26) is the dispatcher's, outside the host.
-- **Fleet launch caps do not count a resume.** The fleet admission check is skipped for a resume, so a resumed worker is an extra
-  live worker that can take the machine past its live fleet cap.
+- **A resume is not checked against the fleet launch caps.** The fleet admission check is skipped for a resume, so it can take the
+  machine past its live fleet cap. Once registered it counts toward the live and hourly caps for later new launches.
 - **A resumed Copilot worker is not narrowed to its role's `launch.workerMcp` list:** the recorded launch settings do not include
   the role, so the resumed process gets the MCP servers its profile gives it.
 - **Rule 5's durable intent row.** A repeat of a request id is answered from memory; after a host restart the session is simply
   running, which refuses. Not an op the gate audit knows; a follow-up if Quality wants it.
 - **Sessions launched before this ships have no recorded role,** so nobody can resume them by this op (fail closed) until
   they are relaunched by a person; the owner resumes those by hand meanwhile.
-- **`agents.resume.roles` is the owner's step:** empty (the default) means resume is off.
+- **`agents.resume.roles` is the owner's step, on HOLD (see above):** empty (the default) means resume is off.
 - **No new coordinators:** a coordinator session is only ever started by a person (owner decision, item 2).
 
 ## Defaults taken (owner CHANGE if wrong)

@@ -371,15 +371,16 @@ fleet worker in place with its recorded launch settings; a running session is re
 |---|---|
 | `bad-argument` | The request is not that shape |
 | `policy` | The caller fails the credential or role check, the host settings are unreadable or have problems, there are no recorded launch settings, or the launcher refused |
-| `kill-switch` | The host is read-only, or `agents.enabled` or `launch.enabled` is off |
+| `kill-switch` | `delivery.readOnly` is set, or `agents.enabled` or `launch.enabled` is off. A host held because agent-ha-bridge is active answers `policy` |
 | `scope` | The caller's own session; an excluded caller, session, fleet name or workspace; a workspace not approved; or not a fleet-launched session |
 | `running` | The session is running |
 | `busy` | The launcher is busy; a repeat of the same request id is tried again |
 | `failed` | With `unconfirmed`: the launcher did not confirm the start |
 | `audit-unavailable` | With `unconfirmed`: the audit row or a file could not be written or read |
 
-A repeat of a request id (except after `busy`) returns the first answer from memory and writes no new audit row. A refusal is
-returned even if its audit row cannot be written.
+A repeat of a request id returns the remembered first answer (the host keeps the last 256) and writes no new audit row. A `busy`
+or `bad-argument` answer is not remembered. If the first reply was `audit-unavailable` because the audit row could not be written,
+the repeat returns the outcome the resume really had. A refusal is returned even if its audit row cannot be written.
 
 ### `fleet.list` and `fleet.find`
 
