@@ -186,22 +186,30 @@ internal sealed partial class DeliveryLaneScheduler
                 Text = item.Body, RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, QueueSubmit = submit == SubmitKey.Queue,
                 StillCurrent = Current, HandoffText = Handoff }, cancellation);
             if (handedOff is null) { return LaneResult.Waiting; }
+            DeliveryState written;
             lock (sync)
             {
                 var state = result.Outcome == AnswerOutcome.Delivered ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
-                var written = journal.Write(session, handedOff, item.Body, state, reason: result.Reason);
+                written = journal.Write(session, handedOff, item.Body, state, reason: result.Reason);
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
-                return written == DeliveryState.Delivered ? LaneResult.HandedOff : LaneResult.Unconfirmed;
             }
+            if (written == DeliveryState.Delivered) { return LaneResult.HandedOff; }
+            Unconfirmed(handedOff);
+            return LaneResult.Unconfirmed;
         }
         catch
         {
             if (handedOff is not null)
             {
                 lock (sync) { uncertain = true; gate.MarkWorkerUncertain(null); journal.Write(session, handedOff, item.Body, DeliveryState.Unconfirmed); }
+                Unconfirmed(handedOff);
             }
             throw;
         }
         finally { lock (sync) { dispatching.Remove(session); if (handedOff is not null) fences.Remove((session, item.Header.Id)); } }
+
+        // Told outside the lock, as every notice is: the sender learns of it through the pull path (S5).
+        void Unconfirmed(DeliveryHeader header) =>
+            notice(new(session, header, $"Target {session}: handoff unconfirmed; no retry.", DeliveryNoticeCause.Unconfirmed));
     }
 }

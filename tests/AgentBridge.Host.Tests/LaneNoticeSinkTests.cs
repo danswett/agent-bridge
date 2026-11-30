@@ -73,6 +73,30 @@ public sealed class LaneNoticeSinkTests
     }
 
     [Fact]
+    public void Forgetting_an_old_notice_keeps_a_newer_one_about_the_same_id()
+    {
+        using var sink = new LaneNoticeSink(null, capacity: 1);
+        var id = Guid.NewGuid();
+        sink.Accept(Event(id, DeliveryNoticeCause.Overflow));
+        sink.Accept(Event(id, DeliveryNoticeCause.Unconfirmed));
+        Assert.StartsWith("unconfirmed", sink.Describe(id));
+    }
+
+    // LiteComposition.Create needs a live host to call, so this pins the wiring (#2568 S5): the composition makes the sink and hands it to
+    // LiteDeliver, and the host disposes it with the lane.
+    [Fact]
+    public void The_host_builds_one_sink_for_its_lane_hands_it_to_the_receiver_and_disposes_it()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        string Source(params string[] path) => File.ReadAllText(Path.Combine([root.FullName, "src", "AgentBridge.Host", .. path]));
+        var gate = Source("Lite", "LiteReplyGate.cs");
+        Assert.Contains("notices = new LaneNoticeSink(lane);", gate);
+        Assert.Contains("Notices = notices };", gate);
+        Assert.Contains("using var laneNotices = liteDeliver.Notices;", Source("Program.cs"));
+    }
+
+    [Fact]
     public void Neither_the_reason_text_nor_any_message_text_is_ever_kept_or_described()
     {
         using var sink = new LaneNoticeSink(null);
