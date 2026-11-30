@@ -1,7 +1,7 @@
 using AgentBridge.Protocol;
 using Xunit;
 
-// A Claude session's title: a person's rename (a custom-title record) over Claude's own ai-title
+// A Claude session's title: its set name (a custom-title record) over Claude's own ai-title
 // over the first message, as the resume list orders them (ResumableStore).
 public sealed class ClaudeTitleTests
 {
@@ -58,6 +58,9 @@ public sealed class ClaudeTitleTests
     [InlineData("""{"type":"custom-title","customTitle":"   "}""")]
     [InlineData("""{"type":"custom-title","customTitle":null}""")]
     [InlineData("""{"type":"custom-title"}""")]
+    [InlineData("""{"type":"custom-title","customTitle":"​⁠"}""")]
+    [InlineData("""{"type":"custom-title","customTitle":" ㅤ "}""")]
+    [InlineData("""{"type":"custom-title","customTitle":"\u0001"}""")]
     public async Task A_blank_rename_is_ignored(string blank)
     {
         using var alone = new Fixture();

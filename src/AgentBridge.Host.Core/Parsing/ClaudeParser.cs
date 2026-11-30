@@ -194,7 +194,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 S.Compactions++;
                 break;
             case "custom-title":
-                S.CustomTitle = Text.NonBlank(Json.Str(e, "customTitle")) ?? S.CustomTitle;
+                if (Json.Str(e, "customTitle") is { } set && !Invisible.Blank(set)) { S.CustomTitle = set; }
                 break;
             case "ai-title":
                 S.AgentTitle = Text.NonBlank(Json.Str(e, "aiTitle")) ?? S.AgentTitle;

@@ -9,7 +9,7 @@ internal sealed class SessionState
     public string? FirstUserMessage;
     // A title the agent generated itself (Claude's ai-title), better than the first message.
     public string? AgentTitle;
-    // The name the person gave the session (Claude's custom-title): no agent title replaces it.
+    // The session's set name (Claude's custom-title: a rename, a hook's or a branch's): beats ai-title.
     public string? CustomTitle;
     public string? UserMessage;
     // Who wrote UserMessage when it was not the person, and its label (activity.userMessageFrom,
