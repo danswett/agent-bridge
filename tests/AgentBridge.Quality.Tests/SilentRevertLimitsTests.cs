@@ -106,6 +106,7 @@ public sealed class SilentRevertLimitsTests : GitRepoTestBase
         Assert.Contains("lines from #7", Out(), StringComparison.Ordinal);
         Assert.DoesNotContain("lines from #7", Out("--pr", "7"), StringComparison.Ordinal);                                        // the own PR is left out (and "pr" takes a value)
         Assert.Contains("0 s time box", Out("--max-seconds", "0"), StringComparison.Ordinal);
+        Assert.DoesNotContain("lines from #7", Out("--head", "main"), StringComparison.Ordinal);                                    // --head is read: main against main deletes nothing
     }
 
     [Fact]
@@ -122,15 +123,49 @@ public sealed class SilentRevertLimitsTests : GitRepoTestBase
         Assert.Empty(removal.Tests);
     }
 
+    // A deleted test is named unless a test METHOD of that name is still declared in a test file: a mention in a doc does not keep it, a same-named method in another class does (and is said so in the README).
+    [Fact]
+    public void A_deleted_test_is_named_unless_a_method_of_that_name_is_still_declared_in_a_test_file()
+    {
+        Commit("Add (#7)", ("tests/ATests.cs", "class A {\n  [Fact]\n  public void Gone_one() { }\n  [Fact]\n  public void Also_in_b() { }\n}\n"), ("docs/parity.md", "cites Gone_one\n"));
+        Git("switch", "-q", "-c", "feature");
+        Commit("Delete", ("tests/ATests.cs", "class A {\n}\n"), ("tests/BTests.cs", "class B {\n  [Fact]\n  public void Also_in_b() { }\n}\n"));
+
+        Assert.Equal(["Gone_one"], Assert.Single(SilentRevert.Check(Repo, "main", "HEAD", ownPr: null).Removals).Tests.Select(t => t.Name));
+    }
+
+    // Naming the deleted tests is inside the time box too: with the box spent it is one note, not one git call per test.
+    [Fact]
+    public void With_the_time_box_spent_deleted_tests_are_not_searched_for_and_the_note_says_so()
+    {
+        Commit("Add (#7)", ("tests/ATests.cs", "class A {\n  [Fact]\n  public void One() { }\n  [Fact]\n  public void Two() { }\n}\n"));
+        Git("switch", "-q", "-c", "feature");
+        Commit("Delete", ("tests/ATests.cs", ""));
+
+        Assert.Contains(SilentRevert.Check(Repo, "main", "HEAD", ownPr: null, new SilentRevert.Limits(MaxSeconds: 0)).Notes, n => n.StartsWith("2 deleted tests were not named", StringComparison.Ordinal));
+    }
+
+    // blame applies a textconv driver by default: one that adds lines would move every line and name the wrong pull request.
+    [Fact]
+    public void A_textconv_driver_does_not_change_which_pull_request_is_named()
+    {
+        Commit("Add (#1)", (".gitattributes", "*.cs diff=up\n"), ("f.cs", Lines("f", 3)));
+        Commit("Change the first line (#2)", ("f.cs", "changed\n" + Lines("f", 3)[Lines("f", 1).Length..]));
+        Git("config", "diff.up.textconv", "sh -c 'printf \"x\\nx\\nx\\n\"; cat \"$1\"' sh");
+        Git("switch", "-q", "-c", "feature");
+        Commit("Delete", ("f.cs", ""));
+
+        Assert.Contains(SilentRevert.Check(Repo, "main", "HEAD", ownPr: null).Removals, r => r.Pr == 2);
+    }
+
     [Fact]
     public void The_workflow_step_is_a_warning_only_and_bounded_and_the_catalog_lists_the_guard()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var step = File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml")).Replace("\r\n", "\n", StringComparison.Ordinal).Split("- name: Silent-revert guard")[1].Split("\n      - name:")[0];
 
-        Assert.Contains("if: github.event_name == 'pull_request'", step, StringComparison.Ordinal);
-        Assert.Contains("continue-on-error: true", step, StringComparison.Ordinal);
-        Assert.Contains("timeout 60 git fetch --no-tags --depth=1000", step, StringComparison.Ordinal);
+        foreach (var needle in new[] { "if: github.event_name == 'pull_request'", "continue-on-error: true", "timeout-minutes: 5", "timeout 60 git fetch --no-tags --depth=1000", "|| echo \"::notice", "--max-seconds 90 --max-lines 20000" })
+            Assert.Contains(needle, step, StringComparison.Ordinal);
         Assert.DoesNotContain("${{", step.Split("run: |")[1], StringComparison.Ordinal);
         Assert.Contains(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")).Suites, s => s.Id == "silent-revert-guard");
     }
@@ -150,6 +185,7 @@ public sealed class SilentRevertLimitsTests : GitRepoTestBase
         Assert.Contains("this PR removes lines from #7: 15 lines", output.ToString(), StringComparison.Ordinal);   // checked up to the budget, no further
         Assert.Contains("15 of 30 deleted lines; the rest are not checked", output.ToString(), StringComparison.Ordinal);
         Assert.Contains("line budget", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("- not checked: stopped", output.ToString(), StringComparison.Ordinal);                                      // the job summary keeps only these lines
         Assert.Empty(spent.Removals);                                                                                                                   // the time box was already spent before the first file
         var missing = new StringWriter();
         Assert.Equal(0, Program.Run(["silent-revert", "--repo", Repo, "--base", "origin/no-such-branch"], missing));        // a base this clone lacks: a note, not an error

@@ -94,7 +94,7 @@ internal static partial class SilentRevert
         // blame calls the edge of the history it can see a "boundary": a shallow clone's grafted commit (lines last changed before it are unknown), but also a repository's real root commit (known).
         var shallow = ChangedFiles.Git(repo, "rev-parse", "--is-shallow-repository").Trim() == "true";
         List<string> unreadable = [];
-        var deleted = DeletedLines(ChangedFiles.Git(repo, "diff", "--unified=0", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", mergeBase, head), unreadable);
+        var deleted = DeletedLines(ChangedFiles.Git(repo, "diff", "--unified=0", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/", mergeBase, head), unreadable);
         var (owner, notes) = (new Dictionary<(string File, int Line), (int Pr, string Subject)>(), new List<string>());
         int checkedLines = 0, older = 0, lost = 0;
         string? stopped = null;
@@ -107,11 +107,10 @@ internal static partial class SilentRevert
             Dictionary<int, string> byLine = []; Dictionary<string, string> subjects = []; HashSet<string> boundary = [];
             try
             {
-                // At most 500 line ranges per git call: thousands of -L arguments overrun the Windows command-line limit.
                 foreach (var chunk in take.Chunk(500))
                 {
                     if (clock.Elapsed.TotalSeconds >= limits.MaxSeconds) { stopped = $"stopped at the {limits.MaxSeconds} s time box"; break; }
-                    var args = new List<string> { "blame", "--porcelain", "--no-root" };
+                    var args = new List<string> { "blame", "--porcelain", "--no-root", "--no-textconv" };
                     foreach (var d in chunk) { args.Add("-L"); args.Add($"{d.OldLine},{d.OldLine}"); }
                     args.AddRange([mergeBase, "--", file.Key]);
                     var parsed = ParseBlame(ChangedFiles.Git(repo, [.. args]));
@@ -121,7 +120,7 @@ internal static partial class SilentRevert
                     done += chunk.Length;
                 }
             }
-            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { notes.Add($"git could not blame {file.Key} ({e.Message.Split('\n')[0]}): its {take.Count} deleted lines are not checked"); continue; }
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { notes.Add($"git could not blame {file.Key}: its {take.Count} deleted lines are not checked"); continue; }
             checkedLines -= take.Count - done;
             foreach (var d in take.Take(done))
             {
@@ -135,18 +134,19 @@ internal static partial class SilentRevert
         if (older > 0) { notes.Add($"{older} deleted lines were last changed before the fetched history (the shallow boundary), so no pull request is named for them: not checked"); }
         if (lost > 0) { notes.Add($"{lost} deleted lines were not in git blame's answer: not checked"); }
         if (unreadable.Count > 0) { notes.Add($"{unreadable.Count} changes could not be read from the diff (binary, a quoted path or an unknown header; first: {unreadable[0]}): their deleted lines are not checked"); }
-        var tests = DeletedTests(deleted).Where(t => !StillThere(repo, head, t.Name)).ToList();
+        List<DeletedTest> tests = []; var candidates = DeletedTests(deleted);
+        if (candidates.Count > 0 && clock.Elapsed.TotalSeconds >= limits.MaxSeconds) { notes.Add($"{candidates.Count} deleted tests were not named: the {limits.MaxSeconds} s time box was spent"); }
+        else if (candidates.Count > 0) { var declared = Declared(repo, head); tests = [.. candidates.Where(t => !declared.Contains(t.Name))]; }       // one git grep, never one per test
         var removals = deleted.Where(d => owner.TryGetValue((d.File, d.OldLine), out var o) && (ownPr is null || o.Pr != ownPr)).GroupBy(d => owner[(d.File, d.OldLine)].Pr).OrderBy(g => g.Key)
             .Select(g => new Removal(g.Key, owner[(g.First().File, g.First().OldLine)].Subject, [.. g.Select(d => d.File).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)], g.Count(),
                 [.. tests.Where(t => owner.TryGetValue((t.File, t.Line), out var o) && o.Pr == g.Key)])).ToList();
         return new Report(removals, notes);
     }
 
-    /// <summary>A method of that name still in the head (a [Fact] turned into a [Theory], a re-indent or a move) is not a deleted test.</summary>
-    static bool StillThere(string repo, string head, string name)
+    /// <summary>The names of the test-shaped methods still DECLARED in the head's test files (a re-indent, a [Fact] turned into a [Theory] or a move keeps one; a mention in a doc or a comment does not). One git call.</summary>
+    static HashSet<string> Declared(string repo, string head)
     {
-        try { ChangedFiles.Git(repo, "grep", "-q", "-w", "-F", name, head); return true; }
-        catch (InvalidOperationException) { return false; }
+        try { return [.. ChangedFiles.Git(repo, "grep", "-h", "-E", "^[[:space:]]*(public|internal)[[:space:]]+(static[[:space:]]+)?(async[[:space:]]+)?(Task|ValueTask|void)[[:space:]]+[A-Za-z0-9_]+[[:space:]]*[(<]", head, "--", "tests", "*Tests.cs").Split('\n').Select(l => TestMethod().Match(l)).Where(m => m.Success).Select(m => m.Groups[1].Value)]; } catch (InvalidOperationException) { return []; }       // git grep exits 1 when nothing matches
     }
 
     static (Dictionary<int, string> ByLine, Dictionary<string, string> Subjects, HashSet<string> Boundary) ParseBlame(string porcelain)
