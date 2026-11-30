@@ -832,10 +832,14 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
   the press, naming it on the note: agent, resume, workspace, profile (Agency only), model,
   effort, context or permissions. A resume selector read as `unknown` refuses the same way; an
   `unknown` agent, workspace, profile, model, effort or context takes the machine's default.
-  (A 30 s refresh in the same pass first drives an `unknown` selector to its default, as at any
-  refresh, and the press reads that.) The prompt box is not a selector: when its read fails, the
-  press still launches, with the payload's text or no prompt; when it times out, nothing
-  launches and no note is written. A press counts as a person's unless its Home Assistant account
+  These protections for `unknown` last only until the next refresh (every 30 s), which drives an
+  `unknown` selector to its default: resume becomes `New session`, and permissions the machine's
+  default, which may be `Allow all`; a press read after it, the same pass included, gets that.
+  A refresh likewise drives a chosen resume that is no longer offered to `New session`, and such
+  a press starts a new session with no note about it. The prompt box is not a selector: when its
+  read fails, or the box is missing or `unavailable`, the press still launches, with the
+  payload's text or no prompt; when the read times out, whether no answer came or the answer
+  stalled part way, nothing launches and the note says so. A press counts as a person's unless its Home Assistant account
   is listed in `agentUserIds` (empty by default): **an agent whose account is not listed there is
   treated as a person, so configure `agentUserIds`.** The note says `Starting <agent> in <workspace> (<profile>)...` or
   `Resuming <label>...`, then goes once the host says the session started, or becomes the
@@ -868,9 +872,11 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
   the card, since it may carry a request with settings of its own. An agent's press also
   launches nothing when the sensor is missing, `unavailable`, empty or without attributes, or
   is `unknown` while its attributes carry `request` or `settings` (published without `at`); the
-  note says so. A cleared slot (no `request` or `settings`) still launches from the card, as does
-  a request already served (see the store above) pressed within 60 s of its publish; later than
-  that it is stale. Refusing a stale request or an invalid id clears the slot, so an agent that
+  note says so. A cleared slot (no `request` or `settings`) still launches from the card. A
+  request already served, pressed within 60 s of its publish: with the store, an id it holds is
+  answered from its record and nothing launches; without a store, or for an id only Home
+  Assistant's `recent` names, the press launches from the card. Later than 60 s it is stale.
+  Refusing a stale request or an invalid id clears the slot, so an agent that
   presses again without publishing again launches from the card. No refusal of a card press (a
   selector, the payload, a stale request) writes an outcome entry. An agent's press without a
   fresh request made while a launch is starting, or within 10 s of a taken request, launches

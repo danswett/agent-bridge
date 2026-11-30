@@ -613,6 +613,86 @@ public sealed class LaunchTests : IDisposable
         Assert.Equal($"Launch refused: the card's {key[4..]} selector could not be read, so nothing was started. Press Launch again.", Note);
     }
 
+    const string BoxTimedOut = "Launch refused: the card's prompt box could not be read in time, so nothing was started. Press Launch again.";
+
+    // The client's two time limits: no answer in time, and an answer that stalled part way.
+    [Theory]
+    [InlineData("noAnswer", null)]
+    [InlineData("noAnswer", "the whole prompt")]
+    [InlineData("stalledBody", null)]
+    [InlineData("stalledBody", "the whole prompt")]
+    public async Task A_press_whose_prompt_box_read_times_out_launches_nothing_and_says_so(string how, string? payloadText)
+    {
+        await using var c = await Ready();
+        ha.Choose(Entity("select", "new_permissions"), HaContract.PermissionAllowAll);
+        ha.Type(Entity("text", "new_prompt"), "typed words");
+        if (payloadText is not null) { Payload(new JsonObject { ["text"] = payloadText }); }
+        var box = Entity("text", "new_prompt");
+        ha.AfterRead = id => { if (id == box) { throw how == "noAnswer" ? new TaskCanceledException("no answer in time") : new TimeoutException("the answer stalled"); } };
+
+        await Launch(c);
+
+        Assert.Empty(launched);
+        Assert.Equal(BoxTimedOut, Note);
+    }
+
+    [Fact]
+    public async Task A_press_whose_prompt_box_read_fails_still_launches_without_a_prompt()
+    {
+        await using var c = await Ready();
+        ha.Type(Entity("text", "new_prompt"), "typed words");
+        var box = Entity("text", "new_prompt");
+        ha.GetFailsFor = id => id == box;
+        await Launch(c);
+        Assert.Null(Assert.Single(launched).Prompt);
+    }
+
+    [Theory]
+    [InlineData("select", "new_agent")]
+    [InlineData("text", "new_prompt")]
+    public async Task A_read_ended_by_the_connector_stopping_is_not_said_as_a_refusal(string domain, string key)
+    {
+        await using var c = await Ready();
+        using var stop = new CancellationTokenSource();
+        var entity = Entity(domain, key);
+        c.Observe(ha.Press(Entity("button", "new_session")));
+        ha.AfterRead = id => { if (id == entity) { stop.Cancel(); throw new OperationCanceledException(stop.Token); } };
+        time.Advance(TimeSpan.FromSeconds(1));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => c.TickAsync(stop.Token));
+
+        Assert.Empty(launched);
+        Assert.DoesNotContain(ha.Log, p => p.Topic == HaContract.LaunchResultTopic(Slug) && p.Payload.StartsWith("Launch refused", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_card_press_uses_the_prompt_payload_as_it_was_read_for_that_press()
+    {
+        await using var c = await Ready();
+        Payload(new JsonObject { ["text"] = "first words" });
+        var payload = Entity("sensor", "new_prompt_payload");
+        var replaced = false;
+        ha.AfterRead = id =>
+        {
+            if (id != payload || replaced) { return; }
+            replaced = true;
+            Payload(new JsonObject { ["text"] = "later words" });
+        };
+        await Launch(c);
+        Assert.Equal("first words", Assert.Single(launched).Prompt);
+    }
+
+    [Fact]
+    public async Task A_stale_request_found_by_a_press_is_cleared_from_the_slot()
+    {
+        await using var c = await Ready();
+        Payload(new JsonObject { ["request"] = "req-0302-abcd" });
+        ha.Now = ha.Now.AddMinutes(2);
+        await Launch(c, AgentUser);
+        Assert.Empty(launched);
+        Assert.Equal("{}", ha.Retained[HaContract.PromptPayloadTopic(Slug)]);
+    }
+
     [Fact]
     public async Task A_permissions_selector_holding_no_value_asks_even_where_the_machines_default_allows_all()
     {

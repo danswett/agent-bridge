@@ -267,9 +267,10 @@ public sealed partial class HaConnector
             return;
         }
         if (!press.Present || press.Value == launchPressHandled) { return; }
-        // The prompt payload first, and read for certain: unreadable is not "no request", which
-        // would launch an agent's press with the card's settings (Allow all, say, for a request
-        // that asked to be asked). The press waits for the next pass instead.
+        // The prompt payload first: a read that throws is not "no request", which would launch an
+        // agent's press with the card's settings (Allow all, say, for a request that asked to be
+        // asked), so the press waits for the next pass. A sensor that answers as missing or
+        // unavailable does not wait: an agent's press is refused below.
         HaState? payload;
         try { payload = await ha.GetStateAsync(LaunchEntity("sensor", "new_prompt_payload"), ct); }
         catch (Exception e) when (e is not (OperationCanceledException or AgentHaBridgeRunning))
@@ -534,7 +535,8 @@ public sealed partial class HaConnector
             }
         }
 
-        var (prompt, box) = await CardPromptAsync(payload, ct);
+        if (await CardPromptAsync(payload, ct) is not { } words) { return; }
+        var (prompt, box) = words;
 
         string? profile = null;
         var profiles = Agency(offered)?.Profiles ?? [];
@@ -602,10 +604,22 @@ public sealed partial class HaConnector
     }
 
     // Get-DaemonLaunchPrompt: the payload's whole prompt when it has one, else the box's; and
-    // what the box held, so only that is cleared once the launch is done with it.
-    async Task<(string Prompt, string? Box)> CardPromptAsync(HaState? payload, CancellationToken ct)
+    // what the box held, so only that is cleared once the launch is done with it. Null when the
+    // box's read ran out of time: the press is refused, said on the note.
+    async Task<(string Prompt, string? Box)?> CardPromptAsync(HaState? payload, CancellationToken ct)
     {
-        var typed = (await StateOrNullAsync(LaunchEntity("text", "new_prompt"), ct))?.State;
+        string? typed = null;
+        try { typed = (await ha.GetStateAsync(LaunchEntity("text", "new_prompt"), ct))?.State; }
+        // The client's two time limits: a cancellation when no answer came, a TimeoutException
+        // when the answer stalled. Only the connector's stop is a cancellation of its own.
+        catch (Exception e) when (e is TimeoutException or OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            const string refusal = "Launch refused: the card's prompt box could not be read in time, so nothing was started. Press Launch again.";
+            log($"Home Assistant connector: {refusal}");
+            await LaunchNoteAsync(refusal, ct);
+            return null;
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or AgentHaBridgeRunning)) { }
         if (payload is not null && !Stale(payload.State) && payload.Attributes is { ValueKind: JsonValueKind.Object } a
             && a.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(t.GetString()))
         {
