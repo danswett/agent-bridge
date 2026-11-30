@@ -363,6 +363,7 @@ public sealed class AgentLiteKillTests : IDisposable
         // G10 PR2: fleet.end is a host role's op only, served only when the host sets a receiver (dormant by default).
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(authorization, @"FleetRemoteEnd.Op"));
         Assert.Contains("FleetRemoteEnd.Op];", authorization);
+        Assert.Contains("if (Environment.GetEnvironmentVariable(\"AGENT_BRIDGE_FLEET_REMOTE_END\") == \"on\")", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")));
         Assert.Contains("case FleetRemoteEnd.Op when FleetRemoteEnd is not null && channel is SecureChannel secure:", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "SessionService.cs")));
         Assert.Contains("FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data)", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "SessionService.cs")));
     }

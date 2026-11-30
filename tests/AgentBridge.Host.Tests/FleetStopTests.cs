@@ -86,8 +86,14 @@ public sealed class FleetStopTests : IDisposable
     }
     JsonElement EndData(Guid? request = null, string? session = null) => JsonSerializer.SerializeToElement(
         new FleetStopInput(1, request ?? Guid.NewGuid(), grant.Id, session ?? id, Device), ProtocolJson.Options);
-    FleetRemoteEnd Receiver(DateTimeOffset? up = null) => new(Open(), new GrantStore(Folder, key, new(Folder), new([], [], [], [], [], [], [], [])),
-        startedAt: up ?? DateTimeOffset.UtcNow.AddMinutes(-10));
+    sealed class LiteGate(bool on) : ILiteMode
+    { public bool On { get; set; } = on; public long KillEpoch => 0; public void TurnOff(string why) { On = false; } public void RaiseEpoch(long epoch) { } }
+    FleetRemoteEnd Receiver(DateTimeOffset? up = null, LiteGate? gate = null) => new(Open(), new GrantStore(Folder, key, new(Folder), new([], [], [], [], [], [], [], [])),
+        gate ?? new LiteGate(true), startedAt: up ?? DateTimeOffset.UtcNow.AddMinutes(-10));
+    // Refused stop rows in the audit, as raw lines (a refusal row carries no gate metadata).
+    string[] RefusedRows() => Directory.Exists(Path.Combine(Folder, AgentAuditLog.FolderName))
+        ? [.. Directory.GetFiles(Path.Combine(Folder, AgentAuditLog.FolderName), "*.jsonl").SelectMany(File.ReadAllLines)
+            .Where(l => l.Contains("\"session.stop\"") && l.Contains("\"refused\""))] : [];
     LiteChannel PeerChannel(bool trusted = true) => new(Peer, "host", peerStatic, Device, "123", trusted);
     JsonElement Sealed(GrantSubject subject, JsonElement end, string action = FleetActionEnvelope.EndAction, string audience = Device, JsonElement? payloadOf = null)
     {
@@ -109,13 +115,11 @@ public sealed class FleetStopTests : IDisposable
         public string Account => "123";
         public IReadOnlyList<PresenceEntry> Presence => presence;
         public Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement request, CancellationToken ct)
-        { Calls++; Assert.Equal(FleetRemoteEnd.Op, op); return serve(request); }
+        { Calls++; Assert.Equal(FleetRemoteEnd.Op, op); return serve(request).WaitAsync(ct); }
     }
-    sealed class EndMode(bool on) : ILiteMode
-    { public bool On { get; set; } = on; public long KillEpoch => 0; public void TurnOff(string why) { On = false; } public void RaiseEpoch(long epoch) { } }
 
     (FleetRemoteEndSender Sender, EndLink Link, GrantSubject Subject) OpenSender(bool on = true, bool present = true,
-        Func<JsonElement, Task<JsonElement>>? serve = null, EndMode? mode = null, bool audited = false, Action? whileSigning = null)
+        Func<JsonElement, Task<JsonElement>>? serve = null, LiteGate? mode = null, bool audited = false, Action? whileSigning = null, string? auditRoot = null)
     {
         var subject = new GrantSubject("123", Peer, caller.Session, caller.Id, new(caller.RootPid, caller.RootStartUtc));
         grant = grant with { Id = Guid.NewGuid(), Subjects = [subject], StopTargets = [Target] };
@@ -124,8 +128,8 @@ public sealed class FleetStopTests : IDisposable
         var q = peerSign.ExportParameters(false).Q;
         var link = new EndLink(Peer, present ? [new(Device, "Target", "host", DateTimeOffset.UtcNow)] : [], serve
             ?? (async data => JsonSerializer.SerializeToElement(await receiver.ReceiveAsync(PeerChannel(), data), ProtocolJson.Options)));
-        return (new FleetRemoteEndSender(link, credentials, mode ?? new EndMode(on), () => { whileSigning?.Invoke(); return (new EcdsaEnvelopeSigner(peerSign), [4, .. q.X!, .. q.Y!]); },
-            audit: audited ? new AgentAuditLog(Folder) : null), link, subject);
+        return (new FleetRemoteEndSender(link, credentials, mode ?? new LiteGate(on), () => { whileSigning?.Invoke(); return (new EcdsaEnvelopeSigner(peerSign), [4, .. q.X!, .. q.Y!]); },
+            audit: audited ? new AgentAuditLog(auditRoot ?? Folder) : null), link, subject);
     }
     FleetStopInput SenderInput() => new(1, Guid.NewGuid(), grant.Id, id, Device);
 
@@ -140,15 +144,16 @@ public sealed class FleetStopTests : IDisposable
     [Fact]
     public async Task A_sender_that_is_off_refuses_before_anything_is_sent_or_stopped()
     {
-        var s = OpenSender(on: false);
+        var keys = 0;
+        var s = OpenSender(on: false, whileSigning: () => keys++);
         var receipt = await s.Sender.SendAsync(caller, SenderInput(), CancellationToken.None);
-        Assert.Equal(("refused", "kill-switch", 0, 0), (receipt.Outcome, receipt.Reason, s.Link.Calls, injector.Calls));
+        Assert.Equal(("refused", "kill-switch", 0, 0, 0), (receipt.Outcome, receipt.Reason, s.Link.Calls, injector.Calls, keys));   // no key is made either
     }
 
     [Fact]
     public async Task A_lite_kill_that_lands_while_the_key_is_made_signs_and_sends_nothing()
     {
-        var mode = new EndMode(true);
+        var mode = new LiteGate(true);
         var s = OpenSender(mode: mode, whileSigning: () => mode.TurnOff("kill"));
         var receipt = await s.Sender.SendAsync(caller, SenderInput(), CancellationToken.None);
         Assert.Equal(("refused", "kill-switch", 0, 0), (receipt.Outcome, receipt.Reason, s.Link.Calls, injector.Calls));
@@ -157,9 +162,9 @@ public sealed class FleetStopTests : IDisposable
     [Fact]
     public async Task A_kill_while_waiting_for_the_reply_is_unconfirmed_never_a_resend()
     {
-        var mode = new EndMode(true);
-        var s = OpenSender(mode: mode, serve: _ => { mode.TurnOff("kill"); return Task.FromException<JsonElement>(new OperationCanceledException()); });
-        var receipt = await s.Sender.SendAsync(caller, SenderInput(), CancellationToken.None);
+        var mode = new LiteGate(true);
+        var s = OpenSender(mode: mode, serve: _ => { mode.TurnOff("kill"); return new TaskCompletionSource<JsonElement>().Task; });   // no reply ever
+        var receipt = await s.Sender.SendAsync(caller, SenderInput(), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(("unconfirmed", 1), (receipt.Outcome, s.Link.Calls));
     }
 
@@ -192,9 +197,23 @@ public sealed class FleetStopTests : IDisposable
         var untrusted = OpenSender(serve: _ => Task.FromException<JsonElement>(new LitePeerNotTrustedException("not the same account")));
         var refused = await untrusted.Sender.SendAsync(caller, SenderInput(), CancellationToken.None);
         Assert.Equal(("refused", "peer-not-trusted", 1), (refused.Outcome, refused.Reason, untrusted.Link.Calls));
+        var offline = OpenSender(serve: _ => Task.FromException<JsonElement>(new LitePeerOfflineException("gone")));
+        Assert.Equal("target-offline", (await offline.Sender.SendAsync(caller, SenderInput(), CancellationToken.None)).Reason);
         var lost = OpenSender(serve: _ => Task.FromException<JsonElement>(new IOException("channel dropped")));
         var unconfirmed = await lost.Sender.SendAsync(caller, SenderInput(), CancellationToken.None);
         Assert.Equal(("unconfirmed", 1), (unconfirmed.Outcome, lost.Link.Calls));
+        var other = OpenSender(serve: _ => Task.FromResult(JsonSerializer.SerializeToElement(
+            new FleetStopReceipt(Guid.NewGuid(), grant.Id, 0, "ended", null), ProtocolJson.Options)));   // a receipt for another request
+        Assert.Equal("unconfirmed", (await other.Sender.SendAsync(caller, SenderInput(), CancellationToken.None)).Outcome);
+    }
+
+    [Fact]
+    public async Task A_refusal_the_source_host_cannot_audit_is_audit_unavailable()
+    {
+        var blocked = Path.Combine(Folder, "blocked");
+        File.WriteAllText(blocked, "a file where the audit folder's parent should be");
+        var s = OpenSender(on: false, audited: true, auditRoot: blocked);
+        Assert.Equal("audit-unavailable", (await s.Sender.SendAsync(caller, SenderInput(), CancellationToken.None)).Reason);
     }
 
     // G6b3 (#4027): the relay stop row carries generation, payloadDigest and caps like the local one.
@@ -218,13 +237,14 @@ public sealed class FleetStopTests : IDisposable
             var sent = data.GetProperty("end").Deserialize<FleetStopInput>(ProtocolJson.Options)!;
             return Task.FromResult(JsonSerializer.SerializeToElement(new FleetStopReceipt(sent.Request, sent.Grant, 0, "refused", "grant-revoked"), ProtocolJson.Options));
         });
-        var sender = new FleetRemoteEndSender(link, credentials, new EndMode(true), () => (new EcdsaEnvelopeSigner(peerSign), [4, .. q.X!, .. q.Y!]));
+        var sender = new FleetRemoteEndSender(link, credentials, new LiteGate(true), () => (new EcdsaEnvelopeSigner(peerSign), [4, .. q.X!, .. q.Y!]));
         var channel = new Chan();
         credentials.Accept(channel, caller);
         JsonElement Call(string target) => JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), grant.Id, id, target), ProtocolJson.Options);
         async Task<FleetStopReceipt> Run(FleetRemoteEndSender? remote, string target) => Assert.IsType<FleetStopReceipt>(await LocalApi.Handler(sessions, null!,
             new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")), credentials: credentials, fleetStop: Open(), remoteEnd: remote)(channel, FleetStopCommands.Op, Call(target)));
         Own();
+        Assert.False(sender.IsRemote("agent_bridge_" + Device[..16]));   // this host by node id is not remote either
         Assert.Equal("ended", (await Run(sender, Device)).Outcome);   // this host: the local gate, nothing sent
         Assert.Equal(0, link.Calls);
         Assert.Equal("scope", (await Run(null, Peer)).Reason);        // no sender: a remote target is refused by the local gate
@@ -234,11 +254,13 @@ public sealed class FleetStopTests : IDisposable
     }
 
     [Fact]
-    public async Task A_remote_end_without_a_grant_is_refused_because_ending_on_the_launch_record_alone_is_local_only()
+    public async Task A_remote_end_without_a_grant_is_refused_even_when_the_launch_record_would_let_a_local_agent_end_it()
     {
-        var receipt = await Open().HandleRemoteAsync(GrantRemote(), JsonSerializer.SerializeToElement(
+        // The same provenance that lets the local agent end this session by record (see An_agent_ends_a_session_the_launch_record_shows...).
+        var handler = Provenance((_, process) => process is { Id: 700 });
+        var receipt = await handler.HandleRemoteAsync(GrantRemote(), JsonSerializer.SerializeToElement(
             new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, Device), ProtocolJson.Options));
-        Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Equal(("refused", "scope", 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, pendingReads));
     }
 
     [Fact]
@@ -271,6 +293,74 @@ public sealed class FleetStopTests : IDisposable
         Assert.Equal("ended", (await receiver.ReceiveAsync(PeerChannel(), data)).Outcome);
         Assert.Equal("policy", (await receiver.ReceiveAsync(PeerChannel(), data)).Reason);
         Assert.Equal(1, injector.Calls);
+    }
+
+    [Fact]
+    public void The_end_receiver_requires_a_lite_mode()
+    {
+        Assert.Throws<ArgumentNullException>(() => new FleetRemoteEnd(Open(), new GrantStore(Folder, key, new(Folder), new([], [], [], [], [], [], [], [])), null!));
+    }
+
+    [Fact]
+    public async Task The_lite_kill_refuses_a_remote_end_before_any_parse_and_writes_nothing()
+    {
+        var subject = GrantRemote();
+        var gate = new LiteGate(false);
+        var before = RefusedRows().Length;
+        Assert.Equal("kill-switch", (await Receiver(gate: gate).ReceiveAsync(PeerChannel(), JsonSerializer.SerializeToElement(new { }))).Reason);
+        Assert.Equal("kill-switch", (await Receiver(gate: gate).ReceiveAsync(PeerChannel(), Sealed(subject, EndData()))).Reason);
+        Assert.Equal((0, before), (injector.Calls, RefusedRows().Length));
+        gate.On = true;
+        Assert.Equal("ended", (await Receiver(gate: gate).ReceiveAsync(PeerChannel(), Sealed(subject, EndData()))).Outcome);
+    }
+
+    [Fact]
+    public async Task A_refusal_before_the_envelope_verified_writes_no_audit_row()
+    {
+        var subject = GrantRemote();
+        var end = EndData();
+        var before = RefusedRows().Length;
+        await Receiver().ReceiveAsync(PeerChannel(trusted: false), Sealed(subject, end));
+        await Receiver().ReceiveAsync(PeerChannel(), Sealed(subject, end, action: FleetActionEnvelope.LaunchAction));
+        await Receiver().ReceiveAsync(PeerChannel(), Sealed(subject, end, audience: new string('c', 32)));
+        await Receiver().ReceiveAsync(PeerChannel(), JsonSerializer.SerializeToElement(new { }));
+        Assert.Equal(before, RefusedRows().Length);
+    }
+
+    [Theory]
+    [InlineData("replay", "policy")]
+    [InlineData("payload", "policy")]
+    [InlineData("subject", "scope")]
+    [InlineData("revoked", "grant-revoked")]
+    public async Task Every_refusal_after_the_envelope_verified_writes_one_refused_audit_row_for_the_peer(string kind, string reason)
+    {
+        var subject = GrantRemote();
+        var receiver = Receiver();
+        var end = EndData();
+        var data = Sealed(subject, end);
+        if (kind == "replay") { Assert.Equal("ended", (await receiver.ReceiveAsync(PeerChannel(), data)).Outcome); }
+        if (kind == "revoked") { Assert.True(store.Revoke(grant.Id, 1).Usable); }
+        if (kind == "subject") { data = Sealed(RemoteSubject, end); }
+        if (kind == "payload") { data = Sealed(subject, end, payloadOf: EndData(session: Guid.NewGuid().ToString())); }
+        var before = RefusedRows().Length;
+        Assert.Equal(reason, (await receiver.ReceiveAsync(PeerChannel(), data)).Reason);
+        var rows = RefusedRows();
+        Assert.Equal(before + 1, rows.Length);
+        Assert.Contains(reason, rows[^1]);
+        Assert.Contains(AgentProtocol.Principal(Peer, "unmatched"), rows[^1]);
+        Assert.True(injector.Calls <= 1);
+    }
+
+    [Theory]
+    [InlineData("excluded", "scope")]
+    [InlineData("agents-off", "kill-switch")]
+    public async Task The_remote_path_keeps_the_exclusion_lists_and_the_kill_the_local_path_has(string setting, string reason)
+    {
+        var subject = GrantRemote();
+        if (setting == "excluded") { Settings("repo", true); }   // the grant allows "repo": only the exclusion list can refuse it
+        else { File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), """{"agents":{"enabled":false}}"""); }
+        Assert.Equal(reason, (await Open().HandleRemoteAsync(subject, EndData())).Reason);
+        Assert.Equal(0, injector.Calls);
     }
 
     [Fact]
