@@ -18,7 +18,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 
 ```text
 {
-  "sessions": [ { "machine", "machineName"?, "node", "state", "since", "secondsInState", "machineOnline", "name"? } ],
+  "sessions": [ { "machine", "machineName"?, "node", "state", "since", "secondsInState", "machineOnline", "name"?, "sessionRole"?, "sessionRoleTrust"? } ],
   "machines": [ { "machine", "state", "machineName"?, "lastSeen"?, "complete" } ]
 }
 ```
@@ -55,11 +55,12 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 | --- | --- | --- |
 | `incomplete` | A live machine in scope published a truncated list, so a duplicate could be hidden | `machines`: ids |
 | `unverified` | A live unverified match without own-account messaging trust exists, even beside a verified match | `machines`: `{ machine, online }`, no node |
-| `ambiguous` | Two or more verified or own-account messaging live matches, including on one machine | `candidates`: `{ id, node, machine, state, since, online, model?, trust? }` |
+| `ambiguous` | Two or more verified or own-account messaging live matches, including on one machine | `candidates`: `{ id, node, machine, state, since, online, model?, trust?, sessionRole?, sessionRoleTrust? }` |
 | refusal | Unknown, stale or offline ID; nothing routable | Readable `refused:` reason naming the requested ID |
-| `found` | One verified live match or one own-account messaging live match, with or without a `machine` filter | `session`: `{ id, node, machine, state, since, online, model?, sessionId?, trust? }` |
+| `found` | One verified live match or one own-account messaging live match, with or without a `machine` filter | `session`: `{ id, node, machine, state, since, online, model?, sessionId?, trust?, sessionRole?, sessionRoleTrust? }` |
 
 - Every machine object, session and candidate above also carries optional `machineName` under the same rules as `fleet.list`; `incomplete` remains an array of IDs. A display name is never a machine pin.
+- Sessions, `found.session` and candidates may carry `sessionRole` (`one-shot` or `lead`) with `sessionRoleTrust` (`verified` or `untrusted`; none is verified until #1776, so today it reads `untrusted`), both only from a live row whose host published a known word ([roster.md](roster.md)). Absent means unknown, never a default, and a reader must refuse unknown. A reader must use the role only to refuse: it grants nothing, and own-account trust still never authorizes a stop.
 - Every result carries `fleetScope`, the authenticated relay account ID captured with the roster. Request `account`/`fleetScope` fields are ignored; missing authenticated scope refuses explicitly. Reconnect during the read refuses rather than mixing scopes.
 - ID-only lookup supersedes #2151/#2574's name lookup ([#3607](https://github.com/danswett/agent-bridge/issues/3607)); offline matches do not create a live duplicate. `model` is carried only when the authenticated roster supplies a string, never inferred from caller data or names. Missing model is omitted, so model-dependent callers fail closed.
 - `found.session.sessionId`, when present, is the full lowercase hyphenated UUID (`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`). The publisher carries the source session ID, only to a relay whose `ready` advertises the `rosterSessionId` capability ([roster.md](roster.md)), and the finding host verifies `node == "agent_bridge_" + sessionId.Replace("-", "")[..16]` before exposing it. Missing, noncanonical or mismatched values are omitted; consumers must refuse an unverified ID, never truncate or prefix-match a caller UUID. Existing 16-hex `id` and `node` are unchanged; no role ID or name-derived value is used.

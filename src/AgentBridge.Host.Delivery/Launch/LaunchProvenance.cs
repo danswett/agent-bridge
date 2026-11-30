@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host.Core;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Delivery.Launch;
 
@@ -19,7 +20,7 @@ internal sealed class LaunchProvenance
     readonly HashSet<Guid> superseding = [];
     bool unavailable;
     // Role: the launch's own role name (a coordinator's role, #4318), kept so a later caller is judged by what was recorded, never by a name.
-    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null);
+    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, string? SessionRole = null);
 
     // How long a fleet reservation that never got a process counts against the caps: the longest follow window (a folder-trust question waits up to 30 minutes)
     // plus 10 minutes. After it the row stays (so an unregistered process that is still running is never adoptable) but no longer counts, which is also how a restart
@@ -54,7 +55,7 @@ internal sealed class LaunchProvenance
 
     // supersedes: a fleet worker resumed in place (#4318): its earlier records go when this one is bound, and only if every one of
     // them is a fleet launch (a session a person ever launched is never taken over).
-    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false)
+    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, string? sessionRole = null)
     {
         lock (gate)
         {
@@ -66,7 +67,7 @@ internal sealed class LaunchProvenance
                 { throw new InvalidOperationException("refused: only a fleet launch's own session is resumed in place"); }
                 superseding.Add(request);
             }
-            origins[request] = new(session, null, grant, role);
+            origins[request] = new(session, null, grant, role, SessionRole: sessionRole);
             Save();
         }
     }
@@ -74,7 +75,7 @@ internal sealed class LaunchProvenance
     // A NEW fleet launch (never a resume) is admitted against the hourly and live caps and reserved in the SAME locked step, so two at once cannot both
     // take the last slot, and the count is this durable record, so a restart cannot reset it. An unfinished reservation (no process yet) counts against both.
     // Returns the refusal, or null when admitted and reserved (the same row Preparing writes). Coordinator and person launches are never counted.
-    public string? ReserveFleet(Guid request, string session, string? role, FleetLimits limits, DateTimeOffset now, Func<string, SessionProcess?> processOf)
+    public string? ReserveFleet(Guid request, string session, string? role, FleetLimits limits, DateTimeOffset now, Func<string, SessionProcess?> processOf, string? sessionRole = null)
     {
         if (limits.PerHour < 1 || limits.Live < 1) { throw new ArgumentOutOfRangeException(nameof(limits), "a fleet limit is at least 1"); }
         lock (gate)
@@ -87,7 +88,7 @@ internal sealed class LaunchProvenance
             { return $"fleet launch limit: {limits.PerHour} an hour on this machine; the next slot opens when the oldest of them is an hour old (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
             if (fleet.Count(o => o.Process is null || o.Session.Length > 0 && processOf(o.Session) == o.Process) >= limits.Live)
             { return $"fleet launch limit: {limits.Live} live fleet workers on this machine; one must end first (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
-            origins[request] = new(session, null, "fleet", role, now);
+            origins[request] = new(session, null, "fleet", role, now, sessionRole);
             Save();
             return null;
         }
@@ -117,7 +118,8 @@ internal sealed class LaunchProvenance
         lock (gate)
         {
             Check();
-            var origin = new Origin(session, process, origins.GetValueOrDefault(request)?.Grant, origins.GetValueOrDefault(request)?.Role);
+            var prior = origins.GetValueOrDefault(request);
+            var origin = new Origin(session, process, prior?.Grant, prior?.Role, SessionRole: prior?.SessionRole);
             if (origins.GetValueOrDefault(request) == origin) { return; }
             origins[request] = origin;
             if (superseding.Remove(request))
@@ -186,6 +188,33 @@ internal sealed class LaunchProvenance
     {
         try { return RoleOf(session); }
         catch (InvalidOperationException) { return null; }
+    }
+
+    // The session role the roster may publish (#4745): only from the records of the process that runs now, once every launch of
+    // the session is finished and those records agree. Anything else, an unreadable record included, is unknown.
+    public string? SessionRoleOf(string session, SessionProcess? process)
+    {
+        lock (gate)
+        {
+            if (unavailable || process is null) { return null; }
+            var mine = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (mine.Any(o => o.Process is null)) { return null; }
+            var roles = mine.Where(o => o.Process == process).Select(Word).Distinct().ToArray();
+            return roles is [var role] ? SessionRoles.Known(role) : null;
+        }
+    }
+
+    // The word one record says. A coordinator role (only a person's launch records one) reads lead, whatever else it says.
+    static string? Word(Origin origin) => origin.Role is not null ? SessionRoles.Lead : origin.SessionRole;
+
+    // What a resume carries on: the one word every earlier record of the session has.
+    public string? SessionRoleKept(string session)
+    {
+        lock (gate)
+        {
+            var roles = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).Select(Word).Distinct().ToArray();
+            return !unavailable && roles is [{ } role] ? role : null;
+        }
     }
 
     void Unfinished(string session)

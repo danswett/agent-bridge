@@ -598,7 +598,8 @@ public sealed partial class HaConnector
             {
                 foreach (var pair in settings.EnumerateObject())
                 {
-                    if (!LaunchSettings.Contains(pair.Name, StringComparer.Ordinal))
+                    // sessionRole (#4745) is the host's own setting, so the daemon's recorded list and words stay as they are.
+                    if (!LaunchSettings.Contains(pair.Name, StringComparer.Ordinal) && pair.Name != "sessionRole")
                     {
                         problem = $"Launch refused: unknown setting '{pair.Name}' - a launch takes {string.Join(", ", LaunchSettings)}.";
                         break;
@@ -729,6 +730,7 @@ public sealed partial class HaConnector
             Effort = tuning["effort"],
             Context = tuning["context"],
             Permissions = permissions,
+            SessionRole = Get("sessionRole") is { Length: > 0 } sessionRole ? sessionRole : null,
             Prompt = read.Text.Length > 0 ? read.Text : null,
         };
         return (request, Launched(offered, request, resumeLabel), null);
