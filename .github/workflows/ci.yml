@@ -430,7 +430,10 @@ jobs:
           }
           pwsh -NoProfile -File build/test-report.ps1 -CoverageSummary TestResults/coverage-report/Summary.json -TestResults TestResults -Title ".NET tests: $env:MATRIX_OS" >> $env:GITHUB_STEP_SUMMARY
       - name: Keep the coverage report and test results
+        id: keep-results
         if: success() || failure()
+        # upload-artifact does not retry a network error (ECONNRESET) itself: one retry below, only if this upload failed.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.os }}
@@ -439,6 +442,18 @@ jobs:
             TestResults/**/*.trx
           if-no-files-found: ignore
           retention-days: 14
+      - name: Keep the coverage report and test results (one retry)
+        if: (success() || failure()) && steps.keep-results.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.os }}
+          path: |
+            TestResults/coverage-report/
+            TestResults/**/*.trx
+          if-no-files-found: ignore
+          retention-days: 14
+          # The failed attempt may have left the name taken.
+          overwrite: true
       - name: Stage only valid hang execution sequences
         if: failure()
         id: hang-sequences
