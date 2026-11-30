@@ -61,12 +61,38 @@ function Read-ProductTrx([string]$Directory) {
     }
 }
 
+# Several self-hosted runners share one machine's cores, and nothing limited a job: dotnet test ran its test projects
+# side by side and xunit used every core in each, so short real-clock deadlines failed under load (#4104). On a
+# self-hosted runner only, a job gets this share; 0 means no limit, as on a hosted runner.
+function Get-ProductTestCap {
+    if ($env:RUNNER_ENVIRONMENT -ne 'self-hosted') { return 0 }
+    if (-not $env:AB_TEST_THREADS) { return 4 }
+    if ($env:AB_TEST_THREADS -notmatch '\A[1-9][0-9]{0,2}\z') {
+        throw "AB_TEST_THREADS must be a whole number from 1 to 999, not '$env:AB_TEST_THREADS'."
+    }
+    return [int]$env:AB_TEST_THREADS
+}
+
 function Invoke-ProductTestRetry {
     param(
         [Parameter(Mandatory)][string]$Target,
         [string]$Filter = '',
         [string]$ResultsDirectory = 'TestResults'
     )
+    $cap = Get-ProductTestCap
+    $processors = $env:DOTNET_PROCESSOR_COUNT
+    try {
+        if ($cap) {
+            # xunit's default thread count and each .NET child's thread pool follow this variable.
+            $env:DOTNET_PROCESSOR_COUNT = "$cap"
+            Write-Host "Self-hosted test cap: DOTNET_PROCESSOR_COUNT=$cap and dotnet test -m:$cap."
+        }
+        Invoke-ProductTestAttempts $Target $Filter $ResultsDirectory $cap
+    }
+    finally { $env:DOTNET_PROCESSOR_COUNT = $processors }
+}
+
+function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$ResultsDirectory, [int]$Cap) {
     $ErrorActionPreference = 'Stop'
     # A nonzero test exit is evidence to classify, not a PowerShell terminating error.
     $PSNativeCommandUseErrorActionPreference = $false
@@ -94,7 +120,9 @@ function Invoke-ProductTestRetry {
     if (-not $projects.Count) { throw 'No expected test projects; refusing an unbounded retry.' }
     if (Test-Path -LiteralPath $ResultsDirectory) { throw 'Retry requires a fresh results directory.' }
     $filterArgument = if ($Filter) { " --filter `"$Filter`"" } else { '' }
-    $command = Add-DotnetCrashBlame "dotnet test `"$Target`" -c Release --no-build --nologo --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory `"$ResultsDirectory`" --logger trx$filterArgument"
+    # Said outright: how many projects run side by side must not rest on MSBuild reading the variable.
+    $parallel = @(if ($Cap) { "-m:$Cap" })
+    $command = Add-DotnetCrashBlame "dotnet test `"$Target`" -c Release --no-build --nologo$(if ($Cap) { " -m:$Cap" }) --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory `"$ResultsDirectory`" --logger trx$filterArgument"
     dotnet tool run dotnet-coverage collect --nologo -s build/coverage.settings.xml -f cobertura -o "$ResultsDirectory/coverage.cobertura.xml" $command 2>&1 | Tee-Object -Variable firstOutput | Out-Host
     $firstExit = $LASTEXITCODE
     if ($firstExit -eq 0) { return 0 }
@@ -131,7 +159,7 @@ function Invoke-ProductTestRetry {
             "FullyQualifiedName=$fqn"
         }
         $retryDirectory = Join-Path $ResultsDirectory "retry-$($group.Name)"
-        dotnet test $projects[$group.Name] -c Release --no-build --nologo --blame-crash --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory $retryDirectory --logger trx --filter ($clauses -join '|') | Out-Host
+        dotnet test $projects[$group.Name] -c Release --no-build --nologo @parallel --blame-crash --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory $retryDirectory --logger trx --filter ($clauses -join '|') | Out-Host
         $code = $LASTEXITCODE
         if ($code -ne 0) { $retryExit = 1; continue }
         $retried = @(Read-ProductTrx $retryDirectory)

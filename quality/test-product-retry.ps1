@@ -12,6 +12,13 @@ if (-not (Test-Path $helper)) { throw 'Windows product failed-test retry helper 
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "ab-product-retry-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory $scratch | Out-Null
 $originalSummary = $env:GITHUB_STEP_SUMMARY
+# The machine's own values must not decide a case: each starts hosted and uncapped unless it says otherwise.
+$capNames = 'RUNNER_ENVIRONMENT', 'AB_TEST_THREADS', 'DOTNET_PROCESSOR_COUNT'
+$originalCap = @{}
+foreach ($name in $capNames) { $originalCap[$name] = [Environment]::GetEnvironmentVariable($name) }
+$env:RUNNER_ENVIRONMENT = 'github-hosted'
+$env:AB_TEST_THREADS = $null
+$env:DOTNET_PROCESSOR_COUNT = $null
 $script:cases = @(
     @{ Id = 'one'; Class = 'Example.Tests'; Method = 'Theory'; Name = 'Example.Tests.Theory(value: "  unfinished (draft)|a&b  ")' }
     @{ Id = 'two'; Class = 'Example.Tests'; Method = 'Theory'; Name = 'Example.Tests.Theory(value: "passed")' }
@@ -38,6 +45,7 @@ function Write-Trx([string]$Directory, [string]$Assembly, [string[]]$Outcomes, [
 }
 function dotnet {
     $script:calls.Add(@($args))
+    $script:processors.Add([string]$env:DOTNET_PROCESSOR_COUNT)
     $global:LASTEXITCODE = 0
     if ($args[0] -eq 'tool') {
         if ($script:scenario -ne 'no-trx') {
@@ -103,13 +111,14 @@ function dotnet {
 function Run-Case([string]$Name, [string]$Target = 'selected.slnf') {
     $script:scenario = $Name
     $script:calls = [Collections.Generic.List[object]]::new()
-    $script:first = Join-Path $scratch "$Name-results"
+    $script:processors = [Collections.Generic.List[string]]::new()
+    $script:first =Join-Path $scratch "$Name-results"
     $env:GITHUB_STEP_SUMMARY = Join-Path $scratch "$Name-summary.md"
     $message = ''
     try { $code = Invoke-ProductTestRetry -Target $Target -ResultsDirectory $script:first -Filter 'Category!=Process' }
     catch { $code = 1; $message = $_.Exception.Message }
     [pscustomobject]@{
-        Code = $code; Calls = $script:calls.ToArray(); Message = $message
+        Code = $code; Calls = $script:calls.ToArray(); Message = $message; Processors = $script:processors.ToArray()
         Summary = if (Test-Path $env:GITHUB_STEP_SUMMARY) { Get-Content $env:GITHUB_STEP_SUMMARY -Raw } else { '' }
     }
 }
@@ -211,6 +220,36 @@ try {
             Assert ([bool]$message) "real-shaped $mutation evidence is refused"
         }
     }
+    # The cap on a self-hosted runner (#4104): both dotnet test calls, and nowhere else.
+    function Run-Capped([string]$Runner, [string]$Threads, [string]$Processors = '') {
+        $env:RUNNER_ENVIRONMENT = $Runner
+        $env:AB_TEST_THREADS = $Threads
+        $env:DOTNET_PROCESSOR_COUNT = $Processors
+        Remove-Item -LiteralPath (Join-Path $scratch 'recovered-results') -Recurse -ErrorAction SilentlyContinue
+        $result = Run-Case 'recovered'
+        $result | Add-Member After ([string]$env:DOTNET_PROCESSOR_COUNT) -PassThru
+    }
+    foreach ($runner in 'github-hosted', '') {
+        $r = Run-Capped $runner '2'
+        $label = if ($runner) { $runner } else { 'an unnamed' }
+        Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2 -and $r.Calls[0][-1] -cnotmatch '\s-m:' -and -not @($r.Calls[1] -cmatch '^-m:').Count) "$label runner passes no project limit to either dotnet test"
+        Assert (($r.Processors -join ',') -eq ',') "$label runner leaves the processor count alone"
+    }
+    $r = Run-Capped 'self-hosted' ''
+    Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2 -and $r.Calls[0][-1] -cmatch '\s-m:4(\s|\z)') 'a self-hosted first attempt runs at most four test projects at once by default'
+    Assert (@($r.Calls[1] -ceq '-m:4').Count -eq 1 -and [IO.Path]::GetFileName($r.Calls[1][1]) -eq 'Example.Tests.csproj') 'a self-hosted retry carries the same project limit'
+    Assert (($r.Processors -join ',') -eq '4,4') 'both self-hosted attempts and their test hosts see four processors by default'
+    Assert ($r.After -eq '') 'the processor count is removed again after the run'
+    $r = Run-Capped 'self-hosted' '6' '12'
+    Assert ($r.Calls[0][-1] -cmatch '\s-m:6(\s|\z)' -and @($r.Calls[1] -ceq '-m:6').Count -eq 1 -and ($r.Processors -join ',') -eq '6,6') 'AB_TEST_THREADS sets both limits on a self-hosted runner'
+    Assert ($r.After -eq '12') 'a processor count the job already had comes back after the run'
+    foreach ($bad in '0', '-1', '4.5', 'four', '1000', ' 4') {
+        $r = Run-Capped 'self-hosted' $bad
+        Assert ($r.Code -ne 0 -and $r.Calls.Count -eq 0 -and $r.Message -like 'AB_TEST_THREADS must be*') "AB_TEST_THREADS '$bad' is refused before any test runs"
+    }
+    $env:RUNNER_ENVIRONMENT = 'github-hosted'
+    $env:AB_TEST_THREADS = $null
+    $env:DOTNET_PROCESSOR_COUNT = $null
     $workflow = Get-Content -Raw (Join-Path $PSScriptRoot '..\.github\workflows\ci.yml')
     Assert ($workflow.Contains("if: env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')")) 'both Windows product legs enter the same retry step'
     Assert ($workflow.Contains("if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'")) 'Linux retains the original coverage step'
@@ -219,6 +258,7 @@ try {
 finally {
     Pop-Location
     $env:GITHUB_STEP_SUMMARY = $originalSummary
+    foreach ($name in $capNames) { [Environment]::SetEnvironmentVariable($name, $originalCap[$name]) }
     Remove-Item -LiteralPath $scratch -Recurse
 }
 if ($script:failures) { throw "$script:failures retry assertions failed." }
