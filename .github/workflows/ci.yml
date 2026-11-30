@@ -383,7 +383,7 @@ jobs:
       - run: dotnet build AgentBridge.slnx -c Release --nologo
         timeout-minutes: 10
       # S4 (#4104, quality/README.md CI speed): the verify-only gate for the test shards. Reads every built test assembly's methods from metadata alone (no test code runs) and fails
-      # unless each runs in exactly one shard of quality/test-shards.json, so a new look-alike class fails the pull request that adds it. Unprivileged: this job has no secrets.
+      # unless each runs in exactly one shard of quality/test-shards.json, so a test that would run in two shards fails the pull request that adds it (a near-miss name that matches only one shard passes: it runs once). Unprivileged: this job has no secrets.
       # No DOTNET_TARGET condition: the whole solution was built above, so every test assembly is here whenever this leg runs.
       - name: Verify the test shard plan
         if: matrix.os == 'ubuntu-latest'
