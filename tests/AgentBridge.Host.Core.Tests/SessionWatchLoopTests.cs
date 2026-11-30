@@ -129,6 +129,25 @@ public class SessionWatchLoopTests
     }
 
     [Fact]
+    public async Task A_stopped_notice_that_cannot_be_sent_is_logged_and_the_loop_still_ends()
+    {
+        var logged = new List<string>();
+        var loop = new SessionWatchLoop(() => throw new InvalidOperationException("boom"), () => false,
+            new SessionWatch(new WatchSettings(), _ => null), (_, _) => throw new IOException("push"), () => T, logged.Add);
+        await Run(loop, 10);
+        Assert.Contains(logged, l => l.Contains("stopped notice") && l.Contains("IOException"));
+    }
+
+    [Fact]
+    public async Task A_cancelled_pass_ends_the_loop_without_counting_as_a_failure()
+    {
+        var rig = new Rig { Snapshot = () => throw new OperationCanceledException() };
+        await Run(rig.Loop, 10);
+        Assert.Empty(rig.Sent);
+        Assert.Empty(rig.Logged);
+    }
+
+    [Fact]
     public async Task A_wait_that_throws_ends_the_loop_with_a_log_line_and_no_exception()
     {
         var rig = new Rig();
