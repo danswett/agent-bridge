@@ -31,6 +31,32 @@ public sealed class SilentRevertLimitsTests : GitRepoTestBase
         }
     }
 
+    // Each of these used to throw (no report, an error annotation); the guard only warns, so each is a note and exit 0.
+    [Fact]
+    public void Thousands_of_deleted_lines_in_one_file_are_blamed_in_pieces_not_in_one_command_line_too_long_for_Windows()
+    {
+        Commit("Add a big file (#7)", ("src/Big.cs", Lines("row", 4000)));
+        Git("switch", "-q", "-c", "feature");
+        Commit("Delete it", ("src/Big.cs", ""));
+        var output = new StringWriter();
+
+        Assert.Equal(0, Program.Run(["silent-revert", "--repo", Repo, "--base", "main"], output));
+        Assert.Contains("this PR removes lines from #7: 4000 lines", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_summary_file_that_cannot_be_written_is_a_note_and_the_report_still_exits_0()
+    {
+        Commit("Add (#7)", ("a.cs", Lines("a", 3)));
+        Git("switch", "-q", "-c", "feature");
+        Commit("Delete", ("a.cs", ""));
+        var output = new StringWriter();
+
+        Assert.Equal(0, Program.Run(["silent-revert", "--repo", Repo, "--base", "main", "--summary", Repo], output));        // a directory, not a file
+        Assert.Contains("this PR removes lines from #7", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("job summary could not be written", output.ToString(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void The_line_budget_and_the_time_box_stop_the_check_and_say_how_much_was_not_checked()
     {
@@ -46,10 +72,11 @@ public sealed class SilentRevertLimitsTests : GitRepoTestBase
         Assert.Contains("this PR removes lines from #7: 15 lines", output.ToString(), StringComparison.Ordinal);   // checked up to the budget, no further
         Assert.Contains("15 of 30 deleted lines; the rest are not checked", output.ToString(), StringComparison.Ordinal);
         Assert.Contains("line budget", output.ToString(), StringComparison.Ordinal);
-        Assert.Empty(spent.Removals);
+        Assert.Empty(spent.Removals);                                                                                                                   // the time box was already spent before the first file
         var missing = new StringWriter();
         Assert.Equal(0, Program.Run(["silent-revert", "--repo", Repo, "--base", "origin/no-such-branch"], missing));        // a base this clone lacks: a note, not an error
-        Assert.Contains("nothing was checked", missing.ToString(), StringComparison.Ordinal);                                                           // the time box was already spent before the first file
+        Assert.Contains("nothing was checked", missing.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Could not check everything", missing.ToString(), StringComparison.Ordinal);                                                    // not "No lines removed"
         Assert.Contains(spent.Notes, n => n.Contains("time box", StringComparison.Ordinal) && n.Contains("0 of 30", StringComparison.Ordinal));
     }
 }

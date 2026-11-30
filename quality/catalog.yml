@@ -409,10 +409,10 @@ suites:
     select: always
     # #4465: PR #3968's merge of main silently reverted #4126 (code and tests together) and CI stayed green. On a pull request, for every line the change deletes against its base, this names the
     # merged pull request that last changed it (git blame at the base, the "(#N)" of the squash subject) and any deleted test method, in the job summary and as a warning annotation. A warning
-    # only: it never fails the run, and the pull request's own number is left out. A step of ci.yml's plan job, which has no secrets; Quality applied it, and the bounded fetch of #4490 is the patch it applies next.
+    # only: it never fails the run, and the pull request's own number is left out. A step of ci.yml's plan job, which has no secrets; Quality applied it, with the bounded fetch of #4490.
     platforms: [linux-x64]
     runner: hosted
-    command: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll silent-revert --base HEAD^1 --head HEAD --pr <number>
+    command: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll silent-revert --base HEAD^1 --head HEAD
     where: ci.yml plan
     status: exists
 
