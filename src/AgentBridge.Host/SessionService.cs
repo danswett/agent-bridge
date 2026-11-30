@@ -40,6 +40,8 @@ public sealed class SessionService
     // Why this machine is read-only for other devices now (agent-ha-bridge running for the user,
     // design G5), or null: said in hello, beside the capabilities it takes away.
     public Func<string?>? ReadOnly { get; init; }
+    // The owner's agents.fleetLaunch.enabled, read fresh (#2770); unset means off, so every fleet launch is refused.
+    internal Func<bool>? FleetLaunchSwitch { get; init; }
 
     // The host's shared G5 check, held for each hello so its readOnly and every capability G5 takes
     // away come from one look (SharedAgentHaBridgeProbe.Hold); null where nothing shares it.
@@ -105,12 +107,16 @@ public sealed class SessionService
     {
         if (launcher is null || audit is null) { return new(LaunchOutcome.Refused, "fleet launch service or audit is unavailable"); }
         if (ReadOnly?.Invoke() is { } readOnly) { return new(LaunchOutcome.Refused, readOnly); }
-        // #2770 must wire atomic, durable hourly/live admission before fleet activation.
-        string? Check() => refusal() ?? (launcher.FleetConfig is { } actual ? dispatchCheck(actual) : "fleet dispatch settings are unavailable")
-            ?? "fleet launch is disabled until fleet hourly/live admission controls are wired";
+        if (FleetLaunchSwitch?.Invoke() != true)
+        { return new(LaunchOutcome.Refused, "fleet launch is off until the owner enables it (agents.fleetLaunch.enabled in config.json); the hourly and live admission controls apply once it is on"); }
+        // The route is a config switch, off by default (FleetLaunchGrant.CheckLaunch); the hourly and live admission is atomic and durable in LaunchService (#2770).
+        string? Check() => refusal() ?? (launcher.FleetConfig is { } actual ? dispatchCheck(actual) : "fleet dispatch settings are unavailable");
         if (Check() is { } problem) { return new(LaunchOutcome.Refused, problem); }
         var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null),
             fleet: true, refusal: Check);
+        // A refusal for a cap names the cap and the limits in force, on a row of its own (the launch intent row only says "reserved"); best effort, the refusal stands.
+        if (result is { Outcome: LaunchOutcome.Refused, Reason: { } why } && why.StartsWith("fleet launch limit:", StringComparison.Ordinal))
+        { audit.Append(new AgentAuditEntry("local", request.Request ?? "", principal, [], "fleet.launch.cap", request.Request ?? "", "refused", why) { Grant = "fleet" }); }
         return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null } : null };
     }
 
@@ -212,6 +218,9 @@ public sealed class SessionService
     internal Func<SecureChannel, ClientIdentity?>? ClientOf { get; init; }
     public Lite.LiteReceiver? LiteReceiver { get; init; }
     public Lite.LiteKill? LiteKill { get; init; }
+    // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
+    // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
+    public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
 
     public SessionService(ISessionSource source, MachineInfo machine, Action<string>? log = null, ISessionAnswerer? answers = null,
         ISessionReplier? replies = null, PushNotifier? push = null, AttachmentStore? attachments = null, ISessionStopper? stops = null,
@@ -310,6 +319,8 @@ public sealed class SessionService
                 return await transfers.ServeAsync(secure, data);
             case Lite.LiteReceiver.Op when LiteReceiver is not null && channel is SecureChannel secure:
                 return await LiteReceiver.ServeAsync(secure, data, CancellationToken.None);
+            case FleetRemoteLaunch.Op when FleetRemoteLaunch is not null && channel is SecureChannel secure:
+                return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
                 return LiteKill.HandleKill(Lite.LiteChannel.Of(secure), data);
             // A person's device through the relay, with a command it signed. Never this machine's
@@ -328,6 +339,8 @@ public sealed class SessionService
             // Never this machine's pipe: a LocalChannel falls through to an unknown op.
             case DiagnosticsProtocol.Get when Diagnostics is not null && channel is SecureChannel:
                 return await Diagnostics.HandleAsync(channel, data);
+            case "load.get" when LoadEnabled() && Load is not null && Direct(channel):
+                return Load.Figures();                                  // only the figures launch admission reads, never the relay's full record (#2982)
             case "load.get" or "load.subscribe" or "load.unsubscribe" when LoadEnabled() && Load is not null && channel is SecureChannel:
                 return await Load.HandleAsync(channel, op);
             case Ops.SessionsList:
