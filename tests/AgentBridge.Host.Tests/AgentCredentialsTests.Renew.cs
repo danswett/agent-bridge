@@ -5,7 +5,6 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-// agent.renew: the session that holds a credential extends it, or nothing changes (design/agent-principals.md §3.3, #4287).
 public sealed partial class AgentCredentialsTests
 {
     readonly List<AgentCredential> audited = [];
@@ -30,9 +29,9 @@ public sealed partial class AgentCredentialsTests
     {
         var clock = new Clock(Started);
         var store = Renewing(clock);
+        store.Mint("sess-0", "launch-0", 100, Started, AgentProtocol.ScopeRead); // listed first, never the one renewed
         var (token, channel, held) = Connected(store);
         clock.Now = Started.AddDays(6);
-        // Chain is an array: compared as the same instance, every other field by value.
         Assert.Equal(new AgentRenewDecision(held with { ExpiresAt = Started.AddDays(13) }, true, null), Renew(store, channel));
         Assert.Equal(held.Id, Assert.Single(audited).Id);
         Assert.Contains(said, l => l.Contains($"renewed {held.Id} for agent:machine1/sess-1: expiry 2026-11-14T12:00:00Z -> 2026-11-20T12:00:00Z; caller chain 300 cli.exe <- 100 agent.exe"));
@@ -45,7 +44,8 @@ public sealed partial class AgentCredentialsTests
     public void Repeating_it_never_reaches_past_seven_days_from_now_and_under_a_day_of_gain_writes_nothing()
     {
         var clock = new Clock(Started);
-        var store = Renewing(clock);
+        Func<int?> days = () => 7;
+        var store = Renewing(clock, days: () => days());
         var (_, channel, _) = Connected(store);
         clock.Now = Started.AddDays(6);
         Renew(store, channel);
@@ -58,6 +58,9 @@ public sealed partial class AgentCredentialsTests
         }
         Assert.Equal(saved, StoreBytes());
         Assert.Single(audited);
+        clock.Now = Started.AddDays(8); // a renewal landing during one with nothing to gain: the answer is the record as it now stands
+        days = () => { days = () => 7; Renew(store, channel); return 1; };
+        Assert.Equal(Started.AddDays(15), Renew(store, channel).Credential!.ExpiresAt);
     }
 
     [Fact]
@@ -138,7 +141,6 @@ public sealed partial class AgentCredentialsTests
         Assert.Equal("script credentials do not renew", Renew(scripts, script).Refusal);
     }
 
-    // Something lands while a renewal is under way: during the audit when there is a day to gain, else while the policy is read.
     [Theory]
     [InlineData("revoke", true, "the credential is no longer live")]
     [InlineData("resume", true, "the credential is no longer live")]
@@ -146,6 +148,7 @@ public sealed partial class AgentCredentialsTests
     [InlineData("fault", true, "the credential store is unavailable")]
     [InlineData("root ends", true, "the session's process has ended or could not be read")]
     [InlineData("revoke", false, "the credential is no longer live")]
+    [InlineData("resume", false, "the credential is no longer live")]
     [InlineData("fault", false, "the credential store is unavailable")]
     [InlineData("root ends", false, "the session's process has ended or could not be read")]
     public void Whatever_lands_while_a_renewal_is_under_way_wins(string what, bool gain, string why)
