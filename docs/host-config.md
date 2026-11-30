@@ -4,7 +4,7 @@ What a host may do on its machine is set by the person who runs it, in `config.j
 profile's folder, beside the device key: `%LOCALAPPDATA%\AgentBridge\<profile>\config.json`
 on Windows, `~/.agent-bridge/<profile>/config.json` elsewhere (`default` unless
 `--profile` says otherwise). `agent-bridge-host serve` reads it when it starts; a change
-takes a restart unless noted below. `fleetNames.launchRule` is read fresh for each launch.
+takes a restart unless noted below ([what is read again](#what-is-read-at-start-and-what-is-read-again)).
 Nothing another device sends can change it.
 
 Meant for tests and diagnostics: `AGENT_BRIDGE_PROFILE_ROOT` (an absolute folder) replaces
@@ -16,6 +16,31 @@ and exit 2, with no profile read or written. The app does not make that check (#
 Until the app has a settings screen, it is edited with the host's own commands, at the
 machine (below), or by hand. The app will edit the same file; this page is the schema both
 follow.
+
+## What is read at start, and what is read again
+
+A setting is read **once, when `serve` starts**, unless it is listed below. Editing it, breaking
+`config.json` or deleting the file changes nothing for that setting until the host restarts. In
+particular the launcher keeps the `launch` settings it started with: after `launch.enabled` is
+turned off, a workspace is removed, or the file stops being readable, a running host still
+launches for a person's devices and for Home Assistant as before (a launch that asks for a fleet
+name is refused, below). **Restart the host to apply such a change.** The same holds for
+`permissions.*`, `push`, `delivery.readOnly`, `sessions`, `fleet.share`, `load`,
+`homeAssistant.*`, `usage`, `security.roster` and `replies.clearAndSend`.
+
+Read again while the host runs:
+
+- `agentMessaging.*`, for each message.
+- `agents.*`, by the agent launch, fleet launch and grant, `fleet.end` and `fleet.resume` checks.
+  Several of these read the whole file, `launch` included, and refuse on what it says now. A launch
+  they allow is still started by the launcher with its start-time `launch` settings.
+- `fleetNames.launchRule`, for each named launch.
+- Hook setup, CLI installation, CLI sign-in and agent verification started on the running host
+  check the file's `launch` settings again.
+- What the Windows app's Settings changes and applies at once: `launch.remoteFolderTrust`,
+  `launch.remoteFolderTrustDevices` and `devBox.keepAwake`. Set by `config set` or by hand, they
+  wait for a restart.
+- Commands run at the machine, such as `config show`, read the file as it is.
 
 ## Finding a live session
 
@@ -219,7 +244,7 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `agents.outbound.allowAgentLaunchedToLaunch` | `false` | Whether a session an agent launched may itself launch |
 | `agents.inbound.local.*`, `agents.inbound.remote.*` | all off | Agents on this machine, and on the account's other machines. `read`: `any`, `agent-launched` or `none` (`none`). `reply`: `forced-ask`, `agent-launched` or `none` (`none`). `gate`: `off`, `quiet` or `push` (`off`). `allowAllTargets`: `false` or `{ "workspaces": "same" or "any" }` (`false`). `coordinationGroups`: `false` or `{ "maxHours": 4 to 24, "perMemberPerDay", "perGroupPerMinute" }` (`false`). `launch`: `false` or `{ "workspaces": "approved" or [labels], "permissions": "ask", "agents": [ids], "profiles": [names] }`, with `permissions` stated (`false`). `inbound.remote.fromMachines`: `"any"` or a list; none by default |
 | `agents.resume.roles` | `[]` | **Leave unset: resume is on HOLD** ([agent-resume.md](design/agent-resume.md)). Role names (letters, digits and hyphens, up to 64) whose recorded launch role may call `fleet.resume`; empty means off. No session can hold the scope that operation needs today, and the owner's own-lane limit is not enforced |
-| `agents.inbound.exclude` | `{ "sessions": [], "workspaces": [] }` | Session ids and workspace labels no agent may reach |
+| `agents.inbound.exclude` | `{ "sessions": [], "workspaces": [] }` | Session ids and workspace labels no agent may reach. Every name is kept, however long the list |
 | `agents.limits.*` | `maxDepth` 3, `conversationMessages` 20, `conversationMinutes` 60, `perPairPerMinute` 6, `perTargetPerMinute` 12 | Each can only be lowered: the default is also the ceiling, and zero, a negative, or a larger number is read as the default and said |
 | `agents.limits.launchesPerOriginPerHour`, `launchesPerMachinePerHour`, `liveAgentLaunched`, `agentLaunchedIdleHours` | `3`, `10`, `6`, `2` | Whole numbers from 1 to their respective default ceilings. All four must be stated when `agents.launch.enabled` is true. Invalid, null or missing required values are reported at load and refuse launch; never unlimited. Changes apply on the next gate check without restarting the agent or clearing existing hits. B2 enforces the hourly launch caps in memory, with `rate-limited` and retry seconds; refusals spend no launch slot. Live/idle enforcement, durable caps and time-boxed overrides are later slices |
 | `agents.fleetLaunch.enabled` | `false` | The fleet route (a script credential with the `launch:fleet` grant, the F7 dispatcher's way to start workers). Off until the owner sets it here; never read from a wire request, and no operation an agent can call writes it. See [host-launch.md](host-launch.md), "Fleet launch caps". |
@@ -231,8 +256,9 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 Reading `agents` fails closed. A section that is not an object, or a nested object (`issue`, `outbound`,
 `inbound`, `inbound.local`, `inbound.remote`, `inbound.exclude`, `limits`) that is not one, denies everything
 (the policy is off) and is said. A value of the wrong type or out of range takes that key's narrowest
-default, never a wider grant, and is said; an unknown key is ignored and said. A `config.json` that cannot
-be read or parsed leaves agents off. Each problem is listed with the other section problems in the log, `config show` and
+default, never a wider grant, and is said; an unknown key is ignored and said. The other `agents` name
+lists, which grant, keep their first 64 different names without saying so: a name past that grants nothing.
+A `config.json` that cannot be read or parsed leaves agents off. Each problem is listed with the other section problems in the log, `config show` and
 `config set`'s check. Other sections still load.
 
 How a file that is wrong is read: one that cannot be read or parsed turns remote approval,
@@ -256,6 +282,20 @@ on), and an `allowAllTargets` that is not `true` or `false` is `false`.
 An `allowAllTargetSessions` that is not a list enables no allow-all sessions; invalid entries are
 ignored and said. `config set` refuses to write any of these values. A setting
 someone may have meant as off is never read as on.
+
+A misspelt key or section turns messaging off, and every `agentMessaging` flag with it, whatever
+else the file says, and is reported:
+
+- a key in `agentMessaging` other than the seven `agentMessaging.*` keys in the table above
+  (names are case-sensitive: `enabled` and `Remote` are unknown);
+- any other top-level name that, ignoring case, spaces and punctuation, contains `messag` or is at
+  most two single-character edits from `agentMessaging`, even beside a correct section.
+
+A name further from it than that is ignored without a report. A key added by a newer host
+is unknown to an older one, which then reads messaging as off. While such a name is in the file,
+`config set`, `config unset` and `workspace add` and `remove` write nothing, as for any section
+problem, and fleet launches, fleet grants, `fleet.end` and `fleet.resume` are refused, as they are
+for any section problem: correct or delete the name by hand.
 
 An unreadable, invalid or newer-schema file also turns relay load sharing off. A `load` that
 is not an object, or `load.enabled` that is neither boolean nor null, reports a configuration
