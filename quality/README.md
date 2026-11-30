@@ -96,6 +96,7 @@ progress pushes often. So a push to a draft PR runs, in CI:
 - ring 0's selected suites on Linux only, with ring 0's in-process test filter (no `Process`,
   `Network` or `HomeAssistantIntegration` tests);
 - the catalog check (the plan job);
+- the silent-revert guard (#4465), a warning-only step of that job;
 - actionlint (Workflow lint) when a workflow changes.
 
 There's nothing on Windows, no browsers, no CodeQL and no dependency review, and the
@@ -286,8 +287,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    shared group kept one running and one waiting run, and a newer push cancelled the one waiting:
    3 of 10 main runs on Nov 22). A re-run (attempt 2 on) gets its own run-id group, like a run by hand,
    so it runs beside the first attempt and can't take its place (#938's review). GitHub promises no
-   order between push runs: the merge rule inspects cancelled runs' job steps (item 9), passes
-   over unfinished product evidence, and judges the newest usable named-job result.
+   order between push runs: the merge rule inspects cancelled runs' job steps, passes over a run
+   still going that isn't product evidence, holds main on a finished run that failed or lacks
+   required work, and otherwise judges the newest product evidence (item 9).
    So a main run's change is everything since the last commit main's CI
    passed on: the plan reads `ci.yml`'s passed push runs on `main` (the newest 100, through the
    `actions: read` token), takes the newest whose commit is an ancestor of this one, fetches
@@ -587,7 +589,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed
-     product evidence in `ci.yml` passed the named jobs at their own latest attempts, unless the pull request has the
+     product evidence in `ci.yml` passed the named jobs at their own latest attempts and no newer finished run holds it
+     (below), unless the pull request has the
      `fixes-main` label; not a draft; no `hold` or `do-not-merge`
      label; an independent-review receipt on the head (see the standing rule below; a Copilot review is optional and an errored one is ignored, #706); CodeQL's latest run on the head green and
      code scanning's `CodeQL` check not failed; every other check run and status on the head
@@ -625,10 +628,19 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      if it is older than `main_green.reliance_record_from` (unset: always); from that time on a missing record is an error, since the
      annotation may not have landed. A record that is not in the shape, a second record on one run, or an unreadable one is an error, as
      unreadable jobs are.
-     A candidate needs a successful completed plan and completed product instances;
-     queued or in-progress named jobs pass the run over. A failed plan or a
-     classification-skipped product family also passes it over. A newer main head still running
-     does not block; the pull request's own running checks still do. The single
+     A run is product evidence when its plan succeeded and its product instances finished and were not all left out by the plan, with no
+     named job still queued or in progress. A run still in progress that isn't product evidence is passed over: a newer main head still
+     running does not block; the pull request's own running checks still do. **A finished run that isn't product evidence is passed over
+     only when it holds nothing** (#4104): its plan succeeded and every required job succeeded, was skipped by the plan, or failed
+     infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
+     required job, holds main red and names it (a run with no plan job, or a successful plan and no product job, is an `error` instead,
+     which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
+     `product`, `ha-integration`, `light` and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
+     whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
+     until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
+     re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`
+     included) succeed, or when a newer run with product evidence is judged instead. Passing a run over never makes it green: an older
+     run with product evidence still has to be. The single
      `main_green.jobs` list pins exact display names for ha-integration,
      light and app (`spikes`, `spikes-linux`, `pwa-ui` and `pwa-e2e` left it with S2 pieces 4, 5b and 5c: they are the FULL lane's), including every static shard and runtime. Product is a
      dynamic family: at least one entry must exist and every present instance must pass; runners
@@ -665,7 +677,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      [S2](https://github.com/danswett/agent-bridge/pull/3079) is not on main: flag `rerun needed
      (once)` rather than dispatching another rerun path. Once the rerun is used it adds
      `INFRA-PERSISTENT <job>` instead (listed first), and the F5 guardian or Quality opens the
-     issue. A test/build failure in any attempt holds until a later attempt of that job
+     issue. Alerts come from the run that decides or holds: a run that is passed over adds none, and the log doesn't list its jobs.
+     In a run that is judged, a test/build failure in any attempt holds until a later attempt of that job
      succeeds, even if a later attempt or newer run of that job is only infra-only or a skipped
      retry: older runs are read back to its last real result, and a success there (or earlier in the
      same run) stops the lookup. The arm64 waiver applies to that result as to the latest one.
@@ -1178,6 +1191,15 @@ each reader posts its own receipt comment (naming its model family) and sets its
 per-command route. Quality spot-checks them and alone gates, arms and merges.
 To roll back, revoke the App's key or suspend it in GitHub settings; nothing else depends on it.
 
+### The silent-revert guard (#4465)
+
+PR #3968's merge of main silently reverted #4126, its code and its four tests together, and CI stayed green because the tests went with the code. `agent-bridge-quality silent-revert --base REF
+[--head REF] [--pr N]` asks, for every line a change deletes against its base, which MERGED pull request last changed it: `git blame` at the base, the pull request from the trailing `(#N)` of the squash
+subject, the change's own number left out. It names the deleted test methods (a public or internal method, static or not, on the line right after a deleted `[Fact]` or `[Theory]` line, in a test file, and not still declared as a method of that name in a test file of the head (a mention in a doc or a comment does not count, except a declaration-shaped line in a `.md` file under `tests/`; a same-named method in another test class does count); a `[Theory]` with `[InlineData]` lines between its attribute and its method is not named, and a moved or re-indented test is not named; **a method whose `[Fact]` or `[Theory]` line the diff keeps (renamed in place, or replaced under its kept attribute) is NOT named either: this guard does not meet that part of #4465; follow-up: find the attribute in the old file at the merge base**) and prints a job summary and a
+`::warning` annotation per pull request: "this PR removes lines from #4126". **It only warns, and exits 0 once its arguments parse (an unknown option or a missing value exits 2)** (anything it cannot do, a binary or quoted-path change it cannot read, a failing git call or an unwritable `--summary`, is a note saying what was not checked, never "no lines removed"): the point is that a reader looks. The builder's own rule stays (after a merge of main, run
+`git diff main...HEAD --stat` and confirm it removes nothing that is not yours); this is the automatic backstop. It is **bounded** (#4490): the step fetches only the base's last 1000 commits, a line older than that
+is reported as not checked (never blamed on the shallow boundary), and a 90 s time box (read before each blame call of at most 500 lines; a git call itself has no timeout; the deleted tests are then named with one more git call, skipped with a note if the box is spent) and a 20,000-line budget stop it and say what it left (the clock is read only between blame calls and before the grep, so the only hard bound is the 5-minute step timeout, and a killed step prints no note). A local `blame.showRoot`, `diff.noprefix`, `diff.external` or `GIT_EXTERNAL_DIFF` cannot change what it reads (it passes `--no-root --no-ext-diff --no-textconv --inter-hunk-context=0` and fixed prefixes; `GIT_DIFF_OPTS` is not neutralised). On a pull request it runs as a step of `ci.yml`'s plan job (so on a draft too); through the catalog's command (`run.ps1`, Linux, ring 1) it compares only `HEAD^1` to `HEAD`, without `--pr`.
+
 ## 5. Coverage, timing, flakes and reports
 
 - **Coverage** (collected since #363, no gates yet): the `dotnet-coverage` tool (Cobertura,
@@ -1187,6 +1209,13 @@ To roll back, revoke the App's key or suspend it in GitHub settings; nothing els
   into the `coverage-<os>` artifacts and the job summary. The baseline at #363: 86.3% of lines
   and 76.5% of branches on Windows, 83.8% and 75.1% on Linux (which skips Windows-only tests),
   and 76.4% of lines in the PWA. HostLauncher has no tests.
+  - **A self-hosted runner uploads no coverage or self-test artifact.** This repository's
+    artifacts are public, and TRX, coverage and self-test files as the tools write them can
+    carry details of the machine they ran on. So `coverage-<os>`, `app-self-test-<runtime>` and
+    `app-installer-self-test-<runtime>` are uploaded only when `runner.environment` is
+    `github-hosted`; any other value uploads nothing. A self-hosted `product` leg still writes
+    its report to the job summary but keeps no TRX artifact, so `shard-plan` (§4) needs a
+    hosted run's.
   - **Gates:** no global percentage, which mostly rewards trivial tests. Instead:
     1. **Diff coverage**: changed lines are at least 80% covered in ring 1. It's advisory for
        the first month, then required.
@@ -1201,6 +1230,24 @@ To roll back, revoke the App's key or suspend it in GitHub settings; nothing els
     acknowledgement, and terminal UI state. The last phase distinguishes pipe progress from
     UI settlement; it does not extend the wait or replace delivered/byte assertions.
     UI settlement uses the view model's status/tone, independently of the delivery state.
+- **Publishable test results** (`quality/stage-test-results.ps1`, for self-hosted runners;
+  `ci.yml` does not run it yet). This repository's artifacts are public, so the script copies
+  no file or element: it writes new `results-<n>.trx` files (a retry's under
+  `retry-results/`) from an allow-list.
+  - **Written:** each test's class and method without arguments, the assembly's file name,
+    outcome, duration, start and end times in UTC, new test ids, the run's start and finish,
+    outcome and counts, and fixed words for a watchdog kill (with its time limit) or an
+    aborted run or crashed test host.
+  - **Stripped:** everything else, including computer and user names, file and folder paths,
+    arguments, output, error messages, stack traces, attachments and other run messages.
+    Coverage reports are not part of it.
+  - **Fails closed:** an empty, unreadable or linked file, one that is not a TRX, or one whose
+    kept value is not in the expected form or holds, as a word of its own, this machine's,
+    runner's or user's name (the accounts `runner`, `runneradmin`, `root` and `system` aside)
+    or a numbered VM's, is not published. The step names it by number and reason, and a
+    `not-published-<n>.trx` holding nothing takes its place, so a reader does not count that
+    host as measured. With nothing to publish, the script exits 1 and leaves no output folder.
+  - What `shard-plan` reads (assembly, class and duration) is among the written fields.
 - **Flakes:** a test that passes and fails on the same code is flaky. It's reported, never
   silently retried to green. The one exception is the pwa-ui WebKit shards (in the FULL lane, `full.yml`), which retry a failed
   test once (Chromium none): a pass on retry is listed on the run's summary and as a
@@ -1490,8 +1537,8 @@ Each phase is a few PRs, and each PR leaves CI green and useful on its own.
 
 **Phase 0: see what we have (week 1)**
 1. This folder: the plan and the catalog (this PR).
-2. Coverage and timing collected and uploaded on every run (no gates). A first
-   coverage-floor and duration baseline.
+2. Coverage and timing collected on every run and uploaded from GitHub-hosted runners (§5;
+   no gates). A first coverage-floor and duration baseline.
 3. CodeQL, dependency review, secret scanning with push protection, and gitleaks as an
    opt-in pre-commit hook.
 4. `Category` traits on the process-level tests in Host.Delivery and Hooks.
