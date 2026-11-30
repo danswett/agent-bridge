@@ -150,6 +150,26 @@ the journal refused, a send is refused busy and never falls back to legacy typin
 pump. Phase 1 S6 stops it: BeginStop runs once a planned stop holds the delivery fence, or a restart commits, and never before,
 because a stop the host then refuses (a delivery outlasting 15 s) leaves it running and BeginStop cannot be undone. An admitted
 delivery is never aborted; the pump and its composition are disposed when the host run ends, the pump first.
+A known limit (#4519): if a stop's lease is released WITHOUT the host exiting (the update apply throws, or the restart handover throws),
+the host keeps running but the pump stays stopped until the host restarts, because BeginStop cannot be undone and releasing the lease does
+not restart it; items already pending, and later offers accepted as pending, are not typed. The restart does not send them either: payloads
+are memory only and the journal holds metadata only, so a never-handed-off item then reads dropped ("Restart: pending payload
+unavailable.") and no keys go.
+Phase 1 S5 keeps what to tell the sender of a message the lane dropped or could not confirm, and types into no session (owner
+decision, Nov 22 PT, relayed by Engineering Lead R9: changes A, B and C approved; an owner push is out of S5 and becomes a
+"Delivery failures" setting in the PWA notifications work). A LaneNoticeSink, built beside the pump and disposed before it at
+exit, subscribes to LaneComposition.Notices, as the pump does. Each notice carries a closed DeliveryNoticeCause, and the sink
+reads that and the request id, never the reason text. For an overflow drop, a revoked-authority drop or an unconfirmed handoff it
+keeps a bounded in-memory line (never message text), deduplicated per id and cause. Only LiteDeliver returns it: when the same
+sender offers or replays the same request id, target and body, and the lane reads it dropped or unconfirmed, the answer's code is
+`dropped id=<id> reason=<r>` or `unconfirmed id=<id>: may have been delivered; not retried`. A refused reuse of the id gets no
+notice. LaneComposition's Query and Status do not carry these words, and no sender in this repository asks again today (each
+send makes a new request id), so nobody is told yet.
+**Change A:** the sender is to be told through that pull path, not a typed `from=system` fyi to its `reply_to`, which needs a
+host-authority sender and the urgent lane and loops when the lane is full; a typed notice is a later slice.
+**Change B:** notices live in memory for the host run and are not rebuilt on replay (authority is memory-only, Option A); the journal
+drop record survives a restart.
+**Change C:** S5 adds no 120 s unconfirmed timer and no status-surface warning; a notice is raised when the handoff fails.
 No 2a/2b1 production scheduler entry or live capability probe exists. All table entries remain
 Unknown: queueable working sessions wait; positively idle/empty sessions may use Enter.
 Worker protocol v2 refuses older key-plan headers; an older worker refuses v2 before any keys.

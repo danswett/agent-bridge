@@ -123,8 +123,8 @@ static class MergeRuleCommand
                      [--post] [--target-url URL] [--summary FILE] [--allow-non-main]
               Judges open pull requests into main against quality/merge-rule.yml: those on the
               numbered one's head, those whose head is SHA, or all of them. Main's CI comes
-              first: while the latest completed product evidence isn't green, every pull request fails
-              but one with an exempt label (main_green). Prints each verdict;
+              first: while the newest product evidence isn't green, or a newer finished run without it
+              holds something, every pull request fails but one with an exempt label (main_green). Prints each verdict;
               with --post, also sets each head's merge-rule status to the worst verdict on it
               (unless the workflow already posted the same), and with --summary, appends a
               Markdown table to FILE. A dry run (no --post) changes nothing.
@@ -205,6 +205,8 @@ static class MergeRuleCommand
         public bool CodexWaiver { get; init; }
         /// <summary>The time, for how long a main run has been unreadable.</summary>
         public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
+        /// <summary>Starts one run's job-list read. A test passes one that has finished before the walk looks at it (#4704).</summary>
+        public Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead> StartRead { get; init; } = OnOwnThread;
         public IGitHub GitHub { get; } = github;
         public MergeRuleConfig Config { get; } = config;
         public string Slug { get; } = slug;
@@ -296,7 +298,8 @@ static class MergeRuleCommand
     }
 
     public static int Run(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout = null,
-        Func<DateTimeOffset>? utcNow = null, Func<string, string?>? variable = null)
+        Func<DateTimeOffset>? utcNow = null, Func<string, string?>? variable = null,
+        Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead = null)
     {
         var options = ParseOptions(args);
         var modes = new[] { "pr", "sha", "all" }.Count(options.ContainsKey);
@@ -326,6 +329,7 @@ static class MergeRuleCommand
         var session = new Session(github, config, slug, config.Arm64Waiver?.Active() == true)
         {
             Now = utcNow ?? (() => DateTimeOffset.UtcNow),
+            StartRead = startRead ?? OnOwnThread,
             CodexWaiver = config.CodexWaiver is { } codexWaiver && codexWaiver.Switch == "CODEX_WAIVER" && (variable ?? Environment.GetEnvironmentVariable)(codexWaiver.Switch) == "on",
             PostMerge = PostMergeJobs(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "catalog.yml"), output),
         };
@@ -562,9 +566,28 @@ static class MergeRuleCommand
             using var evidence = CompletedMain(session, skipped).GetEnumerator();
             var found = false;
             var waiting = new List<string>();
+            var passed = new List<(JsonElement Run, Dictionary<string, JsonElement> Jobs)>();
             while (!found && evidence.MoveNext())
             {
-                if (!evidence.Current.Usable) { continue; }
+                if (!evidence.Current.Usable)
+                {
+                    var (run, jobs, _, _) = evidence.Current;
+                    if (Incomplete(run)) { continue; }
+                    // A finished run with no product evidence is passed over only when nothing it owes failed or is missing (#4104): it is
+                    // judged as any run is, and holds main red otherwise. Only an older run's answer can make main green past it.
+                    using var from = From(session, evidence.Current).GetEnumerator();
+                    from.MoveNext();
+                    string? unrecorded = null;
+                    var verdict = Judge(session, from, skipped, out var judged, () => PassedSince(session, passed, hold => unrecorded = hold));
+                    if (unrecorded is not null)
+                    {
+                        log = $"Main: {config.MainGreen.Workflow} run {run.GetProperty("id").GetInt64()}: {unrecorded}.";
+                        return new("failure", MergeRule.Printable($"{config.Base} is red (CI {MergeRule.Short(run.GetProperty("head_sha").GetString() ?? "")}): {unrecorded}"));
+                    }
+                    if (verdict.State != "success") { log = judged; return verdict; }
+                    passed.Add((run, jobs));
+                    continue;
+                }
                 // A run that relied on a parent still running is not green yet: the judge reads on to an older run, as for a run still going.
                 var (state, why) = CheckReliance(session, evidence.Current.Run, evidence.Current.Jobs);
                 if (state == Reliance.Pending)
@@ -613,9 +636,31 @@ static class MergeRuleCommand
         throw new InvalidOperationException($"run {id} is not in main's recent runs");
     }
 
+    // A run, then the runs below it in main's history, which are read only if its judgement needs them.
+    static IEnumerable<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> From(Session session, (JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable) start)
+    {
+        yield return start;
+        var id = start.Run.GetProperty("id").GetInt64();
+        foreach (var older in CompletedMain(session))
+            if (older.Run.GetProperty("id").GetInt64() < id) { yield return older; }
+    }
+
+    // The jobs that succeeded in newer finished runs already passed over, so a later success clears an older run's failure. A run that relied
+    // on a parent tested only its own change, so it clears nothing. One that should record what it relied on and doesn't holds main (#4615).
+    static HashSet<string> PassedSince(Session session, List<(JsonElement Run, Dictionary<string, JsonElement> Jobs)> newer, Action<string> held) =>
+        newer.Where(r =>
+            {
+                if (r.Jobs["plan"].GetProperty("conclusion").GetString() != "success") { return false; }
+                var (parent, hold) = ReliedParent(session, r.Run, r.Jobs);
+                if (hold is not null) { held(hold); }
+                return parent is null && hold is null;
+            })
+            .SelectMany(r => r.Jobs.Where(j => j.Value.GetProperty("conclusion").GetString() == "success").Select(j => j.Key))
+            .ToHashSet(StringComparer.Ordinal);
+
     // The verdict on the run the enumerator stands at: its named jobs, the older runs for a job with no real result, its alerts. It reads what
     // ReadMain reads, so a relied-on parent is judged by the same rule as main itself. (Its body keeps the indent it had inside ReadMain's try.)
-    static MainFact Judge(Session session, IEnumerator<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> evidence, List<long> skipped, out string log)
+    static MainFact Judge(Session session, IEnumerator<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> evidence, List<long> skipped, out string log, Func<HashSet<string>>? cleared = null)
     {
         var config = session.Config;
         {
@@ -676,7 +721,8 @@ static class MergeRuleCommand
                 // GitHub doesn't expand a matrix when the selector skips the whole family.
                 return latest.Any(j => SkippedFamily(j.Key, family, j.Value));
             }
-            var held = planGreen ? config.MainGreen.Jobs.Where(name => !Passed(name)).ToList() : ["plan"];
+            var held = config.MainGreen.Jobs.Where(name => !Passed(name)).ToList();
+            if (!planGreen) { held.Insert(0, "plan"); }
             var families = config.MainGreen.LegFamilies;
             var legs = families.SelectMany(f => f).ToHashSet(StringComparer.Ordinal);
             var stems = legs.Select(n => n.Split(" (", StringSplitOptions.None)[0]).ToHashSet(StringComparer.Ordinal);
@@ -723,6 +769,12 @@ static class MergeRuleCommand
             var pending = latest.Where(j => Required(j.Key) && LastReal(j.Key, all) is null && (Infra(j.Value) || (j.Value.GetProperty("conclusion").GetString() == "skipped"
                 && all.Any(a => a.GetProperty("name").GetString() == j.Key && a.GetProperty("conclusion").GetString() != "skipped"))))
                 .Select(j => j.Key).ToHashSet(StringComparer.Ordinal);
+            // What a newer finished run has since passed no longer holds, and needs no older result.
+            if (held.Count + pending.Count > 0 && cleared?.Invoke() is { } since)
+            {
+                held.RemoveAll(since.Contains);
+                pending.ExceptWith(since);
+            }
             while (pending.Count > 0 && evidence.MoveNext())
                 foreach (var name in pending.Where(evidence.Current.Jobs.ContainsKey).ToList())
                 {
@@ -889,22 +941,26 @@ static class MergeRuleCommand
         body.TryGetProperty("workflow_runs", out var runs) && runs.ValueKind == JsonValueKind.Array && runs.GetArrayLength() > 0
         && runs.EnumerateArray().All(r => r.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String && status.GetString() == "completed");
 
-    // One run's job list, read on a thread of its own: the read blocks on a gh process, and on a busy or small pool it would queue behind other
-    // work and the reads would not overlap after all. A COMPLETED run's task is shared by every walk of the evaluation (#4604), started once; a run
+    // A job-list read has a thread of its own: it blocks on a gh process, and on a busy or small pool it would queue behind other work and the
+    // reads would not overlap after all.
+    static JobsRead OnOwnThread(Func<(List<JsonElement> Jobs, bool Unreadable)> read) =>
+        Task.Factory.StartNew(read, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+    // One run's job list. A COMPLETED run's task is shared by every walk of the evaluation (#4604), started once; a run
     // still going is read afresh each time (its jobs change), and so is one whose last read failed or found it unreadable.
     static JobsRead RunJobsTask(Session session, JsonElement run)
     {
-        JobsRead Start() => Task.Factory.StartNew(() => ReadRunJobs(session, run), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        JobsRead Start() => session.StartRead(() => ReadRunJobs(session, run));
         if (!run.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String || status.GetString() != "completed") { return Start(); }
         var id = run.GetProperty("id").GetInt64();
-        var kept = session.RunJobs.GetOrAdd(id, _ => new Lazy<JobsRead>(Start));
-        var task = kept.Value;
-        if (task.IsCompleted && (!task.IsCompletedSuccessfully || task.Result.Unreadable))
+        // Only a read that was here before this call is judged. One started now is this walk's own, however fast it ends: judging it too read
+        // a run again whenever the read finished first, so a run unreadable on both reads could answer a third and not be skipped (#4704).
+        if (session.RunJobs.TryGetValue(id, out var earlier) && earlier.IsValueCreated && earlier.Value is { IsCompleted: true } done
+            && (!done.IsCompletedSuccessfully || done.Result.Unreadable))
         {
-            session.RunJobs.TryRemove(new KeyValuePair<long, Lazy<JobsRead>>(id, kept));
-            return session.RunJobs.GetOrAdd(id, _ => new Lazy<JobsRead>(Start)).Value;
+            session.RunJobs.TryRemove(new KeyValuePair<long, Lazy<JobsRead>>(id, earlier));
         }
-        return task;
+        return session.RunJobs.GetOrAdd(id, _ => new Lazy<JobsRead>(Start)).Value;
     }
 
     // The runs read ahead (CompletedMainCore) are all finished when this ends, whether the walk reached

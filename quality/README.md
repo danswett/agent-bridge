@@ -286,8 +286,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    shared group kept one running and one waiting run, and a newer push cancelled the one waiting:
    3 of 10 main runs on Nov 22). A re-run (attempt 2 on) gets its own run-id group, like a run by hand,
    so it runs beside the first attempt and can't take its place (#938's review). GitHub promises no
-   order between push runs: the merge rule inspects cancelled runs' job steps (item 9), passes
-   over unfinished product evidence, and judges the newest usable named-job result.
+   order between push runs: the merge rule inspects cancelled runs' job steps, passes over a run
+   still going that isn't product evidence, holds main on a finished run that failed or lacks
+   required work, and otherwise judges the newest product evidence (item 9).
    So a main run's change is everything since its base. For it the plan
    reads `ci.yml`'s passed push runs on `main` (the newest 100, through the
    `actions: read` token), takes the newest covered one (below) that is an ancestor of this one, fetches
@@ -595,7 +596,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed
-     product evidence in `ci.yml` passed the named jobs at their own latest attempts, unless the pull request has the
+     product evidence in `ci.yml` passed the named jobs at their own latest attempts and no newer finished run holds it
+     (below), unless the pull request has the
      `fixes-main` label; not a draft; no `hold` or `do-not-merge`
      label; an independent-review receipt on the head (see the standing rule below; a Copilot review is optional and an errored one is ignored, #706); CodeQL's latest run on the head green and
      code scanning's `CodeQL` check not failed; every other check run and status on the head
@@ -633,10 +635,20 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      if it is older than `main_green.reliance_record_from` (unset: always); from that time on a missing record holds main red, naming the
      run whose plan job to rerun, since the annotation may not have landed. A record that is not in the shape, a second record on one run, an
      unreadable one, or a run with no `plan` job is an error, as unreadable jobs are.
-     A candidate needs a successful completed plan and completed product instances;
-     queued or in-progress named jobs pass the run over. A failed plan or a
-     classification-skipped product family also passes it over. A newer main head still running
-     does not block; the pull request's own running checks still do. The single
+     A run is product evidence when its plan succeeded and its product instances finished and were not all left out by the plan, with no
+     named job still queued or in progress. A run still in progress that isn't product evidence is passed over: a newer main head still
+     running does not block; the pull request's own running checks still do. **A finished run that isn't product evidence is passed over
+     only when it holds nothing** (#4104): its plan succeeded and every required job succeeded, was skipped by the plan, or failed
+     infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
+     required job, holds main red and names it (a run with no plan job, or a successful plan and no product job, is an `error` instead,
+     which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
+     `product`, `ha-integration`, `light` and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
+     whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
+     until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
+     re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`
+     included) succeed, or when a newer run with product evidence is judged instead. Passing a run over never makes it green: an older
+     run with product evidence still has to be. A newer passed-over run that
+     should have a plan-base record and has none clears nothing and holds main, naming it. The single
      `main_green.jobs` list pins exact display names for ha-integration,
      light and app (`spikes`, `spikes-linux`, `pwa-ui` and `pwa-e2e` left it with S2 pieces 4, 5b and 5c: they are the FULL lane's), including every static shard and runtime. Product is a
      dynamic family: at least one entry must exist and every present instance must pass; runners
@@ -673,7 +685,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      [S2](https://github.com/danswett/agent-bridge/pull/3079) is not on main: flag `rerun needed
      (once)` rather than dispatching another rerun path. Once the rerun is used it adds
      `INFRA-PERSISTENT <job>` instead (listed first), and the F5 guardian or Quality opens the
-     issue. A test/build failure in any attempt holds until a later attempt of that job
+     issue. Alerts come from the run that decides or holds: a run that is passed over adds none, and the log doesn't list its jobs.
+     In a run that is judged, a test/build failure in any attempt holds until a later attempt of that job
      succeeds, even if a later attempt or newer run of that job is only infra-only or a skipped
      retry: older runs are read back to its last real result, and a success there (or earlier in the
      same run) stops the lookup. The arm64 waiver applies to that result as to the latest one.
@@ -899,7 +912,7 @@ unlisted class lands there and is never dropped. Small projects are listed whole
 `agent-bridge-quality shard-filter --plan FILE --project P --shard I` prints `none`, `all` or the filter, and `--check` reads the plan alone. **An empty shard prints
 `none` and is skipped, never run:** `dotnet test` reads an empty `--filter` as no filter at all, so it would run every test. **What the plan must keep true, refused
 when it is read:** no class in two lists, no two classes in different shards whose terms match each other's tests, case aside (they would run twice), no class name the
-filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download the `coverage-windows-latest` artifact), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. First plan, from run 45303208572: 2,836 s of serial Windows test time becomes 707, 707, 709 and 713 s per shard. Refresh is a later piece, as are the shard legs and `quality-gate` failing on a missing or skipped shard.
+filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download the `coverage-windows-latest` artifact), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. First plan, from run 45303208572: 2,836 s of serial Windows test time becomes 707, 707, 709 and 713 s per shard. **`shard-filter --of M` fails unless M is the plan's shard count**, so a CI matrix built with fewer jobs than the plan has shards fails instead of silently skipping the remainder, when it passes `--of` (it is optional: without it nothing checks). **The verify-only gate (R8c ruling, Nov 23).** `agent-bridge-quality shard-verify` runs after the build, in `product`'s Linux leg (unprivileged: no secrets, no write token; never a `workflow_run` job; `--max-seconds`, default 120, and the step's own timeout). For each built test assembly it reads the test methods from metadata alone (`System.Reflection.MetadataLoadContext`: no type is loaded, no static initializer or test code runs; references resolve from the assembly's folder, then the .NET and ASP.NET Core shared frameworks, one file per name). A test method is a method, public or not, instance or static, of a concrete or static class, declared there or inherited from a base (an inherited one is counted under the inheriting class, as xunit reports it; a base's private method is not counted), carrying an attribute that derives from `Xunit.FactAttribute`: Fact, Theory and any custom subclass, found by base chain, not by name. The name is VSTest's `FullyQualifiedName`: the type's full name with nested types joined by `+` (`Ns.Outer+Inner.Method`), then the method name, with no generic arity and no theory arguments; the match is VSTest's `~`, a case-insensitive contains. A test compares this matcher with a real `dotnet test --list-tests --filter` over look-alike fixtures (a term inside another class's name, a different case, nested, generic and inherited methods, static and private ones, a static class, a custom Fact, an abstract class). Each method must run in exactly one shard; a new unlisted look-alike that holds terms of two shards, or any method no shard runs, fails the pull request that adds it, naming the method. It fails closed: an unreadable plan, a missing or unloadable assembly, an assembly with no tests, a plan project whose assembly was not given, no assemblies at all, or the time box running out. Refresh is a later piece, as are the shard legs and `quality-gate` failing on a missing or skipped shard.
 
 **What gates main: two lanes (decided, owner, Nov 23, S2, #4104; built in the pieces below, each marking itself done here).** `ci.yml` is to become the **FAST lane**, the only
 one the merge rule, main-red and the ruleset read (through `quality-gate`): `plan`, `product` (the build and the affected tests, on Windows and on
@@ -1011,6 +1024,17 @@ start within about a minute; a queue that grows is the signal to add runners or 
   (those machines also run fleet sessions: a runner uses its own account with none of theirs, and a job that needs a secret gets
   it from the workflow, as now). Tests that bind a fixed port, a named pipe or a machine-wide mutex name must take a
   per-job name: a clash there is a bug this move exposes, not one to retry.
+* **An ab-ci product test step takes a share of its machine, not all of it** (#4104). Several runners share one machine's
+  cores. On a self-hosted runner only, `Invoke-ProductTestRetry` (`quality/product-test-retry.ps1`) sets
+  `DOTNET_PROCESSOR_COUNT` and `dotnet test -m` to one number N, on the first attempt and the retry: at most N test
+  projects run side by side, and each .NET process they start sees N processors, so xunit's default thread count
+  follows. It is not a CPU quota: up to N projects of N threads each.
+  N is read from the machine: its physical cores divided by its runners, rounded down, never under 3 or over 4. The
+  runners are the numbered folders beside the job's own that hold `.ab-ci-ready` (the fleet's runner installer writes
+  it once a runner is verified). When the cores or the runners can't be read, N is 3. The floor is 3 because at 2 the
+  whole solution's test step comes too close to its 20 minute limit. Nothing has to be set on a machine;
+  `AB_TEST_THREADS` (1 to 999) overrides N, and any other value fails the step. Hosted runs are unchanged, and no other
+  step of the job is capped by this.
 * **NuGet on an ab-ci leg goes through the runner's mirror, and only nuget.org's signed bytes.** The ab-ci machines
   can't reach nuget.org. Each runner's `.env` names `AGENT_BRIDGE_NUGET_SOURCE=https://packagefeedproxy.microsoft.io/nuget/v3/index.json`
   (set, with the PATH the jobs need, by the owner's `setup/fix-abci-env.ps1`, #4104). On a self-hosted leg only,
@@ -1021,8 +1045,9 @@ start within about a minute; a queue that grows is the signal to add runners or 
   - every package required to carry nuget.org's repository signature (its current and two earlier certificates).
 
   A missing or other mirror, a mirror that is down, or a package nuget.org didn't sign fails the leg; nothing falls
-  back to another source. A hosted leg restores from nuget.org as before. Only product runs on ab-ci: `app` (vpk,
-  publish) has no mirror config and would fail at restore if routed there. A self-hosted leg's NuGet cache key carries
+  back to another source. A hosted leg restores from nuget.org as before. Only product runs on ab-ci today. `app` is readied for it: it has the same
+  per-job state and mirror steps (publish and pack restore through the mirror, vpk is installed with `--tool-path` under `RUNNER_TEMP`, never `-g`, and its
+  last step stops its build servers), but its `runs-on` is unchanged, since its x64 self-test needs a desktop. A self-hosted leg's NuGet cache key carries
   an `ab-ci-` part, so it never shares packages with the hosted Windows leg.
 
 **Warm caches (proposed).** Nothing persists on an `ab-ci` runner between jobs: each job uses its own NuGet packages folder
@@ -1197,6 +1222,24 @@ To roll back, revoke the App's key or suspend it in GitHub settings; nothing els
     acknowledgement, and terminal UI state. The last phase distinguishes pipe progress from
     UI settlement; it does not extend the wait or replace delivered/byte assertions.
     UI settlement uses the view model's status/tone, independently of the delivery state.
+- **Publishable test results** (`quality/stage-test-results.ps1`, for self-hosted runners;
+  `ci.yml` does not run it yet). This repository's artifacts are public, so the script copies
+  no file or element: it writes new `results-<n>.trx` files (a retry's under
+  `retry-results/`) from an allow-list.
+  - **Written:** each test's class and method without arguments, the assembly's file name,
+    outcome, duration, start and end times in UTC, new test ids, the run's start and finish,
+    outcome and counts, and fixed words for a watchdog kill (with its time limit) or an
+    aborted run or crashed test host.
+  - **Stripped:** everything else, including computer and user names, file and folder paths,
+    arguments, output, error messages, stack traces, attachments and other run messages.
+    Coverage reports are not part of it.
+  - **Fails closed:** an empty, unreadable or linked file, one that is not a TRX, or one whose
+    kept value is not in the expected form or holds, as a word of its own, this machine's,
+    runner's or user's name (the accounts `runner`, `runneradmin`, `root` and `system` aside)
+    or a numbered VM's, is not published. The step names it by number and reason, and a
+    `not-published-<n>.trx` holding nothing takes its place, so a reader does not count that
+    host as measured. With nothing to publish, the script exits 1 and leaves no output folder.
+  - What `shard-plan` reads (assembly, class and duration) is among the written fields.
 - **Flakes:** a test that passes and fails on the same code is flaky. It's reported, never
   silently retried to green. The one exception is the pwa-ui WebKit shards (in the FULL lane, `full.yml`), which retry a failed
   test once (Chromium none): a pass on retry is listed on the run's summary and as a
