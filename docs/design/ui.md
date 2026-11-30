@@ -3792,8 +3792,10 @@ they are un-parked.
   machine the list shows, and opens the one chosen as a notification does. It finds a session by its
   **id** too (owner request 09:33 PT Nov 24): the full GUID, or any prefix of 4 or more hex
   characters (`0287fdf0`, `0287-fdf0`), in any case, with or without dashes. An id match shows the
-  session even when no word of its title matches; fewer than 4 hex characters match names only. The
-  phone app's sessions-list search does the same (`pwa/js/session-id-search.js`).
+  session even when no word of its title matches, and lists it first, so newer title matches never
+  push it past the box's cap; fewer than 4 hex characters match names only. The phone app's
+  sessions-list search matches ids by the same rule (`pwa/js/session-id-search.js`), in the list's
+  own order.
 - **Navigation:** a compact `NavigationView` rail (Sessions, Fleet, Launch, Usage;
   Settings at the foot) with a selection pill. Settings opens its one page (§6.9). **Not built
   yet (#384 slice 5):** Settings' own pane of sections beside the rail, which first-run
