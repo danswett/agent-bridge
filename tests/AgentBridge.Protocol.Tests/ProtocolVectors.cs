@@ -918,7 +918,8 @@ public static class ProtocolVectors
 
         f.Record<TrustQuestion>(Host)
             .Valid("full", Trust)
-            .Valid("answered-at-the-machine", new TrustQuestion { Id = "trust-2", Agent = "copilot", Kind = AgentKind.Copilot, Label = "Copilot CLI", Folder = "/home/dev/x", AskedAt = T0, Answerable = false, AtMachine = "launch.trust is off on this machine" });
+            .Valid("answered-at-the-machine", new TrustQuestion { Id = "trust-2", Agent = "copilot", Kind = AgentKind.Copilot, Label = "Copilot CLI", Folder = "/home/dev/x", AskedAt = T0, Answerable = false, AtMachine = "launch.trust is off on this machine" })
+            .Valid("waiting-after-following", new TrustQuestion { Id = "trust-3", Agent = "claude", Kind = AgentKind.Claude, Label = "Claude", Folder = "/home/dev/x", AskedAt = T0, Answerable = false, AtMachine = "Waiting at a question: answer at the machine dev.", WasAskingAt = T0 });
         f.Record<TrustAnswerRequest>(Client)
             .Valid("trust", new TrustAnswerRequest { Question = "trust-1", Choice = TrustProtocol.Trust, Command = Signed })
             .Valid("quit", new TrustAnswerRequest { Question = "trust-1", Choice = TrustProtocol.Quit, Command = Signed });
@@ -1208,6 +1209,8 @@ public static class ProtocolVectors
         f.Record<AgentHelloResult>(Host)
             .Valid("a-reader", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead))
             .Valid("with-expiry", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead, T0));
+        f.Record<AgentRenewResult>(Host)
+            .Valid("renewed", new AgentRenewResult("agent:machine1/session-1", AgentProtocol.ScopeRead, T0, true));
         f.Record<AgentAdoptRequest>(Client)
             .Valid("read-by-default", new AgentAdoptRequest { Session = "session-1" })
             .Valid("read-and-reply", new AgentAdoptRequest { Session = "session-1", Scope = AgentProtocol.ScopeReadReply });

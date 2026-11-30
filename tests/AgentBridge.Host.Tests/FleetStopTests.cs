@@ -44,7 +44,7 @@ public sealed class FleetStopTests : IDisposable
         source.Binding = _ => new(700, started);
         f.Processes.Run(AgentKind.Copilot, 700, startedAt: started);
         credentials = new(Folder, Device);
-        var token = credentials.Mint(Guid.NewGuid().ToString(), "person-launch", 100, started, AgentProtocol.ScopeReadReplyLaunch);
+        var token = credentials.Mint(Guid.NewGuid().ToString(), "person-launch", 100, started, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
         caller = credentials.Check(token, new([new PeerProcess(100, started, "agent.exe")], true)).Accepted!;
         control = new(); injector = new(control);
         stops = new(new DeliveryGate(), source, f.Processes, new Probe(), injector, control,

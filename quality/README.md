@@ -86,7 +86,7 @@ Each ring runs everything in the rings below it, plus its own suites. The rule i
 |---|---|---|---|---|---|
 | **0 Inner loop** | On demand, and as a pre-push hook | < 60 s typical | The suites a change reaches (§4), unit and component only, on this machine's OS; secret scan of staged files; design check if `design/` changed | Developer machine or agent session | Nothing; it's advice |
 | **1 PR gate** | Every push to a PR that isn't a draft, and marking one ready for review | < 15 min wall | Selected suites on every OS they declare, plus the sentinels (`protocol`, CodeQL, dependency review). Shipped-binary checks (AOT, container, package) when reached. axe for PWA changes. Diff coverage | GitHub-hosted runners | Merge (one required check: `quality-gate`) |
-| **2 Main** | A merge to `main` that changes what decides selection, or whose last passed commit can't be found, before publish; any other merge to `main` runs ring 1 for everything since that commit (§4.7) | < 30 min | **Everything** hosted, on every platform: upgrade by delta, WinUI and Apple UI tests, a11y scans, benchmarks recorded, SBOM and attestation, container scan, relay staging smoke | Hosted runners and staging | Publishing to the `dev` channel |
+| **2 Main** | A merge to `main` that changes what decides selection, or whose base can't be proven, before publish; any other merge to `main` runs ring 1 for everything since that base (§4.7) | < 30 min | **Everything** hosted, on every platform: upgrade by delta, WinUI and Apple UI tests, a11y scans, benchmarks recorded, SBOM and attestation, container scan, relay staging smoke | Hosted runners and staging | Publishing to the `dev` channel |
 | **3 Nightly / candidate** | Nightly on `main`'s head, and on demand for a candidate | < 3 h | Lab VMs: install the dev build on clean Windows x64 and Arm64, Linux and macOS. End to end with simulated agents, then real agents. Agent drift. Perf on quiet machines against baselines. Relay load and DAST on staging. Fuzzing | Lab (§6), staging | Promotion to `beta` |
 | **4 Release** | Before promotion to `stable`, or relay production | Hours to days | Migrate and roll back from the S0 snapshot. Shadow soak gate. Relay production smoke. iPhone PWA and screen-reader checklists. A release-readiness report | Lab, real devices, the owner | Promotion to `stable`; relay production approval |
 
@@ -96,6 +96,7 @@ progress pushes often. So a push to a draft PR runs, in CI:
 - ring 0's selected suites on Linux only, with ring 0's in-process test filter (no `Process`,
   `Network` or `HomeAssistantIntegration` tests);
 - the catalog check (the plan job);
+- the silent-revert guard (#4465), a warning-only step of that job;
 - actionlint (Workflow lint) when a workflow changes.
 
 There's nothing on Windows, no browsers, no CodeQL and no dependency review, and the
@@ -289,15 +290,16 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    order between push runs: the merge rule inspects cancelled runs' job steps, passes over a run
    still going that isn't product evidence, holds main on a finished run that failed or lacks
    required work, and otherwise judges the newest product evidence (item 9).
-   So a main run's change is everything since the last commit main's CI
-   passed on: the plan reads `ci.yml`'s passed push runs on `main` (the newest 100, through the
-   `actions: read` token), takes the newest whose commit is an ancestor of this one, fetches
+   So a main run's change is everything since its base. For it the plan
+   reads `ci.yml`'s passed push runs on `main` (the newest 100, through the
+   `actions: read` token), takes the newest covered one (below) that is an ancestor of this one, fetches
    the whole history and diffs from there, so the changes of commits whose own run was replaced,
    or went red, are tested with this one. A base older than needed only tests more; none found,
    or the runs unreadable, runs the whole ring, never "no change". A docs-only push to `main`
    runs what docs select (`light`'s link check, say), not the app or the product's builds.
    Main also reads the highest-version **published** release (never drafts or orphaned tags).
-   Its base is the common ancestor of that release's commit and the passed CI commit.
+   Its base is the common ancestor of that release's commit and that passed commit, with one exception: while the first parent's
+   own run is still going and the release is that parent, the base is the parent, and the run records that it relied on it (below).
    Thus green CI that skipped publishing cannot erase unpaid app changes: the next main
    head builds, tests and publishes them through the existing serialized, ordered publish path.
    Missing, unreadable or non-ancestor release evidence runs the whole ring with packaging.
@@ -310,15 +312,22 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
 
    **A main run records what it relied on (#2454).** Its plan job emits the notice annotation
    `plan-base: base=<sha> relied-parent=<sha|none>`: the commit the run diffed from, and the in-flight
-   parent run it counted on to test only its own change. Today only `build/select-release-commit.ps1` reads it; the
-   merge rule, main_green and the train selector will read it, so a run counts green only if what it relied on is green
-   too. Today every run records `relied-parent=none`: a run with a proven base diffs from a passed base, and a run
-   with no proven base (the whole ring runs) records the first parent it diffed from without vouching for it. The record
-   comes first, the judges next, and the first-parent shortcut that makes a run rely on its parent last, so nothing
-   changes until the judges honour it.
+   parent run it counted on to test only its own change. The merge rule's main_green, the planner and the release train's
+   selector (`build/select-release-commit.ps1`) read it, so a run counts green only if what it relied on is green
+   too. A run with no proven base (the whole ring runs) records the first parent it diffed from without vouching for it.
+   **The first-parent shortcut.** On main the base is the first parent, recorded as `relied-parent`, only when all three hold: that
+   parent's own run is still going (queued, in progress or waiting, for under 2 hours), the latest published release is that parent,
+   and a passed base is proven. A main commit's run is never cancelled by a later push, so it will test the parent's change, and this
+   run tests only its own diff. Otherwise the base is the common ancestor of the passed commit and the release (the whole ring if
+   either is unknown) and the run relies on nothing (`relied-parent=none`): a parent that failed, was cancelled, ran past 2 hours (a
+   zombie) or whose runs can't be read is not relied on, so its change carries forward. **Release debt is unchanged**, so the shortcut
+   only pays once releases keep up (or the release debt is narrowed to the app jobs, a separate decision). The record came first,
+   the judges next, and this shortcut last: it is armed only after the guard has a green run on main.
    The planner honours it too: a passed run is a base for the next run's diff only if every parent it relied on, back to a run that
    relied on none, passed as well (a parent that failed or was cancelled never tested its change, so that change stays in the next diff);
-   an unreadable record is not proved, so an older base tests more, never less.
+   an unreadable record is not proved, so an older base tests more, never less. Nor is a missing one (no record, or no `plan` job) on a
+   run created at or after `main_green.reliance_record_from`, the moment the merge rule uses; the planner carries it, and a test holds
+   the two together.
 
    **Packaging needs an app reason over a known range (#1910).** Pull requests and main pushes
    with a proven base pass
@@ -333,8 +342,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    even when main needs the whole ring.
 
    **What decides selection doesn't select for itself (#487).** Before the selector is built,
-   the plan job compares the change (`HEAD^1..HEAD` on a pull request; on `main`, since its last
-   passed commit) with a fixed list in ci.yml: `.github/`, `quality/`,
+   the plan job compares the change (`HEAD^1..HEAD` on a pull request; on `main`, since its
+   base) with a fixed list in ci.yml: `.github/`, `quality/`,
    `tools/AgentBridge.Quality/`, `tests/AgentBridge.Quality.Tests/`, `build/`, and any
    `Directory.*.props` or `.targets`, `*.sln`/`*.slnx`, `global.json` or `nuget.config`. A ready
    pull request or a push to `main` that touches one runs the whole ring: its `whole-ring` output, written by a step
@@ -624,12 +633,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      change (it relies on nothing, or on a green run) clears it. A parent that main's recent runs do not hold is red too, and so is a chain
      of more than 20 parents. A parent still running within 2 hours is no verdict yet: a run that is green by its own jobs is passed over for
      an older one, like a run still going, but a run that is red by its own jobs holds main red. A run with no record relied on nothing only
-     if it is older than `main_green.reliance_record_from` (unset: always); from that time on a missing record is an error, since the
-     annotation may not have landed. A record that is not in the shape, a second record on one run, or an unreadable one is an error, as
-     unreadable jobs are. **The record is read from the attempt that ran plan (#4780).** A failed-jobs-only re-run lists a copy of the plan
+     if it is older than `main_green.reliance_record_from` (unset: always); from that time on a missing record holds main red, naming the
+     run whose plan job to rerun, since the annotation may not have landed. A record that is not in the shape, a second record on one run, an
+     unreadable one, or a run with no `plan` job is an error, as unreadable jobs are.
+     **The record is read from the attempt that ran plan (#4780).** A failed-jobs-only re-run lists a copy of the plan
      job it didn't run again, with a new id and attempt, the same start, end and runner, and no annotations, so the judge reads the earliest
      attempt's plan job with all three the same. A plan that ran again is read for its own record. A plan job missing any of the three is
-     read only as itself, and a run whose record can't be traced this way is an error from the cutoff on.
+     read only as itself, and from the cutoff on a run whose record can't be traced this way is held as one with no record is.
      A run is product evidence when its plan succeeded and its product instances finished and were not all left out by the plan, with no
      named job still queued or in progress. A run still in progress that isn't product evidence is passed over: a newer main head still
      running does not block; the pull request's own running checks still do. **A finished run that isn't product evidence is passed over
@@ -642,7 +652,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
      re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`
      included) succeed, or when a newer run with product evidence is judged instead. Passing a run over never makes it green: an older
-     run with product evidence still has to be. The single
+     run with product evidence still has to be. A newer passed-over run that
+     should have a plan-base record and has none clears nothing and holds main, naming it. The single
      `main_green.jobs` list pins exact display names for ha-integration,
      light and app (`spikes`, `spikes-linux`, `pwa-ui` and `pwa-e2e` left it with S2 pieces 4, 5b and 5c: they are the FULL lane's), including every static shard and runtime. Product is a
      dynamic family: at least one entry must exist and every present instance must pass; runners
@@ -1193,6 +1204,15 @@ each reader posts its own receipt comment (naming its model family) and sets its
 per-command route. Quality spot-checks them and alone gates, arms and merges.
 To roll back, revoke the App's key or suspend it in GitHub settings; nothing else depends on it.
 
+### The silent-revert guard (#4465)
+
+PR #3968's merge of main silently reverted #4126, its code and its four tests together, and CI stayed green because the tests went with the code. `agent-bridge-quality silent-revert --base REF
+[--head REF] [--pr N]` asks, for every line a change deletes against its base, which MERGED pull request last changed it: `git blame` at the base, the pull request from the trailing `(#N)` of the squash
+subject, the change's own number left out. It names the deleted test methods (a public or internal method, static or not, on the line right after a deleted `[Fact]` or `[Theory]` line, in a test file, and not still declared as a method of that name in a test file of the head (a mention in a doc or a comment does not count, except a declaration-shaped line in a `.md` file under `tests/`; a same-named method in another test class does count); a `[Theory]` with `[InlineData]` lines between its attribute and its method is not named, and a moved or re-indented test is not named; **a method whose `[Fact]` or `[Theory]` line the diff keeps (renamed in place, or replaced under its kept attribute) is NOT named either: this guard does not meet that part of #4465; follow-up: find the attribute in the old file at the merge base**) and prints a job summary and a
+`::warning` annotation per pull request: "this PR removes lines from #4126". **It only warns, and exits 0 once its arguments parse (an unknown option or a missing value exits 2)** (anything it cannot do, a binary or quoted-path change it cannot read, a failing git call or an unwritable `--summary`, is a note saying what was not checked, never "no lines removed"): the point is that a reader looks. The builder's own rule stays (after a merge of main, run
+`git diff main...HEAD --stat` and confirm it removes nothing that is not yours); this is the automatic backstop. It is **bounded** (#4490): the step fetches only the base's last 1000 commits, a line older than that
+is reported as not checked (never blamed on the shallow boundary), and a 90 s time box (read before each blame call of at most 500 lines; a git call itself has no timeout; the deleted tests are then named with one more git call, skipped with a note if the box is spent) and a 20,000-line budget stop it and say what it left (the clock is read only between blame calls and before the grep, so the only hard bound is the 5-minute step timeout, and a killed step prints no note). A local `blame.showRoot`, `diff.noprefix`, `diff.external` or `GIT_EXTERNAL_DIFF` cannot change what it reads (it passes `--no-root --no-ext-diff --no-textconv --inter-hunk-context=0` and fixed prefixes; `GIT_DIFF_OPTS` is not neutralised). On a pull request it runs as a step of `ci.yml`'s plan job (so on a draft too); through the catalog's command (`run.ps1`, Linux, ring 1) it compares only `HEAD^1` to `HEAD`, without `--pr`.
+
 ## 5. Coverage, timing, flakes and reports
 
 - **Coverage** (collected since #363, no gates yet): the `dotnet-coverage` tool (Cobertura,
@@ -1202,6 +1222,13 @@ To roll back, revoke the App's key or suspend it in GitHub settings; nothing els
   into the `coverage-<os>` artifacts and the job summary. The baseline at #363: 86.3% of lines
   and 76.5% of branches on Windows, 83.8% and 75.1% on Linux (which skips Windows-only tests),
   and 76.4% of lines in the PWA. HostLauncher has no tests.
+  - **A self-hosted runner uploads no coverage or self-test artifact.** This repository's
+    artifacts are public, and TRX, coverage and self-test files as the tools write them can
+    carry details of the machine they ran on. So `coverage-<os>`, `app-self-test-<runtime>` and
+    `app-installer-self-test-<runtime>` are uploaded only when `runner.environment` is
+    `github-hosted`; any other value uploads nothing. A self-hosted `product` leg still writes
+    its report to the job summary but keeps no TRX artifact, so `shard-plan` (§4) needs a
+    hosted run's.
   - **Gates:** no global percentage, which mostly rewards trivial tests. Instead:
     1. **Diff coverage**: changed lines are at least 80% covered in ring 1. It's advisory for
        the first month, then required.
@@ -1523,8 +1550,8 @@ Each phase is a few PRs, and each PR leaves CI green and useful on its own.
 
 **Phase 0: see what we have (week 1)**
 1. This folder: the plan and the catalog (this PR).
-2. Coverage and timing collected and uploaded on every run (no gates). A first
-   coverage-floor and duration baseline.
+2. Coverage and timing collected on every run and uploaded from GitHub-hosted runners (§5;
+   no gates). A first coverage-floor and duration baseline.
 3. CodeQL, dependency review, secret scanning with push protection, and gitleaks as an
    opt-in pre-commit hook.
 4. `Category` traits on the process-level tests in Host.Delivery and Hooks.
