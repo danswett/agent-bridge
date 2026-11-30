@@ -145,8 +145,8 @@ public static class McpTools
     }
 
     static string? Text(JsonObject row, string key) => row[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
-    internal static readonly System.Text.RegularExpressions.Regex DeviceId = new("^[0-9a-f]{32}$", System.Text.RegularExpressions.RegexOptions.Compiled);
-    internal static readonly System.Text.RegularExpressions.Regex NodeId = new("^agent_bridge_[0-9a-f]{16}$", System.Text.RegularExpressions.RegexOptions.Compiled);
+    internal static readonly System.Text.RegularExpressions.Regex DeviceId = new(@"^[0-9a-f]{32}\z", System.Text.RegularExpressions.RegexOptions.Compiled);
+    internal static readonly System.Text.RegularExpressions.Regex NodeId = new(@"^agent_bridge_[0-9a-f]{16}\z", System.Text.RegularExpressions.RegexOptions.Compiled);
 
     // A message to a session on another of the same person's machines, through this host's agent.send (docs/design/beta-messaging.md
     // section 4). The host signs it, opens the relay channel and says what came of it; the receiver refuses another account's host. The
