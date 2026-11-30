@@ -134,7 +134,7 @@ internal sealed class Fixture : IDisposable
 
     public string CodexTranscript(string id) => Path.Combine(CodexHome, "sessions", "2026", "10", "28", $"rollout-2026-10-28T04-00-00-{id}.jsonl");
 
-    public void CodexRegistration(string id, int pid, string? transcript, string status = "working", bool ended = false, DateTimeOffset? updated = null)
+    public void CodexRegistration(string id, int pid, string? transcript, string status = "working", bool ended = false, DateTimeOffset? updated = null, string cwd = "/work/codex")
     {
         Directory.CreateDirectory(CodexRegistrations);
         var json = new JsonObject
@@ -142,7 +142,7 @@ internal sealed class Fixture : IDisposable
             ["SessionId"] = id,
             ["ProcessId"] = pid,
             ["TranscriptPath"] = transcript ?? "",
-            ["WorkingDirectory"] = "/work/codex",
+            ["WorkingDirectory"] = cwd,
             ["Model"] = "gpt-fixture",
             ["Status"] = status,
             ["Activity"] = "",
@@ -227,10 +227,13 @@ internal sealed class FakeProcesses : IProcessInspector
     // listed too, as a launcher such as npx does.
     public void Launches(int pid) { lock (_gate) { _launchers.Add(pid); } }
 
-    public void Run(AgentKind agent, int pid, string? commandLine = null, DateTimeOffset? startedAt = null)
+    // image: the process's image name without its extension, which the host lists only when it is one of the
+    // agent's (the real inspector's own test): a process of any other image runs but is not listed.
+    public void Run(AgentKind agent, int pid, string? commandLine = null, DateTimeOffset? startedAt = null, string? image = null)
     {
         lock (_gate)
         {
+            if (image is not null && !SystemProcessInspector.IsCandidateImage(agent, agent.ToString().ToLowerInvariant(), image)) { return; }
             if (!_live.TryGetValue(agent, out var list)) { _live[agent] = list = []; }
             list.RemoveAll(p => p.Id == pid);
             list.Add(new AgentProcess(pid, startedAt ?? Fixture.T0.AddHours(-1), commandLine));
@@ -288,6 +291,11 @@ internal sealed class FakeProcesses : IProcessInspector
     // Who has each file open, by full path, and how often the OS was asked.
     public Dictionary<string, int[]> Holders { get; } = new(StringComparer.OrdinalIgnoreCase);
     public int HolderQueries { get; private set; }
+
+    // The parents above each process that is one of Codex's helper programs (codex-code-mode-host), nearest first.
+    public Dictionary<int, int[]> Helpers { get; } = [];
+
+    public IReadOnlyList<int> CodexHelperAncestors(int pid) => Helpers.TryGetValue(pid, out var parents) ? parents : [];
 
     public IReadOnlyList<int> FileHolders(string path)
     {
