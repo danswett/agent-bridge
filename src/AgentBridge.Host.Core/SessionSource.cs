@@ -68,6 +68,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // writing the file with no process after the launch has stopped being followed, so the binding
     // is kept for as long as that process (pid and start) runs. Only on the pass, under _pass.
     readonly Dictionary<string, (int Pid, DateTimeOffset? Started)> _pidlessBound = new(StringComparer.Ordinal);
+    // Why each launch still being followed has bound no registration, by launch and reason, so each is said once.
+    readonly HashSet<(int Pid, DateTimeOffset? Started, string Reason)> _launchUnbound = [];
 
     // The Codex launches this host is still following, which a Codex registration that names no
     // process may be the session of (#3644). Null where nothing launches (a read-only command).
@@ -82,6 +84,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // read there (for that pass only), and what was last written to it.
     bool _restored;
     List<DiscoveredSession>? _remembered;
+    // The shells an earlier run judged older than the stale limit, by session, as the state file says: handed to each session's
+    // tracker when it is first made, so a restart does not start their watch again (#4571).
+    Dictionary<string, List<KeyValuePair<string, DateTimeOffset>>>? _agedMemory;
     readonly HashSet<string> _omitted = new(StringComparer.Ordinal); // overflowed; saved with its guard, which holds even undated
     string? _saved;
     string? _saveProblem;
@@ -514,7 +519,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             Entry? entry;
             lock (_gate) { entry = replaced.Contains(discovered.Id) ? null : _entries.GetValueOrDefault(discovered.Id); }
-            var tracker = entry?.Tracker ?? new SessionTracker(discovered, _options, _time, _hostId);
+            var tracker = entry?.Tracker ?? NewTracker(discovered);
             // A restored session's boundary, before the transcript is read: what the interrupted run
             // left asking is set aside before the status and its times are worked out (#780).
             lock (_gate)
@@ -542,6 +547,27 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
         if (release) { SetHeld(held); }
         if (discover) { Save(); }
+    }
+
+    SessionTracker NewTracker(DiscoveredSession discovered)
+    {
+        var tracker = new SessionTracker(discovered, _options, _time, _hostId);
+        if (_agedMemory?.GetValueOrDefault(discovered.Id) is { } aged) { tracker.RestoreAgedShells(aged); }
+        return tracker;
+    }
+
+    // What the state file says an earlier run judged: capped and checked, since it is read back from disk. A list that is not
+    // one, or an entry that is not whole, is skipped.
+    static List<KeyValuePair<string, DateTimeOffset>> ReadAged(JsonElement list)
+    {
+        var aged = new List<KeyValuePair<string, DateTimeOffset>>();
+        foreach (var item in list.EnumerateArray())
+        {
+            if (aged.Count >= Parsing.BackgroundWork.KeepAged) { break; }
+            if (item.ValueKind != JsonValueKind.Object || Json.Str(item, "shell") is not { Length: > 0 and <= Parsing.BackgroundWork.MaxAgedId } shell || Json.Time(item, "mark") is not { } mark) { continue; }
+            aged.Add(new(shell, mark));
+        }
+        return aged;
     }
 
     static DiscoveryHeld WithUnread(DiscoveryHeld? held, List<AgentKind> unread, string? reason = null)
@@ -746,30 +772,60 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
 
         var launches = PendingCodexLaunches?.Invoke() ?? [];
+        _launchUnbound.RemoveWhere(k => !launches.Any(l => l.ProcessId == k.Pid && l.StartedAt == k.Started));
         var fits = new List<(Registration R, PendingCodexLaunch L, AgentProcess P)>();
         foreach (var l in launches)
         {
-            if (l.StartedAt is not { } launchStart || string.IsNullOrWhiteSpace(l.Folder)
-                || !running.TryGetValue(l.ProcessId, out var process) || process.StartedAt is not { } processStart
-                || (processStart - launchStart).Duration() > TimeSpan.FromSeconds(2)
-                || accounted.Contains(process.Id) || taken.Contains(process.Id)
-                || (!string.IsNullOrEmpty(process.CommandLine) && !CodexLockDiscovery.IsTerminal(process.CommandLine))) { continue; }
+            if (UnboundLaunch(l, running, accounted, taken) is { } why) { Unbound(l, why); continue; }
+            var process = running[l.ProcessId];
+            var launchStart = l.StartedAt!.Value;
+            // The reason of the registration that came closest to fitting: each check below is a step further.
+            string? closest = null;
+            var fitted = false;
             foreach (var r in unbound)
             {
-                if (Written(r) is not { } at || at < launchStart - TimeSpan.FromSeconds(1) || !SameFolder(l.Folder, r.WorkingDirectory)) { continue; }
+                if (Written(r) is not { } at || at < launchStart - TimeSpan.FromSeconds(1)) { closest ??= $"registration {r.SessionId} was not written after the launch started"; continue; }
+                if (!SameFolder(l.Folder, r.WorkingDirectory)) { closest = $"registration {r.SessionId} is for folder '{r.WorkingDirectory}', not '{l.Folder}'"; continue; }
                 // Nothing authenticates the registration, so the launch's process must be the only Codex that could have written it.
-                if (observed.Processes.Any(o => o.Id != process.Id && CouldHaveWritten(observed, accounted, o, at))) { continue; }
+                if (observed.Processes.FirstOrDefault(o => o.Id != process.Id && ExcludedWriter(observed, accounted, o, at) is null) is { } rival)
+                {
+                    closest = $"codex process {rival.Id} could also have written registration {r.SessionId}";
+                    continue;
+                }
                 fits.Add((r, l, process));
+                fitted = true;
             }
+            if (!fitted && closest is not null) { Unbound(l, closest); }
         }
         foreach (var (r, l, process) in fits)
         {
-            if (fits.Count(x => x.R.SessionId == r.SessionId) != 1 || fits.Count(x => x.L.ProcessId == l.ProcessId) != 1) { continue; }
+            if (fits.Count(x => x.R.SessionId == r.SessionId) != 1 || fits.Count(x => x.L.ProcessId == l.ProcessId) != 1)
+            {
+                Unbound(l, $"registration {r.SessionId} fits more than one launch, or the launch more than one registration");
+                continue;
+            }
             _pidlessBound[r.SessionId] = (process.Id, process.StartedAt);
             Log($"codex registration {r.SessionId} names no process: bound to codex process {process.Id}, which this host launched in {l.Folder}");
             Bind(r, process);
         }
         return bound;
+    }
+
+    // Why a launch cannot be bound whatever registration is waiting: the first of what it needs that it lacks.
+    static string? UnboundLaunch(PendingCodexLaunch l, Dictionary<int, AgentProcess> running, HashSet<int> accounted, HashSet<int> taken)
+    {
+        if (l.StartedAt is not { } launchStart || string.IsNullOrWhiteSpace(l.Folder)) { return "the launch records no start time or folder"; }
+        if (!running.TryGetValue(l.ProcessId, out var process)) { return "it is not among the running codex processes (exited, or its image is not one the host lists)"; }
+        if (process.StartedAt is not { } processStart) { return "its process start time cannot be read"; }
+        if ((processStart - launchStart).Duration() > TimeSpan.FromSeconds(2)) { return $"the process started {(processStart - launchStart).TotalSeconds:0.#} s from the launch, over the 2 s allowed (another process has its pid)"; }
+        if (accounted.Contains(process.Id) || taken.Contains(process.Id)) { return "another session already accounts for its process"; }
+        if (!string.IsNullOrEmpty(process.CommandLine) && !CodexLockDiscovery.IsTerminal(process.CommandLine)) { return "its command line is not an interactive terminal's"; }
+        return null;
+    }
+
+    void Unbound(PendingCodexLaunch l, string why)
+    {
+        if (_launchUnbound.Add((l.ProcessId, l.StartedAt, why))) { Log($"codex launch {l.ProcessId} in {l.Folder} is not bound to a registration: {why}"); }
     }
 
     // The same folder as a launch was asked for and Codex's hook recorded: Windows paths differ in
@@ -818,7 +874,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             // Unlisted, the processes' own hold says so.
             if (!observed.Listed || written is not { } at || now - at < Unaccounted.Grace) { holds.Add(Reason); continue; }
             var waited = now - at;
-            var writer = observed.Processes.Where(p => CouldHaveWritten(observed, accounted, p, at))
+            var writer = observed.Processes.Where(p => ExcludedWriter(observed, accounted, p, at) is null)
                 .OrderBy(p => p.Id).FirstOrDefault();
             if (writer is not null && waited < PidlessWriterLimit)
             {
@@ -832,7 +888,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (_pidlessExcused.Add((r.Path, written)))
             {
                 Log(writer is null
-                    ? $"carrying on without codex registration {r.SessionId}: it names no process, was written {(int)waited.TotalMinutes} min ago, and no running codex could have written it"
+                    ? $"carrying on without codex registration {r.SessionId}: it names no process, was written {(int)waited.TotalMinutes} min ago, and no running codex could have written it ({Excluded(observed, accounted, at)})"
                     : $"carrying on without codex registration {r.SessionId}: it names no process, and codex process {writer.Id}, which could have written it, has held it the most it may, {(int)PidlessWriterLimit.TotalMinutes} min");
             }
         }
@@ -840,12 +896,23 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         _pidlessHeldSaid.RemoveWhere(k => !current.Contains((k.Path, k.Written)));
     }
 
-    // A Codex nothing accounts for that could have written a registration naming no process: no launcher of one, interactive by its
-    // subcommand or its command line unread, and started no later than a second after the write.
-    static bool CouldHaveWritten(AgentProcessObservation observed, HashSet<int> accounted, AgentProcess p, DateTimeOffset at) =>
-        !accounted.Contains(p.Id) && !observed.Launchers.Contains(p.Id)
-        && (string.IsNullOrEmpty(p.CommandLine) || CodexLockDiscovery.IsInteractive(p.CommandLine))
-        && (p.StartedAt is not { } started || started <= at + TimeSpan.FromSeconds(1));
+    // Why a Codex could not have written a registration naming no process, or null when it could: something accounts for it, it is
+    // the launcher of an interactive Codex below it, it started over a second after the write, or it is no terminal (interactive by
+    // its subcommand, or its command line unread).
+    static string? ExcludedWriter(AgentProcessObservation observed, HashSet<int> accounted, AgentProcess p, DateTimeOffset at) =>
+        accounted.Contains(p.Id) ? "accounted for by a session or as a server"
+        : observed.Launchers.Contains(p.Id) ? "a launcher of an interactive codex below it"
+        : p.StartedAt is { } started && started > at + TimeSpan.FromSeconds(1) ? "started after the write"
+        : !string.IsNullOrEmpty(p.CommandLine) && !CodexLockDiscovery.IsInteractive(p.CommandLine) ? "not interactive (a server or a subcommand)"
+        : null;
+
+    // What the log says when every running Codex is excluded: each pid and why, the first few only.
+    static string Excluded(AgentProcessObservation observed, HashSet<int> accounted, DateTimeOffset at)
+    {
+        if (observed.Processes.Count == 0) { return "no codex process is running"; }
+        var each = observed.Processes.OrderBy(p => p.Id).Select(p => $"pid {p.Id}: {ExcludedWriter(observed, accounted, p, at)}").ToList();
+        return string.Join("; ", each.Take(6)) + (each.Count > 6 ? $"; and {each.Count - 6} more" : "");
+    }
 
     // When it was last written: its own Updated (the hook writes it on this machine, by this
     // clock), or the file's when it has none.
@@ -977,12 +1044,14 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             using var doc = JsonDocument.Parse(stream);
             if (Json.Arr(doc.RootElement, "sessions") is not { } list) { return []; }
             var sessions = new List<DiscoveredSession>();
+            _agedMemory = null;
             foreach (var e in list.EnumerateArray())
             {
                 var id = Json.Str(e, "id");
                 if (string.IsNullOrWhiteSpace(id) || RegistrationDiscovery.SafeKey(id) != id) { continue; }
                 var agent = Json.Str(e, "agent") switch { "copilot" => AgentKind.Copilot, "claude" => AgentKind.Claude, "codex" => AgentKind.Codex, _ => (AgentKind?)null };
                 if (agent is null) { continue; }
+                if (Json.Arr(e, "agedShells") is { } aged && ReadAged(aged) is { Count: > 0 } kept) { (_agedMemory ??= new(StringComparer.Ordinal))[id] = kept; }
                 sessions.Add(new DiscoveredSession(id, agent.Value, null, null, Json.Int(e, "pid"), ProcessStartedAt: Json.Time(e, "processStartedAt")));
                 if (_hostId is not null && Json.Bool(e, "omitted") == true) { _omitted.Add(id); }
             }
@@ -1003,8 +1072,16 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     {
         if (_options.StateFile is not { } path) { return; }
         List<DiscoveredSession> sessions;
-        lock (_gate) { sessions = [.. _entries.Values.Select(e => e.Tracker.Discovered)
-            .Concat(_hostId is null ? [] : _remembered ?? []).DistinctBy(d => d.Id).OrderBy(d => d.Id, StringComparer.Ordinal)]; }
+        Dictionary<string, List<KeyValuePair<string, DateTimeOffset>>> aged;
+        lock (_gate)
+        {
+            sessions = [.. _entries.Values.Select(e => e.Tracker.Discovered)
+                .Concat(_hostId is null ? [] : _remembered ?? []).DistinctBy(d => d.Id).OrderBy(d => d.Id, StringComparer.Ordinal)];
+            // The newest kept: what the next start reads is capped, and an old mark is the one least likely to matter.
+            aged = _entries.Values.Where(e => e.Tracker.AgedShells.Count > 0).ToDictionary(e => e.Tracker.Discovered.Id,
+                e => e.Tracker.AgedShells.Where(p => p.Key.Length <= Parsing.BackgroundWork.MaxAgedId).OrderByDescending(p => p.Value).ThenBy(p => p.Key, StringComparer.Ordinal)
+                    .Take(Parsing.BackgroundWork.KeepAged).ToList(), StringComparer.Ordinal);
+        }
         var buffer = new ArrayBufferWriter<byte>();
         using (var w = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true }))
         {
@@ -1018,6 +1095,18 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 if (d.ProcessId is { } pid) { w.WriteNumber("pid", pid); }
                 if (d.ProcessStartedAt is { } started) { w.WriteString("processStartedAt", started.ToString("o", CultureInfo.InvariantCulture)); }
                 if (_omitted.Contains(d.Id)) { w.WriteBoolean("omitted", true); }
+                if (aged.TryGetValue(d.Id, out var shells) && shells.Count > 0)
+                {
+                    w.WriteStartArray("agedShells");
+                    foreach (var (shell, mark) in shells)
+                    {
+                        w.WriteStartObject();
+                        w.WriteString("shell", shell);
+                        w.WriteString("mark", mark.ToString("o", CultureInfo.InvariantCulture));
+                        w.WriteEndObject();
+                    }
+                    w.WriteEndArray();
+                }
                 w.WriteEndObject();
             }
             w.WriteEndArray();
