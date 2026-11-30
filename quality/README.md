@@ -4,7 +4,7 @@
 test categories (#375), CodeQL, dependency review and workflow lint (#361), coverage and
 timing (#363), the selector and `quality/run.ps1` (#362), CI's plan, selected jobs and
 `quality-gate` (#436), CI throughput: drafts run the fast ring, CodeQL per language, caches,
-fewer jobs and a sharded PWA (#459), and the nightly flake hunt (#509). ง1 describes the
+fewer jobs and a sharded PWA (#459), and the nightly flake hunt (#509). ยง1 describes the
 starting point.*
 
 This folder tracks every test this repository runs, where and when each one runs, and what
@@ -15,15 +15,15 @@ planned, and is the source of truth the tooling below reads.
 | Read | For |
 |---|---|
 | [catalog.yml](catalog.yml) | Every suite: kind, ring, platforms, runner, triggers, command, baseline, status |
-| ง1 | What exists today, and the gaps |
-| ง2 | The rings: what runs when |
-| ง3 | The kinds of test, and the plan for each |
-| ง4 | Choosing tests from what changed |
-| ง5 | Coverage, timing, flakes, and where results go |
-| ง6 | The lab: disposable Windows, Linux and macOS machines |
-| ง7 | Release channels and promotion |
-| ง8 | The plan, in phases |
-| ง9 | Decisions for the owner |
+| ยง1 | What exists today, and the gaps |
+| ยง2 | The rings: what runs when |
+| ยง3 | The kinds of test, and the plan for each |
+| ยง4 | Choosing tests from what changed |
+| ยง5 | Coverage, timing, flakes, and where results go |
+| ยง6 | The lab: disposable Windows, Linux and macOS machines |
+| ยง7 | Release channels and promotion |
+| ยง8 | The plan, in phases |
+| ยง9 | Decisions for the owner |
 
 ## 1. Where we are (2026-11-02)
 
@@ -59,15 +59,15 @@ The gaps this plan closes:
    `dotnet test AgentBridge.slnx`.
 2. **No rings.** Every merge to `main` is a pre-release that installed apps take within
    30 minutes. So PR CI is the only gate before real machines run the code. The live and
-   VM checks run only by hand. The clean-VM lab (ง6) has an agreed contract
+   VM checks run only by hand. The clean-VM lab (ยง6) has an agreed contract
    ([lab/README.md](lab/README.md)) but no run: only a provisioning draft that refuses to
    apply exists.
 3. **No coverage, no timing history, no flake record.** #101, #129, #241 and #266 were each
    found and chased by hand.
 4. **Security is review-only.** There's no CodeQL, dependency scanning, secret scanning,
-   container or IaC scanning, or fuzzing. That's despite a threat model ([design.md ง5.1](../docs/design.md))
+   container or IaC scanning, or fuzzing. That's despite a threat model ([design.md ยง5.1](../docs/design.md))
    that names parsers fed by untrusted parties.
-5. **Performance is measured once, not guarded.** The ง5.9 load model, the 40 KiB upsert
+5. **Performance is measured once, not guarded.** The ยง5.9 load model, the 40 KiB upsert
    budget and the hook's latency all have numbers, but no test fails when they regress.
 6. **Accessibility is partial.** Contrast and some ARIA are covered. There is no axe scan, no
    Axe.Windows scan, no keyboard-only pass and no screen-reader checklist.
@@ -84,10 +84,10 @@ Each ring runs everything in the rings below it, plus its own suites. The rule i
 
 | Ring | When | Budget | What runs | Where | Blocks |
 |---|---|---|---|---|---|
-| **0 Inner loop** | On demand, and as a pre-push hook | < 60 s typical | The suites a change reaches (ง4), unit and component only, on this machine's OS; secret scan of staged files; design check if `design/` changed | Developer machine or agent session | Nothing; it's advice |
+| **0 Inner loop** | On demand, and as a pre-push hook | < 60 s typical | The suites a change reaches (ยง4), unit and component only, on this machine's OS; secret scan of staged files; design check if `design/` changed | Developer machine or agent session | Nothing; it's advice |
 | **1 PR gate** | Every push to a PR that isn't a draft, and marking one ready for review | < 15 min wall | Selected suites on every OS they declare, plus the sentinels (`protocol`, CodeQL, dependency review). Shipped-binary checks (AOT, container, package) when reached. axe for PWA changes. Diff coverage | GitHub-hosted runners | Merge (one required check: `quality-gate`) |
-| **2 Main** | A merge to `main` that changes what decides selection, or whose last passed commit can't be found, before publish; any other merge to `main` runs ring 1 for everything since that commit (ง4.7) | < 30 min | **Everything** hosted, on every platform: upgrade by delta, WinUI and Apple UI tests, a11y scans, benchmarks recorded, SBOM and attestation, container scan, relay staging smoke | Hosted runners and staging | Publishing to the `dev` channel |
-| **3 Nightly / candidate** | Nightly on `main`'s head, and on demand for a candidate | < 3 h | Lab VMs: install the dev build on clean Windows x64 and Arm64, Linux and macOS. End to end with simulated agents, then real agents. Agent drift. Perf on quiet machines against baselines. Relay load and DAST on staging. Fuzzing | Lab (ง6), staging | Promotion to `beta` |
+| **2 Main** | A merge to `main` that changes what decides selection, or whose last passed commit can't be found, before publish; any other merge to `main` runs ring 1 for everything since that commit (ยง4.7) | < 30 min | **Everything** hosted, on every platform: upgrade by delta, WinUI and Apple UI tests, a11y scans, benchmarks recorded, SBOM and attestation, container scan, relay staging smoke | Hosted runners and staging | Publishing to the `dev` channel |
+| **3 Nightly / candidate** | Nightly on `main`'s head, and on demand for a candidate | < 3 h | Lab VMs: install the dev build on clean Windows x64 and Arm64, Linux and macOS. End to end with simulated agents, then real agents. Agent drift. Perf on quiet machines against baselines. Relay load and DAST on staging. Fuzzing | Lab (ยง6), staging | Promotion to `beta` |
 | **4 Release** | Before promotion to `stable`, or relay production | Hours to days | Migrate and roll back from the S0 snapshot. Shadow soak gate. Relay production smoke. iPhone PWA and screen-reader checklists. A release-readiness report | Lab, real devices, the owner | Promotion to `stable`; relay production approval |
 
 **Drafts run the fast ring** (#459). Runners are what every session waits for, and a work in
@@ -144,9 +144,9 @@ Each suite in the catalog has one `kind`. The plan for each kind follows.
   host-core's parsers over them. It fails and opens an issue when a format moves.
 - **End to end, simulated** (planned, ring 3, and ring 1 by label). Add simulated agents
   under `tests/AgentBridge.AgentSim`, growing `AgentBridge.ConsoleEcho`. Each one writes
-  real-format transcripts (replayed from the recorded corpus, design.md ง6.4), runs the real
+  real-format transcripts (replayed from the recorded corpus, design.md ยง6.4), runs the real
   hook, and accepts typed answers. The installed app and host then run every parity
-  scenario (E1–E18) on every OS with no agent account, no allowance and no nondeterminism.
+  scenario (E1โ€“E18) on every OS with no agent account, no allowance and no nondeterminism.
 - **End to end, real agents** (partial, ring 3). Generalize the shadow soak driver
   (`agent-bridge-rehearsal soak`) from "compare with agent-ha-bridge" to "run the scenario
   list and check the outcome". It runs nightly on the lab with test accounts and per-agent
@@ -169,8 +169,8 @@ compares, on a lab machine kept for that and nothing else.
 |---|---|---|
 | `perf-hook` | The hook's start-to-reply time, cold and warm, with the host up and down. Every agent waits on it at every event | Ring 1, against a budget set from the first baseline, with generous headroom |
 | `bench-micro` | BenchmarkDotNet: Noise, protocol encoding, upsert building, transcript tailing, session ordering, markdown | Ring 3: more than 10% slower than the rolling baseline, confirmed on rerun |
-| `perf-host` | Replays the 449-session corpus (design.md ง5.9): start time, idle and busy CPU and memory, discovery time, frames and bytes per minute, every upsert within 40 KiB | Ring 3, against ง5.9's table |
-| `perf-relay-load` | Simulated users at ง5.9's load, scaled up (S9): connections, frames/s, p95 latency, replica memory, blobs, a rolling restart under load | Ring 3 on staging; ring 4 before a production relay change |
+| `perf-host` | Replays the 449-session corpus (design.md ยง5.9): start time, idle and busy CPU and memory, discovery time, frames and bytes per minute, every upsert within 40 KiB | Ring 3, against ยง5.9's table |
+| `perf-relay-load` | Simulated users at ยง5.9's load, scaled up (S9): connections, frames/s, p95 latency, replica memory, blobs, a rolling restart under load | Ring 3 on staging; ring 4 before a production relay change |
 | `perf-clients` | PWA Lighthouse budgets and a 300-session list; WinUI and Apple cold start and scrolling 300 sessions (the Apple branch's fixtures) | Ring 3 |
 
 Baselines live in `quality/baselines/` as small JSON files, one per suite and platform, and
@@ -182,18 +182,18 @@ numbers and update a baseline is in [perf.md](perf.md).
 
 Mapped to the threat model, so each untrusted party has tests aimed at it:
 
-| Threat (design.md ง5.1) | Tests |
+| Threat (design.md ยง5.1) | Tests |
 |---|---|
 | The relay operator and network: can't read, forge, replay or reorder | Transport tests (exists). Plus a tagged `Security` suite: replayed, reordered, truncated and cross-account frames refused. Relay DAST with ZAP on staging (`relay-dast`). Fuzzing relay frames and Noise messages |
 | A stolen GitHub account: can register, not act | Roster and signed-command tests (exists). Plus device approval with a matching code once #55 lands |
 | Other processes of the same user | Local pipe ACL tests (exists, `local-api`). Fuzzing the pipe's framing |
-| Agents (prompt-injected) | Delegate-name cleaning, bidi and invisible characters (#220, #263). The ง6.3 invariants. Folder trust never answered remotely. Fuzzing transcript lines and hook stdin |
+| Agents (prompt-injected) | Delegate-name cleaning, bidi and invisible characters (#220, #263). The ยง6.3 invariants. Folder trust never answered remotely. Fuzzing transcript lines and hook stdin |
 | Supply chain | CodeQL (C#, JS, Actions, later Swift). Dependency review on PRs, plus `dotnet list package --vulnerable` and `npm audit`; every npm lockfile pins its packages by SHA-512 (#650). Secret scanning with push protection and a gitleaks pre-commit hook (a leaked signing key once forced a rotation). Trivy on the relay image. PSRule on `infra/`. actionlint and zizmor on workflows. SBOM and build provenance per artifact |
 
-Tag every test that enforces a threat-model property or a ง6.3 invariant:
+Tag every test that enforces a threat-model property or a ยง6.3 invariant:
 `[Trait("Threat", "relay")]` or `[Trait("Invariant", "6.3.12")]`. Ring 2 then generates a
 traceability table (`quality/traceability.md`) showing which properties have tests and which
-have none. It extends the "ง6.3 invariants, by step" table in parity-checklist.md from the
+have none. It extends the "ยง6.3 invariants, by step" table in parity-checklist.md from the
 manual rehearsal to the automated tests.
 
 ### 3.4 Accessibility
@@ -215,11 +215,11 @@ manual rehearsal to the automated tests.
   architectures. Also roll the relay forward and back with live channels open, and migrate
   then roll back (exists, ring 4).
 - **Chaos, in the simulated end to end:** kill the host mid-answer, restart the relay, drop
-  the network, fill the disk, change the clock. Every case must hold to the ง6.3 invariants
+  the network, fill the disk, change the clock. Every case must hold to the ยง6.3 invariants
   (an answer is never typed twice, discovery holds rather than reading absence).
 - **Soak:** the shadow soak (exists) becomes a standing ring-3 job on the lab, not a one-off.
 - **Flakes:** the nightly flake hunt (exists, ring 3) runs every .NET test project 10 times on
-  each hosted OS and files what it finds (ง5).
+  each hosted OS and files what it finds (ยง5).
 - **Compatibility matrix:** run the product on Windows 10 22H2 and 11 (x64 and Arm64),
   Ubuntu LTS (x64 and Arm64), macOS current and previous, iOS current and previous, the
   current and previous agent CLI versions, and Chromium and WebKit. Ring 2 covers what
@@ -278,7 +278,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    run and why.
 7. **GitHub mechanics:** ci.yml's `plan` job checks the catalog, then runs the selector through
    `quality/plan.ps1`: ring 1 on a pull request and on `main`, and on a draft the fast ring
-   (`-FastRing`: ring 0, Linux only, ง2). Its `tiers` output and the summary's Tier column give
+   (`-FastRing`: ring 0, Linux only, ยง2). Its `tiers` output and the summary's Tier column give
    each gated job's tier, blocking or post-merge, and each post-merge leg by exact name (item 9).
 
    **Main: every push runs, nothing is cancelled.** Each push to `main` has the concurrency group
@@ -819,7 +819,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      `main` can reach (an environment), posted `merge-rule` and the ruleset was pinned to that App
      ([docs/merge-rule-app.md](../docs/merge-rule-app.md)); both hold since 2026-11-04.
 
-Later, once per-test coverage is collected (ง5), selection can narrow from projects to
+Later, once per-test coverage is collected (ยง5), selection can narrow from projects to
 individual test classes in the slow projects. Project-level selection already captures most
 of the benefit, because the slow projects sit at the top of the graph.
 
@@ -1107,7 +1107,7 @@ its own posted independent receipts. Retained evidence belongs in those receipts
 Quality classifies sensitivity with the evaluator: one ordinary family, two sensitive
 families; both read security-subject docs in full and verdicts name the exact head.
 
-Owner, Nov 15, 2026, 08:05–08:55 PT: guarded CI carry-over applies to ALL PRs.
+Owner, Nov 15, 2026, 08:05โ€“08:55 PT: guarded CI carry-over applies to ALL PRs.
 The new head must be a plain no-ff main-merge child of the previously read head and
 main, with identical PR-file blobs, no overlapping main change and no resolved conflict.
 Intervening changes to CI workflows, quality/merge-rule config, shared build props,
@@ -1192,7 +1192,7 @@ To roll back, revoke the App's key or suspend it in GitHub settings; nothing els
     carry details of the machine they ran on. So `coverage-<os>`, `app-self-test-<runtime>` and
     `app-installer-self-test-<runtime>` are uploaded only when `runner.environment` is
     `github-hosted`; any other value uploads nothing. A self-hosted `product` leg still writes
-    its report to the job summary but keeps no TRX artifact, so `shard-plan` (ง4) needs a
+    its report to the job summary but keeps no TRX artifact, so `shard-plan` (ยง4) needs a
     hosted run's.
   - **Gates:** no global percentage, which mostly rewards trivial tests. Instead:
     1. **Diff coverage**: changed lines are at least 80% covered in ring 1. It's advisory for
@@ -1458,8 +1458,8 @@ They plan only and refuse execution; neither produces scenario evidence or `resu
   | `win10` | Windows 10 22H2 x64 | Compatibility |
   | `linux-x64`, `linux-arm64` | Ubuntu 24.04 | Host E2E, agent drift |
   | `ha` | Disposable Home Assistant and Mosquitto | HA E2E and soak |
-  | `perf` | A fixed-size VM kept only for benchmarks | ง3.2 comparisons |
-  | `macos` | See ง9: hosted `macos-latest`, a self-hosted Mac mini, or EC2 Mac | macOS host and app E2E |
+  | `perf` | A fixed-size VM kept only for benchmarks | ยง3.2 comparisons |
+  | `macos` | See ยง9: hosted `macos-latest`, a self-hosted Mac mini, or EC2 Mac | macOS host and app E2E |
 - **`quality/lab/run.ps1 -Subscription <id> -Role <r> -Build <artifact> -Scenario <s> -Relay <staging|ppe>`:**
   the current draft validates a pinned release digest and `nightly-v1` request, returns an
   unverified plan and always refuses `-Apply`; offline checks run in `lab-scripts`.
@@ -1474,7 +1474,7 @@ They plan only and refuse execution; neither produces scenario evidence or `resu
   never the owner's identity, which the owner alone signs in to the relay by GitHub device
   flow on each fresh VM in every run, not on a golden image (owner decision B3, its
   credential plan superseded by Trust's choice A,
-  [lab/README.md ง8](lab/README.md#8-outcomes-retries-and-credentials)). No GitHub token for
+  [lab/README.md ยง8](lab/README.md#8-outcomes-retries-and-credentials)). No GitHub token for
   it is a `lab` environment or vault secret. S0 stays credential-free; the run's signed-in
   disk is deleted at run end or by the independent sweeper after expiry, never snapshotted
   or retained between runs. Nightly authenticated runs need the owner each time; a missing
@@ -1485,9 +1485,9 @@ They plan only and refuse execution; neither produces scenario evidence or `resu
   resources in a `finally`, but that is best effort, so a durable sweeper deletes run-owned
   resources past their expiry (at most 4 hours) before any run may start, by exact name from
   the inventory each run is registered in before its first create
-  ([lab/README.md ง4](lab/README.md#4-machines-and-their-lifecycle)).
+  ([lab/README.md ยง4](lab/README.md#4-machines-and-their-lifecycle)).
 - **iOS:** the simulator on macOS runners for XCUITest. Real-device runs are the owner's
-  iPhone and a checklist (`pwa-iphone`). A device cloud only if the owner wants one (ง9).
+  iPhone and a checklist (`pwa-iphone`). A device cloud only if the owner wants one (ยง9).
 
 ## 7. Release channels and promotion
 
@@ -1515,13 +1515,13 @@ Each phase is a few PRs, and each PR leaves CI green and useful on its own.
 
 **Phase 0: see what we have (week 1)**
 1. This folder: the plan and the catalog (this PR).
-2. Coverage and timing collected on every run and uploaded from GitHub-hosted runners (ง5;
+2. Coverage and timing collected on every run and uploaded from GitHub-hosted runners (ยง5;
    no gates). A first coverage-floor and duration baseline.
 3. CodeQL, dependency review, secret scanning with push protection, and gitleaks as an
    opt-in pre-commit hook.
 4. `Category` traits on the process-level tests in Host.Delivery and Hooks.
 
-**Phase 1: the inner loop and the PR gate (weeks 2–3)**
+**Phase 1: the inner loop and the PR gate (weeks 2โ€“3)**
 1. The selector (`tools/AgentBridge.Quality`) with its tests: graph walk, triggers, fail-safe, explain.
 2. `quality/run.ps1` for ring 0.
 3. `ci.yml` restructured: `plan`, then selected jobs, then `quality-gate` (#436), with
@@ -1531,7 +1531,7 @@ Each phase is a few PRs, and each PR leaves CI green and useful on its own.
 5. axe in the PWA's Playwright specs, with keyboard-only and reduced-motion specs.
 6. actionlint and zizmor on workflows; PSRule on `infra/`.
 
-**Phase 2: main, Apple and the slow kinds (weeks 3–5)**
+**Phase 2: main, Apple and the slow kinds (weeks 3โ€“5)**
 1. Apple: `apple-core` and `apple-build` on `macos-latest`, once the `apple/` package lands
    on `main`. Coordinate with the contributor on the `codex/apple-*` branches; don't touch
    their branches.
@@ -1541,15 +1541,15 @@ Each phase is a few PRs, and each PR leaves CI green and useful on its own.
 5. Shared protocol vectors run by C#, the PWA and Swift.
 6. Threat and invariant traits, and the generated traceability table.
 
-**Phase 3: the lab and nightly (weeks 5–8)**
+**Phase 3: the lab and nightly (weeks 5โ€“8)**
 
 State (2026-11-04): the lab's contract is agreed and written down
 ([lab/README.md](lab/README.md)); Engineering owns the runner and scenarios in items 1,
 2 and 4. SRE owns the fleet, images, lab environment, PPE, cut and promotion they feed
 (#590, #451). Built: the nightly flake hunt (item 6, #509). Partial: a
 draft of item 1's provisioning step that refuses to apply, checked against a stand-in `az`
-(`lab-scripts`); `lab-e2e-agents` only as the shadow soak. Unbuilt: the rest of items 1–5.
-What blocks the first run is listed in [lab/README.md ง10](lab/README.md#10-before-anything-runs).
+(`lab-scripts`); `lab-e2e-agents` only as the shadow soak. Unbuilt: the rest of items 1โ€“5.
+What blocks the first run is listed in [lab/README.md ยง10](lab/README.md#10-before-anything-runs).
 
 1. `quality/lab/`: fleet, `run.ps1` and the `lab` OIDC environment, starting from the
    rehearsal scripts. Add Linux, Arm64 and Windows 10.
@@ -1560,10 +1560,10 @@ What blocks the first run is listed in [lab/README.md ง10](lab/README.md#10-befo
 6. The flake record (the nightly flake hunt, done in #509, read each Monday in the weekly
    report on #357) and the selection-miss report.
 
-**Phase 4: releases (weeks 8–10)**
+**Phase 4: releases (weeks 8โ€“10)**
 
 State (2026-11-04): promotion is unbuilt. SRE owns the cut, freeze and promotion (Dev to Beta,
-#451) and PPE (#590). Lab results count toward Beta1 only as v2 ([lab/README.md ง3](lab/README.md#3-coverage)).
+#451) and PPE (#590). Lab results count toward Beta1 only as v2 ([lab/README.md ยง3](lab/README.md#3-coverage)).
 
 1. `dev`, `beta` and `stable` channels with promotion by digest. Migrated machines move to
    `beta` with the owner.
@@ -1581,7 +1581,7 @@ State (2026-11-04): promotion is unbuilt. SRE owns the cut, freeze and promotion
 
 ## 9. Decisions for the owner
 
-1. **Channels (ง7).** Should migrated machines move from "every merge" to `beta`? It's the
+1. **Channels (ยง7).** Should migrated machines move from "every merge" to `beta`? It's the
    only way the later rings can protect them. It also slows how fast a fix reaches them, by
    up to a day, unless promoted by hand.
 2. **macOS hardware.** Hosted `macos-latest` covers builds, unit tests and the simulator, but
@@ -1596,10 +1596,10 @@ State (2026-11-04): promotion is unbuilt. SRE owns the cut, freeze and promotion
    Each would see code or results from a public repository, which is fine for code but
    worth a decision for anything with tokens.
 5. **Required checks.** Decided 2026-11-03 (#357, #452): `main` requires `quality-gate`, then
-   also `merge-rule`, which holds the rest of the merge rule and CodeQL (ง4.9), through a
+   also `merge-rule`, which holds the rest of the merge rule and CodeQL (ยง4.9), through a
    ruleset with no bypass, and sessions use auto-merge, on since 2026-11-04 00:50 PT now that the
-   merge-rule App posts `merge-rule` (ง4.9). Open: when each advisory gate (diff
+   merge-rule App posts `merge-rule` (ยง4.9). Open: when each advisory gate (diff
    coverage, axe, perf) becomes required.
 6. **Lab budget.** Decided 2026-11-04 (#357 B1): $75 a month for `rg-agent-bridge-lab`, with
    both Windows roles nightly. Execution and spend are not yet authorized
-   ([lab/README.md ง10](lab/README.md#10-before-anything-runs)).
+   ([lab/README.md ยง10](lab/README.md#10-before-anything-runs)).
