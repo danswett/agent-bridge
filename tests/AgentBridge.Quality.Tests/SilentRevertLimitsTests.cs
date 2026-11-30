@@ -113,12 +113,12 @@ public sealed class SilentRevertLimitsTests : GitRepoTestBase
     {
         Commit("Add (#7)", ("src/Old File.cs", Lines("o", 3)), ("tests/ATests.cs", "class A {\n  [Fact]\n  public void Kept() { }\n}\n"));
         Git("switch", "-q", "-c", "feature");
-        Git("mv", "src/Old File.cs", "src/New.cs");
-        Commit("Rename and re-indent the test", ("tests/ATests.cs", "class A {\n    [Fact]\n    public void Kept() { }\n}\n"));
+        Git("mv", "src/Old File.cs", "src/New.cs"); Git("mv", "tests/ATests.cs", "tests/BTests.cs");
+        Commit("Rename the file, move and re-indent the test", ("tests/BTests.cs", "class A {\n    [Fact]\n    public void Kept() { }\n}\n"));
 
         var removal = Assert.Single(SilentRevert.Check(Repo, "main", "HEAD", ownPr: null).Removals);
 
-        Assert.Equal(5, removal.Lines);                                                                                             // the 3 renamed lines (a path with a space) and the 2 re-indented test lines
+        Assert.Equal(7, removal.Lines);                                                                                             // the 3 renamed lines (a path with a space) and the 4 lines of the moved, re-indented test file (it is not named as deleted tests)
         Assert.Empty(removal.Tests);
     }
 
