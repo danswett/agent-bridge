@@ -90,10 +90,19 @@ Agency's `hub list-local-sessions --json` took 18.5 s on a cold run against its 
 has not scanned yet answers with its other choices and `resumablePending: true`. The scan runs in
 the background when the host starts and when a session registers or ends (data events, never a
 timer, owner rule #1511), one at a time, and an event during a scan asks for one more after it.
-A scan that times out or fails keeps the last good list. `session.launch` and a restore still wait
-for a real scan, so the host validates every launch. Each call logs one line of phase times
-(launcher lookup, profiles, resumable) and each scan one line (count or timed out, milliseconds):
-counts and milliseconds only.
+A scan that times out or fails keeps the last good list. A resume, a restore and handing a
+session to another machine wait for a scan (its cap is 20 s), unless one was waited for within
+the last minute, and are validated against the last good list as it is then, a later background
+scan included: the list `launch.options` answers with (#4104). With no scan that ever worked,
+Agency adds nothing and the next ask scans again; a restore waits for one such scan, not two.
+Sessions seen running, or started here and still starting, are left out whichever list is used.
+While scans fail, that list ages: a session Agency has since dropped, or moved to a folder not
+approved, can still be resumed, in the folder the list has, if that folder is still approved. A
+scan that exits 0 with output that cannot be read counts as an empty list. A launch that resumes
+nothing builds no resume list at all (no scan, no transcript reads, no resume folder checks),
+though it can still wait behind another request's scan for Agency's profiles. Each
+`launch.options` call logs one line of phase times (launcher lookup, profiles, resumable) and
+each scan one line (count or timed out, milliseconds): counts and milliseconds only.
 
 ## Agent launch readback and cap tuning (#2173, staged C1)
 
@@ -121,8 +130,8 @@ The read scope is sufficient; missing or revoked credentials cannot read these c
 ## Fleet launch caps (#2770)
 
 The fleet route is a script credential with the `launch:fleet` grant, in a ticked, isolated workspace. **The F7 dispatcher starts its workers through this route**, so
-these caps are the dispatcher's: it stays at **6 workers running and 8 launches an hour until the owner raises them**. Three settings, all in the host's config and set
-only by the person at the machine (never read from a wire request, and nothing an agent can call changes them):
+these caps are the dispatcher's: it stays at **6 workers running and 8 launches an hour until the owner raises them**. Three settings, all in the host's config, for the
+person at the machine to set (never read from a wire request; who else can change the files is under "Tuning the limits"):
 
 - `agents.fleetLaunch.enabled`: the route itself, **off by default**. Off, every fleet launch is refused whatever else is right.
 - `agents.limits.fleetPerHour` (default 8) and `agents.limits.liveFleetWorkers` (default 6): the owner can raise them to a hard ceiling of **60** each. A larger
@@ -135,14 +144,47 @@ whose host crashed before the worker registered stops counting after 40 minutes 
 run of failed workers cannot starve the dispatcher. The unregistered record itself stays, so a process that is somehow still running is never adopted.
 Agent-started sessions and coordinators have their own caps above and are not counted here, so a full fleet never blocks a coordinator.
 
-Only the person at the machine changes `agents.limits` in the host's config.
+## Tuning the limits (#2768)
+
+All of these live under `agents.limits` in `config.json` in the profile folder. To change one, a person at the machine edits that file. The launch limits are read
+afresh for each check, so a change applies at the next launch with no restart.
+
+**Who can change them.** The host's commands and pipe do not let an agent session change them: the command line refuses every config change from inside one (exit 4,
+#67), `config set` has no key for them, and no pipe or relay request writes them. That is **a safety rail, not a security boundary**
+([agent principals](design/agent-principals.md), 1.3): `config.json` and `limit-raise.json` (below) are ordinary files of the same user. Any process of that user that
+can write files, an agent session included (a fleet worker can run with Allow all), can edit `agents.limits` directly, or delete or edit `limit-raise.json` and so give
+a lapsed raise a new 4 hours.
+
+| Limit | Default | Bounds | What to watch |
+|---|---|---|---|
+| `launchesPerOriginPerHour`, `launchesPerMachinePerHour` | 3, 10 | 1 up to the default (lower only) | `rate-limited` refusals and their retry delay in the launch audit |
+| `launchAttemptsPerOriginPerHour` | 20 | 1 up to the default (lower only) | the same `rate-limited` refusals: every distinct request spends an attempt |
+| `liveAgentLaunched` | 6 | 1 up to the default (lower only) | `live-limit` refusals |
+| `agentLaunchedIdleHours` | 2 | 1 up to the default (lower only) | nothing yet: the idle end is not wired, so no session is ended for idling |
+| `fleetPerHour`, `liveFleetWorkers` | 8, 6 | 1 to 60 (the owner can raise them) | the cap refusal ("fleet launch limit: ... limits in force: ...") and its `fleet.launch.cap` audit row; how many workers run |
+
+The same key also holds the message limits (`maxDepth` 3, `conversationMessages` 20, `conversationMinutes` 60, `perPairPerMinute` 6, `perTargetPerMinute` 12; each can only
+be lowered, see [host-config.md](host-config.md)). `capRebuilding`, in [the launch design](design/agent-launch-scope.md), is not reported by this host yet.
+
+**A temporary raise of the fleet caps.** To lift `fleetPerHour` and `liveFleetWorkers` for a while, write `agents.limits.raise` with the values wanted
+(for example `{ "fleetPerHour": 20, "liveFleetWorkers": 12 }`). The raise lasts **4 hours from the moment the serving host first reads that block**, then lapses by itself
+and the base limits apply again. The host reads it when it starts, once a minute while it runs, and at each fleet launch it checks, whether or not the route is on. A
+block written while the host is stopped therefore starts its 4 hours at the next start, and one in a `config.json` that does not parse, or in an `agents` section the
+host rejects as a whole, has not started. The expiry is the host's own stamp (`limit-raise.json` in the profile folder), not a value in the config, so a restart keeps
+the same expiry and reading it again never extends it. A different value starts a new 4 hours, and so does changing back to an earlier one once the host has read the
+other; removing the block and writing the same values again does not. A raise above 60 is 60, and a raise below the base limit never lowers it. Starting and lapsing
+are each an audit row (`fleet.limit.raise`, best effort; the lapse is written at the first read after the expiry, if the block is still there), and a cap refusal while
+it lasts names it ("limits in force: 20 an hour, 12 live; temporary raise until 14:00 UTC"). Once the host has recorded the lapse, setting the clock back does not bring
+the raise back; setting it back before then can make the raise last longer. If the stamp cannot be read or written, the raise is ignored; a damaged `limit-raise.json`
+is left for the person to delete. The agent-launch limits above have no raise: their default is also their ceiling.
+
 The hourly defaults and ceilings are 3 launches per agent, 10 per machine and 20
 attempts per agent; they may be lowered, never made unlimited. The gate reads changes
 on its next check and records `rate-limited` refusals with the retry delay and caps in
 force. Watch refusal counts and retry delays in the launch audit before and after a
 change. Refusal audit records share the pipe's per-principal windowing: 60 per hour,
-then counted summaries at most once a minute. Live limits, idle ending, restart durability
-and temporary raises are C2 work, not guarantees of this staged readback.
+then counted summaries at most once a minute. Live limits, idle ending and restart durability
+are C2 work, not guarantees of this staged readback; the owner's temporary raise of the fleet caps is described under "Tuning the limits".
 
 ## Dispatch facts seam (#2788, not wired)
 
@@ -261,11 +303,11 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    agent on the desktop (`refused`); `LaunchProtocol.Check` (`refused`).
 3. A trust question waiting (`busy`). A resume not on the list while discovery is held
    (`busy`).
-4. The options as `launch.options` would give them, and the request against them: the
-   launcher installed; a resume on the list, its launcher of its kind, its folder still
-   approved; otherwise an approved workspace, existing; profile, model, effort and context
-   among those offered, the machine's default for each left out; permissions (`refused`,
-   naming what is offered).
+4. The machine's options, resolved for this launch, and the request against them: the
+   launcher installed; a resume on the resume list (built only for a resume, above), its
+   launcher of its kind, its folder still approved; otherwise an approved workspace, existing;
+   profile, model, effort and context among those offered, the machine's default for each left
+   out; permissions (`refused`, naming what is offered).
    An unoffered agent, model or workspace names this host's display name, the one refused
    cause and the offered list used here: `model not offered by <machine>: '<model>' for
    <agent>; it offers <choices>`. The displayed list is capped at 512 UTF-8 bytes, with a
@@ -307,8 +349,10 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
 `launch.options` resolves the agent, profiles and resumable sessions afresh on every call, which
 can take up to a minute on a loaded machine. The PWA therefore keeps the last answer from each
 machine (memory only) and shows it at once, with its age, while it asks again in the background
-(#1527). The kept copy is only for display: the host still checks every launch against its own
-options, so a stale choice is refused there, never launched.
+(#1527). The kept copy is only for display: the host checks a launch's agent, workspace and
+settings against what it offers then, so a stale choice of those is refused there, never
+launched. A resume is checked against the host's resume list, which can itself be old while
+Agency's scans fail (above).
 
 ## Isolation
 
