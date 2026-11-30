@@ -284,7 +284,18 @@ It is accepted only when the token matches a live credential (compared in consta
 caller's ancestry was read in full, and the credential's root process, with the same start time,
 is among the caller's ancestors. Anything else is refused, and a token presented from outside its
 session is logged as `credential presented from outside its session`. `AGENT_BRIDGE_SESSION` is
-never proof. The reply is `{ "principal": "agent:<machine>/<session>", "scope": "read" }`.
+never proof. The reply is
+`{ "principal": "agent:<machine>/<session>", "scope": "read", "expiresAt": "<time>" }`; `expiresAt` is when this credential
+stops being accepted (additive: an older host sends none).
+
+A token no live record holds is refused `refused: no live credential matches that token`, the same words whether the host
+never knew it or knows how it ended: a caller learns nothing more. The host log line for that refusal adds the caller's chain
+(pids and image file names) and, when known, how the record ended (expired, replaced at a resume, relaunch, adoption or
+rotation, its process had ended, or revoked), its time, credential id and principal, never the token or its hash. Those
+endings are the newest 256, kept in `agent-credentials-ended.json` beside the store: it admits nothing, and if it can't be
+read or written the log line is the shorter one and the store carries on. A bound process that has ended is refused
+`...: the session's process has ended` and its record removed; one the host only cannot read is refused
+`...: the session's process could not be read` and the record kept.
 
 A script credential (`kind` `script`) refuses an agent in its caller's ancestry. Unbound, it needs
 that ancestry read in full, so a scheduled task (SYSTEM service host) is refused. Minted with
