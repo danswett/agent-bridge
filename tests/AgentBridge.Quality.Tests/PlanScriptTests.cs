@@ -201,7 +201,7 @@ public class PlanScriptTests
                                  $global:LASTEXITCODE = if ($env:CI_PLAN_TEST_RUNS -eq 'unreadable') { 1 } else { 0 }
                                  if ($env:CI_PLAN_TEST_RUNS -eq 'release-debt') {
                                      if ($args[1] -like '*head_sha=*') { }
-                                     elseif ($args[1] -like '*actions/workflows/*') { "1`t$(git rev-parse HEAD^1)" }
+                                     elseif ($args[1] -like '*actions/workflows/*') { "1`t$(git rev-parse HEAD^1)`t2026-11-01T00:00:00Z" }
                                      elseif ($args[1] -like '*/jobs?*' -or $args[1] -like '*/annotations?*') { }
                                      elseif ($args[1] -like '*releases?*') { 'v0.1.1' }
                                      else { throw "Unexpected offline gh call: $($args -join ' ')" }

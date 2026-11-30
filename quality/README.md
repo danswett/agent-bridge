@@ -322,7 +322,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    a green run on main.
    The planner honours it too: a passed run is a base for the next run's diff only if every parent it relied on, back to a run that
    relied on none, passed as well (a parent that failed or was cancelled never tested its change, so that change stays in the next diff);
-   an unreadable record is not proved, so an older base tests more, never less.
+   an unreadable record is not proved, so an older base tests more, never less. Nor is a missing one (no record, or no `plan` job) on a
+   run created at or after `main_green.reliance_record_from`, the moment the merge rule uses; the planner carries it, and a test holds
+   the two together.
 
    **Packaging needs an app reason over a known range (#1910).** Pull requests and main pushes
    with a proven base pass
@@ -627,9 +629,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      change (it relies on nothing, or on a green run) clears it. A parent that main's recent runs do not hold is red too, and so is a chain
      of more than 20 parents. A parent still running within 2 hours is no verdict yet: a run that is green by its own jobs is passed over for
      an older one, like a run still going, but a run that is red by its own jobs holds main red. A run with no record relied on nothing only
-     if it is older than `main_green.reliance_record_from` (unset: always); from that time on a missing record is an error, since the
-     annotation may not have landed. A record that is not in the shape, a second record on one run, or an unreadable one is an error, as
-     unreadable jobs are.
+     if it is older than `main_green.reliance_record_from` (unset: always); from that time on a missing record holds main red, naming the
+     run whose plan job to rerun, since the annotation may not have landed. A record that is not in the shape, a second record on one run, an
+     unreadable one, or a run with no `plan` job is an error, as unreadable jobs are.
      A candidate needs a successful completed plan and completed product instances;
      queued or in-progress named jobs pass the run over. A failed plan or a
      classification-skipped product family also passes it over. A newer main head still running

@@ -587,7 +587,7 @@ static class MergeRuleCommand
             }
             if (relied is not null)
             {
-                // The run passed, but what it relied on to test only its own change did not: its pass doesn't stand for that change.
+                // The run passed, but what it relied on to test only its own change did not, or it can't say: its pass doesn't stand for that change.
                 var reliedRun = evidence.Current.Run;
                 log = $"Main: {config.MainGreen.Workflow} run {reliedRun.GetProperty("id").GetInt64()}: {relied}.";
                 return new("failure", MergeRule.Printable($"{config.Base} is red (CI {MergeRule.Short(reliedRun.GetProperty("head_sha").GetString() ?? "")}): {relied}"));
@@ -758,12 +758,14 @@ static class MergeRuleCommand
 
     static readonly Regex PlanBase = new(@"^base=[0-9a-f]{40} relied-parent=(?<parent>none|[0-9a-f]{40})$", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
-    // The parent run a main run relied on (item A, #2454): its plan job's "plan-base" notice annotation. Null when it relied on none, or recorded
-    // nothing and is older than main_green.reliance_record_from (from before the record). From then on a missing record is an error: its
-    // annotation may not have landed, and "relied on nothing" would fail open. A record not in the shape, or a second one, is an error too.
-    static string? ReliedParent(Session session, JsonElement run, Dictionary<string, JsonElement> jobs)
+    // The parent run a main run relied on (item A, #2454): its plan job's "plan-base" notice annotation. No parent when it relied on none, or
+    // recorded nothing and is older than main_green.reliance_record_from (from before the record). From then on a missing record holds main, with
+    // what clears it: the annotation may not have landed, and "relied on nothing" would fail open. A record not in the shape, or a second one, is
+    // an error.
+    static (string? Parent, string? Hold) ReliedParent(Session session, JsonElement run, Dictionary<string, JsonElement> jobs)
     {
-        if (!jobs.TryGetValue("plan", out var plan)) { return null; }
+        // CompletedMain refuses a job list with no plan job; should one ever reach here, the lookup throws rather than read "relied on nothing".
+        var plan = jobs["plan"];
         // A plan job that has finished has written its annotations for good.
         var notes = session.RestOnce($"repos/{session.Slug}/check-runs/{plan.GetProperty("id").GetInt64()}/annotations?per_page=100", _ => plan.GetProperty("status").GetString() == "completed");
         var records = notes.EnumerateArray().Where(n => n.TryGetProperty("title", out var title) && title.GetString() == "plan-base").ToList();
@@ -774,13 +776,13 @@ static class MergeRuleCommand
             var older = from is not null && run.TryGetProperty("created_at", out var created) && created.ValueKind == JsonValueKind.String
                 && DateTimeOffset.TryParse(created.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at)
                 && at < DateTimeOffset.Parse(from, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
-            return from is null || older ? null : throw new InvalidOperationException($"run {run.GetProperty("id").GetInt64()} has no plan-base record, and main records one from {from}");
+            return (null, from is null || older ? null : $"HOLD, no plan-base record on run {run.GetProperty("id").GetInt64()}; rerun its plan job");
         }
         var text = records[0].TryGetProperty("message", out var message) ? message.GetString() ?? "" : "";
         var match = PlanBase.Match(text);
         // The raw text reaches the log: control characters escaped and the length capped, so it can't add a workflow command or fill a line.
         if (!match.Success) { throw new InvalidOperationException($"unreadable plan-base record '{MergeRule.Printable(text.Length > 80 ? text[..80] + "…" : text)}'"); }
-        return match.Groups["parent"].Value == "none" ? null : match.Groups["parent"].Value;
+        return (match.Groups["parent"].Value == "none" ? null : match.Groups["parent"].Value, null);
     }
 
     /// <summary>
@@ -791,7 +793,8 @@ static class MergeRuleCommand
     static (Reliance State, string Why) CheckReliance(Session session, JsonElement run, Dictionary<string, JsonElement> jobs)
     {
         var config = session.Config;
-        var parent = ReliedParent(session, run, jobs);
+        var (parent, hold) = ReliedParent(session, run, jobs);
+        if (hold is not null) { return (Reliance.Red, hold); }
         for (var depth = 0; parent is not null; depth++)
         {
             var name = $"relied on parent {MergeRule.Short(parent)}";
@@ -819,7 +822,8 @@ static class MergeRuleCommand
             if (!found) { return (Reliance.Red, $"{name} is not in main's recent runs"); }
             var parentJobs = history.Current.Jobs;
             if (!history.Current.Usable || Judge(session, history, [], out _).State != "success") { return (Reliance.Red, $"{name} is not green"); }
-            parent = ReliedParent(session, parentRun, parentJobs);
+            (parent, hold) = ReliedParent(session, parentRun, parentJobs);
+            if (hold is not null) { return (Reliance.Red, $"{name}: {hold}"); }
         }
         return (Reliance.Covered, "");
     }
