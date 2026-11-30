@@ -1741,6 +1741,39 @@ public class MergeRuleTests
         Assert.Contains("skipped unreadable run 7", posted, StringComparison.Ordinal);
     }
 
+    // #4704: only a read an earlier walk left is thrown away. One the walk had just started could finish before the walk looked at it, as on
+    // a busy runner, and was then read again: an unreadable run that answered the third time was not skipped, and a fresh run's failure was
+    // lost. Here every read has finished by the time it is looked at.
+    [Theory]
+    [InlineData(40, "404", 2, " success merge-rule ", "skipped unreadable run 7")]
+    [InlineData(4, "500", 1, " error merge-rule ", "read main's CI")]
+    public void A_walks_own_read_that_has_already_finished_is_not_read_again(int ageOfRun7, string failure, int times, string state, string says)
+    {
+        var runs = MainRunsAged(MainNow, (7, "completed", "success", 1, ageOfRun7), (6, "completed", "success", 1, 80));
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: runs, unreadableRuns: new Dictionary<long, string> { [7] = failure },
+            unreadableTimes: new Dictionary<long, int> { [7] = times });
+        var config = WriteConfig();
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain, utcNow: () => MainNow,
+                startRead: read =>
+                {
+                    var task = new Task<(List<JsonElement> Jobs, bool Unreadable)>(read);
+                    task.RunSynchronously();
+                    return task;
+                });
+
+            var posted = Assert.Single(github.Posted);
+            Assert.Contains(state, posted, StringComparison.Ordinal);
+            Assert.Contains(says, posted, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(times, github.RestPaths.Count(p => p.Contains("/actions/runs/7/jobs?", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
     // P3-2: nothing readable is a failure that still names what was skipped.
     [Fact]
     public void When_no_run_is_readable_the_failure_still_names_the_skipped_ones()
