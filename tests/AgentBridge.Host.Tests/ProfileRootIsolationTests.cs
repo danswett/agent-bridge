@@ -65,7 +65,7 @@ public sealed class ProfileRootIsolationTests
         await AssertRelativeRootIsRefusedByTheProductAsync();
     }
 
-    // Said once, in one fixed line, before the command reads or writes anything (R8c, #4520). The
+    // Said once, in one fixed line, before the command reads or writes anything (#4520). The
     // read-only check above goes first, so a regression is caught before the real host is started.
     [Fact]
     public async Task The_host_command_line_refuses_a_relative_root_with_one_line_and_exit_2()
