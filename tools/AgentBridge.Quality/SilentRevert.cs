@@ -165,7 +165,10 @@ internal static partial class SilentRevert
         var limits = new Limits(
             options.TryGetValue("max-seconds", out var s) ? int.Parse(s, System.Globalization.CultureInfo.InvariantCulture) : defaults.MaxSeconds,
             options.TryGetValue("max-lines", out var n) ? int.Parse(n, System.Globalization.CultureInfo.InvariantCulture) : defaults.MaxLines);
-        var text = Render(Check(repo, baseRef, options.GetValueOrDefault("head") ?? "HEAD", ownPr, limits));
+        Report report;
+        try { report = Check(repo, baseRef, options.GetValueOrDefault("head") ?? "HEAD", ownPr, limits); }
+        catch (InvalidOperationException e) { report = new Report([], [$"git could not read the history ({e.Message.Split('\n')[0]}): nothing was checked"]); }       // a base this clone lacks: a note, not an error
+        var text = Render(report);
         output.WriteLine(text);
         // The ::warning and ::notice lines are for the log; in the job summary they would show as literal text.
         if (options.TryGetValue("summary", out var summary)) { File.AppendAllText(summary, string.Join('\n', text.Split('\n').Where(l => !l.StartsWith("::", StringComparison.Ordinal))) + "\n"); }

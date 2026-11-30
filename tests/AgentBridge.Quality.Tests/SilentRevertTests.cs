@@ -11,11 +11,11 @@ public sealed class SilentRevertTests : GitRepoTestBase
     [Fact]
     public void A_diff_gives_each_deleted_line_with_its_line_number_in_the_old_file()
     {
-        const string diff = "diff --git a/src/A.cs b/src/A.cs\n--- a/src/A.cs\n+++ b/src/A.cs\n@@ -2,2 +1,0 @@ class A\n-two\n-three\n@@ -9 +7,2 @@\n-nine\n+nine!\n+ten\n";
+        const string diff = "diff --git a/src/A.cs b/src/A.cs\n--- a/src/A.cs\n+++ b/src/A.cs\n@@ -2,3 +1,0 @@ class A\n-two\n--- a SQL-style comment\n-three\n@@ -9 +7,2 @@\n-nine\n+nine!\n+ten\n";
 
         var lines = SilentRevert.DeletedLines(diff);
 
-        Assert.Equal([("src/A.cs", 2, "two"), ("src/A.cs", 3, "three"), ("src/A.cs", 9, "nine")], lines.Select(l => (l.File, l.OldLine, l.Text)));
+        Assert.Equal([("src/A.cs", 2, "two"), ("src/A.cs", 3, "-- a SQL-style comment"), ("src/A.cs", 4, "three"), ("src/A.cs", 9, "nine")], lines.Select(l => (l.File, l.OldLine, l.Text)));       // the "-- " line reads "--- " in the diff
     }
 
     [Theory]

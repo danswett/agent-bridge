@@ -46,7 +46,10 @@ public sealed class SilentRevertLimitsTests : GitRepoTestBase
         Assert.Contains("this PR removes lines from #7: 15 lines", output.ToString(), StringComparison.Ordinal);   // checked up to the budget, no further
         Assert.Contains("15 of 30 deleted lines; the rest are not checked", output.ToString(), StringComparison.Ordinal);
         Assert.Contains("line budget", output.ToString(), StringComparison.Ordinal);
-        Assert.Empty(spent.Removals);                                                           // the time box was already spent before the first file
+        Assert.Empty(spent.Removals);
+        var missing = new StringWriter();
+        Assert.Equal(0, Program.Run(["silent-revert", "--repo", Repo, "--base", "origin/no-such-branch"], missing));        // a base this clone lacks: a note, not an error
+        Assert.Contains("nothing was checked", missing.ToString(), StringComparison.Ordinal);                                                           // the time box was already spent before the first file
         Assert.Contains(spent.Notes, n => n.Contains("time box", StringComparison.Ordinal) && n.Contains("0 of 30", StringComparison.Ordinal));
     }
 }
