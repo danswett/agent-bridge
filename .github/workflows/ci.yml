@@ -456,7 +456,9 @@ jobs:
           pwsh -NoProfile -File build/test-report.ps1 -CoverageSummary TestResults/coverage-report/Summary.json -TestResults TestResults -Title ".NET tests: $env:MATRIX_OS" >> $env:GITHUB_STEP_SUMMARY
       - name: Keep the coverage report and test results
         id: keep-results
-        if: success() || failure()
+        # GitHub-hosted runners only: these files can carry details of the machine they ran on, and this repository's
+        # artifacts are public (quality/README.md §5). An unknown environment uploads nothing.
+        if: (success() || failure()) && runner.environment == 'github-hosted'
         # upload-artifact does not retry a network error (ECONNRESET) itself: one retry below, only if this upload failed.
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -468,7 +470,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Keep the coverage report and test results (one retry)
-        if: (success() || failure()) && steps.keep-results.outcome == 'failure'
+        if: (success() || failure()) && runner.environment == 'github-hosted' && steps.keep-results.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.os }}
@@ -866,7 +868,7 @@ jobs:
             [IO.File]::WriteAllText((Join-Path $out $name), $text, $utf8)
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.selftest-text.outcome == 'success'
+        if: always() && runner.environment == 'github-hosted' && steps.selftest-text.outcome == 'success'
         with:
           name: app-self-test-${{ matrix.runtime }}
           path: |
@@ -992,7 +994,7 @@ jobs:
             [IO.File]::WriteAllText($target, $text, $utf8)
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.installed-selftest-text.outcome == 'success'
+        if: always() && runner.environment == 'github-hosted' && steps.installed-selftest-text.outcome == 'success'
         with:
           name: app-installer-self-test-${{ matrix.runtime }}
           path: |

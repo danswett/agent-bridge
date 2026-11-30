@@ -1209,6 +1209,13 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
   into the `coverage-<os>` artifacts and the job summary. The baseline at #363: 86.3% of lines
   and 76.5% of branches on Windows, 83.8% and 75.1% on Linux (which skips Windows-only tests),
   and 76.4% of lines in the PWA. HostLauncher has no tests.
+  - **A self-hosted runner uploads no coverage or self-test artifact.** This repository's
+    artifacts are public, and TRX, coverage and self-test files as the tools write them can
+    carry details of the machine they ran on. So `coverage-<os>`, `app-self-test-<runtime>` and
+    `app-installer-self-test-<runtime>` are uploaded only when `runner.environment` is
+    `github-hosted`; any other value uploads nothing. A self-hosted `product` leg still writes
+    its report to the job summary but keeps no TRX artifact, so `shard-plan` (§4) needs a
+    hosted run's.
   - **Gates:** no global percentage, which mostly rewards trivial tests. Instead:
     1. **Diff coverage**: changed lines are at least 80% covered in ring 1. It's advisory for
        the first month, then required.
@@ -1530,8 +1537,8 @@ Each phase is a few PRs, and each PR leaves CI green and useful on its own.
 
 **Phase 0: see what we have (week 1)**
 1. This folder: the plan and the catalog (this PR).
-2. Coverage and timing collected and uploaded on every run (no gates). A first
-   coverage-floor and duration baseline.
+2. Coverage and timing collected on every run and uploaded from GitHub-hosted runners (§5;
+   no gates). A first coverage-floor and duration baseline.
 3. CodeQL, dependency review, secret scanning with push protection, and gitleaks as an
    opt-in pre-commit hook.
 4. `Category` traits on the process-level tests in Host.Delivery and Hooks.
