@@ -24,6 +24,14 @@ public sealed partial class FleetListTests
 
     const string First = """{"include":"content","page":{}}""";
 
+    // Another live agent's credential, accepted on the given connection.
+    Chan Second(Chan chan)
+    {
+        var token = store.Mint("sess-2", "launch-2", 100, Started, AgentProtocol.ScopeRead);
+        store.Accept(chan, store.Check(token, new ProcessAncestry([new PeerProcess(100, Started, "agent.exe")], true)).Accepted!);
+        return chan;
+    }
+
     static async Task Refused(FleetList op, Chan chan, string body) =>
         Assert.StartsWith("refused: fleet.list page", (await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(chan, Body(body)))).Message);
 
@@ -103,7 +111,7 @@ public sealed partial class FleetListTests
             await Refused(op, chan, Next(bad));
         }
         foreach (var body in new[] { """{"page":null}""", """{"page":true}""", """{"page":{"cursor":1}}""", """{"page":{"cursor":null}}""" }) { await Refused(op, chan, body); }
-        await Refused(op, Hello(AgentProtocol.ScopeRead), Next(next));
+        await Refused(op, Second(new Chan()), Next(next));
         await List(op, chan, Next(next));
         await List(op, chan, First);
         await Refused(op, chan, Next(next));
@@ -116,9 +124,7 @@ public sealed partial class FleetListTests
         roster.Machines = BigFleet();
         var op = PagingOp(); var chan = Hello(AgentProtocol.ScopeRead);
         var next = (await List(op, chan, First)).GetProperty("page").GetProperty("next").GetString()!;
-        var token = store.Mint("sess-2", "launch-2", 100, Started, AgentProtocol.ScopeRead);
-        store.Accept(chan, store.Check(token, new ProcessAncestry([new PeerProcess(100, Started, "agent.exe")], true)).Accepted!);
-        await Refused(op, chan, Next(next));
+        await Refused(op, Second(chan), Next(next));
     }
 
     [Fact]

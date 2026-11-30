@@ -257,7 +257,7 @@ public sealed record FleetListMachine(string Machine, string State,
 // The fleet.list pipe op (#1412, design/fleet-session-registry.md slice 4): an agent that passed
 // agent.hello lists its own account's sessions. The reply is built field by field from
 // FleetListSession, so nothing else the registry or a session holds can reach the agent.
-public sealed class FleetList(AgentCredentials? credentials, IFleetRoster? roster, TimeProvider? time = null, AgentAuditLog? audit = null,
+public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoster? roster, TimeProvider? time = null, AgentAuditLog? audit = null,
     IScopedFleetRoster? messagingRoster = null)
 {
     public const string Op = "fleet.list";
@@ -271,13 +271,15 @@ public sealed class FleetList(AgentCredentials? credentials, IFleetRoster? roste
     public async Task<object?> HandleAsync(IProtocolChannel channel, JsonElement data, CancellationToken ct = default, AgentAuditLog? auditLog = null)
     {
         var caller = Authorize(channel, Op, auditLog ?? audit);
-        // The only member read; a principal or account in the body is ignored. Names are what a
+        // Only include, fresh and page are read; a principal or account in the body is ignored. Names are what a
         // person typed, so they come only when asked for (design §5.8).
         var withNames = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("include", out var inc) && inc.ValueKind == JsonValueKind.String && inc.GetString() == "content";
         // `fresh: true` (the send-time name fence): a read that starts after this request, never the shared one.
         using var fresh = RegistryReads.Scope(IsFresh(data));
         AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
-        return await ListAsync(withNames, caller, ct);
+        return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("page", out var page)
+            ? await PageAsync(channel, page, withNames, caller, ct)
+            : await ListAsync(withNames, caller, ct);
     }
 
     static bool IsFresh(JsonElement data) => data.ValueKind == JsonValueKind.Object && data.TryGetProperty("fresh", out var f) && f.ValueKind == JsonValueKind.True;
@@ -365,21 +367,25 @@ public sealed class FleetList(AgentCredentials? credentials, IFleetRoster? roste
 
     object Complete(AgentCredential caller, object result) { credentials!.CompleteFleetRead(caller, result); return result; }
 
+    async Task<FleetRosterSnapshot> ReadAsync(CancellationToken ct) => RoutingRoster is IScopedFleetRoster scoped ? await scoped.ReadScopedAsync(ct)
+        : new FleetRosterSnapshot("", await RoutingRoster!.ReadAsync(ct));
+
     async Task<object> ListAsync(bool withNames, AgentCredential caller, CancellationToken ct)
     {
-        var snapshot = RoutingRoster is IScopedFleetRoster scoped ? await scoped.ReadScopedAsync(ct)
-            : new FleetRosterSnapshot("", await RoutingRoster!.ReadAsync(ct));
+        var snapshot = await ReadAsync(ct);
         return snapshot.CompleteRead(() => Complete(caller, List(snapshot.Machines, withNames, (time ?? TimeProvider.System).GetUtcNow())));
     }
 
-    static object List(IReadOnlyList<FleetMachine> machines, bool withNames, DateTimeOffset now)
+    static object List(IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now)
     {
-        return new
-        {
-            sessions = machines.SelectMany(m => m.Sessions.Select(s => new FleetListSession(
-                m.Id, s.Node, s.State, s.Since, Math.Max(0, (long)(now - s.Since).TotalSeconds), m.Online, withNames ? s.Name : null, m.Name, s.Evidence, m.MessagingTrust))).ToList(),
-            machines = machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => new FleetListMachine(
-                m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated)).ToList(),
-        };
+        var (sessions, machines) = Project(roster, withNames, now);
+        return new { sessions, machines };
     }
+
+    // The one allow-listed projection, paged or not.
+    static (List<FleetListSession> Sessions, List<FleetListMachine> Machines) Project(IReadOnlyList<FleetMachine> machines, bool withNames, DateTimeOffset now) => (
+        machines.SelectMany(m => m.Sessions.Select(s => new FleetListSession(
+            m.Id, s.Node, s.State, s.Since, Math.Max(0, (long)(now - s.Since).TotalSeconds), m.Online, withNames ? s.Name : null, m.Name, s.Evidence, m.MessagingTrust))).ToList(),
+        machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => new FleetListMachine(
+            m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated)).ToList());
 }

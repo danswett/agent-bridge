@@ -14,7 +14,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 { "id": 3, "op": "fleet.list", "data": { "include": "content" } }
 ```
 
-`include` is optional. Reply:
+`include` is optional, as is `page` ([Paging](#paging)). Reply:
 
 ```text
 {
@@ -38,6 +38,25 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 - A machine that is offline or has not reported lately has no fresh record. Its last accepted rows are kept in memory and listed with `machineOnline: false` and `stale: true` (#2643), for at most 24 hours. A refused out-of-order record also leaves them stale. They drop at once when the machine leaves the relay's `registry` and `known` lists, the signed device roster, or this host's relay connection. Once the host holds a pinned, verified device roster, only its serving hosts are read; without a pin, rows pass unverified as before. A pin that is unreadable, another account's or not yet verified refuses the read instead (#3262). `fleet.find` verification, matching and result precedence are unchanged; stale rows are never live, and a known-only machine has no session to match.
 - Each accepted call invokes the `AuditFleetList` hook with the agent's principal. It records nothing until the audit log (#1401) is assigned to it.
 - Reads the relay registry including its terminal `known` metadata (see [roster.md](roster.md)); needs a relay connection. The transport's default registry read remains records-only; the fleet reader explicitly includes `known`.
+
+### Paging
+
+One message holds at most 65,519 bytes, so a large fleet's unpaged reply is refused as `response too large`. A client that expects that asks for pages; a call without `page` is answered exactly as above.
+
+```json
+{ "id": 4, "op": "fleet.list", "data": { "include": "content", "page": {} } }
+{ "id": 5, "op": "fleet.list", "data": { "page": { "cursor": "<page.next>" } } }
+```
+
+Each reply is `sessions`, the full `machines` list, and `"page": { "snapshot", "index", "count", "rows", "next" }`.
+
+- `page: {}` takes one roster read and cuts it into pages of whole machines, in the unpaged order. A page is at most 60,000 bytes as a response; a machine too big for that gets a page to itself.
+- `index` runs from 0 to `count - 1`. `rows` is the session total across all pages. `next` is the cursor for the following page, `null` on the last. An empty fleet is one page.
+- The host holds that snapshot for the connection for 15 seconds from the first page, so a change between pages is not seen. A cursor call reads only `page`; `include` and `fresh` are those of the first page. A page may be asked for again while the snapshot is held.
+- A cursor that is unknown, malformed, expired, from another connection or credential, or replaced by a newer `page: {}` is refused with `refused: fleet.list page ...`. So is a `page` that is not an object. A later page also fails the first read's account and messaging-mode checks, which discards the snapshot.
+- Each page call is authorized, audited and counted as a call.
+- A host that predates paging ignores `page` and answers unpaged: a reply with no `page` member is the whole list.
+- A client uses the list only when it has every page of one snapshot: the same `snapshot`, `count` and `rows`, each `index` in turn, no machine on two pages and `rows` sessions in all. Anything else is a failed read, not a shorter fleet.
 
 ## `fleet.find`
 
