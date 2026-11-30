@@ -37,7 +37,7 @@ public sealed partial class MainViewModel
         }
     }
 
-    bool Folded(SessionCardViewModel card) => Order.Groups.GroupOf(KeyOf(card)) is { } id && Order.IsGroupCollapsed(id);
+    bool Folded(SessionCardViewModel card) => !Order.IsPinned(KeyOf(card)) && Order.Groups.GroupOf(KeyOf(card)) is { } id && Order.IsGroupCollapsed(id);
 
     void RestoreSelection(Machine machine)
     {

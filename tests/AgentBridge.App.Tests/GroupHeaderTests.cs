@@ -55,7 +55,7 @@ public sealed class GroupHeaderTests : IDisposable
         main.SetGroupCollapsed(work, true);
         Assert.Equal(["c", "a"], Ids(main));  // b is folded away; c asks, so it stays
         var header = Assert.Single(Card(main, "c").GroupHeaders);
-        Assert.Equal((false, 2, 1, "Work · 2 · 1 need you"), (header.Expanded, header.Count, header.Needs, header.Text));
+        Assert.Equal((false, 2, 1, "Work · 2 · 1 needs you"), (header.Expanded, header.Count, header.Needs, header.Text));
         Assert.False(main.CanMove(Card(main, "c"), 1));  // its neighbour in the group is folded away: a move would step over a row nobody sees
         Assert.False(main.Move(Card(main, "c"), 1));
         main.SetGroupCollapsed(work, false);
@@ -81,8 +81,61 @@ public sealed class GroupHeaderTests : IDisposable
         main.Open(null, "b");
         Assert.Equal(["a", "b"], Ids(main));  // the session open is never folded away
         Assert.DoesNotContain(main.TrailingGroupHeaders, h => h.Name == "Work");
+        main.Open(null, "a");
+        Assert.Equal(["a"], Ids(main));  // and folded away again once another is
+        main.Open(null, "b");
         main.Selected = null;
-        Assert.Equal(["a"], Ids(main));  // and folded away again once it is not
+        Assert.Equal(["a"], Ids(main));  // or none
+    }
+
+    [Fact]
+    public async Task Pressing_the_header_on_the_list_folds_the_group_and_pressing_it_again_unfolds_it()
+    {
+        await using var local = Host();
+        var main = Show(local, null, ("a", false), ("b", false));
+        var work = main.CreateGroup("Work");
+        main.MoveToGroup(Card(main, "b"), work);
+        Assert.Single(Card(main, "b").GroupHeaders).Toggle();
+        Assert.Equal(["a"], Ids(main));
+        Assert.Single(Card(main, "a").GroupHeaders).Toggle();
+        Assert.Equal(["b", "a"], Ids(main));
+        Assert.True(Assert.Single(Card(main, "b").GroupHeaders).Expanded);
+    }
+
+    // followed: a row in no group comes after the folded group (it takes the header); otherwise the list's end does.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Each_header_shows_exactly_once_while_an_update_is_held_for_someone_typing(bool followed)
+    {
+        await using var local = Host();
+        var main = Show(local, null, ("a", true), ("c", false));
+        var work = main.CreateGroup("Work");
+        main.MoveToGroup(Card(main, "a"), work);
+        if (!followed) { main.SetPinned(Card(main, "c"), true); }
+        main.SetGroupCollapsed(work, true);
+        Card(main, "c").Editing = true;
+        string[] Shown() => [.. main.Sessions.SelectMany(c => c.GroupHeaders.Select(h => c.Id)), .. main.TrailingGroupHeaders.Select(_ => "end")];
+        local.Sessions.Upsert(Make.Session("a"));  // answered: a folds away
+        Assert.Equal([followed ? "c" : "end"], Shown());
+        local.Sessions.Upsert(Make.Session("a", question: Make.Choice()));  // asks again: a is back
+        Assert.Equal(["a"], Shown());
+    }
+
+    [Fact]
+    public async Task A_pinned_row_still_moves_when_its_group_is_folded_and_a_folded_groups_rows_are_not_dragged()
+    {
+        await using var local = Host();
+        var main = Show(local, null, ("a", true), ("b", true), ("c", false), ("d", false));
+        var work = main.CreateGroup("Work");
+        foreach (var id in new[] { "a", "b", "c", "d" }) { main.MoveToGroup(Card(main, id), work); }
+        main.SetPinned(Card(main, "c"), true);
+        main.SetPinned(Card(main, "d"), true);
+        main.SetGroupCollapsed(work, true);
+        var shown = Ids(main);
+        Assert.False(main.Place(main.KeyOf(Card(main, shown[3])), Card(main, shown[2]), after: false));
+        Assert.Equal(shown, Ids(main));
+        Assert.True(main.Move(Card(main, shown[1]), -1));
     }
 
     [Fact]
@@ -109,6 +162,8 @@ public sealed class GroupHeaderTests : IDisposable
         (string Id, bool Open)? asked = null;
         new GroupHeader("g", "Work", 2, 0, true, (id, open) => asked = (id, open)).Toggle();
         Assert.Equal(("g", false), asked);
+        Assert.Equal("Work · 3", new GroupHeader("g", "Work", 3, 2, true).Text);  // open: the rows say who needs you
+        Assert.Equal("Work · 3 · 2 need you", new GroupHeader("g", "Work", 3, 2, false).Text);
         var empty = new GroupHeader("g", "Work", 0, 0, false);
         Assert.Equal(("Work · 0", true, 0f), (empty.Text, empty.Empty, empty.Angle));
     }
@@ -121,7 +176,9 @@ public sealed class GroupHeaderTests : IDisposable
         while (root is not null && !File.Exists(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionsPage.xaml"))) { root = root.Parent; }
         XDocument Load(string file) => XDocument.Load(Path.Combine(root!.FullName, "src", "AgentBridge.App", file));
         var button = Load("GroupHeaderView.xaml").Descendants().Single(e => e.Name.LocalName == "DisclosureButton");
-        Assert.Equal("GroupHeader", (string?)button.Attribute("AutomationProperties.AutomationId"));
+        Assert.Equal("{x:Bind Header.AutomationId, Mode=OneWay}", (string?)button.Attribute("AutomationProperties.AutomationId"));
+        Assert.Equal("GroupHeader-g", new GroupHeader("g", "Work", 0, 0, true).AutomationId);
+        Assert.Equal("OnToggle", (string?)button.Attribute("Click"));
         Assert.Equal("{x:Bind Header.Text, Mode=OneWay}", (string?)button.Attribute("AutomationProperties.Name"));
         Assert.Equal("{x:Bind Header.Expanded, Mode=OneWay}", (string?)button.Attribute("IsExpanded"));
         Assert.Contains(Load("SessionRow.xaml").Descendants(), e => (string?)e.Attribute("ItemsSource") == "{x:Bind Card.GroupHeaders, Mode=OneWay}");

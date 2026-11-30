@@ -3717,7 +3717,9 @@ against that platform's own guidelines before it is built.
   (#1618 G5a): it sits over the group's first listed row (the next row when the group has none
   listed, the list's end when none follows); a collapsed group lists its rows that need you and the
   session open. Collapse is this device's, outside the group registers. Not built yet: the unread
-  dot, hiding a group with no match under a machine tab. *To verify* against Fluent's list and tree guidance.
+  dot, hiding a group with no match under a machine tab, a header's menu, ← and →, headers in the
+  arrow order, moving a group, creating or filling a group from the app, UIA Expand and Collapse
+  folding the list (a press does), and a UIA self-test stage. *To verify* against Fluent's list and tree guidance.
 - **PWA:** the header is a `<button aria-expanded aria-controls>` in the list's arrow order,
   and its rows sit in an element with `role="group"` named for the group. A phone's Move to
   group is a sheet.

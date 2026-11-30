@@ -16,7 +16,7 @@
             Background="{ThemeResource SubtleFillColorTransparentBrush}"
             Foreground="{ThemeResource AbText}"
             CornerRadius="{StaticResource AbRadiusControl}"
-            AutomationProperties.AutomationId="GroupHeader"
+            AutomationProperties.AutomationId="{x:Bind Header.AutomationId, Mode=OneWay}"
             AutomationProperties.Name="{x:Bind Header.Text, Mode=OneWay}"
             IsExpanded="{x:Bind Header.Expanded, Mode=OneWay}"
             Click="OnToggle">
