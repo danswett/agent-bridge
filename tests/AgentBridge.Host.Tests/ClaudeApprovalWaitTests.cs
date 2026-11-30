@@ -18,6 +18,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
     const string Session = "88888888-8888-4888-8888-888888888888";
     const string Person = "person:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const string Op = "approval.wait";
+    static readonly TimeSpan Bound = TimeSpan.FromSeconds(15); // an op that should answer at once but waits fails here instead of hanging
     readonly string root = Path.Combine(Path.GetTempPath(), "abaw-" + Guid.NewGuid().ToString("N")[..8]);
     readonly FakeTimeProvider clock = new();
     readonly List<string> logs = [];
@@ -216,7 +217,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         await using var ch = await ConnectAsync(Serve(on: true));
         var command = new string('x', ClaudeApprovalBroker.PreviewMax + 1);
 
-        var reply = await ch.CallAsync(Op, new { @event = Event(command) });
+        var reply = await ch.CallAsync(Op, new { @event = Event(command) }).WaitAsync(Bound);
 
         Assert.Equal(("none", "truncated"), (Verdict(reply), Reason(reply)));
         Assert.Equal(ClaudeApprovalBroker.Result.Unknown, broker.Resolve(Person, Session, Id(command), Shown(command), "allow"));
@@ -232,7 +233,8 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
 
         await ch.DisposeAsync();
 
-        for (var i = 0; i < 400 && broker.Resolve(Person, Session, Id("echo hi"), Shown("echo hi"), "allow") != ClaudeApprovalBroker.Result.Unknown; i++) { await Task.Delay(25); }
+        ClaudeApprovalBroker.Result Peek() => broker.Resolve(Person, Session, Id("echo hi"), new string('0', 64), "allow"); // a wrong digest never answers it
+        for (var i = 0; i < 400 && Peek() != ClaudeApprovalBroker.Result.Unknown; i++) { await Task.Delay(25); }
         Assert.Equal(ClaudeApprovalBroker.Result.Unknown, broker.Resolve(Person, Session, Id("echo hi"), Shown("echo hi"), "allow"));
     }
 
@@ -250,7 +252,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         if (!OperatingSystem.IsWindows()) { return; }
         await using var ch = await ConnectAsync(Serve(on: true));
 
-        var reply = await ch.CallAsync(Op, new { @event = text });
+        var reply = await ch.CallAsync(Op, new { @event = text }).WaitAsync(Bound);
 
         Assert.Equal(("none", "bad-event"), (Verdict(reply), Reason(reply)));
         Assert.Equal(ClaudeApprovalBroker.Result.Unknown, broker.Resolve(Person, Session, Id("x"), Shown("x"), "allow"));
@@ -265,7 +267,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
 
         foreach (var request in new object[] { new { }, new { @event = 7 }, new { @event = tooBig }, new { command = "echo hi" } })
         {
-            var reply = await ch.CallAsync(Op, request);
+            var reply = await ch.CallAsync(Op, request).WaitAsync(Bound);
             Assert.Equal(("none", "bad-event"), (Verdict(reply), Reason(reply)));
         }
     }
