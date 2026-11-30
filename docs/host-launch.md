@@ -72,6 +72,14 @@ is work, so `.git/info/exclude`, `core.excludesFile` and `.gitignore` matches, a
 runs with no inherited `GIT_*` variable (a `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE` of the host's own would aim it
 at another repository), is pointed at the session's folder with `-C`, and its machine-readable output is NUL-separated.
 
+Resume (#4318, [agent-resume.md](design/agent-resume.md)): `fleet.resume {version:1, request, session}` on the agent's pipe
+resumes a fleet worker in place for a coordinator, the same pipe guard as `fleet.end`. The caller's own recorded launch role
+must be listed in `agents.resume.roles` (the person sets it; empty = off); the session must be one the launch record shows
+a fleet launch, ended, and not the caller's own; it restarts with the settings the host recorded for it, never wider and
+never the machine's defaults (none recorded refuses). The launch record keeps one fleet record per session: the resume's
+replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
+`busy`; every request is audited. Sessions launched before this shipped have no recorded role, so they cannot resume.
+
 ## Answering `launch.options` without waiting for Agency (#1527)
 
 Agency's `hub list-local-sessions --json` took 18.5 s on a cold run against its 20 s cap, so
@@ -106,6 +114,23 @@ An agent's `launch.options` exposes only installed agents from `agents.inbound.l
 and isolated, approved workspace labels in that grant. It retains offered models,
 efforts and contexts, but no paths, resumable sessions, profiles or trust questions.
 The read scope is sufficient; missing or revoked credentials cannot read these choices.
+
+## Fleet launch caps (#2770)
+
+The fleet route is a script credential with the `launch:fleet` grant, in a ticked, isolated workspace. **The F7 dispatcher starts its workers through this route**, so
+these caps are the dispatcher's: it stays at **6 workers running and 8 launches an hour until the owner raises them**. Three settings, all in the host's config and set
+only by the person at the machine (never read from a wire request, and nothing an agent can call changes them):
+
+- `agents.fleetLaunch.enabled`: the route itself, **off by default**. Off, every fleet launch is refused whatever else is right.
+- `agents.limits.fleetPerHour` (default 8) and `agents.limits.liveFleetWorkers` (default 6): the owner can raise them to a hard ceiling of **60** each. A larger
+  number is read as 60 (not an error, so it never turns the route off), and zero, a negative or anything that is not a whole number is read as the default: never unlimited.
+
+Admission is atomic and survives a restart: the hourly count and the live count are taken from the host's durable launch record inside its own lock, and a new fleet
+launch reserves its slot in the same step, so two launches at once cannot both take the last one. A fleet launch refused for a cap says which cap and its number in the
+refusal reason it returns to the caller. A reservation is never held forever: when the worker exits before its session registers, the launch fails and the slot is released at once; a reservation
+whose host crashed before the worker registered stops counting after 40 minutes (the longest follow window, a folder-trust question, is 30 minutes, plus 10), so a
+run of failed workers cannot starve the dispatcher. The unregistered record itself stays, so a process that is somehow still running is never adopted.
+Agent-started sessions and coordinators have their own caps above and are not counted here, so a full fleet never blocks a coordinator.
 
 Only the person at the machine changes `agents.limits` in the host's config.
 The hourly defaults and ceilings are 3 launches per agent, 10 per machine and 20
@@ -312,8 +337,12 @@ For a host-supplied `agent:` principal, the launcher checks only the result of t
 launch's `Worktrees.Create`, immediately after creation and before reservation, credentials
 or process start. Existing trees, resumes and transfers cannot take this path. W1's check
 requires isolation, host provenance, the approved repository/subdirectory, detached HEAD
-and clean state, and refuses Claude project configuration or links. Only Claude's list is
-confirmed; other agents fail closed. A missing or thrown check also refuses.
+and clean state, and refuses links and the agent's project configuration. Claude's and
+Codex's lists are confirmed ([agent-launch-scope.md §3](design/agent-launch-scope.md#3-what-an-agent-launch-may-contain),
+which also says what the check cannot guarantee for Codex); other agents fail closed. A
+missing or thrown check also refuses. A Codex launch that passes is still refused, on every
+`agent:` route (a grant's and `fleet.launch` included), unless a worker credential was issued
+for it; none is yet.
 
 A refusal removes only the new tree, using an in-memory creation receipt bound to this
 request and the immutable creation commit, using protected, nonrecursive removal.
@@ -327,8 +356,7 @@ ignored or otherwise unsafe data are retained with a readable cleanup reason, ne
 force-deleted. The refusal writes one agent audit
 record; an unavailable audit is reported explicitly. Repeating the request returns its
 remembered result without another tree or audit, and a removed tree spends no worktree slot.
-The start turn is released on refusal. Hourly caps and pipe activation remain separate work:
-the local pipe still refuses agent launches. Person launches and folder-trust handling are
+The start turn is released on refusal. Person launches and folder-trust handling are
 unchanged; user-profile agent settings still apply.
 
 ## Reclaiming finished worktrees
@@ -559,10 +587,17 @@ Prompts and attachment names are never logged, only their length and count.
 A person at the machine may run `agent-bridge-host scripts grant-fleet <name>` or
 `scripts revoke-fleet <name>` (optionally `--profile <name>`); agents and script connections cannot.
 The separate `launch:fleet` grant is off for each newly minted credential.
-Activation remains closed until atomic, durable fleet hourly/live admission is wired (#2770);
-enabling a credential's grant does not yet enable dispatch.
+Dispatch also needs the owner's route switch, `agents.fleetLaunch.enabled` (off by default), and is bounded by the fleet caps (see "Fleet launch caps" below);
+enabling a credential's grant alone does not enable dispatch.
 Set `agents.enabled` true and list workspace labels in `agents.fleet.workspaces`
 (empty by default). Fleet launches require an explicitly named agent, permissions and
 an approved isolated workspace; they refuse inherited extra arguments, profiles, resumes,
 transfers and attachments. A fresh worktree is checked before starting; its worker receives
 only `read+reply`, and the durable launch audit records `grant: fleet`.
+
+**`diskLow` (runbook, #2771).** With under 1 GiB free on the profile's disk the host refuses to turn the fleet grant on
+(`grants issue`, `scripts grant-fleet`) and refuses every fleet launch (a script's and a grant's), with code `diskLow`, and `host.status` shows
+`diskLow: ... MiB free`. Free some space on the profile's drive; the next launch goes through, with no restart. If the free space cannot be read at all
+the launch is **not** refused: it is allowed, the log says so once, and `host.status` shows `disk unknown`. Fleet workers are not ended for idling:
+a grant-launched fleet worker takes a live slot like any agent-started session, but the 2 hour `agentLaunchedIdleHours` policy never lists it
+(`AgentLimits.IdleSessions` skips sessions bound with `fleet`). Ordinary agent-started sessions are still listed.

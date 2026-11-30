@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
+using System.Text.RegularExpressions;
 using AgentBridge.Protocol;
 using Microsoft.Win32.SafeHandles;
 
@@ -20,6 +21,12 @@ public interface IProcessInspector
     // The processes that have a file open, where the OS can say (Windows' Restart Manager);
     // empty elsewhere or when it cannot be read. Only ever asked, never acted on.
     IReadOnlyList<int> FileHolders(string path) => [];
+
+    // For a process that is one of Codex's own helper programs (Codex 0.172's codex-code-mode-host, which
+    // holds a session's thread lock for the terminal it runs under, #3644): the processes above it, nearest
+    // first, as far as each started no later than the one below. Empty for any other process, or where it
+    // cannot be read. Only ever asked, never acted on.
+    IReadOnlyList<int> CodexHelperAncestors(int pid) => [];
 
     // The same, and whether the list is known to be complete. Discovery can live with a
     // process it could not identify; deleting a worktree cannot, so the reclaimer asks this.
@@ -50,7 +57,7 @@ public sealed record AgentProcessObservation(IReadOnlyList<AgentProcess> Process
 
 // The real machine, on Windows, macOS and Linux. Only reads: it opens a process for
 // query-limited information and nothing more.
-public sealed class SystemProcessInspector : IProcessInspector
+public sealed partial class SystemProcessInspector : IProcessInspector
 {
     // Reading a command line costs a syscall on Windows and Linux, and a `ps` on macOS, so
     // each answer is kept against pid and start time: a pid alone is reused, and a
@@ -66,6 +73,23 @@ public sealed class SystemProcessInspector : IProcessInspector
     public IReadOnlyList<AgentProcess> GetAgentProcesses(AgentKind agent) => Scan(agent).Processes;
 
     public AgentProcessObservation Observe(AgentKind agent) => Scan(agent);
+
+    // Codex's own helper programs, which are named codex-* but are not the codex executable the host lists.
+    internal static bool IsCodexHelper(string? processName) =>
+        string.Equals(processName, "codex-code-mode-host", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(processName, "codex-windows-sandbox-setup", StringComparison.OrdinalIgnoreCase);
+
+    public IReadOnlyList<int> CodexHelperAncestors(int pid)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            if (!IsCodexHelper(process.ProcessName)) { return []; }
+            var started = new DateTimeOffset(process.StartTime.ToUniversalTime(), TimeSpan.Zero);
+            return AgentBridge.Hooks.Ancestry.ParentOf(pid) is { } parent ? Ancestors(parent, started, AgentBridge.Hooks.Ancestry.ParentOf, StartOf) : [];
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException) { return []; }
+    }
 
     public bool IsOwnChild(AgentProcess process) =>
         HostStarted.Value is { } started && StartedBy(process, Environment.ProcessId, started, AgentBridge.Hooks.Ancestry.ParentOf);
@@ -104,14 +128,11 @@ public sealed class SystemProcessInspector : IProcessInspector
         };
         if (name is null) { return new([], true); }
 
-        var listed = true;
         var listing = new List<ListedProcess>();
         var seen = new HashSet<int>();
-        foreach (var candidate in CandidateNames(name))
+        var running = RunningImages(agent, name, out var listed);
+        foreach (var (candidate, processes) in running)
         {
-            Process[] processes;
-            try { processes = Process.GetProcessesByName(candidate); }
-            catch (Exception e) when (e is InvalidOperationException or Win32Exception or PlatformNotSupportedException) { listed = false; continue; }
             foreach (var process in processes)
             {
                 using (process)
@@ -156,6 +177,47 @@ public sealed class SystemProcessInspector : IProcessInspector
         }
         return observation;
     }
+
+    // The running processes whose image is one this agent runs as, grouped by image, and whether they
+    // could all be listed. Codex's is asked for by every image on the machine, since the executable
+    // WinGet installs is named codex-x86_64-pc-windows-msvc.exe, which asking for "codex" never
+    // lists: a Codex launched from here then never appeared (#3644).
+    static List<(string Candidate, Process[] Processes)> RunningImages(AgentKind agent, string name, out bool listed)
+    {
+        listed = true;
+        var groups = new List<(string, Process[])>();
+        if (agent != AgentKind.Codex)
+        {
+            foreach (var candidate in CandidateNames(name))
+            {
+                try { groups.Add((candidate, Process.GetProcessesByName(candidate))); }
+                catch (Exception e) when (e is InvalidOperationException or Win32Exception or PlatformNotSupportedException) { listed = false; }
+            }
+            return groups;
+        }
+        Process[] all;
+        try { all = Process.GetProcesses(); }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception or PlatformNotSupportedException) { listed = false; return groups; }
+        foreach (var process in all)
+        {
+            string image;
+            try { image = process.ProcessName; }
+            catch (Exception e) when (e is InvalidOperationException or Win32Exception or NotSupportedException) { image = ""; }
+            if (IsCandidateImage(agent, name, image)) { groups.Add((image, [process])); } else { process.Dispose(); }
+        }
+        return groups;
+    }
+
+    // Whether a process image (its name without the extension) is one the agent runs as: its own
+    // executable, or a runtime an npm install runs it in. Codex's vendored binary too
+    // (codex-<arch>-<vendor>-<os>-<abi>, as WinGet installs it), but not its helper programs
+    // (codex-code-mode-host, codex-windows-sandbox-setup), which are named codex-* as well.
+    internal static bool IsCandidateImage(AgentKind agent, string name, string image) =>
+        CandidateNames(name).Contains(image, StringComparer.OrdinalIgnoreCase)
+        || (agent == AgentKind.Codex && VendoredCodexImage().IsMatch(image));
+
+    [GeneratedRegex("^codex-(x86_64|aarch64|arm64|i686|armv7)-[a-z0-9_.-]+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex VendoredCodexImage();
 
     // How far up an executable's ancestry a launcher is looked for: npx, a shell and the loader
     // between it and the executable are three; the hooks read as far.
