@@ -5,18 +5,50 @@ using AgentBridge.Host.Delivery.Launch;
 
 namespace AgentBridge.Host;
 
-// A temporary raise of the FLEET caps (#2768). The owner writes `agents.limits.raise` in the host's config at the machine; nothing on a wire, no CLI and nothing an
-// agent can call sets it. The host stamps the first time it reads a given block (a digest and the time, in the profile folder), and the raise holds for 4 hours from
-// that stamp: the expiry is STORED, so a restart keeps it, repeated reads never extend it, an edited block is a new block with a new 4 hours, and the config cannot
-// carry a longer expiry because none is read from it. Anything that goes wrong (the stamp cannot be read or written, a clock that moved back) leaves the base limits.
+// A temporary raise of the FLEET caps (#2768). The owner writes `agents.limits.raise` in the host's config at the machine; it is never read from a wire request, and
+// the host's commands and pipe do not let an agent session set it. That is a safety rail, not a security boundary (docs/design/agent-principals.md 1.3): the config
+// and the stamp are ordinary files of the user, so a same-user process that writes them can change the limits, or delete the stamp and get a new 4 hours.
+// The serving host reads the block when it starts, every minute (WatchAsync) and at each fleet launch it checks. The first read stamps it (a digest and the time, in
+// the profile folder), and the raise holds for 4 hours from that stamp: the expiry is STORED, so a restart keeps it, repeated reads never extend it, a different
+// block gets a new 4 hours, and no expiry is read from the config. Anything that goes wrong (the stamp cannot be read or written, a clock moved back) leaves the base limits.
 internal static class LimitRaise
 {
     public static readonly TimeSpan Lifetime = TimeSpan.FromHours(4);
+    public static readonly TimeSpan ReadEvery = TimeSpan.FromMinutes(1);
     static readonly TimeSpan ClockSkew = TimeSpan.FromMinutes(5);
     const string FileName = "limit-raise.json";
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    static readonly object Gate = new();
 
     sealed record Stamp(string Digest, DateTimeOffset StartedAt, bool Lapsed);
+
+    // Starts the 4 hours and records the lapse whether or not a launch is ever asked for. The first read is made before this returns.
+    public static async Task WatchAsync(string folder, TimeSpan every, TimeProvider time, AgentAuditLog? audit, Action<string> log, CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(every, time);
+        try
+        {
+            do
+            {
+                try { Admission(folder, time.GetUtcNow(), audit); }
+                // One failed read must not end the watch.
+                catch (Exception e) { log($"the fleet limit raise could not be read: {e.GetType().Name}"); }
+            }
+            while (await timer.WaitForNextTickAsync(ct));
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    // The config as it is now. A fleet launch gets no limits from a config with a problem, but a block that config holds still starts its 4 hours.
+    public static FleetLimits? Admission(string folder, DateTimeOffset now, AgentAuditLog? audit)
+    {
+        lock (Gate) // the watch and a launch never stamp over each other
+        {
+            var (policy, problem) = HostSettings.CurrentAgents(folder);
+            var limits = Effective(folder, policy.Limits.Launch, now, audit);
+            return problem is null ? limits : null;
+        }
+    }
 
     public static FleetLimits Effective(string folder, AgentLaunchLimits limits, DateTimeOffset now, AgentAuditLog? audit)
     {

@@ -3,8 +3,8 @@ using AgentBridge.Host;
 using AgentBridge.Host.Delivery.Launch;
 using Xunit;
 
-// #2768: the owner may raise the FLEET caps temporarily. The raise is a block in the host's config at the machine (never a wire request); the host stamps the first
-// time it sees a given block, so the 4 hours are stored, not a timer: a restart keeps them, an edited block starts new ones, and a longer expiry cannot be written.
+// #2768: the owner may raise the FLEET caps temporarily. The raise is a block in the host's config at the machine (never a wire request); the serving host stamps its
+// first read of a given block, so the 4 hours are stored: a restart keeps them, a different block starts new ones, and the config holds no expiry.
 public sealed class LimitRaiseTests : IDisposable
 {
     readonly string folder = Directory.CreateTempSubdirectory("ab-limit-raise-").FullName;
@@ -120,6 +120,71 @@ public sealed class LimitRaiseTests : IDisposable
         Assert.Contains("started", rows[0]);
         Assert.Contains("fleetPerHour 20", rows[0]);
         Assert.Contains("lapsed", rows[1]);
+    }
+
+    sealed class Clock : TimeProvider
+    {
+        public DateTimeOffset Now = T0;
+        public volatile bool FailOnce;
+        public int Reads;
+        public override DateTimeOffset GetUtcNow()
+        {
+            Interlocked.Increment(ref Reads);
+            if (FailOnce) { FailOnce = false; throw new InvalidOperationException("no time"); }
+            return Now;
+        }
+        public async Task AnotherRead()
+        {
+            var seen = Volatile.Read(ref Reads);
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while (Volatile.Read(ref Reads) == seen) { await Task.Delay(5, limit.Token); }
+        }
+    }
+
+    void Config(string agents) => File.WriteAllText(Path.Combine(folder, HostSettings.FileName), "{\"version\":1,\"agents\":" + agents + "}");
+
+    [Fact]
+    public async Task The_watch_starts_the_four_hours_at_its_first_read_and_records_the_lapse_with_no_launch_ever_asked()
+    {
+        Config("""{"limits":{"raise":{"fleetPerHour":20}}}"""); // the route is off: no launch will ever be checked
+        var clock = new Clock();
+        var logged = new List<string>();
+        using var stop = new CancellationTokenSource();
+        var watch = LimitRaise.WatchAsync(folder, TimeSpan.FromMilliseconds(10), clock, new AgentAuditLog(folder), logged.Add, stop.Token);
+        Assert.True(File.Exists(Path.Combine(folder, "limit-raise.json"))); // stamped before the call returned
+        clock.FailOnce = true; // one failed read does not end the watch
+        await clock.AnotherRead();
+        clock.Now = T0 + TimeSpan.FromHours(4);
+        await clock.AnotherRead();
+        stop.Cancel();
+        await watch;
+        var rows = Rows();
+        Assert.Equal(2, rows.Length);
+        Assert.Contains("started", rows[0]);
+        Assert.Contains("lapsed", rows[1]);
+        Assert.Contains(logged, l => l.Contains("InvalidOperationException"));
+    }
+
+    [Fact]
+    public void A_config_with_a_problem_gives_a_launch_no_limits_but_its_block_still_starts_the_four_hours()
+    {
+        Config("""{"unknown":1,"limits":{"raise":{"fleetPerHour":20}}}""");
+        Assert.Null(LimitRaise.Admission(folder, T0, null));
+        Config("""{"limits":{"raise":{"fleetPerHour":20}}}""");
+        Assert.Equal(20, LimitRaise.Admission(folder, T0 + TimeSpan.FromHours(3), null)?.PerHour);
+        Assert.Equal(8, LimitRaise.Admission(folder, T0 + TimeSpan.FromHours(4), null)?.PerHour);
+    }
+
+    [Fact]
+    public void Serve_watches_the_raise_every_minute_and_each_fleet_launch_reads_it_the_same_way()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
+        // At the start of a line, so a call that is commented out does not count.
+        Assert.Matches(@"(?m)^\s*_ = LimitRaise\.WatchAsync\(identity\.Folder, LimitRaise\.ReadEvery, TimeProvider\.System, agentAudit, Log, stop\.Token\);", program);
+        Assert.Matches(@"(?m)^\s*FleetAdmission = \(\) => serveFolder is null \? null : LimitRaise\.Admission\(serveFolder, DateTimeOffset\.UtcNow, audit\),", program);
+        Assert.Equal(TimeSpan.FromMinutes(1), LimitRaise.ReadEvery);
     }
 
     [Fact]

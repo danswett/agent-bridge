@@ -118,8 +118,8 @@ The read scope is sufficient; missing or revoked credentials cannot read these c
 ## Fleet launch caps (#2770)
 
 The fleet route is a script credential with the `launch:fleet` grant, in a ticked, isolated workspace. **The F7 dispatcher starts its workers through this route**, so
-these caps are the dispatcher's: it stays at **6 workers running and 8 launches an hour until the owner raises them**. Three settings, all in the host's config and set
-only by the person at the machine (never read from a wire request, and nothing an agent can call changes them):
+these caps are the dispatcher's: it stays at **6 workers running and 8 launches an hour until the owner raises them**. Three settings, all in the host's config, for the
+person at the machine to set (never read from a wire request; who else can change the files is under "Tuning the limits"):
 
 - `agents.fleetLaunch.enabled`: the route itself, **off by default**. Off, every fleet launch is refused whatever else is right.
 - `agents.limits.fleetPerHour` (default 8) and `agents.limits.liveFleetWorkers` (default 6): the owner can raise them to a hard ceiling of **60** each. A larger
@@ -134,9 +134,14 @@ Agent-started sessions and coordinators have their own caps above and are not co
 
 ## Tuning the limits (#2768)
 
-All of these live under `agents.limits` in `config.json` in the profile folder. To change one, a person at the machine edits that file. They cannot be changed from inside
-an agent session: the host's command line refuses every config change there (exit 4, #67), `config set` refuses these keys anywhere, and nothing an agent can call writes them.
-The launch limits are read afresh for each check, so a change applies at the next launch with no restart.
+All of these live under `agents.limits` in `config.json` in the profile folder. To change one, a person at the machine edits that file. The launch limits are read
+afresh for each check, so a change applies at the next launch with no restart.
+
+**Who can change them.** The host's commands and pipe do not let an agent session change them: the command line refuses every config change from inside one (exit 4,
+#67), `config set` has no key for them, and no pipe or relay request writes them. That is **a safety rail, not a security boundary**
+([agent principals](design/agent-principals.md), 1.3): `config.json` and `limit-raise.json` (below) are ordinary files of the same user. Any process of that user that
+can write files, an agent session included (a fleet worker can run with Allow all), can edit `agents.limits` directly, or delete or edit `limit-raise.json` and so give
+a lapsed raise a new 4 hours.
 
 | Limit | Default | Bounds | What to watch |
 |---|---|---|---|
@@ -150,14 +155,17 @@ The same key also holds the message limits (`maxDepth` 3, `conversationMessages`
 be lowered, see [host-config.md](host-config.md)). `capRebuilding`, in [the launch design](design/agent-launch-scope.md), is not reported by this host yet.
 
 **A temporary raise of the fleet caps.** To lift `fleetPerHour` and `liveFleetWorkers` for a while, write `agents.limits.raise` with the values wanted
-(for example `{ "fleetPerHour": 20, "liveFleetWorkers": 12 }`). The raise lasts **4 hours from the moment the host first reads that block**, then lapses by itself and the
-base limits apply again. The expiry is the host's own stamp (`limit-raise.json` in the profile folder), not a value in the config and not a timer, so a restart keeps the
-same expiry, reading it again never extends it, and a changed value starts a new 4 hours (removing the block and writing the same values again does not). A raise above 60 is 60,
-and a raise below the base limit never lowers it. Starting and lapsing are each an audit row (`fleet.limit.raise`, best effort), and a cap refusal while it lasts names it
-("limits in force: 20 an hour, 12 live; temporary raise until 14:00 UTC"). Once lapsed it stays lapsed, even if the clock is set back. If the stamp cannot be read or written,
-the raise is ignored; a damaged `limit-raise.json` is left for the person to delete. The agent-launch limits above have no raise: their default is also their ceiling.
+(for example `{ "fleetPerHour": 20, "liveFleetWorkers": 12 }`). The raise lasts **4 hours from the moment the serving host first reads that block**, then lapses by itself
+and the base limits apply again. The host reads it when it starts, once a minute while it runs, and at each fleet launch it checks, whether or not the route is on. A
+block written while the host is stopped therefore starts its 4 hours at the next start, and one in a `config.json` that does not parse, or in an `agents` section the
+host rejects as a whole, has not started. The expiry is the host's own stamp (`limit-raise.json` in the profile folder), not a value in the config, so a restart keeps
+the same expiry and reading it again never extends it. A different value starts a new 4 hours, and so does changing back to an earlier one once the host has read the
+other; removing the block and writing the same values again does not. A raise above 60 is 60, and a raise below the base limit never lowers it. Starting and lapsing
+are each an audit row (`fleet.limit.raise`, best effort; the lapse is written at the first read after the expiry, if the block is still there), and a cap refusal while
+it lasts names it ("limits in force: 20 an hour, 12 live; temporary raise until 14:00 UTC"). Once the host has recorded the lapse, setting the clock back does not bring
+the raise back; setting it back before then can make the raise last longer. If the stamp cannot be read or written, the raise is ignored; a damaged `limit-raise.json`
+is left for the person to delete. The agent-launch limits above have no raise: their default is also their ceiling.
 
-Only the person at the machine changes `agents.limits` in the host's config.
 The hourly defaults and ceilings are 3 launches per agent, 10 per machine and 20
 attempts per agent; they may be lowered, never made unlimited. The gate reads changes
 on its next check and records `rate-limited` refusals with the retry delay and caps in
