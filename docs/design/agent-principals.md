@@ -2527,11 +2527,11 @@ list.
 | | v1 stub | Full design |
 |---|---|---|
 | Envelope | `account` and `target.account` present and checked equal. Any other value is refused with `federation-unsupported` | As §7.3 |
-| Policy | `agents.links` accepted only as `[]`. Anything else is a config error that denies every agent command (fail closed) | Link statements |
+| Policy | `agents.links` accepted only as `[]`. Anything else is a problem in the `agents` section, which refuses what reads the policy (agent grant and script fleet launches, `grants issue`, `fleet.end`, `fleet.resume`, an agent's `launch.options`); `agent.send` and Home Assistant launches carry on ([host-config.md](../host-config.md)) | Link statements |
 | Display | `driverFrom.account`, `login` and `federated` defined, never set. Client vectors render a federated sender with the external marker, so the UI exists before it is reachable | Live |
 | Relay | No change | `guest` admission and link records |
 | Projection | Defined in the protocol doc as a named type, unused | Served |
-| Tests | A foreign-account envelope is refused, a non-empty `links` denies, and a federated `driverFrom` renders as external | Full matrix |
+| Tests | A foreign-account envelope is refused, a non-empty `links` is a policy problem that refuses what the Policy row says, and a federated `driverFrom` renders as external | Full matrix |
 
 ### 7.10 Full-design slices (after owner approval and a separate security review)
 
