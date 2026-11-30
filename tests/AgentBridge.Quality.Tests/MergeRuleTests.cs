@@ -1580,14 +1580,16 @@ public class MergeRuleTests
     // The pause before an old unreadable run is read once more costs nothing here.
     static MergeRuleTests() => MergeRuleCommand.UnreadableRetryAfter = TimeSpan.Zero;
 
-    static (string Posted, string Output) JudgeMain(string mainRuns, IReadOnlyDictionary<long, string> unreadable, IReadOnlyDictionary<long, int>? times = null, IReadOnlyDictionary<long, string>? plans = null, string? recordFrom = null, string annotations = "[]")
+    static (string Posted, string Output) JudgeMain(string mainRuns, IReadOnlyDictionary<long, string> unreadable, IReadOnlyDictionary<long, int>? times = null, IReadOnlyDictionary<long, string>? plans = null, string? recordFrom = null, string annotations = "[]",
+        bool readsEndAtOnce = false, List<string>? reads = null)
     {
         var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: mainRuns, unreadableRuns: unreadable, unreadableTimes: times, planRecords: plans, annotations: annotations);
         var config = WriteConfig(recordFrom: recordFrom);
         try
         {
             var output = new StringWriter();
-            MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain, utcNow: () => MainNow);
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain, utcNow: () => MainNow, startRead: readsEndAtOnce ? EndedAtOnce : null);
+            reads?.AddRange(github.RestPaths);
             return (Assert.Single(github.Posted), output.ToString());
         }
         finally
@@ -1595,6 +1597,17 @@ public class MergeRuleTests
             File.Delete(config);
         }
     }
+
+    // #4704: a read that has ended, failed or not, by the time the walk that started it looks at it. On its own thread that order is
+    // chance (it failed A_run_unreadable_on_both_reads_is_skipped_as_before on CI); here it is forced.
+    static Task<(List<JsonElement> Jobs, bool Unreadable)> EndedAtOnce(Func<(List<JsonElement> Jobs, bool Unreadable)> read)
+    {
+        var task = new Task<(List<JsonElement> Jobs, bool Unreadable)>(read);
+        task.RunSynchronously(TaskScheduler.Default);
+        return task;
+    }
+
+    static int JobReads(List<string> reads, long run) => reads.Count(p => p.Contains($"/actions/runs/{run}/jobs?", StringComparison.Ordinal));
 
     [Theory]
     [InlineData("404")]
@@ -1739,6 +1752,36 @@ public class MergeRuleTests
         var (posted, _) = JudgeMain(runs, new Dictionary<long, string> { [7] = "404" }, new Dictionary<long, int> { [7] = 2 });
 
         Assert.Contains("skipped unreadable run 7", posted, StringComparison.Ordinal);
+    }
+
+    // #4704: a third read in the same walk would find the run readable and judge it instead.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_run_unreadable_on_both_reads_is_not_read_a_third_time_by_that_walk_however_soon_they_end(bool readsEndAtOnce)
+    {
+        var runs = MainRunsAged(MainNow, (7, "completed", "success", 1, 40), (6, "completed", "success", 1, 80));
+        var reads = new List<string>();
+
+        var (posted, _) = JudgeMain(runs, new Dictionary<long, string> { [7] = "404" }, new Dictionary<long, int> { [7] = 2 }, readsEndAtOnce: readsEndAtOnce, reads: reads);
+
+        Assert.Contains("skipped unreadable run 7", posted, StringComparison.Ordinal);
+        Assert.Equal(2, JobReads(reads, 7));
+    }
+
+    // The same for a read that throws: a fresh run's one failure errors the walk that started it, never retried behind its back.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_fresh_run_s_failed_read_errors_the_walk_that_started_it_however_soon_it_ends(bool readsEndAtOnce)
+    {
+        var runs = MainRunsAged(MainNow, (7, "completed", "success", 1, 4), (6, "completed", "success", 1, 80));
+        var reads = new List<string>();
+
+        var (posted, _) = JudgeMain(runs, new Dictionary<long, string> { [7] = "500" }, new Dictionary<long, int> { [7] = 1 }, readsEndAtOnce: readsEndAtOnce, reads: reads);
+
+        Assert.Contains(" error merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Equal(1, JobReads(reads, 7));
     }
 
     // P3-2: nothing readable is a failure that still names what was skipped.
@@ -1987,16 +2030,48 @@ public class MergeRuleTests
     // A read that failed is not kept: the next walk reads the run again, as it always has. A run 7 whose first read throws (fresh, so never skipped)
     // while it is only read ahead, or that is unreadable on both reads of one walk (old, so skipped by that walk), is read again when the chain reaches it.
     [Theory]
-    [InlineData(4, "500", 1)]
-    [InlineData(60, "404", 2)]
-    public void A_run_whose_jobs_could_not_be_read_is_read_again_by_the_next_walk(int ageOfRun7, string failure, int times)
+    [InlineData(4, "500", 1, false)]
+    [InlineData(4, "500", 1, true)]
+    [InlineData(60, "404", 2, false)]
+    [InlineData(60, "404", 2, true)]
+    public void A_run_whose_jobs_could_not_be_read_is_read_again_by_the_next_walk(int ageOfRun7, string failure, int times, bool readsEndAtOnce)
     {
         var runs = MainRunsAged(MainNow, (9, "completed", "success", 1, 2), (8, "completed", "success", 1, 3), (7, "completed", "success", 1, ageOfRun7));
+        var reads = new List<string>();
 
         var (posted, _) = JudgeMain(runs, new Dictionary<long, string> { [7] = failure }, new Dictionary<long, int> { [7] = times },
-            new Dictionary<long, string> { [9] = Relies(8), [8] = Relies(7), [7] = RelyNone });
+            new Dictionary<long, string> { [9] = Relies(8), [8] = Relies(7), [7] = RelyNone }, readsEndAtOnce: readsEndAtOnce, reads: reads);
 
         Assert.True(posted.Contains(" success merge-rule ", StringComparison.Ordinal), posted);
+        Assert.Equal(times + 1, JobReads(reads, 7));
+    }
+
+    // Run 6's read, started ahead by the first walk, is held until the second walk has passed the point where it asks for run 6 too.
+    [Fact]
+    public void An_earlier_walk_s_read_that_is_still_going_is_shared_not_started_again()
+    {
+        var runs = MainRunsAged(MainNow, (9, "in_progress", null, 1, 2), (8, "completed", "success", 1, 3), (7, "completed", "success", 1, 4), (6, "completed", "success", 1, 5));
+        using var asked = new ManualResetEventSlim(false);
+        var inTime = true;
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: runs, planRecords: new Dictionary<long, string> { [8] = Relies(7), [7] = RelyNone }, restDelayFor: path =>
+        {
+            if (path.Contains($"/check-runs/{PlanJobBase + 7}/annotations", StringComparison.Ordinal)) asked.Set();
+            if (path.Contains("/actions/runs/6/jobs?", StringComparison.Ordinal) && !asked.Wait(TimeSpan.FromSeconds(20))) inTime = false;
+            return 0;
+        });
+        var config = WriteConfig();
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain, utcNow: () => MainNow);
+
+            Assert.True(inTime, "the second walk never came");
+            Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Equal(1, JobReads(github.RestPaths, 6));
+        }
+        finally
+        {
+            File.Delete(config);
+        }
     }
 
     // A parent seen running is read again: it can finish between two walks. A failure it ends in keeps main red, not passed over for an older run;
