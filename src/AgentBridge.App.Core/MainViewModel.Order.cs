@@ -81,12 +81,21 @@ public sealed partial class MainViewModel
     }
 
     // Most recent's batches (#1858): activity moves rows together, five seconds apart at most, and
-    // not while the person points at a row, has focus in one, or types.
+    // not while the person points at a row, has focus in one or in Needs you, or types.
     RecentBatch? recent;
     DateTimeOffset? recentDue;
     readonly HashSet<(SessionCardViewModel Card, RowHold Kind)> holds = [];
+    bool needsYouHeld;
 
-    bool Held => holds.Any(h => Sessions.Contains(h.Card)) || Sessions.Any(c => c.Editing);
+    bool Held => needsYouHeld || holds.Any(h => Sessions.Contains(h.Card)) || Sessions.Any(c => c.Editing);
+
+    // Focus is in Needs you, or has left it (the view's call).
+    public void HoldNeedsYou(bool on)
+    {
+        if (needsYouHeld == on) { return; }
+        needsYouHeld = on;
+        if (!on) { Release(); }
+    }
 
     // The pointer is over a row, or focus is in it (a view's call, as the pointer and focus come and
     // go). The last hold to end applies what waited, once five seconds have passed since the last batch.

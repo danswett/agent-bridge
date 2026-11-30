@@ -31,6 +31,8 @@ public sealed partial class SessionsPage : UserControl
         // reads where they are first (LanePointerLets).
         laneAnswers = new AnswerWatch(LaneItems, null, GuardLane);
         LaneItems.AddHandler(PointerPressedEvent, new PointerEventHandler(OnLanePressed), true);
+        LaneItems.GotFocus += (_, _) => HoldLaneFocus();
+        LaneItems.LostFocus += (_, _) => HoldLaneFocus();
         Loaded += (_, _) =>
         {
             Measure();
@@ -42,7 +44,7 @@ public sealed partial class SessionsPage : UserControl
             if (!LaneItems.IsHitTestVisible) { GuardLane(); }
         };
         // A lane held as the page went keeps no timer running; it is held afresh as the page comes back.
-        Unloaded += (_, _) => { laneTimer?.Stop(); laneAnswers.Stop(); SettleSelection(); };
+        Unloaded += (_, _) => { laneTimer?.Stop(); laneAnswers.Stop(); SettleSelection(); viewModel?.HoldNeedsYou(false); };
         // The list shown for the first time (one column, after a session opened at start).
         List.SizeChanged += (_, _) => Ready();
         List.Loaded += (_, _) => WatchListScroll();
@@ -200,6 +202,8 @@ public sealed partial class SessionsPage : UserControl
         // entry appearing, the entries moving, or those after a removed one shifting up into its
         // place. The lane takes no click for a moment (AnswerGuard).
         GuardLane();
+        // A focused entry that goes may raise nothing here: focus is read again once the lane has changed.
+        DispatcherQueue.TryEnqueue(HoldLaneFocus);
         if (!ready || viewModel is null || Layout?.ShowList != true || e.Action != NotifyCollectionChangedAction.Add) { return; }
         foreach (NeedsYouEntry entry in e.NewItems ?? Array.Empty<object>())
         {
@@ -210,6 +214,10 @@ public sealed partial class SessionsPage : UserControl
             });
         }
     }
+
+    // Focus anywhere in Needs you holds Most recent still (#1858).
+    void HoldLaneFocus() => viewModel?.HoldNeedsYou(XamlRoot is { } root
+        && Motion.Within(FocusManager.GetFocusedElement(root) as DependencyObject, LaneItems));
 
     static StatusGlyphView? Glyph(DependencyObject node)
     {

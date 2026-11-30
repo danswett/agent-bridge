@@ -186,6 +186,22 @@ public sealed class MainTests : IAsyncLifetime
         Assert.True(TestUi.Read(() => Card("old").WantsRowFocus));
     }
 
+    [Fact]
+    public async Task Focus_in_Needs_you_holds_pending_activity_until_it_leaves()
+    {
+        await SnapshotAsync();
+        ui.Post(() =>
+        {
+            main.SortIndex = (int)SessionSort.Recent;
+            main.HoldNeedsYou(true);
+        });
+        await Update("old", 2);
+        Pass(TimeSpan.FromSeconds(6));
+        Assert.Equal(["asking", "old"], Order());
+        ui.Post(() => main.HoldNeedsYou(false));
+        Assert.Equal(["old", "asking"], Order());
+    }
+
     async Task Update(string id, int minute)
     {
         await host.SendAsync(Events.SessionUpsert, Make.Session(id, status: SessionStatus.Working, response: $"update {minute}", updated: Make.T0.AddMinutes(minute)));
