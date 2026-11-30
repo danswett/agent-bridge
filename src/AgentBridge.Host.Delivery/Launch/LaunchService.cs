@@ -1565,7 +1565,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         else if (question == StartupQuestion.BypassPermissions)
                         {
                             // Turns other launches away as a trust question does, but is never one:
-                            // not listed, not answerable, and said for what it is (#149).
+                            // listed only once left (#4742), not answerable, and said for what it is (#149).
                             p.TrustAt ??= now;
                             log($"launch {Short(p.Key)}: {label} in {p.Where} is asking to confirm Bypass Permissions mode (Allow all); left for a person at the machine");
                             p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed,
@@ -1621,7 +1621,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // Outside pendingGate: the session's own process is read from the source.
             var alive = unready is null ? null : AgentHeld(p, unready);
             // What waits for a person stays listed until they act or its process dies (#4742).
-            var asking = p.RegisteredAt is null && p.LastRead != StartupQuestion.None ? LeftAsking(p) : null;
+            var asking = p.RegisteredAt is null && p.LastRead != StartupQuestion.None && starter.Running(p.Started) ? LeftAsking(p) : null;
             if (asking is not null) { DropAnswered(); }
             var full = false;
             lock (pendingGate)

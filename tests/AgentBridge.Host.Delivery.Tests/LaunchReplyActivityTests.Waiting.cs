@@ -73,6 +73,37 @@ public sealed partial class LaunchReplyActivityTests
     }
 
 
+    // What the one notice per launch is kept by (PushNotifier.LaunchOf).
+    [Fact]
+    public async Task A_window_that_cannot_be_read_in_full_changes_its_question_id_but_never_when_it_was_first_asked()
+    {
+        await using var r = new Rig { Registers = false, Rows = Rig.Trust };
+        await r.BeginAsync(followed: false);
+        var first = Assert.Single(r.Launcher.TrustQuestions());
+        await r.EndFollowingAsync();
+        var last = Assert.Single(r.Launcher.TrustQuestions());
+        Assert.NotEqual(first.Id, last.Id);
+        Assert.Equal((first.Agent, first.AskedAt), (last.Agent, last.AskedAt));
+    }
+
+    [Fact]
+    public void Sixteen_waiting_launches_are_listed_unless_a_test_lowers_it() =>
+        Assert.Equal(16, new AgentBridge.Host.Delivery.Launch.LaunchServiceOptions { CopilotHome = "c", ClaudeHome = "c", CodexHome = "c" }.MostLeftListed);
+
+    [Fact]
+    public async Task A_launch_that_dies_while_followed_with_the_list_full_is_not_logged_as_waiting()
+    {
+        await using var r = new Rig(remote: false, mostListed: 1) { Registers = false, Rows = Window("codex-trust") };
+        await r.BeginCodexAsync();
+        await r.EndCodexFollowingAsync();
+        await r.BeginCodexAsync();
+        r.Exited.Add(r.LastStartedAt);
+        await r.EndCodexFollowingAsync(() => r.Launcher.PendingCodexLaunches().Count == 0);
+        // The line, if any, follows at once on the thread that ended the following.
+        await Task.Delay(200);
+        Assert.DoesNotContain(r.Logged, l => l.Contains("is waiting at a question but is not listed", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task A_waiting_launch_leaves_the_list_once_its_session_registers()
     {
@@ -100,14 +131,15 @@ public sealed partial class LaunchReplyActivityTests
     [Fact]
     public async Task A_waiting_launch_cannot_be_answered_from_a_device_that_could_answer_it_while_it_was_followed()
     {
-        await using var r = new Rig(remote: true) { Registers = false, Rows = Window("trust") };
+        await using var r = new Rig(remote: true) { Registers = false };
+        // Read in full, so the device really can answer it while it is followed.
+        r.Rows = r.WholeTrust;
         await r.BeginAsync(followed: false);
         var first = Assert.Single(r.Launcher.TrustQuestions());
+        Assert.True(first.Answerable, first.AtMachine);
         await r.EndFollowingAsync();
         var q = Assert.Single(r.Launcher.TrustQuestions());
-        // This window is not read in full, so its id changes; when it first asked, which its one notice is kept by, does not.
-        Assert.NotEqual(first.Id, q.Id);
-        Assert.Equal((first.Agent, first.AskedAt), (q.Agent, q.AskedAt));
+        Assert.Equal(first.Id, q.Id);
         var result = await r.Launcher.AnswerTrustAsync(Guid.NewGuid(), q.Id, trust: true, "phone", "a phone").WaitAsync(TimeSpan.FromSeconds(10));
         Assert.False(q.Answerable);
         Assert.Equal(TrustAnswerOutcome.Refused, result.Outcome);

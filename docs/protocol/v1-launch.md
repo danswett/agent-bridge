@@ -204,14 +204,14 @@ its process still runs and no session has registered, it stays in `launch.option
 - `wasAskingAt` is set, `answerable` is false and `root`, `rootNote` and `warning` are absent, as the
   window is no longer read. `atMachine` says "Waiting at a question: answer at the machine <name>",
   when and what it was asking. A client names the machine, says it "was asking at" that time in the
-  viewer's local time, and offers no buttons. `launch.trust.answer` for its `id` is `refused`.
+  viewer's local time, and offers no answer (an app where an earlier answer failed may still say try again). `launch.trust.answer` for its `id` is `refused`.
 - It goes only when the process exits or the session appears (for Codex, one running in that process
   or under it), never by age. It is held in memory, so a host restart forgets it.
 - At most 16 are listed, those the host stopped following first, so the list stays inside the 40 KiB.
   A further one is not dropped: the host's log says it is not listed, naming its process, the last
   entry's `label` ends "(N more waiting, not listed)", a count with no names, and it is listed once
   one of the 16 goes. A newer launch never pushes an older one off.
-- It sends no notice. A launch gets one notice for a folder-trust question, only while followed,
+- It sends no notice. A launch gets at most one notice for a folder-trust question, only while followed (none if it first asks in the last two minutes of that, or passes the cap before its notice went),
   however often the question's `id` changes; a Bypass Permissions or hooks-review question gets none.
 - It makes no launch `busy`, and is not a session: there is no roster row.
 

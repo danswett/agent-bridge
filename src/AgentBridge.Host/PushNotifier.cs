@@ -62,7 +62,7 @@ public sealed record PushOptions
     // any of that machine's sessions for the agent and account still does; never once per session.
     public TimeSpan SignInRepeat { get; init; } = TimeSpan.FromHours(1);
     public TimeSpan SignInTtl { get; init; } = TimeSpan.FromHours(6);
-    // A launched agent waiting on a folder-trust answer this long is told to the owner by the host, once per question (owner decision B1).
+    // A launched agent waiting on a folder-trust answer this long is told to the owner by the host, once per launch (owner decision B1).
     // Documented, no setting yet.
     public TimeSpan TrustWaitAfter { get; init; } = TimeSpan.FromMinutes(2);
     // #913 rule 5: a question still unanswered this long after its session's first question notice of

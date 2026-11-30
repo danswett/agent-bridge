@@ -508,6 +508,7 @@ test.describe('a folder-trust question', () => {
     await expect(card(page).locator('h3')).toHaveText('Codex is waiting at a question: answer at the machine Demo machine');
     await expect(card(page).locator('.trust-at-machine')).toHaveText(/^It was asking at .*\d:06.*\. Its window is no longer read, so it can't be answered from here\.$/);
     await expect(card(page).getByRole('button')).toHaveCount(0);
+    await expect(card(page)).toHaveAttribute('aria-label', 'Codex waiting at a question');
   });
 
   test('a machine from before launch.trust shows it read-only', async ({ page }) => {
