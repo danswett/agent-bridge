@@ -1201,6 +1201,24 @@ To roll back, revoke the App's key or suspend it in GitHub settings; nothing els
     acknowledgement, and terminal UI state. The last phase distinguishes pipe progress from
     UI settlement; it does not extend the wait or replace delivered/byte assertions.
     UI settlement uses the view model's status/tone, independently of the delivery state.
+- **Publishable test results** (`quality/stage-test-results.ps1`, for self-hosted runners;
+  `ci.yml` does not run it yet). This repository's artifacts are public, so the script copies
+  no file or element: it writes new `results-<n>.trx` files (a retry's under
+  `retry-results/`) from an allow-list.
+  - **Written:** each test's class and method without arguments, the assembly's file name,
+    outcome, duration, start and end times in UTC, new test ids, the run's start and finish,
+    outcome and counts, and fixed words for a watchdog kill (with its time limit) or an
+    aborted run or crashed test host.
+  - **Stripped:** everything else, including computer and user names, file and folder paths,
+    arguments, output, error messages, stack traces, attachments and other run messages.
+    Coverage reports are not part of it.
+  - **Fails closed:** an empty, unreadable or linked file, one that is not a TRX, or one whose
+    kept value is not in the expected form or holds, as a word of its own, this machine's,
+    runner's or user's name (the accounts `runner`, `runneradmin`, `root` and `system` aside)
+    or a numbered VM's, is not published. The step names it by number and reason, and a
+    `not-published-<n>.trx` holding nothing takes its place, so a reader does not count that
+    host as measured. With nothing to publish, the script exits 1 and leaves no output folder.
+  - What `shard-plan` reads (assembly, class and duration) is among the written fields.
 - **Flakes:** a test that passes and fails on the same code is flaky. It's reported, never
   silently retried to green. The one exception is the pwa-ui WebKit shards (in the FULL lane, `full.yml`), which retry a failed
   test once (Chromium none): a pass on retry is listed on the run's summary and as a
