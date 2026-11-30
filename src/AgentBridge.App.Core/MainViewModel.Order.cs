@@ -14,6 +14,12 @@ public sealed partial class MainViewModel
     public IReadOnlyList<SessionGroup> Groups => Order.Groups.Items;
     public IReadOnlyDictionary<string, int> GroupCounts => Order.Groups.Counts();
 
+    // Headers with no row after them (the list ends in empty or folded groups): the list's end carries them.
+    public ObservableCollection<GroupHeader> TrailingGroupHeaders { get; } = [];
+    public bool HasTrailingGroupHeaders => TrailingGroupHeaders.Count > 0;
+
+    public void SetGroupCollapsed(string id, bool collapsed) { Order.SetGroupCollapsed(id, collapsed); Rearrange(chosen: true); }
+
     public string CreateGroup(string name)
     {
         var id = Order.Groups.Create(name);
@@ -55,11 +61,12 @@ public sealed partial class MainViewModel
 
     public string KeyOf(SessionCardViewModel card) => CardKey(owner.TryGetValue(card, out var m) ? m.Key : Machine.LocalKey, card.Id);
 
-    public bool CanMove(SessionCardViewModel card, int delta) => Order.CanMove(KeyOf(card), delta);
+    // Not in a folded group: its neighbours there are not listed, and a move would step over rows nobody sees.
+    public bool CanMove(SessionCardViewModel card, int delta) => !Folded(card) && Order.CanMove(KeyOf(card), delta);
 
     public bool Move(SessionCardViewModel card, int delta)
     {
-        if (!Order.Move(KeyOf(card), delta)) { return false; }
+        if (!CanMove(card, delta) || !Order.Move(KeyOf(card), delta)) { return false; }
         Rearrange(chosen: true);
         return true;
     }
@@ -73,7 +80,7 @@ public sealed partial class MainViewModel
     // A drag: the card with key `dragged` goes before or after `target`.
     public bool Place(string dragged, SessionCardViewModel target, bool after)
     {
-        if (!Order.Place(dragged, KeyOf(target), after)) { return false; }
+        if (Folded(target) || !Order.Place(dragged, KeyOf(target), after)) { return false; }
         // The dragged card keeps focus, as after a keyboard or menu move, so the next Alt+Up/Down moves it.
         if (byId.TryGetValue(dragged, out var moved)) { moved.WantsRowFocus = true; }
         Rearrange(chosen: true);
@@ -98,7 +105,7 @@ public sealed partial class MainViewModel
     {
         var sort = Order.Sort;
         var a = Arranged();
-        var want = a.Pinned.Concat(a.Sessions).Select(e => byId[e.Key]).ToList();
+        var (want, waiting) = Sectioned(a);
         var hold = !chosen && Sessions.Any(c => c.Editing);
         foreach (var gone in Sessions.Except(want).ToList()) { Sessions.Remove(gone); }
         for (var i = 0; i < want.Count; i++)
@@ -117,18 +124,34 @@ public sealed partial class MainViewModel
             if (c == open) { Order.MarkSeen(key, c.Session.Activity?.ResponseTurn); }
             c.Unread = Order.Unread(key, c.Session.Activity?.ResponseTurn);
         }
-        // Headings by the order on screen, which a held update leaves as it was.
+        // Headings by the order on screen, which a held update leaves as it was. "Sessions" names the rows in no group, once
+        // anything is pinned or any group exists.
         bool pinnedSeen = false, restSeen = false;
+        var sectioned = pins.Count > 0 || Groups.Count > 0;
+        // Group headers too, so each shows exactly once: a row takes every header still waiting up to its own group's, a row in
+        // no group takes the rest, and what no row takes goes to the list's end.
         foreach (var c in Sessions)
         {
-            c.GroupHeader = pins.Count == 0 ? null
+            var group = Order.Groups.GroupOf(KeyOf(c));
+            var take = c.Pinned ? 0 : group is null ? waiting.Count : waiting.FindIndex(h => h.Id == group) + 1;
+            c.GroupHeaders = waiting.GetRange(0, take);
+            waiting.RemoveRange(0, take);
+            var ungrouped = !c.Pinned && group is null;
+            c.GroupHeader = !sectioned ? null
                 : c.Pinned ? (pinnedSeen ? null : "Pinned")
-                : (restSeen ? null : "Sessions");
-            if (c.Pinned) { pinnedSeen = true; } else { restSeen = true; }
+                : ungrouped && !restSeen ? "Sessions" : null;
+            if (c.Pinned) { pinnedSeen = true; } else if (ungrouped) { restSeen = true; }
+        }
+        if (!TrailingGroupHeaders.SequenceEqual(waiting))
+        {
+            TrailingGroupHeaders.Clear();
+            foreach (var h in waiting) { TrailingGroupHeaders.Add(h); }
+            Raise(nameof(HasTrailingGroupHeaders));
         }
         SyncEnded(a.Ended);
         Raise(nameof(Groups));
         Raise(nameof(GroupCounts));
+        Raise(nameof(Empty));
         // Saving failed (the file can't be written), here or in the change before: the list is Most
         // recent now, and says so.
         if (Order.Sort != toldSort)
@@ -138,6 +161,27 @@ public sealed partial class MainViewModel
         }
         if (Order.Sort != sort) { Rearrange(chosen); }
     }
+    // Pinned, then each group's rows, then the rows in no group (ui.md Groups). A collapsed group lists only the rows that need you and
+    // the session that is open. With them, every group's header in order, for Rearrange to set over the rows.
+    (List<SessionCardViewModel> Rows, List<GroupHeader> Headers) Sectioned(Arrangement a)
+    {
+        var rows = a.Pinned.Select(e => byId[e.Key]).ToList();
+        var rest = a.Sessions.Select(e => byId[e.Key]).ToList();
+        var headers = new List<GroupHeader>();
+        foreach (var g in Order.Groups.Items)
+        {
+            var members = rest.Where(c => Order.Groups.GroupOf(KeyOf(c)) == g.Id).ToList();
+            var folded = Order.IsGroupCollapsed(g.Id);
+            headers.Add(new GroupHeader(g.Id, g.Name, members.Count, members.Count(c => c.Session.Question is not null), !folded, ShowGroup));
+            rows.AddRange(members.Where(c => !folded || c.Session.Question is not null || c == open));
+        }
+        rows.AddRange(rest.Where(c => Order.Groups.GroupOf(KeyOf(c)) is null));
+        return (rows, headers);
+    }
+
+    // A header's press says whether the group is now to show its rows.
+    void ShowGroup(string id, bool show) => SetGroupCollapsed(id, !show);
+
     void SyncEnded(IReadOnlyList<EndedSession> ended)
     {
         var now = Time.GetUtcNow();

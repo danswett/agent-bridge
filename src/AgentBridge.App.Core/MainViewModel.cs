@@ -100,7 +100,7 @@ public sealed partial class MainViewModel : Observable
     HostConnection host => local.Host;
 
     public bool Connected => host.State == LinkState.Connected;
-    public bool Empty => Connected && Sessions.Count == 0;
+    public bool Empty => Connected && Sessions.Count == 0 && TrailingGroupHeaders.All(h => h.Count == 0);  // folded rows are still sessions
     public string EmptyText => SelectedMachine?.Key is { } key && key != Machine.LocalKey
         ? $"No agent sessions on {MachineOf(key)?.Name ?? "that machine"} right now."
         : machines.Count > 1 && SelectedMachine?.Key is null
