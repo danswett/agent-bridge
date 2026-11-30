@@ -53,8 +53,8 @@ public sealed record AgentProcessObservation(IReadOnlyList<AgentProcess> Process
     // Codex executable that is listed too: a launcher (npx, bunx, pnpm dlx, a version manager's
     // shim), whose session, if any, is that executable. Empty where ancestry cannot be read.
     public IReadOnlySet<int> Launchers { get; init; } = new HashSet<int>();
-    // Of Claude's Processes, a listed Claude's own searches (Classify): nobody's session, so discovery
-    // holds nothing for them. Still in Processes, so worktree reclaim counts them as before.
+    // Of Claude's Processes, those Classify takes for a listed parent's searches: discovery holds
+    // nothing for them. Still in Processes, so worktree reclaim counts them as before.
     public IReadOnlySet<int> SearchHelpers { get; init; } = new HashSet<int>();
 }
 
@@ -348,10 +348,12 @@ public sealed partial class SystemProcessInspector : IProcessInspector
             }
         }
         // Claude Code 2.1.330 runs ripgrep by starting its own executable again as `rg`, so every
-        // search was listed as one more Claude nothing accounts for, which held discovery and refused
-        // node-id sends while it ran. Exempt only on proof: its own image and shape, and a listed
-        // Claude above it, command line read and no search itself, that started no later (one that
-        // started later only has the parent's pid). Anything unknown holds as before.
+        // search was listed as one more Claude nothing accounts for, which held discovery (up to the
+        // grace) and refused node-id sends to Claude sessions. Nothing here proves who a process is:
+        // image and arguments are whatever its creator chose. It asks for the agent's own image, that
+        // shape, and a DIRECT parent listed for Claude (it need not be genuine, a session or accounted
+        // for) whose command line was read and lacks the full shape, and which started no later (a
+        // later one only has the parent's pid). Unknown or unmet, this rule does not exempt it.
         // This is NOT a rule that Claude-shaped processes are fine: it loosens a safety hold for this
         // one shape, and any proposal to widen it goes to the Chief first.
         var searches = new HashSet<int>();
@@ -851,8 +853,8 @@ public static partial class CommandLine
 
     // The shape of Claude Code's search helper: the program given as exactly `rg`, then
     // `--no-config`. What follows is the search's own flags, pattern and paths, so is not read. Only
-    // half the test: Classify also wants its image and its parent. Another shape, as a later Claude
-    // Code may use, holds.
+    // half the test: Classify also wants its image and its parent. This rule does not exempt another
+    // shape, as a later Claude Code may use.
     public static bool IsClaudeSearchHelper(string? commandLine) => Split(commandLine) is ["rg", "--no-config", ..];
 
     // The probe's four options, each once, from first to the end.

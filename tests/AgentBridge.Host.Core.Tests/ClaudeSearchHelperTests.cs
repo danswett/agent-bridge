@@ -5,7 +5,7 @@ using Xunit;
 
 // Claude Code 2.1.330 searches by starting its own executable again as ripgrep. Listed by image name,
 // each search was one more Claude nothing accounts for: discovery held and node-id sends were refused
-// (#3933's hold). Only that exact shape under a listed Claude holds nothing; all else holds as before.
+// (#3933's hold). This rule exempts only that exact shape under a listed Claude parent.
 public class ClaudeSearchHelperTests
 {
     const string A = "11111111-1111-4111-8111-111111111111";
