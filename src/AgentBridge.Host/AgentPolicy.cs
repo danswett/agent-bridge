@@ -5,12 +5,12 @@ namespace AgentBridge.Host;
 
 // config.json's agents section (docs/host-config.md; design/agent-principals.md 5.1): what this
 // machine lets agents do, in both directions. It is changed only at the machine, so nothing here
-// is ever read from a wire request. Nothing consumes it yet (#720 slice 4 and the audit log do).
+// is ever read from a wire request. Not every key is read yet: docs/host-config.md says which.
 //
 // Fail closed: an absent section is Off (agents are off, every grant off, the design's default
 // limits). A section, or a nested object, that is not what it should be is Off too, and said.
-// A single bad key falls back to that key's own safe default, which is always the narrowest
-// value, so an error never widens a grant. Limits can only be lowered: the design's number is
+// A single bad key falls back to that key's own default; docs/host-config.md says which cases are
+// not reported and which do not narrow. Limits can only be lowered: the design's number is
 // both the default and the ceiling. Invalid launch limits refuse launch rather than silently
 // using defaults; all four are required when launch is enabled. Unknown keys are said and ignored.
 public sealed record AgentPolicy
@@ -125,7 +125,7 @@ public sealed record AgentPolicy
                                 if (e.Name == "sessions")
                                 {
                                     // Anything but a session id may have been meant to keep a session out of reach and would match
-                                    // none, so it denies everything. The entry itself is not repeated into the log.
+                                    // none, so the policy is off. The entry itself is not repeated into the log.
                                     var ids = Strings(e.Value, "agents.inbound.exclude.sessions", problems, keep: int.MaxValue);
                                     if (ids is null || !ids.All(FleetSessionId.IsCanonical)) { return Denied(problems, "agents.inbound.exclude.sessions holds session ids only (lowercase UUIDs, 8-4-4-4-12)"); }
                                     policy = policy with { ExcludedSessions = ids };
@@ -248,7 +248,7 @@ public sealed record AgentPolicy
     static (AgentPolicy, IReadOnlyList<string>) Denied(List<string> problems, string? why = null)
     {
         if (why is not null) { problems.Add(why); }
-        problems.Add("agents: every agent command, inbound and outbound, is denied until it is fixed");
+        problems.Add("agents: the agents policy is off until this is fixed; agent.send and Home Assistant launches do not read it and carry on");
         return (Off, problems);
     }
 

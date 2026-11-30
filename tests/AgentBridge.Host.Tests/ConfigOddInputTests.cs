@@ -37,7 +37,7 @@ public sealed class ConfigOddInputTests
         var s = Parse("{\"agents\":{\"enabled\":true,\"inbound\":{\"exclude\":{\"sessions\":" + sessions + "}}}}");
         Assert.Equal(AgentPolicy.Off, s.Agents);
         Assert.Contains(s.AgentsProblems, p => p.StartsWith("agents.inbound.exclude.sessions holds session ids only", StringComparison.Ordinal));
-        Assert.Contains(s.AgentsProblems, p => p.Contains("is denied until it is fixed"));
+        Assert.Contains(s.AgentsProblems, p => p.Contains("the agents policy is off until this is fixed"));
         // The entry is not repeated into the log: it may be anything.
         Assert.DoesNotContain(s.AgentsProblems, p => p.Contains("SG Lead") || p.Contains("5555"));
     }

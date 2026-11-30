@@ -123,8 +123,8 @@ static class MergeRuleCommand
                      [--post] [--target-url URL] [--summary FILE] [--allow-non-main]
               Judges open pull requests into main against quality/merge-rule.yml: those on the
               numbered one's head, those whose head is SHA, or all of them. Main's CI comes
-              first: while the latest completed product evidence isn't green, every pull request fails
-              but one with an exempt label (main_green). Prints each verdict;
+              first: while the newest product evidence isn't green, or a newer finished run without it
+              holds something, every pull request fails but one with an exempt label (main_green). Prints each verdict;
               with --post, also sets each head's merge-rule status to the worst verdict on it
               (unless the workflow already posted the same), and with --summary, appends a
               Markdown table to FILE. A dry run (no --post) changes nothing.
@@ -566,9 +566,22 @@ static class MergeRuleCommand
             using var evidence = CompletedMain(session, skipped).GetEnumerator();
             var found = false;
             var waiting = new List<string>();
+            var passed = new List<(JsonElement Run, Dictionary<string, JsonElement> Jobs)>();
             while (!found && evidence.MoveNext())
             {
-                if (!evidence.Current.Usable) { continue; }
+                if (!evidence.Current.Usable)
+                {
+                    var (run, jobs, _, _) = evidence.Current;
+                    if (Incomplete(run)) { continue; }
+                    // A finished run with no product evidence is passed over only when nothing it owes failed or is missing (#4104): it is
+                    // judged as any run is, and holds main red otherwise. Only an older run's answer can make main green past it.
+                    using var from = From(session, evidence.Current).GetEnumerator();
+                    from.MoveNext();
+                    var verdict = Judge(session, from, skipped, out var judged, () => PassedSince(session, passed));
+                    if (verdict.State != "success") { log = judged; return verdict; }
+                    passed.Add((run, jobs));
+                    continue;
+                }
                 // A run that relied on a parent still running is not green yet: the judge reads on to an older run, as for a run still going.
                 var (state, why) = CheckReliance(session, evidence.Current.Run, evidence.Current.Jobs);
                 if (state == Reliance.Pending)
@@ -617,9 +630,25 @@ static class MergeRuleCommand
         throw new InvalidOperationException($"run {id} is not in main's recent runs");
     }
 
+    // A run, then the runs below it in main's history, which are read only if its judgement needs them.
+    static IEnumerable<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> From(Session session, (JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable) start)
+    {
+        yield return start;
+        var id = start.Run.GetProperty("id").GetInt64();
+        foreach (var older in CompletedMain(session))
+            if (older.Run.GetProperty("id").GetInt64() < id) { yield return older; }
+    }
+
+    // The jobs that succeeded in newer finished runs already passed over, so a later success clears an older run's failure. A run that relied
+    // on a parent tested only its own change, so it clears nothing.
+    static HashSet<string> PassedSince(Session session, List<(JsonElement Run, Dictionary<string, JsonElement> Jobs)> newer) =>
+        newer.Where(r => r.Jobs["plan"].GetProperty("conclusion").GetString() == "success" && ReliedParent(session, r.Run, r.Jobs) is null)
+            .SelectMany(r => r.Jobs.Where(j => j.Value.GetProperty("conclusion").GetString() == "success").Select(j => j.Key))
+            .ToHashSet(StringComparer.Ordinal);
+
     // The verdict on the run the enumerator stands at: its named jobs, the older runs for a job with no real result, its alerts. It reads what
     // ReadMain reads, so a relied-on parent is judged by the same rule as main itself. (Its body keeps the indent it had inside ReadMain's try.)
-    static MainFact Judge(Session session, IEnumerator<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> evidence, List<long> skipped, out string log)
+    static MainFact Judge(Session session, IEnumerator<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> evidence, List<long> skipped, out string log, Func<HashSet<string>>? cleared = null)
     {
         var config = session.Config;
         {
@@ -680,7 +709,8 @@ static class MergeRuleCommand
                 // GitHub doesn't expand a matrix when the selector skips the whole family.
                 return latest.Any(j => SkippedFamily(j.Key, family, j.Value));
             }
-            var held = planGreen ? config.MainGreen.Jobs.Where(name => !Passed(name)).ToList() : ["plan"];
+            var held = config.MainGreen.Jobs.Where(name => !Passed(name)).ToList();
+            if (!planGreen) { held.Insert(0, "plan"); }
             var families = config.MainGreen.LegFamilies;
             var legs = families.SelectMany(f => f).ToHashSet(StringComparer.Ordinal);
             var stems = legs.Select(n => n.Split(" (", StringSplitOptions.None)[0]).ToHashSet(StringComparer.Ordinal);
@@ -727,6 +757,12 @@ static class MergeRuleCommand
             var pending = latest.Where(j => Required(j.Key) && LastReal(j.Key, all) is null && (Infra(j.Value) || (j.Value.GetProperty("conclusion").GetString() == "skipped"
                 && all.Any(a => a.GetProperty("name").GetString() == j.Key && a.GetProperty("conclusion").GetString() != "skipped"))))
                 .Select(j => j.Key).ToHashSet(StringComparer.Ordinal);
+            // What a newer finished run has since passed no longer holds, and needs no older result.
+            if (held.Count + pending.Count > 0 && cleared?.Invoke() is { } since)
+            {
+                held.RemoveAll(since.Contains);
+                pending.ExceptWith(since);
+            }
             while (pending.Count > 0 && evidence.MoveNext())
                 foreach (var name in pending.Where(evidence.Current.Jobs.ContainsKey).ToList())
                 {

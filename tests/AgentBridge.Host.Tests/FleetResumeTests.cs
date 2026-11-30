@@ -86,7 +86,7 @@ public sealed class FleetResumeTests : IDisposable
     public async Task An_excluded_session_id_matches_whatever_case_the_session_reports()
     {
         var session = "ABCDEF01-2222-3333-4444-555555555555";
-        var shouting = credentials.Check(credentials.Mint(session, "person-launch", 100, started, AgentProtocol.ScopeReadReplyLaunch),
+        var shouting = credentials.Check(credentials.Mint(session, "person-launch", 100, started, AgentProtocol.ScopeReadReplyLaunch, depth: 0),
             new([new PeerProcess(100, started, "agent.exe")], true)).Accepted!;
         Assert.Equal(session, shouting.Session);
         Settings(sessions: [session.ToLowerInvariant()]);
