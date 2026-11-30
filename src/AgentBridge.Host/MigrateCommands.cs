@@ -68,7 +68,7 @@ public static class MigrateCommands
         {
             ProfileFolder = profileFolder,
             BridgeHome = Option("--bridge-home") ?? Path.Combine(home, ".agent-ha-bridge"),
-            // Under the profile root (the product's own folder unless a test moved it, #4520): migrate writes the hook here.
+            // Under the profile root, which AGENT_BRIDGE_PROFILE_ROOT can move (#4520): migrate writes the hook here.
             HookFolder = Path.Combine(profileRoot, "bin"),
             HookSource = Option("--hook") ?? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host-hook.exe"),
             LocalAppData = local,

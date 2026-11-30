@@ -5,9 +5,9 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-// #4520: a test that runs the real host must never be able to write the machine's real profile. The
-// host takes its profile root from AGENT_BRIDGE_PROFILE_ROOT when it is set (ProfileFolders.DefaultRoot),
-// and these tests prove that, and that nothing falls back to the real folder.
+// #4520: a test that runs the real host should not be able to write the machine's real profile. The
+// host takes its profile root from AGENT_BRIDGE_PROFILE_ROOT when it is set (ProfileFolders.DefaultRoot);
+// these tests check that a child process does, and that a relative value is refused, not replaced.
 public sealed class ProfileRootIsolationTests
 {
     static async Task<(int Exit, string Output, string Error)> RunAsync(ProcessStartInfo start)
@@ -30,14 +30,15 @@ public sealed class ProfileRootIsolationTests
         return start;
     }
 
-    // The read-only check every write below waits for: this process's profile root is the given one.
+    // The read-only check made before the host is asked to write: the folder a child's config would
+    // use for the default profile is under the given root.
     static async Task AssertRootIsHonouredAsync(string root)
     {
         var start = Child("profile-root-child");
         HostProcessIsolation.Isolate(start, root);
         var (exit, output, error) = await RunAsync(start);
         Assert.True(exit == 0, error);
-        Assert.Equal(Path.GetFullPath(root), output);
+        Assert.Equal(Path.Combine(Path.GetFullPath(root), "default"), output);
     }
 
     [Fact]
@@ -65,8 +66,8 @@ public sealed class ProfileRootIsolationTests
         await AssertRelativeRootIsRefusedByTheProductAsync();
     }
 
-    // Said once, in one fixed line, before the command reads or writes anything (#4520). The
-    // read-only check above goes first, so a regression is caught before the real host is started.
+    // Said once, in one fixed line, before the command reads or writes a profile (#4520). The read-only
+    // check goes first: if the product's rule itself stopped refusing, the host is never started.
     [Fact]
     public async Task The_host_command_line_refuses_a_relative_root_with_one_line_and_exit_2()
     {
@@ -82,27 +83,36 @@ public sealed class ProfileRootIsolationTests
         Assert.Equal(AgentBridge.Transport.ProfileFolders.RootRefusal, error);
     }
 
-    // No production path moves: with the variable unset, migrate's hook folder is the very folder it
-    // used before the override existed (the real local folder's AgentBridge\bin), byte for byte.
+    // migrate (Windows only) writes the hook under the profile root. With the variable unset that is
+    // the very folder it used before the override existed, the real local folder's AgentBridge\bin.
     [Fact]
-    public async Task With_the_variable_unset_migrate_puts_its_hook_folder_where_it_always_did()
+    public async Task Migrate_puts_its_hook_folder_under_the_profile_root_and_unset_that_is_where_it_always_was()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        MigrationOptions? seen = null;
-        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => MigrateCommands.RunAsync(
-            ["migration", "status"], AgentBridge.Transport.ProfileFolders.ResolveRoot(null), TextWriter.Null, TextWriter.Null,
-            o => { seen = o; throw new InvalidOperationException("captured"); }));
-        Assert.Equal("captured", thrown.Message);
-        Assert.Equal(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentBridge", "bin"), seen!.HookFolder);
+        // Captures the options and stops there: no migrator is made, so nothing is read or written.
+        static async Task<string> HookFolderAsync(string profileRoot)
+        {
+            MigrationOptions? seen = null;
+            var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => MigrateCommands.RunAsync(
+                ["migration", "status"], profileRoot, TextWriter.Null, TextWriter.Null,
+                o => { seen = o; throw new InvalidOperationException("captured"); }));
+            Assert.Equal("captured", thrown.Message);
+            return seen!.HookFolder;
+        }
+        Assert.Equal(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentBridge", "bin"),
+            await HookFolderAsync(AgentBridge.Transport.ProfileFolders.ResolveRoot(null)));
+        var moved = HostProcessIsolation.NewRoot("migrate-root-");
+        Assert.Equal(Path.Combine(moved, "bin"), await HookFolderAsync(moved));
     }
 
-    // The guard that refuses config set inside an agent session is what stopped these writes, and a
+    // The guard that refuses config set inside an agent session is what stopped such writes, and a
     // test of it must still be safe the day it fails: so this does what a bypassed guard would, a
     // config set from a process that is not told it is an agent's, and checks the machine's real
-    // config.json files are byte for byte what they were. The read-only check comes first: if the
-    // isolation did not hold, the test fails there, before it has written anything.
-    // When this runs inside an agent's own process tree the host refuses (exit 4) and writes
-    // nothing anywhere, which is also fine: the real files are still unchanged.
+    // config.json files are as they were. The read-only check comes first: if the root were not
+    // honoured, the test fails there, before the host is asked to write. Should a write reach a real
+    // file anyway, it only sets usage.idleIntervalSeconds to its documented default.
+    // Inside an agent's own process tree the host refuses (exit 4) and writes no config.json; the
+    // test accepts that, and the write itself is then not exercised.
     [Fact]
     public async Task A_config_set_the_guard_does_not_refuse_writes_only_the_given_root_and_never_the_real_profile()
     {
@@ -111,11 +121,13 @@ public sealed class ProfileRootIsolationTests
         try
         {
             await AssertRootIsHonouredAsync(root);
+            // A key in a file, made under this root first, so the host makes none in the TPM here.
+            AgentBridge.Transport.Identity.Load("default", AgentBridge.Transport.KeyStorage.File, root);
             var before = HostProcessIsolation.RealConfigSnapshot();
 
             var start = new ProcessStartInfo("dotnet");
             start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.dll"));
-            foreach (var arg in new[] { "config", "set", "agentMessaging.scope", "off" }) { start.ArgumentList.Add(arg); }
+            foreach (var arg in new[] { "config", "set", "usage.idleIntervalSeconds", "900" }) { start.ArgumentList.Add(arg); }
             HostProcessIsolation.Isolate(start, root);
             start.Environment.Remove(AgentBridge.Local.AgentAncestry.SessionVariable);
             var (exit, _, error) = await RunAsync(start);
@@ -128,10 +140,14 @@ public sealed class ProfileRootIsolationTests
         finally { try { Directory.Delete(root, true); } catch (DirectoryNotFoundException) { } }
     }
 
-    // The next test that starts the real host and forgets the variable is caught here, not by a machine
-    // that lost its config. Any test file that runs the product's host or CLI must use HostProcessIsolation.
+    // A reminder with limits, not a guarantee. It reads this test project's .cs files (except this one
+    // and HostProcessIsolation.cs) and fails one that has the text ProcessStartInfo, names
+    // agent-bridge-host.dll or the assembly Location of HostSettings or AgentCredentials, and nowhere
+    // calls HostProcessIsolation.Isolate. It misses a host started any other way (the .exe, another
+    // type, the entry point), a second start left unisolated in a file that calls the helper once,
+    // and every other test project.
     [Fact]
-    public void Every_test_that_runs_the_real_host_as_a_process_isolates_its_profile_root()
+    public void A_host_test_file_that_names_the_host_in_a_known_way_calls_the_isolation_helper()
     {
         var root = AppContext.BaseDirectory;
         while (!File.Exists(Path.Combine(root, "AgentBridge.slnx"))) { root = Path.GetDirectoryName(root)!; }

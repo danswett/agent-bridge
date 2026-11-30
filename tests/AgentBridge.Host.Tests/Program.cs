@@ -23,13 +23,13 @@ public static class Program
             var result = typeof(HostSettings).Assembly.EntryPoint!.Invoke(null, [new[] { "devices", "descriptor", "--profile", "private-sentinel:invalid" }]);
             return result is Task<int> pending ? pending.GetAwaiter().GetResult() : (int)result!;
         }
-        // #4520: prints the profile root the product would use, and touches nothing: the read-only
-        // check that a test's isolation holds before anything is written (ProfileRootIsolationTests).
+        // #4520: prints the folder `config` would use for the default profile, and writes nothing: the
+        // read-only check that a test's isolation holds (ProfileRootIsolationTests).
         if (args is ["profile-root-child"])
         {
             // The refusal is caught: left unhandled it crashes the child, and CI's crash-dump
             // collector then writes its own lines to stdout.
-            try { Console.Out.WriteLine(AgentBridge.Transport.ProfileFolders.DefaultRoot); return 0; }
+            try { Console.Out.WriteLine(Path.Combine(AgentBridge.Transport.Identity.DefaultRoot, "default")); return 0; }
             catch (InvalidOperationException refused) { Console.Error.WriteLine(refused.Message); return 1; }
         }
         if (args is ["hook-readiness-contention"] && OperatingSystem.IsWindows())

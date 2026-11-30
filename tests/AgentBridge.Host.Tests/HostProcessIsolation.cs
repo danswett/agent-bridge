@@ -3,11 +3,12 @@ using System.Security.Cryptography;
 
 namespace AgentBridge.Host.Tests;
 
-// #4520: a test that starts the real host or CLI as a process must give it a profile root of its own.
-// LOCALAPPDATA is no isolation: the host finds its profile with Environment.GetFolderPath, which
-// ignores that variable on Windows, so a child that was meant to be refused (or a guard that one day
-// is not) wrote the machine's real config.json. AGENT_BRIDGE_PROFILE_ROOT is the one way, read in
-// ProfileFolders.DefaultRoot; it is for tests and diagnostics, and it must be an absolute path.
+// #4520: a test that starts the real host or CLI as a process should give it a profile root of its
+// own. LOCALAPPDATA is no isolation: the host finds its profile with Environment.GetFolderPath,
+// which ignores that variable on Windows, so when a mutation run removed the guard that refuses
+// config set in an agent session, its test wrote the machine's real config.json.
+// AGENT_BRIDGE_PROFILE_ROOT, read in ProfileFolders.DefaultRoot, moves the root; it is for tests and
+// diagnostics, and it must be an absolute path.
 static class HostProcessIsolation
 {
     public const string RootVariable = "AGENT_BRIDGE_PROFILE_ROOT";
@@ -22,8 +23,8 @@ static class HostProcessIsolation
         ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentBridge")
         : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".agent-bridge");
 
-    // What the real profiles' config.json files are right now: path, size, content hash and time of
-    // each. Reads only; two equal snapshots mean nothing wrote, replaced or removed one.
+    // What the real profiles' config.json files are right now: path, size, content hash and write time
+    // of each, or that it is absent. Reads only.
     public static string[] RealConfigSnapshot()
     {
         var root = RealRoot();

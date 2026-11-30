@@ -2,8 +2,8 @@ using Xunit;
 
 namespace AgentBridge.Transport.Tests;
 
-// #4520: AGENT_BRIDGE_PROFILE_ROOT, the one way a test or a diagnostic moves the profile root. These
-// check the rule on its value; ProfileRootIsolationTests in the host tests prove a real process obeys it.
+// #4520: AGENT_BRIDGE_PROFILE_ROOT moves the profile root, for a test or a diagnostic. These check
+// the rule on its value; ProfileRootIsolationTests in the host tests check that a child process obeys it.
 public sealed class ProfileRootTests
 {
     static string Absolute(params string[] parts) => Path.Combine([Path.GetTempPath(), "profile-root-tests", .. parts]);
@@ -35,6 +35,8 @@ public sealed class ProfileRootTests
     [InlineData("relative/root")]
     [InlineData("..")]
     [InlineData("./x")]
+    [InlineData("C:rel")]   // relative to a drive's current folder
+    [InlineData(@"\rooted")] // rooted, on no named drive
     public void A_relative_root_is_refused_and_never_replaced_by_the_product_root(string value)
     {
         var refused = Assert.Throws<InvalidOperationException>(() => ProfileFolders.ResolveRoot(value));
