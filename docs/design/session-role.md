@@ -20,6 +20,12 @@ over the life of a session: identity evidence that mutates cannot gate a destruc
 resolving a session id against the roster, and for a role recorded by the host rather than claimed by the session. A folder
 label that carries an id is still evidence, but a label alone is not proof.
 
+## Name strings and fail-open
+
+Further instances of guards that read a session name, or treat absent input as permission, are tracked privately
+(slipgates-fleet #1462; #4760 points to the private tracker). S1 and S3 must refuse on absent, null, empty or unreadable
+input; treating any of them as permission is a P1.
+
 ## What S2 does
 
 `lead` is not a new thing to set: the host reads it from the coordinator role that only a person's launch records
