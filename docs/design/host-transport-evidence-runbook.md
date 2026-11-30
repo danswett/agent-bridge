@@ -9,7 +9,7 @@ permission. No machine name appears here or in any record the run keeps.
 
 **What this runbook overrides in the parent design, for this run only.** The parent's pass bar (reduced by an owner decision of 2026-11-30 to the
 proportionate version: 50 consecutive Host launches, about 12 compared pairs with an HA twin or with recorded HA outcomes, 0 HA fallbacks, 0 mismatches, one pair of hosts in
-both directions) is the **standard for any later run**. This run is governed by this runbook under the **owner's earlier waiver** (2026-11-29, about 08:27 to 09:10 PT):
+both directions) is the **standard for any later run**. This run is governed by this runbook under the **owner's earlier waiver** (2026-11-23 morning, recorded in the fleet repository's `docs/owner-decisions.md`; the times below, "about 08:27 to 09:10 PT", are that morning's):
 the owner waived the HA comparison, there is no disposable HA, and Quality R9 ruled the reduced bar. So here: **pass-bar items 1, 4 and 5 and the HA-twin cases are
 superseded for this run only** (50 consecutive Host launches; the HA-fallback checks NOT COVERED; no mismatch bar; no parity claim; three hosts, as already approved), and the relay drop is done by the
 elevated relay-drop session below. Whether the 2026-11-30 bar **replaces** this waiver for this run is a separate question put to the owner and not yet answered; until it is

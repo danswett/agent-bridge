@@ -7,9 +7,9 @@ calls. Those are cutover rows 1 and 2 in [fleet-grants.md](fleet-grants.md) ("G9
 rows"); the remote launch it proves is described there and in [fleet-grants-cli.md](fleet-grants-cli.md)
 ("Remote authority", "Refusal codes", "Uncertain outcomes: never auto-retry").
 
-> **Owner decision, 2026-11-30 (between 00:45 and 01:05 PT):** this document's pass bar is the proportionate version below
+> **Owner decision, 2026-11-30 (confirmed to Quality by the Chief, who asked the owner; no machine-clock time of day is recorded):** this document's pass bar is the proportionate version below
 > ("Pass bar", "Why this bar"). **The run that is planned now is governed by
-> [host-transport-evidence-runbook.md](host-transport-evidence-runbook.md) under the owner's earlier waiver of 2026-11-29 (no HA twin, no
+> [host-transport-evidence-runbook.md](host-transport-evidence-runbook.md) under the owner's earlier waiver of 2026-11-23 (no HA twin, no
 > disposable HA, the HA-fallback checks stated NOT COVERED), not by this bar:** see "Which bar governs the planned run".
 
 ## What this gate is, and is not
@@ -188,7 +188,7 @@ failed request is never excused as load or retried until it passes.
 
 The pass bar above is the **standard for this gate**. The run that is planned now is written in
 [host-transport-evidence-runbook.md](host-transport-evidence-runbook.md), and that runbook states, for that run only, an **owner waiver given earlier
-(2026-11-29, about 08:27 to 09:10 PT)**: three drained fleet hosts with three pairs in both directions, **no HA twin and no disposable HA**, the
+(2026-11-23 morning, recorded in the fleet repository's `docs/owner-decisions.md`: "#3924 HA twin comparison waived" and "hosts, HA fallback and elevation"; the runbook's own times are "about 08:27 to 09:10 PT")**: three drained fleet hosts with three pairs in both directions, **no HA twin and no disposable HA**, the
 HA-fallback checks stated **NOT COVERED**, no mismatch bar and no parity claim. The 2026-11-30 decision about this document's bar was
 given about this document; whether it **replaces** that earlier waiver for the planned run is a separate question put to the owner and
 not yet answered. Until the owner answers, the runbook governs the planned run and this bar is the standard for any later run. A receipt for the
