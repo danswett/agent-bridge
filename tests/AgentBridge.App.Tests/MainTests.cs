@@ -428,6 +428,24 @@ public sealed class MainTests : IAsyncLifetime
         Assert.Equal([guid], Find("ZEBRA plan").Select(h => h.SessionId));
         Assert.Equal(["asking", "old"], Find("a session").Select(h => h.SessionId));
     }
+
+    [Fact]
+    public async Task Search_lists_the_session_whose_id_the_query_names_first_so_newer_title_matches_never_push_it_past_the_cap()
+    {
+        await SnapshotAsync();
+        const string guid = "cafe2026-1a2b-4c3d-8e9f-0123456789ab";
+        await host.SendAsync(Events.SessionUpsert, Make.Session(guid, title: "Zebra planning", updated: Make.T0.AddMinutes(1)));
+        for (var i = 0; i < 8; i++)
+        {
+            await host.SendAsync(Events.SessionUpsert, Make.Session($"note{i}", title: $"cafe2026 notes {i}", updated: Make.T0.AddMinutes(2 + i)));
+        }
+        await Wait.UntilAsync(() => main.Sessions.Count == 11, "the new cards");
+
+        var found = TestUi.Read(() => main.Search("cafe2026")).Select(h => h.SessionId).ToList();
+
+        Assert.Equal([guid, "note7", "note6", "note5", "note4", "note3", "note2", "note1"], found);
+    }
+
     [Fact]
     public async Task Choosing_a_search_result_opens_its_session_as_a_toast_click_does()
     {
