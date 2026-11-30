@@ -196,7 +196,7 @@ internal sealed class LaunchProvenance
     {
         lock (gate)
         {
-            if (unavailable || process is null) { return null; }
+            if (unavailable || process is not { Id: > 0, StartedAt: not null }) { return null; }
             var mine = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (mine.Any(o => o.Process is null)) { return null; }
             var roles = mine.Where(o => o.Process == process).Select(Word).Distinct().ToArray();

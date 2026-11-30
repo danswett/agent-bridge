@@ -75,6 +75,11 @@ public sealed partial class LaunchFlowTests
         provenance.Bound(two, Roled, first);
         Assert.Null(provenance.SessionRoleOf(Roled, first));   // two records that disagree
         Assert.Null(provenance.SessionRoleKept(Roled));
+        // A process whose start time is unknown cannot be told from a later one that reuses its id.
+        var (third, unstarted) = (Guid.NewGuid(), new SessionProcess(12, null));
+        provenance.Preparing(third, FleetId, sessionRole: "one-shot");
+        provenance.Bound(third, FleetId, unstarted);
+        Assert.Null(provenance.SessionRoleOf(FleetId, unstarted));
     }
 
     [Fact]
