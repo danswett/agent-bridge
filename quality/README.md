@@ -620,6 +620,16 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      A run with no creation time is never skipped. The newest readable run is then judged, so a newer readable failed run still blocks.
      The gh call itself asks once more when gh reports a truncated response ("unexpected end of JSON input") or an empty body, and a
      failure says what gh said and how often it was asked; a 404 or other clean status, and every status post, are asked once.
+     **A run that relied on a parent is green only if that parent is (#2454, item A).** A main run's plan job records `plan-base: base=<sha>
+     relied-parent=<sha|none>`; a run whose record names an in-flight parent counts green only if that parent, and the parent it relied on, back
+     to a run that relied on none, is green by this same rule. A parent that failed, was cancelled, was skipped, has no CI run, or is still
+     running after 2 hours (a zombie: treated as failed) keeps main red even though the child passed, and a later run whose base covers that
+     change (it relies on nothing, or on a green run) clears it. A parent that main's recent runs do not hold is red too, and so is a chain
+     of more than 20 parents. A parent still running within 2 hours is no verdict yet: a run that is green by its own jobs is passed over for
+     an older one, like a run still going, but a run that is red by its own jobs holds main red. A run with no record relied on nothing only
+     if it is older than `main_green.reliance_record_from` (unset: always); from that time on a missing record is an error, since the
+     annotation may not have landed. A record that is not in the shape, a second record on one run, or an unreadable one is an error, as
+     unreadable jobs are.
      A candidate needs a successful completed plan and completed product instances;
      queued or in-progress named jobs pass the run over. A failed plan or a
      classification-skipped product family also passes it over. A newer main head still running
@@ -886,8 +896,7 @@ unlisted class lands there and is never dropped. Small projects are listed whole
 `agent-bridge-quality shard-filter --plan FILE --project P --shard I` prints `none`, `all` or the filter, and `--check` reads the plan alone. **An empty shard prints
 `none` and is skipped, never run:** `dotnet test` reads an empty `--filter` as no filter at all, so it would run every test. **What the plan must keep true, refused
 when it is read:** no class in two lists, no two classes in different shards whose terms match each other's tests, case aside (they would run twice), no class name the
-filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). The weights file, the shard legs and `quality-gate` failing on
-a missing or skipped shard are later pieces.
+filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download the `coverage-windows-latest` artifact), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. First plan, from run 45303208572: 2,836 s of serial Windows test time becomes 707, 707, 709 and 713 s per shard. Refresh is a later piece, as are the shard legs and `quality-gate` failing on a missing or skipped shard.
 
 **What gates main: two lanes (decided, owner, Nov 23, S2, #4104; built in the pieces below, each marking itself done here).** `ci.yml` is to become the **FAST lane**, the only
 one the merge rule, main-red and the ruleset read (through `quality-gate`): `plan`, `product` (the build and the affected tests, on Windows and on

@@ -90,8 +90,9 @@ public sealed partial class SettingsViewModel : Observable
     // says nothing on the rows of the host that came back.
     int hostsGone;
 
-    public SettingsViewModel(HostConnection host, HostManager manager, IUpdater updater, IAppAtSignIn appAtSignIn, Func<AppPreferences> prefs, Action<AppPreferences> savePrefs, string appVersion, string defaultRelay, bool relayEditable = true)
+    public SettingsViewModel(HostConnection host, HostManager manager, IUpdater updater, IAppAtSignIn appAtSignIn, Func<AppPreferences> prefs, Action<AppPreferences> savePrefs, string appVersion, string defaultRelay, bool relayEditable = true, TimeProvider? time = null)
     {
+        clock = time ?? TimeProvider.System;
         this.host = host;
         ScriptCredentials = new ScriptCredentialsModel(host);
         this.manager = manager;
@@ -313,6 +314,40 @@ public sealed partial class SettingsViewModel : Observable
             {
                 var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(FleetLaunchRule: rule));
                 if (saved.Settings.FleetLaunchRule != rule) { throw new InvalidOperationException("The host did not save the fleet launch name rule."); }
+                await host.RefreshStatusAsync();
+            });
+        }
+    }
+
+    // agentMessaging.scope (docs/design/beta-messaging.md section 3): on is same-person, off is off. Only this person-pressed
+    // control writes it; the host refuses any other caller, and a kill (agentMessaging.remote off) keeps it off, which the
+    // host reports as a refused change. Disabled while the host does not report a scope (an older host).
+    public bool CanChangeAgentMessaging => HostRunning && host.Can(HostOps.Capability) && !Busy && Status?.Settings.AgentMessagingScope is "same-person" or "off"
+        && Status.Settings.AgentMessagingOffBy is null;
+
+    // What the toggle cannot say itself: loading or an older host is not "off", and a kill that keeps messaging off is named with the key that clears it.
+    public string AgentMessagingStatus => Status is not { } s ? "Checking this machine's setting"
+        : s.Settings.AgentMessagingOffBy == "kill" ? "Off: a kill is recorded on this machine and agentMessaging.remote is not own-account. Only a person at the machine can turn it back on."
+        : s.Settings.AgentMessagingScope switch { "same-person" => "On", "off" => "Off", _ => "Unknown: this host does not report the setting" };
+
+    // Asked before turning messaging off, which cuts every agent's messages at once; null where nothing can ask (tests).
+    public Func<Task<bool>>? ConfirmAgentMessagingOff { get; set; }
+    public bool AgentMessagingSamePerson
+    {
+        get => Status?.Settings.AgentMessagingScope == "same-person";
+        set
+        {
+            if (!CanChangeAgentMessaging || AgentMessagingSamePerson == value) { return; }
+            var scope = value ? "same-person" : "off";
+            _ = RunAsync(async () =>
+            {
+                if (!value && ConfirmAgentMessagingOff is { } confirm && !await confirm())
+                {
+                    Raise(nameof(AgentMessagingSamePerson));
+                    return;
+                }
+                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope));
+                if (saved.Settings.AgentMessagingScope != scope) { throw new InvalidOperationException("The host did not save the agent messaging scope."); }
                 await host.RefreshStatusAsync();
             });
         }
@@ -652,7 +687,7 @@ public sealed partial class SettingsViewModel : Observable
     public bool Busy
     {
         get => busy;
-        private set { if (Set(ref busy, value)) { Raise(nameof(CanChangeFleetLaunchRule)); Raise(nameof(CanCheckAgents)); Raise(nameof(CanManageAgents)); Raise(nameof(CanInstallAgents)); Raise(nameof(CanSignInAgents)); Raise(nameof(Agents)); RaiseOffers(); Raise(nameof(UpdateStatus)); RaiseVerification(); } }
+        private set { if (Set(ref busy, value)) { Raise(nameof(CanChangeFleetLaunchRule)); Raise(nameof(CanChangeAgentMessaging)); Raise(nameof(CanCheckAgents)); Raise(nameof(CanManageAgents)); Raise(nameof(CanInstallAgents)); Raise(nameof(CanSignInAgents)); Raise(nameof(Agents)); RaiseOffers(); Raise(nameof(UpdateStatus)); RaiseVerification(); } }
     }
     // The card's Set up follows what the row's would (CanManageAgents), so it is drawn again wherever the rows are.
     void RaiseOffers() { Raise(nameof(AgentOffers)); Raise(nameof(HasAgentOffers)); Raise(nameof(AgentsNavName)); }
@@ -722,6 +757,8 @@ public sealed partial class SettingsViewModel : Observable
         Reconcile();
         Raise(nameof(UpdateStatus));
         Raise(nameof(UpdateAvailable));
+        Raise(nameof(InstallWaitNote));
+        Raise(nameof(HasInstallWaitNote));
         // Changed on its own (a release downloaded in the background, or gone): said to a screen
         // reader once (ui.md §9.1 A6). Settings' own progress and results are its own actions'.
         // While Settings is busy with something else, it is said once Settings is idle (RunAsync):
