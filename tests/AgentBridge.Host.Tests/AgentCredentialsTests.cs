@@ -11,7 +11,7 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-public sealed class AgentCredentialsTests : IDisposable
+public sealed partial class AgentCredentialsTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "abcred-" + Guid.NewGuid().ToString("N")[..8]);
     static readonly DateTimeOffset Started = new(2026, 11, 7, 12, 0, 0, TimeSpan.Zero);

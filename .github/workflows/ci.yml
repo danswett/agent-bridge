@@ -396,6 +396,17 @@ jobs:
       # pull request, and one broken there would first fail main's build.
       - run: dotnet build AgentBridge.slnx -c Release --nologo
         timeout-minutes: 10
+      # S4 (#4104, quality/README.md CI speed): the verify-only gate for the test shards. Reads every built test assembly's methods from metadata alone (no test code runs) and fails
+      # unless each runs in exactly one shard of quality/test-shards.json, so a test that would run in two shards fails the pull request that adds it (a near-miss name that matches only one shard passes: it runs once). Unprivileged: this job has no secrets.
+      # No DOTNET_TARGET condition: the whole solution was built above, so every test assembly is here whenever this leg runs.
+      - name: Verify the test shard plan
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          args=()
+          for dll in tests/*/bin/Release/net10.0/*.Tests.dll; do args+=(--dll "$dll"); done
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll shard-verify --plan quality/test-shards.json --max-seconds 120 "${args[@]}"
+        timeout-minutes: 5
       - name: Save NuGet packages to main's cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -444,7 +455,10 @@ jobs:
           }
           pwsh -NoProfile -File build/test-report.ps1 -CoverageSummary TestResults/coverage-report/Summary.json -TestResults TestResults -Title ".NET tests: $env:MATRIX_OS" >> $env:GITHUB_STEP_SUMMARY
       - name: Keep the coverage report and test results
+        id: keep-results
         if: success() || failure()
+        # upload-artifact does not retry a network error (ECONNRESET) itself: one retry below, only if this upload failed.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.os }}
@@ -453,6 +467,18 @@ jobs:
             TestResults/**/*.trx
           if-no-files-found: ignore
           retention-days: 14
+      - name: Keep the coverage report and test results (one retry)
+        if: (success() || failure()) && steps.keep-results.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.os }}
+          path: |
+            TestResults/coverage-report/
+            TestResults/**/*.trx
+          if-no-files-found: ignore
+          retention-days: 14
+          # The failed attempt may have left the name taken.
+          overwrite: true
       - name: Stage only valid hang execution sequences
         if: failure()
         id: hang-sequences
@@ -669,12 +695,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Before any local action or dotnet: CachePolicy holds a job that may land on a reused ab-ci machine to that. The same state as
+      # product's (above); a hosted runner discards it anyway.
+      - name: NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
       - uses: ./.github/actions/arm64-foreground
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-      - run: dotnet tool install -g vpk --version 1.2.161
+      # The mirror, as product's (above): this job may run on a reused ab-ci machine (#4104), which can't reach
+      # nuget.org, so its restores, publish and vpk go through the runner's mirror there.
+      - name: NuGet through the runner's mirror, nuget.org-signed packages only (self-hosted only)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          . ./quality/nuget-mirror.ps1
+          $cfg = Join-Path $env:RUNNER_TEMP 'mirror.nuget.config'
+          try { New-AbCiNuGetConfig -Source "$env:AGENT_BRIDGE_NUGET_SOURCE" -Path $cfg } catch { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
+          "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
+      # vpk in this job's own folder, never -g: a global tool persists in the account's profile on a reused machine.
+      - name: vpk, in a folder of this job's own
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'vpk'
+          dotnet tool install vpk --version 1.2.161 --tool-path $tools @(if ($env:NUGET_MIRROR_CONFIG) { '--configfile', $env:NUGET_MIRROR_CONFIG })
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tools | Add-Content $env:GITHUB_PATH
       - name: Publish and pack
         shell: pwsh
         env:
@@ -825,6 +876,10 @@ jobs:
             ${{ runner.temp }}/public-selftest/app.log
             ${{ runner.temp }}/public-selftest/app-crash-analysis.txt
           retention-days: 7
+      # Last, so a reused ab-ci machine keeps no build server of this job's (CachePolicy; ab-ci-smoke.yml does the same).
+      - name: Stop this job's build servers
+        if: always()
+        run: dotnet build-server shutdown
 
   app-installer:
     # Reuse app's tested unsigned pack, never a second build or a different run (#1766).
