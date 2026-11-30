@@ -21,8 +21,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
     const int MaxText = 16 * 1024;
     // agent.send's own limit (UTF-16 code units), for a message to another machine.
     const int MaxRemoteText = 4096;
-    static readonly System.Text.RegularExpressions.Regex DeviceId = new("^[0-9a-f]{32}$", System.Text.RegularExpressions.RegexOptions.Compiled);
-    static readonly System.Text.RegularExpressions.Regex NodeId = new("^agent_bridge_[0-9a-f]{16}$", System.Text.RegularExpressions.RegexOptions.Compiled);
+    static readonly System.Text.RegularExpressions.Regex DeviceId = new(@"^[0-9a-f]{32}\z", System.Text.RegularExpressions.RegexOptions.Compiled);
+    static readonly System.Text.RegularExpressions.Regex NodeId = new(@"^agent_bridge_[0-9a-f]{16}\z", System.Text.RegularExpressions.RegexOptions.Compiled);
 
     static readonly string Instructions = $"{Product.Name} messaging is connected on this machine. When you need to message, read or start another agent session, " +
         "use these tools instead of any other messaging route; they carry your identity and the permissions the owner gave you. " +

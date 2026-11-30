@@ -196,6 +196,8 @@ public sealed class McpServerTests
     [InlineData("0123456789abcdef0123456789abcde", Node, "x")]
     [InlineData(Machine, "5b3a1c2e-0000-4000-8000-000000000001", "x")]
     [InlineData(Machine, "agent_bridge_0123456789ABCDEF", "x")]
+    [InlineData(Machine + "\n", Node, "x")]
+    [InlineData(Machine, Node + "\n", "x")]
     [InlineData(Machine, Node, "")]
     [InlineData(Machine, Node, "  \n ")]
     [InlineData(Machine, Node, "bell\u0007")]
