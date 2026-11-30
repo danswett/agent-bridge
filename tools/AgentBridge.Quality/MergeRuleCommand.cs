@@ -566,12 +566,12 @@ static class MergeRuleCommand
             using var evidence = CompletedMain(session, skipped).GetEnumerator();
             var found = false;
             var waiting = new List<string>();
-            var passed = new List<(JsonElement Run, Dictionary<string, JsonElement> Jobs)>();
+            var passed = new List<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All)>();
             while (!found && evidence.MoveNext())
             {
                 if (!evidence.Current.Usable)
                 {
-                    var (run, jobs, _, _) = evidence.Current;
+                    var (run, jobs, all, _) = evidence.Current;
                     if (Incomplete(run)) { continue; }
                     // A finished run with no product evidence is passed over only when nothing it owes failed or is missing (#4104): it is
                     // judged as any run is, and holds main red otherwise. Only an older run's answer can make main green past it.
@@ -585,11 +585,11 @@ static class MergeRuleCommand
                         return new("failure", MergeRule.Printable($"{config.Base} is red (CI {MergeRule.Short(run.GetProperty("head_sha").GetString() ?? "")}): {unrecorded}"));
                     }
                     if (verdict.State != "success") { log = judged; return verdict; }
-                    passed.Add((run, jobs));
+                    passed.Add((run, jobs, all));
                     continue;
                 }
                 // A run that relied on a parent still running is not green yet: the judge reads on to an older run, as for a run still going.
-                var (state, why) = CheckReliance(session, evidence.Current.Run, evidence.Current.Jobs);
+                var (state, why) = CheckReliance(session, evidence.Current.Run, evidence.Current.Jobs, evidence.Current.All);
                 if (state == Reliance.Pending)
                 {
                     // Only a run that is green by its own jobs is passed over: a red one holds main red whatever its parent turns out to be.
@@ -647,11 +647,11 @@ static class MergeRuleCommand
 
     // The jobs that succeeded in newer finished runs already passed over, so a later success clears an older run's failure. A run that relied
     // on a parent tested only its own change, so it clears nothing. One that should record what it relied on and doesn't holds main (#4615).
-    static HashSet<string> PassedSince(Session session, List<(JsonElement Run, Dictionary<string, JsonElement> Jobs)> newer, Action<string> held) =>
+    static HashSet<string> PassedSince(Session session, List<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All)> newer, Action<string> held) =>
         newer.Where(r =>
             {
                 if (r.Jobs["plan"].GetProperty("conclusion").GetString() != "success") { return false; }
-                var (parent, hold) = ReliedParent(session, r.Run, r.Jobs);
+                var (parent, hold) = ReliedParent(session, r.Run, r.Jobs, r.All);
                 if (hold is not null) { held(hold); }
                 return parent is null && hold is null;
             })
@@ -810,14 +810,29 @@ static class MergeRuleCommand
 
     static readonly Regex PlanBase = new(@"^base=[0-9a-f]{40} relied-parent=(?<parent>none|[0-9a-f]{40})$", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
-    // The parent run a main run relied on (item A, #2454): its plan job's "plan-base" notice annotation. No parent when it relied on none, or
-    // recorded nothing and is older than main_green.reliance_record_from (from before the record). From then on a missing record holds main, with
-    // what clears it: the annotation may not have landed, and "relied on nothing" would fail open. A record not in the shape, or a second one, is
-    // an error.
-    static (string? Parent, string? Hold) ReliedParent(Session session, JsonElement run, Dictionary<string, JsonElement> jobs)
+    // The attempt of a run's plan job that ran. A failed-jobs-only re-run lists a COPY of each job it didn't run: a new id and attempt, the same
+    // start, end and runner, and none of its annotations (#4780: runs 45463848636 and 46343663334). So the note is on the earliest attempt with
+    // all three the same. A job lacking any of them is read as itself: it can't borrow another attempt's note.
+    static JsonElement PlanThatRan(JsonElement plan, List<JsonElement> all)
+    {
+        static (string, string, long)? Execution(JsonElement job) =>
+            job.TryGetProperty("started_at", out var start) && start.ValueKind == JsonValueKind.String && start.GetString() is { Length: > 0 } from
+            && job.TryGetProperty("completed_at", out var end) && end.ValueKind == JsonValueKind.String && end.GetString() is { Length: > 0 } to
+            && job.TryGetProperty("runner_id", out var runner) && runner.ValueKind == JsonValueKind.Number && runner.TryGetInt64(out var on) && on > 0
+                ? (from, to, on) : null;
+        return Execution(plan) is { } ran
+            ? all.Where(j => j.GetProperty("name").GetString() == "plan" && Execution(j) == ran).OrderBy(RunAttempt).First()
+            : plan;
+    }
+
+    // The parent run a main run relied on (item A, #2454): the "plan-base" notice annotation of its plan job, from the attempt that ran it. No
+    // parent when it relied on none, or recorded nothing and is older than main_green.reliance_record_from (from before the record). From then on
+    // a missing record holds main, with what clears it: the annotation may not have landed, and "relied on nothing" would fail open. A record not
+    // in the shape, or a second one, is an error.
+    static (string? Parent, string? Hold) ReliedParent(Session session, JsonElement run, Dictionary<string, JsonElement> jobs, List<JsonElement> all)
     {
         // CompletedMain refuses a job list with no plan job; should one ever reach here, the lookup throws rather than read "relied on nothing".
-        var plan = jobs["plan"];
+        var plan = PlanThatRan(jobs["plan"], all);
         // A plan job that has finished has written its annotations for good.
         var notes = session.RestOnce($"repos/{session.Slug}/check-runs/{plan.GetProperty("id").GetInt64()}/annotations?per_page=100", _ => plan.GetProperty("status").GetString() == "completed");
         var records = notes.EnumerateArray().Where(n => n.TryGetProperty("title", out var title) && title.GetString() == "plan-base").ToList();
@@ -842,10 +857,10 @@ static class MergeRuleCommand
     /// failed, was cancelled or ran past the cap keeps main red even though the child passed, until a later run whose base covers that change passes.
     /// A parent still running within the cap is no verdict yet (the run is passed over).
     /// </summary>
-    static (Reliance State, string Why) CheckReliance(Session session, JsonElement run, Dictionary<string, JsonElement> jobs)
+    static (Reliance State, string Why) CheckReliance(Session session, JsonElement run, Dictionary<string, JsonElement> jobs, List<JsonElement> all)
     {
         var config = session.Config;
-        var (parent, hold) = ReliedParent(session, run, jobs);
+        var (parent, hold) = ReliedParent(session, run, jobs, all);
         if (hold is not null) { return (Reliance.Red, hold); }
         for (var depth = 0; parent is not null; depth++)
         {
@@ -873,9 +888,9 @@ static class MergeRuleCommand
             while (!found && history.MoveNext())
                 found = history.Current.Run.GetProperty("id").GetInt64() == id;
             if (!found) { return (Reliance.Red, $"{name} is not in main's recent runs"); }
-            var parentJobs = history.Current.Jobs;
+            var (_, parentJobs, parentAll, _) = history.Current;
             if (!history.Current.Usable || Judge(session, history, [], out _).State != "success") { return (Reliance.Red, $"{name} is not green"); }
-            (parent, hold) = ReliedParent(session, parentRun, parentJobs);
+            (parent, hold) = ReliedParent(session, parentRun, parentJobs, parentAll);
             // The hold names the run itself: said without it again, so the line stays whole where it is cut at 140 characters.
             if (hold is not null) { return (Reliance.Red, $"{asked}: {hold}"); }
         }

@@ -636,6 +636,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      if it is older than `main_green.reliance_record_from` (unset: always); from that time on a missing record holds main red, naming the
      run whose plan job to rerun, since the annotation may not have landed. A record that is not in the shape, a second record on one run, an
      unreadable one, or a run with no `plan` job is an error, as unreadable jobs are.
+     **The record is read from the attempt that ran plan (#4780).** A failed-jobs-only re-run lists a copy of the plan
+     job it didn't run again, with a new id and attempt, the same start, end and runner, and no annotations, so the judge reads the earliest
+     attempt's plan job with all three the same. A plan that ran again is read for its own record. A plan job missing any of the three is
+     read only as itself, and from the cutoff on a run whose record can't be traced this way is held as one with no record is.
      A run is product evidence when its plan succeeded and its product instances finished and were not all left out by the plan, with no
      named job still queued or in progress. A run still in progress that isn't product evidence is passed over: a newer main head still
      running does not block; the pull request's own running checks still do. **A finished run that isn't product evidence is passed over
