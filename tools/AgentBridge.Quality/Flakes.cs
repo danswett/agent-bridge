@@ -166,6 +166,10 @@ static class Trx
     // says aborted: a failing test's name is quoted in these messages too.
     static readonly Regex AbortText = new(@"(?i)\btest run (was )?aborted\b", RegexOptions.CultureInvariant);
 
+    // The Blame collector's warning when --blame-hang kills a quiet test host. The run's errors then read as a crash
+    // ("Test host process crashed"), so this one is looked for first (#4704). Same pattern as quality/watchdog.ps1.
+    static readonly Regex InactivityKill = new(@"Data collector 'Blame' message: The specified inactivity time of (?<time>[0-9]+(?:\.[0-9]+)? (?:minute|second)s?) has elapsed", RegexOptions.CultureInvariant);
+
     public static TrxFile Read(string path)
     {
         var doc = XDocument.Load(path);
@@ -185,8 +189,12 @@ static class Trx
         }
         var summary = doc.Descendants(Ns + "ResultSummary").FirstOrDefault();
         var verdict = (string?)summary?.Attribute("outcome");
-        var abort = summary?.Descendants(Ns + "Text").Select(t => t.Value.Trim()).FirstOrDefault(t => AbortText.IsMatch(t));
-        string? aborted = abort is not null ? $"the test run was aborted: {(abort.Length > 300 ? abort[..300] + "..." : abort)}"
+        var texts = summary?.Descendants(Ns + "Text").Select(t => t.Value.Trim()).ToList() ?? [];
+        var abort = texts.FirstOrDefault(t => AbortText.IsMatch(t));
+        var killed = texts.Select(t => InactivityKill.Match(t)).FirstOrDefault(m => m.Success);
+        // A TRX holds finished tests only: the one that hung is named by the run's blame sequence log.
+        string? aborted = killed is not null ? $"killed by the inactivity watchdog after {killed.Groups["time"].Value} (a hung test, not a crash; the TRX does not name it)"
+            : abort is not null ? $"the test run was aborted: {(abort.Length > 300 ? abort[..300] + "..." : abort)}"
             : verdict is not (null or "Completed" or "Failed") ? $"the test run ended {verdict}"
             : null;
         return new TrxFile(project, results, aborted);

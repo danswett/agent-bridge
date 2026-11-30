@@ -9,6 +9,7 @@ $helper = Join-Path $PSScriptRoot 'product-test-retry.ps1'
 if (-not (Test-Path $helper)) { throw 'Windows product failed-test retry helper is missing.' }
 . $helper
 . (Join-Path $PSScriptRoot 'fixtures\product-retry-trx.ps1')
+. (Join-Path $PSScriptRoot 'fixtures\watchdog-logs.ps1')
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "ab-product-retry-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory $scratch | Out-Null
 $originalSummary = $env:GITHUB_STEP_SUMMARY
@@ -77,6 +78,10 @@ function dotnet {
             }
         }
         switch ($script:scenario) {
+            { $_ -in 'hung', 'crashed' } {
+                [void](Write-BlameSequence (Join-Path $script:first 'blame') @(@{ Name = 'Example.Tests.Stuck' }))
+                Get-HostLogOutput -Watchdog:($script:scenario -eq 'hung') | Write-Output
+            }
             'green' { $global:LASTEXITCODE = 0; return }
             'bad-exit' { $global:LASTEXITCODE = 2; return }
             'no-failed-tests' { Write-Trx $script:first 'Example.Tests' @('Passed', 'Passed') 'Completed' }
@@ -126,7 +131,11 @@ function dotnet {
         $new = [Security.SecurityElement]::Escape($script:cases[1].Name)
         (Get-Content $path -Raw).Replace($old, $new) | Set-Content $path
     }
-    if ($script:scenario -in @('twice-red', 'retry-crash')) { $global:LASTEXITCODE = 1 }
+    if ($script:scenario -eq 'retry-hung') {
+        [void](Write-BlameSequence (Join-Path $directory 'blame') @(@{ Name = 'Example.Tests.StuckAgain' }))
+        Get-HostLogOutput -Watchdog | Write-Output
+    }
+    if ($script:scenario -in @('twice-red', 'retry-crash', 'retry-hung')) { $global:LASTEXITCODE = 1 }
 }
 function Run-Case([string]$Name, [string]$Target = 'selected.slnf') {
     $script:scenario = $Name
@@ -304,6 +313,53 @@ try {
     Assert ((Get-ProductTestCap) -eq 0) 'a hosted runner has no cap, whatever its folders say'
     $env:DOTNET_PROCESSOR_COUNT = $null
     $env:RUNNER_TEMP = $null
+    # A test host the inactivity watchdog killed says so, with the test in progress; a crash does not (#4704).
+    $env:RUNNER_ENVIRONMENT = 'github-hosted'
+    $says = 'killed by the inactivity watchdog after 5 minutes: last test running: '
+    $logs = Join-Path $scratch 'watchdog-logs'
+    $file = Write-BlameSequence (Join-Path $logs 'a') @(@{ Name = 'Example.Tests.Done'; Done = $true }, @{ Name = 'Example.Tests.Stuck' })
+    $kill = @(Get-WatchdogKill $logs (Get-HostLogOutput -Watchdog))
+    Assert ($kill.Count -eq 1 -and $kill[0] -ceq "${says}Example.Tests.Stuck [Example.Tests]") 'a watchdog kill names the watchdog and the test that never finished'
+    Assert (-not @(Get-WatchdogKill $logs (Get-HostLogOutput)).Count) 'a crash with an unfinished test is not called a watchdog kill'
+    Assert (-not @(Get-WatchdogKill $logs 'Assert failed: The specified inactivity time of 5 minutes has elapsed').Count) 'words quoted by a test, without the collector, are not a kill'
+    [void](Write-BlameSequence (Join-Path $logs 'run/In/runner') @(@{ Name = 'Example.Tests.Stuck' }) -File $file)
+    Assert (@(Get-WatchdogKill $logs (Get-HostLogOutput -Watchdog)).Count -eq 1) 'a sequence log the TRX logger copied is counted once'
+    [void](Write-BlameSequence (Join-Path $logs 'b') @(@{ Name = 'Other.Tests.First' }, @{ Name = 'Other.Tests.Row'; Display = "Other.Tests.Row(text: `"50%`nnext`")" }) 'Other.Tests')
+    $kill = @(Get-WatchdogKill $logs (Get-HostLogOutput -Watchdog)) | Sort-Object
+    Assert ($kill.Count -eq 2 -and @($kill | Where-Object { $_ -like '*several test hosts stopped mid-test*' }).Count -eq 2) 'two stopped hosts are both named, and neither is claimed as the only one'
+    Assert (@($kill | Where-Object { $_.StartsWith("${says}Other.Tests.Row(text: `"50% next`") [Other.Tests]; also unfinished: Other.Tests.First") }).Count -eq 1) 'the last test started is named first, its theory case on one line, the others after it'
+    $annotation = @(Write-WatchdogAnnotation @($kill | Where-Object { $_ -like '*Other.Tests.Row*' }) 6>&1) -join ''
+    Assert ($annotation.StartsWith('::error title=Inactivity watchdog::killed by') -and $annotation.Contains('50%25 next')) 'the annotation escapes what GitHub would read as its own syntax'
+    $messy = Join-Path $scratch 'watchdog-messy'
+    $rows = @(1..7 | ForEach-Object { @{ Name = 'Example.Tests.Row'; Display = "Example.Tests.Row($_$('x' * 400))" } })
+    [void](Write-BlameSequence (Join-Path $messy 'many') $rows)
+    [void](Write-BlameSequence (Join-Path $messy 'clean') @(@{ Name = 'Clean.Tests.Done'; Done = $true }) 'Clean.Tests')
+    Set-Content (Join-Path $messy 'broken.trx') '<broken>'
+    Set-Content (Join-Path $messy 'Sequence_broken.xml') '<TestSequence><Test'
+    $kill = @(Get-WatchdogKill $messy (Get-HostLogOutput -Watchdog))
+    Assert ($kill.Count -eq 1 -and $kill[0].StartsWith("${says}Example.Tests.Row(7")) 'damaged logs and a host with every test finished add nothing and hide nothing'
+    Assert ($kill[0].Length -lt 2100 -and $kill[0].Contains('x... [Example.Tests]') -and $kill[0].EndsWith(' and 1 more')) 'long case names are cut and a long list is counted, not printed'
+    $bare = Join-Path $scratch 'watchdog-bare'
+    Write-StoppedTrx $bare -Watchdog
+    $kill = @(Get-WatchdogKill $bare)
+    Assert ($kill.Count -eq 1 -and $kill[0] -ceq "${says}unknown (no blame sequence log names an unfinished test)") 'the TRX alone proves the kill, and a missing sequence log is said, not guessed'
+    $report = Join-Path $PSScriptRoot '..\build\test-report.ps1'
+    [void](Write-BlameSequence (Join-Path $bare 'blame') @(@{ Name = 'Example.Tests.Stuck' }))
+    $text = @(& $report -TestResults $bare) -join "`n"
+    Assert ($text.Contains('### Killed by the inactivity watchdog') -and $text.Contains("${says}Example.Tests.Stuck")) 'the test report says the watchdog killed the run, and which test'
+    Write-StoppedTrx $bare
+    $text = @(& $report -TestResults $bare) -join "`n"
+    Assert (-not $text.Contains('inactivity watchdog')) 'the test report does not blame the watchdog for a crash'
+    $script:annotated = [Collections.Generic.List[string]]::new()
+    function Write-WatchdogAnnotation([string[]]$Lines) { foreach ($line in $Lines) { $script:annotated.Add($line) } }
+    $r = Run-Case 'hung'
+    Assert ($r.Code -ne 0 -and $r.Calls.Count -eq 1 -and $r.Message.StartsWith("${says}Example.Tests.Stuck")) 'a hung first attempt fails naming the watchdog and the test, with no retry'
+    Assert ($script:annotated.Count -eq 1) 'a hung first attempt is annotated on the job'
+    $script:annotated.Clear()
+    $r = Run-Case 'crashed'
+    Assert ($r.Message -ceq 'Test/coverage command reported a non-test error; refusing recovery.' -and -not $script:annotated.Count) 'a crashed first attempt is refused as before'
+    $r = Run-Case 'retry-hung'
+    Assert ($r.Code -ne 0 -and $script:annotated.Count -eq 1 -and $script:annotated[0].StartsWith("${says}Example.Tests.StuckAgain")) 'a hung retry is annotated with the watchdog and the test'
     $workflow = Get-Content -Raw (Join-Path $PSScriptRoot '..\.github\workflows\ci.yml')
     Assert ($workflow.Contains("if: env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')")) 'both Windows product legs enter the same retry step'
     Assert ($workflow.Contains("if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'")) 'Linux retains the original coverage step'

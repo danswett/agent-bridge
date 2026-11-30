@@ -188,11 +188,29 @@ public sealed class FlakesTests : IDisposable
         Assert.Contains(hunt.Broken, b => b.Run == 2 && b.Project == FlakeHunt.WholeRun && b.Why.StartsWith($"{Path.GetFileName(hooks)}, before any test: the test run was aborted", StringComparison.Ordinal));
     }
 
-    static void Abort(string trx)
+    [Fact]
+    public void A_test_run_the_inactivity_watchdog_ended_says_so_and_is_not_reported_as_a_crash()
+    {
+        // The words are VSTest's: the Blame collector warns, then the run reads as any crash does.
+        Abort(Run("windows-latest", "AgentBridge.App.Tests", 1, 1, ("A.Pass", "Passed")),
+            "Data collector 'Blame' message: The specified inactivity time of 5 minutes has elapsed. Collecting hang dumps from testhost and its child processes.");
+        // A failed assertion that merely quotes those words is not a kill.
+        Abort(Run("windows-latest", "AgentBridge.Host.Tests", 1, 1, ("T.Quotes", "Failed")),
+            "Expected: The specified inactivity time of 5 minutes has elapsed");
+
+        var hunt = FlakeHunt.Load(root);
+
+        Assert.StartsWith("killed by the inactivity watchdog after 5 minutes", hunt.Broken.Single(b => b.Project == "AgentBridge.App.Tests").Why);
+        Assert.StartsWith("the test run was aborted", hunt.Broken.Single(b => b.Project == "AgentBridge.Host.Tests").Why);
+    }
+
+    static void Abort(string trx, string? warning = null)
     {
         var doc = XDocument.Load(trx);
+        XElement Info(string outcome, string text) => new(Ns + "RunInfo", new XAttribute("outcome", outcome), new XElement(Ns + "Text", text));
         doc.Root!.Add(new XElement(Ns + "ResultSummary", new XAttribute("outcome", "Failed"),
-            new XElement(Ns + "RunInfos", new XElement(Ns + "RunInfo", new XAttribute("outcome", "Error"), new XElement(Ns + "Text", "The active test run was aborted. Reason: Test host process crashed")))));
+            new XElement(Ns + "RunInfos", warning is null ? null : Info("Warning", warning),
+                Info("Error", "The active test run was aborted. Reason: Test host process crashed"))));
         doc.Save(trx);
     }
 

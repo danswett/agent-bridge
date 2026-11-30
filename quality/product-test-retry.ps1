@@ -1,5 +1,6 @@
 #Requires -Version 5.1
 . (Join-Path $PSScriptRoot 'dotnet-test-command.ps1')
+. (Join-Path $PSScriptRoot 'watchdog.ps1')
 
 function Read-ProductTrx([string]$Directory) {
     $files = @(Get-ChildItem -LiteralPath $Directory -Filter *.trx -File)
@@ -154,6 +155,12 @@ function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$R
     dotnet tool run dotnet-coverage collect --nologo -s build/coverage.settings.xml -f cobertura -o "$ResultsDirectory/coverage.cobertura.xml" $command 2>&1 | Tee-Object -Variable firstOutput | Out-Host
     $firstExit = $LASTEXITCODE
     if ($firstExit -eq 0) { return 0 }
+    # Before any other reading of the failure: a watchdog kill otherwise passes for a crash.
+    $kill = @(Get-WatchdogKill $ResultsDirectory $firstOutput)
+    if ($kill.Count) {
+        Write-WatchdogAnnotation $kill
+        throw "$($kill -join "`n")`nNot retried."
+    }
     if ($firstExit -ne 1) { throw "Test/coverage command failed with exit $firstExit; not a retryable test exit." }
     if (($firstOutput -join "`n") -match '(?im)^\s*(Error:|.*:\s*error(?:\s|:)|Test Run Aborted)') {
         throw 'Test/coverage command reported a non-test error; refusing recovery.'
@@ -187,9 +194,13 @@ function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$R
             "FullyQualifiedName=$fqn"
         }
         $retryDirectory = Join-Path $ResultsDirectory "retry-$($group.Name)"
-        dotnet test $projects[$group.Name] -c Release --no-build --nologo @parallel --blame-crash --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory $retryDirectory --logger trx --filter ($clauses -join '|') | Out-Host
+        dotnet test $projects[$group.Name] -c Release --no-build --nologo @parallel --blame-crash --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory $retryDirectory --logger trx --filter ($clauses -join '|') 2>&1 | Tee-Object -Variable retryOutput | Out-Host
         $code = $LASTEXITCODE
-        if ($code -ne 0) { $retryExit = 1; continue }
+        if ($code -ne 0) {
+            Write-WatchdogAnnotation @(Get-WatchdogKill $retryDirectory $retryOutput)
+            $retryExit = 1
+            continue
+        }
         $retried = @(Read-ProductTrx $retryDirectory)
         if (@($retried | Where-Object {
             $_.Assembly -ne $group.Name -or $_.FullyQualifiedName -cnotin $methods
