@@ -61,16 +61,44 @@ function Read-ProductTrx([string]$Directory) {
     }
 }
 
+# The ab-ci runners on this machine. The fleet's installer (slipgates-fleet setup/install-ab-runners.ps1) puts each in
+# <root>\<n> and writes .ab-ci-ready there only once it is verified; this job's temp folder is <root>\<n>\_work\_temp.
+# 0 when this job's own folder isn't one of them: then the folders beside it can't be taken for the machine's runners.
+function Get-MachineRunnerCount {
+    try {
+        $own = Split-Path -Parent (Split-Path -Parent $env:RUNNER_TEMP)
+        if (-not (Test-Path -LiteralPath (Join-Path $own '.ab-ci-ready'))) { return 0 }
+        return @(Get-ChildItem -LiteralPath (Split-Path -Parent $own) -Directory -ErrorAction Stop |
+                Where-Object { $_.Name -match '\A[0-9]+\z' -and (Test-Path -LiteralPath (Join-Path $_.FullName '.ab-ci-ready')) }).Count
+    }
+    catch { return 0 }
+}
+
+function Get-PhysicalCoreCount {
+    try { return [int](Get-CimInstance Win32_Processor -ErrorAction Stop | Measure-Object -Property NumberOfCores -Sum).Sum }
+    catch { return 0 }
+}
+
 # Several self-hosted runners share one machine's cores, and nothing limited a job: dotnet test ran its test projects
 # side by side and xunit used every core in each, so short real-clock deadlines failed under load (#4104). On a
-# self-hosted runner only, a job gets this share; 0 means no limit, as on a hosted runner.
+# self-hosted runner only, a job gets its physical cores per runner, from 3 to 4; 0 means no limit, as on a hosted
+# runner. Not under 3: at 2 the whole solution's test step comes too close to its 20 minute limit. AB_TEST_THREADS
+# overrides, and nothing needs it set.
 function Get-ProductTestCap {
     if ($env:RUNNER_ENVIRONMENT -ne 'self-hosted') { return 0 }
-    if (-not $env:AB_TEST_THREADS) { return 4 }
-    if ($env:AB_TEST_THREADS -notmatch '\A[1-9][0-9]{0,2}\z') {
-        throw "AB_TEST_THREADS must be a whole number from 1 to 999, not '$env:AB_TEST_THREADS'."
+    if ($env:AB_TEST_THREADS) {
+        if ($env:AB_TEST_THREADS -notmatch '\A[1-9][0-9]{0,2}\z') {
+            throw "AB_TEST_THREADS must be a whole number from 1 to 999, not '$env:AB_TEST_THREADS'."
+        }
+        return [int]$env:AB_TEST_THREADS
     }
-    return [int]$env:AB_TEST_THREADS
+    $cores = Get-PhysicalCoreCount
+    $runners = Get-MachineRunnerCount
+    $cap = 3
+    if ($cores -and $runners) { $cap = [int][math]::Min(4, [math]::Max(3, [math]::Floor($cores / $runners))) }
+    # In the job's log, so a run shows what was read; 0 is "could not be read".
+    Write-Host "Self-hosted share: $cores physical cores, $runners runners on this machine, cap $cap."
+    return $cap
 }
 
 function Invoke-ProductTestRetry {

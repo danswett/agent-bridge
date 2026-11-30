@@ -13,12 +13,27 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) "ab-product-retry-$([guid]::NewG
 New-Item -ItemType Directory $scratch | Out-Null
 $originalSummary = $env:GITHUB_STEP_SUMMARY
 # The machine's own values must not decide a case: each starts hosted and uncapped unless it says otherwise.
-$capNames = 'RUNNER_ENVIRONMENT', 'AB_TEST_THREADS', 'DOTNET_PROCESSOR_COUNT'
+$capNames = 'RUNNER_ENVIRONMENT', 'AB_TEST_THREADS', 'DOTNET_PROCESSOR_COUNT', 'RUNNER_TEMP'
 $originalCap = @{}
 foreach ($name in $capNames) { $originalCap[$name] = [Environment]::GetEnvironmentVariable($name) }
 $env:RUNNER_ENVIRONMENT = 'github-hosted'
 $env:AB_TEST_THREADS = $null
 $env:DOTNET_PROCESSOR_COUNT = $null
+$env:RUNNER_TEMP = $null
+# Stand-in for the machine's processors: one entry per socket, $null when they can't be read.
+$script:cores = $null
+function Get-CimInstance {
+    if ($args -notcontains 'Win32_Processor' -or $null -eq $script:cores) { throw 'No processor information.' }
+    $script:cores | ForEach-Object { [pscustomobject]@{ NumberOfCores = $_ } }
+}
+# A runner root as the fleet installer lays it out: <root>\<n>, with .ab-ci-ready in each verified runner. This job is 1.
+function New-Machine([int[]]$Cores, [string[]]$Ready, [string[]]$Unready = @()) {
+    $script:cores = $Cores
+    $root = Join-Path $scratch "runners-$([guid]::NewGuid().ToString('N'))"
+    foreach ($name in @($Ready) + @($Unready)) { New-Item -ItemType Directory -Force (Join-Path $root $name) | Out-Null }
+    foreach ($name in $Ready) { Set-Content (Join-Path (Join-Path $root $name) '.ab-ci-ready') 'ready' }
+    $env:RUNNER_TEMP = Join-Path $root '1/_work/_temp'
+}
 $script:cases = @(
     @{ Id = 'one'; Class = 'Example.Tests'; Method = 'Theory'; Name = 'Example.Tests.Theory(value: "  unfinished (draft)|a&b  ")' }
     @{ Id = 'two'; Class = 'Example.Tests'; Method = 'Theory'; Name = 'Example.Tests.Theory(value: "passed")' }
@@ -235,10 +250,11 @@ try {
         Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2 -and $r.Calls[0][-1] -cnotmatch '\s-m:' -and -not @($r.Calls[1] -cmatch '^-m:').Count) "$label runner passes no project limit to either dotnet test"
         Assert (($r.Processors -join ',') -eq ',') "$label runner leaves the processor count alone"
     }
+    New-Machine -Cores 16 -Ready (1..8)
     $r = Run-Capped 'self-hosted' ''
-    Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2 -and $r.Calls[0][-1] -cmatch '\s-m:4(\s|\z)') 'a self-hosted first attempt runs at most four test projects at once by default'
-    Assert (@($r.Calls[1] -ceq '-m:4').Count -eq 1 -and [IO.Path]::GetFileName($r.Calls[1][1]) -eq 'Example.Tests.csproj') 'a self-hosted retry carries the same project limit'
-    Assert (($r.Processors -join ',') -eq '4,4') 'both self-hosted attempts and their test hosts see four processors by default'
+    Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2 -and $r.Calls[0][-1] -cmatch '\s-m:3(\s|\z)') 'a self-hosted first attempt carries the project limit derived from the machine'
+    Assert (@($r.Calls[1] -ceq '-m:3').Count -eq 1 -and [IO.Path]::GetFileName($r.Calls[1][1]) -eq 'Example.Tests.csproj') 'a self-hosted retry carries the same project limit'
+    Assert (($r.Processors -join ',') -eq '3,3') 'both self-hosted attempts and their test hosts see that many processors'
     Assert ($r.After -eq '') 'the processor count is removed again after the run'
     $r = Run-Capped 'self-hosted' '6' '12'
     Assert ($r.Calls[0][-1] -cmatch '\s-m:6(\s|\z)' -and @($r.Calls[1] -ceq '-m:6').Count -eq 1 -and ($r.Processors -join ',') -eq '6,6') 'AB_TEST_THREADS sets both limits on a self-hosted runner'
@@ -247,9 +263,42 @@ try {
         $r = Run-Capped 'self-hosted' $bad
         Assert ($r.Code -ne 0 -and $r.Calls.Count -eq 0 -and $r.Message -like 'AB_TEST_THREADS must be*') "AB_TEST_THREADS '$bad' is refused before any test runs"
     }
+    # Physical cores over the runners on this machine, never under 3 or over 4; AB_TEST_THREADS only overrides.
+    $env:RUNNER_ENVIRONMENT = 'self-hosted'
+    $env:AB_TEST_THREADS = $null
+    foreach ($case in @(
+            @{ Cores = @(16); Runners = 8; Cap = 3; Why = '16 cores for 8 runners is 2, raised to the floor of 3' }
+            @{ Cores = @(16); Runners = 6; Cap = 3; Why = '16 cores for 6 runners is 2, raised to the floor of 3' }
+            @{ Cores = @(16); Runners = 5; Cap = 3; Why = '16 cores for 5 runners is 3, rounded down' }
+            @{ Cores = @(16); Runners = 4; Cap = 4; Why = '16 cores for 4 runners is 4' }
+            @{ Cores = @(32); Runners = 6; Cap = 4; Why = '32 cores for 6 runners is 5, held at the cap of 4' }
+            @{ Cores = @(16, 16); Runners = 8; Cap = 4; Why = 'the cores of every processor are added up' }
+        )) {
+        New-Machine -Cores $case.Cores -Ready (1..$case.Runners)
+        Assert ((Get-ProductTestCap) -eq $case.Cap) $case.Why
+    }
+    New-Machine -Cores 32 -Ready (1..8) -Unready '9', '10', '11'
+    New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP '../../../cache') | Out-Null
+    Set-Content (Join-Path $env:RUNNER_TEMP '../../../cache/.ab-ci-ready') 'ready'
+    Assert ((Get-ProductTestCap) -eq 4) 'only numbered folders with the ready marker count as runners'
+    New-Machine -Cores 32 -Ready '2', '3' -Unready '1'
+    Assert ((Get-ProductTestCap) -eq 3) 'a job whose own folder is not a verified runner cannot count them, and takes 3'
+    New-Machine -Cores 32 -Ready '1'
+    $env:RUNNER_TEMP = $null
+    Assert ((Get-ProductTestCap) -eq 3) 'no runner temp folder means no runner count, and 3'
+    New-Machine -Cores 32 -Ready '1'
+    $script:cores = $null
+    Assert ((Get-ProductTestCap) -eq 3) 'unreadable processors take 3'
+    New-Machine -Cores 0 -Ready '1'
+    Assert ((Get-ProductTestCap) -eq 3) 'a core count of zero takes 3'
+    $env:AB_TEST_THREADS = '2'
+    New-Machine -Cores 32 -Ready '1'
+    Assert ((Get-ProductTestCap) -eq 2) 'AB_TEST_THREADS overrides what the machine gives'
     $env:RUNNER_ENVIRONMENT = 'github-hosted'
     $env:AB_TEST_THREADS = $null
+    Assert ((Get-ProductTestCap) -eq 0) 'a hosted runner has no cap, whatever its folders say'
     $env:DOTNET_PROCESSOR_COUNT = $null
+    $env:RUNNER_TEMP = $null
     $workflow = Get-Content -Raw (Join-Path $PSScriptRoot '..\.github\workflows\ci.yml')
     Assert ($workflow.Contains("if: env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')")) 'both Windows product legs enter the same retry step'
     Assert ($workflow.Contains("if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'")) 'Linux retains the original coverage step'
