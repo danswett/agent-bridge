@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using AgentBridge.Host.Core.Restore;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
@@ -39,15 +40,17 @@ public sealed class LaunchScanTests : LaunchFlowFixture
         }
     }
 
-    LaunchService Service(AgencyCatalog catalog, ConcurrentQueue<string?>? folderChecks = null)
+    const string AgencyExe = @"C:\fake\agency.exe";
+
+    LaunchService Service(AgencyCatalog catalog, ConcurrentQueue<string?>? folderChecks = null, LaunchConfig? config = null)
     {
-        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        locator.Installed["agency"] = AgencyExe;
         return new(source, probe, screens, starter, locator, catalog, new LaunchServiceOptions
         {
             CopilotHome = f.CopilotHome,
             ClaudeHome = f.ClaudeHome,
             CodexHome = f.CodexHome,
-            Config = Config(),
+            Config = config ?? Config(),
             PlatformSupported = true,
             IsSystemDirectory = _ => false,
             RegistrationWait = Patience,
@@ -64,11 +67,11 @@ public sealed class LaunchScanTests : LaunchFlowFixture
     // The host holds a list as it does in life: from a background scan that worked.
     static async Task HoldAsync(AgencyCatalog catalog)
     {
-        await WaitAsync(() => Task.FromResult(catalog.CachedSessions(@"C:\fake\agency.exe").Ready));
+        await WaitAsync(() => Task.FromResult(catalog.CachedSessions(AgencyExe).Ready));
     }
 
     [Fact]
-    public async Task A_new_launch_asks_for_no_session_list_checks_no_resume_folder_and_starts_while_a_scan_hangs()
+    public async Task A_new_launch_asks_Agency_for_no_session_list_and_checks_no_resume_folder()
     {
         Resumable(First, app, "Old work");
         var hung = new TaskCompletionSource<CommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -142,6 +145,63 @@ public sealed class LaunchScanTests : LaunchFlowFixture
         Assert.Single(starter.Specs);
         starter.Register(starter.Specs[0]);
         await starting.WaitAsync(Patience * 3);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_background_scan_inside_the_minute_is_what_launch_options_and_a_resume_both_answer_with(bool resumeScanWorked)
+    {
+        var agency = new Scans();
+        agency.Lists((First, app));
+        var catalog = new AgencyCatalog(agency, new FakeTimeProvider());
+        var service = Service(catalog);
+        await HoldAsync(catalog);
+        // The scan a resume waits for starts the minute, whether it fails or works.
+        if (!resumeScanWorked) { agency.Answer = Scans.TimedOut; }
+        Assert.NotNull((await service.TransferableAsync(First)).Entry);
+
+        agency.Lists((Second, app));
+        catalog.Refresh(AgencyExe);
+        await WaitAsync(() => Task.FromResult(catalog.CachedSessions(AgencyExe).Entries is [{ Id: Second }]));
+
+        Assert.Equal([Second], (await service.OptionsAsync()).Resumable.Select(r => r.Id));
+        Assert.StartsWith("No resumable session", (await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience)).Reason);
+        Assert.Equal(LaunchOutcome.Started, (await service.LaunchAsync(Resume(Second), "phone").WaitAsync(Patience)).Outcome);
+        // Neither resume scanned again inside the minute.
+        Assert.Equal(3, agency.Count);
+    }
+
+    [Fact]
+    public async Task A_restore_with_no_scan_that_ever_worked_waits_for_one_scan_not_two()
+    {
+        Resumable(First, app, "Newer", DateTimeOffset.UtcNow.AddHours(-1));
+        Resumable(Second, app, "Older", DateTimeOffset.UtcNow.AddHours(-2));
+        var hung = new TaskCompletionSource<CommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var agency = new Scans();
+        agency.Answer = () => agency.Count == 1 ? Scans.TimedOut() : hung.Task;
+        // One resume offered, so the older session is looked up by its id after the list.
+        var service = Service(new AgencyCatalog(agency), config: Config(c => c with { ResumeCount = 1 }));
+        try
+        {
+            var result = await service.ResumeAsync(new ResumeAsk(Second, AgentKind.Copilot, null, "restore")).WaitAsync(Patience);
+
+            Assert.Equal((LaunchOutcome.Started, Second), (result.Outcome, result.Session));
+        }
+        finally { hung.TrySetResult(await Scans.TimedOut()); }
+    }
+
+    [Fact]
+    public async Task A_restore_with_resume_lists_off_still_waits_for_the_scan_that_knows_its_session()
+    {
+        var agency = new Scans();
+        agency.Lists((First, app));
+        var service = Service(new AgencyCatalog(agency), config: Config(c => c with { ResumeCount = 0 }));
+
+        var result = await service.ResumeAsync(new ResumeAsk(First, AgentKind.Copilot, null, "restore")).WaitAsync(Patience);
+
+        Assert.Equal((LaunchOutcome.Started, First), (result.Outcome, result.Session));
+        Assert.Equal(1, agency.Count);
     }
 
     [Fact]

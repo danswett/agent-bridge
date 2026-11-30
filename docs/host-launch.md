@@ -88,15 +88,18 @@ has not scanned yet answers with its other choices and `resumablePending: true`.
 the background when the host starts and when a session registers or ends (data events, never a
 timer, owner rule #1511), one at a time, and an event during a scan asks for one more after it.
 A scan that times out or fails keeps the last good list. A resume, a restore and handing a
-session to another machine wait for a scan (its cap is 20 s) and are validated against what it
-finds, or against the last good list when it times out or fails (#4104); with no scan that ever worked,
-Agency adds nothing and the next ask scans again. Sessions seen running, or started here and
-still starting, are left out whichever list is used. A listed session that Agency has since
-marked not resumable stays offered until a scan works. A launch that resumes nothing builds no
-resume list at all: no scan, no transcript reads, no resume folder checks. Each `launch.options`
-call logs one line of phase times
-(launcher lookup, profiles, resumable) and each scan one line (count or timed out, milliseconds):
-counts and milliseconds only.
+session to another machine wait for a scan (its cap is 20 s), unless one was waited for within
+the last minute, and are validated against the last good list as it is then, a later background
+scan included: the list `launch.options` answers with (#4104). With no scan that ever worked,
+Agency adds nothing and the next ask scans again; a restore waits for one such scan, not two.
+Sessions seen running, or started here and still starting, are left out whichever list is used.
+While scans fail, that list ages: a session Agency has since dropped, or moved to a folder not
+approved, can still be resumed, in the folder the list has, if that folder is still approved. A
+scan that exits 0 with output that cannot be read counts as an empty list. A launch that resumes
+nothing builds no resume list at all (no scan, no transcript reads, no resume folder checks),
+though it can still wait behind another request's scan for Agency's profiles. Each
+`launch.options` call logs one line of phase times (launcher lookup, profiles, resumable) and
+each scan one line (count or timed out, milliseconds): counts and milliseconds only.
 
 ## Agent launch readback and cap tuning (#2173, staged C1)
 
@@ -264,11 +267,11 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    agent on the desktop (`refused`); `LaunchProtocol.Check` (`refused`).
 3. A trust question waiting (`busy`). A resume not on the list while discovery is held
    (`busy`).
-4. The options as `launch.options` would give them, and the request against them: the
-   launcher installed; a resume on the list, its launcher of its kind, its folder still
-   approved; otherwise an approved workspace, existing; profile, model, effort and context
-   among those offered, the machine's default for each left out; permissions (`refused`,
-   naming what is offered).
+4. The machine's options, resolved for this launch, and the request against them: the
+   launcher installed; a resume on the resume list (built only for a resume, above), its
+   launcher of its kind, its folder still approved; otherwise an approved workspace, existing;
+   profile, model, effort and context among those offered, the machine's default for each left
+   out; permissions (`refused`, naming what is offered).
    An unoffered agent, model or workspace names this host's display name, the one refused
    cause and the offered list used here: `model not offered by <machine>: '<model>' for
    <agent>; it offers <choices>`. The displayed list is capped at 512 UTF-8 bytes, with a
@@ -310,8 +313,10 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
 `launch.options` resolves the agent, profiles and resumable sessions afresh on every call, which
 can take up to a minute on a loaded machine. The PWA therefore keeps the last answer from each
 machine (memory only) and shows it at once, with its age, while it asks again in the background
-(#1527). The kept copy is only for display: the host still checks every launch against its own
-options, so a stale choice is refused there, never launched.
+(#1527). The kept copy is only for display: the host checks a launch's agent, workspace and
+settings against what it offers then, so a stale choice of those is refused there, never
+launched. A resume is checked against the host's resume list, which can itself be old while
+Agency's scans fail (above).
 
 ## Isolation
 
