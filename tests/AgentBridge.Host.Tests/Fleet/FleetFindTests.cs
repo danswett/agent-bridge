@@ -589,6 +589,7 @@ public sealed class FleetFindTests : IDisposable
     [InlineData(true, false, true, "boss", null, null)]
     public async Task A_session_role_is_read_from_a_live_row_and_marked_untrusted_unless_verified(bool verified, bool own, bool online, string sent, string? shown, string? trust)
     {
+        if (!OperatingSystem.IsWindows()) { return; }   // fleet.list and fleet.find refuse elsewhere
         var machine = Assert.Single(RelayFleetRoster.Parse([Body(new { machine = "a", online,
             record = new { sessions = new[] { new { node = Node, state = "idle", since = Started, sessionRole = sent } } } })]));
         var op = Op(machine with { Verified = verified, MessagingTrust = own ? LiteFleetRoster.Trust : null });
