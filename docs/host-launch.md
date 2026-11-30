@@ -134,21 +134,28 @@ Agent-started sessions and coordinators have their own caps above and are not co
 
 ## Tuning the limits (#2768)
 
-All of these live in the host's config under `agents.limits`, and only the person at the machine changes them (edit the file; `config set` refuses these keys, and nothing an agent can call writes them).
-They are read afresh for each check, so a change applies at the next launch with no restart.
+All of these live under `agents.limits` in `config.json` in the profile folder. To change one, a person at the machine edits that file. They cannot be changed from inside
+an agent session: the host's command line refuses every config change there (exit 4, #67), `config set` refuses these keys anywhere, and nothing an agent can call writes them.
+The launch limits are read afresh for each check, so a change applies at the next launch with no restart.
 
 | Limit | Default | Bounds | What to watch |
 |---|---|---|---|
 | `launchesPerOriginPerHour`, `launchesPerMachinePerHour` | 3, 10 | 1 up to the default (lower only) | `rate-limited` refusals and their retry delay in the launch audit |
-| `liveAgentLaunched`, `agentLaunchedIdleHours` | 6, 2 | 1 up to the default (lower only) | `live-limit` refusals; idle ends in the host log |
+| `launchAttemptsPerOriginPerHour` | 20 | 1 up to the default (lower only) | the same `rate-limited` refusals: every distinct request spends an attempt |
+| `liveAgentLaunched` | 6 | 1 up to the default (lower only) | `live-limit` refusals |
+| `agentLaunchedIdleHours` | 2 | 1 up to the default (lower only) | nothing yet: the idle end is not wired, so no session is ended for idling |
 | `fleetPerHour`, `liveFleetWorkers` | 8, 6 | 1 to 60 (the owner can raise them) | the cap refusal ("fleet launch limit: ... limits in force: ...") and its `fleet.launch.cap` audit row; how many workers run |
+
+The same key also holds the message limits (`maxDepth` 3, `conversationMessages` 20, `conversationMinutes` 60, `perPairPerMinute` 6, `perTargetPerMinute` 12; each can only
+be lowered, see [host-config.md](host-config.md)). `capRebuilding`, in [the launch design](design/agent-launch-scope.md), is not reported by this host yet.
 
 **A temporary raise of the fleet caps.** To lift `fleetPerHour` and `liveFleetWorkers` for a while, write `agents.limits.raise` with the values wanted
 (for example `{ "fleetPerHour": 20, "liveFleetWorkers": 12 }`). The raise lasts **4 hours from the moment the host first reads that block**, then lapses by itself and the
 base limits apply again. The expiry is the host's own stamp (`limit-raise.json` in the profile folder), not a value in the config and not a timer, so a restart keeps the
-same expiry, reading it again never extends it, and an edited block starts a new 4 hours. A raise above 60 is 60, and a raise below the base limit never lowers it. Starting
-and lapsing are each an audit row (`fleet.limit.raise`), and a cap refusal while it lasts names it ("limits in force: 20 an hour, 12 live; temporary raise until 14:00 UTC").
-If the stamp cannot be written, the raise is ignored. The agent-launch limits above have no raise: their default is also their ceiling.
+same expiry, reading it again never extends it, and a changed value starts a new 4 hours (removing the block and writing the same values again does not). A raise above 60 is 60,
+and a raise below the base limit never lowers it. Starting and lapsing are each an audit row (`fleet.limit.raise`, best effort), and a cap refusal while it lasts names it
+("limits in force: 20 an hour, 12 live; temporary raise until 14:00 UTC"). Once lapsed it stays lapsed, even if the clock is set back. If the stamp cannot be read or written,
+the raise is ignored; a damaged `limit-raise.json` is left for the person to delete. The agent-launch limits above have no raise: their default is also their ceiling.
 
 Only the person at the machine changes `agents.limits` in the host's config.
 The hourly defaults and ceilings are 3 launches per agent, 10 per machine and 20

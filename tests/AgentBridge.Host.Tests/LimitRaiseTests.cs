@@ -68,11 +68,43 @@ public sealed class LimitRaiseTests : IDisposable
     [Fact]
     public void A_raise_whose_stamp_cannot_be_written_is_ignored_and_a_clock_that_moves_back_ignores_it()
     {
-        Directory.CreateDirectory(Path.Combine(folder, "limit-raise.json"));
-        Assert.Equal((8, 6), (LimitRaise.Effective(folder, Raised(), T0, null).PerHour, LimitRaise.Effective(folder, Raised(), T0, null).Live));
-        Directory.Delete(Path.Combine(folder, "limit-raise.json"));
+        var absent = Path.Combine(folder, "no-such-folder"); // no stamp to read, and none can be written
+        Assert.Equal((8, 6), (LimitRaise.Effective(absent, Raised(), T0, null).PerHour, LimitRaise.Effective(absent, Raised(), T0, null).Live));
         Assert.Equal(20, LimitRaise.Effective(folder, Raised(), T0, null).PerHour);
         Assert.Equal(8, LimitRaise.Effective(folder, Raised(), T0 - TimeSpan.FromHours(2), null).PerHour);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("{")]
+    [InlineData("null")]
+    [InlineData("{}")]
+    public void A_damaged_stamp_ignores_the_raise_and_is_never_replaced_by_a_new_four_hours(string damaged)
+    {
+        var stamp = Path.Combine(folder, "limit-raise.json");
+        File.WriteAllText(stamp, damaged);
+        Assert.Equal(8, LimitRaise.Effective(folder, Raised(), T0, null).PerHour);
+        Assert.Equal(damaged, File.ReadAllText(stamp));
+    }
+
+    [Fact]
+    public void A_lapsed_raise_stays_lapsed_when_the_clock_is_set_back_inside_its_four_hours()
+    {
+        LimitRaise.Effective(folder, Raised(), T0, null);
+        Assert.Equal(8, LimitRaise.Effective(folder, Raised(), T0 + TimeSpan.FromHours(4), null).PerHour);
+        Assert.Equal(8, LimitRaise.Effective(folder, Raised(), T0 + TimeSpan.FromHours(1), null).PerHour);
+    }
+
+    [Theory]
+    [InlineData("0001-01-01T00:00:00+00:00")]
+    [InlineData("9999-12-31T23:59:59+00:00")]
+    public void A_stamp_with_an_impossible_start_leaves_the_base_limits_instead_of_failing(string start)
+    {
+        var stamp = Path.Combine(folder, "limit-raise.json");
+        LimitRaise.Effective(folder, Raised(), T0, null);
+        File.WriteAllText(stamp, System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(stamp), "\"startedAt\":\"[^\"]*\"", $"\"startedAt\":\"{start}\""));
+        Assert.Contains(start[..4], File.ReadAllText(stamp));
+        Assert.Equal(8, LimitRaise.Effective(folder, Raised(), T0, null).PerHour);
     }
 
     [Fact]
@@ -110,6 +142,14 @@ public sealed class LimitRaiseTests : IDisposable
             Assert.NotEqual(0, ConfigCommands.Run(["config", "set", key, "60"], folder, output, error));
         }
         Assert.DoesNotContain("raise", File.ReadAllText(Path.Combine(folder, HostSettings.FileName)));
+    }
+
+    [Fact]
+    public void A_valid_raise_block_reports_no_problem_so_the_route_stays_on()
+    {
+        var parsed = HostSettings.Parse("""{"agents":{"enabled":true,"limits":{"raise":{"fleetPerHour":20,"liveFleetWorkers":12}}}}""", "config.json").Settings;
+        Assert.True(parsed.Agents.Limits.Launch.HasRaise);
+        Assert.Empty(parsed.AgentsProblems);
     }
 
     [Fact]

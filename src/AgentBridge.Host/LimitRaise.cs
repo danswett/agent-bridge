@@ -8,7 +8,7 @@ namespace AgentBridge.Host;
 // A temporary raise of the FLEET caps (#2768). The owner writes `agents.limits.raise` in the host's config at the machine; nothing on a wire, no CLI and nothing an
 // agent can call sets it. The host stamps the first time it reads a given block (a digest and the time, in the profile folder), and the raise holds for 4 hours from
 // that stamp: the expiry is STORED, so a restart keeps it, repeated reads never extend it, an edited block is a new block with a new 4 hours, and the config cannot
-// carry a longer expiry because none is read from it. Anything that goes wrong (the stamp cannot be written, a clock that moved back) leaves the base limits.
+// carry a longer expiry because none is read from it. Anything that goes wrong (the stamp cannot be read or written, a clock that moved back) leaves the base limits.
 internal static class LimitRaise
 {
     public static readonly TimeSpan Lifetime = TimeSpan.FromHours(4);
@@ -24,22 +24,24 @@ internal static class LimitRaise
         if (!limits.HasRaise) { return basis; }
         var path = Path.Combine(folder, FileName);
         var digest = Digest(limits);
-        var stamp = Read(path);
+        // A stamp that is there but cannot be read is never replaced: a new one would give a lapsed raise another 4 hours.
+        if (!TryRead(path, out var stamp)) { return basis; }
         if (stamp is null || stamp.Digest != digest)
         {
             stamp = new(digest, now, false);
             if (!Write(path, stamp)) { return basis; }
             Audit(audit, "started", $"{Describe(limits)} until {stamp.StartedAt + Lifetime:yyyy-MM-dd HH:mm} UTC");
         }
-        if (now < stamp.StartedAt - ClockSkew) { return basis; }
-        var until = stamp.StartedAt + Lifetime;
-        if (now >= until)
+        // Compared as differences, so a stamp holding an extreme date cannot overflow.
+        if (stamp.StartedAt - now > ClockSkew) { return basis; }
+        // Lapsed is final: a clock set back inside the 4 hours does not bring the raise back.
+        if (stamp.Lapsed || now - stamp.StartedAt >= Lifetime)
         {
             if (!stamp.Lapsed && Write(path, stamp with { Lapsed = true })) { Audit(audit, "lapsed", Describe(limits)); }
             return basis;
         }
         return new(Math.Max(basis.PerHour, limits.FleetPerHourRaise ?? 0), Math.Max(basis.Live, limits.LiveFleetWorkersRaise ?? 0),
-            $"temporary raise until {until:HH:mm} UTC");
+            $"temporary raise until {stamp.StartedAt + Lifetime:HH:mm} UTC");
     }
 
     static string Describe(AgentLaunchLimits l) =>
@@ -55,10 +57,17 @@ internal static class LimitRaise
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { }
     }
 
-    static Stamp? Read(string path)
+    // True with null when there is no stamp; false when there is one that cannot be read or understood.
+    static bool TryRead(string path, out Stamp? stamp)
     {
-        try { return File.Exists(path) ? JsonSerializer.Deserialize<Stamp>(File.ReadAllText(path), Json) : null; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
+        stamp = null;
+        try
+        {
+            stamp = JsonSerializer.Deserialize<Stamp>(File.ReadAllText(path), Json);
+            return stamp?.Digest is not null;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return false; }
     }
 
     static bool Write(string path, Stamp stamp)
