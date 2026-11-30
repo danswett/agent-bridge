@@ -25,13 +25,17 @@ function Write-BlameSequence([string]$Directory, [object[]]$Tests, [string]$Asse
     $File
 }
 
-# The TRX of a project whose host stopped: its run messages, and no result for the test in progress.
-function Write-StoppedTrx([string]$Directory, [switch]$Watchdog) {
+# The TRX of a project whose host stopped: its run messages, no result for the test in progress, and the host's own
+# sequence logs as the Blame collector's attachments (none when no test was in progress).
+function Write-StoppedTrx([string]$Directory, [switch]$Watchdog, [string[]]$Logs = @(), [string]$Name = 'stopped', [string]$Assembly = '') {
     New-Item -ItemType Directory -Force $Directory | Out-Null
     $infos = @(
         if ($Watchdog) { "<RunInfo outcome=`"Warning`"><Text>$([Security.SecurityElement]::Escape($script:KilledText))</Text></RunInfo>" }
         "<RunInfo outcome=`"Error`"><Text>$($script:CrashText)</Text></RunInfo>"
     )
-    "<TestRun xmlns=`"http://microsoft.com/schemas/VisualStudio/TeamTest/2010`"><ResultSummary outcome=`"Failed`"><RunInfos>$($infos -join '')</RunInfos></ResultSummary></TestRun>" |
-        Set-Content (Join-Path $Directory 'stopped.trx')
+    $defined = if ($Assembly) { "<TestDefinitions><UnitTest><TestMethod codeBase=`"C:\work\bin\$Assembly.dll`" /></UnitTest></TestDefinitions>" } else { '' }
+    $attached = @($Logs | ForEach-Object { "<UriAttachment><A href=`"runner\$_`" /></UriAttachment>" }) -join ''
+    if ($attached) { $attached = "<CollectorDataEntries><Collector><UriAttachments>$attached</UriAttachments></Collector></CollectorDataEntries>" }
+    "<TestRun xmlns=`"http://microsoft.com/schemas/VisualStudio/TeamTest/2010`">$defined<ResultSummary outcome=`"Failed`"><RunInfos>$($infos -join '')</RunInfos>$attached</ResultSummary></TestRun>" |
+        Set-Content (Join-Path $Directory "$Name.trx")
 }

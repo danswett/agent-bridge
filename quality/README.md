@@ -399,9 +399,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      A test host the watchdog killed says so, since VSTest words it as a crash ("the host process
      exited unexpectedly"): when the Blame collector's "specified inactivity time" message is in the
      run, `quality/watchdog.ps1` reports "killed by the inactivity watchdog after 5 minutes: last
-     test running: <name>" from the blame sequence log, as a job annotation and at the top of the
-     test report, on every `product` leg. With no sequence log the name is "unknown"; with several
-     stopped test hosts each is named and none is claimed to be the one.
+     test running: <name>", as a job annotation and at the top of the test report, on every
+     `product` leg. The name comes from the sequence log that the killed host's own results file
+     (TRX) lists, so another host's log is not named for it. A host killed with no test in progress
+     has no such log, and the name is "unknown". When only the console shows the kill (no readable
+     TRX holds the message), every log with an unfinished test is listed, each marked "not paired".
+     Kills the console shows beyond those the TRX files hold are counted in one more "unknown" line.
+     Console output that prints the collector's whole line is read as a kill too: that run stays
+     red and is not retried. If the check itself fails on Windows, the step fails and says so.
      Windows retries only failed cases once after checking complete TRX evidence, never a killed run.
      xUnit's run-level `[FAIL]` error diagnostic is accepted only when its exact name
      matches a failed result with error details; other run errors still fail closed.
@@ -1431,12 +1436,12 @@ know it):
 
 ```powershell
 gh api --allow-escape-sequences repos/danswett/agent-bridge/actions/jobs/<job-id>/logs |
-  Select-String -Pattern 'specified inactivity time', 'Test host process crashed', 'test running when the crash occurred', 'Unhandled exception' -Context 0,3
+  Select-String -Pattern "Data collector 'Blame' message: The specified inactivity time", 'Test host process crashed', 'test running when the crash occurred', 'Unhandled exception' -Context 0,3
 ```
 
 | The log holds | Answer | Next |
 |---|---|---|
-| `Data collector 'Blame' message: The specified inactivity time of 5 minutes has elapsed` | **Killed.** No test in that host started or ended for 5 minutes: one hung. | It is named on the job's `killed by the inactivity watchdog ... last test running:` line, and under `The test running when the crash occurred:`. Fix the hang; a rerun only hides it. |
+| The collector's own line, `Data collector 'Blame' message: The specified inactivity time of 5 minutes has elapsed` (not those words inside a failed test's message) | **Killed.** No test in that host started or ended for 5 minutes. | The job's `killed by the inactivity watchdog ... last test running:` line names the test when one was in progress and says `unknown` when none was. With several stopped hosts, a name under `The test running when the crash occurred:` may be another host's. Fix the hang; a rerun only hides it. |
 | `Test host process crashed` and no such line | **Crashed.** | Read `Unhandled exception` and the stack above it. The test named under the crash line was running; it may not be the cause. |
 | Neither | **Neither.** | An ordinary failed test, a build error, or the step ran into its `timeout-minutes`. |
 
@@ -1444,16 +1449,18 @@ A killed project can still print `Passed!`, counting only the tests it finished.
 project has its own host, so one run can hold both a kill and a crash: account for each
 `Test host process crashed`.
 
-Without the log, ask the results files (`coverage-<os>`, into an empty folder):
+Without the log, ask the results files (`coverage-<os>`, into an empty folder), from a checkout:
 
 ```powershell
 gh run download <run-id> -R danswett/agent-bridge -n coverage-windows-latest -D <empty folder>
-Get-ChildItem <that folder> -Recurse -Filter *.trx | Select-String -SimpleMatch 'specified inactivity time' -List
+. ./quality/watchdog.ps1; Get-WatchdogKill <that folder>
 ```
 
-A match is a killed host, and that TRX's `storage="...dll"` names the project (empty if no test
-there finished). It lists finished tests only; the blame sequence log that names the hung one is
-not uploaded today (§4, the `product` job's diagnostics).
+It reads each TRX's run messages and prints a line for each that holds the collector's message,
+with the project when a test there finished; a failed test that quotes the words is not one. No
+output means no readable TRX there holds it. A TRX lists finished tests only, and the blame
+sequence log that names the hung one is not uploaded today (§4, the `product` job's diagnostics),
+so the name reads `unknown`.
 
 ## 6. The lab: disposable machines
 

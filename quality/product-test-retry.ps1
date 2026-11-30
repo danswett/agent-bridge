@@ -102,6 +102,12 @@ function Get-ProductTestCap {
     return $cap
 }
 
+# A fault in the check must not let a failed run fall through to a retry or to green: red, and said.
+function Find-WatchdogKill([string]$ResultsDirectory, [object[]]$Output) {
+    try { Get-WatchdogKill $ResultsDirectory $Output }
+    catch { throw "The watchdog kill check failed, so the job stays red: $($_.Exception.Message)" }
+}
+
 function Invoke-ProductTestRetry {
     param(
         [Parameter(Mandatory)][string]$Target,
@@ -156,7 +162,7 @@ function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$R
     $firstExit = $LASTEXITCODE
     if ($firstExit -eq 0) { return 0 }
     # Before any other reading of the failure: a watchdog kill otherwise passes for a crash.
-    $kill = @(Get-WatchdogKill $ResultsDirectory $firstOutput)
+    $kill = @(Find-WatchdogKill $ResultsDirectory $firstOutput)
     if ($kill.Count) {
         Write-WatchdogAnnotation $kill
         throw "$($kill -join "`n")`nNot retried."
@@ -194,10 +200,12 @@ function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$R
             "FullyQualifiedName=$fqn"
         }
         $retryDirectory = Join-Path $ResultsDirectory "retry-$($group.Name)"
+        # Cleared each time: a retry that prints nothing must not keep the earlier project's output.
+        $retryOutput = $null
         dotnet test $projects[$group.Name] -c Release --no-build --nologo @parallel --blame-crash --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory $retryDirectory --logger trx --filter ($clauses -join '|') 2>&1 | Tee-Object -Variable retryOutput | Out-Host
         $code = $LASTEXITCODE
         if ($code -ne 0) {
-            Write-WatchdogAnnotation @(Get-WatchdogKill $retryDirectory $retryOutput)
+            Write-WatchdogAnnotation @(Find-WatchdogKill $retryDirectory $retryOutput)
             $retryExit = 1
             continue
         }

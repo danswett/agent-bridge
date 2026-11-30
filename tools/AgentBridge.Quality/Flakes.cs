@@ -167,7 +167,7 @@ static class Trx
     static readonly Regex AbortText = new(@"(?i)\btest run (was )?aborted\b", RegexOptions.CultureInvariant);
 
     // The Blame collector's warning when --blame-hang kills a quiet test host. The run's errors then read as a crash
-    // ("Test host process crashed"), so this one is looked for first (#4704). Same pattern as quality/watchdog.ps1.
+    // ("Test host process crashed"), so this one is looked for first (#4693). Same pattern as quality/watchdog.ps1.
     static readonly Regex InactivityKill = new(@"Data collector 'Blame' message: The specified inactivity time of (?<time>[0-9]+(?:\.[0-9]+)? (?:minute|second)s?) has elapsed", RegexOptions.CultureInvariant);
 
     public static TrxFile Read(string path)
