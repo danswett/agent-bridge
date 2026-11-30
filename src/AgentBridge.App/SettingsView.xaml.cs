@@ -32,6 +32,7 @@ public sealed partial class SettingsView : UserControl
                 viewModel.PropertyChanged += OnViewModelChanged;
                 viewModel.PickFolder = PickFolderAsync;
                 viewModel.AddFolder.PropertyChanged += OnAddFolderChanged;
+                viewModel.ConfirmAgentMessagingOff = ConfirmMessagingOff;
             }
             ScriptsSection.Attach(viewModel);
             Bindings.Update();
@@ -182,6 +183,18 @@ public sealed partial class SettingsView : UserControl
             RefreshAddFolder();
             AddFolderButton.Focus(FocusState.Programmatic);
         }
+    }
+
+    // Turning messaging off stops every agent's messages across the person's machines at once, so it is asked first.
+    async Task<bool> ConfirmMessagingOff()
+    {
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "Turn off messaging between your agents?",
+            Content = "No agent will send or receive messages from your other agent sessions until you turn this back on.",
+            PrimaryButtonText = "Turn off", CloseButtonText = "Keep on", DefaultButton = ContentDialogButton.Close,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
     async void OnRunVerification(object sender, RoutedEventArgs e)
