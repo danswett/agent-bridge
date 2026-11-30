@@ -518,15 +518,16 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
 
     bool Gone(int pid, DateTimeOffset startedUtc) => rootGone?.Invoke(pid, startedUtc) ?? true;
 
-    // No record holds this hash. If one did, say how it ended: only whoever has the token can ask about it.
+    // No record holds this hash. The caller is told that and nothing else, whatever is known; how a record that held it
+    // ended goes to the host log alone.
     AgentHelloDecision Unmatched(string? presented, ProcessAncestry ancestry)
     {
+        const string none = "no live credential matches that token";
         EndedCredentials.Entry? was;
         lock (gate) { was = presented is null ? null : ended.Find(presented); }
-        var why = "no live credential matches that token" + (was is null ? "" : $": {EndedCredentials.Describe(was)}");
-        var whose = was is null ? "" : $"; credential {was.Id}; principal {was.Principal}";
-        log($"agent credentials: refused agent.hello: {why}{whose}; caller chain {Chain(ancestry)}");
-        return AgentHelloDecision.Refused(why);
+        var known = was is null ? "" : $"; {EndedCredentials.Describe(was)}; credential {was.Id}; principal {was.Principal}";
+        log($"agent credentials: refused agent.hello: {none}{known}; caller chain {Chain(ancestry)}");
+        return AgentHelloDecision.Refused(none);
     }
 
     AgentHelloDecision Outside(AgentCredential credential, string why, ProcessAncestry ancestry)

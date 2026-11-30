@@ -288,14 +288,14 @@ never proof. The reply is
 `{ "principal": "agent:<machine>/<session>", "scope": "read", "expiresAt": "<time>" }`; `expiresAt` is when this credential
 stops being accepted (additive: an older host sends none).
 
-A token no live record holds is refused `refused: no live credential matches that token`. When the host knows how that token's
-record ended, the refusal goes on, after a colon, with one of `it expired at <time>`, `a newer credential replaced it at <time>
-(a resume, relaunch, adoption or rotation)`, `its session's process had ended (noticed at <time>)` or `it was revoked at
-<time>`. Only whoever holds the token can be told, and the words never say who revoked it. The host log line for the refusal adds
-the credential id and principal when known, and the caller's chain (pids and image file names). These reasons are the newest 256,
-kept in `agent-credentials-ended.json` beside the store: it admits nothing, and if it can't be read or written the refusal is the
-plain one and the store carries on. A bound process that has ended is refused `...: the session's process has ended` and its
-record removed; one the host only cannot read is refused `...: the session's process could not be read` and the record kept.
+A token no live record holds is refused `refused: no live credential matches that token`, the same words whether the host
+never knew it or knows how it ended: a caller learns nothing more. The host log line for that refusal adds the caller's chain
+(pids and image file names) and, when known, how the record ended (expired, replaced at a resume, relaunch, adoption or
+rotation, its process had ended, or revoked), its time, credential id and principal, never the token or its hash. Those
+endings are the newest 256, kept in `agent-credentials-ended.json` beside the store: it admits nothing, and if it can't be
+read or written the log line is the shorter one and the store carries on. A bound process that has ended is refused
+`...: the session's process has ended` and its record removed; one the host only cannot read is refused
+`...: the session's process could not be read` and the record kept.
 
 A script credential (`kind` `script`) refuses an agent in its caller's ancestry. Unbound, it needs
 that ancestry read in full, so a scheduled task (SYSTEM service host) is refused. Minted with

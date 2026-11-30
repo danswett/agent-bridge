@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Nodes;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -5,7 +7,7 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-// Why a token is dead, told to whoever holds it and to the host log (design/agent-principals.md §3.4, #4287).
+// Why a token is dead goes to the host log alone; the caller is told what it always was (design/agent-principals.md §3.4, #4287).
 public sealed partial class AgentCredentialsTests
 {
     const string None = "no live credential matches that token";
@@ -16,50 +18,62 @@ public sealed partial class AgentCredentialsTests
 
     string EndedFile => Path.Combine(root, EndedCredentials.FileName);
 
+    // The caller always gets the same decision as for an unknown token; what the host knows is in the line it logs.
+    string Dead(AgentCredentials store, string token)
+    {
+        said.Clear();
+        Assert.Equal(new AgentHelloDecision(null, None), store.Check(token, Inside()));
+        return Assert.Single(said, l => l.Contains("refused agent.hello"));
+    }
+
     [Fact]
-    public void An_expired_token_is_told_when_it_expired_and_the_log_names_the_credential_and_caller()
+    public void A_dead_tokens_caller_learns_no_more_than_for_an_unknown_one_and_only_the_log_says_how_it_ended()
     {
         var clock = new Clock(Started);
-        var store = Logged(clock);
-        var token = store.Mint("sess-1", "launch-1", 100, Started, AgentProtocol.ScopeRead);
-        var id = store.Check(token, Inside()).Accepted!.Id;
+        var alive = true;
+        var store = Logged(clock, (pid, _) => alive || pid != 101);
+        var replaced = store.Mint("sess-1", "launch-1", 100, Started, AgentProtocol.ScopeRead);
+        var id = store.Check(replaced, Inside()).Accepted!.Id;
+        store.Mint("sess-1", "launch-2", 100, Started, AgentProtocol.ScopeRead);
+        var ended = store.Mint("sess-2", "launch-3", 101, Started, AgentProtocol.ScopeRead);
+        var revoked = store.Mint("sess-3", "launch-4", 102, Started, AgentProtocol.ScopeRead);
+        var expired = store.Mint("sess-4", "launch-5", 103, Started, AgentProtocol.ScopeRead);
+        Assert.Contains(said, l => l.Contains($"revoked {id} for agent:machine1/sess-1: replaced by a newer credential for this session"));
+        store.Revoke("sess-3", "revoked by a person (private description)");
+        alive = false;
+        store.Check(ended, Inside(101));
         clock.Now = Started.AddDays(8);
 
-        var expected = $"{None}: it expired at 2026-11-14T12:00:00Z";
-        Assert.Equal(expected, store.Check(token, Inside()).Refusal);
-        Assert.Equal(expected, store.Check(token, Inside()).Refusal);
-        Assert.Contains(said, l => l.Contains($"revoked {id} for agent:machine1/sess-1: expired"));
-        Assert.Contains(said, l => l.Contains($"refused agent.hello: {expected}; credential {id}; principal agent:machine1/sess-1; caller chain 300 cli.exe <- 100 agent.exe"));
-        Assert.DoesNotContain(said, l => l.Contains(token));
+        Assert.EndsWith($"refused agent.hello: {None}; a newer credential replaced it at 2026-11-07T12:00:00Z (a resume, relaunch, adoption or rotation); credential {id}; principal agent:machine1/sess-1; caller chain 300 cli.exe <- 100 agent.exe", Dead(store, replaced));
+        Assert.Contains("its session's process had ended (noticed at 2026-11-07T12:00:00Z)", Dead(store, ended));
+        var line = Dead(store, revoked);
+        Assert.Contains("it was revoked at 2026-11-07T12:00:00Z", line);
+        Assert.DoesNotContain("private description", line);
+        Assert.Contains("it expired at 2026-11-14T12:00:00Z", Dead(store, expired));
+        Assert.Contains("it expired at", Dead(store, expired));
+        Assert.EndsWith($"refused agent.hello: {None}; caller chain 300 cli.exe <- 100 agent.exe", Dead(store, AgentProtocol.TokenPrefix + new string('A', 43)));
     }
 
     [Fact]
-    public void A_replaced_token_is_told_so_and_the_replacement_is_logged()
+    public void No_log_line_and_no_hello_answer_carries_a_token_or_its_hash()
     {
         var clock = new Clock(Started);
         var store = Logged(clock);
-        var old = store.Mint("sess-1", "launch-1", 100, Started, AgentProtocol.ScopeRead);
-        var id = store.Check(old, Inside()).Accepted!.Id;
-        clock.Now = Started.AddHours(1);
-        store.Mint("sess-1", "launch-2", 200, Started, AgentProtocol.ScopeRead);
+        var first = store.Mint("sess-1", "launch-1", 100, Started, AgentProtocol.ScopeRead);
+        var answers = new List<string> { System.Text.Json.JsonSerializer.Serialize(store.Accept(new FakeChannel(), store.Check(first, Inside()).Accepted!), ProtocolJson.Options) };
+        var second = store.Mint("sess-1", "launch-2", 100, Started, AgentProtocol.ScopeRead);
+        store.Check(first, Inside());
+        store.Check(second, new ProcessAncestry([new PeerProcess(300, Started, "other.exe")], true));
+        clock.Now = Started.AddDays(8);
+        store.Check(second, Inside());
+        store.Check(second, Inside());
+        Logged(clock).Check(first, Inside());
 
-        Assert.Equal($"{None}: a newer credential replaced it at 2026-11-07T13:00:00Z (a resume, relaunch, adoption or rotation)", store.Check(old, Inside()).Refusal);
-        Assert.Contains(said, l => l.Contains($"revoked {id} for agent:machine1/sess-1: replaced by a newer credential for this session"));
-    }
-
-    [Fact]
-    public void An_ended_sessions_token_and_a_revoked_one_are_told_which_without_who_revoked_it()
-    {
-        var alive = true;
-        var store = Logged(new Clock(Started), (_, _) => alive);
-        var ended = store.Mint("sess-1", "launch-1", 100, Started, AgentProtocol.ScopeRead);
-        var revoked = store.Mint("sess-2", "launch-2", 101, Started, AgentProtocol.ScopeRead);
-        store.Revoke("sess-2", "revoked by a person (private description)");
-        alive = false;
-        store.Check(ended, Inside());
-
-        Assert.Equal($"{None}: its session's process had ended (noticed at 2026-11-07T12:00:00Z)", store.Check(ended, Inside()).Refusal);
-        Assert.Equal($"{None}: it was revoked at 2026-11-07T12:00:00Z", store.Check(revoked, Inside()).Refusal);
+        foreach (var secret in new[] { first, second }.SelectMany(t => new[] { t, t[AgentProtocol.TokenPrefix.Length..], Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(t))) }))
+        {
+            Assert.DoesNotContain(said.Concat(answers), l => l.Contains(secret, StringComparison.OrdinalIgnoreCase));
+        }
+        Assert.Contains(said, l => l.Contains("replaced"));
     }
 
     [Fact]
@@ -69,7 +83,7 @@ public sealed partial class AgentCredentialsTests
         var token = Logged(clock).Mint("sess-1", "launch-1", 100, Started, AgentProtocol.ScopeRead);
         Logged(clock).Mint("sess-1", "launch-2", 100, Started, AgentProtocol.ScopeRead);
 
-        Assert.Contains("replaced it", Logged(clock).Check(token, Inside()).Refusal);
+        Assert.Contains("replaced it", Dead(Logged(clock), token));
         Assert.DoesNotContain(token, File.ReadAllText(EndedFile));
         var saved = JsonNode.Parse(File.ReadAllText(Path.Combine(root, AgentCredentials.FileName)))!.AsObject();
         Assert.Equal(["records", "version"], saved.Select(p => p.Key).Order());
@@ -80,6 +94,8 @@ public sealed partial class AgentCredentialsTests
     [InlineData("{ not json")]
     [InlineData("""{"version":1,"ended":[null]}""")]
     [InlineData("""{"version":1,"ended":[{"hash":"short","id":"a","principal":"p","why":"expired","at":"2026-11-07T12:00:00Z"}]}""")]
+    [InlineData("""{"version":1,"ended":[{"hash":"zz00000000000000000000000000000000000000000000000000000000000000","id":"a","principal":"p","why":"expired","at":"2026-11-07T12:00:00Z"}]}""")]
+    [InlineData("""{"version":1,"ended":[{"hash":"0000000000000000000000000000000000000000000000000000000000000000","id":"a","principal":"p\nforged line","why":"expired","at":"2026-11-07T12:00:00Z"}]}""")]
     public void An_unreadable_reason_file_is_dropped_and_never_faults_the_store(string content)
     {
         File.WriteAllText(EndedFile, content);
@@ -109,17 +125,9 @@ public sealed partial class AgentCredentialsTests
         var store = Logged(new Clock(Started));
         var tokens = Enumerable.Range(0, EndedCredentials.Max + 2)
             .Select(i => store.Mint("sess-1", $"launch-{i}", 100, Started, AgentProtocol.ScopeRead)).ToList();
-        Assert.Equal(None, store.Check(tokens[0], Inside()).Refusal);
-        Assert.Contains("replaced it", store.Check(tokens[1], Inside()).Refusal);
+        Assert.DoesNotContain("replaced it", Dead(store, tokens[0]));
+        Assert.Contains("replaced it", Dead(store, tokens[1]));
         Assert.Equal(EndedCredentials.Max, JsonNode.Parse(File.ReadAllText(EndedFile))!["ended"]!.AsArray().Count);
-    }
-
-    [Fact]
-    public void A_token_nothing_is_known_about_gets_the_plain_refusal_and_its_caller_chain_is_logged()
-    {
-        var store = Logged(new Clock(Started));
-        Assert.Equal(None, store.Check(AgentProtocol.TokenPrefix + new string('A', 43), Inside()).Refusal);
-        Assert.Contains(said, l => l.EndsWith($"refused agent.hello: {None}; caller chain 300 cli.exe <- 100 agent.exe"));
     }
 
     [Fact]
@@ -152,7 +160,7 @@ public sealed partial class AgentCredentialsTests
 
         (alive, gone) = (false, true);
         Assert.Equal("credential presented from outside its session: the session's process has ended", store.Check(token, Inside()).Refusal);
-        Assert.Contains("had ended", store.Check(token, Inside()).Refusal);
+        Assert.Contains("had ended", Dead(store, token));
     }
 
     [Fact]

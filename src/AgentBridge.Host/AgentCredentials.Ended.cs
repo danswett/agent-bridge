@@ -1,10 +1,11 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace AgentBridge.Host;
 
-// Why a credential stopped being live, kept so that whoever still holds its token, and the host log, can be told
-// (design/agent-principals.md §3.4). A file of its own, never a field in the credential store: it admits nothing,
+// Why a credential stopped being live, kept so the host log can say so when its token is presented again; no caller is
+// told (design/agent-principals.md §3.4). A file of its own, never a field in the credential store: it admits nothing,
 // accepting a token never reads it, and one that can't be read or written is dropped without faulting the store.
 sealed class EndedCredentials
 {
@@ -12,7 +13,7 @@ sealed class EndedCredentials
     public const int Max = 256;
     const int MaxBytes = 256 * 1024;
 
-    // The log's own words for why a record was removed; Describe turns them into what the holder is told.
+    // The log's own words for why a record was removed; Describe turns them into the refusal line's fixed words.
     public const string Expired = "expired";
     public const string ProcessEnded = "its session's process ended";
     public const string Replaced = "replaced by a newer credential for this session";
@@ -40,8 +41,7 @@ sealed class EndedCredentials
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (file.Length > MaxBytes) { throw new JsonException("over its byte bound"); }
             var saved = JsonSerializer.Deserialize<Saved>(file, Json);
-            if (saved is not { Version: 1, Ended.Length: <= Max } || !saved.Ended.All(e => e is { Hash.Length: 64, Id: not null, Principal: not null, Why: not null }))
-            { throw new JsonException("unsupported content"); }
+            if (saved is not { Version: 1, Ended.Length: <= Max } || !saved.Ended.All(Valid)) { throw new JsonException("unsupported content"); }
             entries.AddRange(saved.Ended);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
@@ -50,7 +50,18 @@ sealed class EndedCredentials
         }
     }
 
-    public Entry? Find(string hash) => entries.LastOrDefault(e => e.Hash == hash);
+    // Id and principal are written into host.log, so none that could start a line of its own is taken.
+    static bool Valid(Entry? e) => e is { Hash.Length: 64, Id: not null, Principal: not null, Why: not null }
+        && e.Hash.All(Uri.IsHexDigit) && !e.Id.Concat(e.Principal).Any(char.IsControl);
+
+    // Compares every entry, as the store does, so how long a refusal takes doesn't say whether a token was ever known.
+    public Entry? Find(string hash)
+    {
+        var presented = Convert.FromHexString(hash);
+        Entry? found = null;
+        foreach (var e in entries) { if (CryptographicOperations.FixedTimeEquals(Convert.FromHexString(e.Hash), presented)) { found = e; } }
+        return found;
+    }
 
     public void Add(IEnumerable<Entry> ended)
     {
@@ -68,7 +79,7 @@ sealed class EndedCredentials
         }
     }
 
-    // Fixed words and a time: never the log's own reason, which can describe the person who revoked.
+    // Fixed words and a time: nothing the file holds but the time is written out as a reason.
     public static string Describe(Entry entry)
     {
         var at = entry.At.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);

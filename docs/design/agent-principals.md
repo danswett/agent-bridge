@@ -344,11 +344,12 @@ revocation is in the audit log (§5.6).
 
 *Saying why (#4287).* Every removal, a replacement at resume or relaunch included, writes a host-log line with the credential id,
 the principal and the reason. The newest 256 are also kept by token hash in `agent-credentials-ended.json`, a file of its own
-(a new field in the store would fault it on an older host), so a refusal can tell the token's holder whether it expired, was
-replaced, outlived its process or was revoked ([local-pipe.md](../protocol/local-pipe.md#agent-principals-agenthello)). The file
-is never read to accept a token. `agent.hello` returns the credential's `expiresAt`, so a session can see the end coming; this
-renews nothing. A bound process the host merely cannot read is refused, but only a process known to have ended (no such id, exited,
-or the id given to a later process) loses its record.
+(a new field in the store would fault it on an older host), so when such a token is presented again the host log says whether it
+expired, was replaced, outlived its process or was revoked. The caller gets the same refusal as for any unknown token
+([local-pipe.md](../protocol/local-pipe.md#agent-principals-agenthello)). The file is never read to accept a token.
+`agent.hello` returns the credential's `expiresAt`, so a session can see the end coming; this renews nothing. A bound process
+the host merely cannot read is refused, but only a process known to have ended (no such id, exited, or the id given to a later
+process) loses its record.
 
 **Rotation.** The environment of a running process can't be changed, so the bootstrap token isn't
 rotated in place. What rotates is the *use*: each `agent.hello` creates a new connection-scoped
