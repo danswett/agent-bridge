@@ -587,7 +587,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed
-     product evidence in `ci.yml` passed the named jobs at their own latest attempts, unless the pull request has the
+     product evidence in `ci.yml` passed the named jobs at their own latest attempts and no newer finished run holds it
+     (below), unless the pull request has the
      `fixes-main` label; not a draft; no `hold` or `do-not-merge`
      label; an independent-review receipt on the head (see the standing rule below; a Copilot review is optional and an errored one is ignored, #706); CodeQL's latest run on the head green and
      code scanning's `CodeQL` check not failed; every other check run and status on the head
@@ -625,10 +626,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      if it is older than `main_green.reliance_record_from` (unset: always); from that time on a missing record is an error, since the
      annotation may not have landed. A record that is not in the shape, a second record on one run, or an unreadable one is an error, as
      unreadable jobs are.
-     A candidate needs a successful completed plan and completed product instances;
-     queued or in-progress named jobs pass the run over. A failed plan or a
-     classification-skipped product family also passes it over. A newer main head still running
-     does not block; the pull request's own running checks still do. The single
+     A run is product evidence when its plan succeeded and its product instances finished and were not all left out by the plan, with no
+     named job still queued or in progress. A run still in progress that isn't product evidence is passed over: a newer main head still
+     running does not block; the pull request's own running checks still do. **A finished run that isn't product evidence is passed over
+     only when it holds nothing** (#4104): its plan succeeded and every required job succeeded, was skipped by the plan, or failed
+     infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, a failed, cancelled, unfinished or missing
+     required job, holds main red and names it. The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark
+     post-merge: today `product`, `ha-integration`, `light` and `app (win-x64)`. Such a hold lifts when a rerun passes that job, or when a
+     newer finished run, itself passed over this way and relying on no parent, has the same job (`plan` included) succeed. Passing a run
+     over never makes it green: an older run with product evidence still has to be. The single
      `main_green.jobs` list pins exact display names for ha-integration,
      light and app (`spikes`, `spikes-linux`, `pwa-ui` and `pwa-e2e` left it with S2 pieces 4, 5b and 5c: they are the FULL lane's), including every static shard and runtime. Product is a
      dynamic family: at least one entry must exist and every present instance must pass; runners
