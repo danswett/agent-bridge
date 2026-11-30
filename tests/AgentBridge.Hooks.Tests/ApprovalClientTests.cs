@@ -72,6 +72,7 @@ public sealed class ApprovalClientTests
         await Send(s, """{"re":2,"ok":true,"result":{"principal":"agent:m/s-1","scope":"read"}}""");
         await Take(s, got);
         await Send(s, """{"ev":"session.upsert","seq":1,"data":{}}""");
+        await Send(s, """{"re":3,"progress":{},"ok":true,"result":{"verdict":"nothing yet"}}""");
         await Send(s, waitReply);
     });
 
@@ -101,7 +102,7 @@ public sealed class ApprovalClientTests
     public async Task Anything_but_exactly_allow_or_deny_in_a_successful_reply_to_this_request_is_none(string reply)
     {
         await using var host = Host(reply);
-        Assert.Null(await Ask(host, wait: TimeSpan.FromSeconds(1)));
+        Assert.Null(await Ask(host, wait: TimeSpan.FromSeconds(1)).WaitAsync(TimeSpan.FromSeconds(8)));
     }
 
     [Fact]
@@ -135,16 +136,13 @@ public sealed class ApprovalClientTests
         Assert.Null(await Ask(hangs));
         await using var big = new FakeHost(async (s, got) =>
         {
-            await Take(s, got);
-            var head = new byte[4];
-            BinaryPrimitives.WriteInt32LittleEndian(head, 65520);
-            await s.WriteAsync(head);
-            await s.FlushAsync();
+            await Take(s, got); await Send(s, """{"re":1,"ok":true,"result":{}}"""); await Take(s, got); await Send(s, """{"re":2,"ok":true,"result":{}}"""); await Take(s, got);
+            await Send(s, Allow + new string(' ', 65519));
         });
         Assert.Null(await Ask(big));
         await using var silent = new FakeHost(async (s, got) => { await Take(s, got); await Send(s, """{"re":1,"ok":true,"result":{}}"""); await Take(s, got); await Send(s, """{"re":2,"ok":true,"result":{}}"""); await Take(s, got); await Task.Delay(TimeSpan.FromSeconds(5)); });
         var started = DateTime.UtcNow;
-        Assert.Null(await Ask(silent, wait: TimeSpan.FromMilliseconds(400)));
+        Assert.Null(await Ask(silent, wait: TimeSpan.FromMilliseconds(400)).WaitAsync(TimeSpan.FromSeconds(8)));
         Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(3));
     }
 

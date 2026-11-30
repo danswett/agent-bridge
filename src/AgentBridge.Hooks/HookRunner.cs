@@ -158,19 +158,16 @@ public static class HookRunner
     // claude permission: the host's verdict (approval.wait) becomes Claude's answer; nothing is printed for none, for a failure, or while it is off.
     static void Permission(Stream stdin, Stream stdout, HookEnvironment env)
     {
-        string? verdict = null;
-        try
+        // Input that never finished is empty, and input over the spool's bound is over this one too: neither is a whole event, so neither is asked about.
+        var (_, utf8, _) = ReadInput(stdin, env.InputWait);
+        var text = Encoding.UTF8.GetString(Trim(utf8));
+        if (env.ApprovalEnabled && env.Approval is { } ask && utf8.Length <= ApprovalClient.MaxEventBytes && ClaudeApproval.RequestId(text) is not null)
         {
-            var (finished, utf8, whole) = ReadInput(stdin, env.InputWait);
-            var text = Encoding.UTF8.GetString(Trim(utf8));
-            if (env.ApprovalEnabled && env.Approval is { } ask && finished && whole && utf8.Length <= ApprovalClient.MaxEventBytes && ClaudeApproval.RequestId(text) is not null)
-            {
-                verdict = ask(text, ClaudeApproval.AskWait).GetAwaiter().GetResult();
-            }
+            // A failing ask ends in Run's own catch, which prints nothing.
+            var bytes = Encoding.UTF8.GetBytes(ClaudeApproval.Answer(ask(text, ClaudeApproval.AskWait).GetAwaiter().GetResult()));
+            stdout.Write(bytes);
+            stdout.Flush();
         }
-        catch (Exception) { verdict = null; }
-        try { var bytes = Encoding.UTF8.GetBytes(ClaudeApproval.Answer(verdict)); stdout.Write(bytes); stdout.Flush(); }
-        catch (Exception e) when (e is IOException or ObjectDisposedException or NotSupportedException) { }
     }
 
     public static (string? Root, string? Problem) RuntimeRoot(string? executableDirectory)
