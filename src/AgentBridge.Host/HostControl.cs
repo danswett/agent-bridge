@@ -40,6 +40,8 @@ public sealed class HostControlOptions
     public required Action Stop { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
     public required Action Restart { get; init; }
+    // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
+    public Action? RestartAsked { get; init; }
     // host.probes.hold: holds the usage probes whose process goes with the host, and says why the
     // host should not be stopped yet, or null when it may be (#238).
     public Func<string?> HoldProbes { get; init; } = () => null;
@@ -294,7 +296,10 @@ public sealed class HostControl
                 return new ChannelReply(new { stopping = true }, _ => { options.Stop(); return Task.CompletedTask; }, RunsIfUnsent: true);
             case HostOps.Restart:
                 log("restarting: asked by the app");
-                return new ChannelReply(new { restarting = true }, _ => { options.Restart(); return Task.CompletedTask; }, RunsIfUnsent: true);
+                // The updater, migrate and rollback send no "asked", so no cause is recorded for their restarts (#1964).
+                var leave = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("asked", out var asked) && asked.ValueKind == JsonValueKind.True
+                    && options.RestartAsked is { } byPerson ? byPerson : options.Restart;
+                return new ChannelReply(new { restarting = true }, _ => { leave(); return Task.CompletedTask; }, RunsIfUnsent: true);
             case HostOps.UpdateReport when options.Updates is not null:
                 return options.Updates.Report(channel, Read<UpdateReport>(data) ?? throw new ArgumentException($"{HostOps.UpdateReport} needs the updater's state"));
             case HostOps.UpdateDepart when options.Updates is not null:

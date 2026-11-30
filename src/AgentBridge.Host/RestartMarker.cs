@@ -14,14 +14,15 @@ public static class RestartMarker
     static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(10);
 
     // Best effort: a marker that cannot be written must never stop the restart it describes.
-    public static void Write(string folder, DiagnosticsRestartCause cause, DateTimeOffset now)
+    public static void Write(string folder, DiagnosticsRestartCause? cause, DateTimeOffset now)
     {
+        if (cause is not { } why) { return; }
         try
         {
             Directory.CreateDirectory(folder);
             var path = Path.Combine(folder, FileName);
             var temp = $"{path}.{Environment.ProcessId}.tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(new { cause = cause.ToString().ToLowerInvariant(), at = now.ToString("O", CultureInfo.InvariantCulture) }));
+            File.WriteAllText(temp, JsonSerializer.Serialize(new { cause = why.ToString().ToLowerInvariant(), at = now.ToString("O", CultureInfo.InvariantCulture) }));
             File.Move(temp, path, overwrite: true);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
@@ -61,6 +62,7 @@ public static class RestartMarker
                 _ => null,
             };
         }
-        catch (JsonException) { return null; }
+        // GetString throws InvalidOperationException on a lone surrogate escape.
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return null; }
     }
 }

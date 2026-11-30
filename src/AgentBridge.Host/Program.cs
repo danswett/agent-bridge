@@ -739,12 +739,12 @@ async Task<int> ServeAsync(HostHandover handover)
     // Remote management hears of the handover (bound below, once it exists), so a remote restart a stop
     // won over is not reported done by the next host.
     Action? handingOver = null;
-    // Why this host would leave for a restart, written for the next one at the point it commits (#1964).
-    var restartCause = DiagnosticsRestartCause.App;
+    // Why this host would leave for a restart, written for the next one at the point it commits (#1964). Null: nobody said why.
+    DiagnosticsRestartCause? restartCause = null;
     var restart = new SettledRestart(usageMonitor is null ? null : (t, ct) => usageMonitor.SettleProbesAsync(t, ct),
         () => { RestartMarker.Write(identity.Folder, restartCause, TimeProvider.System.GetUtcNow()); handingOver?.Invoke(); handover.Request(); }, stop.Cancel, stop.Token,
         ct => deliveryGate.PrepareStopAsync(TimeSpan.FromSeconds(15), ct), plannedStops.TryCommitRestart);
-    void RestartHost(DiagnosticsRestartCause cause = DiagnosticsRestartCause.App)
+    void RestartHost(DiagnosticsRestartCause? cause = null)
     {
         restartCause = cause;
         var interrupted = plannedStops.RestartToken();
@@ -1001,6 +1001,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Stop = () => stop.Cancel(),
         PrepareStop = PrepareStop,
         Restart = () => RestartHost(),
+        RestartAsked = () => RestartHost(DiagnosticsRestartCause.App),
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true
             ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null,
     }, Log);
