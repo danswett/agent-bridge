@@ -1013,8 +1013,9 @@ start within about a minute; a queue that grows is the signal to add runners or 
   - every package required to carry nuget.org's repository signature (its current and two earlier certificates).
 
   A missing or other mirror, a mirror that is down, or a package nuget.org didn't sign fails the leg; nothing falls
-  back to another source. A hosted leg restores from nuget.org as before. Only product runs on ab-ci: `app` (vpk,
-  publish) has no mirror config and would fail at restore if routed there. A self-hosted leg's NuGet cache key carries
+  back to another source. A hosted leg restores from nuget.org as before. Only product runs on ab-ci today. `app` is readied for it: it has the same
+  per-job state and mirror steps (publish and pack restore through the mirror, vpk is installed with `--tool-path` under `RUNNER_TEMP`, never `-g`, and its
+  last step stops its build servers), but its `runs-on` is unchanged, since its x64 self-test needs a desktop. A self-hosted leg's NuGet cache key carries
   an `ab-ci-` part, so it never shares packages with the hosted Windows leg.
 
 **Warm caches (proposed).** Nothing persists on an `ab-ci` runner between jobs: each job uses its own NuGet packages folder

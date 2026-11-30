@@ -666,12 +666,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Before any local action or dotnet: CachePolicy holds a job that may land on a reused ab-ci machine to that. The same state as
+      # product's (above); a hosted runner discards it anyway.
+      - name: NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
       - uses: ./.github/actions/arm64-foreground
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-      - run: dotnet tool install -g vpk --version 1.2.161
+      # The mirror, as product's (above): this job may run on a reused ab-ci machine (#4104), which can't reach
+      # nuget.org, so its restores, publish and vpk go through the runner's mirror there.
+      - name: NuGet through the runner's mirror, nuget.org-signed packages only (self-hosted only)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          . ./quality/nuget-mirror.ps1
+          $cfg = Join-Path $env:RUNNER_TEMP 'mirror.nuget.config'
+          try { New-AbCiNuGetConfig -Source "$env:AGENT_BRIDGE_NUGET_SOURCE" -Path $cfg } catch { Write-Host "::error::$($_.Exception.Message)"; exit 1 }
+          "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
+      # vpk in this job's own folder, never -g: a global tool persists in the account's profile on a reused machine.
+      - name: vpk, in a folder of this job's own
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'vpk'
+          dotnet tool install vpk --version 1.2.161 --tool-path $tools @(if ($env:NUGET_MIRROR_CONFIG) { '--configfile', $env:NUGET_MIRROR_CONFIG })
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tools | Add-Content $env:GITHUB_PATH
       - name: Publish and pack
         shell: pwsh
         env:
@@ -822,6 +847,10 @@ jobs:
             ${{ runner.temp }}/public-selftest/app.log
             ${{ runner.temp }}/public-selftest/app-crash-analysis.txt
           retention-days: 7
+      # Last, so a reused ab-ci machine keeps no build server of this job's (CachePolicy; ab-ci-smoke.yml does the same).
+      - name: Stop this job's build servers
+        if: always()
+        run: dotnet build-server shutdown
 
   app-installer:
     # Reuse app's tested unsigned pack, never a second build or a different run (#1766).
