@@ -1,8 +1,8 @@
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index 17f2db33..82a495e8 100644
+index aac17bc0..73089f72 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
-@@ -360,6 +360,17 @@ jobs:
+@@ -382,6 +382,17 @@ jobs:
        # pull request, and one broken there would first fail main's build.
        - run: dotnet build AgentBridge.slnx -c Release --nologo
          timeout-minutes: 10
@@ -21,10 +21,10 @@ index 17f2db33..82a495e8 100644
          if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true'
          uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
 diff --git a/quality/catalog.yml b/quality/catalog.yml
-index 70238ad8..152058c4 100644
+index 2e259cf8..2fde3e8e 100644
 --- a/quality/catalog.yml
 +++ b/quality/catalog.yml
-@@ -397,7 +397,7 @@ suites:
+@@ -419,7 +419,7 @@ suites:
      runner: hosted
      command: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll shard-verify --plan quality/test-shards.json --dll <each tests/*/bin/Release/net10.0/*.Tests.dll>
      where: ci.yml product
