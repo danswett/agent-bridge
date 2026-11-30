@@ -114,7 +114,7 @@ An authenticated local agent repeats the same `session.launch` request, includin
 original settings, to read its own remembered outcome. This only reads: a new request,
 changed content or another principal's request still meets the existing refusal path.
 No new launch operation or agent launch authority is enabled here. Outcomes remain
-in memory for 25 minutes after settling; durable caps and results belong to C2.
+in memory for 25 minutes after settling. The launch caps are under "Tuning the limits".
 Readback removes working-directory, resume, transfer, profile and trust-question data.
 A reason outside the fixed safe list becomes a generic sentence; host paths stay private.
 A busy startup question is never answered, and its details are not disclosed.
@@ -180,8 +180,9 @@ attempts per agent; they may be lowered, never made unlimited. The gate reads ch
 on its next check and records `rate-limited` refusals with the retry delay and caps in
 force. Watch refusal counts and retry delays in the launch audit before and after a
 change. Refusal audit records share the pipe's per-principal windowing: 60 per hour,
-then counted summaries at most once a minute. Live limits, idle ending and restart durability
-are C2 work, not guarantees of this staged readback; the owner's temporary raise of the fleet caps is described under "Tuning the limits".
+then counted summaries at most once a minute. These caps, the live limit included, apply to agent grant launches only; the
+gate's counts reset on restart, while each grant's own counts are kept on disk ([host-config.md](host-config.md),
+`agents.limits.*`). Idle ending is not enforced. The owner's temporary raise covers the fleet caps only (above).
 
 ## Dispatch facts seam (#2788, not wired)
 
