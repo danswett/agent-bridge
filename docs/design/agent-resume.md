@@ -67,7 +67,7 @@ A person's Resume from Launch records no role, and the session then has none: it
 being resumed needs no role. It can be resumed only if all of these hold: every launch record for it is a fleet launch bound
 to a process; no launch record that rule 1 counts as unfinished stands; the host still holds the settings it was launched
 with; it is not running, not the caller's own and not excluded; its workspace is still approved; and the launcher accepts
-it. The host holds those settings while the session lives, for about a minute after it ends, and while a restore is owed
+it. The host holds those settings while the session lives, for 60 seconds after it ends (`RestoreRecorder.GoneKept`), and while a restore is owed
 after a reboot or crash (in memory and in its restore record). After that they are dropped, the resume is refused, and the
 owner resumes the session by hand.
 **Today no session can call it at all:** the host issues no session the `read+reply+launch` scope it requires.
@@ -84,8 +84,8 @@ owner resumes the session by hand.
    crosses people: this host's record is one person's); a derived (16-hex) id; a session already running (`running`; no
    force, no kill-and-restart, stop it first); the caller's own session; a kill switch, read-only host, excluded caller, session, fleet name or workspace (the lists fleet.end honours), or a workspace not approved.
 3. **The caller widens nothing; a resume can still be wider than the original (see Known limits).** The resume uses the settings the host recorded when the session was launched
-   (agent, profile, model, effort, context, and permissions as launched), never anything the caller supplies, and never
-   wider: a setting the machine no longer offers falls back to its default, and settings that cannot be read refuse the
+   (agent, profile, model, effort, context, and permissions as launched), plus the machine's current `extraArgs` (Known
+   limits), never anything the caller supplies. A setting the machine no longer offers falls back to its default, and settings that cannot be read refuse the
    resume. The "Ask permission only" rule in agent-launch-scope.md (lines 29 and 33) is a design-document line for NEW agent
    launches, not an owner decision; the owner decisions run the other way for fleet sessions (Fleet register, Nov 21, 12:47
    PT: "every fleet launch is `Allow all`"; Nov 15: every launched session explicitly uses `Allow all`; pipeline-rules.md
@@ -97,9 +97,10 @@ owner resumes the session by hand.
 5. **Logged and audited (durable intent row NOT built).** An audit row under the agent's principal and chain (`fleet.resume`:
    session, outcome, closed reason code) is written for each request the handler evaluates. A repeat of a remembered request
    returns that answer and writes none; each retry after `busy`, and each malformed request, writes one. If the row cannot
-   be written there is none: a refusal is still returned, and any other outcome is returned as `unconfirmed`,
-   `audit-unavailable`. The handler writes no log line of its own, so for a request it refuses before the launcher the row is
-   the only record (a caller with no live agent session credential is refused earlier, at the pipe, which logs it and writes
+   be written there is none: a refusal is still returned, any other outcome is returned as `unconfirmed`,
+   `audit-unavailable`, and a repeat of that request writes no row either. The handler writes no log line of its own, not even
+   for that failed write, so for a request it refuses before the launcher the row is the only record, and without it nothing
+   records the refusal (a caller with no live agent session credential is refused earlier, at the pipe, which logs it and writes
    no such row). A repeat resumes nothing twice while it is remembered; after a host restart a session still running refuses.
    (No durable intent row: the resume is not an op the gate audit knows; a follow-up if Quality wants it.)
 6. **Receipt.** `{request, outcome: resumed | refused | unconfirmed, reason?, sessionId?}`. Closed reasons reuse the fleet set

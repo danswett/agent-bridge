@@ -108,11 +108,13 @@ this proposal adds the launch-scope check.
 
 **Turning it off.** With the switch off, the next agent grant launch this machine receives is refused: the gate reads the
 file on every check. An agent's pipe launch with no grant is refused whatever the switch says. Script fleet launches and
-Home Assistant launches, an agent's presses included, do not read this switch. `agent-bridge-host agents revoke <session>`
+Home Assistant launches, an agent's presses included, do not read this switch. Nor does a grant launch an agent here sends
+to another machine: the sender reads neither this switch nor `agents.enabled`, and the receiving machine applies its own
+(such a launch needs a `read+reply+launch` credential, which the host issues to no session today).
+`agent-bridge-host agents revoke <session>`
 removes that session's credential altogether, not only its launch scope; it does not stop the running session.
 `agents.enabled: false` refuses, on this machine: agent grant launches it receives, script fleet launches, `grants issue`,
-`fleet.end` and `fleet.resume`. It does **not** refuse Home Assistant launches (agent presses included), a grant launch an
-agent here sends to another machine (the sender reads no agents policy; the receiving machine checks its own),
+`fleet.end` and `fleet.resume`. It does **not** refuse Home Assistant launches (agent presses included), the outbound grant launch above,
 `grants list`, `grants revoke` or `agent.send` (which follows `agentMessaging.*`,
 [host-config.md](../host-config.md)), and it does not make agent connections `read`.
 

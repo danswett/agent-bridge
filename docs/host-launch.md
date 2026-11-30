@@ -79,11 +79,11 @@ a fleet launch, ended, and not the caller's own; it restarts with the settings t
 refuses; a setting the machine no longer offers falls back to its default). It can still be wider than the original: the
 recorded settings hold no launch `role`, so a direct Copilot worker's `launch.workerMcp` narrowing is not applied again; the
 machine's current `extraArgs` are passed (an `--add-dir` gets through, which a fleet-route launch does not allow); and the
-agent worktree check is not repeated. The host holds the recorded settings only while the session lives, for about a minute
+agent worktree check is not repeated. The host holds the recorded settings only while the session lives, for 60 seconds
 after it ends, and while a restore is owed. The launch record keeps one fleet record per session: the resume's
 replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
-`busy`; the handler writes an audit row for each request it evaluates (none for a remembered repeat, or if the log cannot be
-written). Only the caller needs a recorded role. The other conditions on the session resumed are in
+`busy`; the handler writes an audit row for each request it evaluates (none for a remembered repeat; if the row cannot be written a
+refusal is still answered and nothing records it). Only the caller needs a recorded role. The other conditions on the session resumed are in
 [agent-resume.md](design/agent-resume.md). Today no session can call it: the host issues no session the
 `read+reply+launch` scope it requires.
 
