@@ -115,7 +115,7 @@ sealed class MainGreenConfig
     public List<string> Jobs { get; set; } = [];
     public List<List<string>> LegFamilies { get; set; } = [];
     public Dictionary<string, List<string>> InfraSteps { get; set; } = [];
-    /// <summary>When main's plan job began recording what each run relied on (#2454): a run created from then on with no record is an error, not "relied on nothing". Unset: relied on nothing.</summary>
+    /// <summary>When main's plan job began recording what each run relied on (#2454): a run created from then on with no record holds main, never "relied on nothing". Unset: relied on nothing.</summary>
     public string? RelianceRecordFrom { get; set; }
 }
 
