@@ -55,7 +55,7 @@ public sealed record AgentClaimDecision(string? Token, AgentCredential? Credenti
 // safety rail, not a boundary: a same-user process that spoofs its parent or joins the session's
 // Job object gets through (§3.4, "The residuals"). What it stops is a token pasted into another
 // session, or used by a helper that didn't try.
-public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredentials
+public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredentials
 {
     public const string FileName = "agent-credentials.json";
     public const int MaxCredentials = 1024;
@@ -96,12 +96,14 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
     readonly EndedCredentials ended;
 
     public AgentCredentials(string folder, string machine, TimeProvider? time = null, Action<string>? log = null, Func<int, DateTimeOffset, bool>? rootAlive = null, IScriptTaskReader? tasks = null,
-        Func<int, ProcessAncestry>? reread = null, ISessionJobs? jobs = null, Func<int, DateTimeOffset, bool>? rootGone = null)
+        Func<int, ProcessAncestry>? reread = null, ISessionJobs? jobs = null, Func<int, DateTimeOffset, bool>? rootGone = null,
+        Func<int?>? renewalDays = null)
     {
         this.tasks = tasks;
         this.reread = reread ?? ProcessChain.Read;
         this.jobs = jobs;
         this.rootGone = rootGone;
+        this.renewalDays = renewalDays;
         ended = new EndedCredentials(folder, log ?? (_ => { }));
         LaunchGate = new AgentLaunchGate(folder);
         FleetGrant = new FleetLaunchGrant(folder, new ProfileDisk(folder, log: log));
@@ -451,23 +453,7 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
         }
         if (match is null) { return Unmatched(presented, ancestry); }
         if (match.Kind == "script") { return ScriptDecision(match, ancestry, agentCaller); }
-        if (match.RootPid <= 0) { return Outside(match, "its launch has not started", ancestry); }
-        if (!ancestry.Complete)
-        {
-            return Outside(match, "the caller's ancestry could only be read in part", ancestry);
-        }
-        var bound = ancestry.Processes.FirstOrDefault(p => p.Id == match.RootPid);
-        if (bound is null)
-        {
-            // A caller whose parent chain no longer reaches the root (a shell whose parent exited) can still be inside the session: it is a member
-            // of the job the host made for this launch. Any other caller is refused exactly as before.
-            if (!InSessionJob(matchKey!, match, ancestry)) { return Outside(match, "the session's process isn't among the caller's ancestors", ancestry); }
-        }
-        // Both sides must say when it started: an id alone could be a later process given the same one.
-        else if (bound.StartedAt is not { } started || (started - match.RootStartUtc).Duration() > StartSlack)
-        {
-            return Outside(match, "the process with the session's id is not the one that started it", ancestry);
-        }
+        if (NotInside(match, matchKey!, ancestry) is { } outside) { return Outside(match, outside, ancestry); }
         // The ancestry was read when the pipe connected; the session may have ended since.
         if (!rootAlive(match.RootPid, match.RootStartUtc))
         {
@@ -477,6 +463,21 @@ public sealed class AgentCredentials : AgentBridge.Host.Delivery.ILaunchCredenti
             return Outside(match, "the session's process has ended", ancestry);
         }
         return new AgentHelloDecision(match, null);
+    }
+
+    // Why this caller is not inside the credential's session, or null when it is: the binding rule agent.hello and agent.renew both apply.
+    // Changes nothing.
+    string? NotInside(AgentCredential match, string key, ProcessAncestry ancestry)
+    {
+        if (match.RootPid <= 0) { return "its launch has not started"; }
+        if (!ancestry.Complete) { return "the caller's ancestry could only be read in part"; }
+        var bound = ancestry.Processes.FirstOrDefault(p => p.Id == match.RootPid);
+        // A caller whose parent chain no longer reaches the root (a shell whose parent exited) can still be inside the session: it is a member
+        // of the job the host made for this launch. Any other caller is refused exactly as before.
+        if (bound is null) { return InSessionJob(key, match, ancestry) ? null : "the session's process isn't among the caller's ancestors"; }
+        // Both sides must say when it started: an id alone could be a later process given the same one.
+        return bound.StartedAt is { } started && (started - match.RootStartUtc).Duration() <= StartSlack
+            ? null : "the process with the session's id is not the one that started it";
     }
 
     // Whether the caller (the first process of its ancestry, by pid and start time) is in this credential's own session job, which is

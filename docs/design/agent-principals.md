@@ -195,11 +195,15 @@ The credential replaces `AGENT_HA_AGENT_TOKEN`, as design.md:495 planned.
     (additive to `session.launch`, default: the policy's);
   * a launch made **by an agent** can never widen its sender's scope, and inherits its
     conversation `chain`, in which the launched session counts as one more distinct session (§5.4).
-* **Expiry.** A token is valid while its session's bound process lives, and for at most
-  `agents.credentialDays` (default **7**, Q42). A longer-lived session is renewed with one press
-  at the machine, or **remotely** from a person's device with presence. A remote renewal is
-  for the **same live process** (id and start time), never increases the scope, rechecks the
-  policy, and never resurrects a credential whose process has ended.
+* **Expiry and renewal.** A token is valid while its session's bound process lives and until its expiry, 7 days after issue.
+  **Owner decision, 2026-11-29 (the Chief recording an owner decision):** the session that holds a credential may renew it. A session that
+  passes `agent.hello` extends its own record with `agent.renew` on that connection; the caller is read again, the same binding
+  rule applies, and anything unverifiable is refused with nothing changed (audit first, then the store). Only the expiry moves,
+  to at most `min(7, agents.credentialDays)` days from now, never added up, and only for a day's gain (half a one-day length).
+  Scripts do not renew. **Deliberate narrowing:** only `read` and `read+reply` renew. There is no outer cap. An attacker gains
+  **time only**: a token held inside the session's process tree can renew while the root lives, so "every credential ends within
+  7 days without a person" no longer holds; remedies: revoke at the machine, or end the session. An expired or removed record is
+  never recreated. This replaces the person-press renewal for the session's own case.
 
 ### 3.4 Local agent → host authentication
 
@@ -337,7 +341,7 @@ closed when:
 * the policy changes in a way that removes the scope (the record is re-scoped, or deleted when
   the scope is empty);
 * the store can't be read at host start (fail closed: unreadable is not absence);
-* `agents.credentialDays` passes.
+* its expiry passes (7 days after issue, or later if the session renewed it, §3.3).
 
 A host restart doesn't revoke a credential whose bound process is still the same (Q4). Every
 revocation is in the audit log (§5.6).
@@ -3167,7 +3171,7 @@ grants because both are "not a person".
 | Authenticates as | `AGENT_BRIDGE_TOKEN` + process ancestry on the local pipe (§3.4); its host's channel for remote | Noise static key (full key, not routing id), plus a **key-bound scoped relay credential** for admission (#394, "Grant and enforcement") | Noise static key as a relay guest (§7.3), plus the envelope signature | Noise static key, plus the account token |
 | Grants | read, reply, launch (`ask`) through the owning host, under the target's policy (§5) | **First grant: read-only on one selected host** (§8.6). Nothing else, whatever agents may do | Each side's `expose` scope (§7.4) | design.md §5.6 |
 | Never | Approvals, folder trust, stop, transfer, allow-all, administration | Approvals, folder trust, **any write**, administration, blobs, push, usage, delegation | All of those | Person-only actions need person commands (#391 §7.2) |
-| Lifetime | The session's process, ≤ 7 days (§3.3) | An owner-set grant expiry at the host. Short access credentials renewed by proving the same key, never extending the grant (#394 "Expiry, revocation and failures": ≤ 15 min proposed) | Link expiry (30 days) | Until removed |
+| Lifetime | The session's process; 7 days, renewable by the session (§3.3) | An owner-set grant expiry at the host. Short access credentials renewed by proving the same key, never extending the grant (#394 "Expiry, revocation and failures": ≤ 15 min proposed) | Link expiry (30 days) | Until removed |
 | Revoked by | Process exit, resume, owner at the machine, policy change, expiry (§3.4) | **The owner at the host, even with the relay down**. Also relay revocation of the credential, and roster removal after #55. Closes its channels and subscriptions at once (#394) | Either owner, alone (§7.7) | Roster removal (#391 §6) |
 | Restart and restore | Hash records bound to pid and start time. A session's process can outlive the host, so a store-only restore can leave a restored record matching a live process: the conversation is then `unknown:<machine>` (§8.4), but the restore also undoes an owner's `agents revoke` or narrowed scope while that process runs, a residual of same-user store access (§1.3) | Host store fails closed when unreadable. A restore needs an owner trust reset and re-approval: no automatic reactivation of old grants (#394; #407's store generations) | Statement versions are monotone, and an older version is refused | #391 §6.3 freshness, §7.2 replay floor |
 | Rotation | A new process gets a new credential | A new key is a new enrollment and generation; the old one is revoked | A new link statement version | Remove and re-add |
@@ -3199,7 +3203,7 @@ without it.
 | **Principal and key-purpose separation** | `"agent-bridge agent command v1"` and the host `hostSign` key's purposes (§4.2, §8.5, §8.10 V1-V2) | Connector key purposes: Noise, admission proof, claim proof (#394) | `"agent-bridge link v1"`, link keys | Shared registry, kept by #55 (§8.5) | No (a document and vectors) | Yes: the label registry and negative vectors |
 | **Owner-controlled issuance** | Launch or adoption at the machine (§3.2, §3.5) | Full-key approval at the selected host (#394 steps 1-3) | Link code plus a presence-signed statement on each side | Per kind: #519, #388, #519 | Agents' local issuance: no. Connector production: §8.7. Links: yes (person commands) | Agent issuance: AP1. Connector: disposable hosts only (#407) |
 | **Narrowly scoped host policy**, at one entry point | `agents` policy (§5) | `connector` grant: exact allowlist (§8.6) | `links[].expose` (§7.4) | One host authorization module, extending #407's `RemoteAuthorization`: device kinds #55, connector grants #388, agent policy #519 | The module: no (#407 exists). Its roster-backed lookup: yes | Yes, behind #407's floor on disposable hosts |
-| **Expiry and renewal** | Credential ≤ process, ≤ 7 days | Grant expiry at the host. Access credential ≤ 15 min, renewal by proving the key, no widening (#394) | Link 30 days, statements 24 h freshness | Per kind | No | Design and tests |
+| **Expiry and renewal** | Credential ≤ process; 7 days, renewable by the session (§3.3) | Grant expiry at the host. Access credential ≤ 15 min, renewal by proving the key, no widening (#394) | Link 30 days, statements 24 h freshness | Per kind | No | Design and tests |
 | **Replay and lost-reply rules** | Durable `(add hash, request)` store and `agent.outcome` (§4.4) | Reads are idempotent. Subscriptions recover with snapshot and seq (v1-sessions.md "Channel framing"). Enrollment claims bind request id, key, scope and host, and a lost reply never enrolls twice (#394 steps 3, 5) | As agents | Durable store: #55 (R6). Claim rules: #388 | Durable store: **yes** (R6) | Connector claim design: yes |
 | **Durable revocation and freshness** | Credential deletion (local). Host removal via roster (§4.7) | Host-side grant generations, durable and fail-closed (#407). Relay revocation across every serving deployment (#394). Roster removal after #55 | Unilateral link removal. Peer statement freshness (§7.5) | #55 (roster freshness). #388 (grant and credential revocation). #519 (links) | Roster freshness: yes. Host-side grant revocation: no (#407) | Yes, for host-side grants |
 | **Restart, rotation and rollback** | §8.2 row | §8.2 row: restore requires an owner trust reset | §8.2 row | Per kind, with a common rule (below) | No | Yes |
@@ -4041,7 +4045,7 @@ Decisions the reviews of `f3559996` asked to make explicit:
 41. **Q41. The workspace-to-repo binding.** **Recommended:** pinned at acceptance by the person,
     by workspace label and path. A remote change suspends the link until the person re-confirms.
     Never derived per message from live git settings (§7.11.5).
-42. **Q42. `credentialDays` and sub-agents.** **Recommended:** 7 days, then one press at the
+42. **Q42. `credentialDays` and sub-agents.** *(Renewal superseded 2026-11-29: the session may renew, §3.3.)* **Recommended:** 7 days, then one press at the
     machine, or a presence-confirmed remote renewal for the same live process with no scope
     increase and no resurrection (§3.3). Sub-agents share the parent session's credential, since they are the
     same process tree and the same principal. The audit records the sub-agent where the host can

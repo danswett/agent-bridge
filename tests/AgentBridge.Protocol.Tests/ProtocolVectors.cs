@@ -1208,6 +1208,8 @@ public static class ProtocolVectors
         f.Record<AgentHelloResult>(Host)
             .Valid("a-reader", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead))
             .Valid("with-expiry", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead, T0));
+        f.Record<AgentRenewResult>(Host)
+            .Valid("renewed", new AgentRenewResult("agent:machine1/session-1", AgentProtocol.ScopeRead, T0, true));
         f.Record<AgentAdoptRequest>(Client)
             .Valid("read-by-default", new AgentAdoptRequest { Session = "session-1" })
             .Valid("read-and-reply", new AgentAdoptRequest { Session = "session-1", Scope = AgentProtocol.ScopeReadReply });

@@ -34,7 +34,7 @@ public sealed class AgentAdoptionPipeTests : IAsyncLifetime
         await source.RefreshAsync();
         sessions = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0"), launcher: launcher);
         store = new AgentCredentials(root, "machine1", clock, logs.Add, (_, _) => true);
-        server = LocalServer.Start(LocalEndpoint.For(root), LocalApi.Handler(sessions, null!, callers, logs.Add, credentials: store));
+        server = LocalServer.Start(LocalEndpoint.For(root), LocalApi.Handler(sessions, null!, callers, logs.Add, credentials: store, audit: new AgentAuditLog(root, clock, logs.Add)));
     }
 
     public async Task DisposeAsync()
@@ -59,6 +59,23 @@ public sealed class AgentAdoptionPipeTests : IAsyncLifetime
         await ch.CallAsync(AgentProtocol.Hello, new AgentHelloRequest { Token = claim.Token });
         var credentialed = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(AgentProtocol.Credential));
         Assert.Equal("refused: this connection already has an agent credential", credentialed.Message);
+    }
+
+    [Fact]
+    public async Task The_pipe_renews_only_on_a_connection_that_said_hello()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var token = store.Mint(Session, "launch-1", Environment.ProcessId, Started, AgentProtocol.ScopeRead);
+        await using var ch = await LocalClient.ConnectAsync(LocalEndpoint.For(root));
+        var early = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(AgentProtocol.Renew));
+        Assert.Equal("refused: this connection has no agent credential", early.Message);
+        var hello = await ch.CallAsync<AgentHelloResult>(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+        clock.Advance(TimeSpan.FromDays(6));
+        var renewed = await ch.CallAsync<AgentRenewResult>(AgentProtocol.Renew);
+        Assert.True(renewed.Renewed);
+        Assert.Equal((hello.Principal, hello.Scope, clock.GetUtcNow().AddDays(7)), (renewed.Principal, renewed.Scope, renewed.ExpiresAt));
+        Assert.DoesNotContain(logs, l => l.Contains(token));
+        Assert.Contains(Directory.EnumerateFiles(Path.Combine(root, "audit"), "agents-*.jsonl").SelectMany(File.ReadLines), l => l.Contains(AgentProtocol.Renew));
     }
 
     [Fact]

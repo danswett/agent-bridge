@@ -186,6 +186,15 @@ public static class LocalApi
                 AuditScriptAction(scriptPrincipal, op, "accepted", audit);
                 return credentials.Accept(channel, credential);
             }
+            // The credential this connection said hello with, judged again; no data is read and no token is answered.
+            if (op == AgentProtocol.Renew)
+            {
+                if (credentials is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: agent.renew isn't available on this host"); }
+                var caller = (channel as LocalChannel)?.Peer?.Ancestry ?? ProcessAncestry.Unknown;
+                var renewal = credentials.Renew(channel, caller, held => AuditAgentAction(credentials, held, op, credentials.PrincipalOf(held), "attempted", audit));
+                if (renewal.Credential is not { } extended) { throw new InvalidOperationException($"refused: {renewal.Refusal}"); }
+                return new AgentRenewResult(credentials.PrincipalOf(extended), extended.Scope, extended.ExpiresAt, renewal.Renewed);
+            }
         // Managing a machine from another device (#801) is for the relay alone. Refused here for
         // every caller, the app included, so nothing on this machine, an agent least of all, can
         // reach it, and the #67 guard below stays exactly as it was.
