@@ -475,6 +475,22 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_non_Windows_machine_keeps_its_local_workspace_approval_route()
+    {
+        await connection.DisposeAsync();
+        host.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo("host-id", "Test PC", "linux", "0.1.0"), [.. host.Capabilities]));
+        connection = host.Connect(ui);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "reconnected");
+        main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel());
+        launch = new LaunchViewModel(main, ui);
+        options = options with { Workspaces = [], Resumable = [] };
+        launch.Opened();
+        await launch.RefreshAsync();
+        Assert.Contains("workspace add", launch.Note);
+        Assert.DoesNotContain("Windows app", launch.Note);
+    }
+
+    [Fact]
     public async Task What_the_machine_says_is_busy_is_shown_before_any_press()
     {
         options = options with { Busy = Waiting };

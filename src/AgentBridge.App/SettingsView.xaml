@@ -220,6 +220,9 @@
                 <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" Text="{x:Bind core:SettingsViewModel.WorkspaceApprovalScope}" />
                 <Button Content="Add folder..." AutomationProperties.AutomationId="AddWorkspace"
                         IsEnabled="{x:Bind ViewModel.CanApproveWorkspace, Mode=OneWay}" Click="OnAddWorkspace" />
+                <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                           Text="{x:Bind ViewModel.WorkspaceApprovalAvailability, Mode=OneWay}"
+                           Visibility="{x:Bind local:Ui.Some(ViewModel.WorkspaceApprovalAvailability), Mode=OneWay}" />
                 <TextBlock x:Name="WorkspaceApprovalStatusLine" TextWrapping="Wrap" IsTextSelectionEnabled="True"
                            AutomationProperties.AutomationId="WorkspaceApprovalStatus" AutomationProperties.LiveSetting="Polite"
                            Text="{x:Bind ViewModel.WorkspaceApprovalStatus, Mode=OneWay}" />

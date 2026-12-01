@@ -47,6 +47,7 @@ public sealed partial class SettingsTests
     {
         await ConnectedWith(FakeHost.StatusOf(agentHaBridge: legacy ? "legacy bridge" : null) with { ReadOnly = readOnly });
         Assert.False(settings.CanApproveWorkspace);
+        Assert.Contains("read-only", settings.WorkspaceApprovalAvailability);
         await settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
         Assert.Empty(host.Sent(HostOps.WorkspaceAdd));
         Assert.Contains("unavailable", settings.WorkspaceApprovalStatus);
@@ -62,9 +63,12 @@ public sealed partial class SettingsTests
         settings = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
         await Connected();
         Assert.False(settings.CanApproveWorkspace);
+        Assert.Contains("Update", settings.WorkspaceApprovalAvailability);
         await settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
-        await connection.DisposeAsync();
+        await host.StopAsync();
+        await Wait.UntilAsync(() => !settings.HostRunning, "the host disconnected");
         Assert.False(settings.CanApproveWorkspace);
+        Assert.Contains("Connect", settings.WorkspaceApprovalAvailability);
         await settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
         Assert.Empty(host.Sent(HostOps.WorkspaceAdd));
     }
@@ -99,5 +103,17 @@ public sealed partial class SettingsTests
         Assert.Contains("not confirmed", settings.WorkspaceApprovalStatus);
         Assert.Single(host.Sent(HostOps.WorkspaceAdd));
         Assert.True(settings.CanApproveWorkspace);
+    }
+
+    [Fact]
+    public async Task Workspace_approval_clears_old_restart_guidance_when_the_host_has_restarted()
+    {
+        await Connected();
+        host.On(HostOps.WorkspaceAdd, _ => new { result = "added", restartRequired = true });
+        await settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
+        await ConnectedWith(host.Status with { Settings = new(true, Name: "Renamed") });
+        Assert.StartsWith("Folder approval saved.", settings.WorkspaceApprovalStatus);
+        await ConnectedWith(host.Status with { StartedAt = host.Status.StartedAt.AddMinutes(1) });
+        Assert.Equal("", settings.WorkspaceApprovalStatus);
     }
 }

@@ -5,8 +5,13 @@ namespace AgentBridge.App.Core;
 public sealed partial class SettingsViewModel
 {
     string workspaceApprovalStatus = "";
+    DateTimeOffset? workspaceApprovalRun;
     public bool CanApproveWorkspace => HostRunning && host.Can(HostOps.WorkspacesCapability) && !Busy && !AgentInstallInProgress
         && Status is { ReadOnly: null, AgentHaBridge: null };
+    public string WorkspaceApprovalAvailability => !HostRunning ? "Connect the host on this machine to approve a project folder."
+        : !host.Can(HostOps.WorkspacesCapability) ? "Update this machine's Windows app and host to approve folders here."
+        : Status is not { ReadOnly: null, AgentHaBridge: null } ? "Folder approval is unavailable while this host is read-only. Review its status above."
+        : Busy || AgentInstallInProgress ? "Wait for the current Settings action to finish before adding a folder." : "";
     public string WorkspaceApprovalStatus
     {
         get => workspaceApprovalStatus;
@@ -17,6 +22,15 @@ public sealed partial class SettingsViewModel
     public const string WorkspaceRestartGuidance = "Restart the host using Restart under Host on this machine when it is safe, then reload launch choices. Existing sessions are not restarted. Complete any CLI trust or permission prompts yourself.";
 
     public void WorkspacePickerFailed() => WorkspaceApprovalStatus = "The folder picker could not open. Try again on this machine.";
+
+    void RefreshWorkspaceApproval()
+    {
+        if (HostRunning && workspaceApprovalRun is { } run && Status?.StartedAt != run)
+        {
+            workspaceApprovalRun = null;
+            WorkspaceApprovalStatus = "";
+        }
+    }
 
     // Called only after the person's picker and confirmation. The host reclassifies the local app;
     // no relay, script, config writer or automatic retry is used here.
@@ -29,7 +43,8 @@ public sealed partial class SettingsViewModel
         }
         return RunAsync(async () =>
         {
-            WorkspaceApprovalStatus = "Folder approval is not confirmed until the host replies. If the connection is lost, check the saved folders on this machine before trying again.";
+            workspaceApprovalRun = Status?.StartedAt;
+            WorkspaceApprovalStatus = "Folder approval is not confirmed until the host replies. After a lost connection, you may add the same folder again; the host will report if it is already approved.";
             var reply = await host.CallAsync<WorkspaceApprovalReply>(HostOps.WorkspaceAdd, new { path, label });
             WorkspaceApprovalStatus = reply switch
             {
@@ -47,8 +62,9 @@ public sealed partial class SettingsViewModel
                     "person-only" => "Only a person in the local Windows app may approve a folder.",
                     _ => "The host refused folder approval. No folder approval was confirmed.",
                 },
-                _ => "The host did not confirm folder approval. Check the saved folders on this machine before trying again.",
+                _ => "The host did not confirm folder approval. You may add the same folder again; the host will report if it is already approved.",
             };
+            RefreshWorkspaceApproval();
         });
     }
 
