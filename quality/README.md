@@ -525,7 +525,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - CodeQL on a pull request analyses only the languages the change reaches (`codeql.yml`
      `languages`, #464): C# for `.cs`, `.csproj`, `Directory.*` and the like; JavaScript for
      scripts, pages, npm manifests and `pwa/`; Actions for `.github/`. `main` and the weekly
-     run analyse every language. CodeQL and dependency review skip drafts and run on ready for
+     run analyse every language. C# uses the pinned init action's dependency cache: only a
+     push to `main` restores and saves (`full`); every other C# context, including fork PRs
+     and the weekly run, only restores (`restore`). Other languages disable that cache.
+     This caches dependencies, not a scan: every selected language still analyses the
+     current commit with unchanged source scope, queries and SARIF category. Cold/warm
+     savings and the four-minute CodeQL target remain unmeasured.
+     CodeQL and dependency review skip drafts and run on ready for
      review; CodeQL, Dependencies, Workflow lint and Apple clients each cancel a superseded run
      of the same pull request, as ci.yml does. Only pull requests: these workflows group each
      push run on `main` by its own run id, so none is cancelled. ci.yml's push runs on `main`
