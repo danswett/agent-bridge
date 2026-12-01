@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="AgentBridge.Quality.Tests" />
+    <EmbeddedResource Include="..\..\quality\efficiency-baseline.schema.json" LogicalName="AgentBridge.Quality.efficiency-baseline.schema.json" />
   </ItemGroup>
 
 </Project>
