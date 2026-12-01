@@ -61,17 +61,19 @@ internal sealed partial class DeliveryLaneScheduler
                 if (decision.Priority == "urgent") { granted = receiver; }
             }
             if (uncertain) { throw new InvalidOperationException("The delivery journal is uncertain; no offer can be saved."); }
+            if (durable is not null) { durable = durable with { At = header.At }; }
             if (QueueStore is not null && durable is not null)
             {
                 try
                 {
-                    if (!QueueStore.Save(durable)) { return new(DeliveryOfferState.Refused, $"Target {target}: queued UUID is unavailable or bound to another offer."); }
+                    if (!QueueStore.Save(durable, out var persisted)) { return new(DeliveryOfferState.Refused, $"Target {target}: queued UUID is unavailable or bound to another offer."); }
+                    durable = persisted;
                     recoverable.Add(request);
                 }
                 catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
             }
             fences[(target, id)] = (sender, current, Revoked);
-            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted);
+            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted, durable);
             return Query(request, target, sender);
         }
     }

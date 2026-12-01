@@ -21,7 +21,7 @@ public sealed partial class DeliveryJournal
     // A missing, stale, damaged or mismatching head refuses agent priority: no repair, reset, refund or revival.
     void VerifyAnchor()
     {
-        if (anchor is null || priorityQuarantined) { return; }
+        if (anchor is null) { return; }
         try
         {
             var blob = anchor.Load();
@@ -45,6 +45,7 @@ public sealed partial class DeliveryJournal
     void RefuseAnchor(string why)
     {
         priorityQuarantined = true;
+        recoveryQuarantined = true;
         log($"priority head {why}; agent priority refused until the journal is reviewed");
     }
 }

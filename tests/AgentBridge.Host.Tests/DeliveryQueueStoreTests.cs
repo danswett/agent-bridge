@@ -11,12 +11,15 @@ public sealed class DeliveryQueueStoreTests : IDisposable
     public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     static DeliveryQueueItem Item() => new(Guid.NewGuid(), "target", "target", new("sender"),
         "private queued words", "account", new(42, DateTimeOffset.UnixEpoch), DateTimeOffset.UnixEpoch);
+    static void Enqueue(DeliveryJournal journal, DeliveryHeader header, DeliveryQueueItem item) =>
+        journal.Write(item.Target, header, item.Body, DeliveryState.Enqueued, payloadBinding: journal.BindPayload(item));
 
     [Fact]
     public void Flushed_payload_reopens_protected_and_is_bound_to_the_same_UUID_and_offer()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var item = Item(); var store = new DeliveryQueueStore(folder);
+        var item = Item() with { At = DateTimeOffset.UnixEpoch.AddTicks(1), Process = new(42, DateTimeOffset.UnixEpoch.AddTicks(1234567)) };
+        var store = new DeliveryQueueStore(folder);
         Assert.True(store.Save(item)); Assert.True(store.Save(item with { At = item.At.AddMinutes(1) }));
         var bytes = File.ReadAllBytes(Assert.Single(Directory.GetFiles(Path.Combine(folder, "delivery-queue"))));
         Assert.DoesNotContain(item.Body, Encoding.UTF8.GetString(bytes));
@@ -35,7 +38,7 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         using (var journal = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
         {
             var header = new DeliveryHeader(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0);
-            journal.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
+            Enqueue(journal, header, item);
             header = journal.ReserveHandoff(item.Target, header, item.Body, 'q');
             journal.Write(item.Target, header, item.Body, DeliveryState.Delivered);
         }
@@ -45,6 +48,11 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         store.Retire(reopened, item.Target, item.Request, "agent:other", item.Body, Assert.Fail);
         store.Retire(reopened, item.Target, item.Request, item.Sender.From, "changed", Assert.Fail);
         Assert.Equal(item, Assert.Single(store.ReadAll(Assert.Fail)));
+        store.Remove(item.Request);
+        var changed = item with { Account = "different" }; store.Save(changed); List<string> logs = [];
+        store.Retire(reopened, item.Target, item.Request, item.Sender.From, item.Body, logs.Add);
+        Assert.Equal(changed, Assert.Single(store.ReadAll(Assert.Fail))); Assert.Single(logs);
+        store.Remove(item.Request); store.Save(item);
         store.Retire(reopened, item.Target, item.Request, item.Sender.From, item.Body, Assert.Fail);
         Assert.Empty(store.ReadAll(Assert.Fail));
         Assert.False(reopened.RecoverPending(item.Target, item.Request, item.Body, out _));
@@ -63,7 +71,7 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         var item = Item(); var store = new DeliveryQueueStore(folder); store.Save(item);
         using var journal = new DeliveryJournal(new byte[32], _ => { }, Assert.Fail);
         var header = new DeliveryHeader(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0);
-        journal.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
+        Enqueue(journal, header, item);
         if (state is not (DeliveryState.Enqueued or DeliveryState.Dropped))
         { header = journal.ReserveHandoff(item.Target, header, item.Body, 'q'); }
         if (state == DeliveryState.Acked) { journal.Write(item.Target, header, item.Body, DeliveryState.Delivered); }
@@ -80,7 +88,7 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         using (var journal = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
         {
             var header = new DeliveryHeader(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0);
-            journal.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
+            Enqueue(journal, header, item);
             journal.Write(item.Target, header, item.Body, DeliveryState.Dropped, reason: "revoked authority");
         }
         var records = lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!).ToArray();
@@ -102,7 +110,7 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         var fail = false; List<string> logs = [];
         using var journal = new DeliveryJournal(new byte[32], _ => { if (fail) { throw new IOException("full"); } }, logs.Add);
         var header = new DeliveryHeader(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0);
-        journal.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
+        Enqueue(journal, header, item);
         header = journal.ReserveHandoff(item.Target, header, item.Body, 'q');
         fail = true;
         Assert.Equal(DeliveryState.Unconfirmed, journal.Write(item.Target, header, item.Body, DeliveryState.Delivered));
@@ -110,7 +118,7 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         Assert.Equal(item, Assert.Single(store.ReadAll(Assert.Fail)));
         using var certain = new DeliveryJournal(new byte[32], _ => { }, Assert.Fail);
         header = header with { Seq = null };
-        certain.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
+        Enqueue(certain, header, item);
         header = certain.ReserveHandoff(item.Target, header, item.Body, 'q');
         certain.Write(item.Target, header, item.Body, DeliveryState.Delivered);
         using (var held = File.Open(Path.Combine(folder, "delivery-queue", item.Request.ToString("N") + ".bin"), FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -156,6 +164,7 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         if (!handoff)
         {
             Assert.NotNull(recovered);
+            Assert.False(reopened.RecoverPending(item.Target, item.Request, item.Body, out _));
             Assert.Equal("q1", reopened.ReserveHandoff(item.Target, recovered, item.Body, 'q').Seq);
         }
     }

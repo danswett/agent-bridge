@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -13,6 +14,8 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
     public string? PriorityReason { get; init; }
     public string? PriorityPrevious { get; init; }
     public string? PriorityBinding { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PayloadBinding { get; init; }
 }
 
 // Node-bound evidence only: replay metadata, never payloads or key sends.
@@ -122,7 +125,7 @@ public sealed partial class DeliveryJournal : IDisposable
     }
 
     public DeliveryState Write(string session, DeliveryHeader header, string body, DeliveryState state,
-        int? injectorResult = null, bool? boxClear = null, string? reason = null)
+        int? injectorResult = null, bool? boxClear = null, string? reason = null, string? payloadBinding = null)
     {
         lock (gate)
         {
@@ -130,7 +133,8 @@ public sealed partial class DeliveryJournal : IDisposable
             _ = DeliveryEnvelope.Format(header with { Seq = header.Seq ?? "q1" }, body);
             var id = (session, header.Id);
             latest.TryGetValue(id, out var prior);
-            if (!Enum.IsDefined(state) || state == DeliveryState.Priority || state == DeliveryState.Enqueued && prior is not null ||
+            if (!Enum.IsDefined(state) || state == DeliveryState.Priority || payloadBinding is not null && state != DeliveryState.Enqueued ||
+                state == DeliveryState.Enqueued && prior is not null ||
                 state == DeliveryState.Handoff && (header.Seq is null || prior?.State is not ("enqueued" or "demoted") ||
                     prior.Header != header with { Seq = prior.Header.Seq } || !Matches(prior, body)) ||
                 state == DeliveryState.Demoted && (prior?.State != "enqueued" || reason is null ||
@@ -142,7 +146,8 @@ public sealed partial class DeliveryJournal : IDisposable
                 throw new InvalidOperationException("Delivery journal transition lacks durable evidence.");
             }
             var record = new DeliveryJournalRecord(session, header, state.ToString().ToLowerInvariant(),
-                DateTimeOffset.UtcNow, "", injectorResult, boxClear, reason);
+                DateTimeOffset.UtcNow, "", injectorResult, boxClear, reason)
+                { PayloadBinding = payloadBinding ?? prior?.PayloadBinding };
             record = record with { Hmac = Convert.ToBase64String(Mac(record, body)) };
             try { append(JsonSerializer.SerializeToUtf8Bytes(record, ProtocolJson.Options)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)

@@ -11,6 +11,11 @@ public sealed class DeliveryLaneSchedulerTests
 {
     static readonly DeliverySender Person = new("person", Owner: true);
     static readonly GrantAudience Receiver = new(new string('a', 32), "profile");
+    sealed class BrokenAnchor : IPriorityAnchor
+    {
+        public byte[] Load() => [0];
+        public void Store(byte[] head) => throw new InvalidOperationException("Never reseal refused evidence.");
+    }
 
     sealed class Fake : IDisposable
     {
@@ -146,6 +151,79 @@ public sealed class DeliveryLaneSchedulerTests
         for (var i = 0; i < depth; i++) { f.Scheduler.Offer(Guid.NewGuid(), "target", new("a"), "body", () => true); }
         f.Clock.Advance(TimeSpan.FromSeconds(age));
         Assert.Equal(pressure, f.Scheduler.Backlog("target").Pressure);
+    }
+
+    [Fact]
+    public async Task Recovered_payload_binding_rejects_changed_authority_fields_before_any_fence_or_key()
+    {
+        using var original = new Fake(dispatch: true);
+        var saved = new DeliveryQueueItem(Guid.NewGuid(), "target", "target", new("a"), "body",
+            "account", new(42, original.Clock.GetUtcNow()), original.Clock.GetUtcNow());
+        original.Scheduler.Offer(saved.Request, saved.Target, saved.Sender, saved.Body, () => true, durable: saved);
+        var changed = new[]
+        {
+            saved with { Account = "different" },
+            saved with { Address = "different" },
+            saved with { Process = saved.Process with { Id = 43 } },
+            saved with { Process = saved.Process with { StartedAt = saved.At.AddSeconds(1) } },
+            saved with { At = saved.At.AddTicks(1) },
+        };
+        foreach (var item in changed)
+        {
+            using var refused = new Fake(original.Records, dispatch: true);
+            var reads = 0;
+            refused.Scheduler.Restore([item], _ => { reads++; return (() => true, () => false); });
+            Assert.Empty(refused.Scheduler.PendingTargets()); Assert.Equal(0, reads);
+            Assert.Equal(DeliveryOfferState.Unconfirmed, refused.Scheduler.Query(saved.Request, saved.Target, saved.Sender).State);
+        }
+        using var valid = new Fake(original.Records, dispatch: true);
+        valid.Scheduler.Restore([saved], _ => (() => true, () => false));
+        valid.Scheduler.Restore([saved], _ => throw new InvalidOperationException("Recovery must be idempotent."));
+        Assert.Equal(LaneResult.HandedOff, await valid.Next()); Assert.Single(valid.Sent);
+        Assert.False(valid.Scheduler.HasPending(saved.Target));
+    }
+
+    [Fact]
+    public void Full_payload_reauthentication_never_bypasses_a_refused_recovery_anchor()
+    {
+        using var original = new Fake(dispatch: true);
+        var saved = new DeliveryQueueItem(Guid.NewGuid(), "target", "target", new("a"), "body",
+            "account", new(42, original.Clock.GetUtcNow()), original.Clock.GetUtcNow());
+        original.Scheduler.Offer(saved.Request, saved.Target, saved.Sender, saved.Body, () => true, durable: saved);
+        using var refused = new DeliveryJournal(new byte[32], _ => { }, _ => { }, original.Records, new BrokenAnchor());
+        Assert.False(refused.RecoverPending(saved, out _));
+    }
+
+    [Fact]
+    public async Task Recovered_agent_urgent_rechecks_priority_and_waits_as_normal_after_restart()
+    {
+        using var original = new Fake(dispatch: true); original.Grant();
+        var saved = new DeliveryQueueItem(Guid.NewGuid(), "target", "target", new("agent"), "body",
+            "account", new(42, original.Clock.GetUtcNow()), original.Clock.GetUtcNow());
+        original.Scheduler.Offer(saved.Request, saved.Target, saved.Sender, saved.Body, () => true,
+            priority: new("urgent", "stop wrong work"), receiver: Receiver, durable: saved);
+        using var restarted = new Fake(original.Records, dispatch: true) { Screen = (false, true) };
+        restarted.Scheduler.Restore([saved], _ => (() => true, () => false));
+        Assert.Equal(LaneResult.Waiting, await restarted.Next()); Assert.Empty(restarted.Sent);
+        Assert.Contains(restarted.Records, r => r.State == "demoted" && r.Header.Id == saved.Request.ToString("D"));
+        Assert.Throws<InvalidOperationException>(() => restarted.Grant());
+        Assert.Equal(LaneResult.Waiting, await restarted.Next()); Assert.Empty(restarted.Sent);
+        restarted.Screen = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await restarted.Next());
+        Assert.Equal("normal", Assert.Single(restarted.Sent).Priority);
+    }
+
+    [Fact]
+    public void An_unbound_legacy_payload_is_held_unconfirmed_without_guessing_recovery_authority()
+    {
+        using var original = new Fake(dispatch: true);
+        var id = Guid.NewGuid(); original.Add(id.ToString("D"));
+        var saved = new DeliveryQueueItem(id, "target", "target", new("user"), "body " + id.ToString("D"),
+            "account", new(42, original.Clock.GetUtcNow()), original.Clock.GetUtcNow());
+        using var restarted = new Fake(original.Records, dispatch: true);
+        restarted.Scheduler.Restore([saved], _ => throw new InvalidOperationException("No binding, no authority lookup."));
+        Assert.Empty(restarted.Scheduler.PendingTargets());
+        Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(id, "target", saved.Sender).State);
     }
 
     [Fact]

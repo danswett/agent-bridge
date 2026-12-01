@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
@@ -14,6 +15,8 @@ internal sealed class DeliveryQueueStore
 {
     const int MaxItemBytes = 128 * 1024;
     static readonly byte[] Entropy = "agent-bridge delivery queue v1"u8.ToArray();
+    internal static readonly JsonSerializerOptions PayloadJson = new(JsonSerializerDefaults.Web)
+        { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     readonly string folder;
 
     internal DeliveryQueueStore(string folder)
@@ -24,16 +27,19 @@ internal sealed class DeliveryQueueStore
 
     string FileOf(Guid request) => Path.Combine(folder, request.ToString("N") + ".bin");
 
-    internal bool Save(DeliveryQueueItem item)
+    internal bool Save(DeliveryQueueItem item) => Save(item, out _);
+
+    internal bool Save(DeliveryQueueItem item, out DeliveryQueueItem persisted)
     {
         Validate(item);
+        persisted = item;
         var path = FileOf(item.Request);
         if (File.Exists(path))
         {
-            try { return Read(path) with { At = item.At } == item; }
+            try { persisted = Read(path); return persisted with { At = item.At } == item; }
             catch (Exception e) when (Unavailable(e)) { return false; }
         }
-        var plain = JsonSerializer.SerializeToUtf8Bytes(item, ProtocolJson.Options);
+        var plain = JsonSerializer.SerializeToUtf8Bytes(item, PayloadJson);
         try
         {
             if (plain.Length > MaxItemBytes) { throw new InvalidDataException("Queued payload exceeds the message byte limit."); }
@@ -90,7 +96,7 @@ internal sealed class DeliveryQueueStore
         var plain = Protect(bytes, unprotect: true);
         try
         {
-            var item = JsonSerializer.Deserialize<DeliveryQueueItem>(plain, ProtocolJson.Options)
+            var item = JsonSerializer.Deserialize<DeliveryQueueItem>(plain, PayloadJson)
                 ?? throw new InvalidDataException("Invalid queued payload.");
             Validate(item);
             if (Path.GetFileName(path) != item.Request.ToString("N") + ".bin")
@@ -105,8 +111,14 @@ internal sealed class DeliveryQueueStore
     internal void Retire(DeliveryJournal journal, string target, Guid request, string from, string body, Action<string> log)
     {
         if (!journal.CanRetirePayload(target, request, from, body)) { return; }
-        try { Remove(request); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        try
+        {
+            if (!journal.MatchesPayload(Read(FileOf(request))))
+            { log("terminal queued payload binding unverified; retained"); return; }
+            Remove(request);
+        }
+        catch (FileNotFoundException) { }
+        catch (Exception e) when (Unavailable(e))
         { log($"terminal queued payload cleanup failed ({e.GetType().Name}); retained for retry at recovery"); }
     }
 
