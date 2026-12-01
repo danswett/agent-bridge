@@ -26,16 +26,29 @@ public sealed partial class FleetListTests
     public void Malformed_owner_pr_or_finished_fails_the_evidence_read(string evidence) =>
         Assert.Throws<InvalidDataException>(() => SessionEvidence.Read(Body(evidence)));
 
-    async Task<JsonElement> EvidenceRow(string evidence)
+    async Task<JsonElement> EvidenceRow(string evidence, bool online = true, bool withNames = true)
     {
         var session = JsonNode.Parse("""{"node":"fixture","state":"idle","since":"2026-11-07T12:00:00Z"}""")!.AsObject();
         foreach (var p in JsonNode.Parse(evidence)!.AsObject()) { session[p.Key] = p.Value?.DeepClone(); }
         roster.Machines = RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new
         {
-            machine = "fixture", online = true, record = new { sessions = new[] { session } },
+            machine = "fixture", online, record = new { sessions = new[] { session } },
         })]);
-        return JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body("""{"include":"content"}""")), Web)
+        return JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body(withNames ? """{"include":"content"}""" : "{}")), Web)
             .GetProperty("sessions")[0];
+    }
+
+    [Fact]
+    public async Task Fleet_list_returns_backlog_without_names_and_marks_an_offline_copy_stale()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        const string backlog = """{"backlog":{"depth":15,"oldestAgeSeconds":660,"distinctSenders":3,"pressure":"overloaded"}}""";
+        var row = await EvidenceRow(backlog, withNames: false);
+        Assert.Equal(new DeliveryBacklog(15, 660, 3, "overloaded"), DeliveryBacklog.Read(row));
+        Assert.False(row.TryGetProperty("name", out _));
+        row = await EvidenceRow(backlog, online: false);
+        Assert.True(row.GetProperty("stale").GetBoolean());
+        Assert.Equal(15, DeliveryBacklog.Read(row)?.Depth);
     }
 
     [Fact]
