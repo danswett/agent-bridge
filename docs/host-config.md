@@ -27,12 +27,18 @@ prepared/applied/failed/unconfirmed phases and protected before-state for undo.
 An unresolved intent, unverifiable file, partial write or mismatched journal/head
 refuses further changes; evidence is never silently truncated to make room.
 The pair detects corruption, missing sides and rollback of either side alone;
-it cannot detect restoration or deletion of the entire matching pair. An
-independent host-audit witness must therefore detect missing or rolled-back
-journal history before enabling any writes. Receiver integration also requires
-authenticated person commands, durable replay checks and actual-config
-revision/undo conflict checks. No receiver uses this seam yet, and no existing
-config-write or agent-session guard changes.
+it cannot alone detect restoration or deletion of the entire matching pair.
+The production constructor therefore requires a separate private, device-MACed
+`host-config-audit\witness.bin` ledger. Each snapshot is reserved there before its
+files change and recorded there afterward; preparation succeeds only after all
+three files are durable. Missing, stale, corrupt or unresolved witness evidence
+refuses further operations, and unwitnessed snapshots are never adopted.
+This catches loss or rollback of the complete snapshot pair, or of the witness
+alone; it does not prove against restoration or deletion of all matching profile
+evidence together. Receiver integration still requires authenticated person
+commands, durable request replay checks and actual-config revision/undo conflict
+checks. No receiver uses this seam yet, and no existing config-write or
+agent-session guard changes.
 
 ## Finding a live session
 
