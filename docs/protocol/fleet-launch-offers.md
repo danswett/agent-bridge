@@ -30,3 +30,6 @@ transport, persistent home or per-query relay fetch. Each connected host holds
 its own in-memory copy; leaving clears availability, and reconnect rebuilds it.
 Native readers require the local-registry work in
 [P0 lookup](https://github.com/danswett/agent-bridge/issues/4801).
+The typed machine view also suppresses offers whenever an offline, stale or
+expired-history copy clears `Online` or `HasRegistryRecord`; copied metadata
+cannot bypass those availability flags.
