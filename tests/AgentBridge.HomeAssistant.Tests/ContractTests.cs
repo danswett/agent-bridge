@@ -35,6 +35,20 @@ public class ContractTests
     }
 
     [Fact]
+    public void Backlog_telemetry_survives_session_transport_and_stays_absent_for_an_older_host()
+    {
+        var session = FakeSessions.Copilot(SessionId);
+        Assert.False(HaPayloads.StatusAttributes(session, "Fixture", Machine, DateTimeOffset.UtcNow).ContainsKey("backlog"));
+        var queued = new DeliveryBacklog(15, 660, 3, "overloaded");
+        var wire = JsonSerializer.SerializeToElement(session with { Backlog = queued }, ProtocolJson.Options);
+        var parsed = wire.Deserialize<Session>(ProtocolJson.Options)!;
+        var attrs = HaPayloads.StatusAttributes(parsed, "Fixture", Machine, DateTimeOffset.UtcNow);
+        Assert.Equal(queued, DeliveryBacklog.Read(JsonSerializer.SerializeToElement(attrs)));
+        attrs = HaPayloads.StatusAttributes(parsed with { Backlog = DeliveryBacklog.Empty }, "Fixture", Machine, DateTimeOffset.UtcNow);
+        Assert.Equal(DeliveryBacklog.Empty, DeliveryBacklog.Read(JsonSerializer.SerializeToElement(attrs)));
+    }
+
+    [Fact]
     public void Machine_slugs_are_derived_as_agent_ha_bridge_derives_them()
     {
         foreach (var c in Contract.At("slugs").AsArray())

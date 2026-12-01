@@ -116,13 +116,15 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public DateTimeOffset? LastEmit;
         public ITimer? Timer;
         public bool Dirty;
+        public bool ObservationOnly;
         // The revision of the commit that made ListForm what it is, and of the first commit not yet
         // emitted (null when none waits): what a resumed subscription and its watermark go by.
         public long Committed;
         public long? Pending;
         // What the last commit was made from: Commit made again from the same is the same.
         public Session? CommittedFull;
-        public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted) CommittedWith;
+        public DeliveryBacklog? Backlog;
+        public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted, DeliveryBacklog? Backlog) CommittedWith;
         // The turns whose prompt the host showed as an agent's (#489), newest last, as many as
         // history serves: the transcript does not mark them, and history shows them as live did.
         // Under the gate.
@@ -1204,6 +1206,30 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         finally { _pass.Release(); }
     }
 
+    public async Task SetDeliveryBacklogAsync(string id, DeliveryBacklog? backlog, CancellationToken cancellationToken = default)
+    {
+        backlog = backlog?.ForPublication();
+        await _pass.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Entry? entry;
+            DeliveryBacklog? previous;
+            lock (_gate)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!_entries.TryGetValue(id, out entry) || entry.Backlog == backlog) { return; }
+                previous = entry.Backlog; entry.Backlog = backlog;
+            }
+            try { Commit(entry, entry.Full, observationOnly: true); }
+            catch
+            {
+                lock (_gate) { entry.Backlog = previous; entry.CommittedFull = null; }
+                throw;
+            }
+        }
+        finally { _pass.Release(); }
+    }
+
     // A press armed a session's driver: shown at once, as the ending override is, and dated, since
     // it is something a client shows.
     void OnDriverChanged(string id) => _ = RecommitDriverAsync(id);
@@ -1334,7 +1360,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         catch (Exception) { return false; }
     }
 
-    void Commit(Entry entry, Session full)
+    void Commit(Entry entry, Session full, bool observationOnly = false)
     {
         entry.Full = full;
         DateTimeOffset? endingSince;
@@ -1393,7 +1419,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var phoneSignIn = full.Attention is { Kind: AttentionKind.SignInNeeded, SignIn: null } failing
             && _options.PhoneSignIn.Contains(failing.Agent ?? full.Agent) && PhoneSignInPinned();
         var attempted = _answerAttempted?.Invoke(full) == true;
-        var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted);
+        var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted, entry.Backlog);
         // The tracker hands back the very session it built last when nothing it reads changed.
         // Fitting and serialising it again (about 37 MB/min, #608) found the same JSON every time.
         // Never while a sign-in recovery overlay is held (#800): each step of it (Checking, then
@@ -1467,6 +1493,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var tier = NotificationClasses.Of(shown, crashed);
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         var guardForm = SessionBudget.Fit(shown);
+        shown = shown with { Backlog = entry.Backlog };
         if (attempted && shown.Question is { } question)
         {
             shown = shown with { Question = question with { AnswerAtMachine = true } };
@@ -1490,6 +1517,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             }
             else
             {
+                var only = observationOnly && entry.GetForm is { } prior
+                    && (getForm with { Backlog = null }) == (prior with { Backlog = null });
                 entry.GetForm = getForm;
                 entry.ListForm = listForm;
                 entry.Unbudgeted = shown;
@@ -1499,6 +1528,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 _revision++;
                 entry.Committed = _revision;
                 entry.Pending ??= _revision;
+                entry.ObservationOnly = (!entry.Dirty || entry.ObservationOnly) && only;
                 entry.Dirty = true;
                 ScheduleEmit(entry);
                 return;
@@ -1546,7 +1576,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var session = entry.ListForm;
         var mark = Watermark();
         foreach (var s in _subscribers) { s.Channel.Writer.TryWrite(new SessionEvent(Events.SessionUpsert, session, mark)); }
-        _changes.Writer.TryWrite(new SessionChange(SessionChangeKind.Upserted, session.Id, session, _revision));
+        _changes.Writer.TryWrite(new SessionChange(SessionChangeKind.Upserted, session.Id, session, _revision) { ObservationOnly = entry.ObservationOnly });
     }
 
     // keepRow: a replaced generation's state goes, but its row stays until its successor's commit (Pass).

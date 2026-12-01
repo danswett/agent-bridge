@@ -60,7 +60,13 @@ open a journal or read settings. Accepted pending/queued status includes
 These are observation thresholds only, never capacity refusals, authority changes
 or message shedding. Fleet registry and `fleet.list` carry these observations only
 with the current relay's `rosterBacklog` capability; no bodies or sender IDs leave
-the host. Offline copies stay marked stale. Details/telemetry and episode alarms remain owed.
+the host. Offline copies stay marked stale. Native session subscriptions and HA
+status telemetry carry the same aggregates on a two-second observation (published
+age rounds down to minutes, pressure uses exact age), without
+moving agent-progress timestamps or entering delivery/stop evidence. Empty clears
+the count; absent is unknown. Observation failures are isolated per session, marked
+unknown where the source accepts clearing, logged and retried separately, never
+stopping delivery or waking dispatch/resetting its backoff. Details/badge and episode alarms remain owed.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."

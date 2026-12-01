@@ -15,9 +15,20 @@ public sealed class DeliveryDispatchPumpTests
     {
         public long Revision { get; private set; }
         public event EventHandler<SessionChange>? Changed;
-        public void Change(string id = "t", bool removed = false) =>
-            Changed?.Invoke(this, new(removed ? SessionChangeKind.Removed : SessionChangeKind.Upserted, id, null, ++Revision));
-        public IReadOnlyList<Session> Snapshot() => [];
+        public void Change(string id = "t", bool removed = false, bool observationOnly = false) =>
+            Changed?.Invoke(this, new(removed ? SessionChangeKind.Removed : SessionChangeKind.Upserted, id, null, ++Revision) { ObservationOnly = observationOnly });
+        public readonly List<Session> Rows = [];
+        public readonly Dictionary<string, DeliveryBacklog> Backlogs = new();
+        public bool FailObservation;
+        public Action? Observing;
+        public IReadOnlyList<Session> Snapshot() => Rows.ToArray();
+        public Task SetDeliveryBacklogAsync(string id, DeliveryBacklog? backlog, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested(); Observing?.Invoke();
+            if (FailObservation && id == "t" && backlog is not null) { throw new IOException("fake observation failure"); }
+            if (backlog is null) { Backlogs.Remove(id); } else { Backlogs[id] = backlog; }
+            return Task.CompletedTask;
+        }
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
@@ -76,6 +87,94 @@ public sealed class DeliveryDispatchPumpTests
             return id;
         }
         public async ValueTask DisposeAsync() { await Pump.DisposeAsync(); Lane.Dispose(); }
+    }
+
+    [Fact]
+    public async Task Backlog_monitor_observes_busy_age_and_clear_without_typing_or_initializing_empty_lanes()
+    {
+        await using var f = new Fake { Idle = false };
+        f.Sessions.Rows.Add(new Session { Id = "t", Agent = AgentKind.Copilot, Status = SessionStatus.Working,
+            StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Activity = new() });
+        await using var monitor = new LaneBacklogMonitor(f.Lane, f.Sessions, f.Logs.Add);
+        await monitor.PollAsync();
+        Assert.Equal(DeliveryBacklog.Empty, f.Sessions.Backlogs["t"]);
+        Assert.Equal(0, f.Opens); Assert.Equal(0, f.SettingsReads);
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        f.Clock.Advance(TimeSpan.FromMinutes(11)); await f.Pump.WhenIdleAsync();
+        await monitor.PollAsync();
+        Assert.Equal(new DeliveryBacklog(1, 660, 1, "backingUp"), f.Sessions.Backlogs["t"]);
+        Assert.Empty(f.Sent);
+        f.Idle = true; f.Sessions.Change(); await f.Pump.WhenIdleAsync();
+        await monitor.PollAsync();
+        Assert.Equal(DeliveryBacklog.Empty, f.Sessions.Backlogs["t"]);
+        Assert.Single(f.Sent);
+        using var stop = new CancellationTokenSource(); stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => monitor.PollAsync(stop.Token));
+    }
+
+    [Fact]
+    public async Task Unopened_recovery_is_unknown_not_a_false_zero_and_observation_does_not_open_it()
+    {
+        await using var f = new Fake(recovery: true, flag: false);
+        f.Sessions.Rows.Add(new Session { Id = "t", Agent = AgentKind.Copilot, Status = SessionStatus.Working,
+            StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Activity = new() });
+        var reads = f.SettingsReads;
+        await using var monitor = new LaneBacklogMonitor(f.Lane, f.Sessions, f.Logs.Add);
+        await monitor.PollAsync();
+        Assert.Null(f.Lane.ObserveBacklog("t")); Assert.Empty(f.Sessions.Backlogs);
+        Assert.Equal(0, f.Opens); Assert.Equal(reads, f.SettingsReads);
+    }
+
+    [Fact]
+    public async Task Backlog_monitor_retries_only_observations_and_logs_one_failure_episode_without_stopping_delivery()
+    {
+        await using var f = new Fake();
+        f.Sessions.Rows.Add(new Session { Id = "t", Agent = AgentKind.Copilot, Status = SessionStatus.Working,
+            StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Activity = new() });
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Sessions.FailObservation = true;
+        await using var monitor = new LaneBacklogMonitor(f.Lane, f.Sessions, text =>
+        {
+            f.Logs.Add(text);
+            if (text.Contains("failed")) { failed.TrySetResult(); }
+            if (text.Contains("recovered")) { recovered.TrySetResult(); }
+        });
+        monitor.Start(); await failed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var again = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Sessions.Observing = () => again.TrySetResult();
+        f.Clock.Advance(TimeSpan.FromSeconds(2)); await again.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        f.Offer(); await f.Pump.WhenIdleAsync(); Assert.Single(f.Sent);
+        f.Sessions.FailObservation = false;
+        f.Clock.Advance(TimeSpan.FromSeconds(2)); await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Single(f.Logs, s => s.Contains("lane backlog observation failed"));
+        Assert.Equal(DeliveryBacklog.Empty, f.Sessions.Backlogs["t"]);
+    }
+
+    [Fact]
+    public async Task Backlog_only_changes_do_not_wake_dispatch_or_reset_its_backoff()
+    {
+        await using var f = new Fake { Idle = false };
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        var reads = f.Reads; var settings = f.SettingsReads;
+        f.Sessions.Change(observationOnly: true); await f.Pump.WhenIdleAsync();
+        Assert.Equal(reads, f.Reads); Assert.Equal(settings, f.SettingsReads);
+        f.Idle = true; f.Sessions.Change(); await f.Pump.WhenIdleAsync();
+        Assert.Single(f.Sent);
+    }
+
+    [Fact]
+    public async Task One_failed_observation_becomes_unknown_and_does_not_block_the_next_session()
+    {
+        await using var f = new Fake();
+        foreach (var id in new[] { "t", "u" })
+        { f.Sessions.Rows.Add(new Session { Id = id, Agent = AgentKind.Copilot, Status = SessionStatus.Working,
+            StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Activity = new() }); }
+        f.Sessions.Backlogs["t"] = new(1, 0, 1, "normal"); f.Sessions.FailObservation = true;
+        await using var monitor = new LaneBacklogMonitor(f.Lane, f.Sessions, f.Logs.Add);
+        await monitor.PollAsync();
+        Assert.False(f.Sessions.Backlogs.ContainsKey("t"));
+        Assert.Equal(DeliveryBacklog.Empty, f.Sessions.Backlogs["u"]);
     }
 
     [Fact]
