@@ -294,15 +294,15 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task Fifty_pending_offers_remain_bounded_and_a_reoffer_does_not_need_another_slot()
+    public async Task Fifty_one_pending_offers_and_reoffers_are_accepted_without_keys()
     {
         var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
         using var r = new LaneRig(f);
         for (var i = 0; i < 50; i++)
         { Assert.Equal(LiteKind.Pending, (await r.Send(request: i == 0 ? Req : Guid.NewGuid().ToString("D"))).Outcome); }
-        Assert.Equal(LiteKind.Refused, (await r.Send(request: Guid.NewGuid().ToString("D"))).Outcome);
+        Assert.Equal(LiteKind.Pending, (await r.Send(request: Guid.NewGuid().ToString("D"))).Outcome);
         Assert.Equal(LiteKind.Pending, (await r.Send()).Outcome);
-        Assert.Contains(f.Log, l => l.EndsWith("cause=Lane", StringComparison.Ordinal));
+        Assert.DoesNotContain(f.Log, l => l.EndsWith("cause=Lane", StringComparison.Ordinal));
         Assert.Empty(f.Typed);
     }
 

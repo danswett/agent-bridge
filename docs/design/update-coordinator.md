@@ -2,6 +2,12 @@
 
 Follow-up: https://github.com/danswett/agent-bridge/issues/2869.
 
+The [product-only two-machine upgrade/recovery matrix](../parity-checklist.md#product-only-two-machine-upgrade-and-recovery-acceptance-planned)
+extends the clean-machine beta release gate. It is future authorized work on clean
+disposable Azure VMs only, not evidence that these coordinator slices are deployed
+or activated. It neither replaces this stack's separate proof/activation rules
+nor supplies the engine's durable-state or safe-stop/drain/resume dependencies.
+
 ## Status and landing rule (read first)
 
 This is the design of the side-by-side update coordinator stack, carried from

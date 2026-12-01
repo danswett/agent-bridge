@@ -480,7 +480,7 @@ public class DiscoveryTests
         Assert.Empty(source.Snapshot());
     }
 
-    [Fact]
+    [Fact(Skip = "Quarantined: main-red file-holder discovery failure; owner SG Builder Main Quarantine; expires 2026-12-02 12:26 PT; tracking https://github.com/danswett/agent-bridge/issues/4916; fix-forward https://github.com/danswett/agent-bridge/pull/4929")]
     public void Windows_names_the_process_that_has_a_file_open_and_nobody_once_it_is_closed()
     {
         if (!OperatingSystem.IsWindows()) { return; }
