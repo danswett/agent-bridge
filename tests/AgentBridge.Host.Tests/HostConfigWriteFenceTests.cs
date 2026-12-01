@@ -12,6 +12,7 @@ public sealed class HostConfigWriteFenceTests : IDisposable
     [Theory]
     [InlineData("cli-set"), InlineData("cli-remove"), InlineData("app")]
     [InlineData("workspace-add"), InlineData("workspace-remove")]
+    [InlineData("fleet-workers")]
     public async Task Existing_writers_refuse_without_changing_config_when_another_writer_holds_the_file_lease(string writer)
     {
         var work = Directory.CreateDirectory(Path.Combine(folder, "work")).FullName;
@@ -41,6 +42,11 @@ public sealed class HostConfigWriteFenceTests : IDisposable
                     case "workspace-add":
                         Assert.Equal(WorkspaceApproval.Unwritable, WorkspaceApproval.Add(folder, added, "new", false, _ => false).Code);
                         break;
+                    case "fleet-workers":
+                        var data = JsonSerializer.SerializeToElement(new { workspace = work, fleetWorkers = true });
+                        var refusal = Assert.Throws<InvalidOperationException>(() => FleetWorkerSettings.Handle(folder, data, _ => { }));
+                        Assert.Contains("could not be read or saved", refusal.Message);
+                        break;
                     default:
                         Assert.Equal(WorkspaceApproval.Unwritable, WorkspaceApproval.Remove(folder, work, baseline).Code);
                         break;
@@ -58,6 +64,8 @@ public sealed class HostConfigWriteFenceTests : IDisposable
         HostConfigFile.Patch(folder, null, "fixture");
         var work = Directory.CreateDirectory(Path.Combine(folder, "work")).FullName;
         Assert.Equal(WorkspaceApproval.Added, WorkspaceApproval.Add(folder, work, "work", false, _ => false).Code);
+        var fleet = FleetWorkerSettings.Handle(folder, JsonSerializer.SerializeToElement(new { workspace = work, fleetWorkers = true }), _ => { });
+        Assert.True(JsonSerializer.SerializeToElement(fleet).GetProperty("value").GetBoolean());
         Assert.Equal(0, ConfigCommands.Run(["workspace", "remove", "work"], folder, TextWriter.Null, TextWriter.Null));
         var root = JsonNode.Parse(File.ReadAllText(PathName))!;
         Assert.Equal("fixture", root["name"]!.GetValue<string>());

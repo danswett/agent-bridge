@@ -28,6 +28,7 @@ internal static class FleetWorkerSettings
         var path = Path.Combine(folder, HostSettings.FileName);
         try
         {
+            using var held = HostConfigFile.Lock(folder);
             var text = File.ReadAllText(path);
             var (settings, problem) = HostSettings.Parse(text, path);
             if (problem is not null || settings.LaunchProblems.Count != 0)
