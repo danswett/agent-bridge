@@ -3,26 +3,30 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $workflow = Get-Content -Raw (Join-Path $root '.github' 'workflows' 'ci.yml')
 function Require([bool]$ok, [string]$message) { if (-not $ok) { throw $message } }
-$step = [regex]::Match($workflow, '(?ms)^      - name: dotnet test, with coverage and per-test times\r?\n.*?^        run: \|\r?\n(.*?)^        timeout-minutes:')
-Require $step.Success 'The product coverage test step must exist.'
+$worker = Get-Content -Raw (Join-Path $PSScriptRoot 'product-test-shards.ps1')
+$step = [regex]::Match($worker, '(?m)^\s*(\$command = Add-DotnetCrashBlame .+)$')
+Require ($step.Success -and $workflow.Contains('./quality/product-test-shards.ps1 -Target')) 'The workflow must use the product shard executor.'
+. (Join-Path $PSScriptRoot 'dotnet-test-command.ps1')
 $target = $env:DOTNET_TARGET
 $filter = $env:TEST_FILTER
-function dotnet { $script:collected = @($args) }
 Push-Location $root
 try {
     $env:DOTNET_TARGET = 'selected.slnf'
     $env:TEST_FILTER = 'Category!=Process&Category!=Network'
-    & ([scriptblock]::Create(($step.Groups[1].Value -replace '(?m)^          ', '')))
-    $command = $script:collected[-1]
+    $job = @{ Target = $env:DOTNET_TARGET; Filter = $env:TEST_FILTER; Results = 'TestResults' }
+    $argument = " --filter `"$env:TEST_FILTER`""
+    . ([scriptblock]::Create($step.Groups[1].Value))
     Require ($command -match '(?:^|\s)--blame-crash(?:\s|$)') 'Product crashes must record the active test with --blame-crash.'
     Require ($command -match '--blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none') 'The existing hang watchdog must stay unchanged, with hang dumps off.'
     Require ($command.Contains('--filter "Category!=Process&Category!=Network"')) 'Crash diagnostics must preserve the test filter.'
-    Require ($command.Contains('dotnet test selected.slnf -c Release --no-build')) 'Crash diagnostics must preserve the selected target and build mode.'
+    Require ($command.Contains('dotnet test "selected.slnf" -c Release --no-build')) 'Crash diagnostics must preserve the selected target and build mode.'
     $env:DOTNET_TARGET = 'AgentBridge.slnx'
     $env:TEST_FILTER = ''
-    & ([scriptblock]::Create(($step.Groups[1].Value -replace '(?m)^          ', '')))
-    Require ($script:collected[-1] -match '^dotnet test AgentBridge.slnx .* --blame-crash$') 'The unfiltered whole solution must also record crashes.'
-    Require (-not $script:collected[-1].Contains('--filter')) 'Whole-solution runs must not gain a test filter.'
+    $job.Target = $env:DOTNET_TARGET
+    $argument = ''
+    . ([scriptblock]::Create($step.Groups[1].Value))
+    Require ($command -match '^dotnet test "AgentBridge.slnx" .* --blame-crash$') 'The unfiltered whole solution must also record crashes.'
+    Require (-not $command.Contains('--filter')) 'Whole-solution runs must not gain a test filter.'
     $hang = [regex]::Match($workflow, '(?ms)^      - name: Keep public hang outcomes, never raw sequences or dumps\r?\n.*?(?=^      - name:)')
     Require $hang.Success 'The public hang diagnostics upload must exist.'
     Require ($hang.Value.Contains("failure() && steps.public-results.outcome == 'success'")) 'Public hang diagnostics require successfully rebuilt results.'

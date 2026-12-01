@@ -5,6 +5,13 @@
 Thank you for trying Slipgates early. This page is the whole guide: what it is, how to install
 it, what is rough, what we collect, and how to reach us.
 
+**Invitations remain on hold.** The setup steps below describe existing Windows capabilities
+on [main at 30cfbfd64](https://github.com/danswett/agent-bridge/commit/30cfbfd64c9fdd0673c7ba78ba43a04fffc6237c),
+not a cleared invitation build or a completed first-run wizard. Use them only for an explicitly
+approved test. Final invitation instructions await setup and release clearance; the real-report
+and optional-diagnostics holds below are unchanged. No fleet checkout or Home Assistant setup is
+part of this tester path.
+
 ## What Slipgates is
 
 Slipgates lets you keep an eye on your AI coding sessions (Copilot CLI, Claude Code) from your
@@ -25,14 +32,69 @@ are.
    Not sure? Open Settings > System > About and look at "System type". "x64-based processor"
    means the first file; "ARM-based processor" means the second. Older releases may still have
    installer filenames beginning `AgentBridgeApp`; download links use each release's actual files.
-3. Run it. Windows shows a blue box, **Windows protected your PC**. This is expected: the beta
-   installer is not signed yet, and Windows warns about any installer it does not recognize.
-   Click **More info**, then **Run anyway**.
-4. Slipgates opens. In **Settings**, the **Agents on this machine** section shows whether your
-   coding tools are ready and offers **Set up** or **Repair** for the hooks. Slipgates doesn't
-   install your coding CLI, sign you in to it or trust your project folder; do those yourself
-   first. If **Set up** can't make an agent ready, tell us which step it stopped at. The app
-   keeps itself up to date and offers **Restart to update** when there is a newer version.
+3. For an approved test, run the agreed installer. Signing is implemented but documented as off
+   on this main snapshot: unsigned releases are legacy builds, not invitation-ready builds.
+   Signing and clean-install acceptance must be resolved before invitations. Windows may show
+   **Windows protected your PC**, even for a newly signed publisher. If Windows or your
+   organization blocks installation, or you cannot verify the download, stop and ask for help;
+   do not weaken Windows or organizational security settings.
+4. Slipgates opens. Go to **Settings > Get started / Agents on this machine** and follow the
+   steps below. If a control is missing or the app asks for an update/restart, report your app
+   version and the first blocked step rather than assuming this main snapshot is installed.
+
+The app downloads updates by default and offers **Restart to update**. Choose a safe time,
+read the interruption warning, then check the version and that the host is back online.
+
+## Set up and check your coding CLI
+
+These are your actions at the PC, not commands for an agent to execute.
+
+1. Choose **Check agents again**. Use an existing supported CLI, or choose **Install CLI** for
+   a missing Copilot CLI, Claude Code or Codex. Confirm only the installation you want.
+   Slipgates uses Windows Package Manager (`winget`) and its community packages; required
+   runtimes may ask for Windows administrator approval. Existing CLIs are not silently upgraded,
+   and Slipgates does not install a missing package manager. Follow the row's error guidance for
+   missing App Installer or a custom executable/home. Agency installation is organization-managed.
+2. Where offered, choose **Sign in / Switch account** and confirm **Open sign-in**. Slipgates
+   opens that CLI's own terminal/browser flow; complete or cancel it yourself. Opening or closing
+   the window does not prove authentication or provider entitlement. Agency sign-in is
+   organization-managed, and the Slipgates GitHub sign-in for your phone is separate.
+3. Choose **Set up** or **Repair** for the agent's hooks when offered, and confirm the owned
+   changes. Restart the host when requested, then open a **new** agent session: existing sessions
+   keep their old hooks. Resolve hook trust yourself, including Codex's hook-trust prompt.
+   Unreadable/foreign hooks, custom homes or a read-only legacy installation may block setup;
+   do not overwrite unrelated configuration or bypass the refusal.
+4. Approve a folder for bridge launches separately from CLI folder trust and permission mode.
+   This snapshot still requires a terminal command, not an in-app folder picker. In a terminal
+   you opened yourself, replace the example with your intended project folder:
+
+   ```powershell
+   & "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" workspace add 'C:\path\to\project' --label Project
+   ```
+
+   Restart the host from Settings as requested. Folder approval does not grant CLI folder/hook
+   trust or bypass permissions. Answer those prompts yourself; remote folder-trust answering is
+   off by default and needs a separate person/device opt-in.
+5. In Settings' verification section, choose **Load launch choices**, select **Agent to test**
+   and an **Approved workspace** (and Agency profile if applicable), then **Run new test session...**.
+   Read the confirmation before choosing **Open test session**: this is a real provider request
+   and may consume paid usage. The prompt asks for a unique reply without tools, file access or
+   delegation; normal permission and trust prompts remain yours to answer in its window.
+6. Choose **Recheck test status** and read all the evidence: a new launch bound to its session
+   and process, the main agent's unique provider reply, and a fresh hook from that same session
+   and process. Installation, a sign-in window, a hook registration or a generic **Ready** row
+   alone is not this verification. A pass covers **only that agent and workspace**, not every
+   installed agent or your phone/relay. Repeat deliberately for each agent you intend to use.
+
+Evidence belongs to the current host run, expires after ten minutes, and becomes stale if the
+verified process is no longer current or discovery/host availability changes. Failed, blocked,
+cancelled or stale checks are not success. **Stop observing** stops the check, not the launch or
+session; inspect its window and close it yourself if no longer needed. If a request's reply is
+lost, recheck status before opening another test session.
+
+The current **Get started** checklist can settle after evidence from any connected agent; it is
+not an all-selected-features Finish gate. The resumable guided setup and complete selected-feature
+acceptance remain follow-on work, not capabilities promised by this guide.
 
 ## Connect your phone
 
@@ -41,7 +103,13 @@ are.
 2. On your phone, open <https://app.slipgates.com/> and choose
    **Sign in with GitHub**. Open the GitHub link it shows, enter the code, and use the same
    GitHub account as your PC.
-3. Return to the phone app. Your PC's sessions appear there.
+3. Return to the phone app and check that a PC session appears. Answer a harmless question once,
+   then check the original session at the PC to confirm it received your answer. If delivery is
+   uncertain, inspect that original session rather than sending the answer again.
+4. If you choose notifications, install the phone web app and allow the device/browser permissions
+   it requests. Check a harmless notification and approval away from home; local verification
+   does not establish that path. If phone setup is deferred, call the result **local-only**, not
+   remote-ready.
 
 Installed the app earlier from `danswett.github.io/agent-bridge/app/`? Open the new address,
 install it again and sign in again: the old copy's sign-in and settings do not move across.
@@ -49,7 +117,8 @@ What you lose and what to do is in [the address move notes](app-domain.md#if-you
 
 ## Known issues
 
-- The installer is unsigned, so Windows warns as described above (#734).
+- Signing is documented as off; unsigned builds are not invitation-ready. Signing alone does
+  not establish SmartScreen reputation.
 - On Windows on Arm, use the Arm installer. The Intel/AMD one runs there but we haven't tested it.
 - See the list of open bugs for the rest: <https://github.com/danswett/agent-bridge/issues>.
 
@@ -320,7 +389,8 @@ and privacy requests" above. Send only the
 minimum needed. Remove names, paths, prompts, code, tokens and sign-in codes, and review any
 screenshot or log before sending it. Do not post support content or personal information in public
 GitHub issues. If something fails, tell us the first step that failed. If it all worked, tell us
-that too: a PC session showing on your phone is the end of the guide.
+that too: confirm the harmless answer reached the original PC session, not only that its card
+appeared on your phone.
 
 The app has a report preview before you choose Send. The redactor removes values from recognized
 password, token and similar named fields; it does not catch secrets without a recognized name, so

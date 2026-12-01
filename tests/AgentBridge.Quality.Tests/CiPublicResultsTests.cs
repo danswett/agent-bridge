@@ -36,6 +36,7 @@ public sealed class CiPublicResultsTests
             {
                 var options = (YamlMappingNode)upload.Children[new YamlScalarNode("with")];
                 Assert.Contains($"steps.{stage}.outcome == 'success'", Field(upload, "if"), StringComparison.Ordinal);
+                if (job == "product") Assert.EndsWith("-${{ matrix.os }}-${{ matrix.shard }}", Field(options, "name"), StringComparison.Ordinal);
                 if (job != "product") Assert.Contains("runner.environment == 'github-hosted'", Field(upload, "if"), StringComparison.Ordinal);
                 Assert.Contains(Field(options, "path"), new[] { "${{ runner.temp }}/" + directory + "/", "${{ runner.temp }}/" + directory + "/trx/" });
             }
