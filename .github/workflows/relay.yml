@@ -1,9 +1,9 @@
 name: Relay deploy
 
 # Builds the relay image once per commit, rolls it onto staging, smoke-tests it there, and
-# only then offers it to production, which waits for a person to approve (the production
-# environment's required reviewer). Rollback is a workflow_dispatch with the digest of an image
-# production ran before (infra/rollback-target.sh).
+# then automatically deploys it to production. Failed production smoke restores the validated
+# digest it replaced, smoke-tests the restored version, and leaves the run failed.
+# Manual rollback remains a workflow_dispatch to a digest production ran before (infra/rollback-target.sh).
 # No long-lived Azure secret is stored anywhere: every job that touches Azure signs in with GitHub
 # OIDC, and each environment has its own principal with rights over its own app only.
 # Infra itself (infra/) is applied by a person with infra/deploy.ps1; see docs/relay-deploy.md.
@@ -252,7 +252,7 @@ jobs:
     needs: [build, staging]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    # Waits for approval: the environment's required reviewer, and main only.
+    # Main only; no required reviewer (owner decision Dec 1, 2026, 10:51 PT).
     environment:
       name: production
       url: ${{ steps.roll.outputs.url }}
@@ -274,11 +274,20 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Validate the recovery target before changing production
+        id: previous
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt
+          image=$(az containerapp show -g "$RESOURCE_GROUP" -n "$PRODUCTION_APP" \
+            --query "properties.template.containers[0].image" -o tsv)
+          digest="${image#"$REGISTRY.azurecr.io/$IMAGE@"}"
+          ./infra/rollback-target.sh "$digest"
       - id: roll
         env:
           IMAGE_REF: ${{ needs.build.outputs.image }}
         run: ./infra/roll-production.sh "$IMAGE_REF" "$GITHUB_SHA"
       - name: Smoke test, without a token (nothing on production is signed by CI)
+        id: smoke
         env:
           RELAY_URL: ${{ steps.roll.outputs.url }}
         run: |
@@ -287,10 +296,35 @@ jobs:
       # The same app answers on the new name (#540). Set the variable RELAY_SLIPGATES_LIVE to
       # true once infra/deploy.ps1 has bound it; before that this step would fail the promotion.
       - name: Smoke test on relay.slipgates.com
+        id: smoke-domain
         if: vars.RELAY_SLIPGATES_LIVE == 'true'
         run: |
           dotnet run --project tools/AgentBridge.RelaySmoke -c Release -- \
             --relay https://relay.slipgates.com --origin "$PWA_ORIGIN" --expect-version "$GITHUB_SHA" --expect-push --wait 60
+      - name: Restore the replaced production digest after failed smoke
+        id: recover
+        if: failure() && steps.roll.outcome == 'success' && (steps.smoke.outcome == 'failure' || steps.smoke-domain.outcome == 'failure')
+        env:
+          IMAGE_REF: ${{ steps.previous.outputs.image }}
+          VERSION: ${{ steps.previous.outputs.version }}
+        run: |
+          echo "::error::Production smoke failed; restoring $IMAGE_REF ($VERSION). This run remains failed."
+          echo "### FAILED production smoke; automatic rollback to \`$IMAGE_REF\` ($VERSION)" >> "$GITHUB_STEP_SUMMARY"
+          if ! ./infra/roll-production.sh "$IMAGE_REF" "$VERSION"; then
+            echo "::error::Automatic production rollback FAILED; SRE intervention required."
+            echo "Automatic rollback FAILED; SRE intervention required." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "Restored the replaced digest; recovery smoke follows. This run remains failed." >> "$GITHUB_STEP_SUMMARY"
+      - name: Smoke test the restored production version
+        id: verify-recovery
+        if: failure() && steps.recover.outcome == 'success'
+        env:
+          VERSION: ${{ steps.previous.outputs.version }}
+          RELAY_URL: ${{ steps.recover.outputs.url }}
+        run: |
+          dotnet run --project tools/AgentBridge.RelaySmoke -c Release -- \
+            --relay "$RELAY_URL" --origin "$PWA_ORIGIN" --expect-version "$VERSION" --expect-push --wait 180
 
   rollback:
     if: vars.RELAY_DEPLOY == 'true' && inputs.rollback_to != ''
