@@ -1,5 +1,6 @@
 using System.Net.WebSockets;
 using System.Text.Json;
+using System.Threading.Channels;
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
 
@@ -77,13 +78,30 @@ public sealed class FleetPublication
         ct.ThrowIfCancellationRequested();
         if (disconnected.IsCompleted) { await disconnected; return; }
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var subscription = source.Subscribe();
+        var wake = Channel.CreateBounded<long>(new BoundedChannelOptions(1)
+        {
+            SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.DropWrite,
+        });
+        var observing = ObserveAsync(stop.Token);
+        // The initial snapshot covers bootstrap events already drained by the observer.
+        wake.Reader.TryRead(out _);
         var loop = LoopAsync(stop.Token);
-        try { await await Task.WhenAny(loop, disconnected).WaitAsync(ct); }
+        try { await await Task.WhenAny(loop, observing, disconnected).WaitAsync(ct); }
         finally
         {
             await stop.CancelAsync();
-            try { await loop; }
+            try { await Task.WhenAll(loop, observing); }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        }
+
+        async Task ObserveAsync(CancellationToken token)
+        {
+            await foreach (var _ in subscription.Events.ReadAllAsync(token))
+            {
+                token.ThrowIfCancellationRequested();
+                wake.Writer.TryWrite(clock.GetTimestamp());
+            }
         }
 
         async Task LoopAsync(CancellationToken token)
@@ -92,8 +110,39 @@ public sealed class FleetPublication
             while (true)
             {
                 if (await PollAsync(put, force, token, relaySupportsSessionId, relaySupportsEvidence)) { force = false; }
-                await Task.Delay(TimeSpan.FromSeconds(2), clock, token);
+                var backoff = failedAt is { } at ? retry - clock.GetElapsedTime(at) : TimeSpan.Zero;
+                if (backoff > TimeSpan.Zero)
+                {
+                    await Task.Delay(backoff, clock, token);
+                    continue;
+                }
+                var heartbeat = publisher.UntilHeartbeat;
+                // An overdue heartbeat blocked by discovery must not spin; clear events still wake it.
+                if (heartbeat <= TimeSpan.Zero && share && source.Held is not null) { heartbeat = TimeSpan.FromSeconds(20); }
+                await WaitAsync(heartbeat > TimeSpan.Zero ? heartbeat : TimeSpan.Zero, token);
+                if (wake.Reader.TryPeek(out var changedAt))
+                {
+                    // Keep the first wake until this fixed window ends, even under continuous changes.
+                    var coalescing = TimeSpan.FromMilliseconds(75) - clock.GetElapsedTime(changedAt);
+                    if (coalescing > TimeSpan.Zero) { await Task.Delay(coalescing, clock, token); }
+                    wake.Reader.TryRead(out _);
+                }
             }
+        }
+
+        async Task WaitAsync(TimeSpan delay, CancellationToken token)
+        {
+            using var waiting = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var change = wake.Reader.WaitToReadAsync(waiting.Token).AsTask();
+            var timer = Task.Delay(delay, clock, waiting.Token);
+            try { await Task.WhenAny(change, timer); }
+            finally
+            {
+                await waiting.CancelAsync();
+                try { await Task.WhenAll(change, timer); }
+                catch (OperationCanceledException) when (waiting.IsCancellationRequested) { }
+            }
+            token.ThrowIfCancellationRequested();
         }
     }
 }

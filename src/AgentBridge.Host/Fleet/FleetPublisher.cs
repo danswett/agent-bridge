@@ -18,10 +18,10 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
     long sequence;
     long? lastSent;
     string? lastContent;
-    HashSet<string> lastSessionIds = new(StringComparer.Ordinal);
     public int SkippedInvalidIds { get; private set; }
+    internal TimeSpan UntilHeartbeat => lastSent is { } at ? TimeSpan.FromSeconds(20) - clock.GetElapsedTime(at) : TimeSpan.FromSeconds(20);
 
-    // Called at least every two seconds; force the first snapshot on each new connection.
+    // The connection owner coalesces source events; force the first snapshot on each new connection.
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false)
@@ -37,9 +37,6 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                 entry.Node["agent_bridge_".Length..] is { Length: 16 } id
                 && id.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))).ToArray();
             SkippedInvalidIds = snapshot.Count - usable.Length;
-            // Ended rows must disappear even when ordinary changes are still being coalesced.
-            var removed = !lastSessionIds.IsSubsetOf(usable.Select(e => e.Node["agent_bridge_".Length..]));
-            if (!force && !removed && elapsed < TimeSpan.FromSeconds(2)) { return false; }
             var ordered = usable.OrderByDescending(e => e.Session.StatusSince).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             (string Id, object Item) Project((Session Session, string Node) entry, string? observedAt)
@@ -84,10 +81,10 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                 total = usable.Length;
             }
             var started = clock.GetTimestamp();
+            ct.ThrowIfCancellationRequested();
             await put(record, ct);
             lastSent = started;
             lastContent = content;
-            lastSessionIds = published.Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
             return true;
         }
         finally { publishing.Release(); }

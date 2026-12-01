@@ -273,11 +273,17 @@ The relay's `registry-subscribe` and `registry-changed` (slice 2b) exist. `Fleet
 applies the 60 s `at` rule, `registry-changed` frames and `removed` purges the same way; it is not yet
 wired to `fleet.list`. Signature checks are still to come (#1776).
 
-* A host sends a new snapshot when any listed field changes, debounced to at most one per 2 s
-  (a session that ends is sent at once, never held for the debounce),
-  plus a heartbeat every 20 s even if nothing changed. A heartbeat is a new snapshot: `seq` rises
-  and `at` is the current time. The relay pushes each accepted change at once. Expected lag:
-  under 3 s, with a hard target of 5 s.
+* Each authenticated connection subscribes before its first snapshot and forces that publication,
+  subject to retained failed-put backoff. Source-observed changes, removals and discovery clear
+  wake one serialized publisher through a bounded signal with a fixed 75 ms coalescing window;
+  later changes never extend that window. The observer drains independently of put I/O, and
+  changes during a put cause a newest-view recheck. Both discovery-held checks remain in place.
+  Unchanged content gets a heartbeat every 20 s, with a new `seq` and current `at`; failed puts
+  retain exponential backoff across reconnects and retry at its deadline even without source events.
+  Timing starts at a source-observed change, not filesystem discovery; deterministic publication
+  timing does not prove live network end-to-end sub-second deltas. The relay pushes accepted changes
+  at once. Publisher state is host-process memory, observers are connection-owned and disposed on
+  disconnect/cancellation, and a node leaving retains the existing peer liveness/offline semantics.
 * The relay marks a machine's held session record offline when its host socket closes, and sets `online: false`
   after at most 60 s without a heartbeat for half-open sockets. The row then shows offline within
   1 minute.
