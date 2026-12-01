@@ -53,7 +53,7 @@ function dotnet {
         }
         @"
 <TestRun><Results><UnitTestResult testId="one" testName="Example.Tests.Cases.Works" outcome="Passed" /></Results>
-<TestDefinitions><UnitTest id="one" storage="$assembly.dll"><TestMethod className="Example.Tests.Cases" name="Works" /></UnitTest></TestDefinitions>
+<TestDefinitions><UnitTest id="one" storage="$($assembly.ToLowerInvariant()).dll"><TestMethod className="Example.Tests.Cases" name="Works" /></UnitTest></TestDefinitions>
 <ResultSummary outcome="Completed"><Counters total="1" executed="1" passed="1" failed="0" error="0" aborted="0" timeout="0" /></ResultSummary></TestRun>
 "@ | Set-Content -LiteralPath (Join-Path $directory 'tests.trx')
     }

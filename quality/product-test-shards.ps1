@@ -30,7 +30,8 @@ if ($JobFile) {
         $code = $LASTEXITCODE
     }
     $rows = @(Read-ProductTrx $job.Results -AllowEmpty)
-    if (-not $rows.Count -or @($rows | Where-Object { -not $_.Empty -and $_.Assembly -cne $job.Assembly }).Count) {
+    # VSTest lowercases TRX storage paths, including on Linux.
+    if (-not $rows.Count -or @($rows | Where-Object { -not $_.Empty -and -not [string]::Equals($_.Assembly, $job.Assembly, [StringComparison]::OrdinalIgnoreCase) }).Count) {
         throw "Missing or unexpected TRX evidence for $($job.Assembly)."
     }
     exit $code
