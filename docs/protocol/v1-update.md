@@ -395,24 +395,24 @@ from the app's report:
   person's confirmation names the sessions it covers, not only how many (security review, Low).
 
 **Covered by the confirmation**, the one comparison the host makes at the press and again when
-it acts: every busy session now that is in `accept.sessions` has the same state there (a
-session accepted as `working` that now has a question or approval waiting is not covered: the
-person wasn't warned of it); the busy sessions now that aren't in `accept.sessions` are, by
-kind, no more than the confirmation left out: those with an approval waiting no more than
-`accept.moreApprovals` (so a left-out question that becomes an approval is not covered), all
-of them no more than `accept.moreApprovals` plus `accept.moreOther`, those working no more than
-`accept.working` minus the listed `working`, and those with a question or approval no more
-than `accept.waiting` minus the listed `question` and `approval`; `working` and `waiting` are
-each no more than accepted; and the host is unsure only if `accept.unknown` was set. An
+it acts: a person's **Update anyway** covers running turns regardless of churn, including
+new sessions and higher working counts. Restarting the bridge does not end the agents.
+A session now waiting on a question or approval that is in `accept.sessions` must still have
+the same state there: a session accepted as `working` that gains a prompt is not covered.
+Unlisted waiting sessions are, by kind, no more than the confirmation left out: approvals
+no more than `accept.moreApprovals` (so a left-out question becoming an approval is not
+covered), all waiting sessions no more than `accept.moreApprovals` plus `accept.moreOther`,
+and no more than `accept.waiting` minus the listed `question` and `approval`.
+The total `waiting` count is no more than accepted, and the host is unsure only if
+`accept.unknown` was set. Running turns never consume these waiting allowances. An
 `accept` whose numbers don't match its list is refused `bad-args`: either left-out number above
 0 with fewer than 32 `sessions`; `moreApprovals` above 0 unless all 32 listed are approvals
 (approvals come first); or the listed sessions plus `moreApprovals` plus `moreOther` not equal
 to `working` plus `waiting`. So a client can't skip the list on a machine with 32 or fewer
-busy, where both are absent and every one must be listed. Past 32 the confirmation covers the
-left-out sessions by number and kind only, and an unchanged machine is covered on the first
-confirmation; one whose busy set grew, where a listed session's state changed, or where a
-left-out session gained a question or approval beyond what was left out, is not (the busy set
-changed), and gets the usual answer:
+busy, where both are absent and every waiting session must have been listed. Past 32 the
+confirmation covers left-out waiting sessions by number and kind only. A new unconfirmed
+question or approval, a changed listed prompt state, or a left-out prompt beyond those
+allowances gets the usual answer:
 `confirm` at the press, back to `waiting` when the host acts. A press with no `accept` is
 covered only while the machine is quiet and its sessions are known.
 

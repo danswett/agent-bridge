@@ -54,13 +54,10 @@ public sealed class UpdateBusyView
 
     public enum Cover { Covered, Unknown, Question, Turn }
 
-    // Whether what is busy now is covered by what the person confirmed (accept): every busy session
-    // now that the confirmation listed has the same state there; the ones it didn't list are, by
-    // kind, no more than it left out (approvals no more than moreApprovals, all of them no more than
-    // moreApprovals plus moreOther, turns no more than working less the listed turns, questions and
-    // approvals no more than waiting less the listed ones); working and waiting are each no more than
-    // accepted; and the host is unsure only if the confirmation said so. With no accept, only a quiet
-    // machine is covered. Otherwise why not, as the waiting code it becomes.
+    // A person's confirmation covers running turns despite churn: restarting the bridge does not
+    // end the agents. Pending questions and approvals still need their confirmed state, or the
+    // confirmation's left-out allowance by kind; unknown still needs explicit acceptance.
+    // Without a confirmation, only a quiet machine is covered.
     public Cover CoveredBy(UpdateBusy? accept)
     {
         if (Quiet) { return Cover.Covered; }
@@ -69,12 +66,11 @@ public sealed class UpdateBusyView
         var listed = (accept.Sessions ?? []).ToDictionary(s => s.Id, s => s.State, StringComparer.Ordinal);
         var unlisted = new List<UpdateBusySession>();
         var question = false;
-        var turn = false;
-        foreach (var s in All)
+        foreach (var s in All.Where(s => s.State != UpdateBusyState.Working))
         {
             if (!listed.TryGetValue(s.Id, out var was)) { unlisted.Add(s); continue; }
             if (was == s.State) { continue; }
-            if (s.State == UpdateBusyState.Working) { turn = true; } else { question = true; }
+            question = true;
         }
         var listedWorking = listed.Values.Count(v => v == UpdateBusyState.Working);
         var listedWaiting = listed.Count - listedWorking;
@@ -82,15 +78,10 @@ public sealed class UpdateBusyView
         long moreApprovals = accept.MoreApprovals ?? 0;
         long moreOther = accept.MoreOther ?? 0;
         var unlistedApprovals = unlisted.Count(s => s.State == UpdateBusyState.Approval);
-        var unlistedWorking = unlisted.Count(s => s.State == UpdateBusyState.Working);
-        var unlistedWaiting = unlisted.Count - unlistedWorking;
+        var unlistedWaiting = unlisted.Count;
         if (unlistedApprovals > moreApprovals || unlistedWaiting > (long)accept.Waiting - listedWaiting || Waiting > accept.Waiting) { question = true; }
-        if (unlistedWorking > (long)accept.Working - listedWorking || Working > accept.Working) { turn = true; }
-        if (unlisted.Count > moreApprovals + moreOther)
-        {
-            if (unlistedWaiting > 0) { question = true; } else { turn = true; }
-        }
-        return question ? Cover.Question : turn ? Cover.Turn : Cover.Covered;
+        if (unlistedWaiting > moreApprovals + moreOther) { question = true; }
+        return question ? Cover.Question : Cover.Covered;
     }
 
     public static string WaitingCode(Cover c) => c switch
