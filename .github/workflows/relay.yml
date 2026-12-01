@@ -278,7 +278,13 @@ jobs:
         id: previous
         run: |
           az config set extension.use_dynamic_install=yes_without_prompt
-          image=$(az containerapp show -g "$RESOURCE_GROUP" -n "$PRODUCTION_APP" \
+          revision=$(az containerapp show -g "$RESOURCE_GROUP" -n "$PRODUCTION_APP" \
+            --query properties.latestReadyRevisionName -o tsv)
+          if [ -z "$revision" ]; then
+            echo "::error::Production has no ready revision; refusing rollout without a recovery target."
+            exit 1
+          fi
+          image=$(az containerapp revision show -g "$RESOURCE_GROUP" -n "$PRODUCTION_APP" --revision "$revision" \
             --query "properties.template.containers[0].image" -o tsv)
           digest="${image#"$REGISTRY.azurecr.io/$IMAGE@"}"
           ./infra/rollback-target.sh "$digest"
@@ -325,6 +331,14 @@ jobs:
         run: |
           dotnet run --project tools/AgentBridge.RelaySmoke -c Release -- \
             --relay "$RELAY_URL" --origin "$PWA_ORIGIN" --expect-version "$VERSION" --expect-push --wait 180
+      - name: Smoke test the restored version on relay.slipgates.com
+        id: verify-recovery-domain
+        if: failure() && steps.recover.outcome == 'success' && vars.RELAY_SLIPGATES_LIVE == 'true'
+        env:
+          VERSION: ${{ steps.previous.outputs.version }}
+        run: |
+          dotnet run --project tools/AgentBridge.RelaySmoke -c Release -- \
+            --relay https://relay.slipgates.com --origin "$PWA_ORIGIN" --expect-version "$VERSION" --expect-push --wait 60
 
   rollback:
     if: vars.RELAY_DEPLOY == 'true' && inputs.rollback_to != ''

@@ -72,6 +72,41 @@ public sealed class RelayDeployWorkflowTests
             Assert.DoesNotContain("image=", output, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Recovery_captures_the_ready_revision_when_the_template_names_a_failed_candidate()
+    {
+        var serving = $"reg.azurecr.io/relay@sha256:{new string('a', 64)}";
+        var failed = $"reg.azurecr.io/relay@sha256:{new string('b', 64)}";
+        var (code, output, log) = RunStep("previous", failed, readyImage: serving);
+        Assert.Equal(0, code);
+        Assert.Contains($"image={serving}", output, StringComparison.Ordinal);
+        Assert.DoesNotContain($"image={failed}", output, StringComparison.Ordinal);
+        Assert.Contains("--revision rev-ready", log, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_missing_ready_revision_refuses_rollout_without_guessing_from_the_template()
+    {
+        var (code, output, _) = RunStep("previous", $"reg.azurecr.io/relay@sha256:{new string('a', 64)}", readyRevision: "");
+        Assert.NotEqual(0, code);
+        Assert.Contains("::error::", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("image=", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Enabled_custom_domain_recovery_smoke_checks_the_restored_version_and_detects_failure(bool smokeFails)
+    {
+        var step = Step(Steps(Job("production")), "verify-recovery-domain");
+        Assert.Equal("failure() && steps.recover.outcome == 'success' && vars.RELAY_SLIPGATES_LIVE == 'true'", step["if"].ToString());
+        Assert.Equal("${{ steps.previous.outputs.version }}", ((YamlMappingNode)step["env"])["VERSION"].ToString());
+        Assert.False(step.Children.ContainsKey("continue-on-error"));
+        var (code, _, log) = RunStep("verify-recovery-domain", "", updateFails: smokeFails);
+        Assert.Equal(smokeFails ? 1 : 0, code);
+        Assert.Contains($"--relay https://relay.slipgates.com --origin https://app.example --expect-version {new string('1', 40)}", log, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -88,7 +123,8 @@ public sealed class RelayDeployWorkflowTests
             Assert.Contains("url=https://relay.example", output, StringComparison.Ordinal);
     }
 
-    private static (int Code, string Output, string Log) RunStep(string id, string image, bool updateFails = false)
+    private static (int Code, string Output, string Log) RunStep(string id, string image, bool updateFails = false,
+        string? readyImage = null, string readyRevision = "rev-ready")
     {
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"relay-deploy-{Guid.NewGuid():N}")).FullName;
         try
@@ -102,8 +138,12 @@ public sealed class RelayDeployWorkflowTests
                   echo "$*" >> "$AZ_LOG"
                   case "$*" in
                     "config set"*) ;;
-                    "containerapp revision list"*) printf 'reg.azurecr.io/relay@sha256:%s\t%s\n' "$DIGEST_HEX" "$VERSION" ;;
+                    "containerapp revision list"*)
+                      printf 'reg.azurecr.io/relay@sha256:%s\t%s\n' "$DIGEST_HEX" "$VERSION"
+                      printf 'reg.azurecr.io/relay@sha256:%s\t%s\n' "$FAILED_DIGEST_HEX" "$FAILED_VERSION" ;;
                     "containerapp update"*) return "$UPDATE_EXIT" ;;
+                    *"latestReadyRevisionName"*) echo "$READY_REVISION" ;;
+                    "containerapp revision show"*) echo "$READY_IMAGE" ;;
                     *"tags."*) echo infra ;;
                     *"containers[0].image"*) echo "$CURRENT_IMAGE" ;;
                     *"Relay__Version"*) echo "$VERSION" ;;
@@ -112,6 +152,7 @@ public sealed class RelayDeployWorkflowTests
                   esac
                 }
                 export -f az
+                dotnet() { echo "$*" >> "$AZ_LOG"; return "$UPDATE_EXIT"; }
                 """ + "\n" + Step(Steps(Job("production")), id)["run"];
             var start = new ProcessStartInfo(bash, ["-c", script])
             {
@@ -120,6 +161,8 @@ public sealed class RelayDeployWorkflowTests
             };
             foreach (var (key, value) in new[] { ("RESOURCE_GROUP", "rg"), ("PRODUCTION_APP", "app"), ("REGISTRY", "reg"), ("IMAGE", "relay"),
                 ("CURRENT_IMAGE", image), ("IMAGE_REF", image), ("VERSION", new string('1', 40)), ("DIGEST_HEX", new string('a', 64)),
+                ("READY_IMAGE", readyImage ?? image), ("READY_REVISION", readyRevision), ("PWA_ORIGIN", "https://app.example"),
+                ("FAILED_DIGEST_HEX", new string('b', 64)), ("FAILED_VERSION", new string('2', 40)),
                 ("UPDATE_EXIT", updateFails ? "1" : "0"), ("GITHUB_OUTPUT", Path.Combine(dir, "out")),
                 ("GITHUB_STEP_SUMMARY", Path.Combine(dir, "summary")), ("AZ_LOG", Path.Combine(dir, "az.log")) })
                 start.Environment[key] = value;

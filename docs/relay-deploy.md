@@ -116,13 +116,16 @@ replicas no stable addresses to forward to, so that step is the `standard` size 
    roster ([protocol/roster.md](protocol/roster.md)): the host that left is listed as offline in
    the app's presence, and the app (kind `app`, a person's device) forgets it.
 6. **production** (`main` only, environment `production`): automatically follows successful
-   staging. Before changing production, it captures the current image's digest and validates it
-   with `infra/rollback-target.sh`, retaining its image and version for recovery. A tag or an
-   unavailable/ambiguous production revision fails before rollout. `infra/roll-production.sh`
-   refuses an app `infra/` has not adopted, writes the image it replaces to the job summary,
+   staging. Before changing production, it reads `latestReadyRevisionName`, captures that revision's
+   image digest and validates it with `infra/rollback-target.sh`, retaining its image and version
+   for recovery. A missing ready revision, tag or unavailable/ambiguous production revision fails
+   before rollout. The ready revision matters: after a failed rollout, the app template can name
+   a failed candidate while the previous ready revision still serves production. `infra/roll-production.sh`
+   refuses an app `infra/` has not adopted, writes the app template's image to the job summary,
    rolls the digest, and RelaySmoke runs again without a token (also on `relay.slipgates.com`
    when `RELAY_SLIPGATES_LIVE=true`). If either smoke fails after a successful rollout, the same
-   job restores the captured image and version and smoke-tests recovery, holding `relay-production`
+   job restores the captured image and version and smoke-tests recovery at the Azure FQDN and
+   the enabled custom domain (even if the FQDN recovery check fails), holding `relay-production`
    throughout. The original smoke failure keeps the run red even if recovery succeeds; annotations
    and the job summary call out recovery, including a failed rollback requiring SRE intervention.
 7. **rollback**: run the workflow by hand with `rollback_to=<image digest>` (`sha256:…`); see
@@ -444,14 +447,16 @@ or credentials. Infrastructure is still applied by a person with `infra/deploy.p
 
 ## Rollback
 
-- **Failed production smoke:** the production job automatically restores the validated digest
-  it captured before rollout and runs RelaySmoke against the restored version. The run stays
+- **Failed production smoke:** the production job automatically restores the validated latest-ready
+  digest it captured before rollout and runs RelaySmoke against the restored version, including
+  `relay.slipgates.com` when enabled. The run stays
   failed; inspect its errors and summary. If rollback or recovery smoke fails, SRE must intervene.
   Recovery does not recursively roll back again. This is a smoke gate, not a timed bake or
   device-reconnection monitor ([issue 577](https://github.com/danswett/agent-bridge/issues/577)).
 - **A bad build found later, or a manual recovery:** run `relay.yml` (Actions, *Relay deploy*, *Run workflow* on `main`) with
-  `rollback_to=<digest>`, the `sha256:…` the production job's summary gives under "roll back"
-  for the image it replaced. No environment approval is required.
+  `rollback_to=<digest>`, the `sha256:…` from the pre-rollout validation's "Rollback target"
+  summary. This is the previously ready image; the roll script's "before"/"roll back" summary
+  reflects the app template, which can instead name a failed candidate. No environment approval is required.
   `infra/rollback-target.sh` accepts only a digest that a revision of the production app has
   run, and takes the commit that revision ran as the version the smoke test expects; anything
   else is refused before production is touched. To see what production has run:

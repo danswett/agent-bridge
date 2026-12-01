@@ -53,8 +53,8 @@ supersedes older guidance: 400 WHOLE lines in both repos, Quality-only PR custod
 and arming, guarded evidence, optional bots and protected held work.
 The [Fleet register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md)
 is the sole standing decision/exception register, not a second register here.
-One designated Engineering writer proposes AGENTS changes through normal PRs,
-never direct-main agent edits. [Rule 17](docs/contributor-workflow.md#staged-rule-17)
+AGENTS changes, including explicitly Chief-assigned scoped corrections, go through
+a designated Engineering writer and normal PRs, never direct-main agent edits. [Rule 17](docs/contributor-workflow.md#staged-rule-17)
 is adopted policy, but has **NO ROLLOUT BEFORE MAIN-GREEN IS DONE**.
 
 1. Prepare unpublished work from fresh `origin/main`; it may rebase, with affected validation repeated. Never rebase or force-push a published head: refresh it with a plain main-merge or child commit.
@@ -115,8 +115,8 @@ builds, and guard G6 limits their HA connector to a disposable HA.
 ## Relay deploys
 
 - `relay.yml` deploys to staging and smoke-tests it.
-- Production is a separate job whose required reviewer is the owner's account. The owner typed "Deploying never needs me" (Nov 23). The conditions are Chief S17's wording as relayed, not the owner's: SRE approves it through the per-command danswett route, after the normal gates (merged on main through Quality, staging deploy and smoke green, only the newest run, a health check after, the runbook rollback if bad, report to Chief). Not covered: enforce flags, kill switches, repository settings or variables, credentials ([docs/relay-deploy.md](docs/relay-deploy.md#who-approves-a-production-deploy)).
-- An older run waiting at the production gate blocks newer ones (concurrency group `relay-production`), so cancel superseded runs.
+- Production automatically follows successful staging smoke on `main`; no per-deploy person approval is required (owner decision Dec 1, 2026, 10:51 PT; required reviewer removed). Production smoke failure restores the validated previously ready digest and smoke-tests recovery while leaving the run failed ([docs/relay-deploy.md](docs/relay-deploy.md#who-approves-a-production-deploy)). Quality's merge gates remain; this grants no enforce-flag, kill-switch, repository-setting, variable or credential changes.
+- Production deploy and recovery share the `relay-production` lock without cancelling an active rollout. Manual `workflow_dispatch` with `rollback_to` remains available.
 - Infrastructure changes go through `infra/deploy.ps1` (staging), then `-Production` with `-ProductionImage <running digest>` to keep the current image ([docs/relay-deploy.md](docs/relay-deploy.md)).
 
 ## Guards you will meet
