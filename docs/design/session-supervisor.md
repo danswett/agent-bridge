@@ -1,0 +1,220 @@
+# Host-native session supervisor
+
+**Status: proposed design, Dec 1, 2026 PT; no runtime or policy activation.**
+Part of [the supervisor umbrella][supervisor] and [HA retirement][retirement].
+The supervisor watches session lifecycle without model tokens or recurring
+coordinator sweeps. The reaper is its first policy, not a second fleet controller.
+
+## Scope and existing work
+
+The target is deterministic detection and management within minutes: role-aware
+completion, agent-error recovery, stale probes, queue exceptions and launch caps.
+PR/CI watching, arming and merging are explicitly OUT; they remain a separate
+engine loop. This design grants no permission, answers no trust or question
+prompt, changes no kill switch and introduces no owner paging.
+
+[Session watch](session-watch.md) is the earlier notification-only design, not
+automatic-end authority. Reuse its ownership, episode deduplication and digest
+boundaries; do not start a parallel watcher or add a new script credential.
+[Session roles](session-role.md) remain labels that may refuse, never grant action.
+The [relay registry stream](relay-registry-stream.md) is the read foundation;
+[sub-second reads][reads] are a dependency, not a latency result claimed here.
+Fleet F8 slices and existing offline observation stay interim until equivalent
+native evidence passes; this note does not retire them or their safety gates.
+
+The first implementation candidate is [S3b dry-run service][s3b], following the
+[merged reaper policy][s3a]. S3b is a separate, unchanged implementation PR,
+not shipped behavior asserted by this design and not a native GitHub stack.
+
+## Placement, ownership and state
+
+Each host supervises only sessions it owns. It consumes one account-scoped relay
+registry subscription plus local session changes, with a proposed five-second
+evaluation tick for elapsed time. Cache reads must not initiate network I/O;
+one connection owns baseline/resync, not one request per session or policy.
+Gaps, disconnects, incomplete discovery and unsupported streams invalidate
+currentness. No legacy network-read, Home Assistant or model fallback is added.
+
+Other hosts keep supervising their own sessions when a host leaves. Its sessions
+become offline/unknown, not ended; peers may surface that exception but may not
+take over, probe a different machine or launch replacements implicitly.
+Until a native off-host observer exists, retain the interim offline check.
+
+Host-local state is keyed by profile, host run, full session ID and launch
+incarnation, with PID/start-time identity retained by the existing stop path.
+A bounded private journal stores state episodes, action intents and outcomes;
+it contains no credentials, prompt bodies, transcripts or display names used
+as identity. Use the existing authenticated ownership record, or keep ownership
+unknown; a writable JSON role or a session title never establishes a launcher.
+Journal corruption, rollback or an unverified ownership record disables effects.
+
+Relay state carries the last published projection and, in a later cap slice,
+protected account-scoped launch reservations. It is not destructive authority:
+the acting host revalidates its own exact session and lifecycle permissions.
+There is no designated fleet machine, shared filesystem ledger or elected
+coordinator. A restart reloads the local journal but re-establishes evidence
+currentness; a cached idle row or old response is not a fresh completion.
+
+## Per-session state machine
+
+Record `state`, `enteredAt`, last verified observation, source/run revision,
+recorded role, authenticated launcher/lead reference and current action episode.
+State age measures time in a state, not time since the last transcript write.
+Question/error/working evidence takes precedence over an idle display label.
+
+| State | Positive evidence and permitted planning |
+| --- | --- |
+| Working | Current main turn, tools or background work observed; completion policies do not end it. |
+| Idle | Freshly quiescent, with no pending question or running work; role policy may propose an action. |
+| Waiting-on-question | Exact current question or trust/permission prompt pending; keep it, surface the existing exception, never answer. |
+| Agent-error | Current classified agent fault, not a quoted or previous-turn error; propose only approved bounded recovery. |
+| Unresponsive | Freshness/probe budget exhausted without a trustworthy response; mark unknown and request lead judgment, never infer exit. |
+| Ended | Same-process exit/quiescence verified through the lifecycle path; absence from a stale roster is insufficient. |
+
+Unknown is an evidence condition, not an idle/ended default. A missing field,
+incomplete snapshot, unverified machine or ambiguous session preserves the last
+state with a stale marker and blocks effects. A terminal receipt for an old
+incarnation cannot end or remove a new process that reused its PID or label.
+Transitions create monotonically identified local episodes. Track proposed,
+authorized, requested, verified, refused and unknown action outcomes separately:
+an accepted request is not a verified end or a completed recovery.
+
+## Role policies
+
+Policies are configurable by recorded role, with mutation disabled by default.
+Timing below describes the target, not a relaxation of current reaper guards.
+
+| Policy | Proposed trigger | Required evidence and result |
+| --- | --- | --- |
+| Reviewer completion | First fresh idle observation after its attributable verdict | Explicit final verdict from that session's current review episode, no question/tools/open owned work, and all lifecycle guards; request end without the legacy aging delay. |
+| One-shot completion | First idle AFTER a verified started/completed main turn | A declared one-shot launch and attributable completion, not initial startup idle, an old reply or a delegate's response; all lifecycle guards still apply. |
+| Builder completion | Idle after its owned PR is verified merged or closed | Authenticated ownership plus current PR outcome, complete published/contained work and clean, unstashed, non-operation git state; closed alone does not prove work is disposable. |
+| Agent-error recovery | Fresh supported recoverable fault | Bounded existing recovery adapter; unknown fault or permission/sign-in question is not an automatic retry. On verified failure, propose end only with separate end authority and preservation evidence, then notify its lead. |
+| Stale session | Currentness expires, then one bounded native probe fails | Mark unresponsive; tell the authenticated lead that a successor is needed. Requesting a successor does not launch one or transfer work. |
+| [Queue backlog][backlog] | Configured digest/notice/alarm threshold crossed | Emit one deduplicated exception through existing authorized delivery policy; no recursive wake, new owner pager or unbounded message retries. |
+
+Leads, person sessions, unknown roles, explicit KEEP/private/held sessions and
+the caller's own protected session do not become disposable. A non-lead role is
+not proof that a session is not a coordinator. Re-read all protection and
+launch-provenance evidence immediately before effects; missing means KEEP.
+Unknown work, PR ownership, completion, stop-intent or containment evidence
+also means KEEP, including Agent-error sessions.
+
+The present reaper policy uses 30-minute builder/60-minute reviewer idle ages
+and a one-local-reviewer reserve. Those remain unchanged in S3b. The umbrella's
+immediate verdict-idle/one-shot target requires a separately reviewed policy
+migration, explicitly covering thresholds and reserve semantics; this design
+does not silently reinterpret the current policy or enable new defaults.
+Builder PR evidence is lifecycle input only, not a PR/CI management loop.
+
+No automatic agent-error end bypasses an unresolved work-preservation check.
+[Recovery work][recovery-a], [its continuation][recovery-b] and
+[stuck Stop][stuck-stop] must compose with the same native identity/evidence
+rule. When Stop cannot verify quiescence, keep an unknown/ending outcome and
+its occupied capacity; do not claim ended, retry blindly or kill another PID.
+
+## Action boundary, recovery and caps
+
+Pure evaluation produces an intent containing policy/episode, exact target
+incarnation, evidence revision and proposed operation. The executor rechecks
+freshness, protection, the authenticated launch relationship, action scope,
+grant validity and kill epoch, then uses the existing audited lifecycle path.
+Being host code, a relay reader or a recorded role grants no new principal.
+If that path cannot authorize a supervisor intent, the result is blocked:
+adding such an adapter is separately reviewed work, not borrowing a person's,
+an agent's or a script's credential. Trust and kill switches stay person-only.
+
+Persist the intent before effects. Replays use the same idempotency identity;
+an unknown accepted outcome is reconciled, not reissued as a fresh stop.
+Host restart, network loss and uncertain delivery never replay terminal effects
+or spend a second recovery/launch grant. The existing same-process fencing,
+stop confirmation/provenance, legacy-bridge guards and audit remain mandatory.
+This design authorizes neither a fabricated confirmation nor force termination.
+
+Recovery/probing has bounded attempts, concurrency and backoff per episode.
+The initial proposal is one probe, at most ten seconds, after 60 seconds of
+unverified liveness; tune with evidence before activation. A long-idle session
+with fresh native liveness is not stale. A probe cannot type, answer, restart
+a host or mutate credentials. One failed approved recovery records why and
+escalates to the lead; no indefinite model/token retry loop is introduced.
+
+Role caps are launch admission, not post-launch cleanup. A roster count followed
+by launch races across hosts and is insufficient. A later slice must reserve
+an account/role slot atomically before launch, bind it to a unique launch intent,
+and reconcile reservations with verified starts/ends. A reservation is capacity,
+not authority to launch or stop. Existing person-issued capped/audited/revocable
+launch permissions and host safety checks still apply.
+
+An unstarted reservation may expire only when its launch is proven aborted;
+lease expiry or an offline host never releases a running/unknown session slot.
+Concurrent starts, ambiguous responses, restarts and host departure must not
+overshoot the cap. Until a protected atomic admission path exists, no fleet-wide
+cap-enforcement claim is made; an enabled enforced cap must refuse managed
+launches rather than pretend a cached count is an admission transaction.
+
+## Visibility, budgets and failure behavior
+
+Publish state age, evidence age, role trust, next proposed action, outcome/reason
+and last successful supervisor pass as a compact roster projection; any new
+wire fields need a versioned compatibility slice, not this document.
+The app renders an exceptions list: blocked/unknown actions, failed recovery,
+stale supervision and backlog. Successful routine ticks do not wake models.
+Lead notices require a verified launch owner and existing delivery authority;
+unknown ownership or a refused send remains visible, never guessed or sent
+through HA. This note does not implement paging or notification changes.
+
+Bound journal size, retained episodes, per-pass work, pending probes and digest
+rates. Coalesce by episode/severity and apply backpressure; one stalled worker
+must not block reading other sessions. Expose read/evaluation latency, cache age,
+probe budget, unknown outcomes and cap reservations without prompt content.
+The target read latency is sub-second; neither it nor the within-minutes
+detection objective is proven by a healthy relay alone.
+
+## Delivery sequence and proof
+
+All slices stay under 400 WHOLE changed lines, including tests/docs, unless an
+exact-head exception is approved. Use independent PRs off main where possible;
+if a dependency is unavoidable, wait for it to land or use a plain base chain,
+never native stack registration. Quality owns gates, independent receipts,
+arming and merges. A docs merge or green dry-run CI is not live activation.
+
+1. **Design first (this note):** agree states, ownership, failure boundaries and
+   slice order under the umbrella; leave F8 interim work in place.
+2. **First policy slice, S3b:** the existing dry-run service candidate contributes
+   atomic receipts, two-minute bounded config/snapshot acquisition, non-overlap
+   after timeout and shutdown cancellation. It has no stop adapter, leaves native
+   roles/stop intents unproved and keeps every real session, even with live set.
+   Its 15-minute prototype cadence does NOT meet the supervisor timing target.
+3. **Native evidence and common scheduler:** gather verifiable roles, current
+   turn/verdict, custody, git/PR state, launch ownership and durable stop intents.
+   Move the prototype policy under one supervisor scheduler; do not retain two
+   independent timers or executors. Test unknown evidence as KEEP before effects.
+4. **Audited action adapter and policy migration:** separately review provenance,
+   replay, same-process quiescence and the immediate-completion threshold change;
+   include Agent-error/idle-reader Stop cases. Ship default-off with dry-run/live
+   agreement evidence, not an enabled flag or a claim that Stop is repaired.
+5. **Additional policies:** bounded recovery/stale probes, backlog exceptions and
+   atomic role-cap admission, in bounded independently reviewed cuts.
+6. **Canary and interim retirement:** require separately approved canary scope,
+   two-family exact-head reviews for sensitive changes, rollback and zero wrong
+   targets. Remove each interim observer only after its native replacement has
+   equivalent evidence and an accepted off-host failure observer.
+
+Tests-first proof uses fake clocks, snapshots, lifecycle adapters and process
+identities. Cover old/delegate verdicts, startup idle, closed PR with dirty work,
+unknown roles/custody, stale/partial discovery, PID reuse, missing authority,
+expired grants, kill-switch refusal, duplicate/unknown intents, journal restart,
+recovery failure, held Stop, simultaneous cap reservations and offline capacity.
+No fake accepted stop is evidence of real process exit. Later approved disposable
+canary evidence must prove bounded detection, no duplicate/wrong-session effects,
+accurate occupied slots and responsive reads without waking models.
+
+[supervisor]: https://github.com/danswett/agent-bridge/issues/4887
+[retirement]: https://github.com/danswett/agent-bridge/issues/1396
+[reads]: https://github.com/danswett/agent-bridge/issues/4801
+[s3a]: https://github.com/danswett/agent-bridge/pull/3014
+[s3b]: https://github.com/danswett/agent-bridge/pull/4881
+[recovery-a]: https://github.com/danswett/agent-bridge/issues/4863
+[recovery-b]: https://github.com/danswett/agent-bridge/issues/4878
+[backlog]: https://github.com/danswett/agent-bridge/issues/4877
+[stuck-stop]: https://github.com/danswett/agent-bridge/issues/2910
