@@ -45,6 +45,8 @@ selects the local host profile, not a launch profile; names never route.
 The host uses the same account-scoped local snapshot and completion fence as
 lookup, plus credential revalidation. Unknown, duplicate, offline, stale,
 unavailable or missing offers refuse; unrelated list responses are unchanged.
+For a local target, native availability and the existing busy hold are rechecked
+after the registry read. Unknown readiness refuses; no busy/trust text is published.
 Success is `{"result":"found","machine":"<id>","launch":{...}}`.
 Usage errors exit 2, refusals 5, transport/invalid-response errors 6. JSON failures
 carry closed `result`, `stage`, `reason` fields and never error text or paths.

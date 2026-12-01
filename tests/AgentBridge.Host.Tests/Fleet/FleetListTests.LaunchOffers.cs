@@ -7,6 +7,8 @@ using Xunit;
 
 public sealed partial class FleetListTests
 {
+    FleetList OptionsOp() => Op(static _ => true);
+
     FleetMachine Offering() => new(Device, true, [], HasRegistryRecord: true, Order: ("aaaaaaaaaaaaaaaa", 1, Started.AddSeconds(90)))
     { Launch = JsonSerializer.SerializeToElement(new FleetLaunchOffer(1, true, [new("copilot", ["gpt-6.1-sol"], ["high"], [])], [new("repo")]), ProtocolJson.Options) };
 
@@ -16,7 +18,7 @@ public sealed partial class FleetListTests
         roster.Machines = [Offering()];
         var channel = new Chan();
         store.Accept(channel, store.MintScript("options").Credential);
-        var op = Op();
+        var op = OptionsOp();
         var reply = JsonSerializer.SerializeToElement(await op.HandleAsync(channel, Body($$"""{"launchOptions":"{{Device}}","fresh":true}""")), ProtocolJson.Options);
         Assert.Equal("found", reply.GetProperty("result").GetString());
         Assert.Equal(Device, reply.GetProperty("machine").GetString());
@@ -50,7 +52,7 @@ public sealed partial class FleetListTests
             _ => machine,
         };
         roster.Machines = condition == "duplicate" ? [machine, machine] : [machine];
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"launchOptions":"{{Device}}"}""")));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => OptionsOp().HandleAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"launchOptions":"{{Device}}"}""")));
         Assert.Contains("refused:", error.Message);
         Assert.DoesNotContain("private", error.Message);
     }
@@ -69,7 +71,25 @@ public sealed partial class FleetListTests
             if (revoke) { store.RevokeScript("options"); return build(); }
             throw new InvalidOperationException("refused: registry generation changed");
         };
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Op().HandleAsync(channel, Body($$"""{"launchOptions":"{{Device}}"}""")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => OptionsOp().HandleAsync(channel, Body($$"""{"launchOptions":"{{Device}}"}""")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Options_refuse_busy_or_unknown_native_readiness_after_the_registry_read(bool unknown)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = [Offering()];
+        var op = Op(unknown ? null : id =>
+        {
+            Assert.Equal(Device, id);
+            Assert.Single(roster.SeenFresh);
+            return false;
+        });
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"launchOptions":"{{Device}}"}""")));
+        Assert.Contains("refused:", error.Message);
+        Assert.Single(audited);
     }
 
     [Theory]
@@ -80,7 +100,7 @@ public sealed partial class FleetListTests
     public async Task Invalid_or_mixed_options_selectors_never_read_the_registry(string json)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body(json)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => OptionsOp().HandleAsync(Hello(AgentProtocol.ScopeRead), Body(json)));
         Assert.Empty(roster.SeenFresh);
     }
 }

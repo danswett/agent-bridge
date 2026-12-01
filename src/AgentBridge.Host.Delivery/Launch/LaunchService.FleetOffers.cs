@@ -4,6 +4,8 @@ namespace AgentBridge.Host.Delivery.Launch;
 
 public sealed partial class LaunchService
 {
+    public bool RegistryLaunchReady => Available && BusyReason(status: true) is null;
+
     // No transcript, resumable or Agency profile scans on the registry publication path.
     public FleetLaunchOffer RegistryLaunchOffers()
     {

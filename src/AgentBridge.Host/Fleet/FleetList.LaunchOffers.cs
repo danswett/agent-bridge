@@ -6,6 +6,8 @@ namespace AgentBridge.Host.Fleet;
 
 public sealed partial class FleetList
 {
+    public Func<string, bool>? LaunchReadReady { get; init; }
+
     async Task<object> LaunchOptionsAsync(JsonElement data, JsonElement target, AgentCredential caller, CancellationToken ct)
     {
         if (target.ValueKind != JsonValueKind.String || !Wire.IsDeviceId(target.GetString())
@@ -22,7 +24,7 @@ public sealed partial class FleetList
         var now = (time ?? TimeProvider.System).GetUtcNow();
         object result = matches.Length == 1 && matches[0] is { Online: true, HasRegistryRecord: true, Order: { } order, Launch: { } launch }
             && (order.At - now).Duration() <= FleetRegistryReader.LiveWindow && FleetLaunchOffers.Valid(launch)
-            && launch.GetProperty("launchRequest").GetBoolean()
+            && launch.GetProperty("launchRequest").GetBoolean() && LaunchReadReady?.Invoke(matches[0].Id) == true
             ? new { result = "found", machine = matches[0].Id, fleetScope = snapshot.FleetScope, launch }
             : new FindRefusal("refused: fleet.list launchOptions is unknown, offline, stale, unavailable or missing");
         result = snapshot.CompleteRead(() => Complete(caller, result));
