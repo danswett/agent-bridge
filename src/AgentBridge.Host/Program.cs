@@ -657,6 +657,7 @@ async Task<int> ServeAsync(HostHandover handover)
     launcher.SessionStarted += restore.Launched;
     // A Codex's registration that names no process is told to be a launch's by what the launch knows (#3644).
     source.PendingCodexLaunches = launcher.PendingCodexLaunches;
+    source.PendingCopilotLaunches = launcher.PendingCopilotLaunches;
     // Who launched each session, from the authenticated launch principal, for the session watch (#4262); kept 7 days past the last live look.
     var launchOwners = new LaunchOwnerLog(identity.Folder, identity.Key, Log);
     launchOwners.Prune(id => source.Get(id) is not null, DateTimeOffset.UtcNow);
@@ -808,7 +809,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var rosterObserve = new HostRosterObserve(hostRoster, () => settings.Security.Roster, HostRoster.Now, Log);
     var fleetTrust = new AgentBridge.Host.Fleet.FleetTrust(hostRoster, identity.Folder, () => identity.Account?.AccountId);
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
-        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign);
+        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf);
     var loadService = new LoadService(source, () => load.Current, () => settings.LoadEnabled, Log);
     var service = new SessionService(source, machine, Log, answers, replies, push, attachments, stops, usageMonitor is null ? null : new UsageService(usageMonitor, Log, peerUsage), launcher, transfers)
     {
@@ -1171,7 +1172,8 @@ async Task<int> ServeAsync(HostHandover handover)
             since.Restart();
             await liveRoster.ServeAsync(() => relay.GetRosterAsync(current.Token), () => fleetPublication.RunAsync(relay.RegistryPutAsync, relay.Completion, current.Token,
                 relaySupportsSessionId: relay.Capabilities.Contains(FleetSessionId.RelayCapability),
-                relaySupportsEvidence: relay.Capabilities.Contains(SessionEvidence.RelayCapability)));
+                relaySupportsEvidence: relay.Capabilities.Contains(SessionEvidence.RelayCapability),
+                relaySupportsSessionRole: relay.Capabilities.Contains(SessionRoles.RelayCapability)));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);
             diagnosticsJournal.Record(JournalEvents.RelayClosed(endedWith, since.Elapsed, HostVersion()));
             Log($"connection ended after {since.Elapsed.TotalMinutes:F1} min: {(int?)relay.CloseStatus} {relay.CloseReason}");

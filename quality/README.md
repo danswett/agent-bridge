@@ -525,7 +525,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - CodeQL on a pull request analyses only the languages the change reaches (`codeql.yml`
      `languages`, #464): C# for `.cs`, `.csproj`, `Directory.*` and the like; JavaScript for
      scripts, pages, npm manifests and `pwa/`; Actions for `.github/`. `main` and the weekly
-     run analyse every language. CodeQL and dependency review skip drafts and run on ready for
+     run analyse every language. C# uses the pinned init action's dependency cache: only a
+     push to `main` restores and saves (`full`); every other C# context, including fork PRs
+     and the weekly run, only restores (`restore`). Other languages disable that cache.
+     This caches dependencies, not a scan: every selected language still analyses the
+     current commit with unchanged source scope, queries and SARIF category. Cold/warm
+     savings and the four-minute CodeQL target remain unmeasured.
+     CodeQL and dependency review skip drafts and run on ready for
      review; CodeQL, Dependencies, Workflow lint and Apple clients each cancel a superseded run
      of the same pull request, as ci.yml does. Only pull requests: these workflows group each
      push run on `main` by its own run id, so none is cancelled. ci.yml's push runs on `main`
@@ -773,9 +779,17 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Below 200 points left, a run warns in its log.
    - Reads are made together where they don't depend on each other: once main's newest CI run has not
      answered, the runs below it are read four at a time (the newest alone: a read is a point); and a
-     sweep reads four heads' pull requests at a time. The answers are used in order, so the verdicts
-     and what is posted are what reading one after another gave: a sweep of about 110 pull requests
-     took 205 s one call at a time and 70 s this way, for the same points and calls (2026-11-23).
+     sweep assesses at most four complete shared-head groups at a time. After main and the open-list
+     read finish, ready groups pass to one serial posting loop without an all-head barrier. Its
+     immediate reread uses the finished assessment's slot; replacement assessments start only after
+     that post, keeping assessment plus revalidation reads bounded at four. Shared-head combining,
+     incomplete-list failure and main-red widening are unchanged. Main's run answers still stay in
+     order. The earlier parallel-read change took a roughly 110-PR sweep from 205 s to 70 s for the
+     same points and calls (2026-11-23); that is not a measurement of incremental posting.
+     `Timing` lines report monotonic milliseconds from command entry: main/list readiness, each head's
+     assessment readiness, writer consumption, action completion and readiness-to-action delay.
+     Actions distinguish posted, unchanged, dry-run, not judged, moved heads and failed posts; compare each
+     eligible head's correct-status latency, not merely total job time. No new saving is measured yet.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
@@ -919,6 +933,12 @@ unlisted class lands there and is never dropped. Small projects are listed whole
 when it is read:** no class in two lists, no two classes in different shards whose terms match each other's tests, case aside (they would run twice), no class name the
 filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download the `coverage-windows-latest` artifact), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. First plan, from run 45303208572: 2,836 s of serial Windows test time becomes 707, 707, 709 and 713 s per shard. **`shard-filter --of M` fails unless M is the plan's shard count**, so a CI matrix built with fewer jobs than the plan has shards fails instead of silently skipping the remainder, when it passes `--of` (it is optional: without it nothing checks). **The verify-only gate (R8c ruling, Nov 23).** `agent-bridge-quality shard-verify` runs after the build, in `product`'s Linux leg (unprivileged: no secrets, no write token; never a `workflow_run` job; `--max-seconds`, default 120, and the step's own timeout). For each built test assembly it reads the test methods from metadata alone (`System.Reflection.MetadataLoadContext`: no type is loaded, no static initializer or test code runs; references resolve from the assembly's folder, then the .NET and ASP.NET Core shared frameworks, one file per name). A test method is a method, public or not, instance or static, of a concrete or static class, declared there or inherited from a base (an inherited one is counted under the inheriting class, as xunit reports it; a base's private method is not counted), carrying an attribute that derives from `Xunit.FactAttribute`: Fact, Theory and any custom subclass, found by base chain, not by name. The name is VSTest's `FullyQualifiedName`: the type's full name with nested types joined by `+` (`Ns.Outer+Inner.Method`), then the method name, with no generic arity and no theory arguments; the match is VSTest's `~`, a case-insensitive contains. A test compares this matcher with a real `dotnet test --list-tests --filter` over look-alike fixtures (a term inside another class's name, a different case, nested, generic and inherited methods, static and private ones, a static class, a custom Fact, an abstract class). Each method must run in exactly one shard; a new unlisted look-alike that holds terms of two shards, or any method no shard runs, fails the pull request that adds it, naming the method. It fails closed: an unreadable plan, a missing or unloadable assembly, an assembly with no tests, a plan project whose assembly was not given, no assemblies at all, or the time box running out. Refresh is a later piece, as are the shard legs and `quality-gate` failing on a missing or skipped shard.
 
+**Product shard executor (prepared; workflow wiring follows).** `quality/product-test-shards.ps1 -Target FILE -Shard I -Of N` uses the existing
+`shard-filter --of` contract per selected test assembly, intersects the ring filter, and never starts a `none` choice. It runs one-project filters in
+bounded child processes (four hosted, the existing share cap self-hosted), retaining Windows' failed-case retry and Linux's single attempt. Each child
+must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
+The existing offline retry checks also run `quality/test-product-shards.ps1`. No runtime matrix or gate change is included in this preparation.
+
 **What gates main: two lanes (decided, owner, Nov 23, S2, #4104; built in the pieces below, each marking itself done here).** `ci.yml` is to become the **FAST lane**, the only
 one the merge rule, main-red and the ruleset read (through `quality-gate`): `plan`, `product` (the build and the affected tests, on Windows and on
 Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it compiles; it neither self-tests nor packs). **No `pwa-ui` or
@@ -938,6 +958,8 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   aggregate needs the `trigger` job and runs only when `needs.trigger.outputs.ok == 'true'`; `ok` tests a run by hand, or a `workflow_run` whose
   conclusion is `success`, whose event is `push`, and whose branch is `main` (the trigger reads the run through this repository's API, so a fork's run never resolves; a pull request's or another
   branch's run never starts a job); and every checkout is `ref: ${{ needs.trigger.outputs.tested }}` (the trigger reads the CI run's commit through the API and refuses anything but 40 lowercase hex; no other job reads the event's commit) with `persist-credentials: false`.
+  The trigger also exports `ci-run-id` and `ci-run-number` from that completed successful FAST push, for app artifacts and `0.1.<FAST run number>` versions.
+  A by-hand run refuses to start its work without a successful FAST push to `main` for its exact commit; it never substitutes a different commit or FULL's own run number.
 * **A red FULL lane opens an issue** (`full-red.yml`: **one open issue per red job**, label `full-red`, a comment on it for each later red commit) and
   **never holds a merge**: merges continue. It is built (piece 7, `quality/full-red.ps1`, `quality/test-full-red.ps1`, and the workflow `full-red.yml`). It acts only on a Full run **of this repository, on main, started by `workflow_run` or by hand**: a fork's run, a
   pull request's, and a fork's branch named `main` are passed over, in the script and again in the workflow's `if:`. It finds a job's open issue by the hidden marker

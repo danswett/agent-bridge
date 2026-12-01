@@ -192,6 +192,14 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   The same rule holds for the evidence members: a host sends `attention`, `openAsks` and `observedAt` (the stuck-prompt evidence the host
   derives from state it already holds) only when `ready` lists `"rosterEvidence"`. `attention.kind` is a closed set carrying no question text; `observedAt`
   is the publish time, refreshed by the existing 20 s republish and never the reason for a publish.
+  Optional `sessionRole` is `one-shot` or `lead` (any other value refuses the record): what the session was launched as
+  ([v1-launch.md](v1-launch.md)). The host sends it only from its own launch record of the process that runs now, and only
+  to a relay whose `ready` lists `"rosterSessionRole"`, so the relay deploys first. `fleet.list` and `fleet.find` pass it on
+  from a live row with `sessionRoleTrust`: `verified`, or `untrusted` for a machine whose record is not roster-verified.
+  **None is verified until #1776**, so today every role reads `untrusted`. Absent means unknown, and a reader must refuse unknown.
+  A session never sets its own. The launch record is writable by any process of the same user and an unverified row is
+  unsigned: untrusted information. A forgeable (same-user-writable) field can only BLOCK, never UNLOCK. A reader must use it only to refuse
+  ([design](../design/session-role.md)).
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
   observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished`, with the bounded types and
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
@@ -213,9 +221,11 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   `registry-changed` frames are not ordered against each other, so a reader applies the epoch, `seq` and
   `at` order rule to both.
 
-The host normally publishes immediately on each authenticated connection, then polls every two seconds
-with a 20-second heartbeat. Pending failed-put backoff is retained across reconnects before that
-first publication. Discovery holds publish nothing; `fleet.share=false` explicitly
+The host subscribes to source events before its first snapshot on each authenticated connection,
+then coalesces source-observed changes, removals and discovery clear within a fixed 75 ms window,
+with a 20-second unchanged-content heartbeat. Pending failed-put backoff is retained across
+reconnects before that first publication; retries wake at their deadline even if the source is quiet.
+Discovery holds publish nothing; `fleet.share=false` explicitly
 publishes an empty list. Invalid session IDs are skipped and counted in `host.status`.
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
 On truncation, `total` counts usable IDs; skipped-invalid-ID counts remain separate in host status.
