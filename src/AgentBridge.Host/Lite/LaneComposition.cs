@@ -64,7 +64,7 @@ internal sealed class LaneComposition : IDisposable
     // Typed notices, in order, delivered by a drainer outside every scheduler and journal lock; subscribe once, for the host run.
     public event Action<LaneNoticeEvent>? Notices;
 
-    // A new offer was accepted pending, so a pump can wake; raised on the offering thread after the scheduler returned.
+    // Accepted or recovered pending work wakes the pump outside the composition lock.
     public event Action<string>? Offered;
 
     public bool Enabled()
@@ -76,6 +76,7 @@ internal sealed class LaneComposition : IDisposable
     public LaneResolution Resolve()
     {
         if (!Enabled()) { return new(LaneStatus.Off); }
+        DeliveryLaneScheduler ready;
         lock (sync)
         {
             if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
@@ -89,7 +90,7 @@ internal sealed class LaneComposition : IDisposable
                 { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), QueueStore = queue };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
-                return new(LaneStatus.Ready, scheduler);
+                ready = scheduler;
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -101,6 +102,8 @@ internal sealed class LaneComposition : IDisposable
                 return new(LaneStatus.Refused, null, refusal);
             }
         }
+        foreach (var target in ready.PendingTargets()) { Raise(Offered, target); }
+        return new(LaneStatus.Ready, ready);
     }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
@@ -124,8 +127,8 @@ internal sealed class LaneComposition : IDisposable
             var now = Time.GetTimestamp();
             if (scheduler is null && recoveryProbe is { } at && Time.GetElapsedTime(at, now) < TimeSpan.FromSeconds(30)) { return []; }
             recoveryProbe = now;
-            return Resolve().Scheduler?.PendingTargets() ?? [];
         }
+        return Resolve().Scheduler?.PendingTargets() ?? [];
     }
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 

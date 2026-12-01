@@ -134,8 +134,8 @@ public sealed class AgentLiteDeliveryTests
         new DeliveryGate(), f, new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
         "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)));
 
-    static LaneComposition DurableComposition(Fixture f, string folder, Func<DeliveryJournal>? open = null) => new(
-        () => new AgentMessagingSettings { LaneDelivery = true }, () => true, new DeliveryGate(f.Clock), f,
+    static LaneComposition DurableComposition(Fixture f, string folder, Func<DeliveryJournal>? open = null, Func<bool>? enabled = null) => new(
+        () => new AgentMessagingSettings { LaneDelivery = enabled?.Invoke() ?? true }, () => true, new DeliveryGate(f.Clock), f,
         new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((f.Status == SessionStatus.Idle, true)), f.Clock),
         folder, f.Log.Add, f.Clock, open: open, recovery: LiteComposition.RecoveryFence(f,
             LiteComposition.TargetFence(f.Launches, () => new AgentMessagingSettings { Remote = f.Remote }, () => true),
@@ -166,9 +166,13 @@ public sealed class AgentLiteDeliveryTests
                 Assert.Empty(f.Typed);
             }
             f.Status = SessionStatus.Idle;
-            using var reopened = DurableComposition(f, folder);
+            var enabled = false;
+            using var reopened = DurableComposition(f, folder, enabled: () => enabled);
             await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
+            enabled = true; reopened.Resolve();
             await pump.WhenIdleAsync();
+            for (var i = 0; reopened.HasPending(Target) && i < 9; i++)
+            { f.Clock.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync(); }
             Assert.Equal(ids.Select(id => id.ToString()), f.Typed.Select(r => r.Text!.Split("|id=")[1].Split('|')[0]));
             Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Delivered, reopened.Status(id, Target, sender)!.State));
             Assert.False(reopened.HasPending(Target));
@@ -257,6 +261,7 @@ public sealed class AgentLiteDeliveryTests
             Assert.Empty(f.Typed);
             Assert.Single(f.Log, l => l.StartsWith("lite deliver: from", StringComparison.Ordinal));
             Assert.Equal(DeliveryOfferState.Refused, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
+            Assert.Equal(!payload, lane.Uncertain);
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }

@@ -47,8 +47,7 @@ Target-host `lite refused:` rows contain bounded target/request identifiers and
 a closed cause, never message text. `State`, `Question`, `Journal`, `ReplayFull`,
 `TargetCap` (legacy admission) and `Rate` distinguish previously flattened busy
 causes. A receiver `Delivery` row is the callback boundary; LiteDeliver logs its
-specific guard separately. Only offers with recoverable process binding are durable `queued`;
-other pending offers remain memory only.
+specific guard separately. Memory-only `pending` is not durable `queued` acceptance.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."
