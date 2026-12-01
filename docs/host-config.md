@@ -90,6 +90,13 @@ with schema 1, run ID, machine, UTC time, mode, `ended`, and `kept` with reasons
 Unavailable evidence writes a sanitized `problem`, not an empty success.
 Filesystem receipt failures are logged, do not report a successful cycle, and
 do not fault later timer ticks or host shutdown.
+GUID-named receipts are retained for seven days, capped at 256 files and 16 MiB,
+including the next receipt. Oldest unpinned receipts go first; unrelated files
+and links are not pruned. `approvedReceipt` pins its receipt by run ID, filename
+or path, even beyond the age limit. If evidence acquisition cannot establish
+the approval setting, nothing is pruned. A full budget (including pinned bytes)
+refuses new receipts with a logged failure rather than deleting approval
+evidence or growing without limit; later timer ticks still run.
 Receipts live in that host's private profile; no central scheduler or durable
 fleet ownership is introduced. If the host leaves, its cycles stop.
 This slice has no stop adapter: even `live: true` remains dry-run, and `ended`
