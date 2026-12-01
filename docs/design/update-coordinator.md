@@ -2,6 +2,15 @@
 
 Follow-up: https://github.com/danswett/agent-bridge/issues/2869.
 
+The [product-only two-machine upgrade/recovery acceptance matrix](../parity-checklist.md#product-only-two-machine-upgrade-and-recovery-acceptance)
+extends the clean-machine release gate for
+[#4914](https://github.com/danswett/agent-bridge/issues/4914).
+It is docs/test-design only, NOT RUN and not live-ready: no deployed coordinator,
+engine drain/resume, native/power-loss result or activation is established.
+Its future disposable-Azure run requires separate Quality/SRE authorization;
+it neither replaces this design's acceptance/activation custody nor authorizes
+the existing-fleet-VM proof described below.
+
 ## Status and landing rule (read first)
 
 This is the design of the side-by-side update coordinator stack, carried from
