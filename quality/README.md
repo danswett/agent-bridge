@@ -1252,7 +1252,11 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
     Hang artifacts use rebuilt TRX with fixed watchdog/abort messages instead. Original local
     evidence and all test, packaging and release verdicts are unchanged; missing coverage is
     explicitly unavailable, malformed input prevents publication, and no raw-file fallback exists.
+    All three staging steps are best-effort: a refusal skips their uploads without failing
+    an otherwise green job or skipping later tests or packaging.
     This does not enable self-hosted routing or satisfy runner admission.
+    Verify changes with `quality/test-public-results.ps1`, `quality/test-product-crash.ps1`
+    and the `AgentBridge.Quality.Tests` project.
   - **Gates:** no global percentage, which mostly rewards trivial tests. Instead:
     1. **Diff coverage**: changed lines are at least 80% covered in ring 1. It's advisory for
        the first month, then required.

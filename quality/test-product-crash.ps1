@@ -23,7 +23,10 @@ try {
     & ([scriptblock]::Create(($step.Groups[1].Value -replace '(?m)^          ', '')))
     Require ($script:collected[-1] -match '^dotnet test AgentBridge.slnx .* --blame-crash$') 'The unfiltered whole solution must also record crashes.'
     Require (-not $script:collected[-1].Contains('--filter')) 'Whole-solution runs must not gain a test filter.'
-    Require ($workflow.Contains('public-hang-sequences/sequence-*.xml')) 'Public diagnostics must remain execution sequences only.'
+    $hang = [regex]::Match($workflow, '(?ms)^      - name: Keep public hang outcomes, never raw sequences or dumps\r?\n.*?(?=^      - name:)')
+    Require $hang.Success 'The public hang diagnostics upload must exist.'
+    Require ($hang.Value.Contains("failure() && steps.public-results.outcome == 'success'")) 'Public hang diagnostics require successfully rebuilt results.'
+    Require ($hang.Value -match '(?m)^          path: \$\{\{ runner.temp \}\}/public-product-results/trx/\r?$') 'Public hang diagnostics must use rebuilt TRX only.'
     . (Join-Path $PSScriptRoot 'dotnet-test-command.ps1')
     foreach ($inputCommand in 'dotnet test tests/Example -c Release', 'dotnet test selected.slnf --blame-crash --filter "Category!=Process"') {
         $actual = Add-DotnetCrashBlame $inputCommand

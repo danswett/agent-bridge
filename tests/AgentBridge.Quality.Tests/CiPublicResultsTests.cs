@@ -9,7 +9,7 @@ namespace AgentBridge.Quality.Tests;
 public sealed class CiPublicResultsTests
 {
     [Fact]
-    public void Diagnostic_uploads_only_consume_successfully_rebuilt_outputs_including_retries_and_hangs()
+    public void Diagnostic_staging_is_best_effort_but_uploads_require_successfully_rebuilt_outputs_including_retries_and_hangs()
     {
         var yaml = new YamlStream();
         yaml.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
@@ -22,6 +22,7 @@ public sealed class CiPublicResultsTests
             string Field(YamlMappingNode node, string key) => node.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : "";
             var steps = (YamlSequenceNode)((YamlMappingNode)jobs.Children[new YamlScalarNode(job)]).Children[new YamlScalarNode("steps")];
             var staging = steps.Children.Cast<YamlMappingNode>().Single(s => Field(s, "id") == stage);
+            Assert.Equal("true", Field(staging, "continue-on-error"));
             Assert.Contains("quality/stage-ci-diagnostics.ps1", Field(staging, "run"), StringComparison.Ordinal);
             Assert.Contains(directory, Field(staging, "run"), StringComparison.Ordinal);
             if (job == "product")
