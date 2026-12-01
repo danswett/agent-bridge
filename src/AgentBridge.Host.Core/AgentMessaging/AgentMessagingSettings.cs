@@ -25,7 +25,7 @@ namespace AgentBridge.Host.Core.AgentMessaging;
 //                    consumer yet either: PR4's Settings control (docs/design/beta-messaging.md) is the first.
 //
 // Only a clean absent key is on. An explicit "off" (which the kill writes), an unknown value, a
-// section that is not an object, any problem in a section without remote or scope, or a file that cannot
+// section that is not an object, any policy problem in a section without remote or scope, or a file that cannot
 // be read (Closed) is off. Invalid list entries are ignored. Installs/upgrades never write these keys.
 //
 // A change needs no restart: HostSettings.CurrentAgentMessaging(folder) is called per message, which reads
@@ -51,6 +51,8 @@ public sealed record AgentMessagingSettings
     public bool AllowAllTargets { get; init; }
     public bool AllowAllLaunchedTargets { get; init; }
     public bool LaneDelivery { get; init; }
+    public LaneBacklogThresholds LaneBacklog { get; init; } = new();
+    public IReadOnlyList<string> ObservationProblems { get; init; } = [];
     public bool ClaudeBusyQueue { get; init; }
     public IReadOnlyList<string> AllowAllTargetSessions { get; init; } = [];
 
@@ -131,6 +133,13 @@ public sealed record AgentMessagingSettings
         if (!settings.RemoteSet && problems.Count > 0) { settings = settings with { Remote = Off }; }
         if (!settings.RemoteEnabled || !settings.RemoteSet) { settings = settings with { AllowAllTargets = false }; }
         if (!settings.RemoteEnabled || !settings.RemoteSet) { settings = settings with { AllowAllLaunchedTargets = false, LaneDelivery = false, ClaudeBusyQueue = false }; }
+        // Observation diagnostics must not enter the policy problems that refuse host actions.
+        if (s.TryGetProperty("laneBacklog", out var backlog))
+        {
+            var observationProblems = new List<string>();
+            settings = settings with { LaneBacklog = LaneBacklogThresholds.Read(backlog, observationProblems),
+                ObservationProblems = observationProblems.Count == 0 ? [] : observationProblems };
+        }
         return (settings, problems);
     }
 }

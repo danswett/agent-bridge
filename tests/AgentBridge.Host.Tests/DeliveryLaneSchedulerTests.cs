@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Protocol;
@@ -109,6 +110,41 @@ public sealed class DeliveryLaneSchedulerTests
             Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(id, "target", sender).State);
         }
         Assert.Equal(ids.Select(id => id.ToString()), f.Sent.Select(h => h.Id));
+    }
+
+    [Fact]
+    public async Task Backlog_tracks_pending_age_and_opaque_senders_and_excludes_handed_off_items()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        var first = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", new("same", "First name"), "first", () => true);
+        f.Clock.Advance(TimeSpan.FromMinutes(12));
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("same", "New name"), "second", () => true);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("same", Owner: true), "owner", () => true);
+        f.Scheduler.Offer(Guid.NewGuid(), "other", new("other"), "other", () => true);
+        Assert.Equal(new DeliveryBacklog(3, 720, 2, "backingUp"), f.Scheduler.Backlog("target"));
+        Assert.Contains("pending (backlog 3, oldest 12.0 min)", f.Scheduler.Query(first, "target", new("same")).Reason);
+        Assert.Equal("overloaded", f.Scheduler.Backlog("target", new LaneBacklogThresholds { BackingUpDepth = 2, OverloadedDepth = 3 }).Pressure);
+        await f.Next();
+        Assert.Equal(new DeliveryBacklog(2, 720, 1, "backingUp"), f.Scheduler.Backlog("target"));
+        await f.Next();
+        Assert.Equal(DeliveryBacklog.Empty, f.Scheduler.Backlog("target"));
+        Assert.Equal(1, f.Scheduler.Backlog("other").Depth);
+    }
+
+    [Theory]
+    [InlineData(4, 600, "normal")]
+    [InlineData(5, 0, "backingUp")]
+    [InlineData(14, 1800, "backingUp")]
+    [InlineData(15, 0, "overloaded")]
+    [InlineData(1, 600.001, "backingUp")]
+    [InlineData(1, 1800.001, "overloaded")]
+    public void Backlog_uses_inclusive_depth_and_strict_age_thresholds(int depth, double age, string pressure)
+    {
+        using var f = new Fake(dispatch: true);
+        for (var i = 0; i < depth; i++) { f.Scheduler.Offer(Guid.NewGuid(), "target", new("a"), "body", () => true); }
+        f.Clock.Advance(TimeSpan.FromSeconds(age));
+        Assert.Equal(pressure, f.Scheduler.Backlog("target").Pressure);
     }
 
     [Fact]
