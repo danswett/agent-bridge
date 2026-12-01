@@ -25,8 +25,8 @@ rows"); the remote launch it proves is described there and in [fleet-grants-cli.
    peers that trust each other (the existing own-peer trust).
 3. The target host holds a receiver-side grant for the source agent session, with caps and a kill switch the run can
    read back. The grant is **person-issued** for the run; no builder or script creates, widens or reuses one. Any
-   person action the run needs (the grant, an induced restart or reconnect) is approved by that person **at run time**.
-4. Real fleet launches on SRE R6's pre-recorded pair/placement only; no new VMs, synthetic work, fault injection or real-HA testing.
+   grant approval is person-only **at run time**; induced restarts/reconnects are fake/test-suite only, never on live work or any fleet VM.
+4. Real fleet launches on SRE R6's pre-recorded pair/placement only; no new VMs or synthetic work. Induced cases are fake/test-suite only, never on live work or any fleet VM.
 
 ## What runs
 
@@ -110,8 +110,7 @@ A canary qualifies the launch-default switch only if **all** of the following ho
 **CANARY** section fixes its numbers before request 1; the receipt never chooses or changes them.
 
 1. **N = 20 consecutive clean real Host launches**, with no hidden retry, failed launch excused or gap concealed.
-   Switch only after their 5-minute checks AND the retained 3-hour floor is met or explicitly ruled on by the owner; Quality records pending status.
-   Fewer than 20 is not qualification. HA twins are waived, not counted as passed.
+   Switch after their 5-minute checks; the Chief's Dec 1 ruling drops the soak floor. Fewer than 20 is not qualification; HA twins are waived, not counted as passed.
 
 2. **Every real launch** gets immediate and **5-minute-late** checks: tool result, registry/session list and
    canonical `find-nodes` lookup, plus the retained all-new-session/started-row/counter checks. A failed/unconfirmed
@@ -125,15 +124,13 @@ A canary qualifies the launch-default switch only if **all** of the following ho
 7. Every case can be recomputed from the raw per-request records SRE keeps (see "Witness and receipt"); the 15 minute launch status store is never relied on after the run.
 8. **Monitor EVERY launch after switching; FIRST double/lost/HA fallback automatically restores HA and resets to ZERO, owned by SRE R6.** Other failures require immediate rollback/reset, never a second failure.
 
-Preserve failures; never excuse load or retry until passing. Missing evidence/silence is not qualification. The former 3-hour floor including builders working is **pending owner ruling**, not silently waived.
-The waived HA comparison is **NOT COVERED** and does **not** make this Host-only run INCONCLUSIVE;
-this exception does not waive an unreadable retained check, a fallback or a table mismatch.
+Preserve failures; never excuse load or retry until passing. Missing evidence/silence is not qualification. No soak floor delays the 20-clean switch; monitoring continues afterward. The waived HA comparison is **NOT COVERED** and does **not** make this Host-only run INCONCLUSIVE; this exception does not waive an unreadable retained check, a fallback or a table mismatch.
 
 ## Witness and receipt
 
 - **SRE R6 executes and keeps the raw records off-repo; Quality Q12 reads them against the bars and attests.**
   The builder never witnesses it, and neither role writes the run plan numbers after the first request.
-- The receipt **copies the run plan's numbers unchanged** (N, every floor, the window, the hosts and pairs) and attaches the
+- The receipt **copies the canary numbers unchanged** (N, live cap, late check, hosts and pairs) and attaches the
   plan, then records the **actual** count and denominator against each one. It also names the source and target build heads,
   the date, each case's result and the request ids. It carries no secret, token, private URL/path, machine name or prompt text.
 - **Raw records and hashes.** SRE keeps every raw per-request record off the repository (command outputs, receipts,
@@ -162,14 +159,13 @@ Rollback is **HA kept**: nothing on this gate deletes HA code (deletion needs E4
 - If a Host-path request is `unconfirmed`, rolling back does not resend it: it is resolved by `launches status` first.
 ## Person steps
 
-Authority/controls remain person-only; no agent substitutes. The historical relay-drop reference is NOT a canary step or fault-injection approval.
+Authority/controls remain person-only; no agent substitutes. The retired relay-drop reference is fake/test-suite only, never operational instructions for live work or any fleet VM.
 
 - **Grant:** the person who owns the hosts' account issues the grant for the canary and confirms it on the host's
   own person surface (the app), after seeing its scope and caps. Nothing issues, widens or confirms it for them.
-- **No induced events:** no credential revocation, kill-switch change or relay drop; separately authorized person operations are not canary steps.
+- **No induced events:** no credential revocation, kill-switch change, restart/reconnect or relay drop on live work or any fleet VM; induced cases are fake/test-suite only.
 - **What they press** is recorded per host in the run plan (the control, the host, the time); Quality/SRE writes the exact
-  control names there, and the receipt records each press with the time. The owner approves each induced event at run time
-  before it happens, and this document grants none of them.
+  control names there, and the receipt records each grant/cutover/rollback press with its time. No live induced event is authorized.
 
 ## Names, and ending the sessions the run starts
 
