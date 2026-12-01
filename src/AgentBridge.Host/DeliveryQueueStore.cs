@@ -18,6 +18,7 @@ internal sealed class DeliveryQueueStore
     internal static readonly JsonSerializerOptions PayloadJson = new(JsonSerializerDefaults.Web)
         { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     readonly string folder;
+    internal Action<string, string>? BeforePublish { get; init; }
 
     internal DeliveryQueueStore(string folder)
     {
@@ -45,17 +46,19 @@ internal sealed class DeliveryQueueStore
             if (plain.Length > MaxItemBytes) { throw new InvalidDataException("Queued payload exceeds the message byte limit."); }
             var bytes = Protect(plain, unprotect: false);
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            var created = false;
             try
             {
-                using (var stream = PrivateFolder.CreateNew(temp))
-                {
-                    stream.Write(bytes);
-                    stream.Flush(true);
-                }
-                File.Move(temp, path);
+                // Keep the writer open through publication, so exclusive orphan cleanup cannot race it.
+                using var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.Delete);
+                created = true;
+                stream.Write(bytes);
+                stream.Flush(true);
+                BeforePublish?.Invoke(temp, path);
+                DeliveryQueueFiles.Publish(temp, path);
                 return true;
             }
-            finally { if (File.Exists(temp)) { File.Delete(temp); } }
+            finally { if (created) { File.Delete(temp); } }
         }
         finally { CryptographicOperations.ZeroMemory(plain); }
     }
@@ -71,6 +74,7 @@ internal sealed class DeliveryQueueStore
 
     internal DeliveryQueueItem[] ReadAll(Action<string> log, Action<Guid>? unavailable = null)
     {
+        CleanupStaging(log);
         List<DeliveryQueueItem> items = [];
         foreach (var file in Directory.EnumerateFiles(folder, "*.bin"))
         {
@@ -82,6 +86,21 @@ internal sealed class DeliveryQueueStore
             }
         }
         return [.. items];
+    }
+
+    void CleanupStaging(Action<string> log)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        foreach (var file in Directory.EnumerateFiles(folder, "*.tmp"))
+        {
+            var parts = Path.GetFileName(file).Split('.');
+            if (parts.Length != 4 || parts[1] != "bin" || parts[3] != "tmp" ||
+                !Guid.TryParseExact(parts[0], "N", out var request) || request == Guid.Empty ||
+                !Guid.TryParseExact(parts[2], "N", out var attempt) || attempt == Guid.Empty) { continue; }
+            try { DeliveryQueueFiles.RemoveStaging(file); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { log($"queued staging cleanup failed ({e.GetType().Name}); retained for retry"); }
+        }
     }
 
     static bool Unavailable(Exception e) =>

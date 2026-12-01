@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -27,6 +28,71 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         Assert.False(store.Save(item with { Body = "different" }));
         store.Remove(item.Request);
         Assert.Empty(store.ReadAll(Assert.Fail));
+    }
+
+    [Fact]
+    public void Recovery_cleans_only_unpublished_temps_and_preserves_a_live_writer_and_unknown_names()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var store = new DeliveryQueueStore(folder); var item = Item(); store.Save(item);
+        var root = Path.Combine(folder, "delivery-queue");
+        var orphan = Path.Combine(root, $"{Guid.NewGuid():N}.bin.{Guid.NewGuid():N}.tmp");
+        var active = Path.Combine(root, $"{Guid.NewGuid():N}.bin.{Guid.NewGuid():N}.tmp");
+        var unknown = Path.Combine(root, "unowned.tmp");
+        File.WriteAllBytes(orphan, [1, 2, 3]); File.WriteAllBytes(unknown, [4, 5, 6]);
+        List<string> logs = [];
+        using (var writer = new FileStream(active, FileMode.CreateNew, FileAccess.Write, FileShare.Delete))
+        {
+            writer.Write([7, 8, 9]);
+            Assert.Equal(item, Assert.Single(new DeliveryQueueStore(folder).ReadAll(logs.Add)));
+            Assert.False(File.Exists(orphan));
+            Assert.True(File.Exists(active)); Assert.True(File.Exists(unknown));
+            Assert.Contains(logs, line => line.Contains("staging cleanup", StringComparison.Ordinal));
+        }
+        Assert.Equal(item, Assert.Single(store.ReadAll(Assert.Fail)));
+        Assert.False(File.Exists(active)); Assert.True(File.Exists(unknown));
+    }
+
+    [Fact]
+    public void Publication_failure_preserves_a_racing_UUID_and_cannot_acknowledge_or_enqueue_an_offer()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        List<string> logs = []; var item = Item(); byte[] competing = [4, 5, 6];
+        var store = new DeliveryQueueStore(folder)
+        {
+            BeforePublish = (temp, destination) =>
+            {
+                Assert.Empty(new DeliveryQueueStore(folder).ReadAll(logs.Add));
+                Assert.True(File.Exists(temp));
+                File.WriteAllBytes(destination, competing);
+            },
+        };
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, Assert.Fail);
+        var gate = new DeliveryGate(TimeProvider.System);
+        var scheduler = new DeliveryLaneScheduler(journal, gate, _ => (false, true),
+            (_, _, _) => throw new InvalidOperationException("No keys may be submitted."),
+            _ => Assert.Fail("No delivery notice expected."), TimeProvider.System)
+        { QueueStore = store, Dispatch = (_, _) => throw new InvalidOperationException("No dispatch expected.") };
+        var error = Assert.Throws<IOException>(() => scheduler.Offer(item.Request, item.Target, item.Sender, item.Body,
+            () => true, durable: item));
+        Assert.IsType<System.ComponentModel.Win32Exception>(error.InnerException);
+        Assert.Null(journal.Find(item.Request)); Assert.Empty(scheduler.PendingTargets());
+        Assert.Equal(DeliveryOfferState.Refused, scheduler.Query(item.Request, item.Target, item.Sender).State);
+        var root = Path.Combine(folder, "delivery-queue");
+        Assert.Equal(competing, File.ReadAllBytes(Path.Combine(root, item.Request.ToString("N") + ".bin")));
+        Assert.Empty(Directory.GetFiles(root, "*.tmp"));
+        Assert.Contains(logs, line => line.Contains("staging cleanup", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Write_through_publication_and_recovery_support_long_Unicode_profile_paths()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var nested = Path.Combine(folder, new string('p', 100), "\u6d4b\u8bd5-" + new string('q', 100), new string('r', 60));
+        var store = new DeliveryQueueStore(nested); var item = Item();
+        Assert.True(store.Save(item));
+        Assert.Equal(item, Assert.Single(new DeliveryQueueStore(nested).ReadAll(Assert.Fail)));
+        Assert.Empty(Directory.GetFiles(Path.Combine(nested, "delivery-queue"), "*.tmp"));
     }
 
     [Fact]
