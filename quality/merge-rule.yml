@@ -68,6 +68,15 @@ arm64_waiver:
     - app-installer (win-arm64)
     - product (windows-11-arm)
 
+# Owner Nov 30 21:23 PT: Apple is unused; do not hold merges for its native check.
+# Separate from arm64: only this exact github-actions job in Apple clients may waive FAILURE.
+# Cancelled, skipped and timed-out results are not waived; any other failure still blocks.
+# Every receipt must say "native unverified". Remove when the FolderTrustView Swift lint fix
+# lands (Engineering R14), or at Dec 7, 2026, 00:00 PT, whichever comes first.
+native_waiver:
+  jobs: [native-clients]
+  expires_at: "2026-12-07T00:00:00-08:00"
+
 # Owner decision (#2454, Nov 22 15:25), while Codex is down: a second receipt (independent-review-2) whose description is exactly
 # this text stands in for the second model family, next to a successful first receipt that names a model family, and never for the
 # first. OFF unless the repository variable CODEX_WAIVER is exactly "on" (unset is off). Revert this block when Codex returns.
@@ -105,6 +114,7 @@ main_green:
     - light
     - app (win-x64)
     - app (win-arm64)
+  # native-clients is in apple.yml, not this CI job list; do not add a new main-green gate.
   # Exact job or matrix-family name -> case-sensitive step globs. Never list tests or builds, or
   # source-dependent installs (npm ci, Playwright's pin, its system-packages action), which fail
   # the same way on every attempt for a bad lockfile or pin.

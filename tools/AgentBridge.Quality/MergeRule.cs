@@ -21,6 +21,7 @@ sealed class MergeRuleConfig
     public List<string> IgnoreWorkflows { get; set; } = [];
     public MainGreenConfig MainGreen { get; set; } = new();
     public Arm64WaiverConfig? Arm64Waiver { get; set; }
+    public NativeWaiverConfig? NativeWaiver { get; set; }
     public CodexWaiverConfig? CodexWaiver { get; set; }
     public CopilotWaiverConfig CopilotWaiver { get; set; } = new();
     public List<string> SensitivePaths { get; set; } = [];
@@ -79,6 +80,9 @@ sealed class MergeRuleConfig
         if (config.Arm64Waiver is { } arm64 && (arm64.Jobs is null || arm64.Jobs.Count != 3 || arm64.Jobs.Distinct(StringComparer.Ordinal).Count() != 3
             || !arm64.Jobs.All(name => arm64.Allows(name, "failure"))))
             throw new FormatException("arm64_waiver needs exactly the three arm64 jobs.");
+        if (config.NativeWaiver is { } native && (native.Jobs is null || native.Jobs.Count != 1
+            || native.Jobs[0] != "native-clients" || !native.ValidExpiry(out _)))
+            throw new FormatException("native_waiver needs exactly native-clients and an offset expires_at no later than Dec 7, 2026, 00:00 PT.");
         if (config.CodexWaiver is { } codex && (codex.Switch != "CODEX_WAIVER" || string.IsNullOrEmpty(codex.Description) || codex.Description != codex.Description.Trim()))
             throw new FormatException("codex_waiver needs CODEX_WAIVER and a description with no surrounding spaces.");
         return config;
@@ -129,6 +133,22 @@ sealed class Arm64WaiverConfig
     public bool Allows(string name, string? conclusion) => conclusion == "failure"
         && (name is "app (win-arm64)" or "app-installer (win-arm64)" or "product (windows-11-arm)")
         && Jobs is not null && Jobs.Contains(name, StringComparer.Ordinal);
+}
+
+sealed class NativeWaiverConfig
+{
+    public List<string> Jobs { get; set; } = [];
+    public string ExpiresAt { get; set; } = "";
+
+    public bool ValidExpiry(out DateTimeOffset expiry) =>
+        DateTimeOffset.TryParseExact(ExpiresAt, "yyyy-MM-dd'T'HH:mm:sszzz",
+            System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out expiry)
+        && expiry <= new DateTimeOffset(2026, 12, 7, 8, 0, 0, TimeSpan.Zero);
+
+    public bool Allows(string name, string? conclusion, DateTimeOffset now) =>
+        conclusion == "failure" && name == "native-clients"
+        && Jobs is not null && Jobs.Contains(name, StringComparer.Ordinal)
+        && ValidExpiry(out var expiry) && now < expiry;
 }
 
 /// <summary>
@@ -187,7 +207,7 @@ sealed record RunFact(string Status, string? Conclusion);
 /// A check run or status on the head: success, pending or failure, and GitHub's word for it.
 /// <c>PostMerge</c>: a post-merge tier job that hasn't passed, counted as success but shown.
 /// </summary>
-sealed record CheckFact(string Name, string State, string? Detail, long? WaivedRunId = null, bool PostMerge = false);
+sealed record CheckFact(string Name, string State, string? Detail, long? WaivedRunId = null, bool PostMerge = false, bool NativeUnverified = false);
 
 sealed record PullRequestFacts(
     int Number,
@@ -353,6 +373,11 @@ static class MergeRule
         foreach (var runId in pr.Checks.Where(c => c.WaivedRunId is not null).Select(c => c.WaivedRunId).Distinct())
             if (receipt?.State != "success" || !Regex.IsMatch(receipt.Description ?? "", $@"(?<!\d){runId}(?!\d)"))
                 failures.Add($"the independent review receipt must name waived CI run {runId}");
+        var nativeUnverified = pr.Checks.Any(c => c.NativeUnverified);
+        if (nativeUnverified)
+            foreach (var required in needsSecond ? new[] { receipt, second } : new[] { receipt })
+                if (required?.State != "success" || !(required.Description ?? "").Contains("native unverified", StringComparison.Ordinal))
+                    failures.Add("each required review receipt must note native unverified");
         if (second is { State: "failure" or "error" })
             failures.Add($"the second review of {sha} failed: {second.Description}");
 
@@ -396,6 +421,11 @@ static class MergeRule
         var description = state == "success"
             ? $"{(copilot ? $"Copilot reviewed {sha}" : needsSecond ? (ownerWaived ? $"One model family's review and the owner waiver ({config.CodexWaiver!.Description})" : "Two model families' reviews on file") : "Independent review on file")}; every check passed{(copilot ? "; independent review on file" : "")}{(main.State != "success" ? $"; fixes-main tests-only bypass used" : "")}"
             : Capitalize(string.Join("; ", reasons));
+        if (nativeUnverified)
+        {
+            if (state == "success") description = $"native unverified; {description}";
+            reasons.Add("native unverified: native-clients failure waived");
+        }
         // Blocking reasons first: alerts are informational, and the 140-character cut must never
         // drop a hold. The detailed log names every alert.
         if (main.Alerts.Count > 0)

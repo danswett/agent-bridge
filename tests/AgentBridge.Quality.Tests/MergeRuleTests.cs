@@ -3296,6 +3296,140 @@ public class MergeRuleTests
             extraStatuses: [new { context = "independent-review", state = "SUCCESS", description = receipt,
                 createdAt = "2026-11-03T20:01:00Z", creator = new { login = "danswett" } }]);
 
+    const string NativeWaiverYaml = """
+        native_waiver:
+          jobs: [native-clients]
+          expires_at: "2026-12-07T00:00:00-08:00"
+        """;
+    static readonly DateTimeOffset NativeExpiry = new(2026, 12, 7, 8, 0, 0, TimeSpan.Zero);
+
+    static PullRequestFacts NativeFacts(MergeRuleConfig config, string name = "native-clients", string result = "FAILURE",
+        string workflow = "Apple clients", string slug = "github-actions", string runResult = "FAILURE",
+        DateTimeOffset? now = null, params object[] extraJobs)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, extraSuites:
+            [Suite(slug, Workflow(500, workflow), "COMPLETED", runResult,
+                [Job(5000, name, "COMPLETED", result), .. extraJobs])]));
+        return MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"),
+            config, now: now ?? NativeExpiry.AddSeconds(-1)) with
+        {
+            Reviews = [],
+            Statuses = [First() with { Description = "CLEAN claude-sonnet-5.5; native unverified" }],
+        };
+    }
+
+    [Theory]
+    [InlineData("native-clients", "FAILURE", "Apple clients", "github-actions", "FAILURE", -1, "success")]
+    [InlineData("native-clients", "CANCELLED", "Apple clients", "github-actions", "FAILURE", -1, "failure")]
+    [InlineData("native-clients", "TIMED_OUT", "Apple clients", "github-actions", "FAILURE", -1, "failure")]
+    [InlineData("native-clients", "SKIPPED", "Apple clients", "github-actions", "FAILURE", -1, "failure")]
+    [InlineData("native-clients", "FAILURE", "Apple clients", "github-actions", "CANCELLED", -1, "failure")]
+    [InlineData("native-clients", "FAILURE", "Apple clients", "github-actions", "TIMED_OUT", -1, "failure")]
+    [InlineData("native-clients", "FAILURE", "Apple clients", "github-actions", "STARTUP_FAILURE", -1, "failure")]
+    [InlineData("native-clients (macos-15)", "FAILURE", "Apple clients", "github-actions", "FAILURE", -1, "failure")]
+    [InlineData("Native-clients", "FAILURE", "Apple clients", "github-actions", "FAILURE", -1, "failure")]
+    [InlineData("native-clients", "FAILURE", "Other", "github-actions", "FAILURE", -1, "failure")]
+    [InlineData("native-clients", "FAILURE", "Apple clients", "another-app", "FAILURE", -1, "failure")]
+    [InlineData("native-clients", "FAILURE", "Apple clients", "github-actions", "FAILURE", 0, "failure")]
+    [InlineData("native-clients", "FAILURE", "Apple clients", "github-actions", "FAILURE", 1, "failure")]
+    public void The_native_waiver_only_excuses_its_exact_Actions_failure_before_expiry(
+        string name, string result, string workflow, string slug, string runResult, int seconds, string state)
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + "\n" + NativeWaiverYaml);
+        var facts = NativeFacts(config, name, result, workflow, slug, runResult, NativeExpiry.AddSeconds(seconds));
+        var verdict = MergeRule.Evaluate(config, MainGreen, facts)!;
+        Assert.Equal(state, verdict.State);
+        if (state == "success")
+        {
+            Assert.StartsWith("native unverified;", verdict.Description, StringComparison.Ordinal);
+            Assert.Contains(facts.Checks, c => c.Name == "native-clients" && c.NativeUnverified && c.Detail == "failure");
+        }
+    }
+
+    [Theory]
+    [InlineData("lint")]
+    [InlineData("")]
+    public void A_native_waiver_never_hides_another_failed_job(string name)
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + "\n" + NativeWaiverYaml);
+        var facts = NativeFacts(config, extraJobs: [Job(5002, name, "COMPLETED", "FAILURE")]);
+        Assert.Equal("failure", MergeRule.Evaluate(config, MainGreen, facts)!.State);
+        Assert.Contains(facts.Checks, c => c.Name == "Apple clients" && c.State == "failure");
+        Assert.Equal("failure", MergeRule.Evaluate(Config, MainGreen, NativeFacts(Config))!.State);
+    }
+
+    [Theory]
+    [InlineData(-1, "success")]
+    [InlineData(0, "failure")]
+    public void The_command_uses_its_clock_for_the_native_waiver(int seconds, string state)
+    {
+        var path = WriteConfig();
+        File.AppendAllText(path, "\n" + NativeWaiverYaml);
+        var github = new FakeGitHub(WaiverPullRequest(name: "native-clients", workflow: "Apple clients",
+            receipt: "CLEAN claude-sonnet-5.5; native unverified"));
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--config", path, "--post"], new StringWriter(), github, OnMain,
+                () => NativeExpiry.AddSeconds(seconds));
+            Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Theory]
+    [InlineData(true, true, "success")]
+    [InlineData(false, true, "failure")]
+    [InlineData(true, false, "failure")]
+    public void Each_required_native_waiver_receipt_must_note_native_unverified(bool first, bool second, string state)
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + "\n" + NativeWaiverYaml);
+        var facts = NativeFacts(config) with
+        {
+            Files = [".github/workflows/apple.yml"],
+            Statuses = [First() with { Description = $"CLEAN claude-sonnet-5.5; {(first ? "native unverified" : "")}" },
+                Second() with { Description = $"CLEAN gpt-6.1-sol; {(second ? "native unverified" : "")}" }],
+        };
+        Assert.Equal(state, MergeRule.Evaluate(config, MainGreen, facts)!.State);
+    }
+
+    [Theory]
+    [InlineData("native-clients", "native-*")]
+    [InlineData("native-clients", "native-clients, lint")]
+    [InlineData("2026-12-07T00:00:00-08:00", "2026-12-07T00:00:01-08:00")]
+    [InlineData("2026-12-07T00:00:00-08:00", "2026-12-07T00:00:00")]
+    [InlineData("2026-12-07T00:00:00-08:00", "")]
+    public void A_broadened_native_waiver_or_invalid_expiry_fails_config_loading(string before, string after)
+    {
+        Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(ConfigYaml + "\n"
+            + NativeWaiverYaml.Replace(before, after, StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData("failure", -1, false, "success")]
+    [InlineData("failure", 0, false, "failure")]
+    [InlineData("cancelled", -1, false, "failure")]
+    [InlineData("timed_out", -1, false, "failure")]
+    [InlineData("failure", -1, true, "failure")]
+    public void Main_green_only_waives_a_listed_native_failure_before_expiry(
+        string conclusion, int seconds, bool otherFailed, string state)
+    {
+        var path = WriteConfig();
+        File.WriteAllText(path, File.ReadAllText(path).Replace("jobs: [light,", "jobs: [native-clients, light,", StringComparison.Ordinal)
+            + "\n" + NativeWaiverYaml);
+        var jobs = new[] { "plan", "light", "app (win-x64)", "app (win-arm64)", "product (ubuntu-latest)", "native-clients" }
+            .Select((name, id) => new { id, name, status = "completed", run_attempt = 1,
+                conclusion = name == "native-clients" ? conclusion : otherFailed && name == "light" ? "failure" : "success" });
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainJobs: JsonSerializer.Serialize(new { total_count = 6, jobs }));
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--all", "--config", path, "--post"], output, github, OnMain, () => NativeExpiry.AddSeconds(seconds));
+            Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            if (state == "success") Assert.Contains("native unverified", output.ToString(), StringComparison.Ordinal);
+        }
+        finally { File.Delete(path); }
+    }
+
     [Theory]
     [InlineData(null, -1)]
     [InlineData("on", -1)]

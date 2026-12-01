@@ -1440,6 +1440,19 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
   what is left of the app, puts the setting back and refuses to run if it cannot
   (`build/test-app-self-test-desktop.ps1`, fake boundaries).
   Offline test: `quality/test-arm64-waiver.ps1` (catalog suite `arm64-waiver-script`).
+- **Temporary native Apple waiver** (owner Nov 30, 21:23 PT: "no one is using apple right now
+  so don't let it slow anything down"). The separate `native_waiver` block waives only
+  `native-clients` **failure** from GitHub Actions' `Apple clients` workflow (no matrix).
+  Other jobs, apps, workflows and commit statuses are not waived; cancelled, timed-out or
+  skipped results cannot excuse a failed workflow. The raw check stays red. Every receipt
+  must note **native unverified**; when a failure is waived the evaluator requires that exact
+  phrase in each required receipt and shows it in the successful verdict.
+  Remove the block when Engineering R14's `FolderTrustView` Swift lint fix lands; it stops
+  applying at **Dec 7, 2026, 00:00 PT** regardless (`expires_at` requires an explicit offset
+  and cannot exceed that deadline). Missing or malformed expiry fails closed.
+  `main_green.jobs` currently contains no native job (`native-clients` lives in `apple.yml`,
+  not `ci.yml`); its exact-name failure waiver is also honored if explicitly listed.
+  This does not widen `arm64_waiver`, change publishing, or prove native correctness.
 - **The weekly report** (`weekly-report`, [weekly-report.yml](../.github/workflows/weekly-report.yml))
   is how the flake record gets read, so flakes are fixed rather than re-run. Every Monday at 08:00
   PT, `agent-bridge-quality report` reads the past 7 days from GitHub and the workflow comments it
