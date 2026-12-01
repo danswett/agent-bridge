@@ -2,8 +2,7 @@
 
 Part of #3924. Docs only. This is the real-launch canary plan for the launch-default evidence in
 [host-transport-evidence.md](host-transport-evidence.md) (what runs, the pass bar, the receipt) and the
-cutover rows in [fleet-grants.md](fleet-grants.md). REAL fleet work only after G9; no new/test VMs, synthetic launches or induced faults.
-Person-issued grants/approvals remain required. These docs grant no runtime approval or host/trust/credential/key/permission change; machine identities stay in private plans/raw records, never public receipts.
+cutover rows in [fleet-grants.md](fleet-grants.md). REAL work only after G9, under person-issued grants; no new/test VMs, synthetic launches or induced faults. These docs grant no runtime approval or host/trust/credential/key/permission change; host identities stay private.
 
 **Authority:** Nov 30 amendments relayed by Quality Q12: twin waiver about 22:24 PT; real fleet canary about 22:31 PT; **"20 clean, then switch default; keep monitoring every launch with auto-rollback"** about 22:33 PT. Times are relayed, unreconciled. Chief S24's 23:23 PT Nov 30 ruling removes the soak. HA comparison is **NOT COVERED**/waived, not INCONCLUSIVE or parity proof; zero HA fallbacks and Host-table mismatches remain required.
 
@@ -13,12 +12,10 @@ Slice L0: numbers are fixed before request 1, not chosen in the receipt. SRE R6 
 
 | Item | Fixed plan |
 |---|---|
-| Launch denominator | N = 20 CONSECUTIVE clean REAL fleet Host launches; 10 A-to-B and 10 B-to-A; then switch after their late checks. No HA twins or excluded failures |
-| Clean | Confirmed result, exactly 1 intended live session, first prompt delivered once, 0 double/lost/HA fallback and a clean 5-minute check; pre-send policy refusals count neither way |
-| Placement / names | ONE pair BOTH directions; A-to-B `SG Builder 1` through `SG Builder 10`, B-to-A `SG Worker 1` through `SG Worker 10`, only for actual assigned work |
+| Launch denominator / placement | N = 20 CONSECUTIVE clean REAL Host launches as defined in the design; ONE pair BOTH directions: 10 A-to-B named `SG Builder 1` through `SG Builder 10`, 10 B-to-A named `SG Worker 1` through `SG Worker 10`, actual assigned work only. Then switch after their late checks; no HA twins or excluded failures |
 | Live-session cap | 3 canary-launched sessions per target (6 across the pair); wait for actual work to finish, never end protected work for capacity |
 | Grant / receiver policy | Requested caps: 3/hour, 20/day, 3 live; effective caps intersect existing receiver policy (`FleetGrantLaunch`, `AgentLaunchLimits`). At most 3/origin/hour and 10/machine/hour, or lower configured limits; include existing usage and wait for headroom, never raise policy. Grant actions: `launch` / `stop`, NOT wire verbs `fleet.launch` / `fleet.end` |
-| Three-way / late checks | EVERY launch: tool result, host registry/session list and canonical `find-nodes` output, matched by manifest name/request id; retain ALL-new-session/started-row/counter checks too. Recheck at 5 minutes; no hidden strays |
+| Three-way / late checks | EVERY launch: tool result, host registry/session list and canonical `find-nodes`, matched by manifest name/request id; retain ALL-new-session/started-row/raw-usage reads. BEFORE equality, reconcile each usage component for independently proven exits/window expirations/refunds and other/proven-non-start admissions per the design; unknown adjustments are INCONCLUSIVE. Recheck at 5 minutes; retain raw proofs off-repo with hashes |
 | After the switch / rollback | Monitor/count EVERY launch, never stop at 20. FIRST double, lost launch OR HA fallback automatically restores HA and recounts from ZERO; SRE R6 owns rollback. Other failures also require immediate rollback/reset |
 | Prior induced schedule | **Not part of the canary; fake/test-suite only:** refusals 2 per kind (grant-missing/expired separately), 3 warm-ups; lost response 2; bursts 3 (3/3/2 launches); long prompts 3 (8/12/15 KiB); ONE restart + ONE reconnect on the old TEST pair BOTH directions. Never execute induced cases on live work or any fleet VM |
 | Tally | ONE off-repo Chief `host-canary-tally.txt`; launching coordinator appends after each 5-minute check: PT time, request/node/host, result, three-way/late checks, running count; Quality audits/attests and records resets |
@@ -206,14 +203,12 @@ the dead-man task runs that removal after N minutes.
 
 ## Steps
 
-Each step retains raw receipts, session/counter/audit reads and host evidence off-repo with hashes.
-
 | Step | Who | What | Evidence recorded |
 |---|---|---|---|
-| **S0** | SRE R6 | Complete CANARY; capture actual existing session lists, receiver counters and #1401 audit continuity/fallback evidence on both hosts | Plan and baseline reads |
+| **S0** | SRE R6 | Complete CANARY; capture existing sessions, raw grant usage, receiver admission/state records with actual `AdmittedAt`/read times, process-instance reconciliation and #1401 continuity/fallback evidence | Plan and baseline proofs; no assumed removals |
 | **S1** | **OWNER** (SRE asks) | In **Fleet > Grants > New grant**, review `launch`/`stop` actions (not `fleet.launch`/`fleet.end`), scope/caps/expiry; type the SHA-256 digest and press **Issue grant** (`GrantPrepare`, `GrantPersonDigest`, `GrantConfirm`) | Grant id, scope, requested/effective caps; no secret |
-| **S2** | SRE R6 | Route REAL fleet launches via `-Transport Host`, inside the cap; record every attempt, no replacement of failures | Receipt/exit, all new sessions, started rows and counter changes |
-| **S3** | Launching coordinator; SRE R6 keeps evidence | EVERY launch: immediate and 5-minute-late three-way/lost/fallback checks; append tally, count only clean launches | Raw reads/hashes; first-prompt-once proof; no prompt text |
+| **S2** | SRE R6 | Route REAL fleet launches via `-Transport Host`, inside the cap; record every attempt, no replacement of failures | Receipt/exit, all new sessions, started rows, raw usage and attributable admissions/state changes |
+| **S3** | Launching coordinator; SRE R6 keeps evidence | EVERY launch: immediate/5-minute-late three-way/lost/fallback checks; independently reconcile exits/window expirations/refunds/non-start and other admissions BEFORE counter equality, then tally only clean launches | Raw reads/hashes and adjustment proofs; first-prompt-once proof; unknown is INCONCLUSIVE, not assumed zero |
 | **S4** | Quality Q12, then normal cutover authority | Attest 20 consecutive clean launches and their 5-minute late checks, then switch the default to Host | Receipt copies fixed numbers unchanged; continuous monitoring/automatic rollback; no builder witness |
 | **S5** | SRE R6 owns rollback; Quality records reset | Keep counting EVERY launch; FIRST double/lost/HA fallback automatically restores HA and resets to ZERO; seeing coordinator stops Host launches, records failure and alerts SRE R6/Quality | Automatic rollback is required; the message/manual procedure is not a substitute; preserve setting/time/evidence |
 
@@ -239,8 +234,6 @@ Confirmed failures below require immediate rollback/reset. Unreadable/unattribut
 - a lost launch;
 - an unapproved person-only action, or any sign of a token, key, credential or prompt text in a kept record;
 - an attempted batch that would exceed the live-session cap; reaching the cap itself is allowed.
-
-REQUIRED, not shipped here: FIRST double/lost/HA fallback automatically restores HA and resets to ZERO; other failures also require immediate rollback/reset, no second failure or lead wait. Record the condition.
 
 ## Required wrapper flip and rollback (pending, not shipped here)
 

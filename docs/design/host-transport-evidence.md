@@ -33,17 +33,17 @@ Only REAL assigned fleet work via `-Transport Host`, on SRE R6's recorded pair/p
 
 | Case | Expected on the Host path |
 |---|---|
-| Granted launch | One session starts on the target and registers; the receipt's `outcome` is `started` and `registered` is true; the receiver's counters rise by exactly one |
+| Granted launch | One session starts on the target and registers; the receipt's `outcome` is `started` and `registered` is true; reconcile grant usage as below, not a raw +1 delta |
 | Same request id again | The recorded outcome comes back; no second session starts |
 | Replay of the sealed envelope | Refused (`policy`); nothing starts |
 | First 2.5 minutes after the target restarts | Refused (`policy`, the warm-up); nothing starts; a fresh request after the window starts one session |
 | Target offline | `target-offline` (exit 5, only when delivery provably did not happen); nothing is queued and nothing is sent to HA |
 | Source credential revoked or process gone | Sender refuses before any send (`person-required`, exit 4); nothing is sent |
-| Grant missing or expired | Refused `grant-missing` or `grant-expired` (exit 5); counters do not move |
-| Grant revoked | Refused `grant-revoked` (exit 5); counters do not move |
+| Grant missing or expired | Refused `grant-missing` or `grant-expired` (exit 5); no session starts for this request |
+| Grant revoked | Refused `grant-revoked` (exit 5); no session starts for this request |
 | Kill switch on (`launch.enabled` off or equivalent) | Refused `kill-switch` (exit 5); never another route |
 | Scope outside the grant or host policy | Refused `scope` (exit 5) |
-| Cap would be exceeded | Refused `grant-exhausted` (exit 5); counters do not move |
+| Cap would be exceeded | Refused `grant-exhausted` (exit 5); no session starts for this request |
 | Another receiving-host safety gate (including replay and the warm-up) | Refused `policy` (exit 5) |
 | Response lost after the send | `unconfirmed` (exit 7); resolved with `launches status --request <uuid> --json` on the target; never resent with a fresh id |
 | Peer not a trusted own-account host | Contract: `peer-not-trusted` before the launch send. Live fixture NOT COVERED; fake/test-suite only, never change trust. An absent/sender-only target id yields `target-offline`, not this refusal |
@@ -78,8 +78,7 @@ the replacement is G10 and G11 B and removal is E4.
 
 ### Host outcomes and denominators
 
-The denominator is 20 consecutive clean real Host launches: confirmed result, exactly one intended live session, first prompt delivered once, no double/lost/HA fallback and a clean 5-minute check.
-Pre-send policy refusals count neither way; same-id readback/replay earn no new launch. Never credit an unconfirmed start, resend it, or drop/replace a failure.
+A clean Host launch has a confirmed result, exactly one intended live session, first prompt delivered once, no double/lost/HA fallback and a clean 5-minute check. Pre-send policy refusals count neither way; same-id readback/replay earn no new launch. Never credit/resend an unconfirmed start or drop/replace a failure.
 
 **Counting doubles.** `launches list --json` includes request ids; correlate its rows by request id (`LaunchStatusCommands`).
 The store keeps one row per principal/request, so a duplicate session need not create another row. Count doubles from
@@ -92,34 +91,30 @@ request, and again after the 5 minute late wait, for each target compare three c
    attribute all new sessions by manifest/request id/name, including other known real launches, not just planned bursts.
    An unattributable session is INCONCLUSIVE pending investigation, not automatically a double or clean credit;
 2. the **started rows** in `launches list --json` for the same request;
-3. the **receiver's counter rise** for the grant (hourly, daily and live usage), read before and after.
+3. **reconciled grant usage** (hourly, daily and live), retaining raw before/after readings and applying the adjustments below before any start-count equality.
 
-All three must agree: one new start per fresh success, zero for refusals/repeats. Attribute other known real launches before judging;
-a same-id readback keeps its original started row, not another row/counter increment. More than one start for the SAME request is a double.
-Unassigned growth, disagreement or an unreadable count is INCONCLUSIVE, never clean credit; do not infer doubles from unrelated real work.
+Grant usage is rolling admissions, not starts (`GrantCounters.Count`/`Reconcile`). At immediate AND 5-minute checks, reconstruct each component from before/after read times, receiver-owned `AdmittedAt`, states and process-instance evidence; hourly/daily membership ends exactly at 1 hour/1 day.
+Before ANY equality, normalize each read interval componentwise: raw delta + proven removals (expiry, reconciled live exits, refused/failed live releases, `NotLaunched` refunds) - this interval's other-request admissions - this request's proven non-start admissions. Count each membership change once; refused/failed may still spend hourly/daily usage. Never infer no start from pending/abandoned.
+Compare the request's adjusted contribution with session/status evidence: one fresh success, zero new starts for refusals/repeats (retain the original status row). More than one session start for the SAME request is a double. Unproven adjustments, unexplained residuals, unreadable data or unattributed sessions are INCONCLUSIVE, never clean credit; proven adjustments alone are not failures.
 
 ## Pass bar
 
-A canary qualifies the launch-default switch only if **all** of the following hold. The runbook's
-**CANARY** section fixes its numbers before request 1; the receipt never chooses or changes them.
+All bars below must hold; the runbook's **CANARY** fixes plan numbers before request 1, never in the receipt.
 
-1. **N = 20 consecutive clean real Host launches** as defined above, then switch after their 5-minute checks. No hidden retries or excused failures; HA twins are waived, not counted as passed.
+1. **N = 20 consecutive clean real Host launches** as defined above, then switch after their 5-minute checks. No hidden retries or excused failures; HA twins are waived, not counted as passed. **Monitor EVERY launch afterward; FIRST double/lost/HA fallback automatically restores HA and resets to ZERO, owned by SRE R6.** Other failures require immediate rollback/reset.
 
 2. **Every real launch** gets immediate and **5-minute-late** tool-result, registry/session-list and canonical `find-nodes` checks, plus ALL-new-session/started-row/counter reads. Failed/unconfirmed then present within 5 minutes, or success without a session, is a lost launch, not a later credited success.
-3. **0 double launches**: for each request (its unique launch name), at most one session exists on the target, and the live-session, started-row and counter-rise counts agree.
+3. **0 double launches**: at most one session starts per request; its session/status evidence agrees with grant usage ONLY AFTER the independently proven adjustments above, never by equating raw usage deltas with starts.
 4. **0 HA fallbacks is observable without disposable HA** from #1401 `launches-*.jsonl` ([ha-gate-counters.md](ha-gate-counters.md), #3813): correlate `legacy-ha` LAUNCH intents to Host-requested canary launches by request/operation, target and manifest, even on failed actions.
    Explicit-HA requests, HA-only modes/ends and expected post-rollback HA use are not canary fallbacks. Read both targets per request/window; verify continuity and relevant `audit_write_failed` diagnostics/pending failures.
-   Unreadable/unattributable evidence is INCONCLUSIVE, never zero; use tool/result logs to corroborate route attribution. Historical rows cannot reconstruct HA twins.
+   Unreadable/unattributable evidence is INCONCLUSIVE, never zero; corroborate route attribution with tool/result logs. Historical rows cannot reconstruct HA twins: that comparison is **NOT COVERED**/waived, not automatic INCONCLUSIVE; all retained checks stand.
 5. **0 mismatches**: each Host outcome, `registered` value and refusal reason matches the table, not HA.
 6. No token, key, credential or prompt text appears in any receipt, log or output the run keeps.
 7. Every case can be recomputed from the raw per-request records SRE keeps (see "Witness and receipt"); the 15 minute launch status store is never relied on after the run.
-8. **Monitor EVERY launch after switching; FIRST double/lost/HA fallback automatically restores HA and resets to ZERO, owned by SRE R6.** Other failures require immediate rollback/reset, never a second failure.
-
-Preserve failures; never excuse load or retry until passing. Missing evidence/silence is not qualification. Switch after 20 clean launches and their late checks, then keep monitoring. The waived HA comparison is **NOT COVERED** and does **not** make this Host-only run INCONCLUSIVE; this exception does not waive an unreadable retained check, a fallback or a table mismatch.
 
 ## Witness and receipt
 
-- **SRE R6 executes/keeps raw records off-repo; Quality Q12 attests against the bars; the builder never witnesses.** Neither role changes plan numbers after request 1.
+- **SRE R6 executes/keeps raw records off-repo; Quality Q12 attests; the builder never witnesses.** Plan numbers stay unchanged after request 1; the lead approves a gated Fleet flip PR citing the attested receipt and supplying monitoring/automatic rollback. These docs arm nothing.
 - The receipt **copies the canary numbers unchanged** (N, live cap, late check, hosts and pairs) and attaches the
   plan, then records the **actual** count and denominator against each one. It also names the source and target build heads,
   the date, each case's result and the request ids. It carries no secret, token, private URL/path, machine name or prompt text.
@@ -129,7 +124,6 @@ Preserve failures; never excuse load or retry until passing. Missing evidence/si
   time, not read later.
 - **Failed and INCONCLUSIVE runs are kept** with the same records and are never overwritten; a repeat run is a new run.
 - **The owner decides any deletion** of the records or the receipt (G12 E4 (e)); nothing here deletes them.
-- **Quality attests; the lead approves the flip** through a gated Fleet PR citing the receipt and supplying monitoring/automatic rollback; these docs arm nothing.
 
 ## Rollback
 
@@ -165,8 +159,7 @@ live count are planned, not left to chance.
   end path, only after the actual work is finished and the owning lead permits it.
   Never a raw kill, and never anything outside the plan's list. After the run an **end-by-list** sweep ends whatever the
   plan's names still show live and finished, with owner agreement, and records each result.
-- **Check.** Never end working, held, private or open-PR sessions to make room or empty a list.
-  Record unfinished live work rather than treating a real session as disposable. The receipt records the cap used,
+- **Check.** Never end working, held, private or open-PR sessions for capacity; the receipt records unfinished work, the cap used,
   the batch sizes, and the sweep result, with the session lists hashed as raw records.
 
 ## Out of scope
