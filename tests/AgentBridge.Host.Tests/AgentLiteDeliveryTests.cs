@@ -1313,6 +1313,8 @@ public sealed class AgentLiteDeliveryTests
     {
         var f = new Fixture { Outcome = outcome, Refusal = refusal }; f.Launch(LaunchProtocol.Ask);
         Assert.Equal(new LiteDelivery(false, code), await Send(f));
+        if (code == LiteCodes.Busy)
+        { Assert.Contains(f.Log, l => l.EndsWith("cause=" + (refusal == ReplyRefusal.Asking ? "Question" : "State"), StringComparison.Ordinal)); }
     }
     [Fact]
     public async Task A_seventh_message_inside_a_minute_is_refused_and_the_window_then_reopens()
