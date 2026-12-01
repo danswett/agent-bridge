@@ -291,7 +291,7 @@ public sealed partial class SystemProcessInspector : IProcessInspector
         // what deletes its worktree.
         var launched = agent == AgentKind.Copilot
             ? all.Where(p => p.Candidate is not ("node" or "bun") && p.Parent is > 0 && !string.IsNullOrWhiteSpace(p.CommandLine))
-                .Select(p => (Id: p.Parent!.Value, Child: p.StartedAt, Arguments: Arguments(p.CommandLine), Process: p))
+                .Select(p => (Id: p.Parent!.Value, Child: p.StartedAt, Arguments: Arguments(p.CommandLine)))
                 .ToList()
             : [];
         var copilotLaunchers = new Dictionary<int, AgentProcess>();
@@ -328,10 +328,11 @@ public sealed partial class SystemProcessInspector : IProcessInspector
             if (candidate is not ("node" or "bun") && started is { } launcherStarted && IsCopilotShim(commandLine)
                 && launched.Any(l => l.Id == id && l.Child is { } child && launcherStarted <= child && l.Arguments.SequenceEqual(Arguments(commandLine), StringComparer.Ordinal)))
             {
-                var children = launched.Where(l => l.Id == id).ToList();
-                if (children is [var cli] && cli.Child is { } born && launcherStarted <= born
-                    && !IsCopilotShim(cli.Process.CommandLine) && cli.Arguments.SequenceEqual(Arguments(commandLine), StringComparer.Ordinal))
-                { copilotLaunchers[cli.Process.Id] = new(id, started, commandLine); }
+                var children = all.Where(p => p.Candidate is not ("node" or "bun") && p.Parent == id).ToList();
+                if (children is [var cli] && cli.StartedAt is { } born && launcherStarted <= born
+                    && !string.IsNullOrWhiteSpace(cli.CommandLine) && !IsCopilotShim(cli.CommandLine)
+                    && Arguments(cli.CommandLine).SequenceEqual(Arguments(commandLine), StringComparer.Ordinal))
+                { copilotLaunchers[cli.Id] = new(id, started, commandLine); }
                 continue;
             }
             found.Add(new AgentProcess(id, started, commandLine));

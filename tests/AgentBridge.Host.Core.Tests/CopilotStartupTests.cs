@@ -115,6 +115,29 @@ public sealed class CopilotStartupTests
         Assert.Empty(source.Snapshot());
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    public async Task A_lock_accounted_unreadable_sibling_does_not_prove_a_single_startup_child(string? commandLine)
+    {
+        using var f = new Fixture();
+        var at = f.Time.GetUtcNow();
+        const string siblingId = "22222222-2222-4222-8222-222222222222";
+        Fixture.Append(f.CopilotSession(siblingId, 102, lockWrite: at.AddSeconds(1)), Copilot.User("hi", 1));
+        var listing = new Listing { Processes = [
+            new("copilot", 100, at, Shim),
+            new("copilot", 101, at.AddMilliseconds(10), Cli, 100),
+            new("copilot", 102, at.AddMilliseconds(20), commandLine, 100),
+        ] };
+        await using var source = new SessionSource(f.Options(), listing, f.Time);
+        source.PendingCopilotLaunches = () => [new(Id, 100, at, at.AddMinutes(10))];
+        await source.RefreshAsync();
+        Assert.Equal(siblingId, Assert.Single(source.Snapshot()).Id);
+        Assert.Equal(102, source.ProcessOf(siblingId)?.Id);
+        Assert.Equal("an unrecognised copilot process (pid 101)", source.Held?.Reason);
+    }
+
     [Fact]
     public async Task A_registration_does_not_excuse_another_process_in_the_startup_record()
     {

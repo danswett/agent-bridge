@@ -13,25 +13,26 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
         using var releaseStart = new ManualResetEventSlim();
         var sizing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var sized = new TaskCompletionSource<ConsoleWidth>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Task? scan = null;
+        var scanning = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         var launcher = Launcher(Config());
         source.PendingCopilotLaunches = () => { requested.Set(); return launcher.PendingCopilotLaunches(); };
         starter.Registers = false;
         starter.AfterStart = started =>
         {
             f.Processes.Run(AgentKind.Copilot, started.ProcessId, "copilot", started.StartedAt);
-            scan = Task.Run(() => source.RefreshAsync());
+            scanning.SetResult(Task.Run(() => source.RefreshAsync()));
             Assert.True(releaseStart.Wait(Patience));
         };
         screens.Size = () => { sizing.TrySetResult(); return sized.Task; };
         var launch = Task.Run(() => launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture"));
         try
         {
+            var scan = await scanning.Task.WaitAsync(Patience);
             Assert.True(requested.Wait(Patience));
-            Assert.NotSame(scan, await Task.WhenAny(scan!, Task.Delay(100)));
+            Assert.NotSame(scan, await Task.WhenAny(scan, Task.Delay(100)));
             releaseStart.Set();
             await sizing.Task.WaitAsync(Patience);
-            await scan!.WaitAsync(Patience);
+            await scan.WaitAsync(Patience);
             Assert.Null(source.Held);
             Assert.Empty(source.Snapshot());
             starter.Exit(starter.Pids[0]);
