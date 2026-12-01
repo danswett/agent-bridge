@@ -31,6 +31,18 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 
 ## The plain limits
 
+### Copilot background-only wait
+
+The host may hand off once while Copilot's main turn waits only for background
+agents or shells: no question, a positively empty safe main input box, positive
+background counts, and that box's anchored footer explicitly showing
+`Waiting for background agents` or `Waiting for background commands` plus
+`esc stop agents` or `ctrl+c stop agents`, never an interrupt/edit hint.
+Generating, unknown/unreadable screens, drafts and questions do not qualify.
+Both text and Enter retain those checks and the current authority/process fences.
+The host confirms only a new own `user.message`; no row in the confirmation window
+means `unconfirmed`, not a second typing attempt. No native Ctrl+Q is authorized.
+
 ### Queueable relay adapter (source-only, #3574)
 
 The host-only `LiteDeliver` lane seam uses the existing slice-2b2b

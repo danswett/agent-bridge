@@ -136,6 +136,17 @@ box; reply once the turn ends, or widen it"). With the
   CLI's hints hidden (`hideToggleHelp`), the idle footer is drawn empty and a reply to an
   idle session is refused; a turn being cancelled shows no hints either, and is refused.
 
+Host-originated Copilot agent messages have one background-only wait exception
+([delivery scope](https://github.com/danswett/agent-bridge/issues/2568), Nov 30):
+the session has no question, reports running background agents or shells, and the
+safe empty main box's own footer says `Waiting for background agents` or
+`Waiting for background commands`, with `esc stop agents` or `ctrl+c stop agents`
+and no interrupt/edit hint. Counts, a waiting tool call or printed output alone
+never qualify. These footer checks stay on both the text and Enter; a transition
+to generation stops the remaining keys. Only the transcript's own new
+`user.message` confirms delivery. Missing confirmation is `unconfirmed`, never
+permission to type again. This is Enter, not native Ctrl+Q queue submission.
+
 Whenever the screen shows exactly one box, refused or not, the reader also describes it
 (`CopilotInputBoxState`, for #804's Clear and send): its rows, its full text and how many
 lines it draws, whether it is in shell mode, its vim mode as the footer shows it (none,
