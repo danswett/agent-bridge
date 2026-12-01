@@ -74,9 +74,9 @@ static class Program
             return MergeRuleCommand.Run(args[1..], output, GhCli.Instance);
         if (args[0] == "report")
             return ReportCommand.Run(args[1..], output, GhCli.Instance);
-        var options = ParseOptions(args.Skip(1));
         if (args[0] == "efficiency-baseline")
-            return EfficiencyBaseline.Run(options);
+            return EfficiencyBaseline.Run(ParseOptions(args.Skip(1), EfficiencyBaseline.Aliases));
+        var options = ParseOptions(args.Skip(1));
         // The flake hunt's reporter reads test results, not the catalog, so it runs anywhere.
         if (args[0] == "flakes")
             return Flakes(options, output);
@@ -213,7 +213,7 @@ static class Program
         return verdicts.Any(v => v.Kinds.Contains(Verdict.Failing)) || hunt.Broken.Count > 0 ? 1 : 0;
     }
 
-    internal static Dictionary<string, string> ParseOptions(IEnumerable<string> args)
+    internal static Dictionary<string, string> ParseOptions(IEnumerable<string> args, IReadOnlyDictionary<string, string>? aliases = null)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         string? pending = null;
@@ -231,6 +231,8 @@ static class Program
                 options[arg[2..]] = "";
             else if (arg.StartsWith("--", StringComparison.Ordinal) && Valued.Contains(arg[2..]))
                 pending = arg[2..];
+            else if (aliases is not null && aliases.TryGetValue(arg, out var alias))
+                pending = alias;
             else
                 throw new ArgumentException($"Unexpected argument '{arg}'.");
         }

@@ -15,6 +15,11 @@ static class EfficiencyBaseline
               Read-only process baseline; writes only FILE. See quality/efficiency-baseline.md.
         """;
     static readonly string[] Names = ["host", "desktop", "pwa"];
+    internal static readonly Dictionary<string, string> Aliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["-DurationSeconds"] = "duration-seconds", ["-SampleIntervalSeconds"] = "sample-interval-seconds",
+        ["-OutputPath"] = "output-path", ["-HostProcessId"] = "host-process-id", ["-DesktopProcessId"] = "desktop-process-id"
+    };
     static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true };
     internal record Target(int? ProcessId, string? Unavailable = null);
     internal record ThreadSample(int Id, string Identity, double CpuSeconds);

@@ -10,7 +10,9 @@ dotnet run --project tools/AgentBridge.Quality -c Release -- efficiency-baseline
 The host (`agent-bridge-host`) and desktop (`AgentBridge`) are discovered by process
 name. Override with `--host-process-id` / `--desktop-process-id`; ambiguous, missing or
 inaccessible targets report `unavailable.process` with an explicit-ID hint, while
-other targets continue. `out/` is already ignored. Results can contain machine
+other targets continue. The original single-dash parameter names remain accepted
+as case-insensitive aliases, including the preserved ID hints. `out/` is already
+ignored. Results can contain machine
 names and executable versions: review before publishing; do not commit captures.
 
 Schema: [efficiency-baseline.schema.json](efficiency-baseline.schema.json), version 1.

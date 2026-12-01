@@ -118,6 +118,8 @@ public class EfficiencyBaselineTests(ITestOutputHelper output)
             options["output-path"] = path;
             using var stdout = new StringWriter();
             Assert.Equal(0, Program.Run(["efficiency-baseline", .. options.SelectMany(o => new[] { "--" + o.Key, o.Value })], stdout));
+            Assert.Equal(0, Program.Run(["efficiency-baseline", "-durationseconds", "0.01", "-SampleIntervalSeconds", "0.01",
+                "-OutputPath", path, "-HostProcessId", int.MaxValue.ToString(), "-desktopprocessid", int.MaxValue.ToString()], stdout));
             Assert.Equal("", stdout.ToString());
             Assert.Single(Directory.GetFiles(dir, "*", SearchOption.AllDirectories));
             var actual = JsonNode.Parse(File.ReadAllText(path))!;
@@ -152,6 +154,15 @@ public class EfficiencyBaselineTests(ITestOutputHelper output)
     [Fact]
     public void Missing_output_is_rejected_without_loading_the_catalog()
         => Assert.Throws<ArgumentException>(() => Program.Run(["efficiency-baseline"], TextWriter.Null));
+
+    [Theory]
+    [InlineData("-HostProcessId")]
+    [InlineData("-DesktopProcessId")]
+    public void The_preserved_explicit_id_hints_are_accepted_by_the_native_cli(string hint)
+    {
+        var error = Assert.Throws<ArgumentException>(() => Program.Run(["efficiency-baseline", hint, "42"], TextWriter.Null));
+        Assert.Equal("--output-path is required.", error.Message);
+    }
 
     [Fact]
     public void A_directory_output_reports_a_cli_error_instead_of_crashing()
