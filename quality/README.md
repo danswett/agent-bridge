@@ -779,9 +779,17 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Below 200 points left, a run warns in its log.
    - Reads are made together where they don't depend on each other: once main's newest CI run has not
      answered, the runs below it are read four at a time (the newest alone: a read is a point); and a
-     sweep reads four heads' pull requests at a time. The answers are used in order, so the verdicts
-     and what is posted are what reading one after another gave: a sweep of about 110 pull requests
-     took 205 s one call at a time and 70 s this way, for the same points and calls (2026-11-23).
+     sweep assesses at most four complete shared-head groups at a time. After main and the open-list
+     read finish, ready groups pass to one serial posting loop without an all-head barrier. Its
+     immediate reread uses the finished assessment's slot; replacement assessments start only after
+     that post, keeping assessment plus revalidation reads bounded at four. Shared-head combining,
+     incomplete-list failure and main-red widening are unchanged. Main's run answers still stay in
+     order. The earlier parallel-read change took a roughly 110-PR sweep from 205 s to 70 s for the
+     same points and calls (2026-11-23); that is not a measurement of incremental posting.
+     `Timing` lines report monotonic milliseconds from command entry: main/list readiness, each head's
+     assessment readiness, writer consumption, action completion and readiness-to-action delay.
+     Actions distinguish posted, unchanged, dry-run, not judged, moved heads and failed posts; compare each
+     eligible head's correct-status latency, not merely total job time. No new saving is measured yet.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
