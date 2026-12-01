@@ -403,7 +403,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - `product`'s test projects, tested through a solution filter, still under
      `dotnet-coverage` with TRX, `--blame-crash` and the existing `--blame-hang` watchdog.
      The shared quality command builder also adds crash blame locally. Public crash diagnostics
-     remain execution-sequence XML only; private crash-dump upload is deferred.
+     are the rebuilt sanitized TRX (`public-product-results/trx/`), never raw execution-sequence
+     XML; private crash-dump upload is deferred.
      Windows retries only failed cases once after checking complete TRX evidence.
      xUnit's run-level `[FAIL]` error diagnostic is accepted only when its exact name
      matches a failed result with error details; other run errors still fail closed.
@@ -439,7 +440,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      before starting Setup. It never repacks or fetches a release from another run. The job
      uses `!cancelled()` so unavailable upstream input fails the download rather than silently
      inheriting a skipped check; the plan validator pins this condition too. The job
-     summary and self-test artifact retain the input identity; job duration excludes the wait
+     summary and the separate installer-input artifact retain the input identity (the public
+     self-test artifact carries only typed status fields); job duration excludes the wait
      for `app`. App parallelism and product sharding remain separate #1755 slices.
    - `light` holds the small Linux checks on one runner: `design-gen`, `a11y-contrast`,
      `pwa-unit` with its coverage pass, `pwa-site-csp`, `playwright-apt` and `docs-links`. Each step runs when its
