@@ -38,6 +38,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
             if (run.Owner is not null) { throw new InvalidOperationException("The host already owns a lane pump."); }
             run.Owner = this;
         }
+        lane.ObservePump(() => { lock (run.Sync) { return !stopping && !run.Uncertain; } });
         lane.Offered += Wake; lane.Notices += Notice; source.Changed += Changed;
     }
 

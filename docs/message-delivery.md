@@ -174,6 +174,11 @@ and pump recreation never clear the latch. Journal/dispatch uncertainty (notice.
 pump exception) stops the whole pump. A second pump on one ISessionSource throws: the host owns one.
 Removing a session cancels its timers and drops its pending state.
 BeginStop cancels retries and new wakes, never an admitted injector; S6 owns its shutdown wiring.
+The composition checks its owning pump before new admission: a stopped/faulted
+pump refuses a new UUID without an enqueue or journal write, even if its journal
+has not opened yet. A stopped enabled lane never falls through to legacy typing.
+Authenticated same-UUID queries keep their original sender/target/body binding
+and outcome; pump shutdown is not evidence that an earlier message was refused.
 The laneDelivery flag stays default off; this adds no agent urgent or cross-node queued acceptance.
 Phase 1 S4 wires LiteDeliver to the lane through LaneComposition. Only while laneDelivery is on, and only for
 Copilot targets: a Claude target, or the flag off, keeps the legacy idle-typing path unchanged (a Claude lane comes later).
@@ -184,7 +189,10 @@ because a stop the host then refuses (a delivery outlasting 15 s) leaves it runn
 delivery is never aborted; the pump and its composition are disposed when the host run ends, the pump first.
 A known limit (#4519): if a stop's lease is released WITHOUT the host exiting (the update apply throws, or the restart handover throws),
 the host keeps running but the pump stays stopped until the host restarts, because BeginStop cannot be undone and releasing the lease does
-not restart it; items already pending, and later offers accepted as pending, are not typed. The restart does not send them either: payloads
+not restart it; items already pending are not typed, and new offers are refused
+instead of being accepted without a drainer. Releasing the lease does not reopen
+admission; pump failures also refuse new work for that host run, including after
+pump/composition recreation. The restart does not send pending items either: payloads
 are memory only and the journal holds metadata only, so a never-handed-off item then reads dropped ("Restart: pending payload
 unavailable.") and no keys go.
 Phase 1 S5 keeps what to tell the sender of a message the lane dropped or could not confirm, and types into no session (owner

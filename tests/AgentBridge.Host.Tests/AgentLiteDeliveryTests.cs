@@ -158,6 +158,33 @@ public sealed class AgentLiteDeliveryTests
         Assert.False(lane.HasPending(Target));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stopped_enabled_lane_refuses_without_pending_acceptance_journal_writes_or_legacy_typing(bool built)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var opens = 0; var writes = 0;
+        using var lane = Composition(f, open: () =>
+        {
+            opens++;
+            return new DeliveryJournal(new byte[32], _ => writes++, f.Log.Add);
+        });
+        await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
+        if (built) { Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); }
+        pump.BeginStop();
+        var before = writes;
+        var result = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
+        Assert.False(result.Typed);
+        Assert.True(result.Outcome is null or LiteKind.Refused);
+        Assert.Equal(before, writes);
+        Assert.Equal(built ? 1 : 0, opens);
+        Assert.Empty(f.Typed);
+        Assert.False(lane.HasPending(Target));
+        Assert.Contains(f.Log, line => line.Contains("cause=Lane"));
+        Assert.DoesNotContain(f.Log, line => line.Contains("cause=Journal"));
+    }
+
     [Fact]
     public async Task With_the_lane_flag_on_a_Claude_send_stays_on_the_legacy_path_and_never_touches_the_lane()
     {

@@ -90,6 +90,7 @@ public sealed class LiteDeliver(
         {
             var resolved = composition.Resolve();
             if (resolved.Status == LaneStatus.Refused) { return Refused(LiteCodes.Busy, LiteRefusalCause.Journal); }
+            if (resolved.Status == LaneStatus.Stopped) { return Refused(LiteCodes.Busy, LiteRefusalCause.Lane); }
             lane = resolved.Scheduler;
         }
         // A query is never a send: without a lane here (a Claude target stays on the legacy path) a replay is refused and nothing is typed.
