@@ -48,6 +48,9 @@ public sealed class ReplyClearTests
 
     [Theory]
     [InlineData("generating")]
+    [InlineData("mixed-hints")]
+    [InlineData("no-stop-control")]
+    [InlineData("no-wait-label")]
     [InlineData("no-background")]
     [InlineData("draft")]
     [InlineData("question")]
@@ -63,6 +66,9 @@ public sealed class ReplyClearTests
         await h.Work(background: change != "no-background");
         h.Footer = "Waiting for background agents ctrl+c stop agents";
         if (change == "generating") h.Footer = "Waiting for background agents ctrl+c interrupt";
+        if (change == "mixed-hints") h.Footer += " ctrl+c interrupt";
+        if (change == "no-stop-control") h.Footer = "Waiting for background agents ctrl+q enqueue";
+        if (change == "no-wait-label") h.Footer = "Working ctrl+c stop agents";
         if (change == "draft") h.Draft = "owner draft";
         if (change == "question") await h.Ask();
         if (change == "unreadable") h.Unreadable = true;
