@@ -1131,6 +1131,17 @@ branch `sg-ci-gate-diff`: `ci.yml`, the plan's pinned concurrency expression in 
 `CiPlanTests` and the text that named the old group; `git apply` it, the Quality tests pass with it), and step (2)'s `runs-on` is
 the CI builder's: it must have the whole shape above, which `RunnerRouting` checks; that passing gates step (3).
 
+**App split A2 (preparation only, [CI epic](https://github.com/danswett/agent-bridge/issues/4104)).**
+`build/app-ci-self-test.ps1 -Publish <folder> -Result <json> [-Arm64Retry]` runs one
+existing published-app check with the same 720-second timeout and exit status; the retry
+switch only records the existing warning. CI still owns retry conditions and waiver reporting.
+`build/app-ci-sbom.ps1 -Publish <folder> -Version <version> -Runtime <rid> -Out <folder>`
+scans the existing bytes and enriches the same versioned CycloneDX file with licences.
+FAST's job graph, packing, uploads and failure policy stay unchanged. Build-only FAST
+activation is A3; FULL/release/Pages migration and merge-rule wiring remain A3/B.
+No CI-minutes saving is claimed by this extraction. The offline fixtures use stand-ins,
+never a real app or scanner; `CiAppJobTests` runs them in the Quality test suite.
+
 ### Independent review depth
 
 The [owner-approved #929 rule](https://github.com/danswett/agent-bridge/issues/929#issuecomment-6668478876)
