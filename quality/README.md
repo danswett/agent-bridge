@@ -935,6 +935,7 @@ whole process tree. The existing offline retry checks also run `quality/test-pro
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
 `product-complete`, required by both `quality-gate` and `main_green`, matches typed result records to every planned OS/shard and the current run/SHA.
 Missing, duplicate, cancelled or failed blocking legs fail closed. Successful records from earlier attempts of the same run/SHA support failed-only reruns.
+Each leg records its status after build-server cleanup and preserves cleanup failures; only artifact uploads may follow that final script.
 The existing latest-job failure checks and exact Arm64 waiver remain required too; records cannot replace them.
 Artifact names include the shard; existing trusted-runner routing is unchanged. The self-hosted return remains separately hygiene-gated;
 no repository variable changes here.
@@ -1329,7 +1330,7 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
 - **Known flakes on `main` are re-run once, automatically**
   ([rerun-known-flakes.yml](../.github/workflows/rerun-known-flakes.yml), owner decision
   2026-11-08). When a push run of CI on `main` ends red, `quality/rerun-known-flakes.ps1` reads
-  each failed job's log (not `quality-gate`, the summary job, which fails whenever another does and has no test of its own) and re-runs the failed jobs once only if there is at least one failed
+  each failed job's log (not `quality-gate`, nor `product-complete` when a product leg failed or timed out) and re-runs the failed jobs once only if there is at least one failed
   job, every failed job shows a failed test, and every failed test is named in an open `flaky`
   issue by `danswett` or the hunt's bot. It leaves the run red when any failed test has no issue,
   a job failed without a test failure in its log (a build error, a hang), a non-Windows job timed out, the run

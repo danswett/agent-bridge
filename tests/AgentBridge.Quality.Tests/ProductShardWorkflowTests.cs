@@ -1,3 +1,5 @@
+using YamlDotNet.RepresentationModel;
+
 namespace AgentBridge.Quality.Tests;
 
 public sealed class ProductShardWorkflowTests
@@ -26,5 +28,20 @@ public sealed class ProductShardWorkflowTests
         var graph = Fixture.Graph();
         var input = new Completeness.Inputs([], new Dictionary<string, IReadOnlyList<string>> { ["ci.yml"] = ["product-complete"] }, [], MainGreenJobs: []);
         Assert.Contains(Completeness.Check(catalog, graph, input), p => p.Kind == "main-green" && p.Message.Contains("product-complete", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Product_evidence_includes_build_server_cleanup_failures()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"];
+        var steps = ((YamlSequenceNode)((YamlMappingNode)jobs["product"])["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        var record = Assert.Single(steps, s => s.Children.TryGetValue("name", out var name) && name.ToString() == "Stop build servers and record this product leg");
+        Assert.Equal("always()", record["if"].ToString());
+        Assert.Equal("${{ job.status }}", ((YamlMappingNode)record["env"])["PRODUCT_STATUS"].ToString());
+        Assert.StartsWith("dotnet build-server shutdown", record["run"].ToString(), StringComparison.Ordinal);
+        Assert.EndsWith("exit $shutdown\n", record["run"].ToString().Replace("\r\n", "\n", StringComparison.Ordinal), StringComparison.Ordinal);
     }
 }

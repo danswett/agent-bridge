@@ -628,16 +628,19 @@ jobs:
           path: ${{ runner.temp }}/relay-image.sarif
           if-no-files-found: ignore
           retention-days: 14
-      - name: Record this product leg
+      - name: Stop build servers and record this product leg
         if: always()
         shell: pwsh
         env:
           PRODUCT_STATUS: ${{ job.status }}
         run: |
+          dotnet build-server shutdown
+          $shutdown = $LASTEXITCODE
           $out = New-Item -ItemType Directory "$env:RUNNER_TEMP/product-result"
-          @{ os = $env:PRODUCT_OS; shard = [int]$env:PRODUCT_SHARD; status = $env:PRODUCT_STATUS
+          @{ os = $env:PRODUCT_OS; shard = [int]$env:PRODUCT_SHARD; status = $(if ($shutdown) { 'failure' } else { $env:PRODUCT_STATUS })
              sha = $env:GITHUB_SHA; run = $env:GITHUB_RUN_ID; attempt = $env:GITHUB_RUN_ATTEMPT } |
             ConvertTo-Json | Set-Content "$out/result.json"
+          exit $shutdown
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -646,10 +649,6 @@ jobs:
           overwrite: true
           if-no-files-found: error
           retention-days: 7
-      - name: Stop this job's build servers
-        # MSBuild's and the compiler's servers would otherwise outlive the job on a reused machine.
-        if: always()
-        run: dotnet build-server shutdown
   product-complete:
     needs: [plan, product]
     if: always()
