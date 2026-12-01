@@ -94,20 +94,18 @@ public class EfficiencyBaselineTests(ITestOutputHelper output)
             foreach (var bad in new[] { "Process.Start(command)", "p.Kill()", "new ProcessStartInfo(command)" })
                 Assert.Matches(forbidden, bad);
         }
-        if (scenario == "entrypoint") CheckEntrypoint(result);
+        if (scenario == "entrypoint") CheckEntrypoint();
         output.WriteLine($"PASS: {scenario}");
     }
 
-    static void CheckEntrypoint(JsonObject result)
+    static void CheckEntrypoint()
     {
         var dir = Directory.CreateTempSubdirectory("efficiency-").FullName;
         var calls = 0;
         JsonObject Collect(double duration, double interval, Dictionary<string, EfficiencyBaseline.Target> targets)
         {
             calls++;
-            Assert.Equal((0.01, 0.01), (duration, interval));
-            Assert.Equal(int.MaxValue, targets["host"].ProcessId);
-            return result;
+            throw new InvalidOperationException("Sampling started before OutputPath validation.");
         }
         var options = new Dictionary<string, string>
         {
@@ -118,17 +116,24 @@ public class EfficiencyBaselineTests(ITestOutputHelper output)
         {
             var path = Path.Combine(dir, "nested", "baseline.json");
             options["output-path"] = path;
-            File.WriteAllText(Path.Combine(dir, "old"), "unrelated");
-            Assert.Equal(0, EfficiencyBaseline.Run(options, Collect));
-            Assert.Equal(2, Directory.GetFiles(dir, "*", SearchOption.AllDirectories).Length);
-            EfficiencyBaseline.Validate(JsonNode.Parse(File.ReadAllText(path))!);
+            using var stdout = new StringWriter();
+            Assert.Equal(0, Program.Run(["efficiency-baseline", .. options.SelectMany(o => new[] { "--" + o.Key, o.Value })], stdout));
+            Assert.Equal("", stdout.ToString());
+            Assert.Single(Directory.GetFiles(dir, "*", SearchOption.AllDirectories));
+            var actual = JsonNode.Parse(File.ReadAllText(path))!;
+            EfficiencyBaseline.Validate(actual);
+            foreach (var name in new[] { "host", "desktop" })
+            {
+                Assert.Equal("unavailable", (string?)actual["targets"]![name]!["status"]);
+                Assert.Contains("Process unavailable:", (string?)actual["targets"]![name]!["unavailable"]!["process"]);
+            }
             using var locked = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
             foreach (var invalid in new[] { dir, path })
             {
                 options["output-path"] = invalid;
                 var failure = Record.Exception(() => EfficiencyBaseline.Run(options, Collect));
                 Assert.True(failure is IOException or UnauthorizedAccessException, failure?.ToString());
-                Assert.Equal(1, calls);
+                Assert.Equal(0, calls);
             }
         }
         finally { Directory.Delete(dir, true); }
@@ -147,6 +152,14 @@ public class EfficiencyBaselineTests(ITestOutputHelper output)
     [Fact]
     public void Missing_output_is_rejected_without_loading_the_catalog()
         => Assert.Throws<ArgumentException>(() => Program.Run(["efficiency-baseline"], TextWriter.Null));
+
+    [Fact]
+    public void A_directory_output_reports_a_cli_error_instead_of_crashing()
+    {
+        var dir = Directory.CreateTempSubdirectory("efficiency-").FullName;
+        try { Assert.Equal(2, Program.Main(["efficiency-baseline", "--output-path", dir])); }
+        finally { Directory.Delete(dir); }
+    }
 
     [Theory]
     [InlineData(0, 3, 1, "unavailable")]

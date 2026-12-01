@@ -55,7 +55,7 @@ static class Program
         {
             return Run(args, Console.Out);
         }
-        catch (Exception e) when (e is ArgumentException or InvalidOperationException or FormatException or IOException or YamlDotNet.Core.YamlException)
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or FormatException or IOException or UnauthorizedAccessException or YamlDotNet.Core.YamlException)
         {
             Console.Error.WriteLine($"agent-bridge-quality: {e.Message}");
             return 2;

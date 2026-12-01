@@ -38,7 +38,8 @@ invoked, stops with that invocation, and writes only the requested JSON artifact
 Tests: `dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~EfficiencyBaselineTests`.
 The native fixtures preserve `elapsed`, `exit`, `replacement`, `readonly`,
 `no-survivors`, `partial`, `ambiguous`, `metric-values` and `entrypoint`.
-Injected tests never sleep or start child processes. A source guard rejects process
+Only `entrypoint` uses a real 10 ms window against nonexistent PIDs; injected tests
+never sleep, and no test starts child processes. A source guard rejects process
 mutation and process-launch APIs; it is a guard, not a proof. The command validates
 the artifact against the embedded version of the schema before writing it and
 rejects an unwritable or directory output path before discovery or sampling.
