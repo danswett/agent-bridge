@@ -17,6 +17,23 @@ Until the app has a settings screen, it is edited with the host's own commands, 
 machine (below), or by hand. The app will edit the same file; this page is the schema both
 follow.
 
+## Remote-change journal foundation (not enabled)
+
+`HostConfigJournal` is a dormant laneDelivery-only storage seam, not a remote
+config endpoint or authorization service. In the profile's `host-config-changes`
+folder it keeps private, device-MACed `journal.bin` and `head.bin` files, with
+atomic flushed writes, bounded history, request/payload/person binding, explicit
+prepared/applied/failed/unconfirmed phases and protected before-state for undo.
+An unresolved intent, unverifiable file, partial write or mismatched journal/head
+refuses further changes; evidence is never silently truncated to make room.
+The pair detects corruption, missing sides and rollback of either side alone;
+it cannot detect restoration or deletion of the entire matching pair. An
+independent host-audit witness must therefore detect missing or rolled-back
+journal history before enabling any writes. Receiver integration also requires
+authenticated person commands, durable replay checks and actual-config
+revision/undo conflict checks. No receiver uses this seam yet, and no existing
+config-write or agent-session guard changes.
+
 ## Finding a live session
 
 `agent-bridge-host sessions find --session-id <ID> [--machine <device-ID>] [--json]`
