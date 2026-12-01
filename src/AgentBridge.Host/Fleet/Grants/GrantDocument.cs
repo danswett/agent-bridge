@@ -25,7 +25,8 @@ public sealed record GrantScope(ImmutableArray<string> Machines, ImmutableArray<
 public sealed record GrantDocument(int Version, Guid Id, string Account, GrantIssuer Issuer, GrantAudience Audience,
     ImmutableArray<GrantSubject> Subjects, ImmutableArray<string> Actions, GrantScope Scope, GrantCaps Caps,
     DateTimeOffset NotBefore, long Generation, DateTimeOffset? ExpiresAt = null,
-    ImmutableArray<GrantRole> Roles = default, ImmutableArray<StopTarget> StopTargets = default, bool AllowAllLaunch = false);
+    ImmutableArray<GrantRole> Roles = default, ImmutableArray<StopTarget> StopTargets = default, bool AllowAllLaunch = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool UntilRevoked = false);
 
 // Inputs are authenticated, receiver-owned snapshots; this pure layer does not verify person proof or inspect processes.
 public sealed record HostPolicySnapshot(string Account, GrantAudience Audience, GrantSubject AuthenticatedCaller,
@@ -98,15 +99,16 @@ public static class GrantValidator
             Issuer = issuer with { IssuedAt = issuer.IssuedAt.ToUniversalTime() },
             NotBefore = grant.NotBefore.ToUniversalTime(), ExpiresAt = grant.ExpiresAt?.ToUniversalTime()
         };
-        // Reserve the full maximum lifetime horizon before doing expiry arithmetic.
         var issuedAt = grant.Issuer.IssuedAt;
-        if (issuedAt == default || issuedAt > DateTimeOffset.MaxValue.AddHours(-24)
-            || grant.NotBefore < issuedAt || Expiry(grant) <= grant.NotBefore
-            || Expiry(grant) - issuedAt > TimeSpan.FromHours(24))
+        if (issuedAt == default || grant.NotBefore < issuedAt
+            || grant.UntilRevoked && grant.ExpiresAt is not null
+            || !grant.UntilRevoked && (grant.ExpiresAt is null && issuedAt > DateTimeOffset.MaxValue.AddHours(-8)
+                || Expiry(grant) <= grant.NotBefore))
         { return new(GrantRefusal.Lifetime); }
         return new(GrantRefusal.None, grant);
     }
-    internal static DateTimeOffset Expiry(GrantDocument grant) => grant.ExpiresAt ?? grant.Issuer.IssuedAt.AddHours(8);
+    internal static DateTimeOffset? Expiry(GrantDocument grant) =>
+        grant.UntilRevoked ? null : grant.ExpiresAt ?? grant.Issuer.IssuedAt.AddHours(8);
     internal static bool Positive(GrantCaps? caps) => caps is { Hourly: > 0, Daily: > 0, Live: > 0 };
     internal static bool Subject(GrantSubject? s) => s is not null && Account(s.Account) && Device(s.SourceHost)
         && Session(s.Session) && Bytes(s.Credential, 16) && Process(s.ProcessInstance);
@@ -155,7 +157,7 @@ public static class GrantEvaluator
         if (!GrantValidator.Subject(request.Subject) || request.Subject != policy.AuthenticatedCaller || !grant.Subjects.Contains(request.Subject))
         { return new(GrantRefusal.Subject); }
         if (now < grant.NotBefore) { return new(GrantRefusal.NotYetValid); }
-        if (now >= GrantValidator.Expiry(grant)) { return new(GrantRefusal.Expired); }
+        if (GrantValidator.Expiry(grant) is { } expiry && now >= expiry) { return new(GrantRefusal.Expired); }
         if (request.Action is not ("launch" or "stop") || !grant.Actions.Contains(request.Action)) { return new(GrantRefusal.Action); }
         if (!(request.Action == "launch" ? policy.LaunchAllowed : policy.StopAllowed)) { return new(GrantRefusal.Policy); }
         if (request.Machine != grant.Audience.Device || !Both(request.Machine, grant.Scope.Machines, policy.Scope.Machines))

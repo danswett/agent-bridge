@@ -94,7 +94,8 @@ public sealed class GrantStore
         var now = observedAt ?? time.GetUtcNow();
         return checkTime && (now < grant.NotBefore || state.Counters is { } counters && now < counters.ObservedAt)
             ? new(GrantStoreProblem.NotYetValid)
-            : checkTime && now >= GrantValidator.Expiry(grant) ? new(GrantStoreProblem.Expired) : new(GrantStoreProblem.None, grant);
+            : checkTime && GrantValidator.Expiry(grant) is { } expiry && now >= expiry
+                ? new(GrantStoreProblem.Expired) : new(GrantStoreProblem.None, grant);
     }
 
     internal GrantStoreResult Transaction(Func<State, (State? Next, GrantStoreResult Result)> change, bool allowNew = true, bool readOnly = false, Guid? firstGrant = null)
