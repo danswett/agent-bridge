@@ -34,6 +34,8 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
             await scan!.WaitAsync(Patience);
             Assert.Null(source.Held);
             Assert.Empty(source.Snapshot());
+            starter.Exit(starter.Pids[0]);
+            Assert.Empty(launcher.PendingCopilotLaunches());
         }
         finally
         {

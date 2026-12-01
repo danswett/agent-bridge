@@ -13,9 +13,33 @@ public sealed class CopilotStartupTests
     {
         public List<SystemProcessInspector.ListedProcess> Processes = [];
         public bool Listed = true;
+        public Action? OnObserve;
         public IReadOnlyList<AgentProcess> GetAgentProcesses(AgentKind agent) => Observe(agent).Processes;
-        public AgentProcessObservation Observe(AgentKind agent) => agent != AgentKind.Copilot ? new([], true)
-            : SystemProcessInspector.Classify(agent, "copilot", Processes, Listed, true, _ => false).Observation;
+        public AgentProcessObservation Observe(AgentKind agent)
+        {
+            if (agent != AgentKind.Copilot) { return new([], true); }
+            OnObserve?.Invoke();
+            return SystemProcessInspector.Classify(agent, "copilot", Processes, Listed, true, _ => false).Observation;
+        }
+    }
+
+    [Fact]
+    public async Task A_startup_published_during_the_process_scan_is_seen_in_that_pass()
+    {
+        using var f = new Fixture();
+        var at = f.Time.GetUtcNow();
+        var listing = new Listing();
+        var launches = new List<PendingCopilotLaunch>();
+        listing.OnObserve = () =>
+        {
+            listing.Processes.Add(new("copilot", 100, at, Cli));
+            launches.Add(new(Id, 100, at, at.AddMinutes(10)));
+        };
+        await using var source = new SessionSource(f.Options(), listing, f.Time);
+        source.PendingCopilotLaunches = () => launches.ToArray();
+        await source.RefreshAsync();
+        Assert.Null(source.Held);
+        Assert.Empty(source.Snapshot());
     }
 
     [Theory]
@@ -50,12 +74,14 @@ public sealed class CopilotStartupTests
     [InlineData("reused root")]
     [InlineData("unknown root start")]
     [InlineData("unknown child start")]
+    [InlineData("child before parent")]
     [InlineData("reused parent")]
     [InlineData("unknown parent")]
     [InlineData("different arguments")]
     [InlineData("another descendant")]
     [InlineData("real CLI parent")]
     [InlineData("two children")]
+    [InlineData("shim child")]
     public async Task A_child_without_a_current_proved_launch_identity_still_holds(string missing)
     {
         using var f = new Fixture();
@@ -69,19 +95,38 @@ public sealed class CopilotStartupTests
             case "reused root": listing.Processes[0] = listing.Processes[0] with { StartedAt = at.AddMilliseconds(1) }; break;
             case "unknown root start": listing.Processes[0] = listing.Processes[0] with { StartedAt = null }; break;
             case "unknown child start": listing.Processes[1] = listing.Processes[1] with { StartedAt = null }; break;
+            case "child before parent": listing.Processes[1] = listing.Processes[1] with { StartedAt = at.AddMilliseconds(-1) }; break;
             case "reused parent": listing.Processes[0] = listing.Processes[0] with { StartedAt = at.AddSeconds(1) }; break;
             case "unknown parent": listing.Processes[1] = listing.Processes[1] with { Parent = null }; break;
             case "different arguments": listing.Processes[1] = listing.Processes[1] with { CommandLine = Cli + " --resume" }; break;
             case "another descendant": listing.Processes[1] = listing.Processes[1] with { Parent = 999 }; break;
             case "real CLI parent": listing.Processes[0] = listing.Processes[0] with { CommandLine = Cli }; break;
             case "two children": listing.Processes.Add(new("copilot", 102, at.AddSeconds(1), Cli, 100)); break;
+            case "shim child": listing.Processes[1] = listing.Processes[1] with { CommandLine = Shim }; break;
             default: throw new ArgumentException(missing);
         }
         await using var source = new SessionSource(f.Options(), listing, f.Time);
         source.PendingCopilotLaunches = () => launches;
         await source.RefreshAsync();
         Assert.NotNull(source.Held);
+        Assert.Contains("pid 101", source.Held.Reason);
+        if (missing is "unknown root start" or "reused parent") { Assert.Contains("pid 100", source.Held.Reason); }
+        if (missing == "two children") { Assert.Contains("pid 102", source.Held.Reason); }
         Assert.Empty(source.Snapshot());
+    }
+
+    [Fact]
+    public async Task A_registration_does_not_excuse_another_process_in_the_startup_record()
+    {
+        using var f = new Fixture();
+        var at = f.Time.GetUtcNow();
+        Fixture.Append(f.CopilotSession(Id, 101, lockWrite: at.AddSeconds(1)), Copilot.User("hi", 1));
+        var listing = new Listing { Processes = [new("copilot", 100, at, Cli), new("copilot", 101, at, Cli, 100)] };
+        await using var source = new SessionSource(f.Options(), listing, f.Time);
+        source.PendingCopilotLaunches = () => [new(Id, 100, at, at.AddMinutes(10))];
+        await source.RefreshAsync();
+        Assert.Equal("an unrecognised copilot process (pid 100)", source.Held?.Reason);
+        Assert.Equal(101, source.ProcessOf(Id)?.Id);
     }
 
     [Theory]

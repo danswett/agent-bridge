@@ -642,7 +642,7 @@ case-distinct ids remain distinct.
 
 Sessions of the other agents are removed and resumed as usual. `reason` says what holds it, in
 words for a person, at most 512 bytes; a client shows it as it is ("discovery held: …", as the
-Home Assistant status line did). An agent is held when:
+Home Assistant status line did).
 
 Native Copilot or VS Code shim startup launched by this host is accounted for, not
 a discovery hold (#118):
@@ -656,6 +656,8 @@ not startup-accounted. A missing record, unknown creation time, reused PID, exit
 or closed launch, or expired follow receives no exemption. This creates no session,
 does not exempt unrelated descendants or in-place CLI restarts, and does not change
 worktree usage/reclaim protection. Other incomplete-discovery reasons still hold.
+
+An agent is held when:
 
 | | `reason` says |
 |---|---|
