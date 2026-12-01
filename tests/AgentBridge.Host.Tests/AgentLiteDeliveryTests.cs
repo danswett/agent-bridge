@@ -592,6 +592,29 @@ public sealed class AgentLiteDeliveryTests
     // A held pass may not list a live sibling with the same node id (#3401 review).
     static DiscoveryHeld Hold => new("a live session could not be read", [AgentKind.Copilot]);
 
+    [Fact]
+    public async Task A_known_Copilot_startup_does_not_refuse_a_node_id_send_to_an_existing_session()
+    {
+        using var files = new global::Fixture();
+        global::Fixture.Append(files.CopilotSession(Target, 42), Copilot.User("hi", 1), Copilot.Assistant("done", 2), Copilot.TurnEnd(3));
+        files.Processes.Run(AgentKind.Copilot, 42, "copilot", global::Fixture.T0.AddMinutes(-1));
+        var at = files.Time.GetUtcNow();
+        files.Processes.Run(AgentKind.Copilot, 43, "copilot", at);
+        await using var source = files.Source();
+        source.PendingCopilotLaunches = () => [new(Req, 43, at, at.AddMinutes(10))];
+        await source.RefreshAsync();
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var deliver = new LiteDeliver([new ForcedAskGate(f.Launches)], source, f, f, f.Log.Add, f.Clock);
+        var envelope = Envelope("hi", target: Node);
+        Assert.Equal(new LiteDelivery(true, null), await deliver.DeliverAsync(envelope, "hi", default));
+        Assert.Equal(Target, Assert.Single(f.Typed).Id);
+
+        source.PendingCopilotLaunches = () => [];
+        await source.RefreshAsync();
+        Assert.Equal(new LiteDelivery(false, "sessionResolutionIncomplete"), await deliver.DeliverAsync(envelope, "hi", default));
+        Assert.Single(f.Typed);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

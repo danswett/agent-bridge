@@ -1,9 +1,50 @@
+using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 using Xunit;
 
 public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
 {
     private protected override bool UsesRelay => false;
+
+    [Fact]
+    public async Task Discovery_during_process_creation_waits_for_the_record_even_while_console_sizing_is_blocked()
+    {
+        using var requested = new ManualResetEventSlim();
+        using var releaseStart = new ManualResetEventSlim();
+        var sizing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sized = new TaskCompletionSource<ConsoleWidth>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? scan = null;
+        var launcher = Launcher(Config());
+        source.PendingCopilotLaunches = () => { requested.Set(); return launcher.PendingCopilotLaunches(); };
+        starter.Registers = false;
+        starter.AfterStart = started =>
+        {
+            f.Processes.Run(AgentKind.Copilot, started.ProcessId, "copilot", started.StartedAt);
+            scan = Task.Run(() => source.RefreshAsync());
+            Assert.True(releaseStart.Wait(Patience));
+        };
+        screens.Size = () => { sizing.TrySetResult(); return sized.Task; };
+        var launch = Task.Run(() => launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture"));
+        try
+        {
+            Assert.True(requested.Wait(Patience));
+            Assert.NotSame(scan, await Task.WhenAny(scan!, Task.Delay(100)));
+            releaseStart.Set();
+            await sizing.Task.WaitAsync(Patience);
+            await scan!.WaitAsync(Patience);
+            Assert.Null(source.Held);
+            Assert.Empty(source.Snapshot());
+        }
+        finally
+        {
+            releaseStart.Set();
+            sized.TrySetResult(new ConsoleWidth(100, null, false));
+            if (starter.Specs.Count > 0) { starter.Exit(starter.Pids[0]); starter.Register(starter.Specs[0]); }
+            await launch.WaitAsync(Patience);
+        }
+        Assert.Null(source.Held);
+        Assert.Empty(launcher.PendingCopilotLaunches());
+    }
 
     [Theory]
     [InlineData("copilot", 2)]

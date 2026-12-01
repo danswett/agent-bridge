@@ -56,6 +56,8 @@ public sealed record AgentProcessObservation(IReadOnlyList<AgentProcess> Process
     // Of Claude's Processes, those Classify takes for a listed parent's searches: discovery holds
     // nothing for them. Still in Processes, so worktree reclaim counts them as before.
     public IReadOnlySet<int> SearchHelpers { get; init; } = new HashSet<int>();
+    // The exact shim generation behind a single real Copilot child, even though the shim is filtered out.
+    public IReadOnlyDictionary<int, AgentProcess> CopilotLauncherOf { get; init; } = new Dictionary<int, AgentProcess>();
 }
 
 // The real machine, on Windows, macOS and Linux. Only reads: it opens a process for
@@ -289,9 +291,10 @@ public sealed partial class SystemProcessInspector : IProcessInspector
         // what deletes its worktree.
         var launched = agent == AgentKind.Copilot
             ? all.Where(p => p.Candidate is not ("node" or "bun") && p.Parent is > 0 && !string.IsNullOrWhiteSpace(p.CommandLine))
-                .Select(p => (Id: p.Parent!.Value, Child: p.StartedAt, Arguments: Arguments(p.CommandLine)))
+                .Select(p => (Id: p.Parent!.Value, Child: p.StartedAt, Arguments: Arguments(p.CommandLine), Process: p))
                 .ToList()
             : [];
+        var copilotLaunchers = new Dictionary<int, AgentProcess>();
         foreach (var process in all)
         {
             var (candidate, id, started, commandLine, _, _) = process;
@@ -325,6 +328,10 @@ public sealed partial class SystemProcessInspector : IProcessInspector
             if (candidate is not ("node" or "bun") && started is { } launcherStarted && IsCopilotShim(commandLine)
                 && launched.Any(l => l.Id == id && l.Child is { } child && launcherStarted <= child && l.Arguments.SequenceEqual(Arguments(commandLine), StringComparer.Ordinal)))
             {
+                var children = launched.Where(l => l.Id == id).ToList();
+                if (children is [var cli] && cli.Child is { } born && launcherStarted <= born
+                    && !IsCopilotShim(cli.Process.CommandLine) && cli.Arguments.SequenceEqual(Arguments(commandLine), StringComparer.Ordinal))
+                { copilotLaunchers[cli.Process.Id] = new(id, started, commandLine); }
                 continue;
             }
             found.Add(new AgentProcess(id, started, commandLine));
@@ -362,7 +369,7 @@ public sealed partial class SystemProcessInspector : IProcessInspector
             if (found.Any(p => p.Id == child.Parent && !string.IsNullOrWhiteSpace(p.CommandLine) && !CommandLine.IsClaudeSearchHelper(p.CommandLine)
                 && p.StartedAt <= child.StartedAt)) { searches.Add(child.Id); }
         }
-        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches }, kept);
+        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, CopilotLauncherOf = copilotLaunchers }, kept);
     }
 
     // A command line's arguments without its program, which differs between a launcher and
