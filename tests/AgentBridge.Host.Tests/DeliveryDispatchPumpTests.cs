@@ -4,6 +4,7 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
+using System.Text.RegularExpressions;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -35,13 +36,13 @@ public sealed class DeliveryDispatchPumpTests
         public readonly LaneComposition Lane;
         public DeliveryDispatchPump Pump;
         public bool Idle = true, Flag = true, FailWrite;
-        public int Reads, Opens;
+        public int Reads, Opens, SettingsReads;
         public Func<Task> Reading = () => Task.CompletedTask;
         public Func<Task<ReplyResult>> Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
         public Fake()
         {
             Gate = new(Clock);
-            Lane = new(() => new AgentMessagingSettings { LaneDelivery = Flag }, () => true, Gate, this,
+            Lane = new(() => { SettingsReads++; return new AgentMessagingSettings { LaneDelivery = Flag }; }, () => true, Gate, this,
                 new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, true); }, Clock),
                 "unused", Logs.Add, Clock, () => { Opens++; return new(new byte[32],
                     _ => { if (FailWrite) { throw new IOException("fake disk"); } }, _ => { }); });
@@ -72,6 +73,19 @@ public sealed class DeliveryDispatchPumpTests
             return id;
         }
         public async ValueTask DisposeAsync() { await Pump.DisposeAsync(); Lane.Dispose(); }
+    }
+
+    [Fact]
+    public async Task A_session_change_with_nothing_pending_never_reads_the_settings()
+    {
+        // The flag-off cost: Enabled() re-reads config.json, so the pump asks what is pending first and reads it only when there is work.
+        await using var f = new Fake();
+        f.Sessions.Change("t"); f.Sessions.Change("other");
+        await f.Pump.WhenIdleAsync();
+        Assert.Equal(0, f.SettingsReads);
+        f.Offer();
+        await f.Pump.WhenIdleAsync();
+        Assert.True(f.SettingsReads > 0);
     }
 
     [Fact]
@@ -202,5 +216,96 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(reads, f.Reads);
         f.Idle = true; f.Sessions.Change(); await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
+    }
+
+    [Fact]
+    public async Task A_refused_stop_leaves_the_pump_draining()
+    {
+        await using var f = new Fake();
+        var delivery = f.Gate.TryEnterDelivery()!;
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromMilliseconds(50), _ => { }) { StopHeld = f.Pump.BeginStop };
+        Assert.Null(await stops.PrepareStopAsync());
+        delivery.Dispose();
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        Assert.Single(f.Sent);
+    }
+
+    [Fact]
+    public async Task A_held_stop_lets_what_is_drained_stay_delivered_then_stops_the_pump()
+    {
+        await using var f = new Fake();
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        Assert.Single(f.Sent);
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(30), _ => { }) { StopHeld = f.Pump.BeginStop };
+        var lease = await stops.PrepareStopAsync();
+        Assert.NotNull(lease);
+        // Released without the host exiting, as a stop the host then abandoned would be (the update apply or the restart handover throws):
+        // BeginStop cannot be undone, so the pump stays stopped until the host restarts. That limit is in docs/message-delivery.md (#4519).
+        lease.Dispose();
+        var id = f.Offer(); await f.Pump.WhenIdleAsync();
+        Assert.Single(f.Sent);
+        Assert.True(f.Lane.HasPending("t"));
+        Assert.Equal(DeliveryOfferState.Pending, f.Lane.Offer(id, "t", new("agent"), "body " + id, () => true).State);
+        await f.Pump.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task The_stop_hook_waits_for_the_fence_and_never_runs_for_a_refused_restart()
+    {
+        await using var f = new Fake();
+        var held = 0;
+        var delivery = f.Gate.TryEnterDelivery()!;
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(30), _ => { }) { StopHeld = () => held++ };
+        var token = stops.RestartToken();
+        var stopping = stops.PrepareStopAsync();
+        Assert.False(stops.TryCommitRestart(token, () => { }));
+        Assert.False(stopping.IsCompleted);
+        Assert.Equal(0, held);
+        delivery.Dispose();
+        using var lease = await stopping;
+        Assert.NotNull(lease);
+        Assert.Equal(1, held);
+    }
+
+    [Fact]
+    public async Task A_stop_hook_that_throws_never_refuses_the_stop()
+    {
+        await using var f = new Fake();
+        var logs = new List<string>();
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(30), logs.Add) { StopHeld = () => throw new InvalidOperationException("boom") };
+        using var lease = await stops.PrepareStopAsync();
+        Assert.NotNull(lease);
+        Assert.Contains(logs, line => line.Contains("lane pump"));
+    }
+
+    [Fact]
+    public async Task A_committed_restart_stops_the_pump_before_the_handover()
+    {
+        await using var f = new Fake();
+        var order = new List<string>();
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(30), _ => { }) { StopHeld = () => order.Add("pump") };
+        Assert.True(stops.TryCommitRestart(stops.RestartToken(), () => order.Add("handover")));
+        Assert.Equal(["pump", "handover"], order);
+    }
+
+    // Program's top-level code cannot be called from a test, so this pins the S6 wiring itself (#4519): the hook is set after the composition
+    // exists, and the pump is declared after the composition so it is disposed first when the host run ends.
+    [Fact]
+    public void The_host_sets_the_stop_hook_after_building_the_lane_and_disposes_the_pump_before_the_composition()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var source = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")).ReplaceLineEndings("\n");
+        // Commented-out code is not wiring.
+        var program = Regex.Replace(source, @"(?s:/\*.*?\*/)|(?m:^[ \t]*//.*$)", "");
+        int At(string pattern) => Assert.Single(Regex.Matches(program, pattern, RegexOptions.Multiline)).Index;
+        int Line(string statement) => At(@"^[ \t]*" + Regex.Escape(statement));
+        var created = At(@"LiteComposition\.Create\(");
+        var hook = Line("plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();");
+        var composition = Line("using var laneComposition = liteDeliver.Composition;");
+        var pump = Line("await using var lanePump = liteDeliver.Pump;");
+        Assert.True(created < hook && hook < composition && composition < pump);
+        // The one assignment: a later one (null, or another hook) would replace it.
+        At(@"\bStopHeld\s*(\?\?|\+|-)?=(?!=)");
     }
 }

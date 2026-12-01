@@ -63,6 +63,11 @@ internal sealed class SessionTracker
     internal TranscriptTail? Tail => _tail;
     internal SessionState State => _state;
 
+    // The shells judged older than the stale limit, by id and the mark they were judged at, which the source keeps in its
+    // state file so a host restart does not start their watch again (#4571).
+    internal IReadOnlyDictionary<string, DateTimeOffset> AgedShells => _state.Background.AgedShells;
+    internal void RestoreAgedShells(IEnumerable<KeyValuePair<string, DateTimeOffset>> aged) => _state.Background.RestoreAged(aged);
+
     public Session Update(DiscoveredSession discovered)
     {
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
@@ -129,6 +134,15 @@ internal sealed class SessionTracker
         // again with what the last build asked it; only a different answer builds the session.
         if (!changed && _stall is { } stall
             && Stalled(stall.Effective, stall.LastEvent, stall.Background, stall.Subagents, stall.More, _time.GetUtcNow()) != _built!.Attention)
+        {
+            changed = true;
+        }
+        // A shell that never reported back stops counting once it is older than Limits.BackgroundShellStale (#1108):
+        // the clock alone changes the answer, with nothing written to the transcript, so ask again with what the
+        // last build SHOWED, as for Stalled above. Against what is shown, not only when something is: a shell dropped for
+        // age counts again if the wall clock is put back, and nothing shown would ask for it.
+        if (!changed && _built is { } shown
+            && _state.Background.Running(Discovered.ProcessStartedAt, _time).Shells != (shown.Activity.Background?.Shells ?? 0))
         {
             changed = true;
         }
@@ -206,6 +220,18 @@ internal sealed class SessionTracker
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
+    static Question? HookQuestion(AskMarker ask, DateTimeOffset fallback)
+    {
+        try
+        {
+            using var input = JsonDocument.Parse(ask.InputJson);
+            // Only a real AskUserQuestion input: a non-empty questions array.
+            if (!input.RootElement.TryGetProperty("questions", out var questions) || questions.ValueKind != JsonValueKind.Array || questions.GetArrayLength() == 0) { return null; }
+            return QuestionMapper.FromClaudeAskUserQuestion(ask.ToolUseId, input.RootElement, ask.Created ?? fallback) with { AnswerAtMachine = true, AnswerAtMachineReason = "hook" };
+        }
+        catch (JsonException) { return null; }
+    }
+
     Session Build()
     {
         var d = Discovered;
@@ -252,6 +278,16 @@ internal sealed class SessionTracker
             question = question with { AnswerAtMachine = true };
         }
         DateTimeOffset? hintAt = null;
+
+        // A Claude AskUserQuestion the transcript has not written yet (#3838): Claude Code writes it only once it is
+        // answered when parallel tool calls follow it, but the claude/ask hook recorded it when it fired. It is shown
+        // at the machine, never typed into (the spool is not authenticated), and the transcript's own copy, which
+        // takes its place by id, is what can be answered. A session that waits on a question is never not responding.
+        if (d.Agent == AgentKind.Claude && question is null && reg?.Ask is { } ask && !_state.Knows(ask.ToolUseId) && HookQuestion(ask, reg.Updated ?? now) is { } hookQuestion)
+        {
+            question = hookQuestion;
+            hintAt = question.AskedAt;
+        }
 
         if (d.Agent == AgentKind.Claude && reg?.HookStatusAt is { } hookAt && (_state.LastActivityAt is not { } last || hookAt > last))
         {
@@ -320,12 +356,12 @@ internal sealed class SessionTracker
         var title = d.Agent switch
         {
             AgentKind.Copilot => ws?.Name ?? _state.FirstUserMessage,
-            AgentKind.Claude => _state.AgentTitle ?? _state.FirstUserMessage,
+            AgentKind.Claude => _state.CustomTitle ?? _state.AgentTitle ?? _state.FirstUserMessage,
             _ => _state.FirstUserMessage,
         };
         var (response, responseCut) = Limits.KeepEnd(_state.Response, Limits.Response);
         var history = _state.Tools.Count > 0 ? _state.Tools.Latest(Limits.History) : null;
-        var (agents, shells) = _state.Background.Running(d.ProcessStartedAt);
+        var (agents, shells) = _state.Background.Running(d.ProcessStartedAt, _time);
         var (subagents, more) = _state.Background.Entries(d.ProcessStartedAt, Waiting());
         var source = _state.ResponseBy is null && _state.ReasoningBy is null ? null
             : new ActivitySource { Response = _state.ResponseBy, Reasoning = _state.ReasoningBy };
@@ -341,8 +377,11 @@ internal sealed class SessionTracker
         var background = agents + shells > 0;
         _stall = _state.Attention is null && effective == SessionStatus.Working ? (effective, lastEvent, background, subagents, more) : null;
 
+        // What an agent's End must still see (StopService): the shells counted without the stale limit, only when it dropped one.
+        var rawShells = _state.Background.Running(d.ProcessStartedAt).Shells;
         return new Session
         {
+            BackgroundUnaged = rawShells != shells ? Protocol.Background.Of(agents, rawShells) : null,
             Id = d.Id,
             Machine = _hostId,
             Owner = _hostId is null ? null : new(),

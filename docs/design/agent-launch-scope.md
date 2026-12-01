@@ -31,7 +31,7 @@ folder a person approved at that machine, with an agent and model that machine o
 opening prompt up to 16 KiB. It sees whether the launch started and the new session's id.
 
 **What an agent can never do:** launch with Allow all; resume or bring over an existing
-session; launch on another machine (until device approval, #55, lands); pick a folder, flag or
+session (the one exception: a coordinator resumes a fleet worker in place with `fleet.resume`, owner decision Nov 23, [agent-resume.md](agent-resume.md)); launch on another machine (until device approval, #55, lands); pick a folder, flag or
 setting the machine does not offer; answer the new session's folder-trust or permission
 questions; give the new session more rights than it has. A session an agent starts can read,
 and cannot launch anything itself.
@@ -66,7 +66,7 @@ and cannot launch anything itself.
 5. Other machines: **this machine only** until device approval (#55). Meanwhile the
    dispatcher still decides centrally, and a small launcher on each machine starts its own
    workers.
-6. Sessions an agent starts: **read only, cannot launch, cannot be resumed by agents** (fleet
+6. Sessions an agent starts: **read only, cannot launch, cannot be resumed by agents except a coordinator's `fleet.resume`** (fleet
    workers may also send messages, so they can report back).
 7. Audit: **launches in a file of their own, kept 30 days or 16 MiB on each machine, no prompt
    text**, readable in the app and by a command.
@@ -159,7 +159,10 @@ not closure proof. Refusals at every step are audited (§6).
 **Fail closed.** An unreadable or malformed `agents` policy, an unreadable credential store
 (already enforced by `AgentCredentials`), caps not yet rebuilt from the audit (§5) or an audit log
 that cannot be written each refuse the launch. Unreadable is never read as allowed, the same
-posture as the credential store and [docs/host-config.md](../host-config.md). In operation:
+posture as the credential store and [docs/host-config.md](../host-config.md). **One named exception: free space** (`diskLow`, section 11).
+Free space that cannot be read (a share, a dropped drive, access denied) is not a full disk and never refuses a launch: it is allowed, said once in
+the log, and `host.status` shows `disk unknown`; a dropped profile drive already fails closed through the credential store and the audit log, and a
+full disk is stopped by the audit write. In operation:
 * **Transient is not unreadable.** A file briefly locked (a virus scan, a backup, a sync client)
   is retried for about a second before the host decides.
 * **Distinct codes:** transient `policyUnreadable`, `auditUnwritable`, `capRebuilding`
@@ -192,7 +195,7 @@ Checked by `AgentLaunchGate` before the launch service sees it:
 | machine | **this machine only**: local pipe only; neither `LaunchRequest` nor v1-launch.md's `session.launch` request table has a machine field. Other agent-launch channels are refused | Cross-machine waits for #55 (§9) |
 | `permissions` | **must be present and `ask`**. Absent or `allowAll` is refused | Absent takes `defaults.permissions`, possibly `allowAll` (v1-launch.md, `session.launch` field table) |
 | `transfer` | refused | Transfers need a person (agent-principals.md §5.2) |
-| `resume` | **refused in v1** | Resuming types an agent's prompt into an existing conversation, possibly a person's; new sessions only keeps it simple |
+| `resume` | **refused in a launch request; only a coordinator's `fleet.resume` (agent-resume.md)** | Resuming types an agent's prompt into an existing conversation, possibly a person's; new sessions only keeps it simple |
 | `attachments` | refused | `attachment.*` is already refused for agents (`LocalApi.Acts`, `Handler`) |
 | `workspace` | required, must be on the machine's `agents.launch.workspaces` list (labels a person ticked "agents may launch here", default empty), and must be an isolated workspace, so each launch gets a fresh worktree. **The new worktree must hold none of the chosen agent's project configuration** (the worktree check, §2): presence alone refuses, whatever the contents, so it is an allow-list of "clean", not a deny-list of bad settings | A folder a person approved at that machine for this purpose. Without the check an agent could plant settings (Claude's `.claude/` can set a bypass default mode, hooks, an API key helper or MCP servers) and then launch over them |
 | `agent` | required, from `launch.options`, on `agents.launch.agents`; `auto` and Agency refused; only an agent with a confirmed project-configuration list (below) | Agency adds profile config the host cannot show keeps ask (agent-principals.md §5.2, "Launch rules for agents") |
@@ -212,13 +215,13 @@ repository) still apply, as they do to every session the person launches. Shippi
 narrower meaning is an owner decision (§12, question 8).
 
 **Which agents an agent may launch in v1.** Each needs a list of the repository paths through
-which it reads permissions, hooks, tools or MCP servers, confirmed by #1404 from the agent's own
-documentation and `--help` and kept as test vectors (as [docs/host-launch.md](../host-launch.md) did for extra
-arguments). Expected: **Claude** (`.claude/`, `.mcp.json`) and **Copilot** (its repository agent,
-hook and MCP configuration, list to be confirmed). **Codex** waits until its list is confirmed. An
+which it reads permissions, hooks, tools or MCP servers, confirmed from the agent's own
+documentation, `--help` or source and kept as test vectors (as [docs/host-launch.md](../host-launch.md) did for extra
+arguments). Confirmed: **Claude** (`.claude/`, `.mcp.json`) and **Codex** (#3644, below).
+**Copilot** (its repository agent, hook and MCP configuration, list to be confirmed) waits. An
 agent without a confirmed list is refused for agent launches.
 
-**#1447 W1 implementation (not yet wired).** `AgentLaunchWorktreeCheck` is a read-only
+**#1447 W1 implementation.** `AgentLaunchWorktreeCheck` is a read-only
 check of the created worktree: host marker, matching repository and approved subdirectory,
 detached HEAD, and clean state including ignored files. It refuses filesystem links rather
 than following them during configuration inspection. Claude's confirmed project locations
@@ -227,10 +230,64 @@ anywhere in the worktree refuses, regardless of contents. Main-checkout configur
 also refused because Claude can inherit its local settings. Sources:
 [settings files and worktree inheritance](https://code.claude.com/docs/en/settings),
 [MCP scopes](https://code.claude.com/docs/en/mcp), and Claude Code 2.1.322 `--help`
-(`--settings` and project/local settings controls). Copilot, Codex, Agency and unknown
+(`--settings` and project/local settings controls). Copilot, Agency and unknown
 kinds remain refused until their lists are confirmed. User-profile settings are unchanged.
-W2 must call the check before process start and handle refusal audit, removal of only
-the newly created worktree, and slot release; W1 does none of those and enables no launches.
+W2 (#2285, [host-launch.md](../host-launch.md)) calls the check before process start and
+handles refusal audit, removal of only the newly created worktree, and slot release.
+
+**Codex's list (#3644).** A Codex launch, an agent's or a fleet worker's, meets the same
+worktree rules as Claude's: isolated workspace, host marker, matching repository and
+subfolder, detached HEAD, clean including ignored files, and no links in the worktree. Any of
+these names refuses it, by presence, in any letter case (sources read Nov 25, 2026):
+
+| Name | What Codex reads there | Source |
+|---|---|---|
+| `.codex` | `config.toml` (approval policy, sandbox mode, MCP servers, inline hooks), `hooks.json`, `rules/*.rules` (a rule can run a command outside the sandbox without asking), `agents/` | Codex docs: [config](https://learn.chatgpt.com/docs/config-file/config-basic), [hooks](https://learn.chatgpt.com/docs/hooks), [rules](https://learn.chatgpt.com/docs/agent-configuration/rules), [subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents); [config loader](https://github.com/openai/codex/blob/main/codex-rs/config/src/loader/mod.rs) |
+| `.agents` | plugin marketplaces `plugins/marketplace.json` and `plugins/api_marketplace.json`; skills (`skills/`) | [marketplace.rs](https://github.com/openai/codex/blob/main/codex-rs/core-plugins/src/marketplace.rs); skills: [agent-principals.md](agent-principals.md) §5.3 (not re-confirmed in Codex's source) |
+| `.claude-plugin`, `.cursor-plugin` | plugin marketplaces (`marketplace.json`) and plugin manifests (`plugin.json`) | marketplace.rs; [plugin_namespace.rs](https://github.com/openai/codex/blob/main/codex-rs/utils/plugins/src/plugin_namespace.rs) |
+| `.codex-plugin` | a plugin manifest (`plugin.json`) | plugin_namespace.rs |
+| `.claude`, `.mcp.json` | another agent's setup, which a person can import (`/import`); `.mcp.json` under a plugin folder | Codex docs: [import](https://learn.chatgpt.com/docs/import); [plugin loader](https://github.com/openai/codex/blob/main/codex-rs/core-plugins/src/loader.rs) |
+
+Where the check looks:
+* every folder of the new worktree;
+* the main checkout: its top folder and each folder down to the launch folder, because a
+  linked worktree takes its hooks from the main checkout's `.codex`
+  (`root_checkout_hooks_folder_for_dir` in the config loader);
+* every folder above the worktree and above the main checkout, up to but not including the user
+  profile (to the drive root for a path outside it), for all but `.claude` and `.mcp.json`.
+  Codex's loader stops at the project root, so this is stricter than it needs. Codex reads
+  neither of those two there, and a person's repository folder often holds `.claude`. A
+  `CODEX_HOME` named `.codex` and placed above either one refuses too, as does a folder there
+  that cannot be listed.
+
+**Passing this check does not start Codex.** `LaunchService` then refuses every `agent:` or
+fleet Codex launch issued no worker credential: the script fleet route, a grant's (local, or
+`fleet.launch`) and an agent's own, with `ask` or Allow all. A new Codex session has no id to
+bind one to yet, so until one is issued (#4650) none starts, and Codex gets neither the `read`
+(§4) nor the `read+reply` (§11) credential. A person's own launch is unchanged.
+
+**Not guaranteed for Codex:**
+* the person's own settings: `~/.codex` (or `CODEX_HOME`), with its trusted projects, rules,
+  hooks, plugins and marketplaces, and `~/.agents`, as Claude's user settings are not;
+* system and managed settings (`%ProgramData%\OpenAI\Codex`, `/etc/codex`) and cloud-managed
+  requirements;
+* `AGENTS.md`, `AGENTS.override.md` and any fallback names the person's config lists. They are
+  instruction text with no approval or command authority of their own
+  ([AGENTS.md](https://learn.chatgpt.com/docs/agent-configuration/agents-md)), so they are not
+  refused, as `CLAUDE.md` is not. A worker with approvals off can act on that text inside
+  Codex's sandbox;
+* a `plugin.json` outside the folders above: it is read as the manifest of a plugin that a
+  marketplace names. A repository's marketplaces are refused; the person's own are not;
+* a repository's `.env`, `.vscode` and devcontainer files: no read of them was confirmed or
+  ruled out, and they are not refused;
+* the list comes from Codex's documentation and its `main` source, not from a test of the
+  installed version; a newer Codex may read new places;
+* the check runs once, before the process starts;
+* `ask` does not make Codex ask every time: the host adds no approval flag, so the person's
+  Codex settings and sandbox decide (§8's "every action asks" is not assured);
+* once Codex is given a credential: a launch that never registers leaves a launch record with
+  no session id, and the launched-session check then refuses unrelated sessions (it fails
+  closed; a person's Codex launch does the same).
 
 **Prompt length: keep 16 KiB, refuse longer.** The protocol limit is 16 KiB of UTF-8 in a request
 of at most 20 KiB (`LaunchProtocol.MaxPrompt`/`MaxRequest`; v1-launch.md, "The prompt goes whole"),
@@ -263,13 +320,31 @@ that. Its scope is the narrowest of: `read`, the machine's `agents.issue.launche
 launcher's scope. It can never launch (`allowAgentLaunchedToLaunch` fixed at `false` in v1,
 [agent-principals.md](agent-principals.md) §5.4 / §5.5).
 
-**Maximum depth: one agent launch step.** The credential records `depth` and `chain`
-(`AgentCredentials`), and a person's launch mints depth 0 (`Prepare`).
+**Maximum depth: one agent launch step.** The credential records `depth` (`AgentCredentials`),
+and so does the host's launch record of each launch (`launch-provenance.json`).
 A person launches a coordinator (depth 0), the coordinator launches a worker (depth 1),
-the worker cannot launch: the gate refuses any launch whose launcher's `depth` is 1 or more, so
-even a mis-set policy cannot make a chain. A child cannot widen its parent's scope:
-the gate computes the child's scope, the request has no say (`agentScope` refused, §3), and a
-resume, which could pick up an old wider credential, is refused.
+the worker cannot launch: the gate refuses any launch whose launcher's `depth` is not 0, as do
+a launch under a grant and `fleet.resume`, so even a mis-set policy cannot make a chain. A child
+cannot widen its parent's scope: the gate computes the child's scope, the request has no say
+(`agentScope` refused, §3), and an agent's launch request that resumes, which could pick up an old
+wider credential, is refused.
+
+Which depth a launch records:
+
+| Launch | Depth |
+|---|---|
+| a new session no agent and no fleet route started (a person's, Home Assistant's included) | 0 |
+| an agent's `session.launch`, a launch under a grant (this machine's or `fleet.launch`), the fleet script route, `fleet.resume` | 1 |
+| any other resume or restore of a session whose every launch record says 0 | 0 |
+| any other resume or restore: no record, or a record with no depth or another value | 1 |
+| a session moved from another machine (a new id, so no record) | 1 |
+
+**Unknown is never 0.** A credential issued without saying its depth gets 1, and a stored
+credential with a missing or null depth makes the whole store unreadable (§2, fail closed).
+Launch records written before the host kept a depth have none, so a session resumed from one gets
+depth 1, a person's included; a resume carries no launch scope either way. A credential already
+issued keeps its stored depth until it is replaced or expires. An adoption's credential still says 0, and it is
+refused as a launcher by its own rule (§1).
 
 Fleet workers launched through the fleet grant (§11) get `read+reply`, so they can report to
 their coordinator; never `launch`. Their reply reach is the same as any agent's (`agent.send`
@@ -606,6 +681,10 @@ host refuses to turn the fleet grant on, and refuses fleet launches, with under 
 profile's disk (`code: diskLow`), and `host.status` shows it. The runbook gets one line each for
 `diskLow`, `auditUnwritable`, `capRebuilding` and the recovery override (§5).
 
+**Built (#2771):** exactly as above: the threshold is 1 GiB free on the profile's disk, for the fleet grant and fleet launches only (not every agent
+launch), code `diskLow`, shown in `host.status`; free space that cannot be read allows the launch, says so once in the log and shows `disk unknown`.
+The runbook line is in host-launch.md.
+
 ## 12. Open questions for the owner
 
 Each has a recommended default; the summary's list is the same.
@@ -621,7 +700,8 @@ Each has a recommended default; the summary's list is the same.
 5. Cross-machine: this machine only until #55, with a central dispatcher and a launcher on
    each machine for the fleet **(recommended)**; or extend the temporary own-account mode to
    launch now.
-6. Sessions agents start: read only, no launch, agents cannot resume **(recommended)**.
+6. Sessions agents start: read only, no launch, agents cannot resume **(recommended)**. A later host operation, `fleet.resume`
+   ([agent-resume.md](agent-resume.md)), is the one designed exception; no session can use it today.
 7. Audit: launches in their own file, 30 days or 16 MiB per machine, no prompt text
    **(recommended)**; or keep prompts too.
 8. Ask-only in v1 means no bypass flag, no extra arguments, no Agency and no agent project

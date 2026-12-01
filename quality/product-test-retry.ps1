@@ -61,15 +61,66 @@ function Read-ProductTrx([string]$Directory) {
     }
 }
 
+# The ab-ci runners on this machine. The fleet's installer (slipgates-fleet setup/install-ab-runners.ps1) puts each in
+# <root>\<n> and writes .ab-ci-ready there only once it is verified; this job's temp folder is <root>\<n>\_work\_temp.
+# 0 when this job's own folder isn't one of them: then the folders beside it can't be taken for the machine's runners.
+function Get-MachineRunnerCount {
+    try {
+        $own = Split-Path -Parent (Split-Path -Parent $env:RUNNER_TEMP)
+        if (-not (Test-Path -LiteralPath (Join-Path $own '.ab-ci-ready'))) { return 0 }
+        return @(Get-ChildItem -LiteralPath (Split-Path -Parent $own) -Directory -ErrorAction Stop |
+                Where-Object { $_.Name -match '\A[0-9]+\z' -and (Test-Path -LiteralPath (Join-Path $_.FullName '.ab-ci-ready')) }).Count
+    }
+    catch { return 0 }
+}
+
+function Get-PhysicalCoreCount {
+    try { return [int](Get-CimInstance Win32_Processor -ErrorAction Stop | Measure-Object -Property NumberOfCores -Sum).Sum }
+    catch { return 0 }
+}
+
+# Several self-hosted runners share one machine's cores, and nothing limited a job: dotnet test ran its test projects
+# side by side and xunit used every core in each, so short real-clock deadlines failed under load (#4104). On a
+# self-hosted runner only, a job gets its physical cores per runner, from 3 to 4; 0 means no limit, as on a hosted
+# runner. Not under 3: at 2 the whole solution's test step comes too close to its 20 minute limit. AB_TEST_THREADS
+# overrides, and nothing needs it set.
+function Get-ProductTestCap {
+    if ($env:RUNNER_ENVIRONMENT -ne 'self-hosted') { return 0 }
+    if ($env:AB_TEST_THREADS) {
+        if ($env:AB_TEST_THREADS -notmatch '\A[1-9][0-9]{0,2}\z') {
+            throw "AB_TEST_THREADS must be a whole number from 1 to 999, not '$env:AB_TEST_THREADS'."
+        }
+        return [int]$env:AB_TEST_THREADS
+    }
+    $cores = Get-PhysicalCoreCount
+    $runners = Get-MachineRunnerCount
+    $cap = 3
+    if ($cores -and $runners) { $cap = [int][math]::Min(4, [math]::Max(3, [math]::Floor($cores / $runners))) }
+    # In the job's log, so a run shows what was read; 0 is "could not be read".
+    Write-Host "Self-hosted share: $cores physical cores, $runners runners on this machine, cap $cap."
+    return $cap
+}
+
 function Invoke-ProductTestRetry {
     param(
         [Parameter(Mandatory)][string]$Target,
         [string]$Filter = '',
         [string]$ResultsDirectory = 'TestResults'
     )
-    $ErrorActionPreference = 'Stop'
-    # A nonzero test exit is evidence to classify, not a PowerShell terminating error.
-    $PSNativeCommandUseErrorActionPreference = $false
+    $cap = Get-ProductTestCap
+    $processors = $env:DOTNET_PROCESSOR_COUNT
+    try {
+        if ($cap) {
+            # xunit's default thread count and each .NET child's thread pool follow this variable.
+            $env:DOTNET_PROCESSOR_COUNT = "$cap"
+            Write-Host "Self-hosted test cap: DOTNET_PROCESSOR_COUNT=$cap and dotnet test -m:$cap."
+        }
+        Invoke-ProductTestAttempts $Target $Filter $ResultsDirectory $cap
+    }
+    finally { $env:DOTNET_PROCESSOR_COUNT = $processors }
+}
+
+function Get-ProductTestSelection([string]$Target) {
     $projects = @{}
     $solution = $Target
     if ([IO.Path]::GetExtension($Target) -eq '.slnf') {
@@ -92,9 +143,19 @@ function Invoke-ProductTestRetry {
         $projects[$name] = $project
     }
     if (-not $projects.Count) { throw 'No expected test projects; refusing an unbounded retry.' }
+    [pscustomobject]@{ Solution = (Resolve-Path $solution).Path; Projects = $projects }
+}
+
+function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$ResultsDirectory, [int]$Cap) {
+    $ErrorActionPreference = 'Stop'
+    # A nonzero test exit is evidence to classify, not a PowerShell terminating error.
+    $PSNativeCommandUseErrorActionPreference = $false
+    $projects = (Get-ProductTestSelection $Target).Projects
     if (Test-Path -LiteralPath $ResultsDirectory) { throw 'Retry requires a fresh results directory.' }
     $filterArgument = if ($Filter) { " --filter `"$Filter`"" } else { '' }
-    $command = Add-DotnetCrashBlame "dotnet test `"$Target`" -c Release --no-build --nologo --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory `"$ResultsDirectory`" --logger trx$filterArgument"
+    # Said outright: how many projects run side by side must not rest on MSBuild reading the variable.
+    $parallel = @(if ($Cap) { "-m:$Cap" })
+    $command = Add-DotnetCrashBlame "dotnet test `"$Target`" -c Release --no-build --nologo$(if ($Cap) { " -m:$Cap" }) --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory `"$ResultsDirectory`" --logger trx$filterArgument"
     dotnet tool run dotnet-coverage collect --nologo -s build/coverage.settings.xml -f cobertura -o "$ResultsDirectory/coverage.cobertura.xml" $command 2>&1 | Tee-Object -Variable firstOutput | Out-Host
     $firstExit = $LASTEXITCODE
     if ($firstExit -eq 0) { return 0 }
@@ -131,7 +192,7 @@ function Invoke-ProductTestRetry {
             "FullyQualifiedName=$fqn"
         }
         $retryDirectory = Join-Path $ResultsDirectory "retry-$($group.Name)"
-        dotnet test $projects[$group.Name] -c Release --no-build --nologo --blame-crash --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory $retryDirectory --logger trx --filter ($clauses -join '|') | Out-Host
+        dotnet test $projects[$group.Name] -c Release --no-build --nologo @parallel --blame-crash --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory $retryDirectory --logger trx --filter ($clauses -join '|') | Out-Host
         $code = $LASTEXITCODE
         if ($code -ne 0) { $retryExit = 1; continue }
         $retried = @(Read-ProductTrx $retryDirectory)

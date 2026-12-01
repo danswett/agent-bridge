@@ -4,12 +4,12 @@ namespace AgentBridge.Host;
 
 // config.json's agents section (docs/host-config.md; design/agent-principals.md 5.1): what this
 // machine lets agents do, in both directions. It is changed only at the machine, so nothing here
-// is ever read from a wire request. Nothing consumes it yet (#720 slice 4 and the audit log do).
+// is ever read from a wire request. Not every key is read yet: docs/host-config.md says which.
 //
 // Fail closed: an absent section is Off (agents are off, every grant off, the design's default
 // limits). A section, or a nested object, that is not what it should be is Off too, and said.
-// A single bad key falls back to that key's own safe default, which is always the narrowest
-// value, so an error never widens a grant. Limits can only be lowered: the design's number is
+// A single bad key falls back to that key's own default; docs/host-config.md says which cases are
+// not reported and which do not narrow. Limits can only be lowered: the design's number is
 // both the default and the ceiling. Invalid launch limits refuse launch rather than silently
 // using defaults; all four are required when launch is enabled. Unknown keys are said and ignored.
 public sealed record AgentPolicy
@@ -21,6 +21,8 @@ public sealed record AgentPolicy
 
     public bool Enabled { get; init; }
     public bool LaunchEnabled { get; init; }
+    // The fleet launch route (launch:fleet script credentials). Off until the owner sets agents.fleetLaunch.enabled in config.json; never read from a wire request (#2770).
+    public bool FleetLaunchEnabled { get; init; }
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
     public string IssueLaunched { get; init; } = ScopeNone;
@@ -31,6 +33,8 @@ public sealed record AgentPolicy
     public AgentInboundPolicy InboundRemote { get; init; } = AgentInboundPolicy.Off;
     public IReadOnlyList<string> ExcludedSessions { get; init; } = [];
     public IReadOnlyList<string> ExcludedWorkspaces { get; init; } = [];
+    // The role names that count as coordinators for resume (#4318), set only by the person; empty means resume is off.
+    public IReadOnlyList<string> ResumeRoles { get; init; } = [];
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
 
     // "prefix" or "none"; the design forces the prefix for cross-account, so prefix is the default.
@@ -56,6 +60,14 @@ public sealed record AgentPolicy
                     {
                         if (f.Name == "workspaces") { policy = policy with { FleetWorkspaces = Strings(f.Value, "agents.fleet.workspaces", problems) ?? [] }; }
                         else { Unknown($"agents.fleet.{f.Name}", problems); }
+                    }
+                    break;
+                case "fleetLaunch":
+                    if (!Object(p.Value, "agents.fleetLaunch", problems, out var fleetLaunch)) { return Denied(problems); }
+                    foreach (var f in fleetLaunch.EnumerateObject())
+                    {
+                        if (f.Name == "enabled") { policy = policy with { FleetLaunchEnabled = Bool(f.Value, "agents.fleetLaunch.enabled", problems) }; }
+                        else { Unknown($"agents.fleetLaunch.{f.Name}", problems); }
                     }
                     break;
                 case "launch":
@@ -113,6 +125,16 @@ public sealed record AgentPolicy
                             }
                         }
                         else { Unknown($"agents.inbound.{i.Name}", problems); }
+                    }
+                    break;
+                case "resume":
+                    if (!Object(p.Value, "agents.resume", problems, out var resume)) { return Denied(problems); }
+                    foreach (var r in resume.EnumerateObject())
+                    {
+                        if (r.Name != "roles") { Unknown($"agents.resume.{r.Name}", problems); continue; }
+                        var roles = Strings(r.Value, "agents.resume.roles", problems);
+                        if (roles is not null && roles.All(role => System.Text.RegularExpressions.Regex.IsMatch(role, "^[A-Za-z0-9-]{1,64}$"))) { policy = policy with { ResumeRoles = roles }; }
+                        else if (roles is not null) { problems.Add("agents.resume.roles: a role is letters, digits and hyphens, up to 64"); }
                     }
                     break;
                 case "limits":
@@ -216,7 +238,7 @@ public sealed record AgentPolicy
     static (AgentPolicy, IReadOnlyList<string>) Denied(List<string> problems, string? why = null)
     {
         if (why is not null) { problems.Add(why); }
-        problems.Add("agents: every agent command, inbound and outbound, is denied until it is fixed");
+        problems.Add("agents: the agents policy is off until this is fixed; agent.send and Home Assistant launches do not read it and carry on");
         return (Off, problems);
     }
 
@@ -310,7 +332,7 @@ public sealed record AgentPolicyLimits
                 case "perPairPerMinute": result = result with { PerPairPerMinute = AgentPolicy.Int(p.Value, path, 1, d.PerPairPerMinute, d.PerPairPerMinute, problems) }; break;
                 case "perTargetPerMinute": result = result with { PerTargetPerMinute = AgentPolicy.Int(p.Value, path, 1, d.PerTargetPerMinute, d.PerTargetPerMinute, problems) }; break;
                 case "launchesPerOriginPerHour" or "launchesPerMachinePerHour" or "launchAttemptsPerOriginPerHour"
-                    or "liveAgentLaunched" or "agentLaunchedIdleHours": break;
+                    or "liveAgentLaunched" or "agentLaunchedIdleHours" or "fleetPerHour" or "liveFleetWorkers" or "raise": break;
                 default: problems.Add($"{path} is not a setting; ignored"); break;
             }
         }

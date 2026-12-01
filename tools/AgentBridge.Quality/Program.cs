@@ -18,6 +18,12 @@ static class Program
               catalog, a catalog project doesn't exist, a tracked file is claimed by no rule, or
               ci.yml's wiring to the plan (gated jobs, the plan's JOBS, quality-gate's and
               publish-gate's needs, the suite ids steps test for) has drifted.
+          silent-revert --base REF [--head REF] [--pr N] [--repo DIR] [--summary FILE] [--max-seconds N] [--max-lines N]
+              The silent-revert guard (#4465): for every line this change deletes against its merge base,
+              names the merged pull request that last changed it (git blame, the "(#N)" of the squash
+              subject) and the deleted test methods. A warning only: it exits 0 once its arguments parse (what it could not do is a note; a bad option exits 2). --pr leaves out its own.
+              Bounded: a hard time box (--max-seconds, 90) and line budget (--max-lines, 20000), and lines older
+              than a shallow clone are reported as not checked, not blamed on its boundary commit.
           flakes --results DIR [--issues FILE] [--owner LOGIN] [--run-url URL] [--commit SHA]
                  [--plan FILE] [--summary FILE] [--dry-run]
               The flake hunt's reporter: classifies each test in DIR/<os>/run-<i>/*.trx (a TRX
@@ -26,7 +32,20 @@ static class Program
               issue list --json number,title,body,labels,author); only the hunt's own and
               --owner's count. Exits 1 when a test failed every run on some OS, or a run broke
               outside any test.
-        """ + "\n" + MergeRuleCommand.Usage + "\n" + ReportCommand.Usage;
+          shard-plan --results DIR --shards N --out FILE [--whole-under SECONDS]
+              Generates a shard plan (quality/test-shards.json) offline from CI's TRX files (the
+              coverage-<os> artifact): per-class seconds, balanced; the last shard is the remainder.
+          shard-verify --plan FILE --dll TESTS.dll [--dll ...] [--max-seconds N]
+              The verify-only CI gate for the shards: reads each built test assembly's methods from
+              metadata alone (no test code runs) and fails unless every one runs in exactly one shard
+              under VSTest's containment rule; also fails on an unreadable plan or assembly, an assembly
+              with no tests, or none given. Names the offending methods.
+          shard-filter --plan FILE [--of M] (--check | --project NAME --shard N)
+              What test shard N of a plan (quality/test-shards.json) runs of a project: prints none,
+              all, or the dotnet test --filter to use. Shard N of N is the remainder: it runs what
+              no other shard lists. --check only reads the plan, and fails if it is malformed,
+              ambiguous (a class in two shards) or over the filter size budget.
+        """ + "\n" + MergeRuleCommand.Usage + "\n" + ReportCommand.Usage + "\n" + AbCiCapacity.Usage;
 
     static readonly JsonSerializerOptions Json = new() { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -59,6 +78,21 @@ static class Program
         // The flake hunt's reporter reads test results, not the catalog, so it runs anywhere.
         if (args[0] == "flakes")
             return Flakes(options, output);
+        // The silent-revert guard reads git, nothing else (#4465).
+        if (args[0] == "silent-revert")
+            return SilentRevert.Run(options, output);
+        // The ab-ci pool's capacity check reads fetched runner and job JSON, so it runs anywhere too.
+        if (args[0] == "ab-ci-capacity")
+            return AbCiCapacity.Run(options, output);
+        // So does the shard plan, a file (S4, #4104).
+        if (args[0] == "shard-filter")
+            return ShardFilter(options, output);
+        if (args[0] == "shard-plan")
+            return ShardPlan(options, output);
+        if (args[0] == "shard-verify")
+            return ShardVerify.Run(options.GetValueOrDefault("plan") ?? throw new ArgumentException("shard-verify needs --plan."),
+                (options.GetValueOrDefault("dll") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries), output,
+                TimeSpan.FromSeconds(int.Parse(options.GetValueOrDefault("max-seconds") ?? "120", System.Globalization.CultureInfo.InvariantCulture)));
         var root = options.GetValueOrDefault("repo") ?? ChangedFiles.RepoRoot(Directory.GetCurrentDirectory());
         var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
         var graph = ProjectGraph.Load(root);
@@ -113,8 +147,9 @@ static class Program
         }
     }
 
-    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "explain", "dry-run" };
-    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "ring", "base", "head", "files", "suite", "platform", "repo", "results", "issues", "run-url", "commit", "plan", "summary", "owner" };
+    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "explain", "dry-run", "check" };
+    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "ring", "base", "head", "files", "suite", "platform", "repo", "results", "issues", "run-url", "commit", "plan", "summary", "owner",
+        "runners", "jobs", "max-queued", "max-wait", "min-online", "now", "project", "shard", "shards", "out", "whole-under", "pr", "max-seconds", "max-lines", "dll", "of" };
 
     /// <summary>
     /// The flake hunt's reporter (quality/README.md §5): classifies every test in the hunt's TRX
@@ -122,6 +157,39 @@ static class Program
     /// failed every run on some OS or a run broke outside any test. It never touches GitHub;
     /// quality/publish-flakes.ps1 carries out the plan.
     /// </summary>
+    /// <summary>
+    /// What one test shard runs of one project (quality/test-shards.json): prints <c>none</c>, <c>all</c> or the <c>dotnet test --filter</c> to use. <c>--check</c>
+    /// only reads the plan and fails if it is malformed, ambiguous or over the filter budget.
+    /// </summary>
+    static int ShardFilter(Dictionary<string, string> options, TextWriter output)
+    {
+        string Need(string name) => options.GetValueOrDefault(name) ?? throw new ArgumentException($"shard-filter needs --{name}.");
+        var plan = ShardPlanFile.Parse(File.ReadAllText(Need("plan")));
+        // A CI matrix of M jobs on a plan of N shards would never run the last ones, the remainder among them: --of M turns that into a failure (#4104).
+        if (options.TryGetValue("of", out var of) && int.Parse(of, System.Globalization.CultureInfo.InvariantCulture) != plan.Shards)
+            throw new ArgumentException($"The plan has {plan.Shards} shards, not {of}: a matrix of {of} would never run shard {plan.Shards}, the remainder.");
+        if (options.ContainsKey("check"))
+        {
+            output.WriteLine($"ok: {plan.Shards} shards");
+            return 0;
+        }
+        var choice = plan.For(Need("project"), int.Parse(Need("shard"), System.Globalization.CultureInfo.InvariantCulture));
+        output.WriteLine(choice.Run switch { ShardRun.None => "none", ShardRun.All => "all", _ => string.IsNullOrWhiteSpace(choice.Filter) ? "none" : choice.Filter });
+        return 0;
+    }
+
+    /// <summary>Generates quality/test-shards.json from CI's TRX files (offline; S4, #4104).</summary>
+    static int ShardPlan(Dictionary<string, string> options, TextWriter output)
+    {
+        string Need(string name) => options.GetValueOrDefault(name) ?? throw new ArgumentException($"shard-plan needs --{name}.");
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var text = ShardWeights.Generate(ShardWeights.Read(Need("results")), int.Parse(Need("shards"), inv), double.Parse(options.GetValueOrDefault("whole-under") ?? "60", inv));
+        ShardPlanFile.Parse(text);
+        File.WriteAllText(Need("out"), text);
+        output.WriteLine($"wrote {Need("out")}");
+        return 0;
+    }
+
     static int Flakes(Dictionary<string, string> options, TextWriter output)
     {
         var results = options.GetValueOrDefault("results") ?? throw new ArgumentException("flakes needs --results DIR.");
