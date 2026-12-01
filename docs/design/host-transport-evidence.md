@@ -9,10 +9,9 @@ rows"); the remote launch it proves is described there and in [fleet-grants-cli.
 
 ## What this gate is, and is not
 
-- It gates a **switch**: the default becomes `Host` and the dispatcher calls the host verb. The HA code
+- It gates a **canary switch**: after 20 consecutive clean real Host launches, the launch default becomes `Host`. The HA code
   stays in place and selectable, so the switch is reversible.
-- It supplies **E1** (Host launch proof); the HA comparison in **E2** is waived for this run,
-  not proved (`fleet-grants-g12-inventory.md`, #3864). It is **not** slice 11
+- It supplies **E1**; **E2**'s HA comparison is waived, not proved (`fleet-grants-g12-inventory.md`, #3864). It is **not** slice 11
   (the 24 h session-registry dual run) and **not** E4 (the connector-removal gate). Nothing is deleted
   on the strength of this document.
 - It adds no code and asks the owner for nothing in this document. The run itself needs a few **person steps at run time**,
@@ -27,15 +26,12 @@ rows"); the remote launch it proves is described there and in [fleet-grants-cli.
 3. The target host holds a receiver-side grant for the source agent session, with caps and a kill switch the run can
    read back. The grant is **person-issued** for the run; no builder or script creates, widens or reuses one. Any
    person action the run needs (the grant, an induced restart or reconnect) is approved by that person **at run time**.
-4. Disposable Azure VMs only; no disposable HA is required. No run uses a person's own grant, a person's session, a machine in daily
-   use, or the owner's real Home Assistant.
+4. Real fleet launches on SRE R6's pre-recorded pair/placement only; no new VMs, synthetic work, fault injection or real-HA testing.
 
 ## What runs
 
-Each case is one `fleet launch --target <node>` from an agent on the source host, driven by a script
-that records the request id, the receipt and both hosts' own logs. The Nov 30 owner decision, relayed by
-Chief S24 about 22:24 PT, is: **"Waive the HA twin comparison: Host-only proof (50 consecutive launches + all other Nov 30 checks). HA is being retired, so matching it adds little".** Only the twin requirement
-is superseded. No HA comparison runs, no HA parity is claimed, and mismatches are judged against the table.
+Count REAL fleet launches for ordinary work via `-Transport Host`; retain request ids, receipts and host evidence.
+Quality Q12 relayed Nov 30 owner amendments: twin waiver about 22:24 PT, real fleet canary about 22:31 PT, then **"20 clean, then switch default; keep monitoring every launch with auto-rollback"** about 22:33 PT. Times are relayed, unreconciled; no HA parity is claimed. The table classifies outcomes, not required fault-injection cases.
 
 | Case | Expected on the Host path |
 |---|---|
@@ -84,12 +80,9 @@ the replacement is G10 and G11 B and removal is E4.
 
 ### Host outcomes and denominators
 
-The denominator is 50 consecutive Host launches, not compared pairs or a 100-request total.
-Resolve every exit 7 with `launches status` before crediting a started, registered session; busy is
-also exit 7, never permission to resend. Refusals have their own floors, including grant-missing
-and grant-expired separately. Same-id readback and replay start no additional session.
-An outcome, registration or reason contrary to the table is a mismatch. No failed request is dropped
-or replaced to manufacture a passing sequence.
+The denominator is 20 consecutive clean real Host launches: confirmed result, exactly one intended live session,
+first prompt delivered once, no double/lost/HA fallback and a clean 5-minute check. Pre-send policy refusals count neither way;
+same-id readback/replay earn no new launch. Never credit an unconfirmed start, resend it, or drop/replace a failure.
 
 **Counting doubles.** `launches list --json` has no request id and the store keeps one row per principal and request,
 so a second session for the same request would not show as a second row. Doubles are therefore counted from
@@ -99,8 +92,8 @@ request, and again after the 5 minute late wait, for each target compare three c
 1. **every new session** that appears on the target during the request's window, read from the host's `sessions.list`
    verb before and after (each entry carries the launch name in `Title` and the start time in `StartedAt`; `fleet.list`
    carries the name only, so it is not used for the time match), not only the sessions with the request's launch name:
-   a stray or misnamed second session is exactly what this check exists to find. The ones carrying the launch name are
-   matched to the request; any other new session in the window is an unexplained session and fails the run;
+   attribute all new sessions by manifest/request id/name, including other known real launches, not just planned bursts.
+   An unattributable session is INCONCLUSIVE pending investigation, not automatically a double or clean credit;
 2. the **started rows** in `launches list --json` for the same request;
 3. the **receiver's counter rise** for the grant (hourly, daily and live usage), read before and after.
 
@@ -108,42 +101,31 @@ All three must show one new start per fresh successful request, zero for refusal
 For bursts, account for every other planned request in the same window before attributing a stray; the
 batch totals must equal the sum of those expectations. A same-id readback retains its original started row,
 not an extra row or counter increment. Any
-count above one, any disagreement between the three, or a session that appears only after the late wait is a double
-launch (or a missing record) and fails the run. A count that cannot be read makes the run INCONCLUSIVE.
+count above one for the SAME request is a double; disagreement or unassigned aggregate growth is INCONCLUSIVE,
+not proof of a double. Correlate other known real launches before judging; an unreadable count never earns clean credit.
 
 ## Pass bar
 
-A run passes only if **all** of the following hold. The runbook's **FROZEN RUN PLAN** fixes the numbers
-**before the first request is sent**; a number chosen or changed after a request is sent voids the run.
+A canary qualifies the launch-default switch only if **all** of the following hold. The runbook's
+**CANARY** section fixes its numbers before request 1; the receipt never chooses or changes them.
 
-1. **N = 50 consecutive Host launches**, with no hidden retry, failed launch excused or gap concealed.
-   Fewer than 50 is **INCONCLUSIVE**, not a pass. HA twins are waived, not counted as passed.
+1. **N = 20 consecutive clean real Host launches**, with no hidden retry, failed launch excused or gap concealed.
+   Switch only after their 5-minute checks AND the retained 3-hour floor is met or explicitly ruled on by the owner; Quality records pending status.
+   Fewer than 20 is not qualification. HA twins are waived, not counted as passed.
 
-2. **Coverage floors**, each also INCONCLUSIVE if missed:
-
-   - **Refusal cases**: 2 of each refusal case in the table, and 3 warm-up requests during the same restart's warm-up.
-   - **Lost response**: 2 cases, each resolved with `launches status`.
-   - **Concurrent bursts**: 3, with launches issued at the same time; the double-launch and counter checks cover them.
-   - **Long prompts**: 3; sizes are fixed in the run plan within the Host path's supported limit.
-   - **Hosts**: ONE pair of disposable Azure VMs, tested BOTH directions.
-   - **Window**: 3 h including builders working, with ONE induced host restart and ONE relay reconnect.
-   - **Late second session**: after every request, wait 5 minutes and repeat the three-way check.
+2. **Every real launch** gets immediate and **5-minute-late** checks: tool result, registry/session list and
+   canonical `find-nodes` lookup, plus the retained all-new-session/started-row/counter checks. A failed/unconfirmed
+   result followed by a session within 5 minutes, or success without a session, is a lost launch, not a later credited success.
 3. **0 double launches**: for each request (its unique launch name), at most one session exists on the target, and the live-session, started-row and counter-rise counts agree.
-4. **0 HA fallbacks** remains required and **is observable without disposable HA** from the
-   owner-authorized #1401 audit log (`launches-*.jsonl`, [ha-gate-counters.md](ha-gate-counters.md),
-   #3813). `legacy-ha` intent/dispatch rows count even when the action fails; pre-dispatch refusals do not.
-   Read before/after each request and over the whole window on both targets; there are no twin ids to exclude.
-   Check continuity and diagnostic `audit_write_failed` evidence, including pending failures before restart
-   or the final verdict: absence of rows alone is not proof. Unreadable/incomplete audit evidence is
-   INCONCLUSIVE, not zero. Historical rows cannot supply HA outcomes or registration twins.
+4. **0 HA fallbacks is observable without disposable HA** from #1401 `launches-*.jsonl` ([ha-gate-counters.md](ha-gate-counters.md), #3813): correlate `legacy-ha` LAUNCH intents to Host-requested canary launches by request/operation, target and manifest, even on failed actions.
+   Explicit-HA requests, HA-only modes/ends and expected post-rollback HA use are not canary fallbacks. Read both targets per request/window; verify continuity and relevant `audit_write_failed` diagnostics/pending failures.
+   Unreadable/unattributable evidence is INCONCLUSIVE, never zero; use tool/result logs to corroborate route attribution. Historical rows cannot reconstruct HA twins.
 5. **0 mismatches**: each Host outcome, `registered` value and refusal reason matches the table, not HA.
 6. No token, key, credential or prompt text appears in any receipt, log or output the run keeps.
 7. Every case can be recomputed from the raw per-request records SRE keeps (see "Witness and receipt"); the 15 minute launch status store is never relied on after the run.
+8. **Monitor EVERY launch after switching; FIRST double/lost/HA fallback automatically restores HA and resets to ZERO, owned by SRE R6.** Other failures require immediate rollback/reset, never a second failure.
 
-A failure fails the gate. A run **below any retained floor** (fewer than 50 Host launches, a case that never ran, a counter
-that was not read) is **INCONCLUSIVE** and is repeated from the start; silence or no activity is never a pass. A result
-the run cannot classify is also a failure. A new run starts from the beginning; a
-failed request is never excused as load or retried until it passes.
+Preserve failures; never excuse load or retry until passing. Missing evidence/silence is not qualification. The former 3-hour floor including builders working is **pending owner ruling**, not silently waived.
 The waived HA comparison is **NOT COVERED** and does **not** make this Host-only run INCONCLUSIVE;
 this exception does not waive an unreadable retained check, a fallback or a table mismatch.
 
@@ -160,8 +142,8 @@ this exception does not waive an unreadable retained check, a fallback or a tabl
   time, not read later.
 - **Failed and INCONCLUSIVE runs are kept** with the same records and are never overwritten; a repeat run is a new run.
 - **The owner decides any deletion** of the records or the receipt (G12 E4 (e)); nothing here deletes them.
-- **Quality attests; the lead approves the flip** from the attested receipt. The flip is a separate small Fleet PR that
-  cites the receipt; this document does not authorize it.
+- **Quality attests; the lead approves the flip** through a separate Fleet PR citing the receipt.
+  It must supply monitoring/automatic rollback under normal gates; this docs-only change arms nothing.
 
 ## Rollback
 
@@ -174,45 +156,38 @@ Rollback is **HA kept**: nothing on this gate deletes HA code (deletion needs E4
   the host verb accepts only a live agent session credential, so the dispatcher's evidence is produced **through that same
   headless caller class**, never through a human CLI, the app or a script, or the evidence does not cover the dispatcher.
 - **Per-call rollback:** any single call can pass `-Transport HA` explicitly and use the unchanged HA path at once.
-- **Rollback triggers:** a launch that lands on the wrong target, a double launch, a person-guard bypass, or any row that
-  fails twice rolls the default back. The lead decides, and the receipt records which trigger fired.
+- **Rollback triggers:** FIRST double/lost/HA fallback automatically restores HA and resets to zero; SRE R6 owns rollback.
+  Other failures require immediate rollback, not a second failure or lead wait; preserve evidence and never replay uncertain work over HA.
 - This gate also covers the G11 A wrapper, which depends on the same Host launch path.
 - If a Host-path request is `unconfirmed`, rolling back does not resend it: it is resolved by `launches status` first.
 ## Person steps
 
-The run needs a person at run time; no agent or builder substitutes for that person (guard 67).
-The person may operate only the bounded relay-drop script in the runbook.
+Authority/controls remain person-only; no agent substitutes. The historical relay-drop reference is NOT a canary step or fault-injection approval.
 
-- **Grant:** the person who owns the disposable hosts' account issues the grant for the run and confirms it on the host's
+- **Grant:** the person who owns the hosts' account issues the grant for the canary and confirms it on the host's
   own person surface (the app), after seeing its scope and caps. Nothing issues, widens or confirms it for them.
-- **Refusal fixtures:** only the person prepares/authorizes the runbook's grant/source-credential and kill-switch fixtures;
-  no agent changes trust, repairs credentials or bypasses a kill switch to produce a refusal.
-- **Induced host restart:** a host restart is person-only. The person restarts the disposable target host from that host's own
-  control (the app's host Restart), once, at the time the run plan names.
-- **Induced relay reconnect and the lost-response faults:** the person operates the runbook's scoped relay-drop
-  procedure; the two lost responses share that ONE drop/reconnect and ONE induced restart. No HA response read is cut.
+- **No induced events:** no credential revocation, kill-switch change or relay drop; separately authorized person operations are not canary steps.
 - **What they press** is recorded per host in the run plan (the control, the host, the time); Quality/SRE writes the exact
   control names there, and the receipt records each press with the time. The owner approves each induced event at run time
   before it happens, and this document grants none of them.
 
 ## Names, and ending the sessions the run starts
 
-A run credits 50 Host launches and no HA-twin sessions, so the names and the
+A canary needs 20 consecutive clean real Host launches and no HA-twin sessions, so names and the
 live count are planned, not left to chance.
 
 - **Names.** Each request's unique launch name is taken from the fixed `SG Builder <n>` / `SG Worker <n>` list that the
   existing name gate (`FleetLaunchNames`, a format and collision rule) accepts; the run plan assigns every name before
   the first request. A name is **held while its session is live** and is reused only after that session has ended,
   because a live name collides (`name-gate`). Replays and same-id readbacks retain their original logical request's name.
-- **Cap.** The frozen bound is **3 simultaneously live disposable sessions per target**.
-  The run issues requests in batches no larger than the cap, ends the batch, and only
-  then starts the next; a batch that would exceed the cap is not started. The concurrent bursts are inside the cap too.
+- **Cap.** The fixed bound is **3 simultaneously live canary-launched sessions per target**.
+  Wait for actual work to finish before admitting more; never end working sessions to meet a batch schedule.
 - **Ending.** Each batch is ended by the same operator that ran it, by list (the names in the plan), through the existing
-  end path for the disposable hosts (`fleet end` once G10 lands, otherwise the current end wrappers on those hosts only).
+  end path, only after the actual work is finished and the owning lead permits it.
   Never a raw kill, and never anything outside the plan's list. After the run an **end-by-list** sweep ends whatever the
-  plan's names still show live and records each result.
-- **Check.** After the sweep the session list on every disposable host shows none of the plan's names. A name still
-  live after the sweep is a finding in the receipt, not something to leave running. The receipt records the cap used,
+  plan's names still show live and finished, with owner agreement, and records each result.
+- **Check.** Never end working, held, private or open-PR sessions to make room or empty a list.
+  Record unfinished live work rather than treating a real session as disposable. The receipt records the cap used,
   the batch sizes, and the sweep result, with the session lists hashed as raw records.
 
 ## Out of scope

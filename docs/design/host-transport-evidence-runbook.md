@@ -1,62 +1,52 @@
 # Host transport evidence run: the runbook
 
-Part of #3924. Docs only. This is the run plan for the launch-flip evidence run designed in
+Part of #3924. Docs only. This is the real-launch canary plan for the launch-default evidence in
 [host-transport-evidence.md](host-transport-evidence.md) (what runs, the pass bar, the receipt) and the
-cutover rows in [fleet-grants.md](fleet-grants.md). The owner approved the run (owner decision relayed by the lead, about 08:35 PT):
-it runs **after the G9 PRs land**, on disposable hosts SRE picks, with the owner issuing the launch grant and approving the induced
-restart and reconnect **at run time**. This document grants none of those approvals and changes no host, trust, credential, key or
+cutover rows in [fleet-grants.md](fleet-grants.md). It uses REAL fleet work after G9 lands, not a disposable-VM test run.
+Person-issued grants and person-only approvals remain required; no synthetic sessions, induced restart or relay drop is a canary step.
+This document grants no runtime approval and changes no host, trust, credential, key or
 permission. Machine identities stay only in the private run plan/raw records, never this document or public receipt.
 
-**Authority:** Nov 30's proportionate bar, with ONLY the HA twin comparison waived by the owner
-(Chief S24 relay, about 22:24 PT). The parent design and this runbook use the same bar.
-HA comparison is **NOT COVERED**, not INCONCLUSIVE under this waiver; no HA parity is claimed.
-Zero HA fallbacks and zero mismatches against the Host table remain required.
+**Authority:** Nov 30 amendments relayed by Quality Q12: twin waiver about 22:24 PT; real fleet canary about 22:31 PT; **"20 clean, then switch default; keep monitoring every launch with auto-rollback"** about 22:33 PT. Times are relayed, unreconciled.
+Both docs use the same bar: HA comparison **NOT COVERED**/waived, not INCONCLUSIVE or parity proof; zero HA fallbacks and Host-table mismatches remain required.
 
-## FROZEN RUN PLAN
+## CANARY
 
-Slice L0: these are the plan numbers, not choices to make in the receipt. SRE R6 fills only
-**[ONE disposable Azure VM pair A/B; B is the drop host]** before request 1, off-repo.
-Attach the completed plan and request/name manifest before sending; changing a number after request 1 voids the run.
+Slice L0: numbers are fixed before request 1, not chosen in the receipt. SRE R6 fills only **[host pair A/B and real-work placement]** off-repo before request 1. Create no VMs.
 
 | Item | Fixed plan |
 |---|---|
-| Launch denominator | N = 50 consecutive Host launches; 25 A-to-B and 25 B-to-A; no HA twins, no dropped/replacement launches |
-| Refusals | 2 per refusal-table case (grant-missing and grant-expired separately); 3 warm-up requests during ONE restart's 2.5-minute warm-up, not 3 restarts |
-| Same-id readback | 2 repeats: Builder 21 and 22's successful ids, within retention, retaining their names; no new session or counter increment |
-| Lost response | 2 requests in ONE post-send relay-drop event; both exit 7 and are resolved with `launches status`, never resent |
-| Bursts | 3 bursts, sizes 3, 3 and 2; 8 launches inside N, not extra launches |
-| Long prompts | 3 inside N, at 8, 12 and 15 KiB UTF-8; prompt text never retained |
-| Window | 3 hours including synthetic builders working; ONE induced host restart and ONE relay reconnect, shared with the lost-response event |
-| Hosts | ONE pair tested BOTH directions; no third/spare host required |
-| Live-session cap / batches | 3 per target (6 across the pair); batches at most 3 per target, ended by list before the next |
-| Grant numbers / scope | Main grant on each receiver: hour 50, day 50, live 3, expiry S1 + 4 hours; pair-bound source principals, `fleet.launch`/`fleet.end`, existing approved isolated workspace, Copilot `gpt-6.1-sol`, Allow all, fixed names below. A separate A-to-B probe grant has hour/day/live 1/1/1 and the same expiry; Builder 1 consumes its 1 launch inside N |
-| Launch names | A-to-B: `SG Builder 1` through `SG Builder 25`; B-to-A: `SG Worker 1` through `SG Worker 25`; bursts use Builder 23-25, Worker 23-25, Builder 21-22 (lost responses); long prompts use Worker 1-3 |
-| Refusal names | 25 attempts: 2 sealed-envelope replays of Builder 21-22; warm-up Worker 26-28; offline 29-30; source credential 31-32; grant missing 33-34, expired 35-36, revoked 37-38; kill switch 39-40; scope 41-42; cap 43-44; other safety gate 45-46; untrusted peer 47-48 (all `SG Worker <n>`) |
-| Double-launch checks | Before/after EVERY request and again after 5 minutes: ALL new sessions, started rows, receiver hourly/daily/live counter rise; expected 1 fresh start or 0 for refusals/repeats; account for other burst members, never hide strays |
-| Kept verdict checks | 0 doubles, 0 HA fallbacks from #1401 audit evidence, 0 mismatches against the Host table; no HA-outcome comparison |
-| Drop safeguards | Existing script values fixed: 20-minute dead-man, 8-minute restart timeout, 60-second hold, 3-minute reconnect timeout; ONE event, no retries |
-| Refusal fixtures | Person-prepared missing/expired/revoked-grant and revoked/gone-source fixtures; person-only `launch.enabled` off/on approval; sender-only untrusted target-id fixture (no third VM contacted). Offline 29-30 run during the ONE drop's hold; warm-ups 26-28 run immediately on recovery; exhausted-grant 43-44 use the spent 1/1/1 probe grant, never exceed the live-session cap |
+| Launch denominator | N = 20 CONSECUTIVE clean REAL fleet Host launches; 10 A-to-B and 10 B-to-A; no HA twins or excluded failures |
+| Before the switch | Route real work via `-Transport Host`; switch after 20 consecutive clean launches/late checks AND the retained 3-hour floor is met or explicitly ruled on by the owner; Quality records pending status; HA stays a one-setting rollback |
+| Clean | Confirmed result, exactly 1 intended live session, first prompt delivered once, 0 double/lost/HA fallback and a clean 5-minute check; pre-send policy refusals count neither way |
+| Placement / names | ONE pair BOTH directions; A-to-B `SG Builder 1` through `SG Builder 10`, B-to-A `SG Worker 1` through `SG Worker 10`, only for actual assigned work |
+| Live-session cap | 3 canary-launched sessions per target (6 across the pair); wait for actual work to finish, never end protected work for capacity |
+| Three-way / late checks | EVERY launch: tool result, host registry/session list and canonical `find-nodes` output, matched by manifest name/request id; retain ALL-new-session/started-row/counter checks too. Recheck at 5 minutes; no hidden strays |
+| Lost / fallback | Lost: failed/unconfirmed result but session appears within 5 minutes, or success with no session. Fallback: any log/result showing HA while Host was requested; corroborate #1401 audit evidence |
+| After the switch / rollback | Monitor/count EVERY launch, never stop at 20. FIRST double, lost launch OR HA fallback automatically restores HA and recounts from ZERO; SRE R6 owns rollback. Other failures also require immediate rollback/reset |
+| Former window floor | 3 hours including builders working: **pending owner ruling** on applicability to this canary; retained, not silently waived or claimed passed |
+| Prior induced schedule | **Not part of the canary; fake/test-suite only:** refusals 2 per kind (grant-missing/expired separately), 3 warm-ups; lost response 2; bursts 3 (3/3/2 launches); long prompts 3 (8/12/15 KiB); ONE restart + ONE reconnect on the old TEST pair BOTH directions. 0 synthetic launches/fault injection in live fleet work |
+| Tally | ONE off-repo Chief `host-canary-tally.txt`; launching coordinator appends after each 5-minute check: PT time, request/node/host, result, three-way/late checks, running count; Quality audits/attests and records resets |
 
-The smoke, long prompts and bursts are subsets of N, never additional launches. Refusal probes/readbacks
-have separate denominators; every attempt remains in the manifest, not hidden from the consecutive-launch record.
-Build heads, grant ids, control identities, request UUIDs and evidence hashes are recorded facts,
-not numerical choices left open. B is the only dropped host; both lost responses share the ONE event.
-SRE R6 executes; Quality Q12 attests. The receipt copies these plan numbers unchanged and reports actuals;
-the builder never witnesses. This plan grants no launch, induced-event, trust or permission approval.
+SRE R6 executes; Quality Q12 attests; the receipt copies plan numbers unchanged; the builder never witnesses. Never manufacture traffic or replace failures.
+Automatic rollback is REQUIRED, not claimed implemented/deployed/armed by these docs; record builds, grants, requests and evidence hashes without granting runtime approval.
 
 ## Roles: every step names who presses
 
-- **SRE R6** executes the evidence and keeps the raw records; a **person** operates the elevated relay-drop session.
+- **SRE R6** executes the real-launch canary and keeps raw records; **Quality Q12** attests.
 - **Deploys are SRE-approved** (owner decision, about 08:27 PT): the owner is never asked to approve a deploy. But the host app update installs
-  through the app, and **the restart that finishes it is OWNER-only** (guard 67): the owner presses that restart on each disposable host.
-- **OWNER** is live for **the launch grant (S1)**, **the restart that finishes each deploy (S-1)**,
-  **the ONE induced host restart that ends the established relay connection (S5/S8)**, plus **the approvals the owner gives
-  through the Chief**: the quiet-hour drain, the main run's elevated session, the go to launch, each induced event, and recovery if it is ever needed. The owner runs no terminal step.
+  through the app, and any person-only restart remains a person step, never a manufactured canary event.
+- **OWNER** issues/confirms the launch grant (S1) and performs any required person-only restart.
   The only thing the owner types is **the grant digest at S1** (below); every other press is in the host's own person surface (the app) when SRE asks.
-- **Quality Q12** attests the receipt against the bars; **the lead** approves the flip from the attested receipt.
+- **Quality** attests the receipt against the bars; **the lead** approves the flip from the attested receipt.
 - A builder who wrote the code never witnesses the run.
 
-## Approvals: the only changes this run may make
+## Historical person-only relay-drop reference (NOT CANARY)
+
+The inherited approval/control and bounded restore procedure below is a person-step/rollback reference ONLY, NOT CANARY or execution approval.
+Do not use it to inject faults, drain real work, start an elevated session or add a qualifying restart. Old labels are historical; active canary steps are in the Steps table below, not this reference.
+
+### Historical approvals and controls
 
 No host, trust, credential, key, ACL or permission change is made unless it is in this table with the owner's explicit approval at run
 time. Anything else is out of bounds and stops the run.
@@ -64,7 +54,6 @@ time. Anything else is out of bounds and stops the run.
 | Action | Who presses | Approved by |
 |---|---|---|
 | Issue and confirm the launch grant for the run | OWNER, in the app | The owner, at S1, after seeing scope and caps |
-| Prepare refusal fixtures before the window; issue the bounded probe grant; revoke fixture grants/source credentials; set `launch.enabled` off for its probes, then restore on | Person only, using existing person controls; SRE only sends the named probes | Explicit person approval at run time, with scope/restore recorded; this document grants none. No agent repairs credentials, changes trust or bypasses a kill switch |
 | **Drain the host pair** at the quiet hour (draining ends live sessions) | The lead who owns each host's sessions ends them by list; SRE verifies none remain | The owner, through the Chief, **on the day**, confirming the hour SRE proposes; nothing is drained before that |
 | **The run's elevated session** on the drop host | Started and operated by the person the approval names (see "Who starts it") | The owner, through the Chief, once, before S0; ended after the run |
 | **The owner's go to launch the run's sessions** (S2 onward) | SRE launches only the plan-named sessions under the person-issued grant | The Chief's go **and** the owner's go, through the Chief, before the first launch |
@@ -124,7 +113,7 @@ that event's own result for its rule; SRE's S0 read is only recorded in the plan
 **The dead-man N = 20 minutes**, long enough that it cannot fire before the owner's restart and the proofs are done; **the dead-man task name is `SG-relay-drop-revert`**,
 registered with `StartWhenAvailable` and `-Force`. Nothing else is in the block.
 
-Pre-check, reads only, recorded before the first event on each host, and the RDP access path (inbound 3389 or Azure Bastion) confirmed up:
+Pre-check, reads only, recorded before the first event on each host, and the existing person-approved remote-desktop access path confirmed up:
 
 ```powershell
 Get-NetFirewallProfile | Select-Object Name, DefaultInboundAction, DefaultOutboundAction          # recorded; must be unchanged after every event
@@ -219,106 +208,68 @@ pre-check, otherwise the run stops. **The exact rollback**, if anything looks wr
 `Remove-NetFirewallRule -Group 'SG-relay-drop'`, then `Unregister-ScheduledTask -TaskName 'SG-relay-drop-revert' -Confirm:$false`; even if the session is lost,
 the dead-man task runs that removal after N minutes.
 
-## Preconditions (SRE checks, records each)
+## Canary preconditions (SRE checks, records each)
 
-1. The G9 stack is merged on main and every disposable host runs a build that contains it, deployed at S-1 (SRE-approved, never the owner). Record each host's build head.
-2. **Hosts:** ONE pair of disposable Azure VMs with no unrelated live sessions, drained
-   **at a quiet hour at run time**. SRE proposes the hour and the owner confirms it through the Chief
-   on the day; draining stops live sessions, so nothing is drained before that confirmation. The lead who owns a host's sessions ends them (by list) first. The
-   host names stay in the off-repo plan. The pair runs BOTH directions. A host with unrelated live sessions is not disposable.
+1. The G9 stack is merged on main; record both receiving hosts' build heads and the rollback setting.
+2. SRE R6 records pair/placement privately before request 1; real assigned work only, no drain, test VM, synthetic workload or induced fault.
 3. **No disposable HA:** HA comparison is **NOT COVERED**, explicitly waived, not a reason for INCONCLUSIVE.
-   Zero HA fallbacks ARE observable from #1401 `legacy-ha` dispatch rows without running HA; read both hosts'
-   audit streams and continuity plus `audit_write_failed` diagnostics, including pending failures before restart/verdict.
+   Zero HA fallbacks ARE observable from #1401 `legacy-ha` LAUNCH dispatches correlated to Host-requested canary requests;
+   explicit HA, HA-only modes/ends and post-rollback HA use are excluded. Verify continuity/relevant audit failures; unknown attribution is INCONCLUSIVE.
    Historical rows lack the HA outcome/registration twin; they are not comparison evidence. No twins are excluded
    from the zero-fallback count. Missing retained audit evidence remains INCONCLUSIVE; a fallback fails.
-4. The grants are person-issued at S1 with the frozen caps/scope/expiry; fixtures and their approvals
-   are recorded before request 1. No script or builder creates/widens a grant, revokes credentials or toggles a kill switch.
-5. **The FROZEN RUN PLAN above is completed before request 1** and attached to the receipt: **50 consecutive Host launches** (no HA comparison pairs),
-   every coverage floor, the live-session cap, the unique launch names (from the fixed `SG Builder <n>` / `SG Worker <n>` list), the batch
-   sizes, the window, and the exact controls named per host. A number chosen or changed after a request is sent voids the run.
-6. An evidence folder exists **off the repository**, with a sha256 recorded for every raw record.
-   The receipt uses an authorized evidence locator, never private host names, URLs/paths, tokens or prompt text.
-7. Load baseline taken (see "Load observations").
+4. Grants are person-issued at S1; record scope/caps/expiry. No script or builder creates/widens one.
+5. Complete **CANARY** before request 1 and attach it to the receipt: **20 consecutive clean Host launches**,
+   5-minute late checks, the cap, fixed names and all actual outcomes. The receipt copies numbers unchanged.
+6. Retain raw records and sha256 hashes off-repo; receipts use authorized evidence locators, never private host names/URLs/paths, tokens or prompt text.
+7. Record existing live sessions so ordinary concurrent work is attributable, never erased from the double check.
 
-## Load observations
-
-Before **and after** every phase SRE records, per host, run queue per core and CPU.
-The window includes synthetic builders working inside the cap, not an idle-only run or CPU burners.
-No new load threshold or repeat-until-pass exception is added to the owner's bar.
-
-The numbers come from **each disposable VM's own counters**: CPU percent and run queue per core, sampled every **15 seconds**, never from the
-real Home Assistant or any other fleet host. The samples (not just the summary) are kept in the evidence folder with a sha256.
-
-## Time box
-
-The evidence window is **3 hours**, including builders working and the ONE induced restart/reconnect.
-Every request's 5-minute late observation is retained, including the last request; fewer than 3 hours is INCONCLUSIVE.
-
-**If the owner is unreachable for an approval, the run pauses.** Every owner step (the grant at S1, a deploy restart at S-1, each induced
-restart or reconnect) waits for the owner. The wait counts against the time box. The run never proceeds without the approval and never skips the
-step or rewrite the frozen numbers to fit an approval delay.
+Every launch retains its 5-minute late observation, including launch 20; after-switch monitoring never stops at a count.
+Wait for required person approval; never bypass it or rewrite numbers.
 
 ## Steps
 
-Each step records its raw outputs (command output, receipts, session lists, counter reads, host logs) into the evidence folder with a
-sha256, and the load readings before and after.
+Each step retains raw receipts, session/counter/audit reads and host evidence off-repo with hashes.
 
 | Step | Who | What | Evidence recorded |
 |---|---|---|---|
-| **S-1** | **SRE approves and installs; OWNER presses the restart** | **Deploy** the G9 build to each disposable host. Deploys never need the owner (owner decision, about 08:27 PT): SRE approves each one after the gates pass, namely the Quality merge, staging and smoke green, and a health check, with rollback by the deploy runbook. The update installs through the app; **the OWNER presses the restart** on each host, once, when SRE asks | Each host's build head, the owner's restart press and its time, the gate results, the health check, and the approving SRE |
-| **S0** | SRE R6 | Complete the frozen plan and take the baseline: build heads, empty session lists, receiver counters, load and #1401 audit continuity/fallback evidence on both hosts | The plan, the baseline reads |
-| **S1** | **OWNER** (SRE asks) | The owner issues the launch grant in the app page **Fleet > Grants > New grant**: the grant document from the frozen plan is in the "Grant document" box, the owner presses **"Review grant"**, checks the receiver-verified summary, scope, caps and expiry, **types the displayed SHA-256 digest into "Type the exact digest to confirm"**, and presses **"Issue grant"** (AutomationIds `GrantPrepare`, `GrantPersonDigest`, `GrantConfirm`) | The grant id, scope and caps (no secret) |
-| **S2** | SRE | **Smoke:** one Host launch on one pair (no HA twin: the comparison is waived by the owner). Stop if it does not start and register exactly once | The receipt, the three double-launch counts |
-| **S3** | SRE | **Main Host launches** (the HA comparison is waived by the owner, so these are Slipgates-path launches on their own bars, not compared pairs; no parity claim), in batches no larger than the cap, each batch ended by list before the next | Per launch: the receipt and exit code, `sessions.list`, `launches list`, the counter rise |
-| **S4** | SRE | **Refusals:** 2 per refusal-table case, 3 warm-up requests during the ONE restart's warm-up | Per case: receipt, refusal code, unchanged counters, immediate/late three-way reads |
-| **S5** | SRE sends; person operates the relay-drop session; **OWNER presses Restart** | **Lost response x2**, together in the ONE event below, resolved with `launches status` | Fault/send ordering, receipts and resolving reads |
-| **S6** | SRE | **Concurrent bursts x3** inside the cap | The invariants: sessions equal accepted requests, one session per request, counter rise equal, no double |
-| **S7** | SRE | **Long prompts x3**, at the frozen sizes inside N | Receipts without prompt text |
-| **S8** | Person controls as in S5 | **Window:** 3 hours including builders working; S5 supplies the ONE induced restart and ONE reconnect, not extra events | Event, time, person press/approval, builder-work evidence |
-| **S9** | SRE | After EVERY request, wait 5 minutes and repeat ALL-new-session / started-row / receiver-counter checks | The three immediate and late counts, reconciled across burst members |
-| **S10** | SRE | **End-by-list sweep:** end whatever the plan's names still show live, by the ends rule below (two idle reads, name check, end only, worktrees stay), never a raw kill; confirm none of the plan's names remains on any disposable host | The sweep results and the final session lists |
-| **S11** | SRE R6, then Quality Q12 | Receipt copies frozen numbers unchanged, reports actuals/denominators and table mismatches, audit-based zero fallbacks, HA comparison NOT COVERED/waived, raw-record hashes and evidence locator; retain failed/INCONCLUSIVE runs | Q12 attestation, never builder witness |
-
-**S5, ONE event, not previously rehearsed:** the person starts the script; SRE observes its block/scope-check
-line locally before sending Builder 21-22 together over the established connection. After BOTH sends, the
-owner presses Restart once to end that connection before replies return. Send offline probes 29-30 during
-the hold, before the script restores connectivity once.
-Only 2 exit-7 results, resolved from target records, meet the lost-response floor; a refusal is not a lost
-response. Timing is evidence to capture, not a promise the script makes. An unexpected outcome, wrong target
-or dead-man firing stops the run; preserve records and restore connectivity, never retry the event in this run.
-Send all 3 warm-up probes immediately on relay recovery, within 2.5 minutes of host start, not of recovery.
-The fixed hold/backoff may leave too little time: record a missed warm-up floor as INCONCLUSIVE,
-not a retry, an extra restart or an unexpected successful launch counted toward N.
+| **S0** | SRE R6 | Complete CANARY; capture actual existing session lists, receiver counters and #1401 audit continuity/fallback evidence on both hosts | Plan and baseline reads |
+| **S1** | **OWNER** (SRE asks) | In **Fleet > Grants > New grant**, the person reviews the grant document, receiver-verified scope/caps/expiry, types the displayed SHA-256 digest and presses **Issue grant** (`GrantPrepare`, `GrantPersonDigest`, `GrantConfirm`) | Grant id, scope and caps; no secret |
+| **S2** | SRE R6 | Route REAL fleet launches via `-Transport Host`, inside the cap; record every attempt, no replacement of failures | Receipt/exit, all new sessions, started rows and counter changes |
+| **S3** | Launching coordinator; SRE R6 keeps evidence | EVERY launch: immediate and 5-minute-late three-way/lost/fallback checks; append tally, count only clean launches | Raw reads/hashes; first-prompt-once proof; no prompt text |
+| **S4** | Quality Q12, then normal cutover authority | Attest 20 consecutive clean launches/late checks AND the retained 3-hour floor met or owner-ruled-on before switching; pending status is recorded, never silently waived | Receipt copies fixed numbers unchanged; continuous monitoring/automatic rollback; no builder witness |
+| **S5** | SRE R6 owns rollback; Quality records reset | Keep counting EVERY launch; FIRST double/lost/HA fallback automatically restores HA and resets to ZERO; seeing coordinator stops Host launches, records failure and alerts SRE R6/Quality | Automatic rollback is required; the message/manual procedure is not a substitute; preserve setting/time/evidence |
 
 ## Launching and ending the run's sessions
 
-- **Launches:** SRE launches **only the sessions the frozen plan names**, under the person-issued grant, and only with the **Chief's go and the owner's go, through the Chief**, for
+- **Launches:** SRE launches **only real assigned work that CANARY names**, under the person-issued grant, and only with the **Chief's go and the owner's go, through the Chief**, for
   the run. No other launch, name or target is used.
 - **Ends use SRE's rule:** a session is ended only after **two idle reads**, with a **name check** that it is one of the plan's names, and the
-  **end only**: its worktree stays. Never a raw kill, never a name outside the plan. This applies to the batch ends in S3 and the sweep in S10.
+  **end only**: its worktree stays. Never a raw kill, never a name outside the plan; only finished work with its owning lead's agreement.
+  Working, held, private and open-PR sessions are never drained or ended for this canary.
 - **No prompt text in the evidence:** nothing from a host log that carries prompt text is kept; records keep ids, outcomes, counts, times and
   sha256 values only.
 
 ## Stop conditions
 
-Any of these **stops the run at once**, fails or marks it INCONCLUSIVE as stated in the pass bar, and is never retried with a fresh id or
-excused as load:
+Confirmed failures require immediate rollback/reset. Unreadable/unattributable evidence pauses qualification
+without clean credit; do not relabel uncertainty as a double. Never retry with a fresh id or excuse a failure as load:
 
-- a double launch, or any new session on a target in a request's window that the request does not explain;
-- any HA fallback dispatch in the audit evidence, or an `audit_write_failed` HA action;
+- more than one session for the SAME request; first attribute other known real launches from the manifest/baseline;
+- a correlated HA dispatch/failure for a Host-requested canary launch, never explicit-HA/HA-only/expected post-rollback traffic;
 - any outcome, registration or refusal reason that mismatches the Host table or receiver records (HA comparison alone is waived);
 - a launch that lands on the wrong target;
 - a person-guard bypass (any action that needed a person and happened without one);
-- a counter, session list or load reading that cannot be read;
-- a change outside the Approvals table, or any sign of a token, key, credential or prompt text in a kept record;
+- a lost launch or a counter/session/audit reading that cannot be read;
+- an unapproved person-only action, or any sign of a token, key, credential or prompt text in a kept record;
 - an attempted batch that would exceed the live-session cap; reaching the cap itself is allowed.
 
-The lead decides which of these also triggers the rollback below; the receipt records which condition fired.
+The FIRST double, lost launch or HA fallback automatically rolls back to HA and resets the clean count to ZERO.
+Any other failure also requires immediate rollback/reset; no second failure or lead wait. Record which condition fired.
 
 ## The flip and the rollback: the exact commands
 
-The flip is **not** part of this run. It is two separate small Fleet PRs (the launch default and the dispatcher switch), each citing the
-attested receipt, and it happens only after the lead approves the receipt.
+After 20 consecutive clean launches and their late checks, switch the launch default to Host through the
+normal gated Fleet change, with monitoring/automatic rollback in place. A dispatcher change is separate.
 
 - **Flip, launch:** a launch that gives `-Grant` or `-TargetNode` and no `-Transport` goes to Host. A Host launch looks like
   `launch-remote.ps1 -Grant <grant id> -TargetNode <node id> -Name 'SG Worker <n>' -Workspace <label> -Prompt <text> -Permissions 'Allow all'`.
@@ -326,12 +277,12 @@ attested receipt, and it happens only after the lead approves the receipt.
 - **Flip, dispatcher:** set the dispatcher config `launchGrant` to the grant id and `hostTargets` per VM at run time; with no grant it is unchanged.
 - **Rollback, per call:** add `-Transport HA` to the call, for example `launch-remote.ps1 -Transport HA -Machine <machine> -Name <name> -Prompt <text>`.
 - **Rollback, dispatcher:** set the dispatcher config `launchTransport` to `HA`; the HA calls are still in the code.
-- **Rollback, default:** revert the flip PR (a new PR that reverts its merge commit). No HA code is removed before E4, so a revert restores the
-  previous behavior exactly.
+- **Rollback, default:** SRE R6 owns automatic restoration of HA on the FIRST double, lost launch or HA fallback;
+  reset to ZERO and preserve evidence. HA code stays until E4. A later revert PR is not the instant-rollback mechanism.
 
 An `unconfirmed` request is never resent by a rollback: it is resolved with `launches status --request <uuid> --json` first.
 
 ## Doc status
 
-Reconciled with `host-transport-evidence.md` to the Nov 30 bar and the about-22:24 PT twin-only waiver.
+Reconciled with `host-transport-evidence.md` to the Nov 30 twin waiver and real-launch, 20-clean canary amendments.
 Docs only: no execution, runtime PASS, flip, deletion or approval is claimed.
