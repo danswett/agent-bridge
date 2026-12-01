@@ -52,13 +52,19 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Unavailable_or_foreign_discovery_writes_an_explicit_sanitized_problem(bool foreign)
+    [InlineData("foreign")]
+    [InlineData("incomplete")]
+    [InlineData("stale")]
+    [InlineData("exception")]
+    public async Task Unavailable_or_foreign_discovery_writes_an_explicit_sanitized_problem(string problem)
     {
-        await using var service = Service(_ => foreign
-            ? Task.FromResult(Evidence with { Snapshot = Evidence.Snapshot with { Machine = "other" } })
-            : throw new IOException("private fixture detail"));
+        await using var service = Service(_ => Task.FromResult(problem switch
+        {
+            "foreign" => Evidence with { Snapshot = Evidence.Snapshot with { Machine = "other" } },
+            "incomplete" => Evidence with { Snapshot = Evidence.Snapshot with { Complete = false, Sessions = [] } },
+            "stale" => Evidence with { Snapshot = Evidence.Snapshot with { At = clock.GetUtcNow().AddMinutes(-2), Sessions = [] } },
+            _ => throw new IOException("private fixture detail"),
+        }));
         var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
         Assert.NotNull(result.Problem);
         Assert.DoesNotContain("private fixture detail", result.Problem);
