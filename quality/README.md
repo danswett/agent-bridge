@@ -525,7 +525,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - CodeQL on a pull request analyses only the languages the change reaches (`codeql.yml`
      `languages`, #464): C# for `.cs`, `.csproj`, `Directory.*` and the like; JavaScript for
      scripts, pages, npm manifests and `pwa/`; Actions for `.github/`. `main` and the weekly
-     run analyse every language. CodeQL and dependency review skip drafts and run on ready for
+     run analyse every language. C# uses the pinned init action's dependency cache: only a
+     push to `main` restores and saves (`full`); every other C# context, including fork PRs
+     and the weekly run, only restores (`restore`). Other languages disable that cache.
+     This caches dependencies, not a scan: every selected language still analyses the
+     current commit with unchanged source scope, queries and SARIF category. Cold/warm
+     savings and the four-minute CodeQL target remain unmeasured.
+     CodeQL and dependency review skip drafts and run on ready for
      review; CodeQL, Dependencies, Workflow lint and Apple clients each cancel a superseded run
      of the same pull request, as ci.yml does. Only pull requests: these workflows group each
      push run on `main` by its own run id, so none is cancelled. ci.yml's push runs on `main`
@@ -773,9 +779,17 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Below 200 points left, a run warns in its log.
    - Reads are made together where they don't depend on each other: once main's newest CI run has not
      answered, the runs below it are read four at a time (the newest alone: a read is a point); and a
-     sweep reads four heads' pull requests at a time. The answers are used in order, so the verdicts
-     and what is posted are what reading one after another gave: a sweep of about 110 pull requests
-     took 205 s one call at a time and 70 s this way, for the same points and calls (2026-11-23).
+     sweep assesses at most four complete shared-head groups at a time. After main and the open-list
+     read finish, ready groups pass to one serial posting loop without an all-head barrier. Its
+     immediate reread uses the finished assessment's slot; replacement assessments start only after
+     that post, keeping assessment plus revalidation reads bounded at four. Shared-head combining,
+     incomplete-list failure and main-red widening are unchanged. Main's run answers still stay in
+     order. The earlier parallel-read change took a roughly 110-PR sweep from 205 s to 70 s for the
+     same points and calls (2026-11-23); that is not a measurement of incremental posting.
+     `Timing` lines report monotonic milliseconds from command entry: main/list readiness, each head's
+     assessment readiness, writer consumption, action completion and readiness-to-action delay.
+     Actions distinguish posted, unchanged, dry-run, not judged, moved heads and failed posts; compare each
+     eligible head's correct-status latency, not merely total job time. No new saving is measured yet.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
@@ -917,13 +931,24 @@ unlisted class lands there and is never dropped. Small projects are listed whole
 `agent-bridge-quality shard-filter --plan FILE --project P --shard I` prints `none`, `all` or the filter, and `--check` reads the plan alone. **An empty shard prints
 `none` and is skipped, never run:** `dotnet test` reads an empty `--filter` as no filter at all, so it would run every test. **What the plan must keep true, refused
 when it is read:** no class in two lists, no two classes in different shards whose terms match each other's tests, case aside (they would run twice), no class name the
-filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download the `coverage-windows-latest` artifact), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. First plan, from run 45303208572: 2,836 s of serial Windows test time becomes 707, 707, 709 and 713 s per shard. **`shard-filter --of M` fails unless M is the plan's shard count**, so a CI matrix built with fewer jobs than the plan has shards fails instead of silently skipping the remainder, when it passes `--of` (it is optional: without it nothing checks). **The verify-only gate (R8c ruling, Nov 23).** `agent-bridge-quality shard-verify` runs after the build, in `product`'s Linux leg (unprivileged: no secrets, no write token; never a `workflow_run` job; `--max-seconds`, default 120, and the step's own timeout). For each built test assembly it reads the test methods from metadata alone (`System.Reflection.MetadataLoadContext`: no type is loaded, no static initializer or test code runs; references resolve from the assembly's folder, then the .NET and ASP.NET Core shared frameworks, one file per name). A test method is a method, public or not, instance or static, of a concrete or static class, declared there or inherited from a base (an inherited one is counted under the inheriting class, as xunit reports it; a base's private method is not counted), carrying an attribute that derives from `Xunit.FactAttribute`: Fact, Theory and any custom subclass, found by base chain, not by name. The name is VSTest's `FullyQualifiedName`: the type's full name with nested types joined by `+` (`Ns.Outer+Inner.Method`), then the method name, with no generic arity and no theory arguments; the match is VSTest's `~`, a case-insensitive contains. A test compares this matcher with a real `dotnet test --list-tests --filter` over look-alike fixtures (a term inside another class's name, a different case, nested, generic and inherited methods, static and private ones, a static class, a custom Fact, an abstract class). Each method must run in exactly one shard; a new unlisted look-alike that holds terms of two shards, or any method no shard runs, fails the pull request that adds it, naming the method. It fails closed: an unreadable plan, a missing or unloadable assembly, an assembly with no tests, a plan project whose assembly was not given, no assemblies at all, or the time box running out. Refresh is a later piece, as are the shard legs and `quality-gate` failing on a missing or skipped shard.
+filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download all four `coverage-windows-latest-N` artifacts, N=1..4, into separate shard directories under DIR), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. First plan, from run 45303208572: 2,836 s of serial Windows test time becomes 707, 707, 709 and 713 s per shard. **`shard-filter --of M` fails unless M is the plan's shard count**, so a CI matrix built with fewer jobs than the plan has shards fails instead of silently skipping the remainder, when it passes `--of` (it is optional: without it nothing checks). **The verify-only gate (R8c ruling, Nov 23).** `agent-bridge-quality shard-verify` runs after the build, in `product`'s first Linux shard (unprivileged: no secrets, no write token; never a `workflow_run` job; `--max-seconds`, default 120, and the step's own timeout). For each built test assembly it reads the test methods from metadata alone (`System.Reflection.MetadataLoadContext`: no type is loaded, no static initializer or test code runs; references resolve from the assembly's folder, then the .NET and ASP.NET Core shared frameworks, one file per name). A test method is a method, public or not, instance or static, of a concrete or static class, declared there or inherited from a base (an inherited one is counted under the inheriting class, as xunit reports it; a base's private method is not counted), carrying an attribute that derives from `Xunit.FactAttribute`: Fact, Theory and any custom subclass, found by base chain, not by name. The name is VSTest's `FullyQualifiedName`: the type's full name with nested types joined by `+` (`Ns.Outer+Inner.Method`), then the method name, with no generic arity and no theory arguments; the match is VSTest's `~`, a case-insensitive contains. A test compares this matcher with a real `dotnet test --list-tests --filter` over look-alike fixtures (a term inside another class's name, a different case, nested, generic and inherited methods, static and private ones, a static class, a custom Fact, an abstract class). Each method must run in exactly one shard; a new unlisted look-alike that holds terms of two shards, or any method no shard runs, fails the pull request that adds it, naming the method. It fails closed: an unreadable plan, a missing or unloadable assembly, an assembly with no tests, a plan project whose assembly was not given, no assemblies at all, or the time box running out. Automatic plan refresh remains a later piece; the shard legs and missing/skipped-shard rejection through `product-complete` and `quality-gate` are active.
 
-**Product shard executor (prepared; workflow wiring follows).** `quality/product-test-shards.ps1 -Target FILE -Shard I -Of N` uses the existing
+**Product shards (hosted activation).** `quality/product-test-shards.ps1 -Target FILE -Shard I -Of N` uses the existing
 `shard-filter --of` contract per selected test assembly, intersects the ring filter, and never starts a `none` choice. It runs one-project filters in
 bounded child processes (four hosted, the existing share cap self-hosted), retaining Windows' failed-case retry and Linux's single attempt. Each child
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
-The existing offline retry checks also run `quality/test-product-shards.ps1`. No runtime matrix or gate change is included in this preparation.
+An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Cleanup kills each owned worker's
+whole process tree. The existing offline retry checks also run `quality/test-product-shards.ps1` and the completeness fixtures.
+`ci.yml` runs four hosted shards per selected Ubuntu/Windows x64 OS; the exact legacy `product (windows-11-arm)` remains unsharded and keeps only its existing
+failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
+`product-complete`, required by both `quality-gate` and `main_green`, matches typed result records to every planned OS/shard and the current run/SHA.
+Missing, duplicate, cancelled or failed blocking legs fail closed. Successful records from earlier attempts of the same run/SHA support failed-only reruns.
+Each leg records its status after build-server cleanup and preserves cleanup failures; only artifact uploads may follow that final script.
+The existing latest-job failure checks and exact Arm64 waiver remain required too; records cannot replace them.
+Artifact names include the shard; existing trusted-runner routing is unchanged. The self-hosted return remains separately hygiene-gated;
+no repository variable changes here.
+**Rollout:** the latest pre-activation main run lacks `product-complete`; once the new `main_green` requirement is read,
+PRs HOLD until the first successful post-merge main run supplies it. Do not waive completeness to bridge this interval.
 
 **What gates main: two lanes (decided, owner, Nov 23, S2, #4104; built in the pieces below, each marking itself done here).** `ci.yml` is to become the **FAST lane**, the only
 one the merge rule, main-red and the ruleset read (through `quality-gate`): `plan`, `product` (the build and the affected tests, on Windows and on
@@ -973,7 +998,7 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
 * **Pages waits for FULL** (owner decision B, R8b on #4104: a Pages deploy is a release, so it never goes out on the FAST run alone. It deploys **when the
   PWA jobs passed in that commit's FULL run**; the rest of FULL being green is the app release's gate, the train's, not Pages'). `pwa-ui` (six legs) and
   `pwa-e2e` are in `full.yml` (piece 5), and `quality/pages-candidate.ps1` takes them from either lane: a main commit deploys when `plan`,
-  `product (ubuntu-latest)` and every job in `pages-jobs.json` passed, each in the FAST run or in the same commit's FULL run, found by `head_sha`
+  all four `product (ubuntu-latest, N/4)` shards and every job in `pages-jobs.json` passed (historical runs may instead have the exact unsharded Linux job), each in the FAST run or in the same commit's FULL run, found by `head_sha`
   with the release train's own helpers (`Get-FullRunsPath`, `Select-FullRunRow`: a push, a `workflow_run` or a run by hand, on `main` exactly, at that head_sha; the repository scoping comes from the API path, which lists this repository's `full.yml` runs, so no caller passes a repository column). A `workflow_run` run reports main's tip as its head_sha, so an older commit's FULL run is a **by-hand run of `full.yml` on `main`**: `gh workflow run full.yml --ref main` (it tests main's tip, so run it while that is the commit to deploy). Only people who can run workflows on this repository (write access: Quality, Engineering, the owner) can dispatch it, and a dispatch on a **branch never counts** for Pages or the train (a test proves it): no one deploys a branch's PWA by dispatching FULL on it. A FAST run that lacks the PWA jobs, with no FULL run yet,
   **never deploys**; a job in both lanes, a missing or extra shard, a running or wrong-commit job are refused; only the named jobs count, so a FULL run red
   elsewhere (spikes, Arm64) does not hold Pages. `pages.yml` passes the lookup (`-GetFull`) and watches `Full` as well as `CI`.
@@ -993,7 +1018,7 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
 were cancelled.) Pull requests keep one group per PR with `cancel-in-progress: true`. A re-run keeps its own group, as
 now. Release order no longer rests on `ci.yml`: the release train orders releases.
 
-**Where jobs run.** The Windows x64 build-and-test jobs (`product (windows-latest)`, and the `app` job's build) run on
+**Where jobs run.** The Windows x64 build-and-test jobs (`product (windows-latest, N/4)`, and the `app` job's build) can run on
 the **`ab-ci` pool**, labels `[self-hosted, windows, x64, ab-ci]`, ephemeral repo-level runners that SRE R4 registers on
 SRE-owned machines (tools: git, pwsh 7, the .NET SDK from `global.json`, Node 20, Visual Studio Build Tools and the
 Windows SDK). **Stay on GitHub-hosted runners:** Linux (until a WSL2 plan), Windows on Arm, and the app's UI self-test jobs
@@ -1117,6 +1142,17 @@ branch `sg-ci-gate-diff`: `ci.yml`, the plan's pinned concurrency expression in 
 `CiPlanTests` and the text that named the old group; `git apply` it, the Quality tests pass with it), and step (2)'s `runs-on` is
 the CI builder's: it must have the whole shape above, which `RunnerRouting` checks; that passing gates step (3).
 
+**App split A2 (preparation only, [CI epic](https://github.com/danswett/agent-bridge/issues/4104)).**
+`build/app-ci-self-test.ps1 -Publish <folder> -Result <json> [-Arm64Retry]` runs one
+existing published-app check with the same 720-second timeout and exit status; the retry
+switch only records the existing warning. CI still owns retry conditions and waiver reporting.
+`build/app-ci-sbom.ps1 -Publish <folder> -Version <version> -Runtime <rid> -Out <folder>`
+scans the existing bytes and enriches the same versioned CycloneDX file with licences.
+FAST's job graph, packing, uploads and failure policy stay unchanged. Build-only FAST
+activation is A3; FULL/release/Pages migration and merge-rule wiring remain A3/B.
+No CI-minutes saving is claimed by this extraction. The offline fixtures use stand-ins,
+never a real app or scanner; `CiAppJobTests` runs them in the Quality test suite.
+
 ### Independent review depth
 
 The [owner-approved #929 rule](https://github.com/danswett/agent-bridge/issues/929#issuecomment-6668478876)
@@ -1226,13 +1262,14 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
 - **Coverage** (collected since #363, no gates yet): the `dotnet-coverage` tool (Cobertura,
   pinned in `.config/dotnet-tools.json`) around `dotnet test` for .NET, with no test project
   changed. Node's built-in coverage for the PWA's unit tests, later Playwright's V8 coverage,
-  and `swift test --enable-code-coverage` for Apple. ReportGenerator merges them per OS per run
-  into the `coverage-<os>` artifacts and the job summary. The baseline at #363: 86.3% of lines
+  and `swift test --enable-code-coverage` for Apple.   ReportGenerator reports each OS and shard
+    separately into the `coverage-<os>-<shard>` artifacts and the job summary; nothing
+    aggregates coverage across shards, so each report covers only its own shard. The baseline at #363: 86.3% of lines
   and 76.5% of branches on Windows, 83.8% and 75.1% on Linux (which skips Windows-only tests),
   and 76.4% of lines in the PWA. HostLauncher has no tests.
   - **A self-hosted runner uploads no coverage or self-test artifact.** This repository's
     artifacts are public, and TRX, coverage and self-test files as the tools write them can
-    carry details of the machine they ran on. So `coverage-<os>`, `app-self-test-<runtime>` and
+    carry details of the machine they ran on. So `coverage-<os>-<shard>`, `app-self-test-<runtime>` and
     `app-installer-self-test-<runtime>` are uploaded only when `runner.environment` is
     `github-hosted`; any other value uploads nothing. A self-hosted `product` leg still writes
     its report to the job summary but keeps no TRX artifact, so `shard-plan` (§4) needs a
@@ -1312,7 +1349,7 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
 - **Known flakes on `main` are re-run once, automatically**
   ([rerun-known-flakes.yml](../.github/workflows/rerun-known-flakes.yml), owner decision
   2026-11-08). When a push run of CI on `main` ends red, `quality/rerun-known-flakes.ps1` reads
-  each failed job's log (not `quality-gate`, the summary job, which fails whenever another does and has no test of its own) and re-runs the failed jobs once only if there is at least one failed
+  each failed job's log (not `quality-gate`, nor `product-complete` when a product leg failed or timed out) and re-runs the failed jobs once only if there is at least one failed
   job, every failed job shows a failed test, and every failed test is named in an open `flaky`
   issue by `danswett` or the hunt's bot. It leaves the run red when any failed test has no issue,
   a job failed without a test failure in its log (a build error, a hang), a non-Windows job timed out, the run
@@ -1419,7 +1456,7 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
   summary identify each waived job and
   its run. [arm64-waiver.ps1](arm64-waiver.ps1) reads the run's jobs from the API, because a matrix is
   one result in `needs`. Any API error, any other failed job (x64, `relay-image-sarif`, `pwa-e2e`,
-  `product (ubuntu-latest)`, any), and a cancelled, timed-out or skipped Arm64 leg waive nothing, in the
+  any `product (ubuntu-latest, N/4)` shard), and a cancelled, timed-out or skipped Arm64 leg waive nothing, in the
   merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. This change does not touch
   publishing: `publish-gate` still reads `app`'s raw result, so a red Arm64 leg still blocks a release
   until the separate workflow change (#2454) lands, which makes it need both architectures' package

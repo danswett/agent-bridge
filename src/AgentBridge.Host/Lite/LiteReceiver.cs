@@ -30,7 +30,7 @@ public sealed record LiteChannel(string PeerId, string PeerKind, byte[]? PeerSta
 
 // AP5-lite L4 (#728): serves agent.lite.send. Refuses in a fixed order, each with its own code, and answers
 // delivered only when the delivery interface says it typed the text. Types nothing itself.
-public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvider? time = null)
+public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvider? time = null, Action<string>? log = null)
 {
     public const string Op = "agent.lite.send";
     public const int MaxText = 4096;
@@ -49,7 +49,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
 
     public async Task<LiteAck> ReceiveAsync(LiteChannel channel, JsonElement data, CancellationToken ct)
     {
-        if (!mode.On) { return new LiteAck("refused", Off, "", mode.KillEpoch); }
+        string? target = null;
+        if (!mode.On) { return Refuse(Off); }
         if (channel.Untrusted is { } untrusted) { return Refuse(untrusted); }
         var staticKey = channel.PeerStatic!;
         // L6: the sender's kill epoch rides unsigned, believed only from this authenticated present host, and only turns off.
@@ -70,10 +71,10 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             || (text = t.GetString()) is null || text.Length > MaxText
             || !Codec.TryBase64Url(e.GetString()!, out var bytes) || !Codec.TryBase64Url(p.GetString()!, out var signPoint)) { return Refuse(Malformed); }
         try { envelope = Envelope.Parse(bytes); }
-        catch (EnvelopeException x) { return Refuse(x.Code); }
+        catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
 
         VerifiedEnvelope verified; try { verified = LiteProfile.Check(envelope, signPoint, channel.Account, Encoding.UTF8.GetBytes(text), time.GetUtcNow().ToUnixTimeSeconds()); }
-        catch (EnvelopeException x) { return Refuse(x.Code); }
+        catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
         // When the sender first asked to send (#4435): additive, optional and unsigned, so it only orders and prints, never authorizes, expires or
         // dedupes. Believed within two minutes after and a day before the envelope's own issuedAt, else ignored and said so.
         if (data.TryGetProperty("sentAt", out var sa) && sa.ValueKind != JsonValueKind.Null)
@@ -84,6 +85,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         }
 
         var body = verified.Body; // trusted now: must name this channel's peer and this machine
+        target = body.Target.Session;
         if (body.Principal.Machine != channel.PeerId) { return Refuse(Sender, body.Request); }
         if (body.Principal.Add != Codec.Base64Url(SHA256.HashData(staticKey))) { return Refuse(AddMismatch, body.Request); }
         if (body.Target.Machine != channel.Self) { return Refuse(Target, body.Request); }
@@ -94,7 +96,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             case ReplayStore.Result.Seen:
                 if (query is null) { return Refuse(Replay, body.Request); }
                 replay = true; break;
-            case ReplayStore.Result.Full: return Refuse(Busy, body.Request);
+            case ReplayStore.Result.Full: return Refuse(Busy, body.Request, LiteRefusalCause.ReplayFull);
         }
         long rateToken = 0;
         if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { return Refuse(Rate, body.Request); }
@@ -107,11 +109,14 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         { return new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch); }
         return result.Typed && result.Outcome is null or LiteKind.Delivered
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch)
-            : Refuse(result.Code ?? DeliveryFailed, body.Request);
+            : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery);
+
+        LiteAck Refuse(string code, string request = "", LiteRefusalCause? cause = null)
+        {
+            LiteRefusals.Log(log, target, request, cause ?? LiteRefusals.Cause(code));
+            return new("refused", code, request, mode.KillEpoch);
+        }
     }
-
-    LiteAck Refuse(string code, string request = "") => new("refused", code, request, mode.KillEpoch);
-
 }
 
 // Verified request ids, in memory (a restart forgets them; the 120 s envelope lifetime bounds that; durable store is R6).

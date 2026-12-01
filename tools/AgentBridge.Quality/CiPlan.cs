@@ -35,6 +35,7 @@ static partial class CiPlan
     static readonly string ProductOsBinding =
         $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && (github.event_name == 'pull_request' && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
+    const string ProductShardName = "${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}";
 
     // Any read of the plan in a job's if:, in either property syntax and with or without a
     // comparison: a bare needs.plan.outputs.x once escaped a match that wanted "== 'true'" (#523).
@@ -74,7 +75,7 @@ static partial class CiPlan
     // whole ring would skip whenever the second suite wasn't selected (#523's review).
     // At most one of each, and only an OS a runner has: runner.os == 'Windows' && runner.os ==
     // 'Linux', or a misspelt OS, would never run the step anywhere.
-    [GeneratedRegex(@"^(?:(?<os>runner\.os == '(?<name>Windows|Linux|macOS)')|(?<live>!cancelled\(\))) && ")]
+    [GeneratedRegex(@"^(?:(?<os>runner\.os == '(?<name>Windows|Linux|macOS)')|(?<shard>matrix\.shard == 1)|(?<live>!cancelled\(\))) && ")]
     private static partial Regex Guard();
     [GeneratedRegex(@"^\$\{\{ matrix\.([A-Za-z0-9_-]+) \}\}$")]
     private static partial Regex MatrixValue();
@@ -227,6 +228,29 @@ static partial class CiPlan
             var matrix = Child(product, "strategy") is YamlMappingNode strategy ? Child(strategy, "matrix") as YamlMappingNode : null;
             if (Normalize((matrix is null ? null : Scalar(matrix, "os")) ?? "") != ProductMatrix)
                 Add($"ci.yml job product's strategy.matrix.os isn't {ProductMatrix}");
+            if (jobs.ContainsKey("product-complete") || matrix is not null && Child(matrix, "shard") is not null)
+            {
+                var shards = matrix is null ? null : Child(matrix, "shard") as YamlSequenceNode;
+                var excluded = matrix is null ? null : Child(matrix, "exclude") as YamlSequenceNode;
+                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["1", "2", "3", "4"])
+                    || Normalize(Scalar(product, "name") ?? "") != ProductShardName || excluded?.Children.Count != 3
+                    || !excluded.Children.OfType<YamlMappingNode>().All(e => e.Children.Count == 2)
+                    || !excluded.Children.OfType<YamlMappingNode>().Select(e => $"{Scalar(e, "os")}/{Scalar(e, "shard")}").SequenceEqual(["windows-11-arm/2", "windows-11-arm/3", "windows-11-arm/4"]))
+                    Add("ci.yml product must have exactly four named shards and one legacy Arm64 leg");
+                if (!jobs.TryGetValue("product-complete", out var complete) || !Needs(complete).SetEquals([Plan, "product"])
+                    || Expression(Scalar(complete, "if") ?? "") != "always()")
+                    Add("ci.yml product-complete must always check plan and product");
+                else if (!Steps(complete).Any(s => Scalar(s, "shell") == "pwsh" && Child(s, "if") is null && Child(s, "continue-on-error") is null
+                    && Normalize(Scalar(s, "run") ?? "") == "./quality/product-shard-gate.ps1 -Results \"$env:RUNNER_TEMP/product-results\""))
+                    Add("ci.yml product-complete must run the blocking planned shard evidence check");
+                if (complete is not null)
+                    foreach (var (key, binding) in new[] {
+                        ("PLAN_RESULT", "${{ needs.plan.result }}"), ("PRODUCT_RESULT", "${{ needs.product.result }}"),
+                        ("PRODUCT_SELECTED", "${{ needs.plan.outputs.product }}"), ("PRODUCT_OS", "${{ needs.plan.outputs.product-os }}"),
+                        ("WHOLE_RING", "${{ needs.plan.outputs.whole-ring }}") })
+                        if (Normalize((Child(complete, "env") is YamlMappingNode proofEnv ? Scalar(proofEnv, key) : null) ?? "") != binding)
+                            Add($"ci.yml product-complete env {key} must be {binding}");
+            }
         }
 
         // A delivery job stays out of quality-gate's needs by name, so each is pinned to its place:
@@ -338,7 +362,8 @@ static partial class CiPlan
                     else if (!RunsIn(suite, id))
                         Add($"ci.yml job {id} step \"{name}\" runs when suite {suiteId} is selected, but that suite's where: doesn't name ci.yml {id}");
                 }
-                if (!BypassesSelection(condition, JobOses(job)))
+                if (!BypassesSelection(condition, JobOses(job), id == "product" && Child(job, "strategy") is YamlMappingNode ps
+                    && Child(ps, "matrix") is YamlMappingNode pm && Child(pm, "shard") is not null))
                     Add($"ci.yml job {id} step \"{name}\" must run in the whole ring whatever the plan selected: " +
                         $"its if: must be [runner.os == 'Windows|Linux|macOS' && ][!cancelled() && ](env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), '...') || ...)");
             }
@@ -399,14 +424,15 @@ static partial class CiPlan
     /// ring would skip whenever b wasn't selected (#523's review), and a leftover main bypass
     /// would run the step on every push to main again.
     /// </summary>
-    static bool BypassesSelection(string condition, IReadOnlySet<string>? jobOses)
+    static bool BypassesSelection(string condition, IReadOnlySet<string>? jobOses, bool sharded)
     {
         var expression = Expression(condition);
         var guarded = false;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         for (var guard = Guard().Match(expression); guard.Success; guard = Guard().Match(expression))
         {
-            if (!seen.Add(guard.Groups["os"].Success ? "os" : "live"))
+            if (!seen.Add(guard.Groups["os"].Success ? "os" : guard.Groups["shard"].Success ? "shard" : "live")
+                || guard.Groups["shard"].Success && !sharded)
                 return false;
             // An OS the job never runs on would skip the step everywhere.
             if (guard.Groups["os"].Success && jobOses is not null && !jobOses.Contains(guard.Groups["name"].Value))
@@ -488,7 +514,9 @@ static partial class CiPlan
     {
         if (id == "product")
         {
-            var runners = ProductRunners.Select(r => $"product ({r})").ToList();
+            var sharded = Child(job, "strategy") is YamlMappingNode productStrategy && Child(productStrategy, "matrix") is YamlMappingNode m && Child(m, "shard") is not null;
+            var runners = ProductRunners.SelectMany(r => sharded && r != "windows-11-arm"
+                ? Enumerable.Range(1, 4).Select(n => $"product ({r}, {n}/4)") : [$"product ({r})"]).ToList();
             return (runners, runners.Where(r => r != "product (windows-11-arm)").ToList());
         }
         var name = Scalar(job, "name") ?? id;

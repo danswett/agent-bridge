@@ -77,7 +77,13 @@ public sealed class ReplyClearTests
         if (change == "vim") h.Footer += " \u00B7 -- NORMAL --";
         if (change == "printed-above") { h.Output = h.Footer; h.Footer = "Working ctrl+c interrupt"; }
         if (change == "before-text") h.BeforeKeys = () => h.Footer = "Working ctrl+c interrupt";
-        Assert.NotEqual(AnswerOutcome.Delivered, (await h.Replier.ReplyAsync(BackgroundRequest(h))).Outcome);
+        var result = await h.Replier.ReplyAsync(BackgroundRequest(h));
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+        if (change == "before-text")
+        {
+            Assert.Equal(1, h.Attempts);
+            Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        }
         Assert.Equal(0, h.Replies);
         Assert.Empty(h.EmittedText);
     }

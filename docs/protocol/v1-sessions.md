@@ -642,7 +642,22 @@ case-distinct ids remain distinct.
 
 Sessions of the other agents are removed and resumed as usual. `reason` says what holds it, in
 words for a person, at most 512 bytes; a client shows it as it is ("discovery held: …", as the
-Home Assistant status line did). An agent is held when:
+Home Assistant status line did).
+
+Native Copilot or VS Code shim startup launched by this host is accounted for, not
+a discovery hold (#118):
+the launch service publishes its actual root PID and exact creation time before any
+await, under the same lock its discovery callback reads after observing processes.
+Until registration or the existing follow deadline (including its folder-trust
+extension), that root generation and its single proved VS Code shim/real-CLI child
+are accounted for. The existing shim-child rule still requires matching arguments,
+known creation times and a parent no newer than its child; ambiguous children are
+not startup-accounted. A missing record, unknown creation time, reused PID, exited
+or closed launch, or expired follow receives no exemption. This creates no session,
+does not exempt unrelated descendants or in-place CLI restarts, and does not change
+worktree usage/reclaim protection. Other incomplete-discovery reasons still hold.
+
+An agent is held when:
 
 | | `reason` says |
 |---|---|

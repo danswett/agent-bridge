@@ -15,8 +15,9 @@ internal sealed record LaneNotice(string Target, DeliveryHeader Item, string Rea
 internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, DeliveryGate gate,
     Func<string, (bool? Idle, bool? Empty)> screen,
     Func<string, DeliveryHeader, string, Task> send, Action<LaneNotice> notice,
-    TimeProvider time)
+    TimeProvider time, TargetTypingRate? typingRate = null)
 {
+    internal TargetTypingRate TypingRate { get; } = typingRate ?? new(time);
     sealed record Item(DeliveryHeader Header, string Body, DeliveryClass Sender, GrantAudience? Receiver = null);
     sealed class Lanes { public readonly List<Item> Urgent = []; public readonly List<Item> Queueable = []; }
     readonly object sync = new();

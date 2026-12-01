@@ -1690,10 +1690,11 @@ public abstract partial class LaunchFlowFixture
         public readonly List<KeyPlan> Plans = [];
         public int Reads;
         public readonly List<(int Process, DateTimeOffset Created, int Columns)> Sizes = [];
+        public Func<Task<ConsoleWidth>>? Size;
         public Task<ConsoleWidth> SizeForLaunchAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default)
         {
             lock (Sizes) { Sizes.Add((processId, createdAt, columns)); }
-            return Task.FromResult(new ConsoleWidth(columns, null, false));
+            return Size?.Invoke() ?? Task.FromResult(new ConsoleWidth(columns, null, false));
         }
         // What the agent does with keys that reached it (a folder-trust answer).
         public Action<KeyPlan>? OnTyped;
@@ -1775,6 +1776,7 @@ public abstract partial class LaunchFlowFixture
         // Starting the agent fails with this.
         public Exception? Throws;
         public Action? BeforeStart;
+        public Action<Started>? AfterStart;
         // The launcher hands its session to a process of its own (its pid + 3000) and exits.
         public bool HandsOn;
         public readonly string CodexId = "66666666-6666-4666-8666-666666666666";
@@ -1794,7 +1796,9 @@ public abstract partial class LaunchFlowFixture
             int pid;
             lock (Specs) { Specs.Add(spec); pid = ++next; Pids.Add(pid); if (!ExitsAtOnce) { running.Add(pid); } if (HandsOn) { running.Add(pid + 3000); } }
             if (Registers) { Register(spec, HandsOn ? pid + 3000 : pid); }
-            return new Started(pid, DateTimeOffset.UtcNow);
+            var started = new Started(pid, DateTimeOffset.UtcNow);
+            AfterStart?.Invoke(started);
+            return started;
         }
 
         public bool Running(Started started)
