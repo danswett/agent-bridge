@@ -1,0 +1,204 @@
+using System.Text.Json.Nodes;
+
+namespace AgentBridge.Quality.Tests;
+
+public sealed class AppSelfTestJoinCommandTests : IDisposable
+{
+    readonly string directory = Path.Combine(Path.GetTempPath(), "self-test-join-" + Guid.NewGuid().ToString("N"));
+    int sequence;
+
+    public AppSelfTestJoinCommandTests() => Directory.CreateDirectory(directory);
+
+    string Write(string text)
+    {
+        var path = Path.Combine(directory, $"result,{++sequence}.json");
+        File.WriteAllText(path, text);
+        return path;
+    }
+
+    static JsonObject Result(string shard = "1/1", string[]? stages = null, string[]? all = null) => new()
+    {
+        ["shard"] = shard,
+        ["stages"] = new JsonArray((stages ?? ["layout"]).Select(s => (JsonNode?)JsonValue.Create(s)).ToArray()),
+        ["stagesAll"] = new JsonArray((all ?? ["layout"]).Select(s => (JsonNode?)JsonValue.Create(s)).ToArray()),
+        ["passed"] = new JsonArray("check one", "check two"),
+        ["failed"] = new JsonArray(),
+        ["unfinished"] = null
+    };
+
+    static (int Code, string Text) Run(int count, params string[] paths)
+    {
+        using var output = new StringWriter();
+        var args = new[] { "app-self-test-join", "--count", count.ToString(System.Globalization.CultureInfo.InvariantCulture) }
+            .Concat(paths.SelectMany(p => new[] { "--results", p })).ToArray();
+        return (Program.Run(args, output), output.ToString());
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Complete_shards_route_without_catalog_and_preserve_success_counts(int count)
+    {
+        var all = Enumerable.Range(1, count).Select(i => $"stage{i}").ToArray();
+        var paths = Enumerable.Range(1, count).Select(i => Write(Result($"{i}/{count}", [all[i - 1]], all).ToJsonString())).ToArray();
+        var (code, text) = Run(count, paths);
+        Assert.Equal(0, code);
+        Assert.Equal($"self-test shards: {count} of {count} joined, {count} stages, {2 * count} checks passed{Environment.NewLine}", text);
+    }
+
+    [Theory]
+    [InlineData("missing", "is missing")]
+    [InlineData("duplicate", "twice")]
+    [InlineData("count", "not 2")]
+    [InlineData("extra", "outside")]
+    public void Incomplete_or_inconsistent_shard_sets_are_refused(string fault, string diagnostic)
+    {
+        string[] all = ["layout", "launch"];
+        var first = Write(Result("1/2", ["layout"], all).ToJsonString());
+        var second = Write(Result("2/2", ["launch"], all).ToJsonString());
+        var paths = fault switch
+        {
+            "missing" => new[] { first },
+            "duplicate" => [first, second, second],
+            "count" => [first, Write(Result("2/3", ["launch"], all).ToJsonString())],
+            _ => [first, second, Write(Result("3/2", ["extra"], all).ToJsonString())]
+        };
+        var (code, text) = Run(2, paths);
+        Assert.Equal(1, code);
+        Assert.Contains(diagnostic, text);
+        Assert.DoesNotContain("checks passed", text);
+    }
+
+    [Theory]
+    [InlineData("empty-all", "no stagesAll")]
+    [InlineData("empty-stages", "ran no stage")]
+    [InlineData("missing", "ran in no shard")]
+    [InlineData("duplicate", "ran more than once")]
+    [InlineData("unexpected", "not in stagesAll")]
+    [InlineData("failed", "failed check")]
+    [InlineData("unfinished", "did not finish")]
+    [InlineData("duplicate-all", "invalid")]
+    public void Invalid_stage_coverage_or_check_results_never_join(string fault, string diagnostic)
+    {
+        var result = Result();
+        switch (fault)
+        {
+            case "empty-all": result["stagesAll"] = new JsonArray(); break;
+            case "empty-stages": result["stages"] = new JsonArray(); break;
+            case "missing": result["stagesAll"] = new JsonArray("layout", "launch"); break;
+            case "duplicate": result["stages"] = new JsonArray("layout", "LAYOUT"); break;
+            case "unexpected": result["stages"] = new JsonArray("launch"); break;
+            case "failed": result["failed"] = new JsonArray("secret failure"); break;
+            case "unfinished": result["unfinished"] = "secret stage"; break;
+            case "duplicate-all": result["stagesAll"] = new JsonArray("layout", "layout"); break;
+        }
+        var (code, text) = Run(1, Write(result.ToJsonString()));
+        Assert.Equal(1, code);
+        Assert.Contains(diagnostic, text);
+        Assert.DoesNotContain("secret", text);
+    }
+
+    [Fact]
+    public void Shards_require_identical_ordered_stage_lists_and_no_cross_shard_duplicates()
+    {
+        var first = Write(Result("1/2", ["layout"], ["layout", "launch"]).ToJsonString());
+        var second = Write(Result("2/2", ["layout"], ["launch", "layout"]).ToJsonString());
+        var (code, text) = Run(2, first, second);
+        Assert.Equal(1, code);
+        Assert.Contains("other stages", text);
+        Assert.Contains("ran more than once", text);
+        Assert.Contains("ran in no shard", text);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{secret")]
+    [InlineData("{\"shard\":2}")]
+    [InlineData("{\"shard\":\"4/3\"}")]
+    [InlineData("{\"shard\":\"1/1\\n\"}")]
+    [InlineData("{\"shard\":\"1/3\",\"stages\":[null]}")]
+    public void Malformed_files_aggregate_with_missing_files_without_echoing_input(string json)
+    {
+        var (code, text) = Run(3, Write(json), Path.Combine(directory, "secret-missing.json"));
+        Assert.Equal(1, code);
+        Assert.Contains("result 1", text);
+        Assert.Contains("result 2", text);
+        Assert.Contains("shard 3/3 is missing", text);
+        Assert.All(text.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries),
+            line => Assert.StartsWith("::error::self-test shards: ", line));
+        Assert.DoesNotContain("secret", text);
+    }
+
+    [Fact]
+    public void Unreadable_files_are_explicit_failures()
+    {
+        var path = Write(Result().ToJsonString());
+        using var locked = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var (code, text) = Run(1, path, directory);
+        Assert.Equal(1, code);
+        Assert.Contains("result 1 cannot be read", text);
+        Assert.Contains("result 2 cannot be read", text);
+    }
+
+    [Fact]
+    public void Invalid_utf8_is_not_replaced_with_a_passing_stage_name()
+    {
+        var path = Write(Result().ToJsonString());
+        var bytes = File.ReadAllBytes(path);
+        for (var i = 0; i < bytes.Length; i++)
+            if (bytes[i] == (byte)'l' && i + 1 < bytes.Length && bytes[i + 1] == (byte)'a') bytes[i] = 0xff;
+        File.WriteAllBytes(path, bytes);
+        var (code, text) = Run(1, path);
+        Assert.Equal(1, code);
+        Assert.Contains("result 1 cannot be read", text);
+    }
+
+    [Theory]
+    [InlineData("stages", "null")]
+    [InlineData("stages", "[null]")]
+    [InlineData("stages", "[\"\\ud800\"]")]
+    [InlineData("stagesAll", "[\"\"]")]
+    [InlineData("passed", "\"secret\"")]
+    [InlineData("failed", "null")]
+    [InlineData("unfinished", "{}")]
+    public void Malformed_result_fields_are_not_treated_as_empty_success(string field, string json)
+    {
+        var result = Result();
+        result[field] = "placeholder";
+        var (code, text) = Run(1, Write(result.ToJsonString().Replace("\"placeholder\"", json, StringComparison.Ordinal)));
+        Assert.Equal(1, code);
+        Assert.Contains("invalid JSON or shard/stage metadata", text);
+        Assert.DoesNotContain("secret", text);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("--count")]
+    [InlineData("--count 0 --results secret")]
+    [InlineData("--count 4 --results secret")]
+    [InlineData("--count 1,2 --results secret")]
+    [InlineData("--count 1 --count 2 --results secret")]
+    [InlineData("--count 1 --results")]
+    [InlineData("--count 1 --repo secret")]
+    public void Dedicated_parser_refuses_invalid_arguments_without_global_option_merging(string arguments)
+    {
+        using var output = new StringWriter();
+        var args = new[] { "app-self-test-join" }.Concat(arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries)).ToArray();
+        Assert.Equal(2, Program.Run(args, output));
+        Assert.StartsWith("::error::self-test shards: ", output.ToString());
+        Assert.DoesNotContain("secret", output.ToString());
+    }
+
+    [Fact]
+    public void Standalone_help_documents_explicit_repeated_paths()
+    {
+        using var output = new StringWriter();
+        Assert.Equal(0, Program.Run(["app-self-test-join", "--help"], output));
+        Assert.Contains("--results FILE [--results FILE ...] --count N", output.ToString());
+    }
+
+    public void Dispose() => Directory.Delete(directory, recursive: true);
+}
