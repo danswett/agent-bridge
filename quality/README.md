@@ -1144,8 +1144,11 @@ activation is A3; FULL/release/Pages migration and merge-rule wiring remain A3/B
 currently uncalled x64 build/pack, strict self-test and SBOM definition using the
 A2 helpers. It revalidates the successful main-push FAST run's exact SHA and
 version counter before checkout; its artifacts have separate `full-` names.
-It grants no signing or release writes. FAST, `full-gate`, release and Pages
-contracts are unchanged. Installer/signing/provenance (A3b), publication and
+It snapshots the published bytes before running the app and grants no signing
+or release writes. Its caller must grant `actions: read` and `contents: read`.
+Both preparatory jobs are cataloged alongside the existing FAST app entries;
+FAST, `full-gate`, release and Pages contracts are unchanged.
+Installer/signing/provenance (A3b), publication and
 attestation (A3c), and activation/FAST removal/gate migration (B) remain pending;
 the existing three-stage self-test/join activation is not implemented by A3a.
 `pwsh build/test-app-full.ps1` exercises only its guard with fake metadata.
