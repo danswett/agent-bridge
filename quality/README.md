@@ -12,6 +12,18 @@ it costs. It also holds the plan for growing the tests into a harness we can rep
 developer's inner loop to a release. [catalog.yml](catalog.yml) lists every suite, existing and
 planned, and is the source of truth the tooling below reads.
 
+### Offline package release notes
+
+`agent-bridge-quality release-notes render --snapshot input.json --commit COMMIT --out notes.md [--most N]`
+renders the package Markdown locally (default: 15 bullets). The JSON object requires
+`latestTag` (string or null) and `compareSubjects` (string array in GitHub's oldest-first
+order, or null); `commitSubject` is an optional string or null. Use null explicitly for
+unavailable sources. Empty/unavailable compares fall back to the commit subject, then
+`Built from COMMIT.`, with a visible `degraded` diagnostic. Invalid input/I/O exits 2.
+Only the supplied output is written, in UTF-8 without BOM, with LF between bullets and a
+platform trailing newline. This additive command does not read GitHub or change
+`build/release-notes.ps1`, packaging callers, publishing or retirement status.
+
 | Read | For |
 |---|---|
 | [catalog.yml](catalog.yml) | Every suite: kind, ring, platforms, runner, triggers, command, baseline, status |
