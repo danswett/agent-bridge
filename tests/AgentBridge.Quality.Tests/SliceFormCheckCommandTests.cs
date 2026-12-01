@@ -49,8 +49,15 @@ public sealed class SliceFormCheckCommandTests : IDisposable
     }
 
     [Theory]
-    [InlineData(0)] [InlineData(1)] [InlineData(2)] [InlineData(3)] [InlineData(4)]
-    [InlineData(5)] [InlineData(6)] [InlineData(7)] [InlineData(8)]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    [InlineData(7)]
+    [InlineData(8)]
     public void Each_omission_returns_the_canonical_missing_field(int omitted)
     {
         var result = Run(Body(omitted), "--size-lines", "100");
@@ -67,8 +74,11 @@ public sealed class SliceFormCheckCommandTests : IDisposable
     }
 
     [Theory]
-    [InlineData("")] [InlineData("  ")] [InlineData("_No response_")]
-    [InlineData("NO RESPONSE")] [InlineData("```csharp\r\n```\r\n_No response_")]
+    [InlineData("")]
+    [InlineData("  ")]
+    [InlineData("_No response_")]
+    [InlineData("NO RESPONSE")]
+    [InlineData("```csharp\r\n```\r\n_No response_")]
     public void Empty_values_placeholders_and_fence_markers_do_not_supply_a_field(string text)
     {
         var result = Run(Body(0, replacement: text), "--size-lines", "100");
@@ -77,8 +87,12 @@ public sealed class SliceFormCheckCommandTests : IDisposable
     }
 
     [Theory]
-    [InlineData("perhaps", 1)] [InlineData("yesterday", 1)] [InlineData("nope", 1)]
-    [InlineData("YES: scoped", 0)] [InlineData("true (sensitive)", 0)] [InlineData("FALSE", 0)]
+    [InlineData("perhaps", 1)]
+    [InlineData("yesterday", 1)]
+    [InlineData("nope", 1)]
+    [InlineData("YES: scoped", 0)]
+    [InlineData("true (sensitive)", 0)]
+    [InlineData("FALSE", 0)]
     public void Sensitivity_requires_a_source_compatible_yes_no_true_false_prefix(string value, int exit)
     {
         var result = Run(Body(sensitivity: value), "--size-lines", "100");
@@ -87,7 +101,9 @@ public sealed class SliceFormCheckCommandTests : IDisposable
     }
 
     [Theory]
-    [InlineData("0")] [InlineData("401")] [InlineData("-1")]
+    [InlineData("0")]
+    [InlineData("401")]
+    [InlineData("-1")]
     public void Out_of_bounds_normalized_estimates_mark_size_missing(string size)
     {
         var result = Run(Body(), "--size-lines", size);
@@ -109,10 +125,16 @@ public sealed class SliceFormCheckCommandTests : IDisposable
     }
 
     [Theory]
-    [InlineData(0, "Outcome")] [InlineData(1, "Size (400 lines or fewer)")]
-    [InlineData(2, "Acceptance")] [InlineData(3, "Failing first test named")]
-    [InlineData(4, "Files")] [InlineData(4, "Files expected")] [InlineData(4, "Area")]
-    [InlineData(5, "Hold group")] [InlineData(6, "Sensitive")] [InlineData(8, "End-when")]
+    [InlineData(0, "Outcome")]
+    [InlineData(1, "Size (400 lines or fewer)")]
+    [InlineData(2, "Acceptance")]
+    [InlineData(3, "Failing first test named")]
+    [InlineData(4, "Files")]
+    [InlineData(4, "Files expected")]
+    [InlineData(4, "Area")]
+    [InlineData(5, "Hold group")]
+    [InlineData(6, "Sensitive")]
+    [InlineData(8, "End-when")]
     public void Alternate_inline_bold_aliases_supply_the_same_fields(int field, string alias)
     {
         var result = Run(Body(field) + $"\n**{alias.ToUpperInvariant()}:** {Values[field]}", "--size-lines", "1");
