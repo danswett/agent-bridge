@@ -6,6 +6,7 @@ public sealed record DeliveryBacklog(int Depth, double OldestAgeSeconds, int Dis
 {
     public const string RelayCapability = "rosterBacklog";
     public static readonly DeliveryBacklog Empty = new(0, 0, 0, "normal");
+    public DeliveryBacklog ForPublication() => this with { OldestAgeSeconds = Math.Floor(OldestAgeSeconds / 60) * 60 };
 
     public static DeliveryBacklog? Read(JsonElement session)
     {

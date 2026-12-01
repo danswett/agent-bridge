@@ -94,6 +94,9 @@ public interface ISessionSource : IAsyncDisposable
     // show it does nothing.
     Task SetEndingAsync(string id, bool ending) => Task.CompletedTask;
 
+    // Host-owned observation only, never transcript progress or delivery/stop evidence.
+    Task SetDeliveryBacklogAsync(string id, DeliveryBacklog? backlog, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
     // Host-owned recovery state, conditional on the same auth failure. A new generation
     // takes ownership; callbacks from an older flow cannot overwrite it or clear attention.
     Task SetSignInRecoveryAsync(string id, DateTimeOffset errorAt, string generation, RecoveryState state, bool begin = false, CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -114,7 +117,10 @@ public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt);
 
 public enum SessionChangeKind { Upserted, Removed }
 
-public sealed record SessionChange(SessionChangeKind Kind, string Id, Session? Session, long Revision);
+public sealed record SessionChange(SessionChangeKind Kind, string Id, Session? Session, long Revision)
+{
+    public bool ObservationOnly { get; init; }
+}
 
 public sealed record SessionFiles(AgentKind Agent, string? Transcript, string? Registration);
 

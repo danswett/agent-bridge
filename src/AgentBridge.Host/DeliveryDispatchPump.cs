@@ -66,6 +66,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     }
     void Changed(object? sender, SessionChange change)
     {
+        if (change.ObservationOnly) { return; }
         lock (run.Sync)
         {
             if (slots.TryGetValue(change.Id, out var slot))

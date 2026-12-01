@@ -188,6 +188,11 @@ public static class SessionBudget
     {
         bool Fits(Session x) => ProtocolJson.ByteCount(x) <= maxBytes;
         if (Fits(s)) { return s; }
+        if (s.Backlog is not null)
+        {
+            s = s with { Backlog = null };
+            if (Fits(s)) { return s; }
+        }
         if (s.Activity.Notice is { } notice)
         {
             s = s with { Activity = s.Activity with { Notice = new HistoryTurn { Id = notice.Id, At = notice.At, Kind = notice.Kind, Truncated = true } } };
@@ -416,6 +421,7 @@ public sealed record Session
     public SessionOwnerEvidence? Owner { get; init; }
     public SessionPrEvidence? Pr { get; init; }
     public SessionFinishedEvidence? Finished { get; init; }
+    public DeliveryBacklog? Backlog { get; init; }
     public required AgentKind Agent { get; init; }
     public string? Title { get; init; }
     public string? Cwd { get; init; }

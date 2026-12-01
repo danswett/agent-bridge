@@ -131,6 +131,7 @@ internal sealed class LaneComposition : IDisposable
 
     internal DeliveryBacklog Backlog(string session) => Built is { } lane && lane.HasPending(session)
         ? lane.Backlog(session, settings().LaneBacklog) : DeliveryBacklog.Empty;
+    internal DeliveryBacklog? ObserveBacklog(string session) => Built is null && recovery is not null ? null : Backlog(session).ForPublication();
 
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true; } } }
 

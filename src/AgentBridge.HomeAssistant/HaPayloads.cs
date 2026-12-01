@@ -142,6 +142,7 @@ public static class HaPayloads
         if (s.Activity.Background is { Shells: > 0 } sh) { a["background_shells"] = sh.Shells; }
         if (s.Activity.Compactions is > 0 and var c) { a["compactions"] = c; }
         if (Attention(s.Attention) is { } attention) { a["attention"] = attention; }
+        if (s.Backlog is { } backlog) { a["backlog"] = System.Text.Json.JsonSerializer.SerializeToNode(backlog, ProtocolJson.Options); }
         return a;
     }
 

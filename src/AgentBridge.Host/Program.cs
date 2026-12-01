@@ -670,6 +670,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // leaves the host running and the pump must go on. It and its composition end with the host run, the pump first.
     plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();
     using var laneComposition = liteDeliver.Composition;
+    await using var laneBacklog = laneComposition is null ? null : new LaneBacklogMonitor(laneComposition, source, Log);
+    laneBacklog?.Start();
     await using var lanePump = liteDeliver.Pump;
     using var laneNotices = liteDeliver.Notices;
     launcher.SeenReadyLate += restore.SeenReadyLate;
@@ -809,7 +811,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var rosterObserve = new HostRosterObserve(hostRoster, () => settings.Security.Roster, HostRoster.Now, Log);
     var fleetTrust = new AgentBridge.Host.Fleet.FleetTrust(hostRoster, identity.Folder, () => identity.Account?.AccountId);
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
-        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, backlog: id => laneComposition?.Backlog(id));
+        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, backlog: id => laneComposition?.ObserveBacklog(id));
     var loadService = new LoadService(source, () => load.Current, () => settings.LoadEnabled, Log);
     var service = new SessionService(source, machine, Log, answers, replies, push, attachments, stops, usageMonitor is null ? null : new UsageService(usageMonitor, Log, peerUsage), launcher, transfers)
     {

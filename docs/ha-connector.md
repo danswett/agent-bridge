@@ -332,6 +332,13 @@ size comes only from event-log file metadata, never its contents or process memo
 unknown, not zero; only a measured empty file is zero. See the [Session contract](protocol/v1-sessions.md#session)
 for reasons and observation timing. This connector does not enforce a cap or change the census.
 
+Session status attributes also carry optional `backlog` with pending depth, oldest
+receipt age in seconds, distinct sender count and target-configured pressure, from
+the host's native two-second observation (age alone publishes at minute steps;
+pressure still uses exact age). Zero after drain clears the old count;
+absence is unknown. No bodies or sender IDs are exposed. These observations never
+change the agent's status or pretend transcript progress, and add no send authority.
+
 How the host's `Session` maps to what the daemon kept, where the two differ:
 
 * The daemon remembers the newest message and whether it was a thought; the host keeps the

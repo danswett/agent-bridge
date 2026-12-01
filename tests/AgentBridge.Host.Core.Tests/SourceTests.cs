@@ -86,6 +86,56 @@ public class SourceTests
     }
 
     [Fact]
+    public async Task Backlog_observations_publish_without_faking_progress_or_delivery_evidence_and_survive_refresh()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("reply", 3));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var before = source.Get(Id)!;
+        using var subscription = source.Subscribe();
+        Drain(subscription);
+        var observed = new TaskCompletionSource<SessionChange>(TaskCreationOptions.RunContinuationsAsynchronously);
+        source.Changed += (_, change) => { if (change.ObservationOnly) { observed.TrySetResult(change); } };
+        f.Time.Advance(TimeSpan.FromSeconds(3));
+        var queued = new DeliveryBacklog(5, 660, 2, "backingUp");
+        await source.SetDeliveryBacklogAsync(Id, queued);
+        Assert.True((await observed.Task.WaitAsync(TimeSpan.FromSeconds(5))).ObservationOnly);
+        var shown = source.Get(Id)!;
+        Assert.Equal(queued, shown.Backlog);
+        Assert.Equal((before.UpdatedAt, before.StatusSince, before.ClassSince, before.Activity),
+            (shown.UpdatedAt, shown.StatusSince, shown.ClassSince, shown.Activity));
+        Assert.Null(source.GetForDelivery(Id)!.Backlog);
+        Assert.Null(source.GetForStop(Id)!.Backlog);
+        Assert.Equal(queued, Assert.Single(source.Snapshot()).Backlog);
+        Assert.Equal(queued, Assert.Single(source.List().Sessions).Backlog);
+        Assert.Equal(queued, source.GetUnbudgeted(Id)!.Backlog);
+        Assert.Equal(queued, Assert.IsType<Session>(Assert.Single(Drain(subscription), e => e.Name == Events.SessionUpsert).Data).Backlog);
+        var revision = source.Revision;
+        await source.SetDeliveryBacklogAsync(Id, queued);
+        await source.SetDeliveryBacklogAsync(Id, queued with { OldestAgeSeconds = 662 });
+        Assert.Equal(revision, source.Revision);
+        await source.RefreshAsync();
+        Assert.Equal(queued, source.Get(Id)!.Backlog);
+        var fitted = SessionBudget.Fit(shown, ProtocolJson.ByteCount(before));
+        Assert.Null(fitted.Backlog); Assert.Equal(before.Activity, fitted.Activity);
+        await source.SetDeliveryBacklogAsync(Id, DeliveryBacklog.Empty);
+        Assert.Equal(DeliveryBacklog.Empty, source.Get(Id)!.Backlog);
+        await source.SetDeliveryBacklogAsync(Id, null);
+        Assert.Null(source.Get(Id)!.Backlog);
+        await source.SetDeliveryBacklogAsync("missing", queued);
+        Assert.Null(source.Get("missing"));
+        var mixed = new TaskCompletionSource<SessionChange>(TaskCreationOptions.RunContinuationsAsynchronously);
+        source.Changed += (_, change) => { if (change.Session?.Activity.Response == "new reply") { mixed.TrySetResult(change); } };
+        Fixture.Append(events, Copilot.Assistant("new reply", 4));
+        await source.RefreshAsync(); await source.SetDeliveryBacklogAsync(Id, queued);
+        f.Time.Advance(TimeSpan.FromSeconds(3));
+        Assert.False((await mixed.Task.WaitAsync(TimeSpan.FromSeconds(5))).ObservationOnly);
+    }
+
+    [Fact]
     public async Task A_session_shown_as_ending_stays_so_as_its_transcript_moves_and_shows_its_own_status_again_if_ending_fails()
     {
         using var f = new Fixture();
