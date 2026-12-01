@@ -241,7 +241,8 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   rather than silently treating an older relay's unordered events as a complete stream.
 
 The host subscribes to source events before its first snapshot on each authenticated connection,
-then coalesces source-observed changes, removals and discovery clear within a fixed 75 ms window,
+then coalesces source-observed changes, removals, discovery clear and committed host-name/launch-role
+changes within a fixed 75 ms window (failed saves do not wake publication),
 with a 20-second unchanged-content heartbeat. Pending failed-put backoff is retained across
 reconnects before that first publication; retries wake at their deadline even if the source is quiet.
 Discovery holds publish nothing; `fleet.share=false` explicitly

@@ -275,7 +275,7 @@ applies the 60 s `at` rule, `registry-changed` frames and `removed` purges the s
 wired to `fleet.list`. Signature checks are still to come (#1776).
 
 * Each authenticated connection subscribes before its first snapshot and forces that publication,
-  subject to retained failed-put backoff. Source-observed changes, removals and discovery clear
+  subject to retained failed-put backoff. Source changes, removals, discovery clear and name/role commits
   wake one serialized publisher through a bounded signal with a fixed 75 ms coalescing window;
   later changes never extend that window. The observer drains independently of put I/O, and
   changes during a put cause a newest-view recheck. Both discovery-held checks remain in place.

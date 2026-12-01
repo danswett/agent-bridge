@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Threading.Channels;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -12,16 +13,16 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     readonly Clock clock = new();
     readonly Channel<JsonElement> sent = Channel.CreateUnbounded<JsonElement>();
     readonly CancellationTokenSource stop = new();
-    readonly FleetPublication publication;
+    FleetPublication publication;
     TaskCompletionSource disconnected = new();
     Task? running;
 
     public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock);
     public Task InitializeAsync() => Task.CompletedTask;
-    void Start(Func<JsonElement, CancellationToken, Task>? put = null)
+    void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false)
     {
         disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token);
+        running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles);
     }
     Task Put(JsonElement record, CancellationToken token)
     {
@@ -169,6 +170,73 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         Assert.Empty(source.Subscriptions);
         clock.Time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task Quiet_rename_clear_and_post_discovery_name_commits_wake_but_failed_saves_do_not()
+    {
+        using var fixture = new Fixture();
+        var names = new FleetNames(fixture.Root);
+        var commits = 0;
+        publication = new(source, "machine", share: true, name: names.Get, time: clock);
+        names.Committed += () => { commits++; publication.MetadataCommitted(); };
+        var heartbeat = clock.Expect(20000);
+        Start();
+        await Read();
+        await heartbeat;
+        var id = source.Sessions[0].Id;
+        foreach (var name in new[] { "Renamed", "", "Launch name" })
+        {
+            var coalescing = clock.Expect(75);
+            if (name == "Launch name") { Assert.True(names.TryNameNew(source, id, name)); }
+            else { names.Rename(source, JsonSerializer.SerializeToElement(new { id, name })); }
+            await coalescing;
+            clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+            var row = (await Read()).GetProperty("sessions").EnumerateArray().Single(s => s.GetProperty("id").GetString() == id[..16]);
+            Assert.Equal(name.Length > 0, row.TryGetProperty("name", out var value));
+            if (name.Length > 0) { Assert.Equal(name, value.GetString()); }
+        }
+        Assert.False(names.TryNameNew(source, id, "Must not replace"));
+        var path = Path.Combine(fixture.Root, FleetNames.FileName);
+        File.Delete(path);
+        Directory.CreateDirectory(path);
+        var failure = Record.Exception(() => names.Rename(source, JsonSerializer.SerializeToElement(new { id, name = "Not saved" })));
+        Assert.True(failure is IOException or UnauthorizedAccessException);
+        Assert.Equal("Launch name", names.Get(id));
+        Assert.Equal(3, commits);
+    }
+
+    [Fact]
+    public async Task Post_discovery_role_binding_and_invalidation_wake_but_failed_provenance_saves_do_not()
+    {
+        using var fixture = new Fixture();
+        var path = Path.Combine(fixture.Root, "launch-provenance.json");
+        var commits = 0;
+        var provenance = new LaunchProvenance(path, _ => { }, () => { commits++; publication.MetadataCommitted(); });
+        var id = source.Sessions[0].Id;
+        var process = new SessionProcess(123, Fixture.T0);
+        source.Binding = _ => process;
+        var request = Guid.NewGuid();
+        provenance.Preparing(request, id, sessionRole: SessionRoles.OneShot);
+        publication = new(source, "machine", share: true, time: clock, sessionRole: provenance.SessionRoleOf);
+        var heartbeat = clock.Expect(20000);
+        Start(roles: true);
+        await Read();
+        await heartbeat;
+        var coalescing = clock.Expect(75);
+        provenance.Bound(request, id, process);
+        await coalescing;
+        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+        Assert.Equal(SessionRoles.OneShot, (await Read()).GetProperty("sessions")[2].GetProperty("sessionRole").GetString());
+        coalescing = clock.Expect(75);
+        provenance.Preparing(Guid.NewGuid(), id);
+        await coalescing;
+        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+        Assert.False((await Read()).GetProperty("sessions")[2].TryGetProperty("sessionRole", out _));
+        File.Delete(path);
+        Directory.CreateDirectory(path);
+        Assert.Throws<InvalidOperationException>(() => provenance.Preparing(Guid.NewGuid(), id));
+        Assert.Equal(3, commits);
     }
 
     sealed class Clock : TimeProvider

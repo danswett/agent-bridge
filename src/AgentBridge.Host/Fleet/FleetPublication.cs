@@ -18,6 +18,8 @@ public sealed class FleetPublication
     TimeSpan retry;
     FleetPublicationStatus status = new("not-started");
     public event Action? Changed;
+    event Action? metadataCommitted;
+    public void MetadataCommitted() => metadataCommitted?.Invoke();
 
     public FleetPublication(ISessionSource source, string machine, bool share, Func<string, string?>? name = null,
         TimeProvider? time = null, Action<string>? log = null, Func<JsonElement, JsonElement>? sign = null,
@@ -82,8 +84,10 @@ public sealed class FleetPublication
         using var subscription = source.Subscribe();
         var wake = Channel.CreateBounded<long>(new BoundedChannelOptions(1)
         {
-            SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.DropWrite,
+            SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.DropWrite,
         });
+        void Signal() => wake.Writer.TryWrite(clock.GetTimestamp());
+        metadataCommitted += Signal;
         var observing = ObserveAsync(stop.Token);
         // The initial snapshot covers bootstrap events already drained by the observer.
         wake.Reader.TryRead(out _);
@@ -91,6 +95,7 @@ public sealed class FleetPublication
         try { await await Task.WhenAny(loop, observing, disconnected).WaitAsync(ct); }
         finally
         {
+            metadataCommitted -= Signal;
             await stop.CancelAsync();
             try { await Task.WhenAll(loop, observing); }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -101,7 +106,7 @@ public sealed class FleetPublication
             await foreach (var _ in subscription.Events.ReadAllAsync(token))
             {
                 token.ThrowIfCancellationRequested();
-                wake.Writer.TryWrite(clock.GetTimestamp());
+                Signal();
             }
         }
 

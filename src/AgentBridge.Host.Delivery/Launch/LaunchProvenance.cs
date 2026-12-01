@@ -15,6 +15,7 @@ internal sealed class LaunchProvenance
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     readonly string? path;
     readonly Action<string> log;
+    readonly Action? committed;
     readonly Lock gate = new();
     readonly Dictionary<Guid, Origin> origins = [];
     readonly HashSet<Guid> superseding = [];
@@ -27,10 +28,11 @@ internal sealed class LaunchProvenance
     // frees a reservation its host crashed on. A proven failure releases it at once (ReleaseFleetReservation).
     public static readonly TimeSpan FleetReservationLifetime = TimeSpan.FromMinutes(40);
 
-    public LaunchProvenance(string? path, Action<string> log)
+    public LaunchProvenance(string? path, Action<string> log, Action? committed = null)
     {
         this.path = path;
         this.log = log;
+        this.committed = committed;
         if (path is null) { return; }
         try
         {
@@ -241,7 +243,7 @@ internal sealed class LaunchProvenance
 
     void Save()
     {
-        if (path is null) { return; }
+        if (path is null) { committed?.Invoke(); return; }
         var partial = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
@@ -259,5 +261,6 @@ internal sealed class LaunchProvenance
             throw new InvalidOperationException("refused: launch provenance could not be saved", e);
         }
         finally { if (File.Exists(partial)) { File.Delete(partial); } }
+        committed?.Invoke();
     }
 }
