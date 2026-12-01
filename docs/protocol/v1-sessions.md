@@ -1533,6 +1533,43 @@ Each attempt uses a fresh request id. A resend is a new message and is never aut
 
 ### Managing a machine
 
+#### Remote lane-delivery configuration: contract only
+
+The first protocol slice of [the no-RDP route](https://github.com/danswett/agent-bridge/issues/4834)
+adds `RemoteConfigProtocol` argument validation only. **No receiver, capability,
+config write, audit producer or client UI is enabled by this slice.** Existing
+`manage.config.get/set` remain held, and the local pipe and LifecycleGuard
+refusals are unchanged. The later route is a person's action, not an agent grant.
+
+The reserved capability is `manage.config.laneDelivery`; operations are
+`manage.config.read`, `manage.config.change`, `manage.config.undo` and
+`manage.config.history`. Before implementing their receiver, require the existing
+device-signed person-command verification over the relay, current remote-management
+and read-only gates, bounded replay records, durable host audit and app-visible
+one-step undo. Same-account presence, a role name or a valid argument shape alone
+is never authority. Windows and PWA clients must show verified outcomes, not infer
+success from submission.
+
+Change and undo carry a `ManageCommand`; all inputs are inside its signed body's
+`args`, with no `contentSha256` or session/question/shown target. The signed
+`action` must match the operation. Parsers refuse duplicate, unknown and wrong-case
+argument names. `revision` is a receiver-produced 64-character lowercase hex
+SHA-256 revision of the configuration snapshot, checked again before commit.
+
+| Action | Exact signed arguments |
+|---|---|
+| `manage.config.change`, set | `{ "key": "agentMessaging.laneDelivery", "revision": "<revision>", "operation": "set", "value": true }` (`false` is also valid) |
+| `manage.config.change`, unset | `{ "key": "agentMessaging.laneDelivery", "revision": "<revision>", "operation": "unset" }` (no `value`, including JSON null) |
+| `manage.config.undo` | `{ "change": "<nonzero canonical lowercase hyphenated UUID>", "revision": "<current revision>" }` |
+
+Only the exact lane-delivery key is admitted. No prefixes, wildcards, arbitrary
+values, trust settings, kill switches or grant changes are delegated.
+`RemoteConfigChange.Value == null` means remove the explicit setting, not write
+JSON null. A parsed change/undo is not a committed change or an authorization
+receipt; storage, conflict handling and audit/undo execution are later slices.
+
+#### Existing person management
+
 **New (#801 slice A).** A person's phone, browser or Windows app restarts a machine's host, or
 repairs the hooks of an agent that machine's installation set up, so nobody has to sign in to
 it for either. The design record, with the open and answered questions, is draft
