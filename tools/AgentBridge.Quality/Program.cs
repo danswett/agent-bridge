@@ -13,6 +13,8 @@ static class Program
               The suites a change reaches, as JSON, or as a table with --explain. Without
               --files, the change is the diff from the merge base with --base (origin/main),
               plus uncommitted and untracked files unless --head is given.
+          smoke-app-domain [--origin URL] [--relay URL] [--relay-only]
+              Read-only PWA domain checks: CORS, page, manifest, worker, spikes and redirect.
           check [--repo DIR]
               Fails when a test project, workflow job or pwa test folder is missing from the
               catalog, a catalog project doesn't exist, a tracked file is claimed by no rule, or
@@ -75,6 +77,8 @@ static class Program
         if (args[0] == "report")
             return ReportCommand.Run(args[1..], output, GhCli.Instance);
         var options = ParseOptions(args.Skip(1));
+        if (args[0] == "smoke-app-domain")
+            return SmokeAppDomain.Run(options, output);
         // The flake hunt's reporter reads test results, not the catalog, so it runs anywhere.
         if (args[0] == "flakes")
             return Flakes(options, output);
@@ -147,9 +151,9 @@ static class Program
         }
     }
 
-    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "explain", "dry-run", "check" };
+    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "explain", "dry-run", "check", "relay-only" };
     static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "ring", "base", "head", "files", "suite", "platform", "repo", "results", "issues", "run-url", "commit", "plan", "summary", "owner",
-        "runners", "jobs", "max-queued", "max-wait", "min-online", "now", "project", "shard", "shards", "out", "whole-under", "pr", "max-seconds", "max-lines", "dll", "of" };
+        "runners", "jobs", "max-queued", "max-wait", "min-online", "now", "project", "shard", "shards", "out", "whole-under", "pr", "max-seconds", "max-lines", "dll", "of", "origin", "relay" };
 
     /// <summary>
     /// The flake hunt's reporter (quality/README.md §5): classifies every test in the hunt's TRX
