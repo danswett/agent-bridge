@@ -177,7 +177,10 @@ All members are required unless noted.
   `since` today; the planned contract adds optional `startedAt`, omitted when unobservable.
   Today's relay refuses that field (`RosterFields.cs:26,68`); deploy the reviewed new
   allow-list before its publisher. Optional `sessionRole` (`one-shot` or `lead`, #4745, [roster.md](../protocol/roster.md))
-  is allowed too, only toward a relay that advertises `rosterSessionRole`. No other field becomes allowed. No `cwd`,
+  is allowed too, only toward a relay that advertises `rosterSessionRole`. Optional `backlog`
+  carries only depth, oldest age, distinct sender count and pressure, only toward a relay
+  advertising `rosterBacklog` ([contract](../protocol/roster.md)); no bodies or sender IDs.
+  No other field becomes allowed. No `cwd`,
   `repository`, `branch`, `model`, `question`, `title`, summaries, counts of tokens, or anything
   from a prompt or a folder.
 * **name** (optional). Present only when the session has a name that came from an allowed source

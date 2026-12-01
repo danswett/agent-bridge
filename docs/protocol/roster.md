@@ -189,6 +189,15 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   whose relay's `ready` lists `"rosterSessionId"` in its optional `capabilities` string array.
   The host reads that on each connection and forgets it on reconnect; a missing, malformed or
   unknown capability means omit. Relay and host may therefore deploy in either order.
+  Optional `backlog: {depth, oldestAgeSeconds, distinctSenders, pressure}` is sent only
+  when the current relay advertises `"rosterBacklog"`. Depth/senders are nonnegative
+  integers, age is finite/nonnegative seconds, senders cannot exceed depth, and a
+  nonempty backlog has at least one sender. Empty means zero age/senders and normal
+  pressure. Pressure is `normal`, `backingUp` or `overloaded`, using the target's
+  configured thresholds. Unknown/duplicate/missing fields or text reject the record;
+  no bodies or sender identities are exposed. These observations grant no authority.
+  `fleet.list` returns the object; an absent field means unknown, not zero. Cached
+  offline copies retain their last values and carry the existing `stale: true`.
   The same rule holds for the evidence members: a host sends `attention`, `openAsks` and `observedAt` (the stuck-prompt evidence the host
   derives from state it already holds) only when `ready` lists `"rosterEvidence"`. `attention.kind` is a closed set carrying no question text; `observedAt`
   is the publish time, refreshed by the existing 20 s republish and never the reason for a publish.

@@ -18,7 +18,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 
 ```text
 {
-  "sessions": [ { "machine", "machineName"?, "node", "state", "since", "secondsInState", "machineOnline", "name"?, "sessionRole"?, "sessionRoleTrust"? } ],
+  "sessions": [ { "machine", "machineName"?, "node", "state", "since", "secondsInState", "machineOnline", "name"?, "sessionRole"?, "sessionRoleTrust"?, "backlog"? } ],
   "machines": [ { "machine", "state", "machineName"?, "lastSeen"?, "complete" } ]
 }
 ```
@@ -26,6 +26,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 - Only the caller's own account is listed; the relay sends no other account's machines, and the request carries no account or principal.
 - Only those fields come back: no prompt or question text, paths or tokens. `name` is a person's text, so it is returned only with `include: "content"`. The additive `machines` field does not change the existing `sessions` projection; older clients may ignore it.
 - Sessions also carry optional observed evidence, following [the canonical contract](https://github.com/danswett/agent-bridge/issues/2688): `stale` (host-threshold boolean), `attention: {kind}`, `openAsks` (count), `unsentLength` (count), `unsentHash`, `observedAt`, `lastReplyAt`, `provenance`, and `senderVerified`.
+- Optional `backlog` carries target pending depth, oldest receipt age in seconds, distinct sender count and configured pressure ([roster.md](roster.md)). It contains no bodies or sender IDs, never grants authority, is unknown when absent and is stale with an offline row.
 - Attention kinds are `none`, `question`, `approval`, `trust`, `permission`, `unknown`. A future kind reads as `unknown`; consumers must refuse action on unknown attention. Ingress rejects unknown kinds as `bad-record`.
 - Counts are integers from 0 through 2147483647. Evidence timestamps are UTC ISO-8601 instants ending in `Z`, with up to seven fractional digits; invalid timestamps fail the read. Missing evidence stays absent, never guessed or defaulted.
 - Provenance is a bounded object with required `source` (`host-observed` or `relay-supplied`) and optional observed `sendMarker` (boolean) and `unsentHash`. Hashes are exactly 64 lowercase hex characters, produced only by per-host keyed HMAC-SHA256, never plain SHA256 or composer text. Supplied provenance/composer hashes must match.

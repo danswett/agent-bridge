@@ -18,7 +18,7 @@ still demotes agent urgent, without evicting another message. Authorization, jou
 failure and final typing fences still fail closed.
 The core group now adds protected durable payload recovery and startup pump resumption.
 Offers without a positive process start stamp remain memory-only `pending`; no recovery guesses a process.
-Per-sender abuse coalescing, fleet/app backlog visibility and episode alarms are subsequent slices of the issue;
+Per-sender abuse coalescing, app backlog visibility and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
 `DeliveryQueueStore` keeps one atomically
@@ -58,7 +58,9 @@ open a journal or read settings. Accepted pending/queued status includes
 `agentMessaging.laneBacklog` configures pressure: backing up at depth >= 5 or age >
 10 minutes, overloaded at depth >= 15 or age > 30 minutes by default. Overload wins.
 These are observation thresholds only, never capacity refusals, authority changes
-or message shedding. Fleet/Details/telemetry exposure and episode alarms remain owed.
+or message shedding. Fleet registry and `fleet.list` carry these observations only
+with the current relay's `rosterBacklog` capability; no bodies or sender IDs leave
+the host. Offline copies stay marked stale. Details/telemetry and episode alarms remain owed.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."

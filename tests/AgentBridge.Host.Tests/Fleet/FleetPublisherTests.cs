@@ -243,6 +243,53 @@ public sealed class FleetPublisherTests
     static JsonElement[] Published(JsonElement record) => record.GetProperty("sessions").EnumerateArray().ToArray();
 
     [Fact]
+    public async Task Backlog_is_sampled_once_only_for_capable_relays_and_draining_republishes_without_a_session_change()
+    {
+        var reads = 0;
+        var queued = new DeliveryBacklog(15, 660, 3, "overloaded");
+        var publication = new FleetPublication(source, "machine", share: true, time: time,
+            backlog: _ => { reads++; return queued; });
+        Assert.True(await publication.PollAsync(Put));
+        Assert.Equal(0, reads);
+        Assert.All(Published(sent[^1]), s => Assert.False(s.TryGetProperty("backlog", out _)));
+        Assert.True(await publication.PollAsync(Put, force: true, relaySupportsBacklog: true));
+        Assert.Equal(source.Sessions.Count, reads);
+        Assert.All(Published(sent[^1]), s =>
+        {
+            Assert.Equal(queued, DeliveryBacklog.Read(s));
+            Assert.Equal(["depth", "distinctSenders", "oldestAgeSeconds", "pressure"], Fields(s.GetProperty("backlog")));
+        });
+        queued = DeliveryBacklog.Empty;
+        time.Advance(TimeSpan.FromSeconds(2));
+        Assert.True(await publication.PollAsync(Put, relaySupportsBacklog: true));
+        Assert.All(Published(sent[^1]), s => Assert.Equal(DeliveryBacklog.Empty, DeliveryBacklog.Read(s)));
+        Assert.True(await publication.PollAsync(Put, force: true));
+        Assert.Equal(source.Sessions.Count * 2, reads);
+        Assert.All(Published(sent[^1]), s => Assert.False(s.TryGetProperty("backlog", out _)));
+    }
+
+    [Theory]
+    [InlineData("""{"depth":-1,"oldestAgeSeconds":0,"distinctSenders":0,"pressure":"normal"}""")]
+    [InlineData("""{"depth":"1","oldestAgeSeconds":0,"distinctSenders":1,"pressure":"normal"}""")]
+    [InlineData("""{"depth":1,"oldestAgeSeconds":-1,"distinctSenders":1,"pressure":"normal"}""")]
+    [InlineData("""{"depth":1,"oldestAgeSeconds":1e400,"distinctSenders":1,"pressure":"normal"}""")]
+    [InlineData("""{"depth":1,"oldestAgeSeconds":0,"distinctSenders":2,"pressure":"normal"}""")]
+    [InlineData("""{"depth":0,"oldestAgeSeconds":1,"distinctSenders":0,"pressure":"normal"}""")]
+    [InlineData("""{"depth":1,"oldestAgeSeconds":0,"distinctSenders":1,"pressure":"future"}""")]
+    [InlineData("""{"depth":1,"oldestAgeSeconds":0,"distinctSenders":1,"pressure":"normal","body":"private"}""")]
+    [InlineData("""{"depth":1,"depth":1,"oldestAgeSeconds":0,"distinctSenders":1,"pressure":"normal"}""")]
+    [InlineData("null")]
+    public async Task Malformed_or_private_backlog_metadata_refuses_the_whole_record(string backlog)
+    {
+        Assert.True(await new FleetPublisher(source, "machine", time: time).PublishAsync(Put));
+        var record = System.Text.Json.Nodes.JsonNode.Parse(sent[^1].GetRawText())!;
+        record["sessions"]![0]!["backlog"] = System.Text.Json.Nodes.JsonNode.Parse(backlog);
+        var wire = JsonSerializer.SerializeToElement(record);
+        Assert.Equal("bad-record", RosterFields.Check(wire, "machine", out _, out _, out _));
+        Assert.Throws<InvalidDataException>(() => DeliveryBacklog.Read(wire.GetProperty("sessions")[0]));
+    }
+
+    [Fact]
     public async Task Evidence_is_published_only_to_a_relay_that_advertises_it()
     {
         source.Sessions[0] = source.Sessions[0] with { Question = Ask(QuestionKind.Form) };
@@ -387,10 +434,15 @@ public sealed class FleetPublisherTests
         await using var relay = await TestRelay.StartAsync();
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "publisher", "host");
         var displayName = new string('+', 64);
-        Assert.True(await new FleetPublisher(source, host.Id, _ => displayName, time).PublishAsync(host.Relay.RegistryPutAsync));
+        Assert.Contains(DeliveryBacklog.RelayCapability, host.Relay.Capabilities);
+        var backlog = new DeliveryBacklog(5, 120, 2, "backingUp");
+        Assert.True(await new FleetPublisher(source, host.Id, _ => displayName, time,
+            backlog: id => id == source.Sessions[0].Id ? backlog : null).PublishAsync(host.Relay.RegistryPutAsync,
+                relaySupportsBacklog: host.Relay.Capabilities.Contains(DeliveryBacklog.RelayCapability)));
         var sessions = Assert.Single(await host.Relay.RegistryGetAsync()).GetProperty("record").GetProperty("sessions");
         Assert.Equal(64, sessions.GetArrayLength());
         Assert.All(sessions.EnumerateArray(), s => Assert.Equal(displayName, s.GetProperty("name").GetString()));
+        Assert.Equal(backlog, DeliveryBacklog.Read(Assert.Single(sessions.EnumerateArray(), s => s.TryGetProperty("backlog", out _))));
     }
 
     [WindowsFact("FleetList agent credentials use Windows process attribution")]
@@ -398,11 +450,12 @@ public sealed class FleetPublisherTests
     {
         using var fixture = new Fixture();
         var registry = new SessionRegistry(time);
-        Assert.True(await new FleetPublisher(source, "machine", time: time).PublishAsync((record, _) =>
+        var backlog = new DeliveryBacklog(5, 120, 2, "backingUp");
+        Assert.True(await new FleetPublisher(source, "machine", time: time, backlog: _ => backlog).PublishAsync((record, _) =>
         {
             Assert.Null(registry.Put("account", "machine", record));
             return Task.CompletedTask;
-        }));
+        }, relaySupportsBacklog: true));
         var credentials = new AgentCredentials(fixture.Root, "machine");
         var channel = new Chan();
         var started = time.GetUtcNow();
@@ -412,6 +465,7 @@ public sealed class FleetPublisherTests
         var result = JsonSerializer.SerializeToElement(await list.HandleAsync(channel, JsonSerializer.SerializeToElement(new { include = "content" })), ProtocolJson.Options);
         Assert.Equal(source.Sessions.Count, result.GetProperty("sessions").GetArrayLength());
         Assert.All(result.GetProperty("sessions").EnumerateArray(), s => Assert.False(s.TryGetProperty("name", out _)));
+        Assert.All(result.GetProperty("sessions").EnumerateArray(), s => Assert.Equal(backlog, DeliveryBacklog.Read(s)));
     }
 
     sealed class SteppedClock(FakeTimeProvider inner) : TimeProvider
