@@ -5,7 +5,7 @@ Part of #3924. Docs only. This is the real-launch canary plan for the launch-def
 cutover rows in [fleet-grants.md](fleet-grants.md). REAL fleet work only after G9; no new/test VMs, synthetic launches or induced faults.
 Person-issued grants/approvals remain required. These docs grant no runtime approval or host/trust/credential/key/permission change; machine identities stay in private plans/raw records, never public receipts.
 
-**Authority:** Nov 30 amendments relayed by Quality Q12: twin waiver about 22:24 PT; real fleet canary about 22:31 PT; **"20 clean, then switch default; keep monitoring every launch with auto-rollback"** about 22:33 PT. Times are relayed, unreconciled. The Chief's Dec 1 ruling drops the soak floor. HA comparison is **NOT COVERED**/waived, not INCONCLUSIVE or parity proof; zero HA fallbacks and Host-table mismatches remain required.
+**Authority:** Nov 30 amendments relayed by Quality Q12: twin waiver about 22:24 PT; real fleet canary about 22:31 PT; **"20 clean, then switch default; keep monitoring every launch with auto-rollback"** about 22:33 PT. Times are relayed, unreconciled. Chief S24's 23:23 PT Nov 30 ruling removes the soak. HA comparison is **NOT COVERED**/waived, not INCONCLUSIVE or parity proof; zero HA fallbacks and Host-table mismatches remain required.
 
 ## CANARY
 
@@ -13,7 +13,7 @@ Slice L0: numbers are fixed before request 1, not chosen in the receipt. SRE R6 
 
 | Item | Fixed plan |
 |---|---|
-| Launch denominator | N = 20 CONSECUTIVE clean REAL fleet Host launches; 10 A-to-B and 10 B-to-A; then switch after their late checks, no soak floor. No HA twins or excluded failures |
+| Launch denominator | N = 20 CONSECUTIVE clean REAL fleet Host launches; 10 A-to-B and 10 B-to-A; then switch after their late checks. No HA twins or excluded failures |
 | Clean | Confirmed result, exactly 1 intended live session, first prompt delivered once, 0 double/lost/HA fallback and a clean 5-minute check; pre-send policy refusals count neither way |
 | Placement / names | ONE pair BOTH directions; A-to-B `SG Builder 1` through `SG Builder 10`, B-to-A `SG Worker 1` through `SG Worker 10`, only for actual assigned work |
 | Live-session cap | 3 canary-launched sessions per target (6 across the pair); wait for actual work to finish, never end protected work for capacity |
@@ -214,7 +214,7 @@ Each step retains raw receipts, session/counter/audit reads and host evidence of
 | **S1** | **OWNER** (SRE asks) | In **Fleet > Grants > New grant**, review `launch`/`stop` actions (not `fleet.launch`/`fleet.end`), scope/caps/expiry; type the SHA-256 digest and press **Issue grant** (`GrantPrepare`, `GrantPersonDigest`, `GrantConfirm`) | Grant id, scope, requested/effective caps; no secret |
 | **S2** | SRE R6 | Route REAL fleet launches via `-Transport Host`, inside the cap; record every attempt, no replacement of failures | Receipt/exit, all new sessions, started rows and counter changes |
 | **S3** | Launching coordinator; SRE R6 keeps evidence | EVERY launch: immediate and 5-minute-late three-way/lost/fallback checks; append tally, count only clean launches | Raw reads/hashes; first-prompt-once proof; no prompt text |
-| **S4** | Quality Q12, then normal cutover authority | Attest 20 consecutive clean launches and their 5-minute late checks, then switch the default to Host; no soak floor | Receipt copies fixed numbers unchanged; continuous monitoring/automatic rollback; no builder witness |
+| **S4** | Quality Q12, then normal cutover authority | Attest 20 consecutive clean launches and their 5-minute late checks, then switch the default to Host | Receipt copies fixed numbers unchanged; continuous monitoring/automatic rollback; no builder witness |
 | **S5** | SRE R6 owns rollback; Quality records reset | Keep counting EVERY launch; FIRST double/lost/HA fallback automatically restores HA and resets to ZERO; seeing coordinator stops Host launches, records failure and alerts SRE R6/Quality | Automatic rollback is required; the message/manual procedure is not a substitute; preserve setting/time/evidence |
 
 ## Launching and ending the run's sessions

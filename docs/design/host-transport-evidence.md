@@ -103,7 +103,7 @@ Unassigned growth, disagreement or an unreadable count is INCONCLUSIVE, never cl
 A canary qualifies the launch-default switch only if **all** of the following hold. The runbook's
 **CANARY** section fixes its numbers before request 1; the receipt never chooses or changes them.
 
-1. **N = 20 consecutive clean real Host launches** as defined above, then switch after their 5-minute checks. No hidden retries, excused failures or soak floor; HA twins are waived, not counted as passed.
+1. **N = 20 consecutive clean real Host launches** as defined above, then switch after their 5-minute checks. No hidden retries or excused failures; HA twins are waived, not counted as passed.
 
 2. **Every real launch** gets immediate and **5-minute-late** tool-result, registry/session-list and canonical `find-nodes` checks, plus ALL-new-session/started-row/counter reads. Failed/unconfirmed then present within 5 minutes, or success without a session, is a lost launch, not a later credited success.
 3. **0 double launches**: for each request (its unique launch name), at most one session exists on the target, and the live-session, started-row and counter-rise counts agree.
@@ -115,7 +115,7 @@ A canary qualifies the launch-default switch only if **all** of the following ho
 7. Every case can be recomputed from the raw per-request records SRE keeps (see "Witness and receipt"); the 15 minute launch status store is never relied on after the run.
 8. **Monitor EVERY launch after switching; FIRST double/lost/HA fallback automatically restores HA and resets to ZERO, owned by SRE R6.** Other failures require immediate rollback/reset, never a second failure.
 
-Preserve failures; never excuse load or retry until passing. Missing evidence/silence is not qualification. No soak floor delays the 20-clean switch; monitoring continues afterward. The waived HA comparison is **NOT COVERED** and does **not** make this Host-only run INCONCLUSIVE; this exception does not waive an unreadable retained check, a fallback or a table mismatch.
+Preserve failures; never excuse load or retry until passing. Missing evidence/silence is not qualification. Switch after 20 clean launches and their late checks, then keep monitoring. The waived HA comparison is **NOT COVERED** and does **not** make this Host-only run INCONCLUSIVE; this exception does not waive an unreadable retained check, a fallback or a table mismatch.
 
 ## Witness and receipt
 
