@@ -91,6 +91,14 @@ jobs:
         run: |
           ./build/release-notes.ps1 -Repository $env:REPOSITORY -Commit $env:TESTED -Out out/app/notes.md
           ./build/pack-app.ps1 -Version $env:APP_VERSION -Runtime win-x64 -Out out/app -Release -DeltaFrom "https://github.com/$env:REPOSITORY" -ReleaseNotes out/app/notes.md
+      - name: Published bytes for later signing integration
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-app-publish-win-x64-${{ env.APP_VERSION }}
+          path: out/app/publish
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
       - name: Published x64 self-test, strictly required
         shell: pwsh
         run: ./build/app-ci-self-test.ps1 -Publish out/app/publish -Result "$env:RUNNER_TEMP/selftest/result.json"
@@ -105,14 +113,6 @@ jobs:
           path: out/app/releases
           if-no-files-found: error
           retention-days: 30
-      - name: Published bytes for later signing integration
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: full-app-publish-win-x64-${{ env.APP_VERSION }}
-          path: out/app/publish
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 1
       - name: Matching x64 SBOM
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
