@@ -14,7 +14,6 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Host.Delivery.Windows;
-using AgentBridge.Host.Reaping;
 using AgentBridge.Host.SignIn;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -557,8 +556,6 @@ async Task<int> ServeAsync(HostHandover handover)
     // (#780): what an interrupted run left is never shown again as asked after a host restart.
     RestoreRecorder.HoldBoundaries(Path.Combine(identity.Folder, RestoreFiles.FileName), source);
     await source.StartAsync(stop.Token);
-    await using var reaper = SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token);
-    reaper.Start();
     // Files over 256 KiB come from the relay's blob store, through whichever connection is up.
     using var relayBlobs = new RelayBlobs();
     // Set once the hook intake starts; until then, and until it has settled the markers, a Codex
@@ -1025,9 +1022,9 @@ async Task<int> ServeAsync(HostHandover handover)
     personRoster.Changed += control.Refresh;
     LocalServer? local = null;
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");
-    var fleetRoster = new AgentBridge.Host.Fleet.RelayFleetRoster(fleetTrust.Membership);
-    var liteRegistry = new AgentBridge.Host.Fleet.RelayFleetRoster(accountGate: samePcPin.AccountGate);
-    liteRegistry.ShareReadWith(fleetRoster);
+    var fleetRoster = new AgentBridge.Host.Fleet.RelayFleetRoster(fleetTrust.Membership, accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId);
+    var liteRegistry = new AgentBridge.Host.Fleet.RelayFleetRoster(accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId);
+    hostRoster.Changed += fleetRoster.Refresh;
     var liteFleetRoster = new AgentBridge.Host.Fleet.LiteFleetRoster(liteRegistry.CaptureMessagingConnection, liteKill, () => identity.Account?.AccountId, samePcPin.AccountGate);
     launcher.NamedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log).RunAsync;
     AgentPipeLaunch? grantPipe = null;
@@ -1083,6 +1080,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // Only now: a host stopped while starting, whose pipe the app could not reach, must start no
     // usage probe it would cut short on its way out, past the app's probe hold (#238 review).
     usageMonitor?.Start();
+    await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token);
+    reaper.Start();
     var hostVersion = HostVersion();
     diagnosticsJournal.Record(JournalEvents.HostStarted(hostVersion));
     var backoff = new ReconnectBackoff();
@@ -1120,7 +1119,7 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             control.SetRelay(RelayState.Connecting, reconnects > 0 ? $"reconnecting (attempt {reconnects})" : null);
             attempt.Restart();
-            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token);
+            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true);
             diagnosticsJournal.Record(JournalEvents.RelayConnected(attempt.Elapsed, HostVersion()));
             var remote = trustedPeers.Handler(service, agentAudit);
             var hub = new ChannelHub(relay, identity.Key, name, "host", trustedPeers.Allows)

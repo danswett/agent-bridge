@@ -12,10 +12,10 @@ public static class SessionReaperHost
             var now = DateTimeOffset.UtcNow;
             var rows = source.Snapshot().Select(session => new ReaperSession(session.Id, session.Title ?? "", machine)
             {
-                At = now, IdleSince = session.StatusSince,
-                State = session.Status.ToString().ToLowerInvariant(),
+                At = now, IdleSince = session.StatusSince, State = session.Status.ToString().ToLowerInvariant(),
             }).ToArray();
-            return new(machine, now, source.Held is null, null, null, rows);
+            // Native launch roles, custody/completion evidence and durable stop intents are not implemented in this slice.
+            return new(new(machine, now, source.Held is null, null, null, rows), null);
         }, () =>
         {
             var (settings, problem) = HostSettings.Load(folder);
