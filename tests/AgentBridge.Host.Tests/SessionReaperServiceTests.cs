@@ -188,6 +188,19 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Non_io_receipt_failure_is_logged_and_does_not_break_later_ticks_or_shutdown()
+    {
+        var failures = Channel.CreateUnbounded<string>();
+        await using var service = new SessionReaperService(folder + "\0", "fixture-vm", Read, () => Settings,
+            line => { if (line.Contains("cycle unavailable")) { failures.Writer.TryWrite(line); } }, clock);
+        service.Start();
+        await failures.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await failures.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
     public async Task Receipt_write_failure_is_reported_instead_of_claiming_a_completed_cycle()
     {
         Directory.CreateDirectory(folder);

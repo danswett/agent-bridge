@@ -72,7 +72,8 @@ public sealed class SessionReaperService : IAsyncDisposable
                 log($"session reaper: {receipt.Problem}");
             }
             try { WriteReceipt(receipt); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
+                or NotSupportedException or System.Security.SecurityException)
             { log($"session reaper receipt unavailable ({e.GetType().Name}); no ending permitted"); throw; }
             log($"session reaper {receipt.Mode}: ended={receipt.Ended.Count} kept={receipt.Kept.Count}; receipt={receipt.Id}.json");
             Completed?.Invoke(receipt);
@@ -89,7 +90,8 @@ public sealed class SessionReaperService : IAsyncDisposable
             do
             {
                 try { await CycleAsync(stop.Token); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
+                    or NotSupportedException or System.Security.SecurityException)
                 { log($"session reaper cycle unavailable ({e.GetType().Name}); next attempt in fifteen minutes"); }
             } while (await timer.WaitForNextTickAsync(stop.Token));
         }
