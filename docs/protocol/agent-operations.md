@@ -1,6 +1,6 @@
 # Agent operations
 
-Operations an agent calls on the local pipe after `agent.hello`, on its own credential. Each is refused with a readable `refused: ...` reason when the connection has no agent credential or the credential's scope is too low.
+Operations an agent calls on the local pipe after `agent.hello`, on its own credential. Each is refused with a readable `refused: ...` reason when the connection has no agent credential, or, for operations that check scope, the credential's scope is too low (`agent.receipt` checks none).
 
 | Operation | Scope | What it does |
 | --- | --- | --- |

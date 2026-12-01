@@ -492,8 +492,8 @@ an agent connection that has passed agent.hello`; a host without agent credentia
 available on this host`). A script credential is refused: its only allowed ops are `fleet.list`, `fleet.find` and `agent.send`, so a script that sends (the pump and the messenger tools run as scripts) gets no receipt lookup: its unconfirmed sends stay uncertain, as they are today. After caller and input
 validation, like `agent.send`, the host appends an `attempted` audit entry before asking, then the terminal outcome. Early caller and
 input refusals (not hello, `badRequest`) are not audited. If the `attempted` entry cannot be written nothing is asked
-(`auditUnwritable`); if the terminal entry cannot be written the probe was already sent, so `auditUnwritable` is returned and the
-answer is lost.
+(`auditUnwritable`); if the terminal entry cannot be written the lookup was already attempted (a probe may have been sent), so
+`auditUnwritable` is returned and any answer is lost.
 
 ```json
 { "id": 3, "op": "agent.receipt", "data": { "request": "<the request id agent.send returned>" } }
