@@ -190,9 +190,20 @@ public sealed partial class SettingsViewModel : Observable
         }
     }
     // "Get started": none while the host can't report agents, so it never guesses.
+    SetupSelection? setupChoices;
+    public SetupSelection? SetupChoices
+    {
+        get => setupChoices;
+        set { if (Set(ref setupChoices, value)) { RaiseAll(); } }
+    }
+    public SetupReadiness SetupReadiness => SetupReadinessReducer.Reduce(
+        SetupChoices ?? new([.. Agents.Where(a => a.IsInstalled).Select(a => a.Id)]),
+        HostRunning, Agents, Status?.AgentVerifications ?? [], clock.GetUtcNow(), VerificationUnavailable);
+    public bool CanFinishSetup => SetupReadiness.CanFinish;
     public IReadOnlyList<SetupStep> SetupSteps => !HostRunning ? SetupGuide.Steps(false, [], false)
-        : Agents is { Count: > 0 } rows ? SetupGuide.Steps(true, rows, Status?.Account is not null, Status?.AgentVerifications) : [];
-    public bool ShowSetupSteps => SetupSteps is { Count: > 0 } steps && !steps.All(s => s.Settled);
+        : Agents is { Count: > 0 } rows ? SetupGuide.Steps(true, rows, Status?.Account is not null, Status?.AgentVerifications,
+            SetupChoices, clock.GetUtcNow(), VerificationUnavailable) : [];
+    public bool ShowSetupSteps => SetupSteps.Count > 0 && !CanFinishSetup;
     // Where the app's log is (AppLog in the app).
     public Action<string> LogTo { get; init; } = _ => { };
     readonly HashSet<string> loggedRaw = new(StringComparer.Ordinal);
@@ -874,8 +885,7 @@ public sealed partial class SettingsViewModel : Observable
     void OfferGuide()
     {
         if (!OpenGuideAtFirstLaunch || !prefs().GuidePending || !HostRunning || Agents.Count == 0) { return; }
-        var steps = SetupSteps;
-        if (steps.Any(s => s.Id == "hooks" && s.State == SetupStepState.Done)) { return; }
+        if (Agents.Any(a => a.IsInstalled && (a.Setup == HookSetup.Completed || a.HooksWorking))) { return; }
         GuideWanted?.Invoke();
         savePrefs(prefs() with { GuidePending = false });
     }

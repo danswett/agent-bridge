@@ -927,17 +927,17 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.Equal(("Done", "Next", "Yours to check", "Done"), (Mark(setUp, "hooks"), Mark(setUp, "session"), Mark(setUp, "cli-signin"), Mark(setUp, "account")));
 
         var working = SetupGuide.Steps(true, [Row(Agent("claude", "Claude Code", ReadinessState.Working, hooksDetail: "owned setup record"))], false);
-        Assert.Equal("Done", Mark(working, "session"));
+        Assert.Equal("Next", Mark(working, "session"));
 
         var heard = SetupGuide.Steps(true, [Row(Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record") with { LastHookHandledAt = DateTimeOffset.UtcNow })], false);
-        Assert.Equal("Done", Mark(heard, "session"));
-        Assert.All(heard, s => Assert.True(s.Settled));
+        Assert.Equal("Next", Mark(heard, "session"));
+        Assert.Contains(heard, s => !s.Settled);
         Assert.Contains(installed, s => !s.Settled);
 
         var one = SetupGuide.Steps(true, [
             Row(Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record")),
             Row(Agent("codex", "Codex", ReadinessState.NeedsAction))], false);
-        Assert.Equal(("Done", "Next"), (Mark(one, "hooks"), Mark(one, "session")));
+        Assert.Equal(("Next", "Later"), (Mark(one, "hooks"), Mark(one, "session")));
     }
 
     [Fact]
@@ -959,11 +959,37 @@ public sealed class SettingsTests : IAsyncLifetime
         var rows = new[] { new AgentReadinessRow(Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record")) };
         string Session(params AgentVerificationReport[] v) => SetupGuide.Steps(true, rows, false, v).Single(x => x.Id == "session").Mark;
 
-        var claude = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude" };
+        var good = new ReadinessCheck(ReadinessState.Working, "Correlated test proof.");
+        var claude = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude",
+            Launch = good, Discovery = good, Provider = good, Hooks = good };
+        claude = claude with { DiscoveredAt = claude.StartedAt, ProviderObservedAt = claude.StartedAt, HookReceivedAt = claude.StartedAt };
         Assert.Equal("Next", Session());
         Assert.Equal("Next", Session(claude with { State = VerificationState.Running }));
         Assert.Equal("Next", Session(claude with { Agent = "codex" }));
         Assert.Equal("Done", Session(claude));
+    }
+
+    [Fact]
+    public async Task Settings_reduces_the_selected_configuration_and_keeps_remote_paths_incomplete()
+    {
+        await WithAgents([Agent("claude", "Claude", ReadinessState.Working), Agent("codex", "Codex", ReadinessState.Working)]);
+        var good = new ReadinessCheck(ReadinessState.Working, "Correlated test proof.");
+        var report = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude",
+            Launch = good, Discovery = good, Provider = good, Hooks = good };
+        report = report with { DiscoveredAt = report.StartedAt, ProviderObservedAt = report.StartedAt, HookReceivedAt = report.StartedAt };
+        host.Status = host.Status with { AgentVerifications = [report] };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => settings.Verifications.Count == 1, "verification report");
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        settings.SetupChoices = new(["claude"]);
+        Assert.True(settings.CanFinishSetup);
+        Assert.False(settings.ShowSetupSteps);
+        settings.SetupChoices = new(["claude"], Phone: true);
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        Assert.Contains("Phone round trip not verified", settings.SetupSteps.Single(s => s.Id == "account").Detail);
+        Assert.Equal(SetupStepState.Next, settings.SetupSteps.Single(s => s.Id == "account").State);
     }
 
     [Fact]
@@ -1498,6 +1524,10 @@ public sealed class SettingsTests : IAsyncLifetime
         asked.Refresh();
         await Wait.UntilAsync(() => asked.SetupSteps.Single(s => s.Id == "hooks").Mark == "Done", "hooks connected");
 
+        Assert.Equal(0, wanted);
+        await HostNowSays(
+            Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record") with { Version = "1.3.0" },
+            NeverSetUp("codex", "Codex"));
         Assert.Equal(0, wanted);
         background.Detach();
         asked.Detach();
