@@ -36,7 +36,7 @@ public static class ConfigCommands
         "homeAssistant.machineName", "homeAssistant.disposable", "homeAssistant.agentUserIds",
         "usage.publish", "usage.intervalSeconds", "usage.idleIntervalSeconds", "usage.copilotAccounts",
         "devBox.keepAwake", "devBox.intervalMinutes",
-        "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue", "security.roster",
+        "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.laneBacklog", "agentMessaging.claudeBusyQueue", "security.roster",
     ];
 
     static readonly string[] AgentKeys = ["path", "model", "effort", "context", "models", "efforts", "contexts", "extraArgs"];
@@ -117,7 +117,7 @@ public static class ConfigCommands
         output.WriteLine(File.Exists(path) ? File.ReadAllText(path) : "(no file: every setting is its default, and no workspace is approved)");
         var (settings, problem) = HostSettings.Load(Path.GetDirectoryName(path)!);
         if (problem is not null) { output.WriteLine(problem); }
-        foreach (var p in settings.SectionProblems) { output.WriteLine(p); }
+        foreach (var p in settings.SectionProblems.Concat(settings.ObservationProblems)) { output.WriteLine(p); }
         output.WriteLine(settings.LoadStatus);
         return 0;
     }
@@ -230,7 +230,7 @@ public static class ConfigCommands
         var text = root.ToJsonString(Pretty) + Environment.NewLine;
         var folder = Path.GetDirectoryName(path)!;
         var (settings, problem) = HostSettings.Parse(text, path);
-        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).ToList();
+        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.ObservationProblems).ToList();
         if (problems.Count > 0)
         {
             error.WriteLine("Not written: " + string.Join("; ", problems));

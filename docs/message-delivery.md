@@ -18,7 +18,7 @@ still demotes agent urgent, without evicting another message. Authorization, jou
 failure and final typing fences still fail closed.
 The core group now adds protected durable payload recovery and startup pump resumption.
 Offers without a positive process start stamp remain memory-only `pending`; no recovery guesses a process.
-Per-sender abuse coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
+Per-sender abuse coalescing, fleet/app backlog visibility and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
 `DeliveryQueueStore` keeps one atomically
@@ -48,6 +48,17 @@ One recorded batch prompt confirms its individual members; an uncertain result
 never retries the batch or invents per-item delivery. Inline frames use spaces, not
 terminal control characters: attribution requires a verified exact-length predecessor
 and each member's own session-bound journal MAC.
+
+The host can observe per-target pending depth, oldest age in seconds and distinct
+opaque sender identities (display-name changes do not multiply a sender; owner and
+agent are distinct). Counts include both lanes, exclude already-handed-off UUIDs,
+and survive recovery without resetting receipt age. Empty observation does not
+open a journal or read settings. Accepted pending/queued status includes
+`backlog N, oldest M min`, using an invariant clock format.
+`agentMessaging.laneBacklog` configures pressure: backing up at depth >= 5 or age >
+10 minutes, overloaded at depth >= 15 or age > 30 minutes by default. Overload wins.
+These are observation thresholds only, never capacity refusals, authority changes
+or message shedding. Fleet/Details/telemetry exposure and episode alarms remain owed.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."

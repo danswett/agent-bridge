@@ -164,10 +164,14 @@ public sealed class AgentLiteDeliveryTests
                 Assert.Empty(f.Typed);
             }
             f.Status = SessionStatus.Idle;
+            f.Clock.Advance(TimeSpan.FromMinutes(11));
             f.AfterKeys = () => f.Status = SessionStatus.Working;
             DeliveryJournal? witness = null;
             using var reopened = DurableComposition(f, folder, open: () =>
                 witness = new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add));
+            reopened.Resolve();
+            Assert.Equal(new DeliveryBacklog(51, 660, 1, "overloaded"), reopened.Backlog(Target));
+            Assert.Contains("queued (backlog 51, oldest 11.0 min)", reopened.Status(Guid.Parse(Req), Target, sender)!.Reason);
             await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
             await pump.WhenIdleAsync();
             var turn = InjectableText.Collapse(Assert.Single(f.Typed).Text!);

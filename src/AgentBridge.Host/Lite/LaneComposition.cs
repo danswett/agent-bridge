@@ -129,6 +129,9 @@ internal sealed class LaneComposition : IDisposable
 
     public bool HasPending(string session) => Built?.HasPending(session) == true;
 
+    internal DeliveryBacklog Backlog(string session) => Built is { } lane && lane.HasPending(session)
+        ? lane.Backlog(session, settings().LaneBacklog) : DeliveryBacklog.Empty;
+
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true; } } }
 
     public bool Uncertain => JournalUncertain || Built?.Uncertain == true;

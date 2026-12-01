@@ -103,6 +103,11 @@ internal sealed partial class DeliveryLaneScheduler
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
                 state == DeliveryOfferState.Queued ? "Recoverable on this host; awaiting a safe point." :
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
+            if (state is DeliveryOfferState.Pending or DeliveryOfferState.Queued)
+            {
+                var backlog = Backlog(target);
+                text += FormattableString.Invariant($" {(state == DeliveryOfferState.Queued ? "queued" : "pending")} (backlog {backlog.Depth}, oldest {backlog.OldestAgeSeconds / 60:F1} min).");
+            }
             return new(state, text.Length > 0 ? text : null);
         }
     }

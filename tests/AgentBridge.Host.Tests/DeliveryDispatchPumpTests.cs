@@ -93,6 +93,7 @@ public sealed class DeliveryDispatchPumpTests
     {
         // The flag-off cost: Enabled() re-reads config.json, so the pump asks what is pending first and reads it only when there is work.
         await using var f = new Fake();
+        Assert.Equal(DeliveryBacklog.Empty, f.Lane.Backlog("t")); Assert.Equal(0, f.Opens);
         f.Sessions.Change("t"); f.Sessions.Change("other");
         await f.Pump.WhenIdleAsync();
         Assert.Equal(0, f.SettingsReads);

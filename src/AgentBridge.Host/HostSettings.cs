@@ -131,7 +131,10 @@ public sealed record HostSettings(bool RemoteApproval)
         return (settings.Agents, problem ?? (settings.AgentsProblems.Count == 0 ? null : string.Join("; ", settings.AgentsProblems)));
     }
 
-    // Every problem a section reported, for the log, config show, and config set's check.
+    // Policy problems fail closed; observation diagnostics are shown/validated without refusing authority.
+    public IReadOnlyList<string> ObservationProblems => AgentMessaging.ObservationProblems;
+
+    // Every policy problem a section reported, for the log, config show, and config set's check.
     public IEnumerable<string> SectionProblems => LaunchProblems.Concat(HomeAssistantProblems).Concat(UsageProblems).Concat(DevBoxProblems).Concat(AgentMessagingProblems).Concat(AgentsProblems).Concat(PermissionProblems).Concat(SecurityProblems);
 
     public bool Push { get; init; } = true;
