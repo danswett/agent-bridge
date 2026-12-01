@@ -23,8 +23,11 @@ captured record and refusal tests first.
 This predicate does not send anything or grant permission to act.
 
 `CopilotTurnErrors.Observe` reduces a main-agent turn-ending error to immutable
-host-only identity, time and closed classification. Missing/ambiguous identity or time prevents
-admission; a delegate, model-call or hook error produces no observation. Only the
+host-only identity, UTC time and closed classification. Time requires a complete
+ISO 8601 date and time through seconds, with `Z` or a numeric offset; missing,
+time-only, date-only or offset-free timestamps cannot identify a failure.
+Missing/ambiguous identity also prevents admission; a delegate, model-call or hook
+error produces no observation. Only the
 captured empty response is transient. Authorization/401/403, 402 and the known
 session-host wedge have critical causes; every other signature is critical/unknown.
 Neither arbitrary error words nor codes survive in this observation. This slice

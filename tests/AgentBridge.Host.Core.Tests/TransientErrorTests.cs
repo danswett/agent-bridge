@@ -150,6 +150,36 @@ public class TransientErrorTests
         Assert.Null(CopilotTurnErrors.Observe(JsonSerializer.SerializeToElement(record)));
     }
 
+    [Theory]
+    [InlineData("12:00")]
+    [InlineData("12:00:00Z")]
+    [InlineData("2026-01-01")]
+    [InlineData("2026-01-01T12:00:00")]
+    [InlineData("01/02/2026 12:00:00 +00:00")]
+    [InlineData("2026-01-01T00:00:00.Z")]
+    [InlineData("2026-01-01T00:00:00.+01:00")]
+    public void Incomplete_event_timestamps_cannot_identify_a_failure(string timestamp)
+    {
+        var record = JsonSerializer.SerializeToElement(new { id = Guid.NewGuid(), timestamp, type = "session.error", data = JsonSerializer.Deserialize<JsonElement>(EmptyResponse) });
+        var failure = CopilotTurnErrors.Observe(record)!;
+        Assert.False(failure.Identified);
+        Assert.Null(failure.At);
+    }
+
+    [Theory]
+    [InlineData("2026-01-01T00:00:00Z", 0)]
+    [InlineData("2026-01-01T00:00:00.1234567Z", 1234567)]
+    [InlineData("2025-12-31T16:00:00-08:00", 0)]
+    [InlineData("2026-01-01T01:00:00.1234567+01:00", 1234567)]
+    public void Complete_event_timestamps_keep_their_instant_without_local_defaults(string timestamp, int ticks)
+    {
+        var record = JsonSerializer.SerializeToElement(new { id = Guid.NewGuid(), timestamp, type = "session.error", data = JsonSerializer.Deserialize<JsonElement>(EmptyResponse) });
+        var failure = CopilotTurnErrors.Observe(record)!;
+        Assert.True(failure.Identified);
+        Assert.Equal(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).AddTicks(ticks), failure.At);
+        Assert.Equal(TimeSpan.Zero, failure.At!.Value.Offset);
+    }
+
     [Fact]
     public void Ambiguous_envelope_identity_is_not_an_admissible_failure()
     {

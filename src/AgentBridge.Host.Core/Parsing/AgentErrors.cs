@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AgentBridge.Protocol;
 
@@ -56,7 +57,15 @@ public static class CopilotTurnErrors
         if (Json.Str(record, "type") != "session.error" || Json.Get(record, "agentId") is not null || !EndsTurn(data)) { return null; }
         if (!UniqueFields(record)) { return new(null, null, new(AgentFailureCause.Unknown)); }
         var id = Guid.TryParseExact(Json.Str(record, "id"), "D", out var parsed) ? (Guid?)parsed : null;
-        return new(id, Json.Time(record, "timestamp"), Classify(data));
+        var timestamp = Json.Str(record, "timestamp");
+        var at = timestamp is { Length: >= 20 }
+            && (timestamp[19] != '.' || timestamp.Length > 20 && char.IsAsciiDigit(timestamp[20]))
+            && DateTimeOffset.TryParseExact(timestamp,
+            ["yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
+                "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz"],
+            CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var time)
+            ? (DateTimeOffset?)time : null;
+        return new(id, at, Classify(data));
     }
 }
 
