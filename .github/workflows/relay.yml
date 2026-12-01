@@ -32,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       rollback_to:
-        description: 'Roll production back to the image with this digest (sha256:...), one a production revision ran; the production job''s summary lists the one it replaced. Empty: build and deploy this commit.'
+        description: 'Roll production back to a previously run image digest (sha256:...); use the pre-rollout "Rollback target" summary for the replaced ready image, not the roll script''s template hint. Empty: build and deploy this commit.'
         required: false
         default: ''
 

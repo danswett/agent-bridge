@@ -59,6 +59,7 @@ public sealed class RelayDeployWorkflowTests
     [InlineData("reg.azurecr.io/relay@sha256:", true)]
     [InlineData("reg.azurecr.io/relay:", false)]
     [InlineData("other.azurecr.io/relay@sha256:", false)]
+    [Trait("Category", "Process")]
     public void Recovery_capture_accepts_only_the_current_production_digest(string prefix, bool valid)
     {
         var (code, output, _) = RunStep("previous", prefix + new string('a', 64));
@@ -73,6 +74,7 @@ public sealed class RelayDeployWorkflowTests
     }
 
     [Fact]
+    [Trait("Category", "Process")]
     public void Recovery_captures_the_ready_revision_when_the_template_names_a_failed_candidate()
     {
         var serving = $"reg.azurecr.io/relay@sha256:{new string('a', 64)}";
@@ -85,6 +87,7 @@ public sealed class RelayDeployWorkflowTests
     }
 
     [Fact]
+    [Trait("Category", "Process")]
     public void A_missing_ready_revision_refuses_rollout_without_guessing_from_the_template()
     {
         var (code, output, _) = RunStep("previous", $"reg.azurecr.io/relay@sha256:{new string('a', 64)}", readyRevision: "");
@@ -96,6 +99,7 @@ public sealed class RelayDeployWorkflowTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    [Trait("Category", "Process")]
     public void Enabled_custom_domain_recovery_smoke_checks_the_restored_version_and_detects_failure(bool smokeFails)
     {
         var step = Step(Steps(Job("production")), "verify-recovery-domain");
@@ -110,6 +114,7 @@ public sealed class RelayDeployWorkflowTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    [Trait("Category", "Process")]
     public void Recovery_rolls_the_captured_image_and_version_and_reports_a_failed_restore(bool updateFails)
     {
         var image = $"reg.azurecr.io/relay@sha256:{new string('a', 64)}";
