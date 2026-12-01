@@ -284,6 +284,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         // `fresh: true` (the send-time name fence): a read that starts after this request, never the shared one.
         using var fresh = RegistryReads.Scope(IsFresh(data));
         AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("launchOptions", out var target))
+        { return await LaunchOptionsAsync(data, target, caller, ct); }
         return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("page", out var page)
             ? await PageAsync(channel, page, withNames, caller, ct)
             : await ListAsync(withNames, caller, ct);

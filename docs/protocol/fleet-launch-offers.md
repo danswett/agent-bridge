@@ -30,3 +30,18 @@ transport, persistent home or per-query relay fetch. Each connected host holds
 its own in-memory copy; leaving clears availability, and reconnect rebuilds it.
 Native readers require the local-registry work in
 [P0 lookup](https://github.com/danswett/agent-bridge/issues/4801).
+
+## Native read
+
+`agent-bridge-host fleet options --target <host-device-ID> --json` uses the existing
+`AGENT_BRIDGE_TOKEN`, `hello`, `agent.hello`, then `fleet.list` with
+`{"launchOptions":"<exact-device-ID>","fresh":true}`. No new script operation,
+credential fallback, HA read or launch call is involved. Optional `--profile`
+selects the local host profile, not a launch profile; names never route.
+
+The host uses the same account-scoped local snapshot and completion fence as
+lookup, plus credential revalidation. Unknown, duplicate, offline, stale,
+unavailable or missing offers refuse; unrelated list responses are unchanged.
+Success is `{"result":"found","machine":"<id>","launch":{...}}`.
+Usage errors exit 2, refusals 5, transport/invalid-response errors 6. JSON failures
+carry closed `result`, `stage`, `reason` fields and never error text or paths.
