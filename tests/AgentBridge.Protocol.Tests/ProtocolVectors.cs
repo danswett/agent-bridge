@@ -1056,6 +1056,13 @@ public static class ProtocolVectors
         f.Record<ManageRepairArgs>(Client).Valid("copilot", new ManageRepairArgs("copilot"));
         f.Record<ManageConfigArgs>(Client).Valid("held-until-the-roster", new ManageConfigArgs("push.enabled", JsonSerializer.SerializeToElement(false), JsonSerializer.SerializeToElement(true), "r-1"));
         f.Record<ManageHaTokenRequest>(Client).Valid("held-until-the-roster", new ManageHaTokenRequest { Command = Signed, Secret = "not-a-token" });
+        var revision = Repeat('a', 64);
+        f.Record<RemoteConfigChange>("local")
+            .Valid("set-enabled", new(RemoteConfigProtocol.LaneDelivery, revision, true))
+            .Valid("set-disabled", new(RemoteConfigProtocol.LaneDelivery, revision, false))
+            .Valid("unset", new(RemoteConfigProtocol.LaneDelivery, revision, null));
+        f.Record<RemoteConfigUndo>("local")
+            .Valid("one-change", new(Guid.Parse(Request), revision));
         var restarts = new ManageRestarts(1, T0.AddHours(6));
         f.Record<ManageRestarts>(Host).Valid("one-left", restarts).Valid("none-used", new ManageRestarts(2));
         var pending = new ManagePending(Request, "restart", "pwa 8e7d6c5b", T0, "4f3e2d1c0b0a99887766554433221100");
