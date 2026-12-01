@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Security.Cryptography;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
@@ -1135,6 +1136,69 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(LaunchOutcome.Unconfirmed, receipt.Result.Outcome);
         Assert.Equal(1, s.Link.Calls);
         Assert.Equal(0, launcher.Launches);
+    }
+
+    [Theory]
+    [InlineData("valid", 0)]
+    [InlineData("zero-usage", 0)]
+    [InlineData("refused", 5)]
+    [InlineData("outcome", 7)]
+    [InlineData("usage", 7)]
+    [InlineData("empty-usage", 7)]
+    [InlineData("hourly", 7)]
+    [InlineData("daily", 7)]
+    [InlineData("live", 7)]
+    [InlineData("duplicate-outcome", 7)]
+    [InlineData("duplicate-usage", 7)]
+    [InlineData("duplicate-root", 7)]
+    public async Task Remote_receipts_reach_the_cli_without_invented_confirmation_or_capacity(string shape, int expected)
+    {
+        using var key = P256KeyPair.Generate();
+        var s = OpenSender(key, serve: data =>
+        {
+            var sent = data.GetProperty("launch").Deserialize<FleetLaunchInput>(ProtocolJson.Options)!;
+            var peer = new FleetLaunchReceipt(sent.Request, sent.Grant, 1,
+                new(LaunchOutcome.Started) { Session = sent.Request.ToString("D") }, "ask", true,
+                shape == "zero-usage" ? new(0, 0, 0) : new(1, 2, 1), new(3, 10, 6));
+            if (shape == "refused") { peer = peer with { Result = new(LaunchOutcome.Refused), Registered = false,
+                Permissions = null, Usage = null, Caps = null, Reason = "scope" }; }
+            var raw = JsonNode.Parse(JsonSerializer.Serialize(peer, ProtocolJson.Options))!.AsObject();
+            if (shape == "outcome") { raw["result"]!.AsObject().Remove("outcome"); }
+            else if (shape == "usage") { raw.Remove("usage"); }
+            else if (shape == "empty-usage") { raw["usage"] = new JsonObject(); }
+            else if (shape is "hourly" or "daily" or "live") { raw["usage"]!.AsObject().Remove(shape); }
+            else if (shape == "duplicate-outcome")
+            {
+                raw["result"]!["outcome"] = "refused";
+                raw["result"]!["Outcome"] = "started";
+            }
+            else if (shape == "duplicate-usage") { raw["usage"]!["Hourly"] = 0; }
+            else if (shape == "duplicate-root") { raw["Registered"] = true; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(raw));
+        });
+        var input = SenderInput(s.Grant);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var submissions = 0;
+        var exit = await FleetLaunchCommands.RunAsync(["fleet", "launch", "--json", "-"], folder, output, error,
+            "fixture", async (op, data) =>
+            {
+                if (op != LaunchProtocol.Launch) { return JsonSerializer.SerializeToElement(new { }); }
+                submissions++;
+                return JsonSerializer.SerializeToElement(await s.Sender.SendAsync(s.Caller,
+                    Assert.IsType<FleetLaunchInput>(data), CancellationToken.None), ProtocolJson.Options);
+            }, new StringReader(JsonSerializer.Serialize(input, ProtocolJson.Options)));
+        using var parsed = JsonDocument.Parse(output.ToString());
+        var result = parsed.RootElement;
+        Assert.Equal(expected, exit);
+        Assert.Equal(expected == 0 ? "started" : expected == 7 ? "unconfirmed" : "refused", result.GetProperty("outcome").GetString());
+        Assert.Equal(expected == 7, result.GetProperty("uncertain").GetBoolean());
+        Assert.Equal(expected == 0, result.GetProperty("registered").GetBoolean());
+        Assert.Equal(1, submissions);
+        Assert.Equal(1, s.Link.Calls);
+        Assert.Equal(0, launcher.Launches);
+        if (expected == 0) { Assert.Equal(shape == "zero-usage" ? 3 : 2, result.GetProperty("remaining").GetProperty("hour").GetInt32()); }
+        else { Assert.False(result.TryGetProperty("remaining", out _)); }
     }
 
     [Fact]

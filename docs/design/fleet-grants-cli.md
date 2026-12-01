@@ -143,6 +143,7 @@ One JSON object on stdout for every exit, including refusals.
   absent when the grant was not resolved.
 - A launch receipt missing `result.outcome`, or supplying incomplete usage counters
   (`hourly`, `daily`, `live`), is unconfirmed (exit 7), with no `remaining`.
+  Raw peer fields are checked before the sender normalizes a remote receipt.
   Submission may already have acted; the CLI does not retry.
 - Prompt text, tokens, secrets and raw command lines never appear in output or audit.
 

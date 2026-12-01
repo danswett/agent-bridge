@@ -119,17 +119,13 @@ public static class FleetLaunchCommands
 
     static (View View, int Exit) Received(FleetLaunchInput input, JsonElement data)
     {
-        // Constructor defaults cannot prove a launch started or that no budget was spent.
-        if (!HasFields(data, "result") || !HasFields(data.GetProperty("result"), "outcome"))
-        { throw new JsonException("invalid receipt"); }
-        var receipt = data.Deserialize<FleetLaunchReceipt>(ProtocolJson.Options);
+        var receipt = ReadReceipt(data);
         if (receipt is null || receipt.Request != input.Request || receipt.Grant != input.Grant || receipt.Result is null
             || !Enum.IsDefined(receipt.Result.Outcome) || receipt.Generation < 0
             || receipt.Permissions is not (null or "ask" or "allowAll")
             || receipt.Reason is { } reason && !Reasons.Contains(reason, StringComparer.Ordinal)
             || receipt.Caps is { } caps && (!GrantValidator.Positive(caps) || caps.Hourly > 1000 || caps.Daily > 5000 || caps.Live > 100)
-            || receipt.Usage is { } usage && (usage.Hourly < 0 || usage.Daily < 0 || usage.Live < 0
-                || !data.TryGetProperty("usage", out var usageData) || !HasFields(usageData, "hourly", "daily", "live")))
+            || receipt.Usage is { } usage && (usage.Hourly < 0 || usage.Daily < 0 || usage.Live < 0))
         { throw new JsonException("invalid receipt fields"); }
         string? session = null;
         if (receipt.Result.Session is { } full)
@@ -151,6 +147,16 @@ public static class FleetLaunchCommands
             outcome, session is null ? null : Guid.Parse(session).ToString("N")[..16], session, receipt.Permissions,
             confirmed, confirmed ? null : receipt.Reason ?? "policy", uncertain, remaining),
             confirmed ? 0 : uncertain ? 7 : receipt.Reason is "audit-unavailable" or "unavailable" ? 6 : receipt.Reason == "bad-argument" ? 2 : 5);
+    }
+
+    internal static FleetLaunchReceipt? ReadReceipt(JsonElement data)
+    {
+        // Check the raw peer fields before normalization can turn missing fields into explicit defaults.
+        if (!HasFields(data, "result") || !HasFields(data.GetProperty("result"), "outcome")
+            || data.EnumerateObject().Any(p => p.Name.Equals("usage", StringComparison.OrdinalIgnoreCase)
+                && p.Value.ValueKind != JsonValueKind.Null && !HasFields(p.Value, "hourly", "daily", "live")))
+        { throw new JsonException("invalid receipt"); }
+        return data.Deserialize<FleetLaunchReceipt>(ProtocolJson.Options);
     }
 
     static bool HasFields(JsonElement data, params string[] fields) =>
