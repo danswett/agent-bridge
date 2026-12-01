@@ -1242,13 +1242,14 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
 - **Coverage** (collected since #363, no gates yet): the `dotnet-coverage` tool (Cobertura,
   pinned in `.config/dotnet-tools.json`) around `dotnet test` for .NET, with no test project
   changed. Node's built-in coverage for the PWA's unit tests, later Playwright's V8 coverage,
-  and `swift test --enable-code-coverage` for Apple. ReportGenerator merges them per OS per run
-  into the `coverage-<os>` artifacts and the job summary. The baseline at #363: 86.3% of lines
+  and `swift test --enable-code-coverage` for Apple.   ReportGenerator reports each OS and shard
+    separately into the `coverage-<os>-<shard>` artifacts and the job summary; nothing
+    aggregates coverage across shards, so each report covers only its own shard. The baseline at #363: 86.3% of lines
   and 76.5% of branches on Windows, 83.8% and 75.1% on Linux (which skips Windows-only tests),
   and 76.4% of lines in the PWA. HostLauncher has no tests.
   - **A self-hosted runner uploads no coverage or self-test artifact.** This repository's
     artifacts are public, and TRX, coverage and self-test files as the tools write them can
-    carry details of the machine they ran on. So `coverage-<os>`, `app-self-test-<runtime>` and
+    carry details of the machine they ran on. So `coverage-<os>-<shard>`, `app-self-test-<runtime>` and
     `app-installer-self-test-<runtime>` are uploaded only when `runner.environment` is
     `github-hosted`; any other value uploads nothing. A self-hosted `product` leg still writes
     its report to the job summary but keeps no TRX artifact, so `shard-plan` (§4) needs a
