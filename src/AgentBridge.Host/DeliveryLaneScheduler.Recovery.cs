@@ -13,6 +13,8 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync)
         {
             var items = payloads.ToDictionary(item => item.Request);
+            foreach (var saved in items.Values)
+            { QueueStore?.Retire(journal, saved.Target, saved.Request, saved.Sender.From, saved.Body, PayloadLog); }
             // Journal insertion order preserves FIFO even for offers with identical receipt timestamps.
             foreach (var record in journal.PendingRecords())
             {

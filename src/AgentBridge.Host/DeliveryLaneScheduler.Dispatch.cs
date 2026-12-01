@@ -218,6 +218,7 @@ internal sealed partial class DeliveryLaneScheduler
                     var state = result.Outcome == AnswerOutcome.Delivered && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
                     if (journal.Write(session, member.Header, member.Item.Body, state, reason: result.Reason) != DeliveryState.Delivered)
                     { unconfirmed.Add(member.Header); }
+                    else { RetirePayload(session, member.Header, member.Item.Body); }
                 }
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
             }

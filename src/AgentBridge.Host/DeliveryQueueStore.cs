@@ -102,6 +102,14 @@ internal sealed class DeliveryQueueStore
 
     internal void Remove(Guid request) => File.Delete(FileOf(request));
 
+    internal void Retire(DeliveryJournal journal, string target, Guid request, string from, string body, Action<string> log)
+    {
+        if (!journal.CanRetirePayload(target, request, from, body)) { return; }
+        try { Remove(request); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { log($"terminal queued payload cleanup failed ({e.GetType().Name}); retained for retry at recovery"); }
+    }
+
     static byte[] Protect(byte[] bytes, bool unprotect)
     {
         if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException("The delivery queue requires DPAPI."); }

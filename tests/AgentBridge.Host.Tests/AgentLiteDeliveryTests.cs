@@ -181,6 +181,7 @@ public sealed class AgentLiteDeliveryTests
             Assert.Equal(ids.Select(id => id.ToString()), entries.Skip(1).Select(e => e.Header!.Id));
             Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Delivered, reopened.Status(id, Target, sender)!.State));
             Assert.False(reopened.HasPending(Target));
+            Assert.Empty(Directory.GetFiles(Path.Combine(folder, "delivery-queue"), "*.bin"));
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
