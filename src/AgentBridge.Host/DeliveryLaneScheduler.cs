@@ -41,14 +41,6 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
     // Only Offer passes a grant, after the journal decided it; a caller-supplied agent "urgent" stays normal.
     bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender, GrantAudience? granted)
     {
-        List<LaneNotice> notices = [];
-        try { return EnqueueCore(session, header, body, sender, notices, granted); }
-        finally { foreach (var n in notices) { notice(n); } }
-    }
-
-    bool EnqueueCore(string session, DeliveryHeader header, string body, DeliveryClass sender, List<LaneNotice> notices,
-        GrantAudience? granted)
-    {
         lock (sync)
         {
             if (uncertain) { throw new InvalidOperationException($"Target {session}: delivery journal uncertain."); }
@@ -59,37 +51,10 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
                 Priority = urgent ? "urgent" : header.Priority == "fyi" ? "fyi" : "normal" }, body);
             _ = DeliveryEnvelope.Format(header with { Seq = "q1" }, body);
             if (!sessions.TryGetValue(session, out var lanes)) { sessions[session] = lanes = new(); }
-            var displaced = urgent && lanes.Urgent.Count == 10 && sender == DeliveryClass.Owner
-                ? lanes.Urgent.LastOrDefault(i => i.Sender == DeliveryClass.Agent) ??
-                    lanes.Urgent.LastOrDefault(i => i.Sender == DeliveryClass.System) : null;
-            if (!urgent && header.Priority == "fyi" && lanes.Queueable.Count == 50 &&
-                !lanes.Queueable.Any(i => i.Header.Priority == "fyi"))
-            {
-                Record(session, header, body, DeliveryState.Dropped, "overflow");
-                notices.Add(new(session, header, $"Target {session}: dropped overflow.", DeliveryNoticeCause.Overflow));
-                return false;
-            }
-            if (urgent && lanes.Urgent.Count == 10 && displaced is null ||
-                !urgent && lanes.Queueable.Count == 50 &&
-                    !lanes.Queueable.Any(i => i.Header.Priority == "fyi"))
-            {
-                notices.Add(new(session, header, $"Target {session}: lane full; refused.", DeliveryNoticeCause.LaneFull));
-                return false;
-            }
-            if (!urgent || displaced is not null) { EvictOldestFyi(session, lanes, notices); }
-            if (displaced is not null) { Demote(session, lanes, displaced, "owner overflow", "owner", notices); }
             Record(session, header, body, DeliveryState.Enqueued);
             (urgent ? lanes.Urgent : lanes.Queueable).Add(new(header, body, sender, sender == DeliveryClass.Agent ? granted : null));
             return true;
         }
-    }
-
-    void EvictOldestFyi(string session, Lanes lanes, List<LaneNotice> notices)
-    {
-        if (lanes.Queueable.Count != 50 || lanes.Queueable.FirstOrDefault(i => i.Header.Priority == "fyi") is not { } drop) { return; }
-        Record(session, drop.Header, drop.Body, DeliveryState.Dropped, "overflow");
-        lanes.Queueable.Remove(drop);
-        notices.Add(new(session, drop.Header, $"Target {session}: dropped overflow.", DeliveryNoticeCause.Overflow));
     }
 
     void Demote(string session, Lanes lanes, Item item, string reason, string noticeFor, List<LaneNotice> notices)
@@ -104,17 +69,8 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
             finally { LatchJournalUncertainty(); }
         }
         lanes.Urgent.Remove(item);
-        EvictOldestFyi(session, lanes, notices);
-        if (lanes.Queueable.Count == 50)
-        {
-            Record(session, moved.Header, moved.Body, DeliveryState.Dropped, "overflow");
-            notices.Add(new(session, moved.Header, $"Target {session}: dropped overflow.", DeliveryNoticeCause.Overflow));
-        }
-        else
-        {
-            lanes.Queueable.Add(moved);
-            notices.Add(new(session, moved.Header, $"Target {session}: demoted to queueable for {noticeFor}.", DeliveryNoticeCause.DemotedForOwner));
-        }
+        lanes.Queueable.Add(moved);
+        notices.Add(new(session, moved.Header, $"Target {session}: demoted to queueable for {noticeFor}.", DeliveryNoticeCause.DemotedForOwner));
     }
 
     public async Task<LaneResult> DeliverNextAsync(string session, CancellationToken cancellation = default)
