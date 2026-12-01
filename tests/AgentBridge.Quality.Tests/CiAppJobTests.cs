@@ -8,6 +8,23 @@ namespace AgentBridge.Quality.Tests;
 // and app-installer need them. The failure is recorded as a step of its own after them, so the job still ends red.
 public sealed class CiAppJobTests
 {
+    [Fact]
+    [Trait("Category", "Process")]
+    public async Task Extracted_app_checks_preserve_arguments_evidence_and_failures_without_running_the_app_or_scanner()
+    {
+        var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "build", "test-app-ci-checks.ps1");
+        var start = new System.Diagnostics.ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-File", script])
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        using var process = System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, await output + await error);
+    }
+
     static List<YamlMappingNode> AppSteps()
     {
         var stream = new YamlStream();
@@ -18,6 +35,18 @@ public sealed class CiAppJobTests
     }
 
     static string? Field(YamlMappingNode step, string key) => step.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : null;
+
+    [Fact]
+    public void App_calls_the_shared_checks_with_the_same_publish_folder_and_separate_retry_evidence()
+    {
+        var steps = AppSteps();
+        var first = Field(steps.Single(s => Field(s, "id") == "selftest"), "run");
+        var retry = Field(steps.Single(s => Field(s, "id") == "selftest-retry"), "run");
+        Assert.Equal("./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result \"$env:RUNNER_TEMP/selftest/result.json\"", first);
+        Assert.Equal("./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result \"$env:RUNNER_TEMP/selftest-retry/result.json\" -Arm64Retry", retry?.TrimEnd());
+        var sbom = Field(steps.Single(s => Field(s, "name") == "SBOM of the published app (CycloneDX)"), "run");
+        Assert.Equal("./build/app-ci-sbom.ps1 -Publish '${{ matrix.out }}/publish' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Out \"$env:RUNNER_TEMP/sbom\"", sbom?.TrimEnd());
+    }
 
     [Fact]
     public void A_win_arm64_self_test_that_fails_twice_is_recorded_after_the_package_and_the_sbom_are_uploaded()
