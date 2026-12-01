@@ -45,7 +45,7 @@ static class Program
               all, or the dotnet test --filter to use. Shard N of N is the remainder: it runs what
               no other shard lists. --check only reads the plan, and fails if it is malformed,
               ambiguous (a class in two shards) or over the filter size budget.
-        """ + "\n" + MergeRuleCommand.Usage + "\n" + ReportCommand.Usage + "\n" + AbCiCapacity.Usage;
+        """ + "\n" + MergeRuleCommand.Usage + "\n" + ReportCommand.Usage + "\n" + AbCiCapacity.Usage + "\n" + ReceiptCommand.Usage;
 
     static readonly JsonSerializerOptions Json = new() { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -68,6 +68,11 @@ static class Program
         {
             output.WriteLine(Usage);
             return args.Length == 0 ? 2 : 0;
+        }
+        if (args[0] == "post-receipt")
+        {
+            using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
+            return ReceiptCommand.Run(args[1..], output, http);
         }
         // Reads GitHub, not the catalog or the project graph, so it loads neither.
         if (args[0] == "merge-rule")
