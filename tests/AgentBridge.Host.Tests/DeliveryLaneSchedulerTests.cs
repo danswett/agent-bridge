@@ -99,6 +99,8 @@ public sealed class DeliveryLaneSchedulerTests
         f.Screen = (true, true);
         foreach (var id in ids)
         {
+            if (!owner && f.Sent.Count > 0 && f.Sent.Count % TargetTypingRate.MaxPerMinute == 0)
+            { Assert.Equal(LaneResult.Waiting, await f.Next()); f.Clock.Advance(TimeSpan.FromMinutes(1)); }
             Assert.Equal(LaneResult.HandedOff, await f.Next());
             Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(id, "target", sender).State);
         }
