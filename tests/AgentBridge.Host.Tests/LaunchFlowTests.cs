@@ -113,7 +113,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
 
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
-        string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null)
+        string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -138,7 +138,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             TrustFollowFor = follow ?? TimeSpan.FromMinutes(30),
             ExitGrace = TimeSpan.FromMilliseconds(100),
             // The fixture's folders are under temp, which is a system folder to a real launch.
-            IsSystemDirectory = _ => false,
+            IsSystemDirectory = systemDirectory ?? (_ => false),
             WorktreeUsage = usage,
             LocalNow = now ?? (() => DateTime.Now),
             Transfers = fetcher ?? transfers,

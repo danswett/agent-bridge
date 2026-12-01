@@ -1,0 +1,32 @@
+# Fleet launch offers
+
+The optional `launch` member of a signed session-registry record is metadata, not
+launch authority. Relays advertise `rosterLaunchOffersV1`; publishers omit the
+member for older relays and when `fleet.share` is off. Existing credential scopes,
+person-issued grants, policy, admission and dispatch checks are unchanged.
+
+```json
+{"v":1,"launchRequest":true,"agents":[{"id":"copilot","models":["gpt-6.1-sol"],"efforts":["high"],"contexts":[]}],"workspaces":[{"label":"repo","isolate":true}]}
+```
+
+The object is at most 4 KiB UTF-8, with no duplicate/unknown members. Agent IDs
+are unique known launchers; each tuning list has at most 64 unique validated
+values. There are at most 64 unique isolated workspace labels, at most 120
+characters each, without controls, format characters or path separators/colons.
+No paths, executable names, extra arguments, profiles, resumables, trust questions,
+prompts or credentials are published. Profile-requiring launchers are omitted.
+`launchRequest` reports native launcher availability, never permission to launch.
+
+The native producer reuses launcher tuning without session-history or Agency-profile
+scans; workspace probes apply the native existence/system-folder checks.
+Oversized/invalid offers are omitted with a deduplicated fixed diagnostic,
+never partially advertised. The signed record remains capped at 16 KiB; offers
+are removed with a diagnostic before any session rows would be evicted for them.
+
+Offers travel inside the existing account-scoped registry records, so bootstrap,
+ordered deltas, connection/account/gap fences, offline/removal and 60-second
+liveness are the same as for session lookup. They have no separate cache, watcher,
+transport, persistent home or per-query relay fetch. Each connected host holds
+its own in-memory copy; leaving clears availability, and reconnect rebuilds it.
+Native readers require the local-registry work in
+[P0 lookup](https://github.com/danswett/agent-bridge/issues/4801).
