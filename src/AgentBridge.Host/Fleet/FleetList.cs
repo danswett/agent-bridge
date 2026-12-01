@@ -41,7 +41,7 @@ public interface IScopedFleetRoster : IFleetRoster
     Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct);
 }
 
-// Reads the registry over the host's relay connection, which is the host's own account: the relay
+// Reads locally published views of the host's relay connection, which is the host's own account: the relay
 // never sends another account's machines. Once this host holds a pinned, verified device roster,
 // only that roster's serving hosts are read (#2643); with no pin, rows pass unverified as before.
 public sealed partial class RelayFleetRoster : IScopedFleetRoster
