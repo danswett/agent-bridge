@@ -560,6 +560,46 @@ public sealed class FleetFindTests : IDisposable
         Assert.Null(RosterFields.Check(sent[2], "fixture", out _, out _, out _));
     }
 
+    // #4745: as sessionId, sessionRole goes only to a relay that advertised it, and the relay takes only the known words.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_session_role_goes_only_to_a_relay_that_advertised_it_and_the_relay_takes_only_known_words(bool advertised)
+    {
+        var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1) with { Id = Uuid }] };
+        var publication = new FleetPublication(source, "fixture", share: true, sessionRole: (id, _) => id == Uuid ? SessionRoles.OneShot : null);
+        JsonElement sent = default;
+        var disconnected = new TaskCompletionSource();
+        await publication.RunAsync((record, _) => { sent = record; disconnected.TrySetResult(); return Task.CompletedTask; },
+            disconnected.Task, relaySupportsSessionRole: advertised).WaitAsync(TimeSpan.FromSeconds(10));
+        var row = Assert.Single(sent.GetProperty("sessions").EnumerateArray());
+        Assert.Equal(advertised, row.TryGetProperty("sessionRole", out var role));
+        Assert.Equal(advertised ? "one-shot" : null, advertised ? role.GetString() : null);
+        Assert.Null(RosterFields.Check(sent, "fixture", out _, out _, out _));
+        if (!advertised) { return; }
+        var forged = JsonDocument.Parse(sent.GetRawText().Replace("\"one-shot\"", "\"boss\"")).RootElement;
+        Assert.NotNull(RosterFields.Check(forged, "fixture", out _, out _, out _));
+    }
+
+    [Theory]
+    [InlineData(true, false, true, "one-shot", "one-shot", "verified")]
+    [InlineData(false, true, true, "lead", "lead", "untrusted")]            // this account's own, still unverified
+    [InlineData(false, false, true, "one-shot", "one-shot", "untrusted")]
+    [InlineData(true, false, false, "one-shot", null, null)]                // offline: a cached row says no role
+    [InlineData(true, false, true, "boss", null, null)]
+    public async Task A_session_role_is_read_from_a_live_row_and_marked_untrusted_unless_verified(bool verified, bool own, bool online, string sent, string? shown, string? trust)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }   // fleet.list and fleet.find refuse elsewhere
+        var machine = Assert.Single(RelayFleetRoster.Parse([Body(new { machine = "a", online,
+            record = new { sessions = new[] { new { node = Node, state = "idle", since = Started, sessionRole = sent } } } })]));
+        var op = Op(machine with { Verified = verified, MessagingTrust = own ? LiteFleetRoster.Trust : null });
+        var listed = JsonSerializer.SerializeToElement(await op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { })), Web);
+        Assert.Equal((shown, trust), Role(Assert.Single(listed.GetProperty("sessions").EnumerateArray())));
+        if (online && (verified || own)) { Assert.Equal((shown, trust), Role((await Find(op, new { sessionId = Node })).GetProperty("session"))); }
+        static (string?, string?) Role(JsonElement row) => (Text(row, "sessionRole"), Text(row, "sessionRoleTrust"));
+        static string? Text(JsonElement row, string name) => row.TryGetProperty(name, out var value) ? value.GetString() : null;
+    }
+
     [Theory]
     [InlineData("""{"t":"ready","device":"d","account":"1","login":"x"}""", false)]
     [InlineData("""{"t":"ready","capabilities":["rosterSessionId"]}""", true)]
@@ -577,6 +617,7 @@ public sealed class FleetFindTests : IDisposable
         await using var relay = await TestRelay.StartAsync();
         var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "host", "host");
         Assert.Contains(FleetSessionId.RelayCapability, host.Relay.Capabilities);
+        Assert.Contains(SessionRoles.RelayCapability, host.Relay.Capabilities);
     }
 
     [Theory]
