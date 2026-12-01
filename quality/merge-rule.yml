@@ -110,6 +110,7 @@ main_green:
   reliance_record_from: "2026-11-24T18:34:48Z"   # #3944 merged: from here a main run must carry its plan-base record (item A)
   jobs:
     - product
+    - product-complete
     - ha-integration
     - light
     - app (win-x64)
