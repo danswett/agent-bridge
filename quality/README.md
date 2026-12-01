@@ -1288,8 +1288,9 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
     UI settlement uses the view model's status/tone, independently of the delivery state.
 - **Publishable test results** (`quality/stage-test-results.ps1`, used by `ci.yml`'s diagnostic
   staging on either runner pool). This repository's artifacts are public, so the script copies
-  no file or element: it writes new `results-<n>.trx` files (a retry's under
-  `retry-results/`) from an allow-list.
+  no file or element: it writes new `results-<n>.trx` files from an allow-list.
+  A `retry-*` directory component at any depth, including `project-N/retry-X/`, places
+  that attempt under `retry-results/`; the original directory names are never retained.
   - **Written:** each test's class and method without arguments, the assembly's file name,
     outcome, duration, start and end times in UTC, new test ids, the run's start and finish,
     outcome and counts, and fixed words for a watchdog kill (with its time limit) or an
