@@ -1,0 +1,67 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentBridge.Host;
+using Xunit;
+
+public sealed class HostConfigWriteFenceTests : IDisposable
+{
+    readonly string folder = Directory.CreateTempSubdirectory("ab-config-fence-").FullName;
+    string PathName => Path.Combine(folder, HostSettings.FileName);
+    public void Dispose() => Directory.Delete(folder, true);
+
+    [Theory]
+    [InlineData("cli-set"), InlineData("cli-remove"), InlineData("app")]
+    [InlineData("workspace-add"), InlineData("workspace-remove")]
+    public async Task Existing_writers_refuse_without_changing_config_when_another_writer_holds_the_file_lease(string writer)
+    {
+        var work = Directory.CreateDirectory(Path.Combine(folder, "work")).FullName;
+        var added = Directory.CreateDirectory(Path.Combine(folder, "new")).FullName;
+        var before = JsonSerializer.Serialize(new { version = 1, name = "before",
+            launch = new { workspaces = new[] { new { path = work, label = "work" } } } });
+        File.WriteAllText(PathName, before);
+        var baseline = WorkspaceApproval.List(folder).Baseline;
+        using (HostConfigFile.Lock(folder))
+        {
+            await Task.Run(() =>
+            {
+                using var error = new StringWriter();
+                switch (writer)
+                {
+                    case "cli-set":
+                        Assert.Equal(1, ConfigCommands.Run(["config", "set", "agentMessaging.laneDelivery", "true"], folder, TextWriter.Null, error));
+                        Assert.NotEqual("", error.ToString());
+                        break;
+                    case "cli-remove":
+                        Assert.Equal(1, ConfigCommands.Run(["workspace", "remove", "work"], folder, TextWriter.Null, error));
+                        Assert.NotEqual("", error.ToString());
+                        break;
+                    case "app":
+                        Assert.Throws<IOException>(() => HostConfigFile.Patch(folder, null, "after"));
+                        break;
+                    case "workspace-add":
+                        Assert.Equal(WorkspaceApproval.Unwritable, WorkspaceApproval.Add(folder, added, "new", false, _ => false).Code);
+                        break;
+                    default:
+                        Assert.Equal(WorkspaceApproval.Unwritable, WorkspaceApproval.Remove(folder, work, baseline).Code);
+                        break;
+                }
+            });
+            Assert.Equal(before, File.ReadAllText(PathName));
+        }
+    }
+
+    [Fact]
+    public void Releasing_a_lease_keeps_the_existing_person_writers_usable_and_preserves_other_choices()
+    {
+        using (HostConfigFile.Lock(folder)) { }
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agentMessaging.laneDelivery", "true"], folder, TextWriter.Null, TextWriter.Null));
+        HostConfigFile.Patch(folder, null, "fixture");
+        var work = Directory.CreateDirectory(Path.Combine(folder, "work")).FullName;
+        Assert.Equal(WorkspaceApproval.Added, WorkspaceApproval.Add(folder, work, "work", false, _ => false).Code);
+        Assert.Equal(0, ConfigCommands.Run(["workspace", "remove", "work"], folder, TextWriter.Null, TextWriter.Null));
+        var root = JsonNode.Parse(File.ReadAllText(PathName))!;
+        Assert.Equal("fixture", root["name"]!.GetValue<string>());
+        Assert.True(root["agentMessaging"]!["laneDelivery"]!.GetValue<bool>());
+        Assert.Empty(root["launch"]!["workspaces"]!.AsArray());
+    }
+}
