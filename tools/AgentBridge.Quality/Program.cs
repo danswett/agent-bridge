@@ -32,6 +32,10 @@ static class Program
               issue list --json number,title,body,labels,author); only the hunt's own and
               --owner's count. Exits 1 when a test failed every run on some OS, or a run broke
               outside any test.
+          host-shards --shard N [--of M] [--weights FILE] [--repo DIR]
+              The legacy host-class weights split (M defaults to 3): one filter line, empty
+              for M=1. Unlisted classes run in the last shard; suffix collisions stay together.
+              FILE defaults to quality/baselines/host-test-class-seconds.json in the repository.
           shard-plan --results DIR --shards N --out FILE [--whole-under SECONDS]
               Generates a shard plan (quality/test-shards.json) offline from CI's TRX files (the
               coverage-<os> artifact): per-class seconds, balanced; the last shard is the remainder.
@@ -84,6 +88,8 @@ static class Program
         // The ab-ci pool's capacity check reads fetched runner and job JSON, so it runs anywhere too.
         if (args[0] == "ab-ci-capacity")
             return AbCiCapacity.Run(options, output);
+        if (args[0] == "host-shards")
+            return HostShards.Run(options, output);
         // So does the shard plan, a file (S4, #4104).
         if (args[0] == "shard-filter")
             return ShardFilter(options, output);
@@ -149,7 +155,7 @@ static class Program
 
     static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "explain", "dry-run", "check" };
     static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "ring", "base", "head", "files", "suite", "platform", "repo", "results", "issues", "run-url", "commit", "plan", "summary", "owner",
-        "runners", "jobs", "max-queued", "max-wait", "min-online", "now", "project", "shard", "shards", "out", "whole-under", "pr", "max-seconds", "max-lines", "dll", "of" };
+        "runners", "jobs", "max-queued", "max-wait", "min-online", "now", "project", "shard", "shards", "out", "whole-under", "pr", "max-seconds", "max-lines", "dll", "of", "weights" };
 
     /// <summary>
     /// The flake hunt's reporter (quality/README.md §5): classifies every test in the hunt's TRX
