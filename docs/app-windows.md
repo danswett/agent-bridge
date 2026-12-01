@@ -639,6 +639,9 @@ controls consume that same contract; this extraction does not disable or remove 
   **Hold** (`installHold`: nothing unasked at any hour until it is turned off; the hours are kept).
   A person's own press (Restart to update, a device's Install) is never limited by any of them. A
   release ready and kept waiting says so in Settings, and when it installs.
+  The hour pickers are hidden and disabled for Any time and Hold. Loading or refreshing their hours is not an edit:
+  saved equal endpoints remain Any time (or Hold), without rewriting preferences or re-entering the setters.
+  Unreadable hours display the whole default pair; merely opening Settings does not repair or save them.
 * **Updates in the background, installed as "When an update is ready" says** (`AutoUpdater`,
   #516; owner decision on #689, 6674007815; Product, 6674016765 and 6674052423; Creative,
   6674096426): Settings has "Include pre-releases in updates" and "Download updates
