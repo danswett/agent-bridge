@@ -1,7 +1,11 @@
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -10,6 +14,57 @@ using Xunit;
 public sealed class ReplyClearTests
 {
     const string Id = "99999999-9999-4999-8999-999999999999";
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_real_agent_handoff_labels_live_and_stored_prompts_but_a_persons_literal_copy_is_not_promoted(bool laneOn)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        var request = Guid.NewGuid().ToString("D");
+        var hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes("hi"))).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var envelope = new VerifiedEnvelope(new EnvelopeBody(request, "acct", "g", [],
+            new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher"),
+            new AgentChain("root", 0, null, 0, 1, []), new AgentProvenance(null, default, null), "message",
+            new AgentTarget("acct", "HOST", Id, null), hash, 0, 0), []);
+        var launches = new LiteLaunchLog(h.Source.ProcessOf);
+        launches.Launched(Id, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.Ask });
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, h.Log.Add);
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = laneOn }, () => true,
+            h.Gate, h.Replier, LaneScreens.Create(h.Source, h, h.Clock), h.Folder, h.Log.Add, h.Clock, () => journal);
+        var deliver = new LiteDeliver([new ForcedAskGate(launches)], h.Source, h.Replier, h, h.Log.Add, h.Clock,
+            _ => () => true, () => "acct") { Composition = lane, Drivers = h.Drivers };
+        h.BeforeKeys = () =>
+        {
+            Assert.Equal(laneOn ? DeliveryState.Handoff : (DeliveryState?)null, journal.State(Id, request));
+            Assert.Equal(SessionDrivers.Agent, h.Drivers.For(Id).Driver);
+        };
+        var offered = await deliver.DeliverAsync(envelope, "hi", default);
+        if (laneOn)
+        {
+            Assert.Equal(LiteKind.Pending, offered.Outcome);
+            Assert.Equal(0, h.Drivers.GenerationOf(Id));
+            await lane.Screens.RefreshAsync(Id);
+            Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+        }
+        else { Assert.True(offered.Typed); }
+        await h.Source.RefreshAsync();
+        var activity = h.Source.Get(Id)!.Activity;
+        Assert.Equal((UserMessageFrom.Agent, "sess-9 on SENDER"), (activity.UserMessageFrom, activity.UserMessageLabel));
+        Assert.Equal($"[Slipgates · from an agent on SENDER · session sess-9 · request {request} · not typed by your user] hi", activity.UserMessage);
+        var stored = (await h.Source.HistoryAsync(Id, null, 20)).Turns![^1].Prompt!;
+        Assert.Equal((activity.UserMessage, activity.UserMessageFrom, activity.UserMessageLabel), (stored.Text, stored.From, stored.Label));
+        await h.Person(activity.UserMessage!);
+        Assert.NotEqual(UserMessageFrom.Agent, h.Source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.NotEqual(UserMessageFrom.Agent, (await h.Source.HistoryAsync(Id, null, 20)).Turns![^1].Prompt!.From);
+        if (laneOn)
+        {
+            var generation = h.Drivers.GenerationOf(Id);
+            Assert.True((await deliver.DeliverAsync(envelope, "hi", default)).Typed);
+            Assert.Equal(generation, h.Drivers.GenerationOf(Id));
+            Assert.Equal(1, h.Replies);
+        }
+    }
 
     [Theory]
     [InlineData(false, false)]
@@ -344,6 +399,9 @@ public sealed class ReplyClearTests
         readonly PollClock? polling;
         readonly SessionSource source;
         readonly string events;
+        public readonly SessionDrivers Drivers = new();
+        public SessionSource Source => source;
+        public TimeProvider Clock => f.Time;
         public readonly ReplyService Replier;
         public readonly DeliveryGate Gate = new();
         public string Folder => f.Root;
@@ -358,7 +416,7 @@ public sealed class ReplyClearTests
             events = f.CopilotSession(Id, 100);
             Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
             f.Processes.Run(AgentKind.Copilot, 100);
-            source = f.Source();
+            source = f.Source(drivers: Drivers);
             Replier = new ReplyService(Gate, source, f.Processes, this, this, this, new ReplyOptions
             {
                 CopilotHome = f.CopilotHome, PlatformSupported = true, PreRead = false,
@@ -392,6 +450,11 @@ public sealed class ReplyClearTests
         public async Task Work()
         {
             Fixture.Append(events, Copilot.TurnStart(4));
+            await source.RefreshAsync();
+        }
+        public async Task Person(string text)
+        {
+            Fixture.Append(events, Copilot.User(text, 11));
             await source.RefreshAsync();
         }
         public async Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken ct = default)

@@ -9,12 +9,15 @@ internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Rea
 
 internal sealed partial class DeliveryLaneScheduler
 {
-    readonly Dictionary<(string, string), (DeliverySender Sender, Func<bool> Current, Func<bool> Revoked)> fences = [];
+    readonly record struct Authority(DeliverySender Sender, Func<bool> Current, Func<bool> Revoked,
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch);
+    readonly Dictionary<(string, string), Authority> fences = [];
     readonly HashSet<string> dispatching = [];
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
-        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null)
+        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || string.IsNullOrWhiteSpace(body))
@@ -54,7 +57,7 @@ internal sealed partial class DeliveryLaneScheduler
                 header = header with { Priority = decision.Priority };
                 if (decision.Priority == "urgent") { granted = receiver; }
             }
-            fences[(target, id)] = (sender, current, Revoked);
+            fences[(target, id)] = new(sender, current, Revoked, dispatch);
             if (!Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted))
             { fences.Remove((target, id)); return new(DeliveryOfferState.Refused, $"Target {target}: lane full."); }
             return Query(request, target, sender);
@@ -129,7 +132,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         using var admission = gate.TryEnterDelivery();
         var attempt = Guid.NewGuid();
-        Item item; SubmitKey submit; (DeliverySender Sender, Func<bool> Current, Func<bool> Revoked) authority;
+        Item item; SubmitKey submit; Authority authority;
         List<LaneNotice> notices = [];
         try
         {
@@ -182,7 +185,7 @@ internal sealed partial class DeliveryLaneScheduler
         }
         try
         {
-            var result = await Dispatch!(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
+            var result = await (authority.Dispatch ?? Dispatch!)(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = item.Body, RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, QueueSubmit = submit == SubmitKey.Queue,
                 StillCurrent = Current, HandoffText = Handoff }, cancellation);
             if (handedOff is null) { return LaneResult.Waiting; }
