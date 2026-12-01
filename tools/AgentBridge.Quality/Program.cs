@@ -45,7 +45,7 @@ static class Program
               all, or the dotnet test --filter to use. Shard N of N is the remainder: it runs what
               no other shard lists. --check only reads the plan, and fails if it is malformed,
               ambiguous (a class in two shards) or over the filter size budget.
-        """ + "\n" + MergeRuleCommand.Usage + "\n" + ReportCommand.Usage + "\n" + AbCiCapacity.Usage + "\n" + TrivyDb.Usage;
+        """ + "\n" + MergeRuleCommand.Usage + "\n" + ReportCommand.Usage + "\n" + AbCiCapacity.Usage + "\n" + TrivyDb.Usage + "\n" + HostBuildIdentityCommand.Usage;
 
     static readonly JsonSerializerOptions Json = new() { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -74,6 +74,8 @@ static class Program
             return MergeRuleCommand.Run(args[1..], output, GhCli.Instance);
         if (args[0] == "report")
             return ReportCommand.Run(args[1..], output, GhCli.Instance);
+        if (args[0] == "host-build-identity")
+            return HostBuildIdentityCommand.Run(args[1..], output);
         var options = ParseOptions(args.Skip(1));
         if (args[0] == "trivy-db")
             return TrivyDb.Run(options, output);

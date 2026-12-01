@@ -1,0 +1,143 @@
+using System.IO.Compression;
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
+
+namespace AgentBridge.Quality.Tests;
+
+[CollectionDefinition("Host build identity", DisableParallelization = true)]
+public sealed class HostBuildIdentityCollection;
+
+[Collection("Host build identity")]
+public sealed class HostBuildIdentityCommandTests : IDisposable
+{
+    readonly string root = Path.Combine(Path.GetTempPath(), "host-identity-" + Guid.NewGuid().ToString("N"));
+    readonly string previous = Directory.GetCurrentDirectory();
+
+    public HostBuildIdentityCommandTests()
+    {
+        Directory.CreateDirectory(root);
+        Directory.SetCurrentDirectory(root);
+    }
+
+    [Theory]
+    [InlineData("AgentBridgeRelease", "true", "release")]
+    [InlineData("agentbridgerelease", "TRUE", "release")]
+    [InlineData("AgentBridgeRelease", "false", "dev")]
+    [InlineData("AgentBridgeRelease", null, "dev")]
+    [InlineData("AgentBridgeRelease", " true", "dev")]
+    [InlineData("OtherMetadata", "true", "dev")]
+    [InlineData(null, null, "dev")]
+    public void Reads_build_flavor_from_metadata_in_a_DLL_and_the_exact_package_entry(string? key, string? value, string expected)
+    {
+        var dll = Path.Combine(root, "host,fixture.dll");
+        File.WriteAllBytes(dll, Assembly(key, value));
+        var package = Path.Combine(root, "fixture.NUPKG");
+        using (var zip = ZipFile.Open(package, ZipArchiveMode.Create))
+        {
+            using var entry = zip.CreateEntry("lib/app/agent-bridge-host.dll").Open();
+            entry.Write(File.ReadAllBytes(dll));
+        }
+        foreach (var path in new[] { dll, package })
+        {
+            using var output = new StringWriter();
+            Assert.Equal(0, Program.Run(["host-build-identity", "--path", path], output));
+            Assert.Equal(expected + Environment.NewLine, output.ToString());
+        }
+    }
+
+    [Theory]
+    [InlineData("missing.dll")]
+    [InlineData("invalid.dll")]
+    [InlineData("invalid.nupkg")]
+    [InlineData("wrong-entry.nupkg")]
+    [InlineData("wrong-case.nupkg")]
+    [InlineData("invalid-entry.nupkg")]
+    [InlineData("malformed-attribute.dll")]
+    [InlineData("directory")]
+    public void Unreadable_or_malformed_inputs_report_an_error_never_a_build_flavor(string name)
+    {
+        File.WriteAllText("invalid.dll", "not a PE");
+        File.WriteAllText("invalid.nupkg", "not an archive");
+        Directory.CreateDirectory("directory");
+        File.WriteAllBytes("malformed-attribute.dll", Assembly("AgentBridgeRelease", "true", malformed: true));
+        using (var zip = ZipFile.Open("wrong-entry.nupkg", ZipArchiveMode.Create))
+            zip.CreateEntry("other/agent-bridge-host.dll");
+        using (var zip = ZipFile.Open("wrong-case.nupkg", ZipArchiveMode.Create))
+            zip.CreateEntry("lib/app/AGENT-BRIDGE-HOST.dll");
+        using (var zip = ZipFile.Open("invalid-entry.nupkg", ZipArchiveMode.Create))
+        using (var entry = new StreamWriter(zip.CreateEntry("lib/app/agent-bridge-host.dll").Open()))
+            entry.Write("not a PE");
+        using var output = new StringWriter();
+        Assert.Equal(2, Program.Run(["host-build-identity", "--path", name], output));
+        Assert.StartsWith("host-build-identity: error:", output.ToString());
+        Assert.DoesNotContain("release", output.ToString());
+        Assert.DoesNotContain("dev", output.ToString());
+    }
+
+    [Theory]
+    [InlineData()]
+    [InlineData("--path")]
+    [InlineData("--path", "")]
+    [InlineData("--path", "one", "--path", "two")]
+    [InlineData("--secret=fixture-secret")]
+    [InlineData("fixture-secret")]
+    [InlineData("--path", "--help")]
+    public void Dedicated_parser_refuses_missing_duplicate_or_unknown_arguments_without_echoing_them(params string[] args)
+    {
+        using var output = new StringWriter();
+        Assert.Equal(2, Program.Run(["host-build-identity", .. args], output));
+        Assert.Contains("host-build-identity: error:", output.ToString());
+        Assert.DoesNotContain("fixture-secret", output.ToString());
+    }
+
+    [Theory]
+    [InlineData("--help")]
+    [InlineData("-h")]
+    public void Help_and_routing_work_outside_a_repository_without_loading_a_catalog(string help)
+    {
+        using var output = new StringWriter();
+        Assert.Equal(0, Program.Run(["host-build-identity", help], output));
+        Assert.Contains("host-build-identity --path FILE", output.ToString());
+        using var global = new StringWriter();
+        Assert.Equal(0, Program.Run(["--help"], global));
+        Assert.Contains("host-build-identity --path FILE", global.ToString());
+    }
+
+    static byte[] Assembly(string? key, string? value, bool malformed = false)
+    {
+        var md = new MetadataBuilder();
+        md.AddModule(0, md.GetOrAddString("fixture.dll"), md.GetOrAddGuid(Guid.NewGuid()), default, default);
+        var assembly = md.AddAssembly(md.GetOrAddString("Fixture"), new Version(1, 0), default, default,
+            (AssemblyFlags)0, AssemblyHashAlgorithm.None);
+        var runtime = md.AddAssemblyReference(md.GetOrAddString("System.Runtime"), new Version(10, 0),
+            default, default, (AssemblyFlags)0, default);
+        var signature = new BlobBuilder();
+        new BlobEncoder(signature).MethodSignature(isInstanceMethod: true).Parameters(2,
+            r => r.Void(), p => { p.AddParameter().Type().String(); p.AddParameter().Type().String(); });
+        void Attribute(string name, string? first, string? second)
+        {
+            var type = md.AddTypeReference(runtime, md.GetOrAddString("System.Reflection"), md.GetOrAddString(name));
+            var ctor = md.AddMemberReference(type, md.GetOrAddString(".ctor"), md.GetOrAddBlob(signature));
+            var blob = new BlobBuilder();
+            blob.WriteUInt16(malformed ? (ushort)0 : (ushort)1);
+            blob.WriteSerializedString(first);
+            blob.WriteSerializedString(second);
+            blob.WriteUInt16(0);
+            md.AddCustomAttribute(assembly, ctor, md.GetOrAddBlob(blob));
+        }
+        Attribute("UnrelatedAttribute", "AgentBridgeRelease", "true");
+        if (key is not null) Attribute("AssemblyMetadataAttribute", key, value);
+        var image = new BlobBuilder();
+        new ManagedPEBuilder(new PEHeaderBuilder(imageCharacteristics: Characteristics.Dll),
+            new MetadataRootBuilder(md), new BlobBuilder()).Serialize(image);
+        return image.ToArray();
+    }
+
+    public void Dispose()
+    {
+        Directory.SetCurrentDirectory(previous);
+        Directory.Delete(root, recursive: true);
+    }
+}
