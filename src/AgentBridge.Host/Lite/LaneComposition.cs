@@ -100,22 +100,19 @@ internal sealed class LaneComposition : IDisposable
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null)
     {
-        DeliveryOfferStatus status;
-        lock (sync)
+        var resolved = Resolve();
+        if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
         {
-            var resolved = Resolve();
-            if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
-            {
-                var reason = resolved.Status == LaneStatus.Stopped ? "the lane pump is stopped" : "lane delivery is not available";
-                return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.");
-            }
-            var accepting = pumpAccepting?.Invoke() != false;
-            // A stopped pump can still answer a bound historical offer. Its state never becomes a new refusal.
-            // Pump admission is not a later typing fence: stopping must not interrupt an admitted handoff.
-            status = lane.Offer(request, target, sender, body, accepting ? () => Enabled() && current() : () => false, revoked);
-            if (!accepting && status.State == DeliveryOfferState.Refused)
-            { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted."); }
+            var reason = resolved.Status == LaneStatus.Stopped ? "the lane pump is stopped" : "lane delivery is not available";
+            return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.");
         }
+        bool accepting;
+        lock (sync) { accepting = pumpAccepting?.Invoke() != false; }
+        // A stopped pump can still answer a bound historical offer. Its state never becomes a new refusal.
+        // Pump admission is not a later typing fence: stopping must not interrupt an admitted handoff.
+        var status = lane.Offer(request, target, sender, body, accepting ? () => Enabled() && current() : () => false, revoked);
+        if (!accepting && status.State == DeliveryOfferState.Refused)
+        { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted."); }
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
         return status;
     }
