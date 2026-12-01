@@ -53,6 +53,61 @@ public sealed class ScrollGapTests
     }
 
     [Theory]
+    [InlineData(-120, false)]
+    [InlineData(-120, true)]
+    [InlineData(-15, false)]
+    [InlineData(-15, true)]
+    public void Wheeling_down_at_the_bottom_never_accepts_a_backward_layout_landing_or_oscillates(int delta, bool hovered)
+    {
+        var view = Mid();
+        view.Moved(Extent);
+        if (hovered) { view.FollowState.PointerOver(7); }
+        for (var notch = 0; notch < 4; notch++)
+        {
+            view.Scroller.Wheel(delta);
+            // WinUI reports this after measure/arrange has returned, with no extent change.
+            view.Moved(Extent - 20, final: false);
+            view.Moved(Extent - 20);
+            view.Follow();
+            view.DrainForProbe();
+            Assert.True(view.Pinned, view.PinState());
+            Assert.Equal(Extent, Assert.Single(view.Scroller.Targets));
+            view.Moved(view.Scroller.Targets[^1]);
+            view.Scroller.Targets.Clear();
+
+            view.Scroller.Wheel(delta);
+            view.Follow();
+            view.LapseWheelForProbe();
+            view.Follow();
+            Assert.Equal(Extent, view.Scroller.VerticalOffset);
+            Assert.Empty(view.Scroller.Targets);
+            Assert.Equal(0, view.Releases);
+        }
+    }
+
+    [Theory]
+    [InlineData("wheel-up")]
+    [InlineData("scrollbar")]
+    [InlineData("navigation")]
+    [InlineData("expired")]
+    public void Bottom_wheel_intent_never_overrides_subsequent_reader_navigation(string next)
+    {
+        var view = Mid();
+        view.Moved(Extent);
+        view.Scroller.Wheel(-120);
+        if (next == "wheel-up") { view.Scroller.Wheel(120); }
+        else if (next == "scrollbar") { view.Scroller.Press(new Microsoft.UI.Xaml.Controls.Primitives.ScrollBar { Parent = view.Scroller }); }
+        else if (next == "navigation") { view.Scroller.Bring(new FrameworkElement()); }
+        else { view.LapseWheelForProbe(); }
+        view.Moved(Extent - 20);
+        view.Follow();
+        view.DrainForProbe();
+        Assert.False(view.Pinned, view.PinState());
+        Assert.Empty(view.Scroller.Targets);
+        Assert.Equal(Extent - 20, view.Scroller.VerticalOffset);
+    }
+
+    [Theory]
     [InlineData(1, -15)]
     [InlineData(-1, 15)]
     public void Eight_sub_notch_events_move_the_read_block_one_notch_whatever_realises_above_it(int direction, int delta)
