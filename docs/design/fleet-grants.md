@@ -629,7 +629,7 @@ exception. Assignments and rollout need separate briefs and review; this contrac
 
 | Order | Bounded deliverable and prerequisite | Focused acceptance |
 |---|---|---|
-| G1, first briefable | Versioned grant/subject/scope/cap validator and pure intersection evaluator; no storage, pipe handler or authority enabled | Missing caps, >24h, names-only subjects, unknown fields and wider policy refuse; explicit narrower choices pass |
+| G1, first briefable | Versioned grant/subject/scope/cap validator and pure intersection evaluator; no storage, pipe handler or authority enabled | Missing caps, invalid/conflicting lifetimes, names-only subjects, unknown fields and wider policy refuse; explicit narrower choices pass. The original >24h refusal is superseded by the Nov 30 person-chosen finite/until-revoked lifetime contract above |
 | G2 | Private MAC store and audit-backed issue/revoke recovery; after G1 and persisted-launch dependency | Corrupt/foreign-key/oversize/write failures and rollback refuse; restart retains expiry/tombstones |
 | G3 | Durable reservations, rolling counters and launch/process reconciliation; after G2 | Hour/day/live boundaries, competing requests, pending crash, pid reuse, backwards time; no refund on uncertain outcome |
 | G4 | Person-only local issue/revoke CLI and receiver receipts; after G2/G3 | Agent/script/unknown ancestry denied before mutation; exact person digest and revoke acknowledgment |

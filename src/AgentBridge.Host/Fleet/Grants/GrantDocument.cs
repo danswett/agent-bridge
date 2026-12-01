@@ -24,7 +24,8 @@ public sealed record GrantScope(ImmutableArray<string> Machines, ImmutableArray<
     ImmutableArray<string> Efforts, ImmutableArray<string> Contexts, ImmutableArray<string> Permissions);
 public sealed record GrantDocument(int Version, Guid Id, string Account, GrantIssuer Issuer, GrantAudience Audience,
     ImmutableArray<GrantSubject> Subjects, ImmutableArray<string> Actions, GrantScope Scope, GrantCaps Caps,
-    DateTimeOffset NotBefore, long Generation, DateTimeOffset? ExpiresAt = null,
+    DateTimeOffset NotBefore, long Generation,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] DateTimeOffset? ExpiresAt = null,
     ImmutableArray<GrantRole> Roles = default, ImmutableArray<StopTarget> StopTargets = default, bool AllowAllLaunch = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool UntilRevoked = false);
 

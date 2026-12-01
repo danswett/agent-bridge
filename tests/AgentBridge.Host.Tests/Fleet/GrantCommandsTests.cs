@@ -217,6 +217,9 @@ public sealed class GrantCommandsTests : IDisposable
         var output = new StringWriter();
         Assert.Equal(0, Run(["grants", "issue", "document.json"], JsonSerializer.Serialize(grant, ProtocolJson.Options), output: output));
         var shown = JsonNode.Parse(output.ToString().Trim().Split('\n')[0])!;
+        using var raw = JsonDocument.Parse(output.ToString().Trim().Split('\n')[0]);
+        Assert.True(raw.RootElement.TryGetProperty("expiresAt", out var printedExpiry));
+        Assert.Equal(lifetime == "until-revoked" ? JsonValueKind.Null : JsonValueKind.String, printedExpiry.ValueKind);
         var stored = Store.TryGetUsable(grant.Id, 1).Grant!;
         Assert.Equal(lifetime == "until-revoked", stored.UntilRevoked);
         Assert.Equal(lifetime == "default" ? clock.GetUtcNow().AddHours(8) : grant.ExpiresAt, stored.ExpiresAt);
