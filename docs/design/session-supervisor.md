@@ -114,6 +114,33 @@ audited delivery boundary. It adds no CI policy, repository credentials, arming
 or merge capability to the engine. Repo-side orchestration may use that same
 interface; its CI-loop design follows the reaper slices and is not specified here.
 
+### Stale-policy evaluator (second policy slice)
+
+`Host.Core/Watch/StaleSessionPolicy` implements the scheduler-facing evaluator,
+not runtime activation. Its roster projection exposes each observed state's
+entry time, elapsed seconds, stale mark, next action and probe/notice outcome.
+The threshold is a constructor-supplied duration from one second to one day.
+Error age uses the native error timestamp; Not responding starts when observed,
+because `Attention.Since` there names the last event, not entry into that state.
+Elapsed time thereafter is monotonic. Episodes include full session and process
+identity, attention kind and timestamp. They are memory-only for one host run;
+restart starts a new unresponsive observation and may repeat an earlier notice.
+
+The common scheduler supplies fresh complete local observations, a read-only
+native probe and the authorized generic notify-session adapter. At most four
+episodes run per pass, each probe and notice bounded to ten seconds. An unchanged
+bad state is probed once, marked, then its authenticated launch owner is told a
+successor is needed. Held discovery, changed process/state and unknown ownership
+block effects; failed/unknown notices remain visible and are never replayed.
+There is no end, answer, typing, relaunch or credential adapter.
+
+**Integration remains blocked:** main has no generic authorized notify-session
+implementation or common scheduler composition for this evaluator. Nothing
+starts it, changes the relay wire schema or replaces `fleet.list`'s existing
+status `since`/`secondsInState` fields. Runtime wiring, configuration and a
+compatible roster projection must use the shared supervisor boundary; they
+must not introduce a second timer, borrowed credential or HA fallback.
+
 No automatic agent-error end bypasses an unresolved work-preservation check.
 [Recovery work][recovery-a], [its continuation][recovery-b] and
 [stuck Stop][stuck-stop] must compose with the same native identity/evidence
