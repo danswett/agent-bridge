@@ -16,7 +16,8 @@ public sealed class DeliveryQueueStoreTests : IDisposable
     public void Flushed_payload_reopens_protected_and_is_bound_to_the_same_UUID_and_offer()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var item = Item(); var store = new DeliveryQueueStore(folder);
+        var item = Item() with { At = DateTimeOffset.UnixEpoch.AddTicks(1), Process = new(42, DateTimeOffset.UnixEpoch.AddTicks(1234567)) };
+        var store = new DeliveryQueueStore(folder);
         store.Save(item); store.Save(item);
         var bytes = File.ReadAllBytes(Assert.Single(Directory.GetFiles(Path.Combine(folder, "delivery-queue"))));
         Assert.DoesNotContain(item.Body, Encoding.UTF8.GetString(bytes));

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
@@ -14,6 +15,8 @@ internal sealed class DeliveryQueueStore
 {
     const int MaxItemBytes = 128 * 1024;
     static readonly byte[] Entropy = "agent-bridge delivery queue v1"u8.ToArray();
+    internal static readonly JsonSerializerOptions PayloadJson = new(JsonSerializerDefaults.Web)
+        { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     readonly string folder;
 
     internal DeliveryQueueStore(string folder)
@@ -33,7 +36,7 @@ internal sealed class DeliveryQueueStore
             if (Read(path) != item) { throw new InvalidDataException("Queued UUID is already bound to another offer."); }
             return;
         }
-        var plain = JsonSerializer.SerializeToUtf8Bytes(item, ProtocolJson.Options);
+        var plain = JsonSerializer.SerializeToUtf8Bytes(item, PayloadJson);
         try
         {
             if (plain.Length > MaxItemBytes) { throw new InvalidDataException("Queued payload exceeds the message byte limit."); }
@@ -74,7 +77,7 @@ internal sealed class DeliveryQueueStore
         var plain = Protect(bytes, unprotect: true);
         try
         {
-            var item = JsonSerializer.Deserialize<DeliveryQueueItem>(plain, ProtocolJson.Options)
+            var item = JsonSerializer.Deserialize<DeliveryQueueItem>(plain, PayloadJson)
                 ?? throw new InvalidDataException("Invalid queued payload.");
             Validate(item);
             if (Path.GetFileName(path) != item.Request.ToString("N") + ".bin")
