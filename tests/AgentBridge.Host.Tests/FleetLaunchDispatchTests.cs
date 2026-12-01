@@ -96,6 +96,8 @@ public sealed class FleetLaunchDispatchTests : LaunchFlowFixture
         using var saved = JsonDocument.Parse(File.ReadAllText(Path.Combine(profile, AgentCredentials.FileName)));
         Assert.Equal(AgentProtocol.ScopeReadReply, Assert.Single(saved.RootElement.GetProperty("records").EnumerateArray())
             .GetProperty("credential").GetProperty("scope").GetString());
+        Assert.Equal(1, LaunchDepth.Credential(profile, result.Session!));
+        Assert.Equal(1, Assert.Single(LaunchDepth.Records(f.Root, result.Session!)));
         var rows = File.ReadAllLines(Assert.Single(Directory.GetFiles(Path.Combine(profile, "audit"), "launches-*.jsonl")));
         Assert.All(rows.Skip(1), row => Assert.Equal("fleet", JsonDocument.Parse(row).RootElement.GetProperty("grant").GetString()));
     }
@@ -177,7 +179,7 @@ public sealed class FleetLaunchDispatchTests : LaunchFlowFixture
             new AgentAuditLog(profile) { DeviceKey = key }, requests, problem,
             fleetGrants: new FleetGrantLaunch(profile, key, () => "123", device, credentials, launcher));
         var now = DateTimeOffset.UtcNow;
-        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch);
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
         var caller = credentials.Check(token, new ProcessAncestry([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
         var subject = route == "fleet.launch"
             ? new GrantSubject("123", new('b', 32), Guid.NewGuid().ToString("D"), "AQEBAQEBAQEBAQEBAQEBAQ", new(4242, now.AddMinutes(-5)))
@@ -200,7 +202,15 @@ public sealed class FleetLaunchDispatchTests : LaunchFlowFixture
 
         // The launch got past the worktree check, so what follows is the credential rule's answer.
         Assert.True(answers.Count == 1 && answers[0] is null, $"{result.Outcome}: {result.Reason}; check: {string.Join(" | ", answers)}");
-        if (agent == "claude") { Assert.NotNull(Assert.Single(starter.Specs).Environment![Launchers.TokenVariable]); return; }
+        if (agent == "claude")
+        {
+            Assert.NotNull(Assert.Single(starter.Specs).Environment![Launchers.TokenVariable]);
+            // An agent started this child, so neither its credential nor its launch record is depth 0 (agent-launch-scope.md §4).
+            var child = Assert.Single(starter.Specs).Environment![Launchers.SessionVariable]!;
+            Assert.Equal(1, LaunchDepth.Credential(profile, child));
+            Assert.Equal(1, Assert.Single(LaunchDepth.Records(f.Root, child)));
+            return;
+        }
         Assert.Empty(starter.Specs);
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Empty(Directory.GetDirectories(config.WorktreeRoot));

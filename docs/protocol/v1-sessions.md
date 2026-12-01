@@ -1489,9 +1489,9 @@ stored with the subscription and removed with it, and is not returned by `push.l
 and the other notice kinds are not filtered. An older host that does not know `notify` ignores it
 and keeps sending everything. A request with a `notify` of the wrong shape fails as a request.
 A launched agent that waits on a folder-trust answer for two minutes (`TrustWaitAfter`, documented here, not a setting) is told to the owner by the host
-itself, once per question: the `question` kind in the `needsYou` class, with host-built words (the agent's name, the machine's name, and "A launched session is
+itself, once per launch, however often the question's `id` changes (it does when its words change, and on every look while its window can't be read in full): the `question` kind in the `needsYou` class, with host-built words (the agent's name, the machine's name, and "A launched session is
 waiting for a folder-trust answer"), nothing the agent said and no folder, opening the machine's Needs you. It is not a new kind and not a planner: nothing
-sends a tap, and a question answered or gone first is forgotten without a notice. It follows the device's own `notify` filters for the `question` kind.
+sends a tap, and a question answered or gone before any device was sent it is forgotten without a notice. No other startup question is notified, and a launch that first asks in its last two minutes of being followed, or is past the [listed cap](v1-launch.md#left-waiting-at-a-question) before its notice went, gets none. It follows the device's own `notify` filters for the `question` kind.
 A device that filters a session's finished turns is still told when a question it was shown is no longer waiting: the host sends it the `resolved` notice, and drops a question not yet sent, when the turn ends.
 
 ### `push.unsubscribe`
@@ -1989,7 +1989,7 @@ is for disposable evaluation, not production service enrollment.
 | `pr` | object? | `{"state":"unknown"}`, confirmed `{"state":"none"}`, or `{"state":"known","number":...}` |
 | `finished` | object? | `{"state":"unknown"}` until known; otherwise `{"state":"known","value":true\|false}`. Idle, merged PRs and closed-unmerged PRs do not establish this evidence |
 | `agent` | `"copilot"` \| `"claude"` \| `"codex"` | Hosts send only these. A client reads anything else as `unknown` |
-| `title` | string? | The session's name if it has one (Copilot's `workspace.yaml` `name`). Otherwise the first user message, cut to 240 bytes |
+| `title` | string? | The session's name if it has one: Copilot's `workspace.yaml` `name`; for Claude, the session's set name (the last non-blank `custom-title` read: a person's rename, but a hook or a branch can write it too; the host cannot tell who wrote it. Past the skim byte limit a name in unread bytes is not found, and an older one can show), else Claude's own title (the latest `ai-title`; before any, the first `summary` record), which never replaces a set name; sidechain records name nothing. Otherwise the first user message. Cut to 240 bytes. Display text only: it is never the session's name in the fleet roster |
 | `cwd` | string? | Working directory |
 | `repository` | string? | `owner/name`, if known |
 | `branch` | string? | |

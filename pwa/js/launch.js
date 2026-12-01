@@ -170,6 +170,8 @@ export function readTrustQuestion(raw) {
     askedAt: str(q.askedAt),
     answerable: q.answerable === true,
     atMachine: str(q.atMachine),
+    // Set only once the machine stopped reading the window: when it last saw the question there.
+    ...(str(q.wasAskingAt) ? { wasAskingAt: q.wasAskingAt } : {}),
   };
 }
 

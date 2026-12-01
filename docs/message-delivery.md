@@ -150,6 +150,11 @@ the journal refused, a send is refused busy and never falls back to legacy typin
 pump. Phase 1 S6 stops it: BeginStop runs once a planned stop holds the delivery fence, or a restart commits, and never before,
 because a stop the host then refuses (a delivery outlasting 15 s) leaves it running and BeginStop cannot be undone. An admitted
 delivery is never aborted; the pump and its composition are disposed when the host run ends, the pump first.
+A known limit (#4519): if a stop's lease is released WITHOUT the host exiting (the update apply throws, or the restart handover throws),
+the host keeps running but the pump stays stopped until the host restarts, because BeginStop cannot be undone and releasing the lease does
+not restart it; items already pending, and later offers accepted as pending, are not typed. The restart does not send them either: payloads
+are memory only and the journal holds metadata only, so a never-handed-off item then reads dropped ("Restart: pending payload
+unavailable.") and no keys go.
 Phase 1 S5 keeps what to tell the sender of a message the lane dropped or could not confirm, and types into no session (owner
 decision, Nov 22 PT, relayed by Engineering Lead R9: changes A, B and C approved; an owner push is out of S5 and becomes a
 "Delivery failures" setting in the PWA notifications work). A LaneNoticeSink, built beside the pump and disposed before it at

@@ -1580,9 +1580,9 @@ public class MergeRuleTests
     // The pause before an old unreadable run is read once more costs nothing here.
     static MergeRuleTests() => MergeRuleCommand.UnreadableRetryAfter = TimeSpan.Zero;
 
-    static (string Posted, string Output) JudgeMain(string mainRuns, IReadOnlyDictionary<long, string> unreadable, IReadOnlyDictionary<long, int>? times = null, IReadOnlyDictionary<long, string>? plans = null, string? recordFrom = null, string annotations = "[]")
+    static (string Posted, string Output) JudgeMain(string mainRuns, IReadOnlyDictionary<long, string> unreadable, IReadOnlyDictionary<long, int>? times = null, IReadOnlyDictionary<long, string>? plans = null, string? recordFrom = null, string annotations = "[]", IReadOnlyDictionary<long, string>? jobsByRun = null)
     {
-        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: mainRuns, unreadableRuns: unreadable, unreadableTimes: times, planRecords: plans, annotations: annotations);
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: mainRuns, unreadableRuns: unreadable, unreadableTimes: times, planRecords: plans, annotations: annotations, jobsByRun: jobsByRun);
         var config = WriteConfig(recordFrom: recordFrom);
         try
         {
@@ -1916,12 +1916,13 @@ public class MergeRuleTests
         Assert.Contains(Sha(8)[..7], posted, StringComparison.Ordinal);
     }
 
-    // P2-2: from the cutoff on, a missing plan-base record is an error (the annotation may not have landed); an older run relied on none.
+    // P2-2, #4615: from the cutoff on, a missing plan-base record holds main (the annotation may not have landed); an older run relied on none.
     // Main's real config sets the cutoff to when #3944 (the record's emitter) merged, so a run after it is held to the record.
     [Theory]
     [InlineData(-30, " success merge-rule ")]
-    [InlineData(10, " error merge-rule ")]
-    public void A_run_after_3944_merged_with_no_record_is_an_error_but_an_older_run_relied_on_none(int minutesFromCutoff, string expected)
+    [InlineData(0, " failure merge-rule ")]
+    [InlineData(10, " failure merge-rule ")]
+    public void A_run_after_3944_merged_with_no_record_holds_main_but_an_older_run_relied_on_none(int minutesFromCutoff, string expected)
     {
         var from = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml")).MainGreen.RelianceRecordFrom;
         Assert.Equal("2026-11-24T18:34:48Z", from);
@@ -1931,6 +1932,55 @@ public class MergeRuleTests
 
         Assert.True(posted.Contains(expected, StringComparison.Ordinal), posted);
     }
+
+    // Main run 45550581236 (Nov 25) passed but had no record until its plan job was rerun. Until then: a hold that says what clears it, not an
+    // evaluation error, and no older green run stands in.
+    [Fact]
+    public void A_passed_run_with_no_record_is_a_hold_that_names_the_plan_rerun_and_the_rerun_clears_it()
+    {
+        const long Run = 45550581236;
+        const string From = "2026-11-01T00:00:00Z";
+        var runs = MainRunsAged(MainNow, (Run, "completed", "success", 1, 20), (6, "completed", "success", 1, 60));
+
+        var (held, output) = JudgeMain(runs, new Dictionary<long, string>(), plans: new Dictionary<long, string> { [6] = RelyNone }, recordFrom: From);
+        var (cleared, _) = JudgeMain(runs, new Dictionary<long, string>(), plans: new Dictionary<long, string> { [Run] = RelyNone, [6] = RelyNone }, recordFrom: From);
+
+        Assert.Contains($" failure merge-rule Main is red (CI c455505): HOLD, no plan-base record on run {Run}; rerun its plan job", held, StringComparison.Ordinal);
+        Assert.DoesNotContain("couldn't read", output, StringComparison.Ordinal);
+        Assert.Contains(" success merge-rule ", cleared, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_relied_on_parent_with_no_record_holds_main_and_names_the_run_to_rerun()
+    {
+        const long Child = 45550581236, Parent = 45550581235;
+        var runs = MainRunsAged(MainNow, (Child, "completed", "success", 1, 20), (Parent, "completed", "success", 1, 60), (6, "completed", "success", 1, 90));
+
+        var (posted, _) = JudgeMain(runs, new Dictionary<long, string>(), plans: new Dictionary<long, string> { [Child] = Relies(Parent), [6] = RelyNone }, recordFrom: "2026-11-01T00:00:00Z");
+
+        var said = $"Main is red (CI c455505): relied on parent c455505: HOLD, no plan-base record on run {Parent}; rerun its plan job";
+        Assert.Contains($" failure merge-rule {said}", posted, StringComparison.Ordinal);
+        // Whole even behind the number a shared head puts first: the end of the line is what clears the hold.
+        Assert.True($"#99999: {said}".Length <= 140, said);
+    }
+
+    // A run whose job list has no plan job can't say what it relied on: refused, whether it is main's newest or the parent a run relied on.
+    [Theory]
+    [InlineData(8)]
+    [InlineData(7)]
+    public void A_run_with_no_plan_job_is_refused_never_read_as_relying_on_nothing(long without)
+    {
+        var names = new[] { "light", "app (win-x64)", "app (win-arm64)", "product (ubuntu-latest)" };
+        var jobs = JsonSerializer.Serialize(new { total_count = names.Length, jobs = names.Select((name, id) => new { id, name, status = "completed", conclusion = "success", run_attempt = 1 }) });
+        var runs = MainRunsAged(MainNow, (8, "completed", "success", 1, 20), (7, "completed", "success", 1, 60));
+
+        var (posted, output) = JudgeMain(runs, new Dictionary<long, string>(), plans: new Dictionary<long, string> { [8] = Relies(7), [7] = RelyNone }, recordFrom: "2026-11-01T00:00:00Z",
+            jobsByRun: new Dictionary<long, string> { [without] = jobs });
+
+        Assert.Contains(" error merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains("CI job list has no plan", output, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Two_plan_base_records_on_one_run_are_an_error()
     {
@@ -2597,7 +2647,7 @@ public class MergeRuleTests
     [InlineData("matrix-renamed", "failure")]
     [InlineData("invalid-attempt", "error")]
     [InlineData("rerun", "success")]
-    [InlineData("rerun-running", "failure")]
+    [InlineData("rerun-running", "success")]
     [InlineData("missing-run", "failure")]
     [InlineData("installer-red", "success")]
     [InlineData("installer-pending", "success")]
@@ -2636,18 +2686,25 @@ public class MergeRuleTests
         foreach (var name in new[] { "app-installer (win-arm64)", "sign", "publish", "quality-gate" })
             jobs.Add(Job(50 + jobs.Count, name, scenario == "installer-pending" ? "in_progress" : "completed",
                 scenario == "installer-pending" ? null : "failure"));
+        // GitHub shows a run being re-run as in progress; behind that one is an older green run.
+        var older = new[] { "light", "app (win-x64)", "app (win-arm64)", "product (ubuntu-latest)", "plan" }.Select((name, i) => Job(60 + i, name)).ToList();
         var github = new FakeGitHub(GraphQLPullRequest(Head),
-            mainRuns: scenario == "missing-run" ? MainRuns() : MainRuns((5, scenario == "installer-pending" || scenario == "rerun" ? "in_progress" : "completed",
-                scenario == "installer-red" ? "failure" : "success", scenario == "rerun" ? 2 : 1)),
-            mainJobs: JsonSerializer.Serialize(new { total_count = jobs.Count, jobs }), mainHead: "c5".PadRight(40, '0'));
+            mainRuns: scenario == "missing-run" ? MainRuns() : scenario == "rerun-running" ? MainRuns((5, "in_progress", null, 2), (4, "completed", "success", 1))
+                : MainRuns((5, scenario == "installer-pending" || scenario == "rerun" ? "in_progress" : "completed",
+                    scenario == "installer-red" ? "failure" : "success", scenario == "rerun" ? 2 : 1)),
+            mainJobs: JsonSerializer.Serialize(new { total_count = jobs.Count, jobs }), mainHead: "c5".PadRight(40, '0'),
+            jobsByRun: new Dictionary<long, string> { [4] = JsonSerializer.Serialize(new { total_count = older.Count, jobs = older }) });
         var config = WriteConfig();
         try
         {
             var output = new StringWriter();
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain);
             Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
-            if (scenario is "running" or "plan-failed" or "rerun-running")
-                Assert.Contains("no completed product evidence", output.ToString(), StringComparison.Ordinal);
+            // A finished run that owes an unfinished or failed job holds main itself; one being re-run is passed over.
+            if (scenario is "running" or "plan-failed")
+                Assert.Contains($"named jobs not green: {(scenario == "plan-failed" ? "plan" : "app (win-arm64)")}.", output.ToString(), StringComparison.Ordinal);
+            else if (scenario == "rerun-running")
+                Assert.Contains("Main: ci.yml run 4 ", output.ToString(), StringComparison.Ordinal);
             else if (scenario is not ("missing-run" or "invalid-attempt"))
                 Assert.Contains("app-installer (win-arm64)", output.ToString(), StringComparison.Ordinal);
         }
@@ -2737,7 +2794,7 @@ public class MergeRuleTests
     [Theory]
     [InlineData("success")]
     [InlineData("failure")]
-    public void A_skipped_classification_or_failed_plan_does_not_replace_the_last_tested_main(string planConclusion)
+    public void A_skipped_classification_does_not_replace_the_last_tested_main_and_a_failed_plan_holds_it(string planConclusion)
     {
         var skipped = JsonSerializer.Serialize(new { total_count = 5, jobs =
             new[] { "light", "app (win-x64)", "app (win-arm64)", "product", "plan" }.Select((name, id) =>
@@ -2750,7 +2807,7 @@ public class MergeRuleTests
         try
         {
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
-            Assert.Contains("Main is red (CI c500000)", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Contains($"Main is red (CI {(planConclusion == "success" ? "c500000" : "c600000")})", Assert.Single(github.Posted), StringComparison.Ordinal);
         }
         finally { File.Delete(config); }
     }
@@ -2842,6 +2899,295 @@ public class MergeRuleTests
             mainJobs: JsonSerializer.Serialize(new { total_count = jobs.Length, jobs }));
         MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
         Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+    }
+
+    // A finished main run with no product evidence is passed over only when nothing it owes failed or is missing (#4104). These read the
+    // repository's real merge-rule.yml and catalog.yml, so the required and post-merge job names are the real ones.
+    static Dictionary<string, string?> ProductRun() => new[] { "plan", "product (ubuntu-latest)", "product (windows-latest)", "ha-integration",
+        "light", "app (win-x64)", "app (win-arm64)", "app-installer (win-x64)" }.ToDictionary(n => n, _ => (string?)"success");
+
+    const string NoApp = "app (${{ matrix.runtime }})";
+
+    // A docs or ordinary-test change's main push: the plan leaves product, ha-integration and the app out.
+    static Dictionary<string, string?> NoProductRun() => new()
+    {
+        ["plan"] = "success", ["product"] = "skipped", ["ha-integration"] = "skipped", ["light"] = "success", [NoApp] = "skipped",
+    };
+
+    static Dictionary<string, string?> With(Dictionary<string, string?> jobs, string name, string? conclusion)
+    {
+        // An expanded app matrix replaces the skipped placeholder.
+        if (name.StartsWith("app (win", StringComparison.Ordinal) && jobs.Remove(NoApp)) jobs["app (win-x64)"] = "success";
+        if (conclusion == "absent") jobs.Remove(name);
+        else jobs[name] = conclusion;
+        return jobs;
+    }
+
+    // Conclusion "running" is an unfinished job; "infra" a setup step that failed with a 503. Run `going` is itself still in progress.
+    // Every run's plan records that it relied on none, unless `records` says otherwise ("" for no record).
+    static (string Posted, string Output) JudgeRealMain(Dictionary<long, Dictionary<string, string?>> runs, long going = 0,
+        Dictionary<long, string>? records = null, Dictionary<long, string>? raw = null, string[]? pages = null, string? notes = null)
+    {
+        var jobs = runs.ToDictionary(run => run.Key, run => JsonSerializer.Serialize(new
+        {
+            total_count = run.Value.Count,
+            jobs = run.Value.Select((job, i) => new
+            {
+                id = job.Key == "plan" ? PlanJobBase + run.Key : run.Key * 100 + i, name = job.Key,
+                status = job.Value == "running" ? "in_progress" : "completed",
+                conclusion = job.Value == "running" ? null : job.Value == "infra" ? "failure" : job.Value, run_attempt = 1, runner_id = 1,
+                steps = job.Value == "infra" ? new[] { new { name = "Set up job", status = "completed", conclusion = "failure" } } : [],
+            }),
+        }));
+        foreach (var (id, json) in raw ?? []) jobs[id] = json;
+        var ids = runs.Keys.Concat(raw?.Keys ?? Enumerable.Empty<long>()).Concat(pages is null ? [] : [6L]).Distinct().OrderDescending().ToArray();
+        var github = new FakeGitHub(GraphQLPullRequest(Head), jobsByRun: jobs, mainJobPages: pages,
+            // A finished run concludes as GitHub would: failure or cancelled when one of its jobs did.
+            mainRuns: MainRuns([.. ids.Select(id => (id, id == going ? "in_progress" : "completed", id == going ? null
+                : runs.GetValueOrDefault(id)?.Values is not { } ended ? "success" : ended.Any(c => c is "failure" or "infra") ? "failure"
+                : ended.Contains("cancelled") ? "cancelled" : "success", 1))]),
+            planRecords: ids.Union(records?.Keys ?? Enumerable.Empty<long>()).Where(id => records?.GetValueOrDefault(id) != "")
+                .ToDictionary(id => id, id => records?.GetValueOrDefault(id) ?? RelyNone),
+            annotations: notes ?? """[{"annotation_level":"failure","message":"Response status code does not indicate success: 503."}]""");
+        var output = new StringWriter();
+        var config = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml");
+        MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain, () => MainNow, _ => null);
+        return (Assert.Single(github.Posted), output.ToString());
+    }
+
+    [Theory]
+    [InlineData("light", "success", "success", "")]
+    [InlineData("light", "skipped", "success", "")]
+    [InlineData("app (win-arm64)", "failure", "success", "")]
+    [InlineData("app-installer (win-x64)", "failure", "success", "")]
+    [InlineData("plan", "failure", "failure", "(CI c600000): named job plan ")]
+    [InlineData("plan", "cancelled", "failure", "named job plan ")]
+    [InlineData("plan", "skipped", "failure", "named job plan ")]
+    [InlineData("plan", "running", "failure", "named job plan ")]
+    [InlineData("light", "failure", "failure", "(CI c600000): named job light ")]
+    [InlineData("light", "cancelled", "failure", "named job light ")]
+    [InlineData("light", "neutral", "failure", "named job light ")]
+    [InlineData("light", null, "failure", "named job light ")]
+    [InlineData("light", "running", "failure", "named job light ")]
+    [InlineData("light", "absent", "failure", "named job light ")]
+    [InlineData("ha-integration", "failure", "failure", "named job ha-integration ")]
+    [InlineData("ha-integration", "absent", "failure", "named job ha-integration ")]
+    [InlineData("app (win-x64)", "failure", "failure", "named job app (win-x64) ")]
+    [InlineData(NoApp, "absent", "failure", "named job app (win-x64) ")]
+    [InlineData("plan", null, "error", "no conclusion")]
+    [InlineData("plan", "absent", "error", "has no plan")]
+    [InlineData("product", "absent", "error", "no product family")]
+    public void A_finished_main_run_without_product_evidence_is_passed_over_only_when_nothing_it_owes_failed_or_is_missing(
+        string job, string? conclusion, string state, string says)
+    {
+        var newest = With(NoProductRun(), job, conclusion);
+        if (job == "plan" && conclusion is "failure" or "cancelled" or "skipped") With(newest, "light", "skipped");
+
+        var (posted, output) = JudgeRealMain(new() { [6] = newest, [5] = ProductRun() });
+
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains(says, posted, StringComparison.OrdinalIgnoreCase);
+        // Passed over, never green in its own right: the older product evidence is what's judged.
+        if (state == "success") Assert.Contains("Main: ci.yml run 5 ", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_skipped_product_with_no_older_product_evidence_is_not_green()
+        => Assert.Contains("failure merge-rule No completed CI product evidence", JudgeRealMain(new() { [6] = NoProductRun() }).Posted, StringComparison.Ordinal);
+
+    [Fact]
+    public void A_normal_main_run_with_every_required_job_green_is_green()
+    {
+        var (posted, output) = JudgeRealMain(new() { [6] = ProductRun() });
+
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains("Main: ci.yml run 6 (attempt 1) on c600000; named jobs passed.", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("""{"total_count":0,"jobs":[]}""")]
+    [InlineData("""{"total_count":0,"jobs":null}""")]
+    [InlineData("""{"total_count":0}""")]
+    [InlineData(null)]
+    public void An_empty_null_absent_or_cut_short_job_list_on_a_finished_main_run_of_unknown_age_is_never_green(string? list)
+    {
+        string[]? pages = list is null ? ["""{"total_count":9,"jobs":[{"id":1,"name":"plan"}]}""", """{"total_count":9,"jobs":[]}"""] : null;
+
+        var (posted, _) = JudgeRealMain(new() { [5] = ProductRun() }, raw: list is null ? null : new() { [6] = list }, pages: pages);
+
+        Assert.Contains(" error merge-rule ", posted, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("passed", "success")]
+    [InlineData("skipped", "failure")]
+    [InlineData("still-running", "failure")]
+    [InlineData("relied-on-it", "failure")]
+    [InlineData("covers-failed-plan", "success")]
+    [InlineData("passed-after-infra", "success")]
+    [InlineData("past-a-failed-plan-with-no-record", "success")]
+    [InlineData("on-a-product-run", "failure")]
+    public void Only_a_later_finished_runs_own_success_clears_what_a_run_without_product_evidence_holds(string later, string state)
+    {
+        var runs = new Dictionary<long, Dictionary<string, string?>>
+        {
+            [7] = NoProductRun(), [6] = With(NoProductRun(), "light", "failure"), [5] = ProductRun(),
+        };
+        if (later == "skipped") With(runs[7], "light", "skipped");
+        // A newer success lifts only what a run without product evidence holds, never a product run's failure.
+        if (later == "on-a-product-run") runs[6] = With(ProductRun(), "light", "failure");
+        if (later == "covers-failed-plan") runs[6] = With(With(NoProductRun(), "plan", "failure"), "light", "skipped");
+        if (later == "passed-after-infra")
+        {
+            // Run 6 proved nothing about light, so its judgement looks further back: run 7's success settles that too.
+            (runs[6], runs[5], runs[4]) = (With(NoProductRun(), "light", "infra"), With(NoProductRun(), "light", "failure"), ProductRun());
+        }
+
+        // A newer success covers run 7's failed plan; that run, which recorded nothing, then clears nothing and stops nothing.
+        if (later == "past-a-failed-plan-with-no-record")
+            (runs[8], runs[7]) = (NoProductRun(), With(With(NoProductRun(), "plan", "failure"), "light", "skipped"));
+
+        var (posted, _) = JudgeRealMain(runs, going: later == "still-running" ? 7 : 0,
+            records: later == "relied-on-it" ? new() { [7] = Relies(6) }
+                : later == "past-a-failed-plan-with-no-record" ? new() { [7] = "" } : null);
+
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+    }
+
+    // When a plan job ran, and where: its start, end and runner.
+    static readonly (string? Start, string? End, long? Runner) FirstPlan = ("2026-11-30T02:53:52Z", "2026-11-30T02:54:20Z", 1000152880),
+        SecondPlan = ("2026-11-30T03:27:21Z", "2026-11-30T03:27:50Z", 1000152999);
+
+    // A run's job list across its attempts, one plan execution per attempt. As GitHub lists a failed-jobs-only re-run: the plan it didn't run
+    // again is a copy with a new id and attempt and the same execution. Attempt n's plan job is n * PlanJobBase + the run, so only a record
+    // keyed by the run (attempt 1) or by PlanJobBase + the run (attempt 2) is ever annotated.
+    static string Attempts(long run, Dictionary<string, string?> jobs, params (string? Start, string? End, long? Runner)[] plans) =>
+        JsonSerializer.Serialize(new
+        {
+            total_count = jobs.Count * plans.Length,
+            jobs = plans.SelectMany((plan, at) => jobs.Select((job, i) => new
+            {
+                id = job.Key == "plan" ? PlanJobBase * (at + 1) + run : run * 1000 + at * 100 + i, name = job.Key, status = "completed",
+                conclusion = job.Value, run_attempt = at + 1, started_at = plan.Start, completed_at = plan.End, runner_id = plan.Runner, steps = Array.Empty<object>(),
+            })),
+        });
+
+    // #4780: runs 45463848636 (two attempts) and 46343663334 (four, a product runner red in each) re-ran failed jobs only. Only the plan job of
+    // attempt 1 carries the plan-base note; reading the latest attempt's copy found no record and blocked every pull request.
+    [Theory]
+    [InlineData(2, "success", "success", "named jobs passed")]
+    [InlineData(4, "failure", "failure", "named jobs not green: product.")]
+    public void A_failed_jobs_only_rerun_is_judged_with_the_record_of_the_attempt_that_ran_plan(int attempts, string product, string state, string says)
+    {
+        var rerun = Attempts(6, With(ProductRun(), "product (windows-latest)", product), [.. Enumerable.Repeat(FirstPlan, attempts)]);
+
+        var (posted, output) = JudgeRealMain(new() { [5] = ProductRun() }, raw: new() { [6] = rerun });
+
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains(says, output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_rerun_newer_run_without_product_evidence_still_ends_an_older_ones_hold()
+    {
+        var (posted, _) = JudgeRealMain(new() { [6] = With(NoProductRun(), "light", "failure"), [5] = ProductRun() },
+            raw: new() { [7] = Attempts(7, NoProductRun(), FirstPlan, FirstPlan) });
+
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("no-record-on-the-attempt-that-ran", "failure", "HOLD, no plan-base record on run 6;")]
+    [InlineData("record-not-in-the-shape", "error", "unreadable plan-base record")]
+    [InlineData("notes-unreadable", "error", "Couldn't read main's CI")]
+    [InlineData("only-the-copy-listed", "failure", "HOLD, no plan-base record on run 6;")]
+    [InlineData("other-start", "failure", "HOLD, no plan-base record on run 6;")]
+    [InlineData("other-end", "failure", "HOLD, no plan-base record on run 6;")]
+    [InlineData("other-runner", "failure", "HOLD, no plan-base record on run 6;")]
+    [InlineData("no-start", "failure", "HOLD, no plan-base record on run 6;")]
+    [InlineData("empty-start", "failure", "HOLD, no plan-base record on run 6;")]
+    [InlineData("no-end", "failure", "HOLD, no plan-base record on run 6;")]
+    [InlineData("empty-end", "failure", "HOLD, no plan-base record on run 6;")]
+    [InlineData("no-runner", "failure", "HOLD, no plan-base record on run 6;")]
+    [InlineData("runner-never-assigned", "failure", "HOLD, no plan-base record on run 6;")]
+    // Plan ran again and lost its note: an earlier attempt's note, on a job whose execution can't be told, is not borrowed.
+    [InlineData("earlier-untraceable", "failure", "HOLD, no plan-base record on run 6;")]
+    public void A_rerun_whose_plan_record_cannot_be_traced_and_read_is_never_green(string broken, string state, string says)
+    {
+        (string? Start, string? End, long? Runner) ran = broken switch
+        {
+            "no-start" or "earlier-untraceable" => (null, FirstPlan.End, FirstPlan.Runner),
+            "empty-start" => ("", FirstPlan.End, FirstPlan.Runner),
+            "no-end" => (FirstPlan.Start, null, FirstPlan.Runner),
+            "empty-end" => (FirstPlan.Start, "", FirstPlan.Runner),
+            "no-runner" => (FirstPlan.Start, FirstPlan.End, null),
+            "runner-never-assigned" => (FirstPlan.Start, FirstPlan.End, 0),
+            _ => FirstPlan,
+        };
+        (string? Start, string? End, long? Runner) latest = broken switch
+        {
+            "other-start" => (SecondPlan.Start, ran.End, ran.Runner),
+            "other-end" => (ran.Start, SecondPlan.End, ran.Runner),
+            "other-runner" => (ran.Start, ran.End, SecondPlan.Runner),
+            "earlier-untraceable" => SecondPlan,
+            _ => ran,
+        };
+        var list = Attempts(6, ProductRun(), ran, latest);
+        if (broken == "only-the-copy-listed") list = list.Replace($"\"id\":{PlanJobBase + 6},\"name\":\"plan\"", "\"id\":1,\"name\":\"earlier\"", StringComparison.Ordinal);
+
+        var (posted, _) = JudgeRealMain(new() { [5] = ProductRun() }, raw: new() { [6] = list },
+            records: broken == "record-not-in-the-shape" ? new() { [6] = "base=x" } : broken is "no-record-on-the-attempt-that-ran" or "notes-unreadable" ? new() { [6] = "" } : null,
+            notes: broken == "notes-unreadable" ? "gh cut this short" : null);
+
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains(says, posted, StringComparison.Ordinal);
+    }
+
+    // The record that counts is the executing attempt's, whatever it says: a copy still relies on what plan relied on, a plan that ran again
+    // is read for itself, and a relied-on parent that was re-run is read the same way.
+    [Theory]
+    [InlineData("copy-of-a-plan-that-relied-on-a-failed-run", "failure")]
+    [InlineData("copy-of-a-plan-that-ran-again", "success")]
+    [InlineData("rerun-relied-on-parent", "success")]
+    public void A_reruns_reliance_is_what_the_attempt_that_ran_plan_recorded(string shape, string state)
+    {
+        var parent = shape == "rerun-relied-on-parent";
+        var runs = new Dictionary<long, Dictionary<string, string?>> { [5] = ProductRun(), [4] = With(ProductRun(), "light", "failure") };
+        if (parent) runs[7] = ProductRun();
+        var records = new Dictionary<long, string>();
+        if (shape == "copy-of-a-plan-that-relied-on-a-failed-run") records[6] = Relies(4);
+        if (shape == "copy-of-a-plan-that-ran-again") (records[6], records[PlanJobBase + 6]) = (Relies(4), RelyNone);
+        if (parent) records[7] = Relies(6);
+        var plans = shape == "copy-of-a-plan-that-ran-again" ? new[] { FirstPlan, SecondPlan, SecondPlan } : [FirstPlan, FirstPlan];
+
+        var (posted, _) = JudgeRealMain(runs, raw: new() { [6] = Attempts(6, ProductRun(), plans) }, records: records);
+
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+    }
+
+    // A newer passed-over run that should have a plan-base record and has none can't say it relied on nothing (#4615): it clears nothing an older
+    // run holds or still owes, and the hold names the run to rerun.
+    [Theory]
+    [InlineData("failure")]
+    [InlineData("infra")]
+    public void A_passed_over_run_that_lost_its_record_clears_nothing_and_holds_main_naming_it(string older)
+    {
+        var runs = new Dictionary<long, Dictionary<string, string?>> { [7] = NoProductRun(), [6] = With(NoProductRun(), "light", older), [5] = ProductRun() };
+
+        var (posted, _) = JudgeRealMain(runs, records: new() { [7] = "" });
+
+        Assert.Contains(" failure merge-rule Main is red (CI c600000): HOLD, no plan-base record on run 7; rerun its plan job", posted, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_run_without_product_evidence_whose_job_proved_nothing_is_held_by_that_jobs_older_failure()
+    {
+        var (posted, _) = JudgeRealMain(new()
+        {
+            [6] = With(NoProductRun(), "light", "infra"), [5] = With(NoProductRun(), "light", "failure"), [4] = ProductRun(),
+        });
+
+        Assert.Contains("named job light (run 5) ", posted, StringComparison.Ordinal);
     }
 
     [Fact]
