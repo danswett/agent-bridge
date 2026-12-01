@@ -326,6 +326,7 @@ jobs:
           }
 
   product:
+    name: ${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}
     # The product itself (src/, tests/), separate from the spikes. Windows and Linux,
     # since nothing in it may depend on Windows, and Windows on Arm, which the Arm64 package
     # runs on: the injector's console calls and the hook are tried there natively (#222).
@@ -337,8 +338,12 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.plan.outputs.product-os) }}
-    # Windows x64 on the ab-ci pool only for a push or a same-repository pull request with AB_CI_SELF_HOSTED set to 'true';
-    # a fork's pull request, an unset variable and every other leg stay hosted (quality/README.md routing guard, #3824).
+        shard: [1, 2, 3, 4]
+        exclude:
+          - { os: windows-11-arm, shard: 2 }
+          - { os: windows-11-arm, shard: 3 }
+          - { os: windows-11-arm, shard: 4 }
+    # Current hosted pool; ab-ci return is a separate hygiene-gated measurement and flag decision.
     runs-on: ${{ (matrix.os == 'windows-latest' && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","windows","x64","ab-ci"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
@@ -348,6 +353,8 @@ jobs:
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
       TEST_PROJECTS: ${{ needs.plan.outputs.test-projects }}
       WHOLE_SOLUTION: ${{ needs.plan.outputs.whole-solution }}
+      PRODUCT_OS: ${{ matrix.os }}
+      PRODUCT_SHARD: ${{ matrix.shard }}
       # Ring 0's filter on a draft's fast ring, and nothing anywhere else, whatever the plan said.
       TEST_FILTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && needs.plan.outputs.test-filter || '' }}
     steps:
@@ -430,7 +437,7 @@ jobs:
       # unless each runs in exactly one shard of quality/test-shards.json, so a test that would run in two shards fails the pull request that adds it (a near-miss name that matches only one shard passes: it runs once). Unprivileged: this job has no secrets.
       # No DOTNET_TARGET condition: the whole solution was built above, so every test assembly is here whenever this leg runs.
       - name: Verify the test shard plan
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && matrix.shard == 1
         shell: bash
         run: |
           args=()
@@ -438,7 +445,7 @@ jobs:
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll shard-verify --plan quality/test-shards.json --max-seconds 120 "${args[@]}"
         timeout-minutes: 5
       - name: Save NuGet packages to main's cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true' && matrix.shard == 1
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/nuget-packages
@@ -454,10 +461,7 @@ jobs:
         if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
         shell: pwsh
         run: |
-          . ./quality/dotnet-test-command.ps1
-          $filter = if ($env:TEST_FILTER) { " --filter `"$env:TEST_FILTER`"" } else { '' }
-          $command = Add-DotnetCrashBlame "dotnet test $env:DOTNET_TARGET -c Release --no-build --nologo --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory TestResults --logger trx$filter"
-          dotnet tool run dotnet-coverage collect --nologo -s build/coverage.settings.xml -f cobertura -o TestResults/coverage.cobertura.xml $command
+          ./quality/product-test-shards.ps1 -Target $env:DOTNET_TARGET -Shard $env:PRODUCT_SHARD -Of 4 -Filter $env:TEST_FILTER
         timeout-minutes: 20
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
@@ -465,6 +469,10 @@ jobs:
         if: env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')
         shell: pwsh
         run: |
+          if ($env:PRODUCT_OS -ne 'windows-11-arm') {
+            ./quality/product-test-shards.ps1 -Target $env:DOTNET_TARGET -Shard $env:PRODUCT_SHARD -Of 4 -Filter $env:TEST_FILTER
+            exit $LASTEXITCODE
+          }
           . ./quality/product-test-retry.ps1
           exit (Invoke-ProductTestRetry -Target $env:DOTNET_TARGET -Filter $env:TEST_FILTER)
         timeout-minutes: 20
@@ -493,7 +501,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-${{ matrix.os }}
+          name: coverage-${{ matrix.os }}-${{ matrix.shard }}
           path: |
             TestResults/coverage-report/
             TestResults/**/*.trx
@@ -503,7 +511,7 @@ jobs:
         if: (success() || failure()) && runner.environment == 'github-hosted' && steps.keep-results.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-${{ matrix.os }}
+          name: coverage-${{ matrix.os }}-${{ matrix.shard }}
           path: |
             TestResults/coverage-report/
             TestResults/**/*.trx
@@ -545,13 +553,13 @@ jobs:
         if: failure() && steps.hang-sequences.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-hang-${{ matrix.os }}
+          name: test-hang-${{ matrix.os }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/public-hang-sequences/sequence-*.xml
           if-no-files-found: ignore
           retention-days: 14
       - name: The NativeAOT injector types into a real console
         # The same integration tests again, against the worker as it ships.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'injector-aot'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'injector-aot'))
         shell: pwsh
         run: |
           $rid = if ($env:RUNNER_ARCH -eq 'ARM64') { 'win-arm64' } else { 'win-x64' }
@@ -561,17 +569,17 @@ jobs:
           dotnet test tests/AgentBridge.Host.Delivery.Tests -c Release --no-build --nologo --filter "FullyQualifiedName~InjectorIntegrationTests"
       - name: The shadow install leaves the previous one running when it fails
         # Against stand-ins for the scheduled tasks, dotnet and the host: nothing is registered.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
         shell: pwsh
         run: pwsh -NoProfile -File build/test-shadow-week.ps1
       - name: Publishing makes one pre-release per version and prunes only old pre-releases
         # Against stand-ins for gh, vpk and dotnet: nothing is uploaded or deleted.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
         shell: pwsh
         run: pwsh -NoProfile -File build/test-publish-prerelease.ps1
       - name: The NativeAOT hook replies and spools as an agent runs it
         # The hook every agent waits on, as it ships: NativeAOT, started fresh for each event.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'hook-aot'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'hook-aot'))
         shell: pwsh
         run: |
           $rid = if ($env:RUNNER_ARCH -eq 'ARM64') { 'win-arm64' } else { 'win-x64' }
@@ -583,7 +591,7 @@ jobs:
         # Run as it ships: its own unprivileged user and a read-only file system. The first product
         # image built but crashed at start, which only running it shows. container-scan scans the image
         # this builds, so it needs this step too.
-        if: runner.os == 'Linux' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'relay-container') || contains(fromJSON(env.SUITES), 'container-scan'))
+        if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'relay-container') || contains(fromJSON(env.SUITES), 'container-scan'))
         run: |
           docker build -f src/AgentBridge.Relay/Dockerfile -t agent-bridge-relay .
           docker run -d --name relay --read-only --tmpfs /tmp -p 8080:8080 -e Relay__Version=ci agent-bridge-relay
@@ -599,13 +607,13 @@ jobs:
       # from mirror.gcr.io or else ghcr.io (install-trivy's download-db.ps1); with neither, the
       # install fails and nothing is scanned. Both scans use only that database.
       - name: Install Trivy
-        if: runner.os == 'Linux' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
+        if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
         uses: ./.github/actions/install-trivy
         with:
           vulnerability-db: 'true'
       - name: The relay image has no fixable high or critical vulnerability
         id: relay-scan
-        if: runner.os == 'Linux' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
+        if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
         run: trivy image --scanners vuln --skip-db-update --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 agent-bridge-relay
       - name: The relay image's high and critical vulnerabilities, fixed or not, as SARIF
         # Also after the scan above fails: then most of all. relay-image-sarif sends it to code
@@ -620,10 +628,49 @@ jobs:
           path: ${{ runner.temp }}/relay-image.sarif
           if-no-files-found: ignore
           retention-days: 14
-      - name: Stop this job's build servers
-        # MSBuild's and the compiler's servers would otherwise outlive the job on a reused machine.
+      - name: Stop build servers and record this product leg
         if: always()
-        run: dotnet build-server shutdown
+        shell: pwsh
+        env:
+          PRODUCT_STATUS: ${{ job.status }}
+        run: |
+          dotnet build-server shutdown
+          $shutdown = $LASTEXITCODE
+          $out = New-Item -ItemType Directory "$env:RUNNER_TEMP/product-result"
+          @{ os = $env:PRODUCT_OS; shard = [int]$env:PRODUCT_SHARD; status = $(if ($shutdown) { 'failure' } else { $env:PRODUCT_STATUS })
+             sha = $env:GITHUB_SHA; run = $env:GITHUB_RUN_ID; attempt = $env:GITHUB_RUN_ATTEMPT } |
+            ConvertTo-Json | Set-Content "$out/result.json"
+          exit $shutdown
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: product-result-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/product-result/result.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+  product-complete:
+    needs: [plan, product]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PLAN_RESULT: ${{ needs.plan.result }}
+      PRODUCT_RESULT: ${{ needs.product.result }}
+      PRODUCT_SELECTED: ${{ needs.plan.outputs.product }}
+      PRODUCT_OS: ${{ needs.plan.outputs.product-os }}
+      WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.product.result != 'skipped'
+        with:
+          pattern: product-result-*
+          path: ${{ runner.temp }}/product-results
+      - shell: pwsh
+        run: ./quality/product-shard-gate.ps1 -Results "$env:RUNNER_TEMP/product-results"
   relay-image-sarif:
     # The relay image's scan to code scanning (the Security tab), from main only. A pull request's
     # results would be compared with main's last upload, so a vulnerability published since then
@@ -800,7 +847,7 @@ jobs:
         continue-on-error: ${{ matrix.runtime == 'win-arm64' }}
         shell: pwsh
         # build/app-self-test.ps1 says how the app ended when it did not end with 0 (#240).
-        run: ./build/app-self-test.ps1 -Exe ${{ matrix.out }}/publish/AgentBridge.exe -Result "$env:RUNNER_TEMP/selftest/result.json" -TimeoutSeconds 720
+        run: ./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result "$env:RUNNER_TEMP/selftest/result.json"
       - uses: ./.github/actions/arm64-foreground
         if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - name: The published app draws the demo's cards and answers one (win-arm64 retry, #2026)
@@ -810,9 +857,7 @@ jobs:
         # and SBOM are uploaded. An Arm64 leg may be red but is never unpackaged (publish-gate, app-installer need those).
         continue-on-error: true
         shell: pwsh
-        run: |
-          Write-Output "::warning title=app (win-arm64)::the self-test failed once; retrying it once (#2026)"
-          ./build/app-self-test.ps1 -Exe ${{ matrix.out }}/publish/AgentBridge.exe -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -TimeoutSeconds 720
+        run: ./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -Arm64Retry
       - name: The win-arm64 self-test passed on retry (flake notice, #2026)
         if: steps.selftest.outcome == 'failure' && steps.selftest-retry.outcome == 'success'
         shell: pwsh
@@ -850,12 +895,7 @@ jobs:
         uses: ./.github/actions/install-trivy
       - name: SBOM of the published app (CycloneDX)
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/sbom" | Out-Null
-          trivy fs --format cyclonedx --output "$env:RUNNER_TEMP/sbom/agent-bridge-windows-${{ matrix.runtime }}-$env:APP_VERSION.cdx.json" "${{ matrix.out }}/publish"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          . ./build/app-notices.ps1
-          Add-AppSbomLicences -Publish '${{ matrix.out }}/publish' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Sbom "$env:RUNNER_TEMP/sbom/agent-bridge-windows-${{ matrix.runtime }}-$env:APP_VERSION.cdx.json"
+        run: ./build/app-ci-sbom.ps1 -Publish '${{ matrix.out }}/publish' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Out "$env:RUNNER_TEMP/sbom"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom-${{ matrix.runtime }}-${{ env.APP_VERSION }}
@@ -1640,7 +1680,7 @@ jobs:
     # new gate's check only once every job it needs is done; under the same name, the draft's
     # green gate would stand for the whole head until then, and a merge could go through on it.
     name: ${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}
-    needs: [plan, product, ha-integration, app, app-installer, light]
+    needs: [plan, product, product-complete, ha-integration, app, app-installer, light]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1717,7 +1757,7 @@ jobs:
           unknown=$(echo "$NEEDS" | jq -r '
             (.plan.outputs // {}) as $plan
             | if .plan.result != "success" then "" else
-                [("whole-ring", (keys[] | select(. != "plan")))
+                [("whole-ring", (keys[] | select(. != "plan" and . != "product-complete")))
                   | select(($plan[.] // "") as $v | $v != "true" and $v != "false")]
                 | join(", ") end')
           if [ -n "$unknown" ]; then
@@ -1731,7 +1771,7 @@ jobs:
             (.plan.outputs // {}) as $plan
             | ($plan["whole-ring"] == "true") as $all
             | ($off | split(" ")) as $off
-            | [to_entries[] | select(.key == "plan" or ($all and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
+            | [to_entries[] | select(.key == "plan" or .key == "product-complete" or ($all and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
                 | select(.key | IN($off[]) | not)
                 | select(.value.result != "success") | "\(.key) (\(.value.result))"]
             | join(", ")')

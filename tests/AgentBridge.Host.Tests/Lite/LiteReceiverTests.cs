@@ -516,12 +516,16 @@ public class LiteReceiverTests
         Assert.Equal(1, gated.Calls);
     }
 
-    [Fact]
-    public async Task A_probe_of_a_lane_request_answers_its_pending_state()
+    [Theory]
+    [InlineData(LiteKind.Pending)]
+    [InlineData(LiteKind.Queued)]
+    [InlineData(LiteKind.Unconfirmed)]
+    public async Task A_probe_of_a_lane_request_answers_its_state_without_a_delivery_detail_suffix(LiteKind kind)
     {
-        using var r = new Rig(custom: new Querying());
-        Assert.Equal("pending", (await r.Send(r.Request())).Status);
-        Receipt(await r.Send(r.Probe()), "pending", Id("1"));
+        using var r = new Rig(new LiteDelivery(false, "detail") { Outcome = kind });
+        var state = kind.ToString().ToLowerInvariant();
+        Assert.Equal(state, (await r.Send(r.Request())).Status);
+        Receipt(await r.Send(r.Probe()), state, Id("1"));
     }
 
     [Fact]
@@ -578,6 +582,15 @@ public class LiteReceiverTests
         Assert.Equal("delivered", (await r.Send(r.Request(id: Id("2")))).Status);
     }
 
+    [Fact]
+    public async Task Filling_the_probe_budget_cannot_exhaust_delivery_pair_capacity()
+    {
+        using var r = new Rig();
+        for (var i = 1; i <= RateCap.MaxPerPeer; i++) { Assert.Equal("unknown", (await r.Send(r.Probe(Id(i.ToString())))).Status); }
+        Refused(await r.Send(r.Probe(Id("99"))), LiteReceiver.Rate);
+        Assert.Equal("delivered", (await r.Send(r.Request())).Status);
+    }
+
     sealed class ReceiptThrowing(Exception error) : ILiteDeliver
     {
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => throw error;
@@ -602,7 +615,7 @@ public class LiteReceiverTests
     {
         using var r = new Rig(custom: new ReceiptThrowing(new InvalidOperationException("boom")));
         Refused(await r.Send(r.Request()), LiteReceiver.DeliveryFailed);
-        Receipt(await r.Send(r.Probe()), "unconfirmed:" + LiteReceiver.DeliveryFailed, Id("1"));
+        Receipt(await r.Send(r.Probe()), "unconfirmed", Id("1"));
     }
 
     [Fact]
@@ -613,7 +626,7 @@ public class LiteReceiverTests
         var pending = r.Receiver.ReceiveAsync(r.Channel, r.Request(), cancel.Token);
         cancel.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
-        Receipt(await r.Send(r.Probe()), "unconfirmed:cancelled", Id("1"));
+        Receipt(await r.Send(r.Probe()), "unconfirmed", Id("1"));
     }
 
     [Fact]

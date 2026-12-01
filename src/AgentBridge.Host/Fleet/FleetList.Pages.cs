@@ -31,10 +31,11 @@ public sealed partial class FleetList
         {
             var snapshot = await ReadAsync(ct);
             var id = RandomNumberGenerator.GetHexString(16, lowercase: true);
+            var pages = Pack(id, snapshot.Machines, withNames, clock.GetUtcNow());
             HeldPages? taken = null;
             var first = snapshot.CompleteRead(() =>
             {
-                taken = new(id, caller.Id, clock.GetTimestamp(), snapshot, Pack(id, snapshot.Machines, withNames, clock.GetUtcNow()));
+                taken = new(id, caller.Id, clock.GetTimestamp(), snapshot, pages);
                 return Complete(caller, taken.Pages[0]);
             });
             held.AddOrUpdate(channel, taken!);

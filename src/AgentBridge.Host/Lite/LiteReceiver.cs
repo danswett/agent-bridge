@@ -40,6 +40,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     readonly TimeProvider time = time ?? TimeProvider.System;
     public ReplayStore Replays { get; } = new(time ?? TimeProvider.System);
     public RateCap Rates { get; } = new(time ?? TimeProvider.System);
+    readonly RateCap receiptRates = new(time ?? TimeProvider.System);
 
     public async Task<object?> ServeAsync(SecureChannel channel, JsonElement data, CancellationToken ct)
     {
@@ -93,8 +94,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         // A receipt lookup (#3875): what the first attempt of this id became, for the peer that made it. Never delivery, never added.
         if (probe)
         {
-            if (!Rates.Allow(channel.PeerId, "receipt>" + body.Request)) { return Refuse(Rate, body.Request); }
-            return Replays.Peek(key, body.Principal.SenderId) is { } o ? new LiteAck("receipt", o.Code is null ? o.State : o.State + ":" + o.Code, body.Request, mode.KillEpoch)
+            if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Refuse(Rate, body.Request); }
+            return Replays.Peek(key, body.Principal.SenderId) is { } o ? new LiteAck("receipt", o.State == "refused" ? o.State + ":" + o.Code : o.State, body.Request, mode.KillEpoch)
                 : new LiteAck("unknown", null, body.Request, mode.KillEpoch);
         }
         var query = deliver as ILiteReplayQuery;
@@ -110,7 +111,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { return Done(key, Refuse(Rate, body.Request)); }
         LiteDelivery result; try { result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct); }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, "unconfirmed", "cancelled"); } throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, "unconfirmed", DeliveryFailed); } throw; }
         catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, "unconfirmed", DeliveryFailed); } return Refuse(DeliveryFailed, body.Request); }
         // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
         // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
