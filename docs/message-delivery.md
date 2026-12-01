@@ -53,7 +53,8 @@ When more than one message is pending, the same safe-point submission starts wit
 an authenticated native `system` digest: pending depth, distinct sender count,
 oldest age, this batch's count and remaining depth. It contains no sender IDs or
 message bodies and does not replace or rewrite any original. Its framing has
-reserved burst space; it adds no typing turn, authority or safe-point exception.
+reserved burst space; a head that cannot share that budget goes alone without a
+digest. It adds no typing turn, authority or safe-point exception.
 Its journal reservation and delivery outcome follow the batch. A crash after only
 the digest reservation never consumes the original UUIDs; each new digest has a
 fresh UUID and historical handoffs never replay. Verified background-wait safe

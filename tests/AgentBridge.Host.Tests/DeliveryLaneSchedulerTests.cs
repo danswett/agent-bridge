@@ -192,6 +192,24 @@ public sealed class DeliveryLaneSchedulerTests
         Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(ids[2], "target", new("a")).State);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_near_limit_or_oversized_head_goes_alone_without_an_extra_digest_frame(bool oversized)
+    {
+        using var f = new Fake(dispatch: true, batch: true, digest: true);
+        var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        var body = new string('x', Limits.ReplyText - (oversized ? 0 : 200));
+        f.Scheduler.Offer(first, "target", new("a"), body, () => true);
+        f.Scheduler.Offer(second, "target", new("b"), "second", () => true);
+        await f.Next();
+        var entries = DeliveryEnvelope.Parse("target", f.LastFrame!, f.Journal.VerifyHandoff).Where(e => e.Header is not null).ToArray();
+        Assert.Single(entries.Select(e => e.Header!.Id));
+        Assert.Equal(first.ToString(), entries[0].Header!.Id); Assert.Equal(body, entries[0].Text);
+        Assert.Equal(oversized, System.Text.Encoding.UTF8.GetByteCount(f.LastFrame!) > Limits.ReplyText);
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(second, "target", new("b")).State);
+    }
+
     [Fact]
     public async Task A_failure_after_only_the_digest_reservation_does_not_consume_original_UUIDs_on_restart()
     {
