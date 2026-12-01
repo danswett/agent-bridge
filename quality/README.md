@@ -941,6 +941,10 @@ An empty ring/shard intersection is accepted only with complete zero-result TRX;
 whole process tree. The existing offline retry checks also run `quality/test-product-shards.ps1` and the completeness fixtures.
 `ci.yml` runs four hosted shards per selected Ubuntu/Windows x64 OS; the exact legacy `product (windows-11-arm)` remains unsharded and keeps only its existing
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
+PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner
+contention alongside main and app jobs. This is a per-run cap, not reserved capacity or a repository-wide limit:
+all selected shards still run, potentially in two waves. Main and critical-release dispatches retain all nine
+possible product legs in parallel (four per x64 OS plus Arm64); their cancellation and publish rules are unchanged.
 `product-complete`, required by both `quality-gate` and `main_green`, matches typed result records to every planned OS/shard and the current run/SHA.
 Missing, duplicate, cancelled or failed blocking legs fail closed. Successful records from earlier attempts of the same run/SHA support failed-only reruns.
 Each leg records its status after build-server cleanup and preserves cleanup failures; only artifact uploads may follow that final script.

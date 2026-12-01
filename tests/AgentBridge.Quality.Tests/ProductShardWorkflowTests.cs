@@ -5,6 +5,22 @@ namespace AgentBridge.Quality.Tests;
 public sealed class ProductShardWorkflowTests
 {
     [Theory]
+    [InlineData("pull_request", "4")]
+    [InlineData("push", "9")]
+    [InlineData("workflow_dispatch", "9")]
+    public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, string expected)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"];
+        var strategy = (YamlMappingNode)((YamlMappingNode)jobs["product"])["strategy"];
+        var expression = strategy["max-parallel"].ToString().Replace("${{", "", StringComparison.Ordinal).Replace("}}", "", StringComparison.Ordinal);
+        Assert.Equal(expected, MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?> { ["github.event_name"] = eventName }));
+        Assert.Equal("false", strategy["fail-fast"].ToString());
+    }
+
+    [Theory]
     [InlineData("shard: [1, 2, 3, 4]", "shard: [1, 2, 3]")]
     [InlineData("- { os: windows-11-arm, shard: 4 }", "- { os: windows-11-arm, shard: 1 }")]
     [InlineData("needs: [plan, product]", "needs: [product]")]
