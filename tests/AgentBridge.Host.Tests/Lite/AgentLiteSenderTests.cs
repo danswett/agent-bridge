@@ -64,6 +64,15 @@ public class AgentLiteSenderTests
     }
 
     [Fact]
+    public async Task Urgent_reason_travels_with_the_verified_sender_across_the_host_channel()
+    {
+        using var r = new Rig(); Receiving(r);
+        await r.Sender().SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Priority: "urgent", Reason: "stop stale work"), default);
+        Assert.Equal(("urgent", "stop stale work", Caller.Session),
+            (r.Deliver.Envelope!.Priority, r.Deliver.Envelope.PriorityReason, r.Deliver.Envelope.Body.Principal.Session));
+    }
+
+    [Fact]
     public async Task Script_credentials_arrive_as_scripts_without_leaking_credential_material()
     {
         using var r = new Rig();

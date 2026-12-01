@@ -45,7 +45,7 @@ public sealed class DeliveryDispatchPumpTests
             Lane = new(() => { SettingsReads++; return new AgentMessagingSettings { LaneDelivery = Flag }; }, () => true, Gate, this,
                 new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, true); }, Clock),
                 "unused", Logs.Add, Clock, () => { Opens++; return new(new byte[32],
-                    _ => { if (FailWrite) { throw new IOException("fake disk"); } }, _ => { }); });
+                    _ => { if (FailWrite) { throw new IOException("fake disk"); } }, _ => { }); }, () => new(new byte[32], _ => { }, _ => { }));
             Pump = new(Lane, Sessions, Logs.Add);
         }
         public bool Available => true;

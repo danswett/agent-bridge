@@ -96,7 +96,7 @@ public sealed class AgentLiteSender(
         flight.CancelAfter(ackTimeout);
         try
         {
-            var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = input.Text, killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point), sentAt = Math.Min(input.SentAt ?? issuedAt, issuedAt) }, flight.Token);
+            var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = input.Text, killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point), sentAt = Math.Min(input.SentAt ?? issuedAt, issuedAt), priority = input.Priority, reason = input.Reason }, flight.Token);
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
             return ack.Status switch

@@ -56,7 +56,9 @@ public sealed class UnverifiedEnvelope
 // SentAt: when the sender first asked to send, in Unix seconds, as the relay message carried it (never part of the
 // signed body, whose lifetime is at most two minutes). Null means "use IssuedAt". The receiver sets it only after checking it;
 // SentAtIgnored says one was given and failed the check. It orders and prints; nothing else may read it.
-public sealed record VerifiedEnvelope(EnvelopeBody Body, byte[] BodyBytes, long? SentAt = null, bool SentAtIgnored = false);
+// Priority fields are authenticated host-channel requests, not envelope-signed authority.
+public sealed record VerifiedEnvelope(EnvelopeBody Body, byte[] BodyBytes, long? SentAt = null, bool SentAtIgnored = false,
+    string Priority = "normal", string? PriorityReason = null);
 
 public static class Envelope
 {

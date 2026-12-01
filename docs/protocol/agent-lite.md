@@ -31,6 +31,20 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 
 ## The plain limits
 
+### Urgent CLI and priority authority
+
+`agent-bridge-host send --machine <device-id> --session <node-id> --text <text> --urgent --reason <text>` uses the caller's `AGENT_BRIDGE_TOKEN`; normal sends omit both urgent flags.
+The pipe's `agent.send` and authenticated host-channel request carry `priority` (`normal|urgent`) and `reason`. The receiver validates after envelope verification: channel-authenticated fields request priority, never grant it.
+The signed principal selects the capability; urgent reasons must be nonblank and at most 256 characters.
+At the receiving machine, a person runs `agent-bridge-host grants priority issue <principal> <hourly:1-3> <minutes:1-1440> [--profile <name>]` and types the displayed digest in an unredirected console; `grants priority revoke <id>` uses the same confirmation. The principal is exactly `<sender-device-id>/<sender-session-id>` (or the authenticated script principal).
+Both mutations use the grants person/desktop ancestry guard, refuse credentialed callers, and act on the running host's own priority journal, bound to its account, device and profile. No independent writer or launch grant is created.
+The journal audits issuance, revocation, requests, consumption and demotion. Limits are at most three urgent sends per rolling hour and 24 hours of capability life; existing overlapping-capability and final-dispatch checks still apply.
+Option A keeps authority/quota within one host run. Priority-only audit files/heads under `priority\<run-id>` never restore authority; restart requires fresh person issuance and resets quota. Delivery history stays in its existing journal, avoiding mixed-history priority quarantine without weakening validation.
+With lane delivery enabled for Copilot, admitted urgent uses the fenced empty-composer steer path and reaches the next tool boundary rather than turn end; it cannot answer a pending prompt.
+Missing, expired, exhausted or revoked authority demotes to normal and reports why. An urgent request for a non-lane target returns `urgent-unavailable`, never an idle-path success.
+Exit 6 means accepted pending/queued, 7 means uncertain; neither allows an automatic resend.
+This implements the urgent addition to [issue 4877](https://github.com/danswett/agent-bridge/issues/4877#issuecomment-7305076024); the grants guard prerequisite [issue 4875](https://github.com/danswett/agent-bridge/issues/4875) is not bypassed.
+
 ### Queueable relay adapter (Phase 1 wired, default off)
 
 The host-only `LiteDeliver` lane seam uses the existing slice-2b2b
@@ -52,7 +66,7 @@ Without recoverable protected shared payload storage the outcome is `pending`,
 not durable acceptance; this adapter never invents `queued` or `delivered`.
 The current `reply-session.ps1` maps this initial `pending` acknowledgement to
 **exit 6**, just as it maps `queued`: accepted, not yet delivered. Neither permits
-a resend or a Home Assistant fallback. The host waits for a positively idle
+a resend or a Home Assistant fallback. Normal priority waits for a positively idle
 session and empty input box, then makes one fenced, journaled handoff.
 Native Ctrl+Q qualification/submission remains unwired and its capabilities Unknown;
 host `pending` does not mean the CLI's own queue accepted anything.
@@ -83,7 +97,7 @@ dispatch evidence keep the item pending. Phase 1 adds no shared payload store or
 - Every host signed in to the account and present on the relay is trusted; there is no pin, and no per-device approval or
   revocation by the signed roster until the roster lands.
 - Text only, at most 4096 characters. Delivery uses the same typing routine the Home Assistant reply path
-  uses, and text goes only into an idle session (a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words). Delivered text starts with one fixed
+  uses, and text goes only into an idle session (except capability-authorized Copilot urgent; a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words). Delivered text starts with one fixed
   prefix line naming the sending machine and session on the legacy path; the lane uses its canonical delivery envelope.
 - Allow-all sessions: with explicit `remote: "own-account"`, a session receives only if this host launched it in allow-all mode and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or the owner has enabled `agentMessaging.allowAllLaunchedTargets` on this machine. The new boolean switch defaults false, invalid/non-boolean is false, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
 - Target: the full session id or the node id `agent_bridge_<16 lowercase hex>` the roster and `fleet.find` publish (#3399). A node id is used only when exactly one live session here maps to it, discovery does not hold that session's agent (a held pass may miss a second one) and any hold stays the same during the lookup (#3933, [reply-deduplication.md](../design/reply-deduplication.md)). Otherwise it is refused, never guessed: as `sessionResolutionIncomplete` when a hold was seen (the session may be live but not listed yet: retry), else as `noSuchSession`. A full session id is not affected by a hold. Gates, the allow-all list, rate and typing all use the resolved full id; the log keeps the target as sent.

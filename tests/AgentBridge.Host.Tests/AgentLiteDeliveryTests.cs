@@ -71,7 +71,7 @@ public sealed class AgentLiteDeliveryTests
             var launch = Launches.Capture(id);
             return () => FenceCurrent && launch is not null && Launches.Capture(id) == launch;
         },
-            account: lane is null && composition is null ? null : () => Account) { Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null };
+            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
         public long Revision => 0; public SessionList List(string? cursor = null) => new([], 0);
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
@@ -132,7 +132,38 @@ public sealed class AgentLiteDeliveryTests
     static LaneComposition Composition(Fixture f, bool flag = true, Func<DeliveryJournal>? open = null, Func<bool>? flagNow = null) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flagNow?.Invoke() ?? flag }, () => true,
         new DeliveryGate(), f, new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
-        "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)));
+        "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)), open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)));
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Person_issued_urgent_reaches_a_working_Copilot_but_revoke_or_exhaustion_waits_for_idle(bool revoked, bool exhausted)
+    {
+        var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+        var records = new List<byte[]>();
+        using var lane = Composition(f, open: () => new DeliveryJournal(new byte[32], records.Add, f.Log.Add));
+        var receiver = new AgentBridge.Host.Fleet.Grants.GrantAudience(new string('a', 32), "profile");
+        var cap = Assert.IsType<PriorityCapability>(lane.ChangePriority("priority.issue",
+            System.Text.Json.JsonSerializer.SerializeToElement(new { principal = "SENDER/sess-9", hourly = 1, minutes = 60 }),
+            () => "acct", receiver, () => true));
+        if (revoked) { lane.ChangePriority("priority.revoke", System.Text.Json.JsonSerializer.SerializeToElement(new { id = cap.Id }), () => "acct", receiver, () => true); }
+        var deliver = f.Build(composition: lane);
+        var urgent = Envelope("hi") with { Priority = "urgent", PriorityReason = "stop stale work" };
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(urgent, "hi", default)).Outcome);
+        await lane.Screens.RefreshAsync(Target);
+        await lane.Resolve().Scheduler!.DeliverNextAsync(Target);
+        Assert.Equal(revoked ? 0 : 1, f.Typed.Count);
+        if (!revoked) { Assert.False(f.Typed[0].RequireIdle); Assert.Contains("pri=urgent", f.Typed[0].Text); }
+        if (exhausted)
+        {
+            var next = urgent with { Body = urgent.Body with { Request = Guid.NewGuid().ToString() } };
+            Assert.Contains("quota", (await deliver.DeliverAsync(next, "hi", default)).Code);
+            await lane.Resolve().Scheduler!.DeliverNextAsync(Target);
+            Assert.Single(f.Typed);
+        }
+        Assert.Contains(records, b => Encoding.UTF8.GetString(b).Contains("\"reason\":\"issued\""));
+    }
 
     [Fact]
     public async Task With_the_lane_flag_off_a_Copilot_send_types_through_the_legacy_path()

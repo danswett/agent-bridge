@@ -47,7 +47,7 @@ internal sealed partial class DeliveryLaneScheduler
                 PriorityDecision decision;
                 try
                 {
-                    decision = journal.DecidePriority(request, target, sender, body, priority, receiver, header.At,
+                    decision = priorities.DecidePriority(request, target, sender, body, priority, receiver, header.At,
                         effective => HasRoom(target, effective));
                 }
                 finally { LatchJournalUncertainty(); }
@@ -83,7 +83,7 @@ internal sealed partial class DeliveryLaneScheduler
                 DeliveryState.Dropped => DeliveryOfferState.Dropped,
                 _ => DeliveryOfferState.Pending,
             };
-            var demoted = journal.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
+            var demoted = priorities.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
             // The demotion reason sits beside, never instead of, the delivery reason; a demoted record's own reason repeats it.
             var latest = demoted.Length > 0 && record.State == "demoted" ? null : record.Reason;
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
@@ -103,7 +103,7 @@ internal sealed partial class DeliveryLaneScheduler
     bool GrantLapsed(string session, Item item, DeliverySender sender)
     {
         if (item.Sender != DeliveryClass.Agent || item.Header.Priority != "urgent") { return false; }
-        try { return !journal.PriorityCurrent(Guid.Parse(item.Header.Id), session, sender, item.Receiver, time.GetUtcNow()); }
+        try { return !priorities.PriorityCurrent(Guid.Parse(item.Header.Id), session, sender, item.Receiver, time.GetUtcNow()); }
         catch (InvalidOperationException) { return true; }
         finally { LatchJournalUncertainty(); }
     }

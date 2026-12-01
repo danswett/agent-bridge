@@ -9,7 +9,15 @@ public sealed record PriorityCapability(Guid Id, string Principal, GrantIssuer I
     DateTimeOffset NotBefore, DateTimeOffset ExpiresAt, int Hourly = 3);
 public sealed record DeliveryPriorityRequest(
     [property: JsonPropertyName("priority")] string Priority = "normal",
-    [property: JsonPropertyName("reason")] string? Reason = null);
+    [property: JsonPropertyName("reason")] string? Reason = null)
+{
+    internal static void Validate(string? priority, string? reason)
+    {
+        if (priority is not ("normal" or "urgent") ||
+            priority == "urgent" && (string.IsNullOrWhiteSpace(reason) || reason.Length > 256))
+        { throw new ArgumentException("priority must be normal or urgent; urgent requires a reason of 1-256 characters"); }
+    }
+}
 internal sealed record PriorityDecision(bool Accepted, string Priority, string? Reason = null);
 
 public sealed partial class DeliveryJournal

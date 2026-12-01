@@ -11,7 +11,7 @@ namespace AgentBridge.Host;
 
 public static class GrantCommands
 {
-    public const string Usage = "grants issue <document.json> | grants revoke <id> <generation> | grants list [--profile <name>]";
+    public const string Usage = "grants issue <document.json> | grants revoke <id> <generation> | grants list | grants priority issue <principal> <hourly> <minutes> | grants priority revoke <id> [--profile <name>]";
 
     public static async Task<int> RunAsync(string[] args, string root, TextWriter output, TextWriter error)
     {
@@ -26,9 +26,10 @@ public static class GrantCommands
             var known = new Func<IReadOnlyList<KnownProcess>>(() => KnownAgents.Running(new SystemProcessInspector()));
             return Console.IsInputRedirected || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"))
                 || AgentAncestry.Inside(Environment.GetEnvironmentVariable(AgentAncestry.SessionVariable), ancestry, known) is not null
-                || new CallerGuard(known, null, hostImage: Environment.ProcessPath, desktopShell: CallerGuard.DesktopShell).Classify(ancestry).Kind != CallerKind.HostCli;
+                || !PersonInvocation(ancestry, known);
         }
         if (args is not ["grants", "list"] && Refused()) { return Deny(args, audit, error); }
+        if (args is ["grants", "priority", ..]) { return await SendCommands.PriorityAsync(args, folder, Refused, output, error); }
         try
         {
             // Never provision a device key just to inspect or issue a grant.
@@ -85,6 +86,9 @@ public static class GrantCommands
             or HostErrorException or TimeoutException or InvalidOperationException)
         { error.WriteLine($"refused: grant operation unavailable ({e.GetType().Name})"); return 4; }
     }
+
+    internal static bool PersonInvocation(ProcessAncestry ancestry, Func<IReadOnlyList<KnownProcess>> known) =>
+        new CallerGuard(known, null, hostImage: Environment.ProcessPath, desktopShell: CallerGuard.DesktopShell).Classify(ancestry).Kind == CallerKind.HostCli;
 
     internal static ImmutableArray<string> ApprovedWorkspaces(HostSettings settings, IReadOnlyList<LaunchWorkspace> offered) =>
         [.. offered.Where(w => w.Isolate == true && !settings.Agents.ExcludedWorkspaces.Contains(w.Label)

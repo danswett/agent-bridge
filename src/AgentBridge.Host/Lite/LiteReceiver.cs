@@ -75,6 +75,11 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
 
         VerifiedEnvelope verified; try { verified = LiteProfile.Check(envelope, signPoint, channel.Account, Encoding.UTF8.GetBytes(text), time.GetUtcNow().ToUnixTimeSeconds()); }
         catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
+        var priority = data.TryGetProperty("priority", out var pri) ? pri.ValueKind == JsonValueKind.String ? pri.GetString() : null : "normal";
+        var reason = data.TryGetProperty("reason", out var why) && why.ValueKind == JsonValueKind.String ? why.GetString() : null;
+        try { DeliveryPriorityRequest.Validate(priority, reason); }
+        catch (ArgumentException) { return Refuse(Malformed, verified.Body.Request); }
+        verified = verified with { Priority = priority!, PriorityReason = reason };
         // When the sender first asked to send (#4435): additive, optional and unsigned, so it only orders and prints, never authorizes, expires or
         // dedupes. Believed within two minutes after and a day before the envelope's own issuedAt, else ignored and said so.
         if (data.TryGetProperty("sentAt", out var sa) && sa.ValueKind != JsonValueKind.Null)

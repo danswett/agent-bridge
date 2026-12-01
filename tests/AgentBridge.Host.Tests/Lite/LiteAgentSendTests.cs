@@ -33,6 +33,29 @@ public sealed class LiteAgentSendTests : IDisposable
     const string Device = "33333333333333333333333333333333";
     const string Body = """{"machine":"33333333333333333333333333333333","session":"agent_bridge_0123456789abcdef","text":"hi"}""";
 
+    [Fact]
+    public async Task Urgent_and_its_reason_reach_the_sender_without_changing_the_authenticated_caller()
+    {
+        await Send(hello, $$"""{"machine":"{{Device}}","session":"{{Sess}}","text":"hi","priority":"urgent","reason":"stop stale work"}""");
+        var call = Assert.Single(sender.Calls);
+        var data = JsonSerializer.SerializeToElement(call.Input, ProtocolJson.Options);
+        Assert.Equal("urgent", data.GetProperty("priority").GetString());
+        Assert.Equal("stop stale work", data.GetProperty("reason").GetString());
+    }
+
+    [Theory]
+    [InlineData("\"urgent\"", "null")]
+    [InlineData("\"urgent\"", "\" \"")]
+    [InlineData("\"bogus\"", "\"reason\"")]
+    [InlineData("\"fyi\"", "\"reason\"")]
+    [InlineData("true", "\"reason\"")]
+    public async Task Invalid_priority_or_missing_urgent_reason_refuses_before_sending(string priority, string reason)
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => Send(hello,
+            $$"""{"machine":"{{Device}}","session":"{{Sess}}","text":"hi","priority":{{priority}},"reason":{{reason}}}"""));
+        Assert.Empty(sender.Calls);
+    }
+
     // #4435: a tool that retries a busy send may pass the time of its first request. It is optional and only ever ordering and display:
     // a time more than two minutes ahead, over a day old or not whole Unix seconds is ignored (the send goes as if none was given), never trusted.
     [Fact]

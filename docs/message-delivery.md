@@ -4,7 +4,8 @@ rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 686754007
 
 With the flag on, an authorized busy Copilot send is held in the **host's** memory-only queue as `pending`.
 `reply-session.ps1` returns exit 6: accepted, not yet delivered; never resend or fall back to Home Assistant.
-The host waits for a positively idle session and empty input box, then makes one fenced, journaled handoff.
+Normal priority waits for a positively idle session and empty input box, then makes one fenced, journaled handoff.
+The [urgent CLI and capability path](protocol/agent-lite.md#urgent-cli-and-priority-authority) can steer a working Copilot at its next tool boundary, with the same empty-composer and protected-prompt fences.
 This is not a native Ctrl+Q submission or durable `queued` acceptance: all native queue capabilities remain Unknown.
 A restart drops never-handed-off pending payloads; a possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
@@ -31,7 +32,7 @@ specific guard separately. Pending is still memory only, not delivered/durable.
 Relayed by Engineering R7 from the recheck plan; recorded in the [fleet decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-22). Building these slices was approved; enabling remains a separate owner act.
 - **Flag:** `agentMessaging.laneDelivery`, default off in code, read afresh and fail closed (see host-config.md), and always ANDed with `liteKill.On`. Production `LiteComposition` and `LaneComposition` consume it; the journal/scheduler are built lazily when an enabled send resolves the lane.
 - **Slices, all merged:** [S1 flag](https://github.com/danswett/agent-bridge/pull/3735), [S2a composition](https://github.com/danswett/agent-bridge/pull/3737), [S2b screens](https://github.com/danswett/agent-bridge/pull/3738), [S3 dispatch pump](https://github.com/danswett/agent-bridge/pull/3756), [S4 Lite wiring](https://github.com/danswett/agent-bridge/pull/3794), [S5 notices](https://github.com/danswett/agent-bridge/pull/3832), [S6 restart and shutdown](https://github.com/danswett/agent-bridge/pull/3812). Each slice's cap is 400 WHOLE and sensitive (two families through Quality); merged code does not establish a live flag setting.
-- **No agent urgent:** with the flag on, agent-sent urgent stays refused. A separate later slice and owner go would be needed.
+- **Agent urgent:** the [owner's urgent addition](https://github.com/danswett/agent-bridge/issues/4877#issuecomment-7305076024) supersedes the original Phase 1 exclusion: the CLI/pipe now request urgency against a person-issued capped capability; absent authority demotes to normal.
 - **No S8:** the disposable-VM acceptance slice is dropped. Once S1-S6 land through their gates, `laneDelivery` is enabled on the fleet directly. That enabling is a separate act; the default stays off in code. Load and stress tests still never run on live machines.
 - **Priority, Option A:** authority lives in memory per host run. The journal is audit and subtract only. A restart voids every capability and the person re-issues it. Slice 3a is respun to this after #3721 lands.
 - **Journal cannot open:** with the flag on, delivery refuses and fails closed. There is no legacy idle-only typing fallback for a lane target (Copilot). A Claude target is not on the lane and keeps its own busy-queue typing path behind `claudeBusyQueue` (owner option 2, see "Busy sends to Claude" below); the lane does not replace it.
@@ -141,7 +142,7 @@ then call `Offer(UUID, target, DeliverySender, body, capturedFence)` / `Query(UU
 Set `Dispatch` to ReplyService's callback on that same scheduler/gate; `DeliverNextAsync` holds
 only lifecycle admission, not ReplyService's claim/typing slot. Its host-only `HandoffText` calls
 `ReserveHandoff` in the final fenced typing path and returns the canonical flushed header/frame;
-flush failure sends zero keys. Owner urgent may steer a known working empty box; agents wait idle.
+flush failure sends zero keys. Owner or person-capable agent urgent may steer a known working empty box; normal agents wait idle.
 The host owns memory-only pending payloads; no shared-store adapter means never `Queued`.
 Node loss drops never-handed-off pending metadata; prior handoff stays `Unconfirmed`, never resubmitted.
 Known UUIDs bind sender class/id, target and canonical body; re-offers neither renew authority nor
@@ -162,7 +163,7 @@ and pump recreation never clear the latch. Journal/dispatch uncertainty (notice.
 pump exception) stops the whole pump. A second pump on one ISessionSource throws: the host owns one.
 Removing a session cancels its timers and drops its pending state.
 BeginStop cancels retries and new wakes, never an admitted injector; S6 owns its shutdown wiring.
-The laneDelivery flag stays default off; this adds no agent urgent or cross-node queued acceptance.
+The laneDelivery flag stays default off; the later urgent CLI path adds person-capped agent urgency, not cross-node queued acceptance.
 Phase 1 S4 wires LiteDeliver to the lane through LaneComposition. Only while laneDelivery is on, and only for
 Copilot targets: a Claude target, or the flag off, keeps the legacy idle-typing path unchanged (a Claude lane comes later).
 An offer goes through composition.Offer, whose Offered event wakes the pump; there is no separate Wake call. With the flag on and
@@ -197,7 +198,7 @@ Worker protocol v2 refuses older key-plan headers; an older worker refuses v2 be
   via `DeliveryGate`, by class (owner, system, agent), then arrival. Bound 10 per session: an owner item
   always enters, moving the newest agent (then system) urgent to the queueable lane, journaled and the
   sender told; an 11th owner item, or any other urgent at the bound, is refused, naming the target ID.
-- Urgent (owner/system) bypasses `RequireIdle`: session state must be positively known (working or idle)
+- Urgent (owner/system or person-capable agent) bypasses `RequireIdle`: session state must be positively known (working or idle)
   AND the input box positively known EMPTY. Unknown state, unknown box or half-typed words = wait, no keys.
   Queueable never bypasses idle. A displaced urgent is a new queueable arrival: evict the oldest fyi;
   if 50 normals leave no fyi, drop the displaced item (`dropped`, reason `overflow`), sender told by a
@@ -208,14 +209,14 @@ Worker protocol v2 refuses older key-plan headers; an older worker refuses v2 be
   becomes a submit key (none, Enter, Queue); ctrl+q is a console key record (VK `Q`, left-ctrl).
 - **Capability:** per terminal kind, default not capable. Not capable or unknown means fail closed: wait for idle, then Enter; queueable text never steers a working session (urgent does, by ruling).
   **Change:** no live probe on owner machines; a reviewable per-kind table filled by live test 4.
-- `RequireIdle` is the default except on the urgent lane; nothing from an agent is urgent until slice 3.
+- `RequireIdle` is the default except on the urgent lane; agents need the person capability below.
   The acknowledgement states distinguish `queued` and `pending` (rule 3); `reply-session.ps1` maps either to exit 6, without resend or HA fallback.
 ## Priority authority (slice 3) and hygiene (slice 4), as ruled
-- **Priority:** `-Priority urgent -Reason '<text>'`; no reason is refused, naming the target ID; over 3 per principal
+- **Priority:** product CLI `send --urgent --reason '<text>'`; no reason is refused, naming the target ID; over 3 per principal
   per hour is demoted to normal (owner: no quota). Requests, grants and demotions are journaled and shown
   on the status surface, never paged; the ack says which. **Known limit:** every HA agent shares one
   token, so the quota is per token until host-signed principals exist (follow-up to be filed).
-Slice 3a defines host-only `DeliveryPriorityRequest` wire fields `priority` (`normal|fyi|urgent`)
+Slice 3a's standalone kernel supports `normal|fyi|urgent`; live `DeliveryPriorityRequest` ingress accepts `normal|urgent`
 and `reason` (required for urgent, <=256 characters), and the standalone journal decision kernel.
 An agent cannot self-grant: trusted ingress must first authenticate a person's issue and capture
 the exact `GrantAudience` device/profile and agent principal. `IssuePriority`/`RevokePriority` are
@@ -231,7 +232,7 @@ unverifiable nonempty history is Unconfirmed/inert only when no priority record 
 except that a never-handed-off `Enqueued` or `Demoted` record replays as Dropped when no refused priority evidence links to it (a handoff or refusal link makes it Unconfirmed);
 otherwise all bindings are quarantined regardless of record position. Unrelated handoffs stay Unconfirmed and need body-MAC evidence.
 Known pre-activation limitation: genuine nonempty history in a journal with any priority record permanently quarantines on restart; whole-design review must resolve this with a body-free authenticated-history design ([#3720](https://github.com/danswett/agent-bridge/issues/3720)).
-no missing-body guess, new replay-body resolver, UI, live adapter or migration is introduced.
+No missing-body guess or replay-body resolver is introduced; production avoids this mixed-history limitation with a separate priority-only journal per host run (Option A).
 Policy facts link their previous MAC. **Journal-only rollback anchor ([#3720](https://github.com/danswett/agent-bridge/issues/3720), owner-approved option A, [approval](https://github.com/danswett/agent-bridge/issues/3720#issuecomment-7092662644)):**
 after every priority append the journal seals `{count, tail MAC}` of the authenticated chain in `delivery.head`, a DPAPI CurrentUser blob beside the journal.
 On open, the chain must contain the sealed tail at index `count-1`; a missing head over existing priority records, a damaged or mismatching head,
@@ -243,7 +244,7 @@ journal is already node-bound; the head is Windows user and machine bound, so if
 A quarantined journal never reseals the head, so appends on a refused chain cannot move the head onto it and a second restart stays refused.
 **Documented gaps:** DPAPI CurrentUser has no per-process isolation, so any process running as the same Windows user can forge or delete `delivery.head` and can equally read the DPAPI-protected journal key: the head detects a journal-only rollback, not a hostile same-user process (a deleted head over existing priority records does refuse);
 a malformed or out-of-range head quarantines rather than throwing. Cost: every priority append now adds one DPAPI protect and one fsynced file replace on top of the journal fsync; the `checked` coalescing (one per second per receiver) bounds the rate, and slice 3b owns any wider bound.
-Agent priority stays unactivated, and the crash window above (one record appended but not yet sealed) can be rolled back unnoticed.
+Production uses fresh per-run priority authority; the standalone replay kernel's crash window above (one record appended but not yet sealed) can be rolled back unnoticed.
 Every distinct authenticated grant spends quota; no unauthenticated fact refunds it. No refund writer exists in this slice.
 Max three grants per principal/receiver rolling hour spans all its capabilities, and the smallest active `Hourly` limit governs; stricter caps,
 expiry, revocation and observed clock high-water survive replay. No capability/quota decides normal,
