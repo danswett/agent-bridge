@@ -1139,6 +1139,16 @@ switch only records the existing warning. CI still owns retry conditions and wai
 scans the existing bytes and enriches the same versioned CycloneDX file with licences.
 FAST's job graph, packing, uploads and failure policy stay unchanged. Build-only FAST
 activation is A3; FULL/release/Pages migration and merge-rule wiring remain A3/B.
+
+**A3a: additive FULL graph, not complete.** `app-full.yml` is a callable-only,
+currently uncalled x64 build/pack, strict self-test and SBOM definition using the
+A2 helpers. It revalidates the successful main-push FAST run's exact SHA and
+version counter before checkout; its artifacts have separate `full-` names.
+It grants no signing or release writes. FAST, `full-gate`, release and Pages
+contracts are unchanged. Installer/signing/provenance (A3b), publication and
+attestation (A3c), and activation/FAST removal/gate migration (B) remain pending;
+the existing three-stage self-test/join activation is not implemented by A3a.
+`pwsh build/test-app-full.ps1` exercises only its guard with fake metadata.
 No CI-minutes saving is claimed by this extraction. The offline fixtures use stand-ins,
 never a real app or scanner; `CiAppJobTests` runs them in the Quality test suite.
 
