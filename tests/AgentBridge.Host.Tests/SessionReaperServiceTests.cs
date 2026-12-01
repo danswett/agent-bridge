@@ -1,0 +1,170 @@
+using System.Text.Json;
+using System.Threading.Channels;
+using AgentBridge.Host.Reaping;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+public sealed class SessionReaperServiceTests : IAsyncLifetime
+{
+    readonly string folder = Path.Combine(Path.GetTempPath(), "ab-reaper-" + Guid.NewGuid().ToString("N"));
+    readonly FakeTimeProvider clock = new(DateTimeOffset.Parse("2026-11-18T05:00:00Z"));
+    readonly List<string> log = [];
+    static SessionReaperSettings Settings => new() { MachineId = "fixture-vm", IsVm = true, OwnerLaptop = false, Live = true };
+    static SessionReaperEvidence Evidence => new(SessionReaperPolicyTests.Snapshot(SessionReaperPolicyTests.Builder()), []);
+    SessionReaperService Service(Func<CancellationToken, Task<SessionReaperEvidence>>? read = null,
+        Func<SessionReaperSettings>? config = null) =>
+        new(folder, "fixture-vm", read ?? (_ => Task.FromResult(Evidence)), config ?? (() => Settings), log.Add, clock);
+    public Task InitializeAsync() => Task.CompletedTask;
+    public Task DisposeAsync()
+    {
+        if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); }
+        return Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task Even_a_live_request_only_persists_a_dry_run_and_never_ends_a_session()
+    {
+        await using var service = Service();
+        var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Equal("dry-run", result.Mode);
+        Assert.Empty(result.Ended);
+        Assert.Equal("dry-run: eligible", Assert.Single(result.Kept).Reason);
+        var file = Assert.Single(Directory.GetFiles(Path.Combine(folder, "reaper", "receipts"), "*.json"));
+        using var json = JsonDocument.Parse(File.ReadAllText(file));
+        Assert.Equal(result.Id, json.RootElement.GetProperty("id").GetString());
+        Assert.Empty(json.RootElement.GetProperty("ended").EnumerateArray());
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(file)!, "*.tmp"));
+    }
+
+    [Theory]
+    [InlineData("intents")]
+    [InlineData("host")]
+    [InlineData("identity")]
+    public async Task Unproved_protection_or_host_evidence_never_becomes_eligible(string missing)
+    {
+        var evidence = missing == "intents" ? Evidence with { StopIntents = null } : Evidence;
+        var config = missing == "host" ? Settings with { IsVm = null }
+            : missing == "identity" ? Settings with { MachineId = "other" } : Settings;
+        await using var service = Service(_ => Task.FromResult(evidence), () => config);
+        var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.DoesNotContain(result.Kept, row => row.Reason == "dry-run: eligible" || row.Eligible);
+        Assert.Empty(result.Ended);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Unavailable_or_foreign_discovery_writes_an_explicit_sanitized_problem(bool foreign)
+    {
+        await using var service = Service(_ => foreign
+            ? Task.FromResult(Evidence with { Snapshot = Evidence.Snapshot with { Machine = "other" } })
+            : throw new IOException("private fixture detail"));
+        var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.NotNull(result.Problem);
+        Assert.DoesNotContain("private fixture detail", result.Problem);
+        Assert.Empty(result.Ended);
+        Assert.Empty(result.Kept);
+        Assert.NotEmpty(log);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stalled_config_or_snapshot_times_out_blocks_overlap_and_does_not_hold_shutdown(bool config)
+    {
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        void Stall()
+        {
+            Interlocked.Increment(ref calls);
+            entered.TrySetResult();
+            try { release.Wait(); }
+            finally { exited.TrySetResult(); }
+        }
+        await using var service = Service(_ =>
+        {
+            if (!config) { Stall(); }
+            return Task.FromResult(Evidence);
+        }, () => { if (config) { Stall(); } return Settings; });
+        var cycle = service.CycleAsync();
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Null(await service.CycleAsync());
+            clock.Advance(TimeSpan.FromMinutes(2));
+            var result = Assert.IsType<SessionReaperReceipt>(await cycle.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.NotNull(result.Problem);
+            Assert.Empty(result.Kept);
+            var blocked = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+            Assert.NotNull(blocked.Problem);
+            Assert.Equal(1, calls);
+            await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            release.Set();
+            await exited.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await cycle.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Fact]
+    public async Task Late_evidence_is_discarded_even_if_the_reader_ignores_cancellation()
+    {
+        await using var service = Service(_ =>
+        {
+            clock.Advance(TimeSpan.FromMinutes(3));
+            return Task.FromResult(Evidence);
+        });
+        var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.NotNull(result.Problem);
+        Assert.Empty(result.Kept);
+        Assert.Empty(result.Ended);
+    }
+
+    [Fact]
+    public async Task Host_lifetime_starts_once_ticks_at_fifteen_minutes_and_cancels_pending_reads()
+    {
+        using var stop = new CancellationTokenSource();
+        var receipts = Channel.CreateUnbounded<SessionReaperReceipt>();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        await using var service = new SessionReaperService(folder, "fixture-vm", async ct =>
+        {
+            if (Interlocked.Increment(ref calls) > 1)
+            {
+                entered.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            }
+            return Evidence;
+        }, () => Settings, log.Add, clock, stop.Token);
+        service.Completed += receipt => receipts.Writer.TryWrite(receipt);
+        service.Start(); service.Start();
+        await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        clock.Advance(TimeSpan.FromMinutes(14));
+        Assert.Equal(1, calls);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await stop.CancelAsync();
+        await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        var canceled = await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotNull(canceled.Problem);
+        clock.Advance(TimeSpan.FromMinutes(15));
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task Receipt_io_failure_is_not_reported_as_a_successful_cycle()
+    {
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "reaper"), "blocked");
+        await using var service = Service();
+        var completed = false;
+        service.Completed += _ => completed = true;
+        await Assert.ThrowsAnyAsync<IOException>(() => service.CycleAsync());
+        Assert.False(completed);
+        Assert.Contains(log, line => line.Contains("receipt unavailable", StringComparison.Ordinal));
+    }
+}
