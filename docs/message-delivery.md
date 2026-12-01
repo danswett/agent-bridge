@@ -1,6 +1,13 @@
 # Message delivery: envelope, lanes and journal (#2568)
-Status: slice 3a standalone priority journal core, Phase 1 S3 dispatch pump and S4 Lite wiring (default off); delivery integration/live wiring held, 2026-11-22 PT. Inputs: #2568
+Status, 2026-11-30 PT: Phase 1 S1-S6 are merged, including production Lite composition, dispatch, notices and shutdown wiring; `agentMessaging.laneDelivery` remains default off and enabling is a separate owner act. Native Copilot queue submission/qualification remains unwired. Inputs: #2568
 rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 6867540072. **Change**: a departure, with ID-first addressing approved below.
+
+With the flag on, an authorized busy Copilot send is held in the **host's** memory-only queue as `pending`.
+`reply-session.ps1` returns exit 6: accepted, not yet delivered; never resend or fall back to Home Assistant.
+The host waits for a positively idle session and empty input box, then makes one fenced, journaled handoff.
+This is not a native Ctrl+Q submission or durable `queued` acceptance: all native queue capabilities remain Unknown.
+A restart drops never-handed-off pending payloads; a possibly handed-off item stays `unconfirmed` unless verified delivered,
+with no blind key replay. The failed-stop limitation below still applies.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."
@@ -8,9 +15,9 @@ rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 686754007
 - **12:27:** the recorded decision says "The role-ID design is approved (12:27)." Person-signed assignments and per-successor approval are detailed in [#3334](https://github.com/danswett/agent-bridge/pull/3334) and [role-ids.md](design/role-ids.md).
 **Nov 21, 2026, 17:05 PT:** the owner re-approved ID-first addressing, per Chief S9 relay to Engineering R6 / brief 313; not yet recorded on main's owner-decisions.md at this edit. This is relayed provenance, not a direct owner quote. Role-ID code remains paused (Nov 19, 17:58 PT); this doc claims no built role routing.
 ## Phase 1 path: owner decisions, Nov 22, 2026, 14:13 and 14:14 PT
-Relayed by Engineering R7 from the recheck plan; not yet in owner-decisions.md. Building these slices is approved; enabling is not.
-- **Flag:** `agentMessaging.laneDelivery`, default off in code, read afresh and fail closed (see host-config.md), and always ANDed with `liteKill.On`. Slice S1 adds the setting and nothing reads it yet.
-- **Slices:** S1 flag, S2 composition behind the flag, S3 dispatch pump, S4 Lite wiring, S5 notices, S6 restart and shutdown. Each is at most 400 WHOLE and sensitive (Sol and Sonnet through Quality).
+Relayed by Engineering R7 from the recheck plan; recorded in the [fleet decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-22). Building these slices was approved; enabling remains a separate owner act.
+- **Flag:** `agentMessaging.laneDelivery`, default off in code, read afresh and fail closed (see host-config.md), and always ANDed with `liteKill.On`. Production `LiteComposition` and `LaneComposition` consume it; the journal/scheduler are built lazily when an enabled send resolves the lane.
+- **Slices, all merged:** [S1 flag](https://github.com/danswett/agent-bridge/pull/3735), [S2a composition](https://github.com/danswett/agent-bridge/pull/3737), [S2b screens](https://github.com/danswett/agent-bridge/pull/3738), [S3 dispatch pump](https://github.com/danswett/agent-bridge/pull/3756), [S4 Lite wiring](https://github.com/danswett/agent-bridge/pull/3794), [S5 notices](https://github.com/danswett/agent-bridge/pull/3832), [S6 restart and shutdown](https://github.com/danswett/agent-bridge/pull/3812). Each slice's cap is 400 WHOLE and sensitive (two families through Quality); merged code does not establish a live flag setting.
 - **No agent urgent:** with the flag on, agent-sent urgent stays refused. A separate later slice and owner go would be needed.
 - **No S8:** the disposable-VM acceptance slice is dropped. Once S1-S6 land through their gates, `laneDelivery` is enabled on the fleet directly. That enabling is a separate act; the default stays off in code. Load and stress tests still never run on live machines.
 - **Priority, Option A:** authority lives in memory per host run. The journal is audit and subtract only. A restart voids every capability and the person re-issues it. Slice 3a is respun to this after #3721 lands.
@@ -134,7 +141,7 @@ past the stale item. Missing evidence stays pending. Authenticated node-history
 queries retain the UUID's recorded full target without new routing or admission.
 State stays node-bound injector evidence; protected cross-node recoverable payloads remain held.
 The dispatcher must not hold ReplyService's shared claim/typing slot across its callback.
-Phase 1's source-only dispatch pump wakes on every Offered event, filtered on lane.HasPending, and on session/idle changes, with one
+Phase 1's production dispatch pump wakes on every Offered event, filtered on lane.HasPending, and on session/idle changes, with one
 flight and one 250 ms-to-2 s capped retry timer per pending session; drained sessions have no timer.
 It refreshes the bounded-age screen before dispatch and retains the existing shared gate and fences.
 An Unconfirmed result latches that session until host restart only; removal, re-offer, flag toggles
@@ -170,8 +177,8 @@ host-authority sender and the urgent lane and loops when the lane is full; a typ
 **Change B:** notices live in memory for the host run and are not rebuilt on replay (authority is memory-only, Option A); the journal
 drop record survives a restart.
 **Change C:** S5 adds no 120 s unconfirmed timer and no status-surface warning; a notice is raised when the handoff fails.
-No 2a/2b1 production scheduler entry or live capability probe exists. All table entries remain
-Unknown: queueable working sessions wait; positively idle/empty sessions may use Enter.
+The production scheduler is wired, but native queue qualification/submission remains unwired. All table entries remain
+Unknown: queueable working sessions wait in the host; positively idle/empty sessions may use Enter.
 Worker protocol v2 refuses older key-plan headers; an older worker refuses v2 before any keys.
 - **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one at a time
   via `DeliveryGate`, by class (owner, system, agent), then arrival. Bound 10 per session: an owner item
@@ -183,13 +190,13 @@ Worker protocol v2 refuses older key-plan headers; an older worker refuses v2 be
   if 50 normals leave no fyi, drop the displaced item (`dropped`, reason `overflow`), sender told by a
   `from=system` drop notice naming the target ID (rule 3). Never hold it outside the 10/50 bounds.
 - **Every lane** types only into an empty box; half-typed words at the machine make the item wait.
-- **Queueable lane:** everything else, FIFO per session: envelope text, then ctrl+q, so the CLI queues it
+- **Queueable lane (native-submit design, not live Phase 1):** everything else, FIFO per session: envelope text, then ctrl+q, so the CLI queues it
   as its own turn. The host hands the CLI at most 2 and never sends ctrl+c, esc esc or Up. `KeySend.Enter`
   becomes a submit key (none, Enter, Queue); ctrl+q is a console key record (VK `Q`, left-ctrl).
 - **Capability:** per terminal kind, default not capable. Not capable or unknown means fail closed: wait for idle, then Enter; queueable text never steers a working session (urgent does, by ruling).
   **Change:** no live probe on owner machines; a reviewable per-kind table filled by live test 4.
 - `RequireIdle` is the default except on the urgent lane; nothing from an agent is urgent until slice 3.
-  The HA ack gains `queued` and `pending` (rule 3); `reply-session.ps1` maps both to exit 6 (today: refused).
+  The acknowledgement states distinguish `queued` and `pending` (rule 3); `reply-session.ps1` maps either to exit 6, without resend or HA fallback.
 ## Priority authority (slice 3) and hygiene (slice 4), as ruled
 - **Priority:** `-Priority urgent -Reason '<text>'`; no reason is refused, naming the target ID; over 3 per principal
   per hour is demoted to normal (owner: no quota). Requests, grants and demotions are journaled and shown
