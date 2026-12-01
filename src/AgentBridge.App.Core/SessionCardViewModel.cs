@@ -612,7 +612,7 @@ public sealed partial class SessionCardViewModel : Observable
         Delegates.RefreshTimes(now);
     }
 
-    static readonly string[] StatusProperties = [nameof(Line), nameof(State), nameof(View), nameof(StatusText), nameof(HeaderStatusText), nameof(Glyph), nameof(StatusTone), nameof(GlyphLabel), nameof(RowStatus), nameof(RowFacts), nameof(RowLabel)];
+    static readonly string[] StatusProperties = [nameof(Line), nameof(State), nameof(View), nameof(StatusText), nameof(HeaderStatusText), nameof(Glyph), nameof(StatusTone), nameof(GlyphLabel), nameof(RowStatus), nameof(RowFacts), nameof(RowLabel), nameof(BacklogBadge), nameof(HasBacklogBadge)];
 
     void RaiseStatus()
     {

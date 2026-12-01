@@ -43,6 +43,46 @@ public sealed class CardTests : IAsyncLifetime
 
     QuestionViewModel Question(Question q, IReadOnlyList<string>? caps = null) => new(q, "s1", AgentKind.Copilot, caps ?? connection.Capabilities, deliveries, "Test PC");
 
+    [Fact]
+    public void Backlog_changes_show_aggregate_details_and_a_badge_without_changing_the_agent_status()
+    {
+        var original = Make.Session(status: SessionStatus.Working);
+        var card = new SessionCardViewModel(original, Context());
+        try
+        {
+            var status = card.StatusText; var glyph = card.Glyph;
+            card.Update(original with { Backlog = new(5, 660, 2, "backingUp") });
+            Assert.Equal("Queue backing up", card.BacklogBadge);
+            Assert.Contains(card.BacklogBadge, card.RowLabel);
+            Assert.Equal((status, glyph), (card.StatusText, card.Glyph));
+            Assert.Equal(["5 messages queued", "11m", "2 senders", "Backing up"],
+                card.Details.Where(d => d.Label.StartsWith("Queue")).Select(d => d.Value));
+            card.Update(original with { Backlog = new(15, 1800, 3, "overloaded") });
+            Assert.Equal("Queue overloaded", card.BacklogBadge);
+            card.Update(original with { Backlog = DeliveryBacklog.Empty });
+            Assert.False(card.HasBacklogBadge);
+            Assert.Contains(card.Details, d => d.Label == "Queue" && d.Value == "0 messages queued");
+            card.Update(original);
+            Assert.DoesNotContain(card.Details, d => d.Label.StartsWith("Queue"));
+        }
+        finally { card.Detach(); }
+    }
+
+    [Theory]
+    [InlineData(-1, 0, 0, "normal")]
+    [InlineData(1, -1, 1, "overloaded")]
+    [InlineData(1, double.NaN, 1, "overloaded")]
+    [InlineData(1, 0, 0, "normal")]
+    [InlineData(1, 0, 2, "normal")]
+    [InlineData(0, 0, 0, "overloaded")]
+    [InlineData(1, 0, 1, "future")]
+    public void Malformed_or_unknown_backlog_is_not_drawn_as_a_healthy_or_pressured_queue(int depth, double age, int senders, string pressure)
+    {
+        var card = new SessionCardViewModel(Make.Session() with { Backlog = new(depth, age, senders, pressure) }, Context());
+        try { Assert.False(card.HasBacklogBadge); Assert.DoesNotContain(card.Details, d => d.Label.StartsWith("Queue")); }
+        finally { card.Detach(); }
+    }
+
     [Theory]
     [InlineData(false, false, false, false, false)]
     [InlineData(false, true, false, false, true)]

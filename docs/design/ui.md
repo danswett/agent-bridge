@@ -673,6 +673,11 @@ that a control can be used while it moves.
 
 ### 6.1 Session list
 
+Pending lane pressure adds one quiet, neutral outlined badge beside a session title:
+"Queue backing up" or "Queue overloaded" (#4877). It is included in the row's
+accessible name, never replaces agent status, questions or unread indicators, and
+does not enter Needs you/tray counts. Hide it while away; normal/unknown has no badge.
+
 The PWA's H3 header (#1892) keeps title, Sort and New on one row. Sort is a fixed 44 × 44 px
 icon button named "Sort sessions"; its tooltip names the current order and the menu
 ticks that choice. New is a 44 px hollow Bridge plus with a 1.5 px border and transparent
@@ -1197,6 +1202,14 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   | 18 | Compactions | "compacted once" / "compacted 3 times", as in the session header | When more than 0 |
   | 19 | Process | "pid 4312", mono | When sent |
   | 20 | ID | The full session id, mono, then a Copy button | Always |
+
+  After Background and before Turns, optional host-owned backlog adds Queue
+  ("5 messages queued"), Queue oldest ("11m"), Queue senders ("2 senders") and
+  Queue pressure ("Normal", "Backing up" or "Overloaded"). Both clients take
+  pressure from the host, never infer thresholds. Zero is explicit; absent,
+  malformed or unknown pressure omits all four. Away retains last-known Details.
+  Published age is minute-granular and does not tick locally or move Updated:
+  observing a queue is not agent progress.
 
   The ID row's Copy button (#1279) is named "Copy session ID", a tap-sized square that keeps its
   size at every width and is reached by keyboard with the usual focus ring. Pressing it puts

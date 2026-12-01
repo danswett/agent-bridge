@@ -66,7 +66,12 @@ age rounds down to minutes, pressure uses exact age), without
 moving agent-progress timestamps or entering delivery/stop evidence. Empty clears
 the count; absent is unknown. Observation failures are isolated per session, marked
 unknown where the source accepts clearing, logged and retried separately, never
-stopping delivery or waking dispatch/resetting its backoff. Details/badge and episode alarms remain owed.
+stopping delivery or waking dispatch/resetting its backoff. Windows/PWA Details show
+Queue, Queue oldest, Queue senders and Queue pressure; a quiet row badge says Queue
+backing up or Queue overloaded without replacing agent status or question/unread
+indicators. Offline rows hide the live badge and retain last-known Details. Older
+hosts omit the rows, zero explicitly shows an empty queue, and malformed/unknown pressure is not guessed.
+Episode alarms remain owed.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."

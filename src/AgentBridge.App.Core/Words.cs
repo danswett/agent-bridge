@@ -21,6 +21,7 @@ public static class Words
     }
 
     public static string Duration(DateTimeOffset since, DateTimeOffset now) => Span(Math.Max(0, (long)Math.Floor((now - since).TotalSeconds)));
+    public static string Duration(long seconds) => Span(Math.Max(0, seconds));
 
     static string Span(long s)
     {

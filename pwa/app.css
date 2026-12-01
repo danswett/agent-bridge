@@ -1016,6 +1016,7 @@ html[data-touch-only-keys]:not([data-keyboard-seen]) .row-menu-key { display: no
 .row-line1 { display: flex; align-items: center; min-width: 0; }
 .row-title { min-width: 0; font-size: var(--type-row); line-height: var(--type-row-line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session.unread .row-title { font-weight: 600; }
+.backlog-badge { flex: 0 0 auto; margin-left: var(--ab-space-2); padding: 0 4px; border: 1px solid var(--ab-stroke2); border-radius: 4px; color: var(--ab-text2); font-size: var(--type-meta); white-space: nowrap; }
 /* Line 2: one line, cut short at its end; a separator never starts it. */
 .row-facts {
   min-width: 0; color: var(--ab-text2); font-size: var(--type-meta); line-height: var(--type-meta-line);

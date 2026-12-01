@@ -297,16 +297,28 @@ function readSessionEvidence(raw, field, read) {
   return { state, ...(value === null ? {} : { [field]: value }) };
 }
 
+function readBacklog(raw) {
+  const b = obj(raw);
+  if (!b || !Number.isInteger(b.depth) || b.depth < 0 || b.depth > 2147483647
+    || !Number.isInteger(b.distinctSenders) || b.distinctSenders < 0 || b.distinctSenders > b.depth
+    || !Number.isFinite(b.oldestAgeSeconds) || b.oldestAgeSeconds < 0 || b.oldestAgeSeconds >= 2 ** 63
+    || !['normal', 'backingUp', 'overloaded'].includes(b.pressure)
+    || (b.depth > 0 ? b.distinctSenders === 0 : b.distinctSenders !== 0 || b.oldestAgeSeconds !== 0 || b.pressure !== 'normal')) { return null; }
+  return { depth: b.depth, oldestAgeSeconds: b.oldestAgeSeconds, distinctSenders: b.distinctSenders, pressure: b.pressure };
+}
+
 // A Session as the views use it, or null if it has no id to file it under.
 export function readSession(raw) {
   const s = obj(raw);
   if (!s || !str(s.id) || (s.machine != null && typeof s.machine !== 'string')) { return null; }
+  const backlog = readBacklog(s.backlog);
   return {
     id: s.id,
     ...(s.machine == null ? {} : { machine: s.machine }),
     ...(s.owner == null ? {} : { owner: readSessionEvidence(s.owner, 'principal', str) }),
     ...(s.pr == null ? {} : { pr: readSessionEvidence(s.pr, 'number', num) }),
     ...(s.finished == null ? {} : { finished: readSessionEvidence(s.finished, 'value', (v) => typeof v === 'boolean' ? v : null) }),
+    ...(backlog ? { backlog } : {}),
     agent: readAgent(s.agent),
     title: str(s.title),
     cwd: str(s.cwd),

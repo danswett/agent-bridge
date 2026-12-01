@@ -30,7 +30,7 @@ import { ago, localTime } from './time.js';
 import { copyText, renderMarkdown } from '../markdown.js';
 import { copyFeedback } from './copy-feedback.js';
 import { ATTENTION_RULES, rowAt, sessionStatus, statusLabel } from '../status.js';
-import { awayWords, compactionText, detailRows } from '../details-rows.js';
+import { awayWords, backlogBadge, compactionText, detailRows } from '../details-rows.js';
 import { QuestionPanel, describeAnswer, describeClosed, renderQuestion, renderResolved } from './question-view.js';
 import { ReceiptClock, ReceiptTiming, LINGER_READ_MS, drawReceipt, drawn, receiptLive } from './receipt.js';
 import { answerability } from '../answers.js';
@@ -568,7 +568,8 @@ export class SessionCard {
     e.rowGlyph = glyph('idle', { size: 16 });
     e.rowGlyph.id = this.ids.glyph;
     e.rowTitle = h('span', { class: 'row-title' });
-    e.rowLine1 = h('span', { class: 'row-line1' }, e.rowTitle);
+    e.backlogBadge = h('span', { class: 'backlog-badge', hidden: true });
+    e.rowLine1 = h('span', { class: 'row-line1' }, e.rowTitle, e.backlogBadge);
     e.rowFacts = h('span', { class: 'row-facts' });
     e.rowAge = h('time', { class: 'row-age' });
     // Named by #nameRow (ui.md §9.1 A1). The spaces between its lines draw nothing in the grid,
@@ -896,6 +897,8 @@ export class SessionCard {
 
     // The row.
     e.rowTitle.textContent = title;
+    e.backlogBadge.textContent = backlogBadge(s.backlog, !!stale);
+    e.backlogBadge.hidden = !e.backlogBadge.textContent;
     setGlyph(e.rowGlyph, rw.glyph, { size: 16, driven: rw.driven, label: statusLabel(rw, { title: s.title, machine: this.machineName }) });
     // Rule 7 on a row: "Driven by an agent" in agent colour, in place of the status words; not over
     // rules 10-12 (#800), which say what is wrong. The glyph keeps the driven badge either way.
@@ -920,6 +923,7 @@ export class SessionCard {
         drivenDrawn ? rw.spoken : rw.facts.slice(1).map(aloud).join(' \u00b7 '),
         rw.driven && !drivenDrawn ? 'driven by an agent' : null,
         this.labelled ? null : this.machineName,
+        backlogBadge(s.backlog, !!stale),
       ],
     };
 

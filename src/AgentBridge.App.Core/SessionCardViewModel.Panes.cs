@@ -36,6 +36,14 @@ public sealed partial class SessionCardViewModel
     // Nor over rules 10-12 (#800), which say what is wrong; the glyph keeps the driven badge.
     bool DriverDrawn => Driven && Glyph != StatusGlyph.Needs && Line.Rule is not (StatusRules.SignIn or StatusRules.Error or StatusRules.NotResponding);
     public string RowPlace => Machine ?? Place;
+    AgentBridge.Protocol.DeliveryBacklog? KnownBacklog => session.Backlog is { } b
+        && b.Depth >= 0 && b.DistinctSenders >= 0 && b.DistinctSenders <= b.Depth
+        && double.IsFinite(b.OldestAgeSeconds) && b.OldestAgeSeconds >= 0 && b.OldestAgeSeconds < long.MaxValue
+        && b.Pressure is "normal" or "backingUp" or "overloaded"
+        && (b.Depth > 0 ? b.DistinctSenders > 0 : b.DistinctSenders == 0 && b.OldestAgeSeconds == 0 && b.Pressure == "normal") ? b : null;
+    static string PressureText(string pressure) => pressure switch { "backingUp" => "Backing up", "overloaded" => "Overloaded", _ => "Normal" };
+    public string BacklogBadge => !Away && KnownBacklog is { Pressure: not "normal" } b ? $"Queue {PressureText(b.Pressure).ToLowerInvariant()}" : "";
+    public bool HasBacklogBadge => BacklogBadge.Length > 0;
     public string RowFacts => string.Join(StatusLine.Separator, new[] { RowStatus, RowPlace }.Where(s => !string.IsNullOrEmpty(s)));
 
     // A row read aloud (ui.md §9.1 A1, #796). It starts with the words the row draws, in the order
@@ -59,6 +67,7 @@ public sealed partial class SessionCardViewModel
                 DelegateLabel.Aloud(RowStatus),
                 RowPlace,
                 Unread ? "New message" : AgeText,
+                BacklogBadge,
                 unsaid,
                 Driven && !DriverDrawn ? "driven by an agent" : null,
                 Machine is null ? ctx.MachineName() : null,
@@ -135,6 +144,13 @@ public sealed partial class SessionCardViewModel
         rows.Add(new("Updated", Words.Ago(session.UpdatedAt, now)));
         // The counts the host reports, beside the delegates the strip lists (or in place of them).
         if (HasDelegates) { rows.Add(new("Background", DelegatesText)); }
+        if (KnownBacklog is { } backlog)
+        {
+            rows.Add(new("Queue", Words.Plural(backlog.Depth, "message queued", "messages queued")));
+            rows.Add(new("Queue oldest", Words.Duration((long)Math.Floor(backlog.OldestAgeSeconds))));
+            rows.Add(new("Queue senders", Words.Plural(backlog.DistinctSenders, "sender", "senders")));
+            rows.Add(new("Queue pressure", PressureText(backlog.Pressure)));
+        }
         if (session.Activity.TurnCount is { } t) { rows.Add(new("Turns", Words.Plural(t, "turn", "turns"))); }
         if (Words.Compactions(session.Activity.Compactions) is { } compactions) { rows.Add(new("Compactions", compactions)); }
         if (session.ProcessId is { } pid) { rows.Add(new("Process", $"pid {pid.ToString(invariant)}", Mono: true)); }
