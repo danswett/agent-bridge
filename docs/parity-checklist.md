@@ -1,5 +1,10 @@
 # Parity rehearsal checklist
 
+The historical HA migration rehearsal below is separate from the
+[product-only upgrade/recovery gate](#product-only-two-machine-upgrade-and-recovery-acceptance-planned).
+That gate extends clean-machine release acceptance; it requires neither the HA
+phases nor their scripts, machines or migration setup.
+
 The scripted migrate-and-rollback rehearsal on the disposable Hyperloop VM: design §10 stage 3,
 issue #39. A person or an agent driving Hyperloop runs it step by step. It goes in order:
 
@@ -54,127 +59,6 @@ incomplete audit history never pass. An empty expected-client list is not proof.
 Here **delivered means accepted by the push service**, not received by the phone.
 Synthetic tests are not real-device or away-from-home evidence; those checks still
 need recorded audit rows and the device rehearsal.
-
-## Product-only two-machine upgrade and recovery acceptance
-
-Scope: [L16, #4914](https://github.com/danswett/agent-bridge/issues/4914),
-part of the [installed-product beta exit, #4859](https://github.com/danswett/agent-bridge/issues/4859).
-This extends the [clean-machine release gate](../quality/lab/README.md)
-([#736](https://github.com/danswett/agent-bridge/issues/736)) with an acceptance
-design, **not an executed test, live-ready claim or beta-exit pass**.
-The lab's execution holds remain. Existing authors, release/signing custodians,
-and coordinator activation custody are unchanged.
-
-This section is independent of the historical HA migration rehearsal below:
-do not run Phases A-G to satisfy it. Only the installed signed Slipgates app,
-host and product relay may carry the scenario. **No Home Assistant, HA
-connector, `FLEET_TOOLS`, Fleet checkout, RDP, PowerShell or repair scripts**
-may be a setup, operation, observation or recovery dependency. A source
-checkout, unit test, design section or carried coordinator code is not
-deployed/activated evidence. Lab provisioning/evidence custody is separate
-from the user's product path; it cannot conceal a manual fleet dependency.
-
-### Admission, dependencies and current behavior
-
-Future execution requires a written Quality order and SRE's named clearance
-for one bounded run on **two clean disposable Azure VMs only**, A and B.
-Neither is a permanent coordinator or state home. SRE owns their clean-image,
-inventory, expiry and exact-resource cleanup proof under the existing lab
-contract; no provisioning or execution is authorized here. Retain the lab's
-architecture coverage and record both real architectures; emulation or one
-machine standing in for two is not proof.
-
-Before admission, Quality records the following prerequisites as met or held:
-
-- Two eligible signed installed releases, baseline and target, with immutable
-  package digests, verified publisher/provenance, eligible channel and halt
-  policy. Preserve invitation, pairing, privacy and release promotion holds;
-  feed checksums alone do not prove signing. Release spacing is unchanged.
-- Person activation through supported product surfaces, including initial
-  sign-in, pairing, grants and policy. An agent is never the person; a missing
-  app surface or a required terminal/JSON edit is a product gap, not a bypass.
-  Existing slot activation stays off unless separately authorized; this
-  matrix never flips it or clears coordinator acceptance requirements.
-- A deployed baseline for product roster, session-ID messaging and authority,
-  plus the [#4859 durable-state decision](https://github.com/danswett/agent-bridge/issues/4859):
-  product-owned, account/project-scoped state behind the relay, fenced and
-  fail-closed when unavailable. Durable request/outcome reconciliation,
-  ownership generations and safe recovery must be demonstrated, not inferred
-  from a surviving local process or a design. Missing contracts hold execution.
-- Safe lifecycle/departure proof under [host-lifecycle.md](host-lifecycle.md)
-  and [#819](https://github.com/danswett/agent-bridge/issues/819), with the
-  relevant consumer wired and accepted. Its process-local quiet lease does
-  not establish cross-host engine drain, durable checkpoints or resume.
-- Repository policies remain repository-side: ADO first, the tester's own
-  Entra sign-in and short-lived tokens, visibly attributed agent actions,
-  no PATs. The engine exposes generic session-ID notification only; it does
-  not acquire repo-specific CI/PR gate or arming authority.
-
-**Current updater contract:** [app-windows.md](app-windows.md#updates-velopack-one-version-for-app-and-host)
-defines verified package handoff, the person's Restart to update, interruption
-warning, host stop/restart and visible install failure. Agents keeping their
-processes is not durable engine-work preservation. App and host versions must
-be observed separately; files installed on disk do not prove running-host
-convergence. [The coordinator design](design/update-coordinator.md) retains
-its own disabled/activation boundaries, unknown-result limits and power-loss
-limitations. This matrix changes none of those claims.
-
-**Future engine contract, not current support:** drain admission, checkpoint
-ownership/work/request outcomes in the fenced relay store, depart safely,
-then reconcile and resume under current authority without double execution.
-These require accepted durable-state, communication and safe-stop/lifecycle
-dependencies above. If missing, mark the engine rows BLOCKED even if the
-current updater's app restart succeeds; do not describe it as seamless resume.
-
-### Acceptance matrix (all rows initially NOT RUN)
-
-Use synthetic content and lab-only accounts. Each row applies to **both A and
-B**: upgrade A with B observing, then B with A observing, retaining the mixed
-version interval and final convergence evidence. Repeat role reversal for
-failure/recovery cases, not just the successful update. Fix versions, request
-IDs, bounded observation deadlines and fault points in the admitted run plan.
-No induced fault, installer, host restart or workflow dispatch is run by this
-document.
-
-| Case | Required product observation/proof | Failure or hold; product recovery acceptance |
-|---|---|---|
-| Signed installed upgrade | Before/after app, running host and installed package identities on each machine; verified target, person press and final relay reconnection match the authorized release. | Invalid signature/checksum, halted/ineligible release or unknown running version never passes. Product reports refusal/failure; the person can retain the known-good version or select a separately eligible update. |
-| Grants and policy | Compare scoped grant IDs, expiry/revocation state, remaining caps and policy generation before/after; existing valid authority is preserved without widening or resetting counters. | Missing/unreadable authority holds work. Expired/revoked grants stay refused; recovery never silently renews them or changes policy. |
-| Work and custody (future engine) | Same account/project, work IDs, owning generation, checkpoints and settled outcomes survive departure and reconcile once; neither machine becomes a required state home. | Lost, duplicated or reassigned work fails. Unavailable/fenced state holds admission; product shows the hold and reconciles before resume. |
-| Pending delivery across departure | Original session/request identity remains pending until authoritative settlement; the peer sees the actual final outcome, not app restart as delivery proof. | A pending send cannot become success or a second side effect. Product exposes the same request for outcome inspection/reconciliation. |
-| Unknown delivery / lost response | Unknown remains distinct from failed/delivered after reconnection; evidence binds any later outcome to the original request and target generation. | No blind resend, fresh-request replay or timeout-as-failure. Product permits inspection and safe reconciliation; absent that surface this case is BLOCKED. |
-| Interrupted update | At the plan's authorized pre/post-handoff fault points, distinguish old running, target installed, mixed/skewed and unknown states without claiming power-loss durability. | No automatic retry of an unknown apply or competing installer. Product displays the state and offers a supported next action only after the prior apply's ownership/outcome is known. |
-| Offline peer | A offline while B updates, then B offline while A updates: unavailable presence stays explicit; reconnect reconciles versions, work and original request outcomes without a duplicate. | Offline is not ended, delivery success or permission to steal custody. Work holds if required state/authority cannot be verified; product reconnection resumes only after reconciliation. |
-| Safe stop / resume (future engine) | New work drains/holds at the lifecycle boundary; accepted delivery settles or stays explicitly unresolved; resume uses a current fenced owner and current authority. | Typing, in-flight delivery, journal uncertainty or missing departure proof prevents unsafe departure. No forced stop, reaper or repair-script substitute counts. |
-| Actionable product recovery | From the healthy installed peer, the person can inspect the affected machine, version/skew and original request outcome, see a specific reason and choose the supported retry/reconnect/restart/update action appropriate to it. Verify the action and final state on both machines. | No guessed button/verb or claimed remote capability: a missing authorized product action is BLOCKED. If both products are unavailable, record recovery unavailable; RDP, CLI/JSON edits, reinstall/repair scripts or hidden operator intervention cannot turn it into a pass. |
-| No recurring person maintenance | After the legitimate one-time update/recovery choice, existing authorized fleet work continues through reconnect and ordinary authority maintenance without periodic grant reissue, flag flips or restarts. | Daily/periodic person steps fail the beta criterion. Preserve refusal/revocation semantics; do not remove expiry checks to manufacture continuity. |
-
-### Evidence, outcomes and adjudication
-
-For each direction/case retain the immutable baseline/target release and digest,
-publisher verification, relay build identity, actual app/host versions, opaque
-machine/session/work/request IDs, account/project scope, person versus agent
-principal, authority/policy generation, pre/post custody, action, Pacific
-timestamps, deadline, observed outcome and product recovery result. Version
-skew, pending, unknown, refused and offline are distinct observations.
-Record the authorization and prerequisite receipts with the evidence; a
-generic notification is not a repository gate result or an authority grant.
-
-Keep complete evidence in the access-controlled lab artifact store under the
-existing lab contract; publish only a redacted index and links. Never collect
-tokens, keys, invitation secrets, credentials, prompts/transcripts, repository
-content or private paths. Use synthetic values and opaque aliases instead of
-personal identities; redact screenshots/logs before publication and mark any
-evidence gap, rather than inventing a passing result.
-
-Quality alone admits/adjudicates evidence and owns gates; Engineering owns
-scenario/product-gap fixes, SRE owns lab/runtime evidence and cleanup, and the
-person retains activation/trust choices. Map every case/direction to PASS,
-FAIL, BLOCKED or NOT RUN with a reason and custodian. PASS requires all stated
-proof and product-only recovery; FAIL is an observed violated expectation;
-BLOCKED is an unmet prerequisite, unknown result or absent recovery surface;
-NOT RUN means no execution. None of the latter three satisfies beta exit.
-This document leaves every case NOT RUN and all rollout/activation holds intact.
 
 ## What runs where
 
@@ -793,3 +677,124 @@ This checklist is the rehearsal half of parity.md's migration readiness. Two run
 * the shadow week (#40);
 * E13-02 (#43) and E15-01 (#44) on the dev VM itself;
 * Phase F there once right after the cutover.
+
+## Product-only two-machine upgrade and recovery acceptance (planned)
+
+Part of [beta exit updates](https://github.com/danswett/agent-bridge/issues/4914)
+and [product-only fleet exit](https://github.com/danswett/agent-bridge/issues/4859).
+This adds upgrade/recovery coverage to the existing
+[clean-machine release gate](https://github.com/danswett/agent-bridge/issues/736)
+and [lab contract](../quality/lab/README.md), alongside
+[update convergence](https://github.com/danswett/agent-bridge/issues/819).
+It does not replace download, first-run, relay visibility or uninstall acceptance.
+**Design/test plan only: every cell is NOT RUN; no beta-exit pass is claimed.**
+
+All tests and rehearsals here are future, separately authorized work on **clean
+disposable Azure VMs only**, never live machines or existing fleet VMs. This
+document enables no runner, workflow, dispatch, installer or rehearsal. It changes
+neither release spacing nor the coordinator's separate activation/proof rules.
+Signing, invitations, real-report collection, optional diagnostics, privacy and
+rollout holds remain as stated in the [beta guide](beta-guide.md). No hold is
+cleared by merging a matrix, a design section or carried coordinator code.
+
+### Product boundary and prerequisites
+
+The person uses only shipped installed Slipgates app/host surfaces. **HA,
+`FLEET_TOOLS`, a Fleet/slipgates-fleet checkout, RDP and repair scripts are not
+setup, runtime or recovery dependencies.** No PowerShell/script shim substitutes
+for an absent product operation. Authorized lab fault injection and observation
+are evidence instrumentation, never a way to perform the missing product action.
+An unavailable product route leaves its cell blocked, not passed with a workaround.
+
+Neither test machine may become a permanent coordinator or state home. The
+accepted state contract must preserve account/project scope, fenced ownership
+generations and fail-closed admission when the relay-owned state is unavailable.
+Repository-specific CI/PR gates and arming stay repository-side, not in the
+engine's generic session-ID notification path.
+
+| Prerequisite / custodian | Required proof before execution |
+|---|---|
+| Signed eligible builds / release Engineering, signing custodian, Quality | Pin eligible source/target releases, full SHAs, package identities, architecture, hashes and publisher/signature/attestation verification for both machines. Verify installed app, host and helper identities, not just Setup.exe or a release tag. Signing is documented as off in [the signing contract](app-windows.md#signing); do not infer enablement or use unsigned legacy builds as invitation-ready evidence. |
+| Clean setup / SRE and person | Two freshly isolated Windows Azure VMs, neutral aliases M1/M2, no Fleet checkout/tools or HA installation, and clean-state proof under the lab contract. Required native architectures need their own evidence; emulation is not Arm64 proof. Person completes authorized per-run sign-in, device enrollment and workspace/hook trust; never bake credentials into an image. |
+| Activation and authority / person and authorization custodian | Pin applicable product activation/rollout state, principal/device/session identities, grants, expiry, revocation and policy revision before each case. Existing permission, signing, invitation and person-activation gates still bind. No update may renew a grant, enable a component or convert an agent principal into a person. |
+| Baseline engine and communication / Engineering | Identify the merged and installed engine/communication slices admitted for [the parent exit criterion](https://github.com/danswett/agent-bridge/issues/4859), plus an authorized product-only messaging path. A proposal, source merge or script-assisted fleet demonstration is not deployed/activated evidence. Missing baseline means blocked execution. |
+| Durable state / engine-state custodian, Engineering | Name and link the accepted durable-state schema, migration and restart-reconciliation contract for exact project/role/work IDs, custody/checkpoints, leases/reservations, grant counters and request outcomes. Require its merged head and installed-build inclusion. This matrix establishes none of them: absent canonical artifacts are explicit blockers; no storage format, retention, replay or exactly-once guarantee is guessed. |
+| Safe stop and drain/resume / lifecycle custodian, Engineering | Use [host lifecycle](host-lifecycle.md), [session stop](host-stop.md) and [stop-policy reconciliation](design/stop-policy-reconciliation.md) for their actual scopes. Separately name the engine's accepted admission-stop, drain, checkpoint and resume contract and its durable-state dependency above. A session ending or a host quiet lease is not proof of durable engine drain/resume. Missing engine contract blocks that coverage. |
+| Run admission / SRE and Quality | Approve the exact disposable pair, immutable build/relay cut, case bounds, authorized fault points, expected results and person-operated recovery steps before running. Retain the lab's execution/spend, inventory, expiry, cleanup and evidence-access gates. A signature, source test or this plan alone grants no execution authority. |
+
+### Supported updater versus future engine behavior
+
+For the current installed updater, use
+[the Windows update contract](app-windows.md#updates-velopack-one-version-for-app-and-host):
+verified download, the person's **Restart to update**, interruption warning,
+host/probe/file-holder checks, serialized apply and observed app/host versions.
+Existing agent processes continuing through a host restart is not a promise that
+questions, deliveries or engine-owned work survive durably. Preserve and report
+the documented interruption/recovery limits rather than hiding them.
+
+The [slot/coordinator design](design/update-coordinator.md) does not establish
+activation, power-loss durability or an engine checkpoint protocol. Its `Unknown`
+observation is not retry authority; directory appearance is not apply completion.
+Run its path only after its own prerequisites and person's activation are proved.
+Future engine drain/resume additionally needs the **durable-state** and **safe
+stop/drain/resume** contracts above, implementation, installed inclusion and
+separate authorization. Legacy updater evidence cannot pass those future cells.
+
+### Cases, proof and failure results
+
+Each row needs separate evidence on **both machines**, with M1 then M2 upgraded
+and the order reversed from a fresh baseline. Exercise communication in both
+directions and keep a non-target work/session witness. Use a predeclared supported
+source-to-target version pair; record missing architecture or client coverage.
+These are acceptance assertions to prove, not claims about today's implementation.
+Apply the role reversal to failure/recovery cases too; fix request IDs and bounded
+observation deadlines in the admitted plan before either direction runs.
+
+| Cell | Action / required proof | Failure or product recovery result |
+|---|---|---|
+| UR-01 Signed installed upgrade | Person upgrades M1 and M2 through installed product controls. Bind each download/apply to its verified release; observe both running app and host reach the target and reconnect. Compare pre/post project, role, work and session IDs, work checkpoints, grants/counters and policy. | Installer exit or files appearing alone never passes. Missing state, changed authority, duplicate work or unverified runtime versions fail; record the exact affected machine and last established state. |
+| UR-02 Grants and policy | Include valid, expired and revoked grants and a restricted agent principal. Policy, expiry, revocation, spent capacity and principal binding remain effective across upgrade/restart; a role display name conveys no authority. | Broadened/reset authority fails. Refused operations have no effect; the person reviews the product's grant/policy surface. No automatic renewal, reactivation or trust change is recovery. |
+| UR-03 Running work / person waiting | Keep running work and a pending question/approval while the person reaches the interruption warning. **Not now** leaves the update offered and work alone. A later deliberate update preserves the exact sessions; check the original window and product's fresh state afterward. | Do not assume a carried question survived. Where the current contract requires an answer at the machine, the person checks that original session locally; no RDP, scripted answer or fabricated engine-resume proof. Lost/duplicated engine work stays an unmet exit criterion. |
+| UR-04 Pending or unknown delivery | Bind a pre-update pending send and a lost-outcome case to the original request and sender/recipient/session identities. Keep pending/unknown distinct from delivered/refused; only authenticated evidence for that operation establishes its outcome. | No replay, new send, HA fallback or timeout-as-success/refusal. Person inspects the original recipient through the product/local session before another action. No shipped resolution surface means blocked recovery coverage; truthful unknown alone is not delivery success. |
+| UR-05 Interrupted before handoff | At an authorized point before the updater starts, interrupt the app. Establish whether handoff occurred and observe the installed versions and unchanged state on reopening the installed app. | No apply-start proof means no claimed install. If the cached release is still verified/offered, only a new person press proceeds. Uncertain handoff moves to UR-06, never a blind second apply. |
+| UR-06 Interrupted after handoff | Interrupt only at the separately authorized apply/observation fault point. Reopen through the installed entry, inspect authoritative completion evidence and actual app/host versions, and reconcile with the original operation. | Unknown stays unknown; never kill/retry a possibly living updater. A known return to the old version uses the documented warning; skew uses Settings' advice. A broken entry or missing safe product recovery is a failure/gap, not permission to repair files or pointers. No power-loss durability is assumed. |
+| UR-07 Known failed update | Prove known failure, original host/work state and the product's actionable reason. When apply is known finished and the release remains verified/ready, the person can choose **Try again** through the product. | No silent success, automatic whole-update retry or repeat while apply is uncertain. If the host cannot safely return or work cannot be reconciled, hold; do not call a warning alone successful recovery. |
+| UR-08 Offline peer / version skew | Take M2 offline under the approved plan while M1 updates; then repeat with M1 offline. The product shows offline/stale or unknown, not current/delivered. On return, re-read versions, grants, policy and original request outcomes before a separate person-approved peer update. | Offline time is not a convergence failure by itself, nor permission to queue/replay effects blindly. Person uses the installed app's check/update controls and documented skew advice; no RDP or remote repair script. An unavailable route is recorded as blocked. |
+| UR-09 Busy or unsafe departure | Exercise a delivery/probe in flight and unavailable quiet/stop proof. Verify the applicable lifecycle refusal/wait, original process identity, surviving witness and no forced interruption to make an update pass. | Unreadable/uncertain state is not quiet. Keep the release offered and expose the reason; a person's host Restart remains subject to its guards, never an agent-session bypass. |
+| UR-10 Future engine drain/resume | **Blocked until the named state/lifecycle dependencies exist.** Prove admission closes, accepted work drains or checkpoints, and restart reconciles exact work/custody/reservations/outcomes before authorized resume on either machine. Include abrupt interruption, stale lease and offline peer. | Missing/mismatched state holds the engine without launches, duplicate work or request replay. Require a shipped person-operated inspect/reconcile/resume path; do not infer it from coordinator code, session survival or a preserved directory. |
+| UR-11 Recovery requiring reversal | Establish whether the installed product actually offers a supported recovery/reversal for the observed failure and version pair. If it does, person uses it and rechecks versions, state and unchanged authority on both machines. | No generic downgrade/rollback button is claimed here. If no supported product path exists, keep recovery blocked and file the bounded gap. Manual slot edits, repair scripts, reinstall-with-guessed-state and grant resets cannot pass it. |
+| UR-12 Newer release during apply | A newer offer does not stomp an already-started update. Bind the completed operation to its original target, then evaluate the later release separately through existing controls. | Overlapping installs, dropped deferred releases or relabeling the old attempt as the newer version fail. Existing release spacing and critical-release custody remain unchanged; this plan dispatches nothing. |
+| UR-13 Healthy-peer recovery | From the healthy installed peer, the person inspects the affected machine, version/skew and original request outcome, sees a specific reason and chooses an actually shipped, authorized recovery action. Verify the action and final state on both machines. | No guessed remote capability or button. A missing product action blocks this cell. If both products are unavailable, record recovery unavailable; CLI/JSON edits, repair scripts or hidden operator intervention cannot turn it into a pass. |
+| UR-14 No recurring person maintenance | After the legitimate one-time update/recovery choice, existing authorized work continues through reconnect without periodic grant reissue, flag flips or restarts. | Recurring person maintenance fails the beta criterion. Preserve expiry/revocation checks; this assertion grants no automatic renewal or widened authority. |
+
+### Evidence and adjudication
+
+For each cell/attempt keep a private evidence index with the approved plan, build
+and relay provenance, machine aliases, architecture, app/host/helper versions
+before and after, activation state, protocol/schema versions, project/role/work
+and session correlation, and the original request's timeline and outcome.
+Distinguish person versus agent principal, sender versus recipient, grant/policy
+revision and expiry, acceptance versus effect versus observation, and actual
+failure/refusal/unknown from the expected assertion. Link pre/post state comparisons,
+product recovery steps and witness survival; retain failed attempts as well as retries.
+Record Pacific timestamps, the bounded deadline, authorization/prerequisite receipts
+and a named custodian for every blocked or unrun cell.
+
+Use synthetic work and per-run pseudonymous principal/request aliases in shared
+evidence. Never publish tokens, keys, device codes, invitation material, raw
+principal identifiers, prompts/replies, repository content, private paths or host
+maps. Redact screenshots/logs before sharing and retain access/retention custody
+under [lab evidence rules](../quality/lab/README.md#9-evidence-access-retention-and-redaction)
+and the beta privacy holds; this plan authorizes no new collection or retention.
+Do not upload raw evidence as public workflow artifacts.
+
+Engineering owns the scenario and gap record; release/state/lifecycle custodians
+supply their prerequisite proof; SRE owns isolated run admission and cleanup.
+**Quality alone adjudicates** the exact installed builds and evidence. Use the
+lab's existing result contract, not invented runner output: a mismatch is `fail`,
+unverifiable provenance/lost run is `invalid`, and blocked/unrun cells are explicitly
+not pass (`skipped` where the runner supports it). Record unknown outcomes honestly.
+An expected refusal/unknown can prove a negative safety assertion only, not upgrade,
+delivery, preserved work or successful recovery. Missing future engine proof,
+unresolved effects or a script-assisted recovery leaves the beta-exit gate open.
+No independent receipt, promotion, invitation or activation follows from this plan.

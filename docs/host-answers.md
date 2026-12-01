@@ -82,6 +82,17 @@ Nothing enables retries at runtime here. Production ownership, timers, owner Ret
 wiring, protocol visibility and staged healing remain #2127/#1846 follow-up work.
 Existing G5, #67 and replier guards are unchanged.
 
+### Inert durable recovery journal
+
+`RecoveryJournal` stores UUIDs, normalized 64-hex digests, times and closed outcomes; never agent words or answer keys.
+Observe before claiming. Distinct identical failures within 30 minutes stay repeated; rereading an event does not.
+One flushed claim/event and three/session/30 minutes survive restarts, progress and failed delivery.
+Unset/uncertain outcomes never replay; five-minute-old events cannot claim. An exclusive lease guards read/modify/atomic replacement.
+Validated no-op/refused accesses also flush advancing clock watermarks; failed persistence returns `Audit`.
+Missing/corrupt/locked/oversized/unwritable history or rollback refuses; full history never evicts live rows.
+Explicit create-new provisioning never resets missing history. No production caller/sends; runtime wiring is separate.
+[Home](https://github.com/danswett/agent-bridge/issues/2127) / [related](https://github.com/danswett/agent-bridge/issues/2877).
+
 ## Person CLI: ordinary approval (#2491 C3)
 
 `agent-bridge-host approve <session> <question> <request-uuid> <approve|deny> [--profile <name>]`

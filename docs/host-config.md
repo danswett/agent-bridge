@@ -15,7 +15,28 @@ and exit 2, with no profile read or written. The app does not make that check (#
 
 Until the app has a settings screen, it is edited with the host's own commands, at the
 machine (below), or by hand. The app will edit the same file; this page is the schema both
-follow.
+follow. For `agents.*` specifically, today's commands accept no key: a person edits
+the file at the machine. The proposed remote app flow below is not available.
+
+## Person-confirmed remote agent policy (proposed, not enabled)
+
+The canonical [AP6 person app-policy contract](design/agent-principals.md#511-person-confirmed-remote-app-policy-contract-proposed)
+specifies field classes, person proof, target/profile and baseline/generation binding,
+old/new/who audit, explicit confirmation (Cancel by default), verified completion,
+Undo and refusal scenarios. It is a design-only beta-exit cut for
+[issue 4915](https://github.com/danswett/agent-bridge/issues/4915), not a command,
+capability, endpoint, app feature or config change. The schema below remains the
+source for what is actually enforced today; parsed-but-unenforced fields must not
+be presented as working controls.
+
+No agent may invoke that person path, and no `agents.*` key is added to the Phase A
+No-RDP laneDelivery-only allowlist. LifecycleGuard and existing local/remote
+refusals remain unchanged. Live editing needs separately accepted receiver/person
+authorization, verified reads and atomic baseline/audit/undo integration.
+Policy editing does not issue grants, accept workspace/hook trust, manage credentials
+or repair kill switches. G7b production verified-reader/adapter integration is still
+open: this proposal neither enables **New grant** nor supplies an unverified reader
+in its place ([grant contract](design/fleet-grants.md)).
 
 ## Remote-change journal foundation (not enabled)
 
