@@ -199,6 +199,34 @@ public sealed class DeliveryDispatchPumpTests
     }
 
     [Fact]
+    public async Task A_stop_during_the_admission_fence_refuses_before_enqueue()
+    {
+        await using var f = new Fake();
+        Assert.Equal(LaneStatus.Ready, f.Lane.Resolve().Status);
+        var writes = f.Writes; var offered = 0;
+        f.Lane.Offered += _ => offered++;
+        var status = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "body",
+            () => { f.Pump.BeginStop(); return true; });
+        Assert.Equal(DeliveryOfferState.Refused, status.State);
+        Assert.Contains("stopped", status.Reason);
+        Assert.Equal(writes, f.Writes);
+        Assert.Equal(0, offered);
+        Assert.False(f.Lane.HasPending("t"));
+        Assert.Empty(f.Sent);
+    }
+
+    [Fact]
+    public async Task Stopping_after_admission_does_not_revoke_the_handoff_fence()
+    {
+        await using var f = new Fake();
+        f.BeforeHandoff = () => { f.Pump.BeginStop(); return Task.CompletedTask; };
+        var id = f.Offer();
+        await f.Pump.WhenIdleAsync();
+        Assert.Single(f.Sent);
+        Assert.Equal(DeliveryOfferState.Delivered, f.Lane.Status(id, "t", new("agent"))!.State);
+    }
+
+    [Fact]
     public async Task A_pump_fault_closes_admission_even_for_a_new_composition_on_the_same_host_run()
     {
         await using var f = new Fake { BeforeHandoff = () => throw new IOException("replier failed") };

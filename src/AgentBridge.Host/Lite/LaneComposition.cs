@@ -106,12 +106,15 @@ internal sealed class LaneComposition : IDisposable
             var reason = resolved.Status == LaneStatus.Stopped ? "the lane pump is stopped" : "lane delivery is not available";
             return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.");
         }
-        bool accepting;
-        lock (sync) { accepting = pumpAccepting?.Invoke() != false; }
-        // A stopped pump can still answer a bound historical offer. Its state never becomes a new refusal.
-        // Pump admission is not a later typing fence: stopping must not interrupt an admitted handoff.
-        var status = lane.Offer(request, target, sender, body, accepting ? () => Enabled() && current() : () => false, revoked);
-        if (!accepting && status.State == DeliveryOfferState.Refused)
+        var stopped = false;
+        bool Admit()
+        {
+            lock (sync) { stopped = pumpAccepting?.Invoke() == false; }
+            return !stopped;
+        }
+        // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.
+        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, admitting: Admit);
+        if (stopped && status.State == DeliveryOfferState.Refused)
         { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted."); }
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
         return status;
