@@ -24,6 +24,14 @@ this is not completion of those requirements or permission to enable a flag.
 `DeliveryQueueStore` keeps one atomically
 renamed, flushed DPAPI CurrentUser blob per UUID in the private `delivery-queue`
 directory, binding body, authenticated sender/account and exact target process.
+Windows publication uses `MoveFileExW(MOVEFILE_WRITE_THROUGH)` after flushing the
+encrypted file, with neither replacement nor cross-volume copy/delete fallback.
+The writer stays open through rename; publication failure propagates before any
+enqueue journal append or `queued` answer. Extended Unicode paths are supported.
+Recovery removes only unpublished `<uuid>.bin.<attempt-uuid>.tmp` staging files,
+using an exclusive delete-on-close handle that refuses a live writer and opens a
+reparse point itself, never its target. Unknown names and all published `.bin`
+payloads are untouched. Failed staging cleanup is logged and retained for retry.
 The metadata journal can authenticate a recovered body only for an unambiguous
 never-handed-off enqueue/demotion. Orphans, changed bodies/targets, proven drops and
 any historical handoff cannot become new submissions. Production opens it only with
