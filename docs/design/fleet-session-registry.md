@@ -343,6 +343,36 @@ advertising `registryStreamV1` must be deployed before host activation. Without 
 `fleet.list`/`fleet.find`, Lite roster reads and registry-dependent named sends
 refuse with `unsupported`; there is no per-query registry-get fallback.
 
+## Native local roster projection
+
+Preparatory slice for [4951](https://github.com/danswett/agent-bridge/issues/4951)
+and [4959](https://github.com/danswett/agent-bridge/issues/4959):
+`fleet.rosterSnapshot` opts a serving host into a compiled, CI-agnostic job.
+It runs at startup and once per minute, single-flight, with a 30-second read
+deadline and host-stop cancellation. A reader ignoring cancellation blocks
+further reads until it completes; its late result is never published.
+Each tick is one attempt, without immediate retries. This job can only replace
+an idempotent local projection; it is not a retry engine for uncertain effects.
+
+The current host's account/membership-fenced registry supplies the rows, without
+network reads or PowerShell. A same-folder flushed temporary file atomically
+replaces the profile's `roster-snapshot.json` only after the completion fence,
+cancellation and enable checks pass. `FLEET_BOARD=off` or the adjacent
+`roster-snapshot.off` prevents reads and publication. Empty, invalid or over-budget
+views preserve the old file: at most 1024 rows and 512 KiB, never silent truncation.
+The legacy board allow-list is retained: short ID, sanitized role name, state,
+since, minutes/idle minutes, sanitized machine label, null model/compactions;
+only `captured_at` and `rows` appear at the root. Offline rows say `unknown`,
+never live idle/working. Attempts, published/refused/unconfirmed writes, overlap
+and cleanup failures use the host log, without row contents or exception text.
+
+It may run on any opted-in host; when that host leaves, its local file ages out
+under the board's existing two-minute freshness rule. Registry authority remains
+in the relay; the file is a disposable local cache, not a second registry.
+Consumer path migration, authorized disposable-Azure-VM parity evidence and
+explicit task/retained-state retirement are later slices. No existing task or
+publisher is disabled or replaced operationally by this preparatory change.
+
 ## Offline machines and the cache
 
 The host's fleet reader keeps this cache in memory only (#2643), cleared on each new relay connection.

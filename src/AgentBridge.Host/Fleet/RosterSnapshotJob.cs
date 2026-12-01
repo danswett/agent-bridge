@@ -1,0 +1,125 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace AgentBridge.Host.Fleet;
+
+internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster, Func<bool> enabled,
+    Action<string> log, TimeProvider? time = null, CancellationToken stopping = default, Func<bool>? boardOff = null) : IAsyncDisposable
+{
+    readonly TimeProvider clock = time ?? TimeProvider.System;
+    readonly CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+    readonly SemaphoreSlim gate = new(1, 1);
+    readonly string target = Path.Combine(folder, "roster-snapshot.json");
+    Task<FleetRosterSnapshot>? pendingRead;
+    Task? loop;
+
+    public void Start() => loop ??= LoopAsync();
+
+    bool Allowed()
+    {
+        if (!enabled() || (boardOff?.Invoke() ?? string.Equals(Environment.GetEnvironmentVariable("FLEET_BOARD")?.Trim(), "off", StringComparison.OrdinalIgnoreCase))) { return false; }
+        try { _ = File.GetAttributes(Path.Combine(folder, "roster-snapshot.off")); return false; }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return true; }
+    }
+
+    public async Task CycleAsync(CancellationToken ct = default)
+    {
+        if (!await gate.WaitAsync(0, ct)) { log("roster snapshot: overlap skipped"); return; }
+        string? temporary = null;
+        var committing = false;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), clock);
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct, stop.Token, timeout.Token);
+            var token = limit.Token;
+            if (!Allowed()) { return; }
+            log("roster snapshot: attempted");
+            if (pendingRead is { IsCompleted: false }) { throw new InvalidOperationException("previous read pending"); }
+            using var fresh = RegistryReads.Scope(true);
+            pendingRead = roster.ReadScopedAsync(token);
+            _ = pendingRead.ContinueWith(task => { _ = task.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            var snapshot = await pendingRead.WaitAsync(token);
+            token.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(snapshot.FleetScope)) { throw new InvalidDataException("missing scope"); }
+            var bytes = Project(snapshot.Machines, clock.GetUtcNow());
+            if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) { throw new IOException("linked output folder"); }
+            temporary = Path.Combine(folder, ".roster-" + Guid.NewGuid().ToString("N") + ".tmp");
+            using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                file.Write(bytes);
+                file.Flush(flushToDisk: true);
+            }
+            snapshot.CompleteRead(() =>
+            {
+                if (!Allowed()) { throw new InvalidOperationException("disabled during read"); }
+                token.ThrowIfCancellationRequested();
+                committing = true;
+                File.Move(temporary, target, overwrite: true);
+                return true;
+            });
+            log("roster snapshot: published");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
+            or OperationCanceledException or System.Security.SecurityException)
+        {
+            log($"roster snapshot: {(committing ? "unconfirmed" : "refused")} ({e.GetType().Name}); no immediate retry");
+        }
+        finally
+        {
+            try { if (temporary is not null) { File.Delete(temporary); } }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { log($"roster snapshot: temporary cleanup failed ({e.GetType().Name})"); }
+            gate.Release();
+        }
+    }
+
+    static byte[] Project(IReadOnlyList<FleetMachine> machines, DateTimeOffset now)
+    {
+        var rows = new List<object>();
+        foreach (var machine in machines)
+        foreach (var session in machine.Sessions)
+        {
+            if (rows.Count >= 1024) { throw new InvalidDataException("row budget"); }
+            if (!Matches(session.Node, @"\Aagent_bridge_[0-9a-f]{16}\z")) { throw new InvalidDataException("invalid node"); }
+            var shortId = session.Node.Substring(13, 8);
+            var name = Regex.Replace(session.Name ?? "", @"\A(Copilot|Claude|Agency): ", "").Trim();
+            if (!Matches(name, @"\ASG ((Worker|Builder|Lead|Product|Migration|Chief|of|Staff|Engineering|Platform|Quality|Audit|Docs|Split|Reviewer|Architect|Merge|Coordinator|Creative|SRE|CI|Diet|Head|Client|Experience|Team|Security|Relay)( |\z)){1,5}([0-9]{1,3})?\z"))
+            { name = "session " + shortId; }
+            var state = machine.Online && Matches(session.State, @"\A[a-z_]{1,20}\z") ? session.State : "unknown";
+            var minutes = (long)Math.Max(0, Math.Floor((now - session.Since).TotalMinutes));
+            rows.Add(new
+            {
+                short_id = shortId, name, state, since = Stamp(session.Since), minutes_in_state = minutes,
+                idle_minutes = state == "idle" ? (long?)minutes : null,
+                machine = machine.Name is { } label && Matches(label, @"\A[A-Za-z0-9._-]{1,40}\z") ? label : null,
+                model = (string?)null, compactions = (int?)null,
+            });
+        }
+        if (rows.Count == 0) { throw new InvalidDataException("empty roster"); }
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { captured_at = Stamp(now), rows });
+        if (bytes.Length > 512 * 1024) { throw new InvalidDataException("byte budget"); }
+        return bytes;
+    }
+
+    static string Stamp(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+    static bool Matches(string value, string pattern) => Regex.IsMatch(value, pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    async Task LoopAsync()
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1), clock);
+        try
+        {
+            do { await CycleAsync(stop.Token); } while (await timer.WaitForNextTickAsync(stop.Token));
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await stop.CancelAsync();
+        if (loop is not null) { await loop; }
+        stop.Dispose();
+    }
+}

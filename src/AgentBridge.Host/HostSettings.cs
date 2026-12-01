@@ -136,6 +136,7 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public bool Push { get; init; } = true;
     public bool FleetShare { get; init; } = true;
+    public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
     public bool LoadEnabled { get; init; } = true;
     public string LoadStatus => $"relay load sharing is {(LoadEnabled ? "on" : "off")} (load.enabled); machine totals and per-session numbers only";
@@ -305,6 +306,14 @@ public sealed record HostSettings(bool RemoteApproval)
             if (root.TryGetProperty("fleet", out var fleet))
             {
                 if (fleet.ValueKind != JsonValueKind.Object) { throw new JsonException("fleet is not an object"); }
+                if (fleet.TryGetProperty("rosterSnapshot", out var snapshot))
+                {
+                    settings = settings with { FleetRosterSnapshot = snapshot.ValueKind switch
+                    {
+                        JsonValueKind.True => true, JsonValueKind.False => false,
+                        _ => throw new JsonException("fleet.rosterSnapshot is not true or false"),
+                    } };
+                }
                 if (fleet.TryGetProperty("share", out var share))
                 {
                     settings = settings with { FleetShare = share.ValueKind switch
