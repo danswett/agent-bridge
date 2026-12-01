@@ -27,13 +27,16 @@ internal sealed class DeliveryQueueStore
 
     string FileOf(Guid request) => Path.Combine(folder, request.ToString("N") + ".bin");
 
-    internal bool Save(DeliveryQueueItem item)
+    internal bool Save(DeliveryQueueItem item) => Save(item, out _);
+
+    internal bool Save(DeliveryQueueItem item, out DeliveryQueueItem persisted)
     {
         Validate(item);
+        persisted = item;
         var path = FileOf(item.Request);
         if (File.Exists(path))
         {
-            try { return Read(path) with { At = item.At } == item; }
+            try { persisted = Read(path); return persisted with { At = item.At } == item; }
             catch (Exception e) when (Unavailable(e)) { return false; }
         }
         var plain = JsonSerializer.SerializeToUtf8Bytes(item, PayloadJson);
@@ -108,8 +111,14 @@ internal sealed class DeliveryQueueStore
     internal void Retire(DeliveryJournal journal, string target, Guid request, string from, string body, Action<string> log)
     {
         if (!journal.CanRetirePayload(target, request, from, body)) { return; }
-        try { Remove(request); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        try
+        {
+            if (!journal.MatchesPayload(Read(FileOf(request))))
+            { log("terminal queued payload binding unverified; retained"); return; }
+            Remove(request);
+        }
+        catch (FileNotFoundException) { }
+        catch (Exception e) when (Unavailable(e))
         { log($"terminal queued payload cleanup failed ({e.GetType().Name}); retained for retry at recovery"); }
     }
 

@@ -29,9 +29,9 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
         if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
     }
 
-    void Record(string session, DeliveryHeader header, string body, DeliveryState state, string? reason = null)
+    void Record(string session, DeliveryHeader header, string body, DeliveryState state, string? reason = null, string? payloadBinding = null)
     {
-        try { journal.Write(session, header, body, state, reason: reason); }
+        try { journal.Write(session, header, body, state, reason: reason, payloadBinding: payloadBinding); }
         catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
         RetirePayload(session, header, body);
     }
@@ -40,7 +40,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
         Enqueue(session, header, body, sender, null);
 
     // Only Offer passes a grant, after the journal decided it; a caller-supplied agent "urgent" stays normal.
-    bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender, GrantAudience? granted)
+    bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender, GrantAudience? granted, DeliveryQueueItem? durable = null)
     {
         lock (sync)
         {
@@ -48,11 +48,11 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
             if (!Enum.IsDefined(sender)) { throw new ArgumentException($"Target {session}: unknown sender class."); }
             if (journal.State(session, header.Id) is not null) { return true; }
             var urgent = sender != DeliveryClass.Agent || granted is not null && header.Priority == "urgent";
-            (header, body) = DeliveryEnvelope.Prepare(header with { Seq = null, At = time.GetUtcNow(),
+            (header, body) = DeliveryEnvelope.Prepare(header with { Seq = null, At = durable?.At ?? time.GetUtcNow(),
                 Priority = urgent ? "urgent" : header.Priority == "fyi" ? "fyi" : "normal" }, body);
             _ = DeliveryEnvelope.Format(header with { Seq = "q1" }, body);
             if (!sessions.TryGetValue(session, out var lanes)) { sessions[session] = lanes = new(); }
-            Record(session, header, body, DeliveryState.Enqueued);
+            Record(session, header, body, DeliveryState.Enqueued, payloadBinding: durable is null ? null : journal.BindPayload(durable));
             (urgent ? lanes.Urgent : lanes.Queueable).Add(new(header, body, sender, sender == DeliveryClass.Agent ? granted : null));
             return true;
         }

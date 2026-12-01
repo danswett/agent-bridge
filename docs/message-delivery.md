@@ -29,6 +29,22 @@ never-handed-off enqueue/demotion. Orphans, changed bodies/targets, proven drops
 any historical handoff cannot become new submissions. Production opens it only with
 enabled lane delivery. Payload flush precedes enqueue-journal flush and the `queued`
 answer; recovery rechecks current authority and resumes journal FIFO, not file order.
+New enqueue records also MAC-bind the complete protected payload: sender, receipt
+time, account, exact process start, address, UUID, target and normalized body.
+The opaque binding follows demotion/handoff/terminal records; no extra plaintext
+identity enters metadata. Recovery checks sender/whole-second header time as well
+as the exact full-payload MAC before consulting authority, and consumes each
+recovery once. Repeating startup restoration cannot duplicate an item. Legacy
+unbound or mismatched payloads remain unconfirmed, never guessed or discarded.
+An identical orphan retry binds its original persisted receipt time, not a new
+timestamp that disagrees with the saved blob.
+Private payload serialization preserves 100-nanosecond process/receipt precision;
+the protocol's millisecond wire formatter is not used for recovery identity.
+An authenticated bound body can recover ordinary pending data despite a replay's
+body-unavailable marker; priority quarantine is never cleared. Recovered urgent
+still rechecks `PriorityCurrent` at drain and demotes without a current capability.
+Known missing/damaged/rolled-back priority-head evidence still quarantines data
+recovery; reauthentication never reseals or revives refused authority.
 Unknown evidence holds; positive account/incarnation revocation drops through the journal.
 An unreadable payload is logged and its UUID held unconfirmed, without blocking unrelated queue files.
 While disabled, discovery-triggered recovery probes read settings at most every 30 seconds; ingress still reads afresh.
@@ -38,6 +54,7 @@ After a flushed delivered/acked or proven-drop record, the host retires the exac
 protected payload. Recovery also reclaims matching terminal leftovers from a crash
 between the final journal append and deletion. Cleanup verifies the terminal body
 MAC, sender and target; delivered/acked also require the original handoff MAC.
+Retirement also verifies the protected file's complete payload binding.
 Pending, unconfirmed, orphaned, mismatched and uncertain/quarantined evidence is
 not deleted. A deletion failure is logged and retained for retry at recovery,
 without changing delivery outcome. Metadata/no-replay history remains; this is

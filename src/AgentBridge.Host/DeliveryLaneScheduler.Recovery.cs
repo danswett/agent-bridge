@@ -18,10 +18,15 @@ internal sealed partial class DeliveryLaneScheduler
             // Journal insertion order preserves FIFO even for offers with identical receipt timestamps.
             foreach (var record in journal.PendingRecords())
             {
-                if (!Guid.TryParseExact(record.Header.Id, "D", out var id) || !items.TryGetValue(id, out var saved) ||
-                    saved.Target != record.Session || saved.Sender.From != record.Header.From ||
-                    !journal.RecoverPending(saved.Target, id, saved.Body, out var header) || header is null)
+                if (fences.ContainsKey((record.Session, record.Header.Id)) ||
+                    !Guid.TryParseExact(record.Header.Id, "D", out var id) || !items.TryGetValue(id, out var saved))
                 { continue; }
+                if (!journal.RecoverPending(saved, out var header) || header is null)
+                {
+                    journal.PayloadUnavailable(id);
+                    PayloadLog("queued payload recovery binding unverified; held unconfirmed");
+                    continue;
+                }
                 var fence = authority(saved);
                 fences[(saved.Target, header.Id)] = (saved.Sender, fence.Current, fence.Revoked);
                 if (!sessions.TryGetValue(saved.Target, out var lanes)) { sessions[saved.Target] = lanes = new(); }

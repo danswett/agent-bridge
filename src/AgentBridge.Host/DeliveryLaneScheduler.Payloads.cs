@@ -8,7 +8,7 @@ internal sealed partial class DeliveryLaneScheduler
 
     void RetirePayload(string session, DeliveryHeader header, string body)
     {
-        if (Guid.TryParseExact(header.Id, "D", out var request))
+        if (Guid.TryParseExact(header.Id, "D", out var request) && recoverable.Contains(request))
         { QueueStore?.Retire(journal, session, request, header.From, body, PayloadLog); }
     }
 }

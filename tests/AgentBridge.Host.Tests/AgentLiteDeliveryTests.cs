@@ -146,7 +146,7 @@ public sealed class AgentLiteDeliveryTests
         var folder = Path.Combine(Path.GetTempPath(), "ab-lane-restart-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+            var f = new Fixture { Status = SessionStatus.Working, ProcessAt = DateTimeOffset.UnixEpoch.AddTicks(1234567) }; f.Launch(LaunchProtocol.Ask);
             List<Guid> ids = [Guid.Parse(Req)]; var sender = new DeliverySender("SENDER/sess-9");
             using (var first = DurableComposition(f, folder))
             {
@@ -170,8 +170,8 @@ public sealed class AgentLiteDeliveryTests
             using var reopened = DurableComposition(f, folder, open: () =>
                 witness = new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add));
             reopened.Resolve();
-            Assert.Equal(new DeliveryBacklog(51, 660, 1, "overloaded"), reopened.Backlog(Target));
-            Assert.Contains("queued (backlog 51, oldest 11.0 min)", reopened.Status(Guid.Parse(Req), Target, sender)!.Reason);
+            Assert.Equal(new DeliveryBacklog(51, 720, 1, "overloaded"), reopened.Backlog(Target));
+            Assert.Contains("queued (backlog 51, oldest 12.0 min)", reopened.Status(Guid.Parse(Req), Target, sender)!.Reason);
             await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
             await pump.WhenIdleAsync();
             var turn = InjectableText.Collapse(Assert.Single(f.Typed).Text!);
