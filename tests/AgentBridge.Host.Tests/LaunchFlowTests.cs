@@ -221,7 +221,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     sealed class RecordedCredentials : ILaunchCredentials
     {
         public readonly List<string> Calls = [];
-        public string? Prepare(string session, string launchId) { Calls.Add($"prepare {session} {launchId}"); return "tok-" + launchId; }
+        public string? Prepare(string session, string launchId, int depth) { Calls.Add($"prepare {session} {launchId}"); return "tok-" + launchId; }
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {launchId} {processId}");
         public void Abandon(string launchId) => Calls.Add($"abandon {launchId}");
     }

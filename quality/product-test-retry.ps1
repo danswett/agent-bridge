@@ -127,10 +127,7 @@ function Invoke-ProductTestRetry {
     finally { $env:DOTNET_PROCESSOR_COUNT = $processors }
 }
 
-function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$ResultsDirectory, [int]$Cap) {
-    $ErrorActionPreference = 'Stop'
-    # A nonzero test exit is evidence to classify, not a PowerShell terminating error.
-    $PSNativeCommandUseErrorActionPreference = $false
+function Get-ProductTestSelection([string]$Target) {
     $projects = @{}
     $solution = $Target
     if ([IO.Path]::GetExtension($Target) -eq '.slnf') {
@@ -153,6 +150,14 @@ function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$R
         $projects[$name] = $project
     }
     if (-not $projects.Count) { throw 'No expected test projects; refusing an unbounded retry.' }
+    [pscustomobject]@{ Solution = (Resolve-Path $solution).Path; Projects = $projects }
+}
+
+function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$ResultsDirectory, [int]$Cap) {
+    $ErrorActionPreference = 'Stop'
+    # A nonzero test exit is evidence to classify, not a PowerShell terminating error.
+    $PSNativeCommandUseErrorActionPreference = $false
+    $projects = (Get-ProductTestSelection $Target).Projects
     if (Test-Path -LiteralPath $ResultsDirectory) { throw 'Retry requires a fresh results directory.' }
     $filterArgument = if ($Filter) { " --filter `"$Filter`"" } else { '' }
     # Said outright: how many projects run side by side must not rest on MSBuild reading the variable.

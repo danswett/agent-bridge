@@ -19,24 +19,25 @@ public sealed class FleetPublication
     public event Action? Changed;
 
     public FleetPublication(ISessionSource source, string machine, bool share, Func<string, string?>? name = null,
-        TimeProvider? time = null, Action<string>? log = null, Func<JsonElement, JsonElement>? sign = null)
+        TimeProvider? time = null, Action<string>? log = null, Func<JsonElement, JsonElement>? sign = null,
+        Func<string, SessionProcess?, string?>? sessionRole = null)
     {
         this.source = source; this.share = share; this.log = log;
         clock = time ?? TimeProvider.System;
-        publisher = new FleetPublisher(source, machine, name, clock, sign);
+        publisher = new FleetPublisher(source, machine, name, clock, sign, sessionRole);
     }
 
     public FleetPublicationStatus Status => Volatile.Read(ref status);
 
     public async Task<bool> PollAsync(Func<JsonElement, CancellationToken, Task> put, bool force = false, CancellationToken ct = default,
-        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false)
+        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false)
     {
         ct.ThrowIfCancellationRequested();
         if (failedAt is { } at && clock.GetElapsedTime(at) < retry) { return false; }
         try
         {
             var sent = await publisher.PublishAsync(put, share: share, force: force, ct: ct, relaySupportsSessionId: relaySupportsSessionId,
-                relaySupportsEvidence: relaySupportsEvidence);
+                relaySupportsEvidence: relaySupportsEvidence, relaySupportsSessionRole: relaySupportsSessionRole);
             if (sent)
             {
                 failedAt = null;
@@ -72,7 +73,7 @@ public sealed class FleetPublication
 
     // relaySupportsSessionId is what this connection's relay advertised; each connection passes its own.
     public async Task RunAsync(Func<JsonElement, CancellationToken, Task> put, Task disconnected, CancellationToken ct = default, bool relaySupportsSessionId = false,
-        bool relaySupportsEvidence = false)
+        bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false)
     {
         ct.ThrowIfCancellationRequested();
         if (disconnected.IsCompleted) { await disconnected; return; }
@@ -91,7 +92,7 @@ public sealed class FleetPublication
             var force = true;
             while (true)
             {
-                if (await PollAsync(put, force, token, relaySupportsSessionId, relaySupportsEvidence)) { force = false; }
+                if (await PollAsync(put, force, token, relaySupportsSessionId, relaySupportsEvidence, relaySupportsSessionRole)) { force = false; }
                 await Task.Delay(TimeSpan.FromSeconds(2), clock, token);
             }
         }

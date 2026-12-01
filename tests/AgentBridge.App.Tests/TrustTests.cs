@@ -503,6 +503,31 @@ public sealed class TrustTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_launch_waiting_at_a_question_names_the_machine_and_when_it_was_asking_and_offers_nothing_to_press()
+    {
+        var at = Make.T0.AddMinutes(30);
+        remoteTrust = [Question() with { WasAskingAt = at }];
+        var (_, card) = await OnRemoteAsync();
+        Assert.Equal("Codex is waiting at a question: answer at the machine Build server", card.Title);
+        Assert.Equal($"It was asking at {TimeZoneInfo.ConvertTime(at, main.Time.LocalTimeZone):t}. Its window is no longer read, so it can't be answered from here.", card.AtMachine);
+        Assert.False(card.CanAnswer);
+        Assert.False(card.ShowAllowHere);
+    }
+
+    [Fact]
+    public async Task A_launch_waiting_at_a_question_on_this_machine_does_not_offer_to_allow_answers_from_here()
+    {
+        var live = Question(answerable: false, atMachine: "Answer at the machine.") with { Workspace = "here" };
+        localTrust = [live, live with { Id = "q-2", WasAskingAt = Make.T0 }];
+        localHost.On(HostOps.Settings, _ => new SettingsResult(new HostSettingsView(true, RemoteFolderTrust: true), false));
+        var page = LaunchPage.Open(main, ui);
+
+        await Wait.UntilAsync(() => page.TrustQuestions.Count == 2 && page.TrustQuestions[0].ShowAllowHere, "Allow answering from this app");
+
+        Assert.False(page.TrustQuestions[1].ShowAllowHere);
+    }
+
+    [Fact]
     public async Task This_machines_question_is_never_answered_over_the_pipe_and_can_be_allowed_from_here()
     {
         // As the pipe lists it: never answerable there.

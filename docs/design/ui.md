@@ -820,7 +820,9 @@ their view models (`pwa/js/session-order.js`, `App.Core`), not in the markup.
   most every 5 seconds, and not while you are pointing at the list, a row or Needs you has
   focus, a finger is down or scrolling, or you are typing in a reply or answer. The last
   hold ending applies the pending batch once 5 seconds have passed. A new session or new
-  question goes to the top of its group at once; no other held move is released. In the PWA
+  question goes to the top of its group at once; no other held move is released, except that in
+  the Windows app a pin, unpin or group change (create, rename, delete, move to or from) shows
+  the whole waiting order at once, even while held. In the PWA
   these moves glide with `reorder`, neighbours with `shift`; reduced motion is instant,
   focus stays on the same element and scroll stays anchored. Approval targets still wait
   500 ms from rest and pass the synchronous target check (§5.3, #491/#559).
@@ -3763,6 +3765,8 @@ line does (the Windows card's failed/refused answer receipt is an exception, #22
 - **A folder-trust question the machine stops listing** is one neutral line, "*Machine* no longer
   lists this question.", for 5 s, and then goes. What the person's own answer did (started,
   declined, not confirmed) keeps its words.
+- **A launch left waiting at a question** (#4742) stays on Launch while listed: "*Agent* is waiting at a
+  question: answer at the machine *Machine*", folder, "It was asking at *time*" (local), no controls.
 
 Windows follows the same rule in its own words for the same lines (#1195); the PWA is checked by
 `test/answer.spec.mjs`, `reply.spec.mjs`, `stop.spec.mjs` and `launch.spec.mjs`.

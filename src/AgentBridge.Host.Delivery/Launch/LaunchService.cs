@@ -154,6 +154,8 @@ public sealed class LaunchServiceOptions
     public Func<FleetLimits?>? FleetAdmission { get; init; }
     public Func<WorkspaceConfig, WorktreeResult, string, string?>? AgentWorktreeCheck { get; init; }
     public Func<Guid, string, string, bool>? AgentWorktreeRefusalAudit { get; init; }
+    // The most launches left waiting at a question that are listed at once (#4742); a test lowers it.
+    internal int MostLeftListed { get; init; } = 16;
 
     // Brings sessions from the account's other machines (session.launch's transfer). Null: none.
     public ISessionFetcher? Transfers { get; init; }
@@ -219,6 +221,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly ILaunchCredentials? credentials;
     readonly ILaunchAccount? launchAccount;
     readonly List<Pending> pending = [];
+    // Launches no longer followed whose process still runs with no session, at a question only a person at the
+    // machine answers (#4742), each as it is listed from then on. Under pendingGate.
+    readonly List<(Pending Launch, TrustQuestion Listed)> leftAsking = [];
     // Every session id a launch has started an agent on (given, resumed, or the Codex session
     // bound to it), with its process: while that process runs, the session is not resumed
     // again, even after its launch has stopped being followed, and a Codex session bound to
@@ -805,6 +810,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool IsFleetWorker(string session, SessionProcess? process) => provenance.IsFleetWorker(session, process);
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
+    public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);
     public LaunchConfig FleetConfig => Config;
 
     public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
@@ -897,7 +903,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
-        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null);
+        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null);
 
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
@@ -1131,7 +1137,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var allowAll = (r.Permissions ?? Config.Permissions) == LaunchProtocol.AllowAll;
 
         return (new Plan(launcher, resolved.Executables[launcher.Id], directory, workspace?.Label, workspace?.Isolate == true ? workspace : null, resume, where,
-            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole), null);
+            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole), null);
     }
 
     // No account checker is a refusal, not a pass: production always wires one, and a launch must
@@ -1362,24 +1368,29 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 auditRegistered = prepare(Guid.Parse(launchId));
                 if (auditRegistered is null) { return Refused("the launch audit could not be written durably"); }
             }
+            // A resume here keeps what the session's own records say, whoever asks; only a new session's launch says anything new.
+            var sessionRole = plan.Resume is not null ? provenance.SessionRoleKept(sessionId) : plan.SessionRole;
+            // Depth 0 only for a person's new session, or a resume of one the record shows is a person's: an agent's or the fleet's
+            // launch is 1 (agent-launch-scope.md §4). Read before this launch writes its own row.
+            var depth = agentPrincipal is not null ? 1 : plan.Resume is null ? 0 : provenance.DepthKept(sessionId);
             // A crash before registration must not turn an unbound launch into an adoptable process.
             if (fleet && !fleetResume)
             {
                 // Atomic and durable: counted and reserved in the launch record's own lock (#2770).
                 if (options.FleetAdmission?.Invoke() is not { } fleetLimits) { return Refused("the fleet launch limits could not be read"); }
-                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id)) is { } full)
+                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id), sessionRole) is { } full)
                 { return Refused(full); }
             }
             else
             {
                 provenance.Preparing(key, sessionId, fleet ? "fleet" : null,
-                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume);
+                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, depth: depth, sessionRole: sessionRole);
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;
             if (credentials is not null && sessionId.Length > 0)
             {
-                try { environment[Launchers.TokenVariable] = fleet ? credentials.PrepareFleet(sessionId, launchId) : credentials.Prepare(sessionId, launchId); credentialIssued = environment[Launchers.TokenVariable] is not null; }
+                try { environment[Launchers.TokenVariable] = fleet ? credentials.PrepareFleet(sessionId, launchId) : credentials.Prepare(sessionId, launchId, depth); credentialIssued = environment[Launchers.TokenVariable] is not null; }
                 catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
                 {
                     log($"launch {Short(key)}: no agent credential was issued: {e.GetType().Name}");
@@ -1529,7 +1540,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     }
                     var question = StartupQuestions.Read(screen.Rows);
                     // A window that can't be read has not shown that its question went away.
-                    if (screen.Rows is not null) { p.LastRead = question; }
+                    if (screen.Rows is not null) { (p.LastRead, p.LastReadAt) = (question, now); }
                     p.Ready = p.Launcher.RegistersBeforeReady && StartupQuestions.CopilotReady(screen.Rows);
                     // Read again on every look while it waits: what is shown to a person is what
                     // the window shows now.
@@ -1544,6 +1555,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     }
                     if (question != p.Question && !p.Closed)
                     {
+                        // Before the question is listed: when it first asked is what its one notice is kept by.
+                        if (question == StartupQuestion.Trust) { p.TrustAt ??= now; }
                         p.Question = question;
                         if (question == StartupQuestion.Trust)
                         {
@@ -1558,7 +1571,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         else if (question == StartupQuestion.BypassPermissions)
                         {
                             // Turns other launches away as a trust question does, but is never one:
-                            // not listed, not answerable, and said for what it is (#149).
+                            // listed only once left (#4742), not answerable, and said for what it is (#149).
                             p.TrustAt ??= now;
                             log($"launch {Short(p.Key)}: {label} in {p.Where} is asking to confirm Bypass Permissions mode (Allow all); left for a person at the machine");
                             p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed,
@@ -1582,7 +1595,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // only seen by following, so stopping now would read a session that started as not.
                 if (now - p.At >= followFor && Volatile.Read(ref p.Answering) == 0)
                 {
-                    // #4710: one left waiting for a person must not read as one that was merely slow.
+                    // #4742: one left waiting for a person must not read as one that was merely slow.
                     var at = p.LastRead switch
                     {
                         StartupQuestion.Trust => "a folder-trust question",
@@ -1613,9 +1626,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var holding = false;
             // Outside pendingGate: the session's own process is read from the source.
             var alive = unready is null ? null : AgentHeld(p, unready);
+            // What waits for a person stays listed until they act or its process dies (#4742).
+            var asking = p.RegisteredAt is null && p.LastRead != StartupQuestion.None && starter.Running(p.Started) ? LeftAsking(p) : null;
+            if (asking is not null) { DropAnswered(); }
+            var full = false;
             lock (pendingGate)
             {
                 pending.Remove(p);
+                if (asking is not null) { leftAsking.Add((p, asking)); full = leftAsking.Count > options.MostLeftListed; }
                 if (unready is not null && alive is not null && !p.RegisteredLate)
                 {
                     neverReady[unready] = new Unready(alive, p.Launcher.Label, p.Launcher.RegistersBeforeReady,
@@ -1623,6 +1641,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     holding = true;
                 }
             }
+            if (full) { log($"launch {Short(p.Key)}: pid {p.Started.ProcessId} is waiting at a question but is not listed: {options.MostLeftListed} launches already are; it is listed once one of them goes"); }
             if (holding) { log($"launch {Short(p.Key)}: replies to session {Short(unready!)} wait for its own transcript activity or it exits"); }
             if (p.Reservation is { } token && p.Worktree is { } worktree)
             {
@@ -1882,12 +1901,64 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // The most a list carries: each is a few KiB, inside launch.options' budget.
     const int MostTrustQuestions = 4;
 
-    // Folder-trust questions launched agents are waiting on now, newest first.
+    // Folder-trust questions launched agents are waiting on now, newest first; then every launch left at a question
+    // when the host stopped reading its window, oldest first and at most MostLeftListed: a newer one waits for a place,
+    // so none can push another off.
     public IReadOnlyList<TrustQuestion> TrustQuestions()
     {
+        DropAnswered();
         List<Pending> waiting;
-        lock (pendingGate) { waiting = [.. pending.Where(x => x.Asks(StartupQuestion.Trust) && x.Trust is not null).OrderByDescending(x => x.TrustAt)]; }
-        return [.. waiting.Take(MostTrustQuestions).Select(Question)];
+        List<TrustQuestion> left;
+        int more;
+        lock (pendingGate)
+        {
+            waiting = [.. pending.Where(x => x.Asks(StartupQuestion.Trust) && x.Trust is not null).OrderByDescending(x => x.TrustAt)];
+            left = [.. leftAsking.Take(options.MostLeftListed).Select(x => x.Listed)];
+            more = leftAsking.Count - left.Count;
+        }
+        // Nothing that waits is silent: the last one listed says how many more there are, in a label every client shows.
+        if (more > 0) { left[^1] = left[^1] with { Label = $"{left[^1].Label} ({more} more waiting, not listed)" }; }
+        return [.. waiting.Take(MostTrustQuestions).Select(Question), .. left];
+    }
+
+    // A launch left asking goes only when its process has gone, or its session has appeared.
+    void DropAnswered()
+    {
+        List<(Pending Launch, TrustQuestion Listed)> left;
+        lock (pendingGate) { left = [.. leftAsking]; }
+        var over = left.Where(x => !starter.Running(x.Launch.Started) || Appeared(x.Launch)).ToHashSet();
+        if (over.Count > 0) { lock (pendingGate) { leftAsking.RemoveAll(over.Contains); } }
+    }
+
+    // By the id it was given; Codex, which picks its own, only by a session in the process started or one under it.
+    bool Appeared(Pending p) => p.SessionId.Length > 0
+        ? source.Get(p.SessionId) is not null
+        : source.Snapshot().Any(s => s.Agent == p.Launcher.Kind && source.ProcessOf(s.Id) is { } process && starter.Owns(p.Started, process.Id) == true);
+
+    // How a launch is listed once its window is no longer read: for the machine only, and as of the last read.
+    // A folder-trust question keeps its id, and when it first asked, which its one notice is kept by.
+    TrustQuestion LeftAsking(Pending p)
+    {
+        var asking = p.LastRead switch
+        {
+            StartupQuestion.Trust => "to trust its folder",
+            StartupQuestion.BypassPermissions => "to confirm Bypass Permissions mode (Allow all)",
+            _ => "for its hooks to be trusted",
+        };
+        var at = TimeZoneInfo.ConvertTime(p.LastReadAt, options.Time.LocalTimeZone);
+        return new TrustQuestion
+        {
+            Id = p.LastRead == StartupQuestion.Trust && p.Trust is { } shown ? shown.Id : p.Key.ToString(),
+            Agent = p.Launcher.Id,
+            Kind = p.Launcher.Kind,
+            Label = p.Launcher.Label,
+            Workspace = p.Launched.Workspace,
+            Folder = p.Launched.Cwd ?? p.Where,
+            AskedAt = p.TrustAt ?? p.At,
+            Answerable = false,
+            AtMachine = $"Waiting at a question: answer at the machine {options.MachineName}. It was asking at {at:HH:mm} (that machine's time) {asking}; its window is no longer read, so it can't be answered from here.",
+            WasAskingAt = p.LastReadAt,
+        };
     }
 
     // Why a folder-trust question cannot be answered from a person's device now, and what would
@@ -2158,8 +2229,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public Action<string>? AuditRegistered;
         public TaskCompletionSource<LaunchResult> Decided { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public volatile StartupQuestion Question;
-        // The question in the last window that could be read, said when following ends (#4710).
+        // The question in the last window that could be read, and when: said when following ends (#4742).
         public StartupQuestion LastRead;
+        public DateTimeOffset LastReadAt;
         // Seen to close after a person's Quit: it asks nothing from then on, whatever Question
         // says. Never unset, so a reader needs no lock against the follower's write (Asks).
         public volatile bool Closed;
