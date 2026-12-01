@@ -1277,6 +1277,17 @@ subject, the change's own number left out. It names the deleted test methods (a 
 `git diff main...HEAD --stat` and confirm it removes nothing that is not yours); this is the automatic backstop. It is **bounded** (#4490): the step fetches only the base's last 1000 commits, a line older than that
 is reported as not checked (never blamed on the shallow boundary), and a 90 s time box (read before each blame call of at most 500 lines; a git call itself has no timeout; the deleted tests are then named with one more git call, skipped with a note if the box is spent) and a 20,000-line budget stop it and say what it left (the clock is read only between blame calls and before the grep, so the only hard bound is the 5-minute step timeout, and a killed step prints no note). A local `blame.showRoot`, `diff.noprefix`, `diff.external` or `GIT_EXTERNAL_DIFF` cannot change what it reads (it passes `--no-root --no-ext-diff --no-textconv --inter-hunk-context=0` and fixed prefixes; `GIT_DIFF_OPTS` is not neutralised). On a pull request it runs as a step of `ci.yml`'s plan job (so on a draft too); through the catalog's command (`run.ps1`, Linux, ring 1) it compares only `HEAD^1` to `HEAD`, without `--pr`.
 
+### Offline slice-form lint
+
+`agent-bridge-quality slice-form-check --body FILE --size-lines N` checks the nine
+required slice fields and returns an ordered JSON `missingFields` list. Exit 0 means
+complete, 1 means missing/invalid fields, and 2 means invalid arguments/unreadable input.
+N is a **caller-supplied normalized estimate**, bounded to 1..400; the body's size field
+must be nonblank, but its free text is deliberately not cross-checked or normalized.
+This is non-authoritative local lint, not placement, a grant, label authority or verified
+future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
+the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
+
 ## 5. Coverage, timing, flakes and reports
 
 - **Coverage** (collected since #363, no gates yet): the `dotnet-coverage` tool (Cobertura,
