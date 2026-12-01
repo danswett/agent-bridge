@@ -20,6 +20,15 @@ so `pending`, restart loss and existing typing-rate limits remain truthful limit
 Protected durable payload recovery, batched safe-point draining, per-sender abuse
 coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
+
+The next core foundation supplies an **unwired** `DeliveryQueueStore`: one atomically
+renamed, flushed DPAPI CurrentUser blob per UUID in the private `delivery-queue`
+directory, binding body, authenticated sender/account and exact target process.
+The metadata journal can authenticate a recovered body only for an unambiguous
+never-handed-off enqueue/demotion. Orphans, changed bodies/targets, proven drops and
+any historical handoff cannot become new submissions. No production caller opens
+this store yet, so this foundation does not change `pending` into durable `queued`.
+Startup rebinding, draining and per-sender retention/coalescing remain dependent work.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."
