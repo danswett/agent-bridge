@@ -1,0 +1,103 @@
+using AgentBridge.App.Core;
+using AgentBridge.Local;
+using Xunit;
+
+public sealed partial class SettingsTests
+{
+    [Fact]
+    public async Task Workspace_approval_sends_only_the_confirmed_folder_and_label_without_restarting_or_trusting()
+    {
+        await Connected();
+        host.On(HostOps.WorkspaceAdd, _ => new { result = "added", restartRequired = true });
+        await settings.ApproveWorkspaceAsync(@"C:\projects\folder with spaces", "My project");
+        var sent = Assert.Single(host.Sent(HostOps.WorkspaceAdd));
+        Assert.Equal(["path", "label"], sent.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(@"C:\projects\folder with spaces", sent.GetProperty("path").GetString());
+        Assert.Equal("My project", sent.GetProperty("label").GetString());
+        Assert.StartsWith("Folder approval saved.", settings.WorkspaceApprovalStatus);
+        Assert.Contains("Restart under Host on this machine", settings.WorkspaceApprovalStatus);
+        Assert.Contains("reload launch choices", settings.WorkspaceApprovalStatus);
+        Assert.DoesNotContain(host.Received, r => r.Op is HostOps.Restart or HostOps.Stop or HostOps.Settings or AgentBridge.Protocol.LaunchProtocol.Launch);
+        Assert.True(settings.CanApproveWorkspace);
+    }
+
+    [Theory]
+    [InlineData("label-in-use", "different label")]
+    [InlineData("already-approved", "already approved")]
+    [InlineData("system-folder", "System folders")]
+    [InlineData("not-local", "fixed drive")]
+    [InlineData("busy", "Another change")]
+    [InlineData("config-unreadable", "could not read or save")]
+    [InlineData("person-only", "Only a person")]
+    [InlineData("future-code", "refused")]
+    public async Task Workspace_approval_refusals_are_actionable_and_never_report_success(string code, string words)
+    {
+        await Connected();
+        host.On(HostOps.WorkspaceAdd, _ => new { result = "refused", code });
+        await settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
+        Assert.Contains(words, settings.WorkspaceApprovalStatus);
+        Assert.DoesNotContain("approval saved", settings.WorkspaceApprovalStatus);
+        Assert.Single(host.Sent(HostOps.WorkspaceAdd));
+    }
+
+    [Theory]
+    [InlineData(true, null)]
+    [InlineData(false, "read-only")]
+    public async Task Workspace_approval_rechecks_the_host_after_the_persons_dialog(bool legacy, string? readOnly)
+    {
+        await ConnectedWith(FakeHost.StatusOf(agentHaBridge: legacy ? "legacy bridge" : null) with { ReadOnly = readOnly });
+        Assert.False(settings.CanApproveWorkspace);
+        await settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
+        Assert.Empty(host.Sent(HostOps.WorkspaceAdd));
+        Assert.Contains("unavailable", settings.WorkspaceApprovalStatus);
+    }
+
+    [Fact]
+    public async Task Workspace_approval_is_unavailable_without_the_capability_or_connection()
+    {
+        await Connected();
+        await connection.DisposeAsync();
+        host.Capabilities.Remove(HostOps.WorkspacesCapability);
+        connection = host.Connect(ui);
+        settings = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        await Connected();
+        Assert.False(settings.CanApproveWorkspace);
+        await settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
+        await connection.DisposeAsync();
+        Assert.False(settings.CanApproveWorkspace);
+        await settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
+        Assert.Empty(host.Sent(HostOps.WorkspaceAdd));
+    }
+
+    [Fact]
+    public async Task Workspace_approval_prevents_overlapping_writes_and_does_not_retry_an_unconfirmed_response()
+    {
+        await Connected();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(HostOps.WorkspaceAdd, async _ => { await FakeHost.Until(release.Task); return new { result = "added" }; });
+        var first = settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
+        try
+        {
+            await Wait.UntilAsync(() => host.Sent(HostOps.WorkspaceAdd).Count == 1, "folder approval");
+            Assert.False(settings.CanApproveWorkspace);
+            await settings.ApproveWorkspaceAsync(@"C:\projects\other", null);
+        }
+        finally { release.TrySetResult(); await first; }
+        Assert.Single(host.Sent(HostOps.WorkspaceAdd));
+        Assert.Contains("did not confirm", settings.WorkspaceApprovalStatus);
+        Assert.DoesNotContain("approval saved", settings.WorkspaceApprovalStatus);
+        Assert.True(settings.CanApproveWorkspace);
+    }
+
+    [Fact]
+    public async Task Workspace_approval_shows_pipe_errors_without_claiming_success_or_retrying()
+    {
+        await Connected();
+        host.On(HostOps.WorkspaceAdd, _ => throw new InvalidOperationException("person-only"));
+        await settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
+        Assert.NotNull(settings.Error);
+        Assert.Contains("not confirmed", settings.WorkspaceApprovalStatus);
+        Assert.Single(host.Sent(HostOps.WorkspaceAdd));
+        Assert.True(settings.CanApproveWorkspace);
+    }
+}
