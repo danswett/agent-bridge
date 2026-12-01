@@ -17,7 +17,7 @@ internal sealed record LaneNoticeEvent(LaneNotice Notice, DeliveryState? State, 
 // Composes the lane delivery path (docs/message-delivery.md, Phase 1) behind agentMessaging.laneDelivery AND
 // liteKill.On. With either off, nothing here is built: no journal, no key, no scheduler. Only Resolve builds them.
 // The journal cannot open: the lane refuses for the rest of this host run (a restart is the retry); there is no
-// legacy idle-only fallback. Authority stays in memory and the journal is audit only (owner decision, Option A).
+// legacy idle-only fallback. Restart recovery rechecks the saved account/process against current host authority.
 internal sealed class LaneComposition : IDisposable
 {
     readonly Func<AgentMessagingSettings> settings;
@@ -26,16 +26,21 @@ internal sealed class LaneComposition : IDisposable
     readonly ISessionReplier replier;
     readonly Func<DeliveryJournal> open;
     readonly Action<string> log;
+    readonly Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? recovery;
+    readonly Func<DeliveryQueueStore> openQueue;
     readonly object sync = new();
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
     DeliveryJournal? journal;
+    long? recoveryProbe;
     DeliveryLaneScheduler? scheduler;
     string? refusal;
     int draining;
 
     public LaneComposition(Func<AgentMessagingSettings> settings, Func<bool> modeOn, DeliveryGate gate, ISessionReplier replier,
         LaneScreens screens, string folder, Action<string> log, TimeProvider? time = null,
-        Func<DeliveryJournal>? open = null)
+        Func<DeliveryJournal>? open = null,
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? recovery = null,
+        Func<DeliveryQueueStore>? openQueue = null)
     {
         this.settings = settings;
         this.modeOn = modeOn;
@@ -43,6 +48,8 @@ internal sealed class LaneComposition : IDisposable
         this.replier = replier;
         Screens = screens;
         this.log = log;
+        this.recovery = recovery;
+        this.openQueue = openQueue ?? (() => new DeliveryQueueStore(folder));
         Time = time ?? TimeProvider.System;
         this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log));
     }
@@ -74,9 +81,12 @@ internal sealed class LaneComposition : IDisposable
             try
             {
                 journal = open();
+                var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time)
-                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation) };
+                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), QueueStore = queue };
+                if (queue is not null && recovery is not null)
+                { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
                 return new(LaneStatus.Ready, scheduler);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
@@ -84,26 +94,38 @@ internal sealed class LaneComposition : IDisposable
                 journal?.Dispose();
                 journal = null;
                 scheduler = null;
-                refusal = "the delivery journal could not be opened, so lane delivery is refused";
-                log($"lane delivery refused for this run: the delivery journal could not be opened ({e.GetType().Name}); there is no fallback");
+                refusal = "the delivery journal or queue could not be opened, so lane delivery is refused";
+                log($"lane delivery refused for this run: the delivery journal or queue could not be opened ({e.GetType().Name}); there is no fallback");
                 return new(LaneStatus.Refused, null, refusal);
             }
         }
     }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
-        Func<bool>? revoked = null)
+        Func<bool>? revoked = null, DeliveryQueueItem? durable = null)
     {
         if (Resolve() is not { Status: LaneStatus.Ready, Scheduler: { } lane })
         { return new(DeliveryOfferState.Refused, $"Target {target}: lane delivery is not available."); }
         // The scheduler keeps this predicate for every later fence, so it must carry the switches too.
-        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked);
+        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, durable: durable);
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
         return status;
     }
 
-    // These observe only: they never build the journal or the scheduler.
+    // Built observes only; recovery probes can initialize a newly enabled lane.
     DeliveryLaneScheduler? Built { get { lock (sync) { return scheduler; } } }
+    internal string[] RecoverTargets()
+    {
+        if (recovery is null) { return []; }
+        lock (sync)
+        {
+            var now = Time.GetTimestamp();
+            if (scheduler is null && recoveryProbe is { } at && Time.GetElapsedTime(at, now) < TimeSpan.FromSeconds(30)) { return []; }
+            recoveryProbe = now;
+            return Resolve().Scheduler?.PendingTargets() ?? [];
+        }
+    }
+    internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 
     public bool HasPending(string session) => Built?.HasPending(session) == true;
 

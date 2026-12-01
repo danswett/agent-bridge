@@ -17,13 +17,13 @@ public sealed class DeliveryQueueStoreTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var item = Item(); var store = new DeliveryQueueStore(folder);
-        store.Save(item); store.Save(item);
+        Assert.True(store.Save(item)); Assert.True(store.Save(item with { At = item.At.AddMinutes(1) }));
         var bytes = File.ReadAllBytes(Assert.Single(Directory.GetFiles(Path.Combine(folder, "delivery-queue"))));
         Assert.DoesNotContain(item.Body, Encoding.UTF8.GetString(bytes));
-        Assert.Equal(item, Assert.Single(new DeliveryQueueStore(folder).ReadAll()));
-        Assert.Throws<InvalidDataException>(() => store.Save(item with { Body = "different" }));
+        Assert.Equal(item, Assert.Single(new DeliveryQueueStore(folder).ReadAll(Assert.Fail)));
+        Assert.False(store.Save(item with { Body = "different" }));
         store.Remove(item.Request);
-        Assert.Empty(store.ReadAll());
+        Assert.Empty(store.ReadAll(Assert.Fail));
     }
 
     [Fact]
@@ -33,7 +33,10 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         var item = Item(); var store = new DeliveryQueueStore(folder); store.Save(item);
         var file = Assert.Single(Directory.GetFiles(Path.Combine(folder, "delivery-queue")));
         File.WriteAllBytes(file, [1, 2, 3]);
-        Assert.Throws<CryptographicException>(() => new DeliveryQueueStore(folder).ReadAll());
+        Assert.False(store.Save(item));
+        var good = Item(); store.Save(good); List<string> logs = []; List<Guid> unavailable = [];
+        Assert.Equal(good, Assert.Single(new DeliveryQueueStore(folder).ReadAll(logs.Add, unavailable.Add)));
+        Assert.Equal([item.Request], unavailable); Assert.Single(logs);
     }
 
     [Theory]

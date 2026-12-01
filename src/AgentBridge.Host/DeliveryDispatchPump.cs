@@ -39,6 +39,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
             run.Owner = this;
         }
         lane.Offered += Wake; lane.Notices += Notice; source.Changed += Changed;
+        foreach (var target in lane.RecoverTargets()) { Wake(target); }
     }
 
     bool Available()
@@ -73,7 +74,11 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 if (slot.Removed) { Cancel(slot); slot.Dirty = false; }
             }
         }
-        if (change.Kind != SessionChangeKind.Removed) { Wake(change.Id); }
+        if (change.Kind != SessionChangeKind.Removed)
+        {
+            if (!lane.Initialized) { foreach (var target in lane.RecoverTargets()) { Wake(target); } }
+            Wake(change.Id);
+        }
     }
     void Notice(LaneNoticeEvent notice) { if (notice.JournalUncertain) { Stop(true); } }
     void Start(string session, Slot slot)

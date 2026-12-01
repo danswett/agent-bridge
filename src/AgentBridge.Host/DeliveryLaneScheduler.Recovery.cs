@@ -1,0 +1,32 @@
+namespace AgentBridge.Host;
+
+internal sealed partial class DeliveryLaneScheduler
+{
+    internal string[] PendingTargets()
+    {
+        lock (sync) { return sessions.Keys.Where(id => Head(id) is not null).ToArray(); }
+    }
+
+    internal void Restore(IEnumerable<DeliveryQueueItem> payloads,
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> authority)
+    {
+        lock (sync)
+        {
+            var items = payloads.ToDictionary(item => item.Request);
+            // Journal insertion order preserves FIFO even for offers with identical receipt timestamps.
+            foreach (var record in journal.PendingRecords())
+            {
+                if (!Guid.TryParseExact(record.Header.Id, "D", out var id) || !items.TryGetValue(id, out var saved) ||
+                    saved.Target != record.Session || saved.Sender.From != record.Header.From ||
+                    !journal.RecoverPending(saved.Target, id, saved.Body, out var header) || header is null)
+                { continue; }
+                var fence = authority(saved);
+                fences[(saved.Target, header.Id)] = (saved.Sender, fence.Current, fence.Revoked);
+                if (!sessions.TryGetValue(saved.Target, out var lanes)) { sessions[saved.Target] = lanes = new(); }
+                var sender = saved.Sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent;
+                (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender));
+                recoverable.Add(id);
+            }
+        }
+    }
+}

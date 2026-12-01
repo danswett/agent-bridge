@@ -4,6 +4,20 @@ namespace AgentBridge.Host;
 
 public sealed partial class DeliveryJournal
 {
+    internal DeliveryJournalRecord[] PendingRecords()
+    {
+        lock (gate) { return latest.Values.Where(record => record.State is "enqueued" or "demoted").ToArray(); }
+    }
+
+    internal void PayloadUnavailable(Guid id)
+    {
+        lock (gate)
+        {
+            if (Find(id) is { State: "enqueued" or "demoted" } record)
+            { unverified.Add((record.Session, record.Header.Id)); }
+        }
+    }
+
     // Recovered payloads must match the authenticated pre-handoff record. A handoff anywhere in
     // history stays inert, even if a later record claims "enqueued" after an uncertain submission.
     internal bool RecoverPending(string session, Guid request, string body, out DeliveryHeader? header)

@@ -24,14 +24,14 @@ internal sealed class DeliveryQueueStore
 
     string FileOf(Guid request) => Path.Combine(folder, request.ToString("N") + ".bin");
 
-    internal void Save(DeliveryQueueItem item)
+    internal bool Save(DeliveryQueueItem item)
     {
         Validate(item);
         var path = FileOf(item.Request);
         if (File.Exists(path))
         {
-            if (Read(path) != item) { throw new InvalidDataException("Queued UUID is already bound to another offer."); }
-            return;
+            try { return Read(path) with { At = item.At } == item; }
+            catch (Exception e) when (Unavailable(e)) { return false; }
         }
         var plain = JsonSerializer.SerializeToUtf8Bytes(item, ProtocolJson.Options);
         try
@@ -47,6 +47,7 @@ internal sealed class DeliveryQueueStore
                     stream.Flush(true);
                 }
                 File.Move(temp, path);
+                return true;
             }
             finally { if (File.Exists(temp)) { File.Delete(temp); } }
         }
@@ -62,8 +63,23 @@ internal sealed class DeliveryQueueStore
         { throw new InvalidDataException("Queued delivery lacks its authenticated binding."); }
     }
 
-    internal DeliveryQueueItem[] ReadAll() => Directory.EnumerateFiles(folder, "*.bin")
-        .Select(Read).ToArray();
+    internal DeliveryQueueItem[] ReadAll(Action<string> log, Action<Guid>? unavailable = null)
+    {
+        List<DeliveryQueueItem> items = [];
+        foreach (var file in Directory.EnumerateFiles(folder, "*.bin"))
+        {
+            try { items.Add(Read(file)); }
+            catch (Exception e) when (Unavailable(e))
+            {
+                log($"queued payload unavailable ({e.GetType().Name}); no recovery or delivery claim");
+                if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out var id)) { unavailable?.Invoke(id); }
+            }
+        }
+        return [.. items];
+    }
+
+    static bool Unavailable(Exception e) =>
+        e is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException or JsonException or ArgumentException;
 
     DeliveryQueueItem Read(string path)
     {

@@ -96,8 +96,8 @@ public sealed class LiteDeliver(
         // A query is never a send: without a lane here (a Claude target stays on the legacy path) a replay is refused and nothing is typed.
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
-        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked) : lane!.Offer(offered, to, from, text, current, revoked);
+        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, durable) : lane!.Offer(offered, to, from, text, current, revoked, durable: durable);
         try { safe = Escape(lane is null ? text : DeliveryEnvelope.NormalizeBody(text)); }
         catch (ArgumentException) { return Refused(LiteCodes.NotReplyTarget); } // not valid Unicode
         var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId :
@@ -146,7 +146,9 @@ public sealed class LiteDeliver(
                 source.Get(id) is { Agent: AgentKind.Copilot, Question: null } live && live.ProcessId == pid &&
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
             if (!WithinRate(id)) { return Refused(LiteCodes.Busy); }
-            return Told(Offer(request, id, sender, laneBody, Current, Revoked));
+            var durable = incarnation is null ? null : new DeliveryQueueItem(request, id, target, sender, laneBody,
+                body.Account, incarnation, time.GetUtcNow());
+            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy); }
         if (!await ComposerEmptyAsync(session.Agent, pid, busyQueue, ct)) { return Refused(LiteCodes.ComposerNotEmpty); }
