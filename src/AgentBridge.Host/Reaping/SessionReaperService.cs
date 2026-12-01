@@ -72,7 +72,8 @@ public sealed class SessionReaperService : IAsyncDisposable
                 };
             }
             catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException
-                or InvalidOperationException or OperationCanceledException or TimeoutException)
+                or InvalidOperationException or OperationCanceledException or TimeoutException
+                or System.ComponentModel.Win32Exception or System.Security.SecurityException or ArgumentException)
             {
                 receipt = receipt with { Problem = $"evidence unavailable ({e.GetType().Name}); all sessions kept" };
                 log($"session reaper: {receipt.Problem}");

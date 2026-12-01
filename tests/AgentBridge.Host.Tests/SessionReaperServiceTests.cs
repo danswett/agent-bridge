@@ -162,6 +162,26 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Discovery_failure_is_receipted_and_the_next_scheduled_cycle_recovers()
+    {
+        var receipts = Channel.CreateUnbounded<SessionReaperReceipt>();
+        var calls = 0;
+        await using var service = Service(_ => Interlocked.Increment(ref calls) == 1
+            ? throw new System.ComponentModel.Win32Exception("private fixture detail")
+            : Task.FromResult(Evidence with { Snapshot = Evidence.Snapshot with { At = clock.GetUtcNow(),
+                Sessions = [SessionReaperPolicyTests.Builder() with { At = clock.GetUtcNow() }] } }));
+        service.Completed += receipt => receipts.Writer.TryWrite(receipt);
+        service.Start();
+        var failed = await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotNull(failed.Problem);
+        Assert.DoesNotContain("private fixture detail", failed.Problem);
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var recovered = await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(recovered.Problem);
+        Assert.Single(recovered.Kept);
+    }
+
+    [Fact]
     public async Task Receipt_io_failure_is_not_reported_as_a_successful_cycle()
     {
         Directory.CreateDirectory(folder);
