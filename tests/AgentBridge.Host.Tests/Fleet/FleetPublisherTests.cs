@@ -192,6 +192,26 @@ public sealed class FleetPublisherTests
         Assert.False(record.TryGetProperty("sig", out _));
     }
 
+    // Guards check the roster name exactly, and a title is whatever a person or an agent wrote.
+    [Fact]
+    public async Task A_session_title_never_reaches_the_roster_name()
+    {
+        source.Sessions = [.. source.Sessions.Select((s, i) => s with { Title = $"SG Title {i}" })];
+        var named = source.Sessions[0].Id;
+        var publisher = new FleetPublisher(source, "machine", id => id == named ? "SG Builder" : null, time);
+        Assert.True(await publisher.PublishAsync(Put));
+        source.Sessions[0] = source.Sessions[0] with { Title = "SG Quality" };
+        Assert.True(await publisher.PublishAsync(Put, force: true));
+
+        foreach (var record in sent)
+        {
+            var sessions = record.GetProperty("sessions").EnumerateArray();
+            Assert.Equal("SG Builder", Assert.Single(sessions, s => s.TryGetProperty("name", out _)).GetProperty("name").GetString());
+            Assert.DoesNotContain("SG Title", record.GetRawText());
+            Assert.DoesNotContain("SG Quality", record.GetRawText());
+        }
+    }
+
     [Fact]
     public async Task Changes_are_coalesced_heartbeats_refresh_and_reconnect_republishes_without_resetting_sequence()
     {

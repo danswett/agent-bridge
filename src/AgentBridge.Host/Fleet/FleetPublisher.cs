@@ -10,7 +10,7 @@ namespace AgentBridge.Host.Fleet;
 
 // Keep one instance for the host's lifetime, including across relay reconnects.
 public sealed class FleetPublisher(ISessionSource source, string machine, Func<string, string?>? name = null, TimeProvider? time = null,
-    Func<JsonElement, JsonElement>? sign = null)
+    Func<JsonElement, JsonElement>? sign = null, Func<string, SessionProcess?, string?>? sessionRole = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -24,7 +24,7 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
     // Called at least every two seconds; force the first snapshot on each new connection.
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
-        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false)
+        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -52,6 +52,7 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                     {
                         id, node, name = displayName is not null && FleetNames.IsValidName(displayName) ? displayName : null,
                         sessionId = relaySupportsSessionId ? FleetSessionId.ForNode(s.Id, node) : null,
+                        sessionRole = relaySupportsSessionRole ? SessionRoles.Known(sessionRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
                         state = s.Status, since = s.StatusSince,
                         startedAt = source.ProcessOf(s.Id) is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,

@@ -316,3 +316,4 @@ finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
 if ($script:failures) { throw "$script:failures retry assertions failed." }
+& (Join-Path $PSScriptRoot 'test-product-shards.ps1')

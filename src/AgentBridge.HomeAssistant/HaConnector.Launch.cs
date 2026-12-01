@@ -267,9 +267,10 @@ public sealed partial class HaConnector
             return;
         }
         if (!press.Present || press.Value == launchPressHandled) { return; }
-        // The prompt payload first, and read for certain: unreadable is not "no request", which
-        // would launch an agent's press with the card's settings (Allow all, say, for a request
-        // that asked to be asked). The press waits for the next pass instead.
+        // The prompt payload first: a read that throws is not "no request", which would launch an
+        // agent's press with the card's settings (Allow all, say, for a request that asked to be
+        // asked), so the press waits for the next pass. A sensor that answers as missing or
+        // unavailable does not wait: an agent's press is refused below.
         HaState? payload;
         try { payload = await ha.GetStateAsync(LaunchEntity("sensor", "new_prompt_payload"), ct); }
         catch (Exception e) when (e is not (OperationCanceledException or AgentHaBridgeRunning))
@@ -318,6 +319,14 @@ public sealed partial class HaConnector
             if (launchBusy)
             {
                 log("Home Assistant connector: Launch pressed while a launch is still starting; nothing more launched");
+                return;
+            }
+            // An agent's request may ask for less than the card allows, so its press launches from
+            // the card only when the payload was read and holds no request that went unused.
+            if (driver == "agent" && (read.Kind == "stale" ? StaleRequest : PayloadWasRead(payload) ? null : UnreadRequest) is { } closed)
+            {
+                log($"Home Assistant connector: an agent's Launch press refused: {closed}");
+                await LaunchNoteAsync(closed, ct);
                 return;
             }
             await LaunchFromCardAsync(pressed, payloadSkip ? null : payload, driver, principal, now, ct);
@@ -374,6 +383,17 @@ public sealed partial class HaConnector
         }
         Dispatch(request, id, pressed, driver, principal, launched, null);
     }
+
+    const string UnreadRequest = "Launch refused: this machine could not read the launch request, so nothing was started. Publish it again and press Launch.";
+    const string StaleRequest = "Launch refused: the launch request was not published just before this press, so nothing was started. Publish it again and press Launch.";
+
+    // Positively read: the sensor answered with its attributes, and is neither unavailable nor
+    // empty. A cleared slot then passes; a request on a payload with no stamp (state unknown) does not.
+    static bool PayloadWasRead(HaState? payload) =>
+        payload is { State: not ("" or "unavailable"), Attributes.ValueKind: JsonValueKind.Object }
+        && (payload.State != "unknown" || (!Holds(payload.Attributes, "request") && !Holds(payload.Attributes, "settings")));
+
+    static bool Holds(JsonElement attributes, string name) => attributes.TryGetProperty(name, out var v) && v.ValueKind != JsonValueKind.Null;
 
     const string RecordUnusable = "Launch refused: this machine's record of launch requests (launch-requests.json) can't be used, so no request with an id is launched; see the host's log.";
 
@@ -476,7 +496,8 @@ public sealed partial class HaConnector
     async Task LaunchFromCardAsync(string pressed, HaState? payload, string driver, string? principal, DateTimeOffset now, CancellationToken ct)
     {
         var offered = launchOptions!;
-        var agentName = (await StateOrNullAsync(LaunchEntity("select", "new_agent"), ct))?.State;
+        var agentName = await CardChoiceAsync("agent", ct);
+        if (agentName is null) { return; }
         if (Stale(agentName)) { agentName = DefaultAgent(offered)?.Label; }
         var agent = AgentNamed(offered, agentName);
         if (agent is null && offered.Agents.Count > 0)
@@ -487,7 +508,8 @@ public sealed partial class HaConnector
 
         string? resume = null;
         string? resumeLabel = null;
-        var resumeState = (await StateOrNullAsync(LaunchEntity("select", "new_resume"), ct))?.State;
+        var resumeState = await CardChoiceAsync("resume", ct);
+        if (resumeState is null) { return; }
         if (!Stale(resumeState) && resumeState != HaContract.NewSessionOption)
         {
             if (!resumeByLabel.TryGetValue(resumeState!, out var chosen))
@@ -503,7 +525,8 @@ public sealed partial class HaConnector
         string? workspace = null;
         if (resume is null)
         {
-            workspace = (await StateOrNullAsync(LaunchEntity("select", "new_workspace"), ct))?.State;
+            workspace = await CardChoiceAsync("workspace", ct);
+            if (workspace is null) { return; }
             if (Stale(workspace)) { workspace = offered.Defaults.Workspace; }
             if (offered.Workspaces.Count > 0 && !offered.Workspaces.Any(w => w.Label == workspace))
             {
@@ -512,13 +535,15 @@ public sealed partial class HaConnector
             }
         }
 
-        var (prompt, box) = await CardPromptAsync(payload, ct);
+        if (await CardPromptAsync(payload, ct) is not { } words) { return; }
+        var (prompt, box) = words;
 
         string? profile = null;
         var profiles = Agency(offered)?.Profiles ?? [];
         if (agent?.Id == "agency" && profiles.Count > 0)
         {
-            profile = (await StateOrNullAsync(LaunchEntity("select", "new_profile"), ct))?.State;
+            profile = await CardChoiceAsync("profile", ct);
+            if (profile is null) { return; }
             if (Stale(profile)) { profile = Agency(offered)?.Defaults?.Profile ?? profiles[0]; }
             if (!profiles.Contains(profile!, StringComparer.Ordinal))
             {
@@ -532,15 +557,17 @@ public sealed partial class HaConnector
         var tuning = new Dictionary<string, string?>(StringComparer.Ordinal);
         foreach (var (axis, _, _) in HaContract.TuningAxes)
         {
-            var value = (await StateOrNullAsync(LaunchEntity("select", $"new_{axis}"), ct))?.State;
+            var value = await CardChoiceAsync(axis, ct);
+            if (value is null) { return; }
             var offeredValues = agent is null ? [] : axis switch { "model" => agent.Models, "effort" => agent.Efforts, _ => agent.Contexts };
-            tuning[axis] = value == HaContract.TuningDefault ? "" : value is not null && offeredValues.Contains(value, StringComparer.Ordinal) ? value : null;
+            tuning[axis] = value == HaContract.TuningDefault ? "" : offeredValues.Contains(value, StringComparer.Ordinal) ? value : null;
         }
 
-        // Only the exact Allow all allows all (Test-BridgePermissionAllowsAll); unreadable is the
-        // machine's own setting.
-        var permissionState = (await StateOrNullAsync(LaunchEntity("select", "new_permissions"), ct))?.State;
-        string? permissions = Stale(permissionState) ? null : permissionState!.Trim() == HaContract.PermissionAllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask;
+        // Only the exact Allow all allows all (Test-BridgePermissionAllowsAll). A selector holding
+        // no value asks: the machine's own setting may allow all.
+        var permissionState = await CardChoiceAsync("permissions", ct);
+        if (permissionState is null) { return; }
+        var permissions = permissionState.Trim() == HaContract.PermissionAllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask;
 
         var request = new LaunchRequest
         {
@@ -560,11 +587,39 @@ public sealed partial class HaConnector
         Dispatch(request, null, pressed, driver, principal, launched, prompt.Length > 0 ? new Consumed(box, PayloadStamp(payload)) : null);
     }
 
-    // Get-DaemonLaunchPrompt: the payload's whole prompt when it has one, else the box's; and
-    // what the box held, so only that is cleared once the launch is done with it.
-    async Task<(string Prompt, string? Box)> CardPromptAsync(HaState? payload, CancellationToken ct)
+    // What a card selector holds for a press. A read that fails or times out, or an entity missing
+    // or unavailable, is not an unset selector: the press is refused, said on the note, and null.
+    // So is a resume selector holding no value: it does not say a new session was chosen.
+    async Task<string?> CardChoiceAsync(string key, CancellationToken ct)
     {
-        var typed = (await StateOrNullAsync(LaunchEntity("text", "new_prompt"), ct))?.State;
+        string? state = null;
+        // The client's own time limit ends a read as a cancellation; only the connector's stop is one.
+        try { state = (await ha.GetStateAsync(LaunchEntity("select", $"new_{key}"), ct))?.State; }
+        catch (Exception e) when (e is not AgentHaBridgeRunning && !ct.IsCancellationRequested) { }
+        if (state is not (null or "" or "unavailable") && !(key == "resume" && state == "unknown")) { return state; }
+        var refusal = $"Launch refused: the card's {key} selector could not be read, so nothing was started. Press Launch again.";
+        log($"Home Assistant connector: {refusal}");
+        await LaunchNoteAsync(refusal, ct);
+        return null;
+    }
+
+    // Get-DaemonLaunchPrompt: the payload's whole prompt when it has one, else the box's; and
+    // what the box held, so only that is cleared once the launch is done with it. Null when the
+    // box's read ran out of time: the press is refused, said on the note.
+    async Task<(string Prompt, string? Box)?> CardPromptAsync(HaState? payload, CancellationToken ct)
+    {
+        string? typed = null;
+        try { typed = (await ha.GetStateAsync(LaunchEntity("text", "new_prompt"), ct))?.State; }
+        // The client's two time limits: a cancellation when no answer came, a TimeoutException
+        // when the answer stalled. Only the connector's stop is a cancellation of its own.
+        catch (Exception e) when (e is TimeoutException or OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            const string refusal = "Launch refused: the card's prompt box could not be read in time, so nothing was started. Press Launch again.";
+            log($"Home Assistant connector: {refusal}");
+            await LaunchNoteAsync(refusal, ct);
+            return null;
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or AgentHaBridgeRunning)) { }
         if (payload is not null && !Stale(payload.State) && payload.Attributes is { ValueKind: JsonValueKind.Object } a
             && a.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(t.GetString()))
         {
@@ -598,7 +653,8 @@ public sealed partial class HaConnector
             {
                 foreach (var pair in settings.EnumerateObject())
                 {
-                    if (!LaunchSettings.Contains(pair.Name, StringComparer.Ordinal))
+                    // sessionRole (#4745) is the host's own setting, so the daemon's recorded list and words stay as they are.
+                    if (!LaunchSettings.Contains(pair.Name, StringComparer.Ordinal) && pair.Name != "sessionRole")
                     {
                         problem = $"Launch refused: unknown setting '{pair.Name}' - a launch takes {string.Join(", ", LaunchSettings)}.";
                         break;
@@ -729,6 +785,7 @@ public sealed partial class HaConnector
             Effort = tuning["effort"],
             Context = tuning["context"],
             Permissions = permissions,
+            SessionRole = Get("sessionRole") is { Length: > 0 } sessionRole ? sessionRole : null,
             Prompt = read.Text.Length > 0 ? read.Text : null,
         };
         return (request, Launched(offered, request, resumeLabel), null);
