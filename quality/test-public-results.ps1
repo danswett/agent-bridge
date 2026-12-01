@@ -151,6 +151,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $used 'left.txt'), 'x')
     & pwsh -NoProfile -NonInteractive -File $stage -Results (Join-Path $scratch 'one') -Out $used *> $null
     Require ($LASTEXITCODE -eq 1 -and @(Get-ChildItem -LiteralPath $used).Count -eq 1) 'An existing output folder must be refused and left alone.'
+    & (Join-Path $PSScriptRoot 'test-ci-diagnostics.ps1') -Trx $sample
     Write-Host 'PASS: published test results carry class, method, outcome and times only, and refuse what they cannot check.'
 }
 finally {

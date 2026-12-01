@@ -484,69 +484,39 @@ jobs:
             dotnet tool run reportgenerator -reports:TestResults/coverage.cobertura.xml -targetdir:TestResults/coverage-report "-reporttypes:Cobertura;JsonSummary;Html" "-title:agent-bridge $env:MATRIX_OS"
           }
           pwsh -NoProfile -File build/test-report.ps1 -CoverageSummary TestResults/coverage-report/Summary.json -TestResults TestResults -Title ".NET tests: $env:MATRIX_OS" >> $env:GITHUB_STEP_SUMMARY
-      - name: Keep the coverage report and test results
+      - name: Rebuild public coverage and test results
+        id: public-results
+        if: (success() || failure()) && env.DOTNET_TARGET != '' && (runner.environment == 'github-hosted' || runner.environment == 'self-hosted')
+        shell: pwsh
+        run: ./quality/stage-ci-diagnostics.ps1 -Kind coverage -Results TestResults -Out "$env:RUNNER_TEMP/public-product-results"
+      - name: Keep the public coverage counts and test results
         id: keep-results
-        # GitHub-hosted runners only: these files can carry details of the machine they ran on, and this repository's
-        # artifacts are public (quality/README.md §5). An unknown environment uploads nothing.
-        if: (success() || failure()) && runner.environment == 'github-hosted'
+        # Both known runner pools publish rebuilt evidence only; never raw coverage, logs or paths (§5).
+        if: (success() || failure()) && steps.public-results.outcome == 'success'
         # upload-artifact does not retry a network error (ECONNRESET) itself: one retry below, only if this upload failed.
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.os }}
-          path: |
-            TestResults/coverage-report/
-            TestResults/**/*.trx
-          if-no-files-found: ignore
+          path: ${{ runner.temp }}/public-product-results/
+          if-no-files-found: error
           retention-days: 14
-      - name: Keep the coverage report and test results (one retry)
-        if: (success() || failure()) && runner.environment == 'github-hosted' && steps.keep-results.outcome == 'failure'
+      - name: Keep the public coverage counts and test results (one retry)
+        if: (success() || failure()) && steps.public-results.outcome == 'success' && steps.keep-results.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.os }}
-          path: |
-            TestResults/coverage-report/
-            TestResults/**/*.trx
-          if-no-files-found: ignore
+          path: ${{ runner.temp }}/public-product-results/
+          if-no-files-found: error
           retention-days: 14
           # The failed attempt may have left the name taken.
           overwrite: true
-      - name: Stage only valid hang execution sequences
-        if: failure()
-        id: hang-sequences
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $out = Join-Path $env:RUNNER_TEMP 'public-hang-sequences'
-          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
-          $settings = [Xml.XmlReaderSettings]::new()
-          $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-          $settings.XmlResolver = $null
-          $index = 0
-          foreach ($file in Get-ChildItem TestResults -Recurse -File -Filter '*_Sequence.xml' -ErrorAction SilentlyContinue) {
-            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked sequence input refused' }
-            for ($item = $file.Directory; $null -ne $item; $item = $item.Parent) {
-              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked sequence directory refused' }
-            }
-            $reader = [Xml.XmlReader]::Create($file.FullName, $settings)
-            try {
-              $xml = [Xml.XmlDocument]::new()
-              $xml.XmlResolver = $null
-              $xml.Load($reader)
-              if ($xml.DocumentElement.Name -ne 'TestSequence' -or
-                  @($xml.DocumentElement.ChildNodes | Where-Object { $_ -is [Xml.XmlElement] -and $_.Name -ne 'Test' }).Count) {
-                throw 'Unexpected execution sequence format'
-              }
-              $xml.Save((Join-Path $out "sequence-$(($index++)).xml"))
-            }
-            finally { $reader.Dispose() }
-          }
-      - name: Keep the hang execution sequences, never process dumps
-        if: failure() && steps.hang-sequences.outcome == 'success'
+      - name: Keep public hang outcomes, never raw sequences or dumps
+        if: failure() && steps.public-results.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-hang-${{ matrix.os }}
-          path: ${{ runner.temp }}/public-hang-sequences/sequence-*.xml
+          path: ${{ runner.temp }}/public-product-results/trx/
           if-no-files-found: ignore
           retention-days: 14
       - name: The NativeAOT injector types into a real console
@@ -868,45 +838,16 @@ jobs:
         run: |
           Write-Output "::error title=app (win-arm64)::the self-test failed on both attempts (#2026); the package, installer input and SBOM above are uploaded"
           exit 1
-      - name: Stage named self-test text, never WER dumps or archives
+      - name: Rebuild public self-test counts and exit status
         if: always()
         id: selftest-text
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $source = Join-Path $env:RUNNER_TEMP 'selftest'
-          $out = Join-Path $env:RUNNER_TEMP 'public-selftest'
-          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
-          $utf8 = [Text.UTF8Encoding]::new($false, $true)
-          function Read-DiagnosticText([string]$path) {
-            $file = Get-Item -LiteralPath $path
-            for ($item = $file.Directory; $null -ne $item; $item = $item.Parent) {
-              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic directory refused' }
-            }
-            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic input refused' }
-            $text = $utf8.GetString([IO.File]::ReadAllBytes($file.FullName)).TrimStart([char]0xFEFF)
-            if ($text -match '[\x00-\x08\x0B\x0C\x0E-\x1F]' -or $text -match '^(MDMP|PAGEDUMP|PAGEDU64|PK\x03\x04|\x7FELF)') {
-              throw 'Binary diagnostic input refused'
-            }
-            return $text
-          }
-          foreach ($name in 'result.json', 'app-exit-cause.json', 'app.stderr.log', 'app.log', 'app-crash-analysis.txt') {
-            $path = Join-Path $source $name
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-            $text = Read-DiagnosticText $path
-            if ($name.EndsWith('.json')) { $null = ConvertFrom-Json -InputObject $text -ErrorAction Stop }
-            [IO.File]::WriteAllText((Join-Path $out $name), $text, $utf8)
-          }
+        run: ./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest" -RetryResults "$env:RUNNER_TEMP/selftest-retry" -Out "$env:RUNNER_TEMP/public-selftest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.environment == 'github-hosted' && steps.selftest-text.outcome == 'success'
         with:
           name: app-self-test-${{ matrix.runtime }}
-          path: |
-            ${{ runner.temp }}/public-selftest/result.json
-            ${{ runner.temp }}/public-selftest/app-exit-cause.json
-            ${{ runner.temp }}/public-selftest/app.stderr.log
-            ${{ runner.temp }}/public-selftest/app.log
-            ${{ runner.temp }}/public-selftest/app-crash-analysis.txt
+          path: ${{ runner.temp }}/public-selftest/
           retention-days: 7
       # Last, so a reused ab-ci machine keeps no build server of this job's (CachePolicy; ab-ci-smoke.yml does the same).
       - name: Stop this job's build servers
@@ -992,50 +933,16 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: ./build/test-app-self-test-cause.ps1 -Evidence "$env:RUNNER_TEMP/selftest/installed/app-exit-cause.json"
-      - name: Stage named installed self-test text, never WER dumps or archives
+      - name: Rebuild public installed self-test counts and exit status
         if: always()
         id: installed-selftest-text
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $source = Join-Path $env:RUNNER_TEMP 'selftest'
-          $out = Join-Path $env:RUNNER_TEMP 'public-installed-selftest'
-          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
-          $utf8 = [Text.UTF8Encoding]::new($false, $true)
-          function Read-DiagnosticText([string]$path) {
-            $file = Get-Item -LiteralPath $path
-            for ($item = $file.Directory; $null -ne $item; $item = $item.Parent) {
-              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic directory refused' }
-            }
-            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic input refused' }
-            $text = $utf8.GetString([IO.File]::ReadAllBytes($file.FullName)).TrimStart([char]0xFEFF)
-            if ($text -match '[\x00-\x08\x0B\x0C\x0E-\x1F]' -or $text -match '^(MDMP|PAGEDUMP|PAGEDU64|PK\x03\x04|\x7FELF)') {
-              throw 'Binary diagnostic input refused'
-            }
-            return $text
-          }
-          foreach ($name in 'installer-input.json', 'installed/result.json', 'installed/app-exit-cause.json', 'installed/app.stderr.log', 'installed/app.log', 'installed/setup.log', 'installed/distribution-evidence.json', 'installed/app-crash-analysis.txt') {
-            $path = Join-Path $source $name
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-            $text = Read-DiagnosticText $path
-            if ($name.EndsWith('.json')) { $null = ConvertFrom-Json -InputObject $text -ErrorAction Stop }
-            $target = Join-Path $out $name
-            New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
-            [IO.File]::WriteAllText($target, $text, $utf8)
-          }
+        run: ./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest/installed" -Out "$env:RUNNER_TEMP/public-installed-selftest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.environment == 'github-hosted' && steps.installed-selftest-text.outcome == 'success'
         with:
           name: app-installer-self-test-${{ matrix.runtime }}
-          path: |
-            ${{ runner.temp }}/public-installed-selftest/installer-input.json
-            ${{ runner.temp }}/public-installed-selftest/installed/result.json
-            ${{ runner.temp }}/public-installed-selftest/installed/app-exit-cause.json
-            ${{ runner.temp }}/public-installed-selftest/installed/app.stderr.log
-            ${{ runner.temp }}/public-installed-selftest/installed/app.log
-            ${{ runner.temp }}/public-installed-selftest/installed/setup.log
-            ${{ runner.temp }}/public-installed-selftest/installed/distribution-evidence.json
-            ${{ runner.temp }}/public-installed-selftest/installed/app-crash-analysis.txt
+          path: ${{ runner.temp }}/public-installed-selftest/
           retention-days: 7
 
   publish-gate:

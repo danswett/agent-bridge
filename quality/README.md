@@ -1225,16 +1225,18 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
   pinned in `.config/dotnet-tools.json`) around `dotnet test` for .NET, with no test project
   changed. Node's built-in coverage for the PWA's unit tests, later Playwright's V8 coverage,
   and `swift test --enable-code-coverage` for Apple. ReportGenerator merges them per OS per run
-  into the `coverage-<os>` artifacts and the job summary. The baseline at #363: 86.3% of lines
+  into the job summary; `coverage-<os>` retains numeric totals and rebuilt TRX only. The baseline at #363: 86.3% of lines
   and 76.5% of branches on Windows, 83.8% and 75.1% on Linux (which skips Windows-only tests),
   and 76.4% of lines in the PWA. HostLauncher has no tests.
-  - **A self-hosted runner uploads no coverage or self-test artifact.** This repository's
-    artifacts are public, and TRX, coverage and self-test files as the tools write them can
-    carry details of the machine they ran on. So `coverage-<os>`, `app-self-test-<runtime>` and
-    `app-installer-self-test-<runtime>` are uploaded only when `runner.environment` is
-    `github-hosted`; any other value uploads nothing. A self-hosted `product` leg still writes
-    its report to the job summary but keeps no TRX artifact, so `shard-plan` (§4) needs a
-    hosted run's.
+  - **Public diagnostic artifacts are rebuilt, never copied** (`quality/stage-ci-diagnostics.ps1`).
+    Both known `product` runner pools may publish numeric coverage totals and sanitized TRX;
+    unknown environments publish nothing. App/installed-self-test artifacts remain hosted-only,
+    containing failure/exit status, failed-check count and result-presence booleans per attempt.
+    Raw coverage XML/HTML, self-test JSON/logs, hang sequences, dumps and archives are never uploaded.
+    Hang artifacts use rebuilt TRX with fixed watchdog/abort messages instead. Original local
+    evidence and all test, packaging and release verdicts are unchanged; missing coverage is
+    explicitly unavailable, malformed input prevents publication, and no raw-file fallback exists.
+    This does not enable self-hosted routing or satisfy runner admission.
   - **Gates:** no global percentage, which mostly rewards trivial tests. Instead:
     1. **Diff coverage**: changed lines are at least 80% covered in ring 1. It's advisory for
        the first month, then required.
@@ -1249,8 +1251,8 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
     acknowledgement, and terminal UI state. The last phase distinguishes pipe progress from
     UI settlement; it does not extend the wait or replace delivered/byte assertions.
     UI settlement uses the view model's status/tone, independently of the delivery state.
-- **Publishable test results** (`quality/stage-test-results.ps1`, for self-hosted runners;
-  `ci.yml` does not run it yet). This repository's artifacts are public, so the script copies
+- **Publishable test results** (`quality/stage-test-results.ps1`, used by `ci.yml`'s diagnostic
+  staging on either runner pool). This repository's artifacts are public, so the script copies
   no file or element: it writes new `results-<n>.trx` files (a retry's under
   `retry-results/`) from an allow-list.
   - **Written:** each test's class and method without arguments, the assembly's file name,
@@ -1556,8 +1558,8 @@ Each phase is a few PRs, and each PR leaves CI green and useful on its own.
 
 **Phase 0: see what we have (week 1)**
 1. This folder: the plan and the catalog (this PR).
-2. Coverage and timing collected on every run and uploaded from GitHub-hosted runners (§5;
-   no gates). A first coverage-floor and duration baseline.
+2. Coverage and timing collected on every run; only rebuilt public diagnostics are uploaded
+   from known runner pools (§5; no coverage gates). A first coverage-floor and duration baseline.
 3. CodeQL, dependency review, secret scanning with push protection, and gitleaks as an
    opt-in pre-commit hook.
 4. `Category` traits on the process-level tests in Host.Delivery and Hooks.
