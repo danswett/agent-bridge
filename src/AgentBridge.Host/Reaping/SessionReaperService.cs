@@ -73,6 +73,7 @@ public sealed class SessionReaperService : IAsyncDisposable
                         .Select(row => row.Eligible ? row with { Eligible = false, Reason = "dry-run: eligible" } : row).ToArray(),
                 };
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested || stop.IsCancellationRequested) { throw; }
             catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException
                 or InvalidOperationException or OperationCanceledException or TimeoutException
                 or System.ComponentModel.Win32Exception or System.Security.SecurityException or ArgumentException)
@@ -80,12 +81,19 @@ public sealed class SessionReaperService : IAsyncDisposable
                 receipt = receipt with { Problem = $"evidence unavailable ({e.GetType().Name}); all sessions kept" };
                 log($"session reaper: {receipt.Problem}");
             }
+            ct.ThrowIfCancellationRequested();
+            stop.Token.ThrowIfCancellationRequested();
             try { WriteReceipt(receipt, retentionSettings); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
                 or NotSupportedException or System.Security.SecurityException)
             { log($"session reaper receipt unavailable ({e.GetType().Name}); no ending permitted"); throw; }
             log($"session reaper dry-run: ended=0 kept={receipt.Kept.Count}; receipt={receipt.Id}.json");
-            Completed?.Invoke(receipt);
+            foreach (Action<SessionReaperReceipt> subscriber in Completed?.GetInvocationList() ?? [])
+            {
+                try { subscriber(receipt); }
+                catch (Exception e) when (NonFatal(e))
+                { log($"session reaper subscriber unavailable ({e.GetType().Name}); receipt persisted"); }
+            }
             return receipt;
         }
         finally { gate.Release(); }
@@ -99,8 +107,8 @@ public sealed class SessionReaperService : IAsyncDisposable
             do
             {
                 try { await CycleAsync(stop.Token); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
-                    or NotSupportedException or System.Security.SecurityException)
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
+                catch (Exception e) when (NonFatal(e))
                 { log($"session reaper cycle unavailable ({e.GetType().Name}); next attempt in fifteen minutes"); }
             } while (await timer.WaitForNextTickAsync(stop.Token));
         }
@@ -171,8 +179,19 @@ public sealed class SessionReaperService : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) { return; }
-        await stop.CancelAsync();
-        if (loop is not null) { await loop; }
-        stop.Dispose();
+        try
+        {
+            try { await stop.CancelAsync(); }
+            catch (Exception e) when (NonFatal(e))
+            { log($"session reaper cancellation unavailable ({e.GetType().Name}); shutdown continues"); }
+            try { if (loop is not null) { await loop; } }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception e) when (NonFatal(e))
+            { log($"session reaper loop unavailable ({e.GetType().Name}); shutdown continues"); }
+        }
+        finally { stop.Dispose(); }
     }
+
+    static bool NonFatal(Exception error) =>
+        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException);
 }

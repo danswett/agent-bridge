@@ -88,6 +88,7 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     [InlineData("incomplete")]
     [InlineData("stale")]
     [InlineData("exception")]
+    [InlineData("canceled")]
     public async Task Unavailable_or_foreign_discovery_writes_an_explicit_sanitized_problem(string problem)
     {
         await using var service = Service(_ => Task.FromResult(problem switch
@@ -95,6 +96,7 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
             "foreign" => Evidence with { Snapshot = Evidence.Snapshot with { Machine = "other" } },
             "incomplete" => Evidence with { Snapshot = Evidence.Snapshot with { Complete = false, Sessions = [] } },
             "stale" => Evidence with { Snapshot = Evidence.Snapshot with { At = clock.GetUtcNow().AddMinutes(-2), Sessions = [] } },
+            "canceled" => throw new OperationCanceledException("private fixture detail"),
             _ => throw new IOException("private fixture detail"),
         }));
         var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
@@ -187,8 +189,7 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await stop.CancelAsync();
         await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-        var canceled = await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.NotNull(canceled.Problem);
+        Assert.False(receipts.Reader.TryRead(out _));
         clock.Advance(TimeSpan.FromMinutes(15));
         Assert.Equal(2, calls);
     }
@@ -239,16 +240,103 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
             Assert.True(reader.IsThreadPoolThread);
             Assert.True(reader.IsBackground);
             await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-            var failed = await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.NotNull(failed.Problem);
-            Assert.Empty(failed.Ended);
-            Assert.Empty(failed.Kept);
+            Assert.False(receipts.Reader.TryRead(out _));
         }
         finally
         {
             release.Set();
             await exited.Task.WaitAsync(TimeSpan.FromSeconds(10));
         }
+    }
+
+    [Fact]
+    public async Task Throwing_subscriber_is_logged_without_blocking_other_subscribers_or_later_ticks()
+    {
+        var receipts = Channel.CreateUnbounded<SessionReaperReceipt>();
+        var failures = Channel.CreateUnbounded<string>();
+        await using var service = new SessionReaperService(folder, "fixture-vm",
+            _ => Task.FromResult(Evidence with { Snapshot = Evidence.Snapshot with { At = clock.GetUtcNow() } }),
+            () => Settings, line => { if (line.Contains("subscriber unavailable")) { failures.Writer.TryWrite(line); } }, clock);
+        service.Completed += _ => throw new ApplicationException("private subscriber detail");
+        service.Completed += receipt => receipts.Writer.TryWrite(receipt);
+        service.Start();
+        var failure = await failures.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.DoesNotContain("private subscriber detail", failure);
+        var first = await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(first.Problem);
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var next = await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(next.Problem);
+        Assert.NotEqual(first.Id, next.Id);
+        Assert.Empty(next.Ended);
+        await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public async Task Unexpected_cycle_failure_is_logged_and_the_next_tick_recovers()
+    {
+        var failures = Channel.CreateUnbounded<string>();
+        var receipts = Channel.CreateUnbounded<SessionReaperReceipt>();
+        var calls = 0;
+        await using var service = new SessionReaperService(folder, "fixture-vm",
+            _ => Task.FromResult(Evidence with { Snapshot = Evidence.Snapshot with { At = clock.GetUtcNow() } }),
+            () => Interlocked.Increment(ref calls) == 1 ? throw new FormatException("private config detail") : Settings,
+            line => { if (line.Contains("cycle unavailable")) { failures.Writer.TryWrite(line); } }, clock);
+        service.Completed += receipt => receipts.Writer.TryWrite(receipt);
+        service.Start();
+        var failure = await failures.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.DoesNotContain("private config detail", failure);
+        Assert.False(receipts.Reader.TryRead(out _));
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var recovered = await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(recovered.Problem);
+        Assert.Empty(recovered.Ended);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Requested_cancellation_is_not_an_evidence_failure_receipt(bool shutdown)
+    {
+        using var cancel = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var service = new SessionReaperService(folder, "fixture-vm", async ct =>
+        {
+            entered.SetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return Evidence;
+        }, () => Settings, log.Add, clock, shutdown ? cancel.Token : default);
+        var completed = false;
+        service.Completed += _ => completed = true;
+        var cycle = service.CycleAsync(shutdown ? default : cancel.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await cancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cycle.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.False(completed);
+        Assert.False(Directory.Exists(folder));
+        Assert.DoesNotContain(log, line => line.Contains("evidence unavailable"));
+    }
+
+    [Fact]
+    public async Task Faulted_loop_is_logged_during_disposal_without_replacing_the_callers_error()
+    {
+        await using var service = new SessionReaperService(folder, "fixture-vm", _ => Task.FromResult(Evidence),
+            () => Settings, log.Add, new BrokenTimer());
+        var callerError = new IOException("caller fixture");
+        var error = await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            try { service.Start(); throw callerError; }
+            finally { await service.DisposeAsync(); }
+        });
+        Assert.Same(callerError, error);
+        Assert.Contains(log, line => line.Contains("loop unavailable (InvalidOperationException)"));
+        Assert.DoesNotContain(log, line => line.Contains("private timer detail"));
+    }
+
+    sealed class BrokenTimer : TimeProvider
+    {
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            throw new InvalidOperationException("private timer detail");
     }
 
     [Fact]
