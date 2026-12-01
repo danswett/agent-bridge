@@ -436,22 +436,17 @@ Staging has its own keys in `kv-abrelay-stg-wus2`; rotating them affects only th
 
 ## Who approves a production deploy
 
-The `production` required reviewer was removed following the owner's Dec 1, 2026 10:51 PT decision.
-Image deploys automatically follow staging smoke on `main`, superseding Nov 23's SRE approval,
-not Quality's merge gates. Production smoke/recovery share one serialized job; manual
-`workflow_dispatch` rollback remains available without approval.
+The `production` required reviewer was removed per the owner's Dec 1, 2026 10:51 PT decision.
+Image deploys automatically follow staging smoke on `main`, superseding Nov 23's SRE approval, not Quality's merge gates.
+Production smoke/recovery share one serialized job; manual `workflow_dispatch` rollback needs no approval.
 
-This does not authorize changes to enforce flags, kill switches, repository settings or variables,
-or credentials. Infrastructure is still applied by a person with `infra/deploy.ps1`, never by CI.
+No enforce-flag, kill-switch, repository-setting, variable or credential changes are authorized; `infra/deploy.ps1` remains person-only, never CI.
 
 ## Rollback
 
-- **Failed production smoke:** the production job automatically restores the validated latest-ready
-  digest it captured before rollout and runs RelaySmoke against the restored version, including
-  `relay.slipgates.com` when enabled. The run stays
-  failed; inspect its errors and summary. If rollback or recovery smoke fails, SRE must intervene.
-  Recovery does not recursively roll back again. This is a smoke gate, not a timed bake or
-  device-reconnection monitor ([issue 577](https://github.com/danswett/agent-bridge/issues/577)).
+- **Failed production smoke:** automatically restore the validated pre-rollout latest-ready digest; RelaySmoke checks its restored version
+  and enabled `relay.slipgates.com`. The run stays failed. Inspect errors/summary; failed rollback/recovery smoke needs SRE.
+  No recursive rollback, timed bake or device-reconnection monitoring ([issue 577](https://github.com/danswett/agent-bridge/issues/577)).
 - **A bad build found later, or a manual recovery:** run `relay.yml` (Actions, *Relay deploy*, *Run workflow* on `main`) with
   `rollback_to=<digest>`, the `sha256:…` from the pre-rollout validation's "Rollback target"
   summary. This is the previously ready image; the roll script's "before"/"roll back" summary
