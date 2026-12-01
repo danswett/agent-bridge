@@ -604,7 +604,7 @@ jobs:
       # cannot be cleared here, so it is only reported (code scanning, from main). The image had no
       # high or critical finding, fixed or not, when this was added (#433). To accept one for a
       # while, list it in .trivyignore with a reason and an exp: date. The database comes first,
-      # from mirror.gcr.io or else ghcr.io (install-trivy's download-db.ps1); with neither, the
+      # from mirror.gcr.io or else ghcr.io (the quality CLI's trivy-db); with neither, the
       # install fails and nothing is scanned. Both scans use only that database.
       - name: Install Trivy
         if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
@@ -698,7 +698,7 @@ jobs:
           name: relay-image-sarif
           path: ${{ runner.temp }}/sarif
       - if: steps.sarif.outcome == 'success'
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: ${{ runner.temp }}/sarif/relay-image.sarif
           category: relay-image
