@@ -1,0 +1,94 @@
+using System.Text;
+using System.Xml;
+using System.Xml.Linq;
+
+namespace AgentBridge.Quality;
+
+static class NugetMirrorConfigCommand
+{
+    internal const string Usage = """
+          nuget-mirror-config --out FILE [--mode generic|ab-ci] [--source-file FILE]
+              Offline XML generation only: source text comes verbatim from stdin or a fixture
+              file, never an argument. Requires an owned, new output file; applies no settings.
+              Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
+              host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
+        """;
+    const string Host = "packagefeedproxy.microsoft.io";
+    static readonly string[] Certificates = [
+        "1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D",
+        "5A2901D6ADA3D18260B9C6DFE2133C95D74B9EEF6AE0E5DC334C8454D1477DF4",
+        "0E5F38F57DC1BCC806D8494F4F90FBCEDD988B46760709CBEEC6F4219AA6157D"];
+
+    internal static int Run(IReadOnlyList<string> args, TextWriter output, TextReader? input = null)
+    {
+        try
+        {
+            if (args.Count == 1 && args[0] is "--help" or "-h")
+            {
+                output.WriteLine(Usage);
+                return 0;
+            }
+            var options = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (var i = 0; i < args.Count; i++)
+            {
+                var name = args[i];
+                if (name is not ("--out" or "--mode" or "--source-file") ||
+                    i + 1 == args.Count || string.IsNullOrWhiteSpace(args[i + 1]) ||
+                    args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
+                    !options.TryAdd(name, args[++i]))
+                    throw new ArgumentException();
+            }
+            if (!options.TryGetValue("--out", out var path))
+                throw new ArgumentException();
+            var mode = options.GetValueOrDefault("--mode") ?? "generic";
+            if (mode is not ("generic" or "ab-ci"))
+                throw new ArgumentException();
+            var source = options.TryGetValue("--source-file", out var file)
+                ? File.ReadAllText(file) : (input ?? Console.In).ReadToEnd();
+            XmlConvert.VerifyXmlChars(source);
+            if (!Uri.TryCreate(source, UriKind.Absolute, out var uri))
+                throw new ArgumentException();
+            if (mode == "ab-ci")
+            {
+                // Uri normalizes away :443; the original authority must also match exactly.
+                var end = source.IndexOfAny(['/', '?', '#'], Math.Min(8, source.Length));
+                var authority = source.Length >= 8 ? source[8..(end < 0 ? source.Length : end)] : "";
+                if (!source.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                    !authority.Equals(Host, StringComparison.OrdinalIgnoreCase) ||
+                    !uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) ||
+                    !uri.Host.Equals(Host, StringComparison.OrdinalIgnoreCase) ||
+                    uri.UserInfo.Length != 0 || !uri.Authority.Equals(uri.Host, StringComparison.OrdinalIgnoreCase) ||
+                    uri.Query.Length != 0 || uri.Fragment.Length != 0)
+                    throw new ArgumentException();
+                source = uri.AbsoluteUri;
+            }
+            var root = new XElement("configuration");
+            if (mode == "ab-ci")
+                root.Add(new XElement("config", Add("signatureValidationMode", "require")));
+            foreach (var section in new[] { "packageSources", "auditSources" })
+                root.Add(new XElement(section, new XElement("clear"), Add("mirror", source)));
+            if (mode == "ab-ci")
+                root.Add(new XElement("fallbackPackageFolders", new XElement("clear")),
+                    new XElement("trustedSigners", new XElement("repository",
+                        new XAttribute("name", "nuget.org"), new XAttribute("serviceIndex", "https://api.nuget.org/v3/index.json"),
+                        Certificates.Select(c => new XElement("certificate", new XAttribute("fingerprint", c),
+                            new XAttribute("hashAlgorithm", "SHA256"), new XAttribute("allowUntrustedRoot", "false"))))));
+            var fullPath = Path.GetFullPath(path);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+            using (var stream = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var writer = XmlWriter.Create(stream, new XmlWriterSettings { Indent = true, Encoding = new UTF8Encoding(false) }))
+                new XDocument(root).Save(writer);
+            output.WriteLine("nuget-mirror-config: wrote config.");
+            return 0;
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException or XmlException or NotSupportedException)
+        {
+            // Exception messages can contain source text or secret-bearing file names.
+            output.WriteLine("nuget-mirror-config: invalid options/source or unreadable input/unwritable new output.");
+            return 2;
+        }
+    }
+
+    static XElement Add(string key, string value)
+        => new("add", new XAttribute("key", key), new XAttribute("value", value));
+}

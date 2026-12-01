@@ -915,6 +915,16 @@ reads the mirror. Overriding only the package sources (`--source`) isn't enough:
 tries nuget.org from `nuget.config`, and its NU1900 warning is an error here. Unset, nothing
 changes, and the committed `nuget.config`, which CI uses, keeps nuget.org.
 
+**Additive offline native generator:** `agent-bridge-quality nuget-mirror-config --out FILE
+[--mode generic|ab-ci] [--source-file FILE]` reads source text verbatim from stdin or a
+fixture file, never a source-valued argument. It writes only a new, explicitly supplied
+owned output, refusing overwrite; it does not apply settings or restore packages.
+Generic mode preserves the raw absolute URI/folder as the sole package and audit source.
+`ab-ci` permits only HTTPS `packagefeedproxy.microsoft.io` without userinfo, any explicit
+port (including `:443`), query or fragment; it writes the normalized URI, requires the
+three committed nuget.org SHA256 certificates and clears fallback folders. Errors/status
+never echo input. Existing PowerShell builders, tests, callers and CI wiring remain active.
+
 ### CI: speed, runners and what gates main
 
 Owner decisions of Nov 22 and 23, 2026 (recorded on #2454 by the Chief; Part of #2454 and #2225). The target is a pull
