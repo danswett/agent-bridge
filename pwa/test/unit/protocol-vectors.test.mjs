@@ -490,6 +490,8 @@ const NOT_REPLAYED = {
   ManageState: 'the PWA does not manage machines yet (#801)',
   ManageResult: 'the PWA does not manage machines yet (#801)',
   Attention: 'read within Session once the PWA shows attention (#800); until then Session leaves it unread',
+  AgentFailure: 'contract-only attention metadata, not populated or read by the PWA yet (#2127)',
+  AutoRecovery: 'contract-only attention metadata, not populated or read by the PWA yet (#2127)',
   TranscriptObservation: 'metadata for coordinator census, not displayed by the PWA (#2739)',
   // The PWA shows what a reboot took once Design's spec lands (#780, client slice); until then
   // it ignores machine.restore and reads a restored push as a question (title and body only).
