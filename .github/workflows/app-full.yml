@@ -1,0 +1,125 @@
+name: FULL app preparation
+
+# A3a: additive definition, deliberately not called until the remaining split is integrated.
+on:
+  workflow_call:
+    inputs:
+      ci-run-id:
+        description: Completed successful main-push FAST run
+        required: true
+        type: string
+      tested:
+        description: Exact commit verified by the FULL trigger
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'danswett/agent-bridge' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tested: ${{ steps.fast.outputs.tested }}
+      version: ${{ steps.fast.outputs.version }}
+    steps:
+      - name: Bind app bytes and version to successful FAST evidence
+        id: fast
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAST_RUN_ID: ${{ inputs.ci-run-id }}
+          EXPECTED_SHA: ${{ inputs.tested }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:FAST_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or $env:EXPECTED_SHA -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'FULL app requires a positive FAST run ID and an exact tested SHA'
+          }
+          $json = gh api "repos/$env:REPOSITORY/actions/runs/$env:FAST_RUN_ID"
+          if ($LASTEXITCODE) { throw 'Cannot read the FAST run' }
+          $run = ($json -join "`n") | ConvertFrom-Json
+          if ([string]$run.id -cne $env:FAST_RUN_ID -or $run.head_sha -cne $env:EXPECTED_SHA -or
+              $run.head_branch -cne 'main' -or $run.event -cne 'push' -or
+              $run.status -cne 'completed' -or $run.conclusion -cne 'success' -or
+              $run.path -cne '.github/workflows/ci.yml' -or
+              $run.head_repository.full_name -cne $env:REPOSITORY -or
+              [string]$run.run_number -cnotmatch '^[1-9][0-9]*$') {
+            throw 'FAST evidence does not prove this repository, tested commit and version'
+          }
+          "tested=$($run.head_sha)", "version=0.1.$($run.run_number)" | Add-Content $env:GITHUB_OUTPUT
+
+  app:
+    name: FULL app preparation (win-x64)
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      APP_VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.tested }}
+          persist-credentials: false
+      - name: Isolate build state before any local action
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install job-local vpk
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'vpk'
+          dotnet tool install vpk --version 1.2.161 --tool-path $tools
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tools | Add-Content $env:GITHUB_PATH
+      - name: Build and pack the verified commit, without publishing a release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED: ${{ needs.verify.outputs.tested }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          ./build/release-notes.ps1 -Repository $env:REPOSITORY -Commit $env:TESTED -Out out/app/notes.md
+          ./build/pack-app.ps1 -Version $env:APP_VERSION -Runtime win-x64 -Out out/app -Release -DeltaFrom "https://github.com/$env:REPOSITORY" -ReleaseNotes out/app/notes.md
+      - name: Published x64 self-test, strictly required
+        shell: pwsh
+        run: ./build/app-ci-self-test.ps1 -Publish out/app/publish -Result "$env:RUNNER_TEMP/selftest/result.json"
+      - uses: ./.github/actions/install-trivy
+      - name: SBOM of those same published bytes
+        shell: pwsh
+        run: ./build/app-ci-sbom.ps1 -Publish out/app/publish -Version $env:APP_VERSION -Runtime win-x64 -Out "$env:RUNNER_TEMP/sbom"
+      - name: Tested unsigned packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-app-win-x64-${{ env.APP_VERSION }}
+          path: out/app/releases
+          if-no-files-found: error
+          retention-days: 30
+      - name: Published bytes for later signing integration
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-app-publish-win-x64-${{ env.APP_VERSION }}
+          path: out/app/publish
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+      - name: Matching x64 SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-sbom-win-x64-${{ env.APP_VERSION }}
+          path: ${{ runner.temp }}/sbom
+          if-no-files-found: error
+          retention-days: 30
+      - name: Stop this job's build servers
+        if: always()
+        run: dotnet build-server shutdown
