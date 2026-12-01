@@ -28,6 +28,71 @@ public sealed class GrantCommandsTests : IDisposable
         StringWriter? output = null) => GrantCommands.Run(args, refused ?? (() => false), Audit,
         () => Store, () => Policy, _ => json, confirm ?? (digest => digest), key, output ?? new(), new StringWriter(), clock);
 
+    [Fact]
+    public void First_list_names_the_missing_lock_without_creating_files_or_poisoning_issue()
+    {
+        Assert.True(Audit.Bootstrap());
+        var store = Store;
+        var before = Directory.GetFiles(Folder, "*", SearchOption.AllDirectories);
+        var error = new StringWriter();
+        Assert.Equal(4, GrantCommands.Run(["grants", "list"], () => false, Audit, () => store, () => Policy,
+            _ => "", _ => null, key, new StringWriter(), error, clock));
+        Assert.Contains("Missing (grant-lock: FileNotFoundException)", error.ToString());
+        Assert.Equal(before, Directory.GetFiles(Folder, "*", SearchOption.AllDirectories));
+        Assert.True(store.Issue(Grant()).Usable);
+    }
+
+    [Fact]
+    public void Store_IO_refusal_names_the_step_and_type_but_never_the_exception_message()
+    {
+        var store = Store;
+        Assert.True(store.Issue(Grant()).Usable);
+        File.Delete(Path.Combine(Folder, GrantStore.FileName));
+        Directory.CreateDirectory(Path.Combine(Folder, GrantStore.FileName));
+        var error = new StringWriter();
+        Assert.Equal(4, GrantCommands.Run(["grants", "list"], () => false, Audit, () => store, () => Policy,
+            _ => "", _ => null, key, new StringWriter(), error, clock));
+        Assert.Contains("Unreadable (grant-file: ", error.ToString());
+        Assert.Contains("Exception)", error.ToString());
+        Assert.DoesNotContain(root, error.ToString());
+    }
+
+    [Theory]
+    [InlineData(true, 0), InlineData(true, 4), InlineData(false, 4)]
+    public async Task Desktop_console_waits_after_success_or_refusal_but_not_for_other_callers(bool desktop, int code)
+    {
+        using var input = new StringReader("person-enter\n");
+        var error = new StringWriter();
+        Assert.Equal(code, await GrantCommands.WithConsoleAsync(() => Task.FromResult(code), () => desktop, input, error));
+        Assert.Equal(desktop ? "" : "person-enter\n", input.ReadToEnd());
+        Assert.Equal(desktop, error.ToString().Contains("Press Enter to close.", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("issue", false, true, true)]
+    [InlineData("issue", false, false, false)]
+    [InlineData("issue", true, true, false)]
+    [InlineData("list", false, true, false)]
+    public void Only_unredirected_desktop_issue_keeps_its_console(string verb, bool redirected, bool desktop, bool expected)
+    {
+        var shell = new PeerProcess(7, clock.GetUtcNow(), @"C:\Windows\explorer.exe");
+        var ancestry = new ProcessAncestry([new PeerProcess(42, clock.GetUtcNow(), @"C:\host.exe"),
+            desktop ? shell : new PeerProcess(43, clock.GetUtcNow(), @"C:\pwsh.exe")], true);
+        Assert.Equal(expected, GrantCommands.DesktopIssue(["grants", verb, "document.json"], redirected, ancestry, @"C:\host.exe", shell));
+    }
+
+    [Fact]
+    public void Failed_person_install_reports_the_write_step_without_disclosing_exception_text()
+    {
+        var store = new GrantStore(Folder, key, Audit, Scope, clock, (_, _) => throw new IOException("private fixture text"));
+        var error = new StringWriter();
+        Assert.Equal(4, GrantCommands.Run(["grants", "issue", "document.json"], () => false, Audit, () => store, () => Policy,
+            _ => JsonSerializer.Serialize(Grant(), ProtocolJson.Options), d => d, key, new StringWriter(), error, clock));
+        Assert.Contains("WriteFailed (grant-write: IOException)", error.ToString());
+        Assert.DoesNotContain("private fixture text", error.ToString());
+        Assert.Equal(GrantStoreProblem.WriteFailed, store.TryGetUsable(Grant().Id).Problem);
+    }
+
     // #2771: turning the fleet grant on is refused with diskLow under 1 GiB free on the profile's disk; enough room issues it as before.
     [Theory]
     [InlineData(1L, 4, false)]
