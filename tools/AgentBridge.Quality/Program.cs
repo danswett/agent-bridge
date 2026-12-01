@@ -40,6 +40,7 @@ static class Program
               metadata alone (no test code runs) and fails unless every one runs in exactly one shard
               under VSTest's containment rule; also fails on an unreadable plan or assembly, an assembly
               with no tests, or none given. Names the offending methods.
+          measure-update-gap --publish DIR --work DIR [--runtime win-x64|win-arm64] [--runs 5] [--real-hooks] [--vpk PATH]
           shard-filter --plan FILE [--of M] (--check | --project NAME --shard N)
               What test shard N of a plan (quality/test-shards.json) runs of a project: prints none,
               all, or the dotnet test --filter to use. Shard N of N is the remainder: it runs what
@@ -55,7 +56,7 @@ static class Program
         {
             return Run(args, Console.Out);
         }
-        catch (Exception e) when (e is ArgumentException or InvalidOperationException or FormatException or IOException or YamlDotNet.Core.YamlException)
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or FormatException or IOException or System.ComponentModel.Win32Exception or YamlDotNet.Core.YamlException)
         {
             Console.Error.WriteLine($"agent-bridge-quality: {e.Message}");
             return 2;
@@ -75,6 +76,8 @@ static class Program
         if (args[0] == "report")
             return ReportCommand.Run(args[1..], output, GhCli.Instance);
         var options = ParseOptions(args.Skip(1));
+        if (args[0] == "measure-update-gap")
+            return UpdateGap.Run(options, output);
         // The flake hunt's reporter reads test results, not the catalog, so it runs anywhere.
         if (args[0] == "flakes")
             return Flakes(options, output);
@@ -147,9 +150,9 @@ static class Program
         }
     }
 
-    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "explain", "dry-run", "check" };
+    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "explain", "dry-run", "check", "real-hooks" };
     static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "ring", "base", "head", "files", "suite", "platform", "repo", "results", "issues", "run-url", "commit", "plan", "summary", "owner",
-        "runners", "jobs", "max-queued", "max-wait", "min-online", "now", "project", "shard", "shards", "out", "whole-under", "pr", "max-seconds", "max-lines", "dll", "of" };
+        "runners", "jobs", "max-queued", "max-wait", "min-online", "now", "project", "shard", "shards", "out", "whole-under", "pr", "max-seconds", "max-lines", "dll", "of", "publish", "work", "runtime", "runs", "vpk" };
 
     /// <summary>
     /// The flake hunt's reporter (quality/README.md §5): classifies every test in the hunt's TRX
