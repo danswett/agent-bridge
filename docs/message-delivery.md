@@ -163,8 +163,13 @@ and only the agent's clock. Fix without CLI changes: self-describing deliveries,
   skeleton matching is deferred to [#3583](https://github.com/danswett/agent-bridge/issues/3583);
   no look-alike list is substituted.
   **`n`** counts UTF-16 units: `héllo 👍` is `n=8`.
-- **Parser:** a header counts only at the start of a turn or right after `\n\n`. Its body is the next
-  `n` units (the host types one collapsed line, so `n` is known). The rest, up to the next header, is
+- **Parser:** a candidate header starts a turn or follows `\n\n`. An inline batch header may also
+  follow one or more spaces immediately after a verified predecessor's exact `n` body units.
+  An unverified or length-mismatched predecessor cannot introduce this inline boundary.
+  Every member independently needs its own session-bound journal `handoff` verification, including
+  its body MAC, before attribution; a verified predecessor never authenticates the next member.
+  A candidate's body is the next `n` units (the host types one collapsed line, so `n` is known).
+  The rest, up to the next header, is
   `from=console` text kept verbatim, blank lines included: words typed at the machine, which the
   host never sees. **Change:** the ruling labels those `owner`; the host cannot see who typed them.
   If `n` does not match, the body runs to the next `\n\n` and the entry is flagged.
@@ -234,8 +239,10 @@ drop record survives a restart.
 The production scheduler is wired, but native queue qualification/submission remains unwired. All table entries remain
 Unknown: queueable working sessions wait in the host; positively idle/empty sessions may use Enter.
 Worker protocol v2 refuses older key-plan headers; an older worker refuses v2 before any keys.
-- **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one at a time
-  via `DeliveryGate`, by class (owner, system, agent), then arrival. There is no per-target
+- **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one prefix
+  submission at a time via `DeliveryGate`, under the burst budget above. The prefix preserves class
+  precedence (owner, system, agent), then arrival within each class; every selected member's current
+  authority and the whole ordered prefix are fenced again before keys. There is no per-target
   item-count refusal or capacity demotion; owner precedence does not discard other work.
 - Urgent (owner/system) bypasses `RequireIdle`: session state must be positively known (working or idle)
   AND the input box positively known EMPTY. Unknown state, unknown box or half-typed words = wait, no keys.
