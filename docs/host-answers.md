@@ -10,13 +10,30 @@ how the host does it and what it refuses.
 `CopilotTurnErrors.CanRetry` accepts only the captured `session.error` data from
 #1843: `errorType: query` with the exact message "No response was returned. Send
 your message again to retry.", and no non-null `statusCode` or `remediation`.
-Any status or remediation, even an unknown or malformed one, refuses eligibility.
+Any status, remediation, code, error, retryable or retryAfter signal, even unknown
+or malformed, refuses eligibility. Unknown fields and duplicate property names
+also refuse; a later duplicate must not conceal a critical signal. A bare 429 or
+5xx is not evidence that a retry can recover; additional transient signatures
+require captured records first.
 Other types (including auth, quota, policy, hook and model-call errors), missing
 or reshaped fields, the session-host delivery wedge, and unknown messages are
 ineligible. Network wording is not guessed; adding a network signature needs a
 captured record and refusal tests first.
 
 This predicate does not send anything or grant permission to act.
+
+`CopilotTurnErrors.Observe` reduces a main-agent turn-ending error to immutable
+host-only identity, UTC time and closed classification. Time requires a complete
+ISO 8601 date and time through seconds, with `Z` or a numeric offset; missing,
+time-only, date-only or offset-free timestamps cannot identify a failure.
+Missing/ambiguous identity also prevents admission; a delegate, model-call or hook
+error produces no observation. Only the
+captured empty response is transient. Authorization/401/403, 402 and the known
+session-host wedge have critical causes; every other signature is critical/unknown.
+Neither arbitrary error words nor codes survive in this observation. This slice
+does not wire an observer, enable retrying, or close
+[the runtime follow-up](https://github.com/danswett/agent-bridge/issues/2127);
+[the related request](https://github.com/danswett/agent-bridge/issues/2877) remains.
 
 ### Inert retry episode contract (#1846)
 

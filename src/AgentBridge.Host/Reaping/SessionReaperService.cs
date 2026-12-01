@@ -44,6 +44,7 @@ public sealed class SessionReaperService : IAsyncDisposable
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct, stop.Token, timeout.Token);
             var token = limit.Token;
             var receipt = new SessionReaperReceipt(1, Guid.NewGuid().ToString("N"), machine, clock.GetUtcNow(), "dry-run", [], []);
+            SessionReaperSettings? retentionSettings = null;
             try
             {
                 if (pendingRead is { IsCompleted: false }) { throw new InvalidOperationException("previous read still pending"); }
@@ -57,6 +58,7 @@ public sealed class SessionReaperService : IAsyncDisposable
                 _ = pendingRead.ContinueWith(task => { _ = task.Exception; }, CancellationToken.None,
                     TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 var (config, evidence) = await pendingRead.WaitAsync(token);
+                retentionSettings = config;
                 token.ThrowIfCancellationRequested();
                 if (clock.GetElapsedTime(began) >= TimeSpan.FromMinutes(2)) { throw new TimeoutException(); }
                 var snapshot = evidence.Snapshot;
@@ -78,8 +80,9 @@ public sealed class SessionReaperService : IAsyncDisposable
                 receipt = receipt with { Problem = $"evidence unavailable ({e.GetType().Name}); all sessions kept" };
                 log($"session reaper: {receipt.Problem}");
             }
-            try { WriteReceipt(receipt); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            try { WriteReceipt(receipt, retentionSettings); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
+                or NotSupportedException or System.Security.SecurityException)
             { log($"session reaper receipt unavailable ({e.GetType().Name}); no ending permitted"); throw; }
             log($"session reaper dry-run: ended=0 kept={receipt.Kept.Count}; receipt={receipt.Id}.json");
             Completed?.Invoke(receipt);
@@ -96,17 +99,20 @@ public sealed class SessionReaperService : IAsyncDisposable
             do
             {
                 try { await CycleAsync(stop.Token); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
+                    or NotSupportedException or System.Security.SecurityException)
                 { log($"session reaper cycle unavailable ({e.GetType().Name}); next attempt in fifteen minutes"); }
             } while (await timer.WaitForNextTickAsync(stop.Token));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     }
 
-    void WriteReceipt(SessionReaperReceipt receipt)
+    void WriteReceipt(SessionReaperReceipt receipt, SessionReaperSettings? config)
     {
         var directory = Path.Combine(folder, "reaper", "receipts");
         Directory.CreateDirectory(directory);
+        if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("receipt directory is a link");
         var target = Path.Combine(directory, receipt.Id + ".json");
         var temporary = Path.Combine(directory, receipt.Id + ".tmp");
         try
@@ -116,9 +122,50 @@ public sealed class SessionReaperService : IAsyncDisposable
                 JsonSerializer.Serialize(file, receipt, new JsonSerializerOptions(JsonSerializerDefaults.Web));
                 file.Flush(flushToDisk: true);
             }
+            RetainReceipts(directory, new FileInfo(temporary).Length, receipt.At, config);
             File.Move(temporary, target);
         }
         finally { if (File.Exists(temporary)) { File.Delete(temporary); } }
+    }
+
+    void RetainReceipts(string directory, long incoming, DateTimeOffset now, SessionReaperSettings? config)
+    {
+        const int maxCount = 256;
+        const long maxBytes = 16 * 1024 * 1024;
+        var files = new DirectoryInfo(directory).EnumerateFiles("*.json")
+            .Where(file => Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "N", out _)
+                && (file.Attributes & FileAttributes.ReparsePoint) == 0)
+            .OrderBy(file => file.LastWriteTimeUtc).ThenBy(file => file.Name, StringComparer.Ordinal).ToArray();
+        var count = files.Length;
+        var bytes = files.Sum(file => file.Length);
+        var approval = config?.ApprovedReceipt;
+        string? approvedId = null;
+        if (approval is not null)
+        {
+            var name = Path.GetFileNameWithoutExtension(approval.Replace('\\', Path.DirectorySeparatorChar));
+            if (!Guid.TryParse(name, out var id)) { throw new IOException("approval receipt reference is unrecognized"); }
+            approvedId = id.ToString("N");
+        }
+        // Unknown approval cannot authorize deletion; refuse growth at the budget instead.
+        if (config is not null && incoming <= maxBytes)
+        {
+            foreach (var file in files)
+            {
+                if (string.Equals(Path.GetFileNameWithoutExtension(file.Name), approvedId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (file.LastWriteTimeUtc >= now.AddDays(-7).UtcDateTime && count < maxCount && bytes <= maxBytes - incoming)
+                    break;
+                var length = file.Length;
+                file.Delete();
+                count--;
+                bytes -= length;
+            }
+        }
+        if (count >= maxCount || incoming > maxBytes || bytes > maxBytes - incoming)
+        {
+            log("session reaper receipt retention full; approval preserved or unavailable");
+            throw new IOException("receipt retention budget exceeded");
+        }
     }
 
     public async ValueTask DisposeAsync()
