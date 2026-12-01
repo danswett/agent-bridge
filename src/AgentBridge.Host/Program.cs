@@ -14,6 +14,7 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Host.Delivery.Windows;
+using AgentBridge.Host.Reaping;
 using AgentBridge.Host.SignIn;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -556,6 +557,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // (#780): what an interrupted run left is never shown again as asked after a host restart.
     RestoreRecorder.HoldBoundaries(Path.Combine(identity.Folder, RestoreFiles.FileName), source);
     await source.StartAsync(stop.Token);
+    await using var reaper = SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token);
+    reaper.Start();
     // Files over 256 KiB come from the relay's blob store, through whichever connection is up.
     using var relayBlobs = new RelayBlobs();
     // Set once the hook intake starts; until then, and until it has settled the markers, a Codex
