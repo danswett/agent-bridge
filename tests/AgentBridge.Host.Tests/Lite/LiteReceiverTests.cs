@@ -87,7 +87,9 @@ public class LiteReceiverTests
         using var r = new Rig(custom: delivery);
         var request = r.Request();
         Assert.Equal("pending", (await r.Send(request)).Status);
+        Receipt(await r.Send(r.Probe()), "pending", Id("1"));
         Assert.Equal("unconfirmed", (await r.Send(request)).Status);
+        Receipt(await r.Send(r.Probe()), "unconfirmed", Id("1"));
         Assert.Equal((1, 1), (delivery.Offers, delivery.Queries));
         r.Channel = r.Channel with { InPresence = false };
         Refused(await r.Send(request), LiteReceiver.NotSameAccount);
@@ -300,10 +302,13 @@ public class LiteReceiverTests
         for (var i = 1; i <= RateCap.PerMinute; i++) { Refused(await r.Send(r.Request(id: Id(i.ToString()))), LiteReceiver.DeliveryFailed); }
         Refused(await r.Send(r.Request(id: Id("7"))), LiteReceiver.Rate);
     }
-    sealed class RefusingQuery : ILiteDeliver, ILiteReplayQuery
+    sealed class RefusingQuery(string code = "busy", Task<LiteDelivery>? first = null, Exception? error = null) : ILiteDeliver, ILiteReplayQuery
     {
-        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(new LiteDelivery(true, null));
-        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(new LiteDelivery(false, "busy"));
+        public int Offers, Queries;
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
+        { Offers++; return first ?? Task.FromResult(new LiteDelivery(true, null)); }
+        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
+        { Queries++; if (error is not null) { throw error; } return Task.FromResult(new LiteDelivery(false, code)); }
     }
     [Fact]
     public async Task A_replay_query_never_spends_and_never_refunds_even_when_it_is_refused()
@@ -430,6 +435,60 @@ public class LiteReceiverTests
         Assert.Equal("delivered", (await r.Send(r.Request())).Status);
         Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
         Assert.Equal(1, r.Deliver.Calls);
+    }
+
+    [Theory]
+    [InlineData(LiteReceiver.Replay)]
+    [InlineData(LiteReceiver.Busy)]
+    public async Task A_refused_reoffer_preserves_the_first_delivered_receipt(string code)
+    {
+        var delivery = new RefusingQuery(code);
+        using var r = new Rig(custom: delivery);
+        var request = r.Request();
+        Assert.Equal("delivered", (await r.Send(request)).Status);
+        Refused(await r.Send(request), code);
+        Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
+        Assert.Equal((1, 1), (delivery.Offers, delivery.Queries));
+    }
+
+    [Fact]
+    public async Task A_refused_reoffer_preserves_the_in_flight_receipt_until_the_first_attempt_finishes()
+    {
+        var gate = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivery = new RefusingQuery(LiteReceiver.Replay, gate.Task);
+        using var r = new Rig(custom: delivery);
+        var request = r.Request();
+        var first = r.Send(request);
+        try
+        {
+            Receipt(await r.Send(r.Probe()), "in-flight", Id("1"));
+            Refused(await r.Send(request), LiteReceiver.Replay);
+            Receipt(await r.Send(r.Probe()), "in-flight", Id("1"));
+        }
+        finally { gate.SetResult(new LiteDelivery(true, null)); await first; }
+        Assert.Equal("delivered", (await first).Status);
+        Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
+        Assert.Equal((1, 1), (delivery.Offers, delivery.Queries));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_failed_replay_query_preserves_the_first_delivered_receipt(bool cancelled)
+    {
+        var delivery = new RefusingQuery(error: cancelled ? new OperationCanceledException() : new InvalidOperationException("boom"));
+        using var r = new Rig(custom: delivery);
+        var request = r.Request();
+        Assert.Equal("delivered", (await r.Send(request)).Status);
+        using var cancel = new CancellationTokenSource();
+        if (cancelled)
+        {
+            cancel.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => r.Receiver.ReceiveAsync(r.Channel, request, cancel.Token));
+        }
+        else { Refused(await r.Send(request), LiteReceiver.DeliveryFailed); }
+        Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
+        Assert.Equal((1, 1), (delivery.Offers, delivery.Queries));
     }
 
     [Theory]

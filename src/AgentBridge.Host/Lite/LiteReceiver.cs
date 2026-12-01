@@ -110,16 +110,18 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { return Done(key, Refuse(Rate, body.Request)); }
         LiteDelivery result; try { result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct); }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { Replays.Record(key, "unconfirmed", "cancelled"); throw; }
-        catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { Replays.Record(key, "unconfirmed", DeliveryFailed); return Refuse(DeliveryFailed, body.Request); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, "unconfirmed", "cancelled"); } throw; }
+        catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, "unconfirmed", DeliveryFailed); } return Refuse(DeliveryFailed, body.Request); }
         // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
         // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
         if (!replay && !result.Typed && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
         if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
         { return Done(key, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch)); }
-        return Done(key, result.Typed && result.Outcome is null or LiteKind.Delivered
+        var ack = result.Typed && result.Outcome is null or LiteKind.Delivered
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch)
-            : Refuse(result.Code ?? DeliveryFailed, body.Request));
+            : Refuse(result.Code ?? DeliveryFailed, body.Request);
+        // A refused reoffer says nothing about the first attempt; only a lane outcome can advance its receipt.
+        return replay && ack.Status == "refused" ? ack : Done(key, ack);
     }
 
     // What this id's first attempt became, for a later receipt lookup.
