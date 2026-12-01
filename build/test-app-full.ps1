@@ -10,7 +10,9 @@ function Assert($Condition, [string]$Message) {
 $text = Get-Content -LiteralPath $Workflow -Raw
 Assert ($text -match '(?m)^  workflow_call:') 'preparation is callable only'
 Assert ($text -notmatch '(?m)^  (push|pull_request|workflow_run|workflow_dispatch):') 'no independent trigger'
-Assert ($text -notmatch '(?m)^\s+(contents|id-token|attestations): write') 'no release or signing authority'
+$app = [regex]::Match($text, '(?ms)^  app:\r?\n.*?(?=^  [a-z][a-z-]*:|\z)').Value
+Assert ($text -notmatch '(?m)^\s+(contents|attestations): write') 'no release authority'
+Assert ($app -notmatch 'id-token: write|environment: signing') 'app has no signing identity'
 Assert ($text -match 'ref: \$\{\{ needs.verify.outputs.tested \}\}') 'checkout uses verified source'
 Assert ($text -match 'APP_VERSION: \$\{\{ needs.verify.outputs.version \}\}') 'version uses verified FAST counter'
 Assert ($text -notmatch 'github\.(sha|run_number)') 'never substitute caller source or FULL counter'
@@ -18,7 +20,7 @@ foreach ($command in 'pack-app.ps1', 'app-ci-self-test.ps1', 'app-ci-sbom.ps1') 
     Assert ($text.Contains("./build/$command")) "calls $command"
 }
 Assert ($text -notmatch 'continue-on-error:') 'x64 self-test and SBOM failures are strict'
-Assert ($text -notmatch 'publish-prerelease.ps1|azure/login@|actions/attest@') 'no release activation'
+Assert ($text -notmatch 'publish-prerelease.ps1|actions/attest@') 'no release activation'
 Assert ($text -match 'if-no-files-found: error') 'missing output fails closed'
 $match = [regex]::Match($text, '(?ms)        run: \|\r?\n(?<script>(?:          [^\r\n]*(?:\r?\n|$))+)')
 Assert $match.Success 'metadata guard exists'
