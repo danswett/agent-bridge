@@ -92,6 +92,10 @@ public sealed class RelayClient : IAsyncDisposable
     // The account's machines that are offline, most recently seen first; null while the relay
     // keeps no roster (an older relay, or one with it off), so nothing can be forgotten either.
     public IReadOnlyList<KnownMachine>? Known => Snapshot.Known;
+    public RelayRegistrySnapshot? RegistrySnapshot => registryStream.Snapshot;
+    public string? RegistryStreamError => registryStream.Error;
+    public event Action? RegistryChanged;
+    readonly RelayRegistryStream registryStream;
 
     // Called in order, one frame at a time, so frames from one sender are handled in the
     // order they were sent, which Noise transport messages require. Set once.
@@ -111,7 +115,7 @@ public sealed class RelayClient : IAsyncDisposable
     long nextPush;
     readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> blobRequests = new();
     readonly ConcurrentDictionary<long, TaskCompletionSource<string?>> forgets = new();
-    readonly ConcurrentDictionary<long, (List<JsonElement> Machines, TaskCompletionSource<IReadOnlyList<JsonElement>> Done, bool IncludeKnown)> registries = new();
+    readonly ConcurrentDictionary<long, RegistryReply> registries = new();
     readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> registryPuts = new();
     // Match the publisher's record sizing; escaping valid '+' names can double the record.
     static readonly JsonSerializerOptions RegistryJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -224,7 +228,7 @@ public sealed class RelayClient : IAsyncDisposable
     public async Task<IReadOnlyList<JsonElement>> RegistryGetAsync(bool includeKnown, CancellationToken ct = default)
     {
         var id = Interlocked.Increment(ref nextPush);
-        var entry = (Machines: new List<JsonElement>(), Done: new TaskCompletionSource<IReadOnlyList<JsonElement>>(TaskCreationOptions.RunContinuationsAsynchronously), IncludeKnown: includeKnown);
+        var entry = new RegistryReply(includeKnown);
         registries[id] = entry;
         try
         {
@@ -276,7 +280,13 @@ public sealed class RelayClient : IAsyncDisposable
     public WebSocketCloseStatus? CloseStatus => ws.CloseStatus;
     public string? CloseReason => ws.CloseStatusDescription;
 
-    RelayClient(ClientWebSocket ws, string deviceId, Uri relay) { this.ws = ws; DeviceId = deviceId; Relay = relay; }
+    RelayClient(ClientWebSocket ws, string deviceId, Uri relay)
+    {
+        this.ws = ws; DeviceId = deviceId; Relay = relay;
+        registryStream = new(ct => SendTextAsync(new { t = "registry-subscribe" }, ct),
+            ct => RegistryGetAsync(includeKnown: true, ct: ct), _ => ws.Abort());
+        registryStream.Changed += () => RegistryChanged?.Invoke();
+    }
 
     public static Uri SocketUri(Uri relay) => new UriBuilder(relay)
     {
@@ -285,7 +295,7 @@ public sealed class RelayClient : IAsyncDisposable
     }.Uri;
 
     // kind is one of the relay's device kinds: host, app, pwa, phone or test.
-    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null)
+    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false)
     {
         var ws = new ClientWebSocket();
         // Keeps NATs, proxies and the hosting ingress from timing out an idle host. The timeout
@@ -324,6 +334,7 @@ public sealed class RelayClient : IAsyncDisposable
         }
         c.loop = Task.Run(c.RunAsync);
         c.dispatch = Task.Run(c.DispatchAsync);
+        if (streamRegistry) { c.registryStream.Start(c.Capabilities.Contains("registryStreamV1")); }
         return c;
     }
 
@@ -496,12 +507,16 @@ public sealed class RelayClient : IAsyncDisposable
                                 if (j.TryGetProperty("error", out var rerr)) { r.Done.TrySetException(new InvalidOperationException(rerr.GetString() == "slow-down" ? "refused: the relay allows one registry read every 2 seconds; try again in a few seconds" : "refused: " + rerr.GetString())); }
                                 else if (j.TryGetProperty("known", out _))
                                 {
-                                    if (r.IncludeKnown) { r.Machines.Add(j.Clone()); }
+                                    if (r.IncludeKnown) { r.Add(j); }
                                     r.Done.TrySetResult(r.Machines);
                                 }
-                                else { r.Machines.Add(j.Clone()); }
+                                else { r.Add(j); }
                             }
                             else { Unhandled?.Invoke(j.Clone()); }
+                            break;
+                        case "registry-changed":
+                            registryStream.ApplyChanged(j);
+                            Unhandled?.Invoke(j.Clone());
                             break;
                         default: Unhandled?.Invoke(j.Clone()); break;
                     }
@@ -522,6 +537,7 @@ public sealed class RelayClient : IAsyncDisposable
         }
         // A malformed control message from the relay ends the connection; the caller reconnects.
         catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException) { }
+        registryStream.Stop();
         inbound.Writer.TryComplete();
         // Lets the dispatcher finish even if nobody ever attached a handler.
         handler.TrySetResult((_, _) => Task.CompletedTask);
@@ -568,6 +584,7 @@ public sealed class RelayClient : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        registryStream.Stop();
         if (ws.State == WebSocketState.Open)
         {
             try
@@ -583,6 +600,7 @@ public sealed class RelayClient : IAsyncDisposable
         // here and replace whatever the caller was handling.
         try { await loop.WaitAsync(TimeSpan.FromSeconds(2)); } catch (Exception) { }
         try { await dispatch.WaitAsync(TimeSpan.FromSeconds(2)); } catch (Exception) { }
+        await registryStream.Completion;
         ws.Dispose();
     }
 }
