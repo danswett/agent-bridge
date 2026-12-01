@@ -36,7 +36,7 @@ struct FolderTrustView: View {
             }
             if !question.answerable || via?.can("launch.trust") != true {
                 Text(question.atMachine ?? "Answer this folder-trust question at the machine.").foregroundStyle(.secondary)
-            } else if attempt?.uncertain != true && (attempt?.result == nil || attempt?.result?["outcome"]?.string == "refused") {
+            } else if attempt?.uncertain != true, attempt?.result == nil || attempt?.result?["outcome"]?.string == "refused" {
                 Button("Trust and Continue") { answer(.trust) }.disabled(preparing || attempt?.isSending == true)
                 Button("Quit", role: .destructive) { answer(.quit) }.disabled(preparing || attempt?.isSending == true)
             }
