@@ -428,7 +428,9 @@ reauthenticate to widen scope, or fall back to person authority after expiry or 
 The sender is always the connection's credential (a non-Windows host, or one without agent credentials, answers
 `refused: agent.send isn't available on this host`; with the mode off or no sender wired, an agent
 connection gets the `off` outcome below): any `principal` or other extra field in the request is
-ignored.
+ignored. Optional `priority: "urgent"` requires a nonblank `reason` of at most 256
+characters without controls; absent priority means normal. These fields are
+forwarded, never trusted as authority. See the [product send command](agent-lite.md#product-send-command-partial-urgent-slice).
 
 ```json
 { "id": 2, "op": "agent.send", "data": { "machine": "<device ID>", "session": "<session node>", "text": "..." } }

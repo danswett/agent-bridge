@@ -96,8 +96,9 @@ public sealed class LiteDeliver(
         // A query is never a send: without a lane here (a Claude target stays on the legacy path) a replay is refused and nothing is typed.
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
+        var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
         DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked) : lane!.Offer(offered, to, from, text, current, revoked);
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority) : lane!.Offer(offered, to, from, text, current, revoked, priority);
         try { safe = Escape(lane is null ? text : DeliveryEnvelope.NormalizeBody(text)); }
         catch (ArgumentException) { return Refused(LiteCodes.NotReplyTarget); } // not valid Unicode
         var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId :
@@ -148,6 +149,7 @@ public sealed class LiteDeliver(
             if (!WithinRate(id)) { return Refused(LiteCodes.Busy); }
             return Told(Offer(request, id, sender, laneBody, Current, Revoked));
         }
+        if (priority.Priority == "urgent") { return Refused("priorityUnavailable"); }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy); }
         if (!await ComposerEmptyAsync(session.Agent, pid, busyQueue, ct)) { return Refused(LiteCodes.ComposerNotEmpty); }
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.

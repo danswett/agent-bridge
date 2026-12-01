@@ -87,6 +87,10 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (body.Principal.Machine != channel.PeerId) { return Refuse(Sender, body.Request); }
         if (body.Principal.Add != Codec.Base64Url(SHA256.HashData(staticKey))) { return Refuse(AddMismatch, body.Request); }
         if (body.Target.Machine != channel.Self) { return Refuse(Target, body.Request); }
+        DeliveryPriorityRequest priority;
+        try { priority = DeliveryPriorityRequest.Read(data); }
+        catch (ArgumentException) { return Refuse(Malformed, body.Request); }
+        verified = verified with { RequestedPriority = priority.Priority, PriorityReason = priority.Reason };
         var query = deliver as ILiteReplayQuery;
         var replay = false;
         switch (Replays.Add(channel.PeerId + "/" + body.Request))
