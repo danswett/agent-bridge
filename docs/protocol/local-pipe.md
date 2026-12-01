@@ -74,7 +74,7 @@ devices that reach the host through the relay (`push` is not in hello's capabili
 here). Hello's capabilities on the pipe add `host.manage` for the app, and are cut to
 reading for a process inside an agent session ([below](#who-may-manage-the-host)).
 
-`load.get` `{}` answers only what launch admission reads (#2982): `state`, `ageMs`, `runQueueAvg` and `staleAfterMs` ([MachineLoadFigures](v1-machine-load.md#the-local-pipes-load)). No session list, nothing per session, no CPU or memory totals and no sample time: the full [MachineLoad](v1-machine-load.md#machineload) stays on the relay, where the owner cleared it (#1150). A stale or unavailable sample has no `runQueueAvg`, never a 0. It is read-only, like `sessions.list`, and is served only when `load.enabled` is on. Every caller the pipe admits gets exactly these figures (the app, the host's command line, a process inside an agent session, and anything else of the user's); a script credential is refused it, as it is every op but `fleet.list`, `fleet.find`, `agent.send` and the fleet launch. `load.subscribe`,
+`load.get` `{}` answers only what launch admission reads (#2982): `state`, `ageMs`, `runQueueAvg` and `staleAfterMs` ([MachineLoadFigures](v1-machine-load.md#the-local-pipes-load)). No session list, nothing per session, no CPU or memory totals and no sample time: the full [MachineLoad](v1-machine-load.md#machineload) stays on the relay, where the owner cleared it (#1150). A stale or unavailable sample has no `runQueueAvg`, never a 0. It is read-only, like `sessions.list`, and is served only when `load.enabled` is on. Every caller the pipe admits gets exactly these figures (the app, the host's command line, a process inside an agent session, and anything else of the user's); a script credential is refused it, as it is every op but `fleet.list`, `fleet.find`, `launch.options`, `agent.send` and the fleet launch. `load.subscribe`,
 `load.unsubscribe`, `load.update` and the `load` capability remain relay-only.
 
 Attachments differ in size only. The pipe is a direct path (design §4.6): its bytes cost
@@ -327,7 +327,7 @@ could not be read`, `the renewal could not be saved`, or an unwritable audit log
 refuses the op. host.log records a renewal (id, principal, old and new expiry) and a refusal (reason, id, principal); the audit
 log gets `attempted` before the store is written, then `accepted`, or `refused` on a connection that said hello. A script never
 reaches the op: the script scope gate answers first, `refused: script credentials have read+reply scope: only fleet.list,
-fleet.find and agent.send are allowed; a script cannot raise its own scope`, with host.log `refused script.operation from
+fleet.find, launch.options and agent.send are allowed; a script cannot raise its own scope`, with host.log `refused script.operation from
 <principal>: ...` and a refused `script.operation` audit row.
 ### Adopting a session the host did not launch
 
@@ -421,7 +421,7 @@ Windows only, pipe only, and only on a connection that has passed `agent.hello`.
 caller (a plain pipe client, a connector, the HTTP MCP server, an unauthenticated script) is refused with
 `refused: agent.send is for an agent connection that has passed agent.hello`. An authenticated
 script credential may use this op as `script:<machine>/<name>` with `read+reply` scope.
-Its only other allowed ops are `fleet.list` and `fleet.find`; direct `session.reply`,
+Its only other allowed ops are `fleet.list`, `fleet.find` and `launch.options`; direct `session.reply`,
 answers, settings changes, credential/scope changes and unknown ops are refused with a reason.
 Launch still requires the separate explicit fleet grant. A script cannot authorize its own grant,
 reauthenticate to widen scope, or fall back to person authority after expiry or revocation.

@@ -10,7 +10,7 @@ over and `AGENT_HA_AGENT_TOKEN` retires.
 
 Part of #1396 (HA parity, slice S5), and of epic #1248. #2346 implements the Windows caller
 slice: registered scripts authenticate as `script:<machine>/<name>`. #2763 enables
-**`fleet.list`, `fleet.find` and `agent.send` only**, advertising the stored `read+reply`
+**`fleet.list`, `fleet.find`, `launch.options` and `agent.send` only**, advertising the stored `read+reply`
 scope. The allowlist refuses answering questions, settings changes, credential management,
 scope raises and unknown operations with a readable reason. Launch requires the separate,
 person-set `launch:fleet` grant; this slice neither creates nor widens it.
@@ -107,7 +107,7 @@ ones, unchanged) or `kind: "script"`, so the two are never confused at check tim
 | Token | Same format and prefix family as the session token, so redaction and secret scanning already recognize it. 32 random bytes; only the hash is kept by the host |
 | Principal in the audit and in the UI | `script:<machine>/<name>`, never `agent:…`. A script is shown as a script (a distinct label), so a reader never mistakes it for a session |
 | Account | The host's own account only. A script cannot name another account, and cross-account federation (agent-principals.md §7) is not extended to it |
-| Scope | `read+reply` only: `agent.send` and the read ops (`fleet.list`, `fleet.find`). **No launch.** No answering an approval, no folder trust, no stop, no transfer, no attachments |
+| Scope | `read+reply` only: `agent.send` and the read ops (`fleet.list`, `fleet.find`, local `launch.options`). **No launch.** No answering an approval, no folder trust, no stop, no transfer, no attachments |
 | Expiry | 30 days by default, shorter if the owner sets it (open question Q1). A script that runs past it fails loudly; it is never extended silently |
 | Count | One live credential per name, except during a rotation: minting the same name again adds the new one, and the old one dies when the new one passes its first real call (§5, Rotate), or at its own expiry if that never happens |
 

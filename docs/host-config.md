@@ -237,6 +237,13 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `agents.label` | `prefix` | `prefix` or `none`. **Not read yet** |
 | `agents.links` | `[]` | Must be empty in this version |
 
+The table's agent `launch.options` policy statements describe **session credentials**.
+A script's [local inventory read](protocol/v1-launch.md#local-script-read) instead lists
+the running launcher's choices without reading `agents.enabled`, `agents.inbound.local.launch`
+or `agents.inbound.exclude`, even if that policy section is broken. Like fleet inventory,
+it grants no action: fleet launch still checks its own grant, policy, isolation and caps.
+The inventory reports native availability and defaults, not script launch eligibility.
+
 Reading `agents` fails closed for most of what reads it; the exceptions are below. A section that is not an
 object, or a nested object (`issue`, `outbound`, `inbound`, `inbound.local`, `inbound.remote`,
 `inbound.exclude`, `limits`, `fleet`, `fleetLaunch`, `launch`, `resume`) that is not one, turns the policy off

@@ -145,7 +145,7 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         connections.TryGetValue(channel, out var c) && c.Script ? c.Principal : null;
 
     internal static string ScriptOperation(string op) =>
-        op is AgentProtocol.Hello or Fleet.FleetList.Op or Fleet.FleetList.FindOp or Lite.LiteAgentSend.Op or LaunchProtocol.Launch
+        op is AgentProtocol.Hello or Fleet.FleetList.Op or Fleet.FleetList.FindOp or Lite.LiteAgentSend.Op or LaunchProtocol.Launch or LaunchProtocol.Options
             ? op : "script.operation";
 
     internal string? ScriptPrincipal(string? token)
@@ -569,8 +569,8 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     internal void CheckScriptOperation(IProtocolChannel channel, string op, Action<string>? refusalLog = null)
     {
         if (!connections.TryGetValue(channel, out var c) || !c.Script) { return; }
-        var why = op is not (Fleet.FleetList.Op or Fleet.FleetList.FindOp or Lite.LiteAgentSend.Op)
-            ? "script credentials have read+reply scope: only fleet.list, fleet.find and agent.send are allowed; a script cannot raise its own scope"
+        var why = op is not (Fleet.FleetList.Op or Fleet.FleetList.FindOp or Lite.LiteAgentSend.Op or LaunchProtocol.Options)
+            ? "script credentials have read+reply scope: only fleet.list, fleet.find, launch.options and agent.send are allowed; a script cannot raise its own scope"
             : Of(channel) is null ? "the script credential is no longer live" : null;
         if (why is null) { return; }
         var line = $"refused {ScriptOperation(op)} from {c.Principal}: {why}";

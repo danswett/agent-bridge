@@ -56,6 +56,27 @@ public sealed class SessionService
     // Shared by hello and the relay load handlers; only the composition reads host settings.
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
+    internal async Task<object> ScriptLaunchOptionsAsync()
+    {
+        if (launcher is null) { throw new InvalidOperationException("refused: launch options are unavailable"); }
+        var offered = await launcher.OptionsAsync();
+        var result = new
+        {
+            agents = offered.Agents.Select(a => new
+            {
+                a.Id, a.Label, a.Kind, a.Models, a.Efforts, a.Contexts,
+                defaults = a.Defaults is { } defaults ? new { defaults.Model, defaults.Effort, defaults.Context } : null,
+            }).ToArray(),
+            workspaces = offered.Workspaces.Select(w => new { w.Label, w.Isolate }).ToArray(),
+            offered.Defaults,
+            launchRequest = launcher.Available,
+            busy = offered.Busy is null ? null : "a launch on this machine is waiting for a person",
+        };
+        if (ProtocolJson.ByteCount(result) > LaunchProtocol.MaxOptionsBytes)
+        { throw new InvalidOperationException("refused: launch options response too large"); }
+        return result;
+    }
+
     internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result) => launcher?.PublishAlias(principal, request, source, result);
     internal object LaunchStatus(JsonElement data, bool list)
     {

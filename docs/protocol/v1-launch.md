@@ -74,6 +74,23 @@ Request `data`: `{}`. Result, what `session.launch` can name on this machine now
 The result fits 40 KiB: a host drops the oldest resumable sessions, then the longest model
 lists, until it does.
 
+### Local script read
+
+After `agent.hello`, a live script credential may call `launch.options` with exactly `{}`.
+It reads **this host only**; machine, account and scope selectors are refused. No relay
+routing, account selection, launch grant or new credential is added.
+Like fleet inventory reads, this metadata read does not require `agents.enabled`,
+an inbound agent-launch policy or a script fleet-launch grant. These still gate actions;
+the session-credential policy filter is not used for a script's inventory.
+The script-only result contains `agents` (`id`, `label`, `kind`, `models`, `efforts`,
+`contexts`, tuning `defaults` without `profile`), `workspaces` (`label`, `isolate`),
+machine `defaults`, `launchRequest` and optional generic `busy`.
+`launchRequest` is the native launcher's current availability, not the script's authority
+to launch and not an HA capability. Existing fleet launch grants and all action gates
+still apply. No paths, profiles, resumable sessions or trust questions are returned.
+A result over 40 KiB is refused, not truncated. Expiry or revocation during lookup
+refuses the answer. Person-device and session-credential responses are unchanged.
+
 ## `session.launch`
 
 Request `data`:

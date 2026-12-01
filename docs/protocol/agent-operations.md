@@ -7,6 +7,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 | `agent.send` | read+reply | Sends text to one session; see [local-pipe.md](local-pipe.md#agentsend-ap5-lite). |
 | `fleet.list` | read | Lists the sessions and online/offline machines of the agent's own account, with optional machine display names. |
 | `fleet.find` | read | Finds one live session of the agent's own account by session ID; unsigned matches answer `unverified` except for messaging-only `trust: "own-account"` below. |
+| `launch.options` | script read+reply | Reads only this host's bounded launch choices, without launch authority or private paths; see [local script read](v1-launch.md#local-script-read). Session credentials keep their existing policy-filtered projection. |
 
 ## `fleet.list`
 

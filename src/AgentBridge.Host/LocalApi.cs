@@ -33,6 +33,15 @@ public static class LocalApi
         {
             if (op != LaunchProtocol.Launch || credentials?.Of(channel)?.FleetLaunch != true)
             { credentials?.CheckScriptOperation(channel, op, log); }
+            if (op == LaunchProtocol.Options && credentials?.IsScriptConnection(channel) == true)
+            {
+                if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any())
+                { throw new ArgumentException("launch.options needs an empty object; it reads this host only"); }
+                var result = await sessions.ScriptLaunchOptionsAsync();
+                // Options can wait on discovery; the credential must still stand when the answer leaves.
+                credentials.CheckScriptOperation(channel, op, log);
+                return result;
+            }
         }
         catch (InvalidOperationException e)
         {

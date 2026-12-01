@@ -223,7 +223,7 @@ public sealed class ScriptCallerTests : IDisposable
         {
             clock.Now = now;
             var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, op, Empty));
-            Assert.Contains("fleet.list, fleet.find and agent.send", refusal.Message);
+            Assert.Contains("fleet.list, fleet.find, launch.options and agent.send", refusal.Message);
         }
         Assert.All(lines, line => Assert.Contains("script:machine1/dispatcher", line));
     }
@@ -271,7 +271,7 @@ public sealed class ScriptCallerTests : IDisposable
         Assert.Equal(1, Store().Count);
         Assert.Null(store.Of(oldChannel));
         var handler = LocalApi.Handler(null!, null!, new FixedCallerGuard(new(CallerKind.App, "fixture app")), credentials: store);
-        Assert.Contains("fleet.list, fleet.find and agent.send", (await Assert.ThrowsAsync<InvalidOperationException>(
+        Assert.Contains("fleet.list, fleet.find, launch.options and agent.send", (await Assert.ThrowsAsync<InvalidOperationException>(
             () => handler(oldChannel, "session.launch", Empty))).Message);
         Assert.Null(Store().Check(old.Token, Outside).Accepted);
         Assert.NotNull(Store().Check(newer.Token, Outside).Accepted);

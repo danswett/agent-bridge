@@ -47,7 +47,7 @@ for launch admission and nothing more, from the same sampler and the same host f
 There is no `sessions`, nothing per session, no `cpu`, `memory`, `sampledAt` or `unattributed`. The owner's clearance for load
 (#1150) is for the relay channel; the local pipe is not a widening of it, which is why the reply is cut to these figures. Every
 caller the pipe admits gets exactly them (the app, the host's command line, a process inside an agent session, anything else of the
-user's); a script credential is refused `load.get`, as it is every op but `fleet.list`, `fleet.find`, `agent.send` and the fleet
+user's); a script credential is refused `load.get`, as it is every op but `fleet.list`, `fleet.find`, `launch.options`, `agent.send` and the fleet
 launch. It is served only when `load.enabled` is on; `load.subscribe` and `load.unsubscribe` are refused on the pipe.
 ### MachineLoad
 
