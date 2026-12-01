@@ -489,8 +489,11 @@ See [the audit log](../host-config.md#the-agent-audit-log).
 
 Same caller rules as `agent.send`: Windows only, pipe only, a connection that has passed `agent.hello` (otherwise `refused: agent.receipt is for
 an agent connection that has passed agent.hello`; a host without agent credentials or a sender answers `refused: agent.receipt isn't
-available on this host`). A script credential is refused: its only allowed ops are `fleet.list`, `fleet.find` and `agent.send`, so a script that sends (the pump and the messenger tools run as scripts) gets no receipt lookup: its unconfirmed sends stay uncertain, as they are today. Every call
-appends an audit entry, like `agent.send` (`attempted`, then the outcome); if the audit log cannot be written nothing is asked.
+available on this host`). A script credential is refused: its only allowed ops are `fleet.list`, `fleet.find` and `agent.send`, so a script that sends (the pump and the messenger tools run as scripts) gets no receipt lookup: its unconfirmed sends stay uncertain, as they are today. After caller and input
+validation, like `agent.send`, the host appends an `attempted` audit entry before asking, then the terminal outcome. Early caller and
+input refusals (not hello, `badRequest`) are not audited. If the `attempted` entry cannot be written nothing is asked
+(`auditUnwritable`); if the terminal entry cannot be written the probe was already sent, so `auditUnwritable` is returned and the
+answer is lost.
 
 ```json
 { "id": 3, "op": "agent.receipt", "data": { "request": "<the request id agent.send returned>" } }
