@@ -53,14 +53,14 @@ is INCOMPLETE, not a waiver. SRE executes only separately authorized scenarios.
 |---|---|
 | Install, sign in, verified ready | Resumable all-selected setup, CLI entitlement and fresh correlated launch/reply/hook proof, approved workspace, both machines, selected phone/relay round trip; stale/canceled/offline is not ready. |
 | Product-only setup and maintenance | No Fleet clone, script task, HA URL/token/service or SG credential; updates and support/recovery work without them, terminals or RDP. |
-| No recurring person actions | Ordinary operation, token refresh, engine restarts and finite session replacement cross the old 8/24-hour launch-grant and 30-day succession boundaries without scheduled consent, grant reissue, flag flips or restarts. No clock-shortened test substitutes for the eventual accepted horizon. |
+| No recurring person actions | After recorded authority redesign, ordinary operation, token refresh, engine restarts and session replacement cross the old 8/24-hour launch-grant and 30-day succession boundaries without scheduled consent, grant reissue, flag flips or restarts. Existing finite grants do not pass; no clock-shortened test substitutes for the eventual accepted horizon. |
 | Placement and launch | One durable work claim; complete fresh offers; supported settings and whole prompt; host rechecks admission. Lost response never launches twice or switches targets. |
-| ID messaging and busy queue | Same-person cross-machine send, preserved composer draft, visible pending then delivered/refused/dropped/unconfirmed by a fixed original-attempt deadline. Restart/node loss cannot become silent delivery or replay. |
+| ID messaging and busy queue | Same-person cross-machine send, preserved composer draft, visible pending then delivered/refused/dropped/unconfirmed by a fixed original-attempt deadline. Queue overflow, expired typing windows and restart/node loss cannot cause silent delivery, draft destruction or replay. |
 | End and recover | Authorized finished/errored/unresponsive child stops remotely with proof; dirty, held, private, unpushed and person/coordinator work stays protected. Uncertain stop stays uncertain. |
 | Roles and succession | Lead/builder/reviewer briefs and handover; one holder, separate presentation, closed admission, drained reservations, confirmed old stop, fenced CAS; lost-host/unknown-stop blocks takeover. |
 | Own-repo review and merge | Native independent FULL reads in the required families; attributed exact-head receipts; existing required reviewers, policies, builds and statuses; a new iteration invalidates old readiness. |
-| Failure and authority gates | Failing/missing check, human gate, hold/main-red policy, incomplete policy, revoked grant or killed project prevents merge. No bypass and no SG poster list. |
-| Cost, health and remote administration | App shows project/role/session attribution, actual provider units, budgets and unknown usage, off-host watch, allowed remote policy/grant UI and audited narrow change/undo; no generic shell. |
+| Failure and authority gates | Failing/missing check, human gate, hold/main-red policy, incomplete policy, revoked grant or killed project prevents merge. CI reader explains the bound failure without worker polling. Another person's account, widening pack and agent token-cache access refuse; no bypass or SG poster list. |
+| Cost, health and remote administration | App shows project/role/session attribution, actual provider units, budgets and unknown usage, off-host watch, allowed remote policy/grant UI and audited narrow change/undo; no generic shell. Agents cannot answer or bypass trust, permission or kill-switch repair prompts. |
 | Continuity and update | Leave/restart the engine node and update both installations: durable work survives, no duplicate effect, truthful recovery. One eligible live node can continue reconciled work without a named coordinator VM. |
 
 No-HA operation is distinct from deleting HA source. Retain the
@@ -124,21 +124,24 @@ Role labels are display/configuration, never role-holder proof. Queries are
 read-only, repository-scoped and person-previewed; work-item absence is not a claim.
 
 Strict parsing rejects unknown/missing/duplicate keys, unsupported versions/providers,
-non-JSON YAML, unsafe paths/URLs and invalid IDs. Relative command cwd stays within
-the approved isolated workspace; argv is structured, not a fleet shell expression.
+non-JSON-representable YAML values, tags/aliases/merges, unsafe paths/URLs and invalid IDs.
+Relative command cwd stays within the approved isolated workspace; argv is structured,
+not a fleet shell expression.
 Running a repository command requires the host's separate approved execution scope.
 No embedded code, runtime download, credential/key/token/source, live switch,
 lease/store endpoint, machine/session identity or publisher allowlist is accepted.
 Secrets and raw provider tokens never enter packs, prompts or child environments.
 
 Discovery produces a read-only proposal with stable policy/build IDs, human gates
-and permission gaps. A person's app confirmation binds its digest and immutable
-repo identity to a project-policy revision in the service. Repository edits do not
-activate a pack; agents cannot edit the effective pack/settings or self-approve it.
+and permission gaps. A person's app confirmation binds canonical pack bytes, digest,
+immutable repo/commit/blob provenance and policy to a service-owned revision.
+Execute only that immutable snapshot, never a work-branch/workspace copy; proposed
+repo edits cannot replace it. Agents cannot edit effective settings or self-approve.
 Effective policy is the union of provider requirements, approved project policy
 and the product safety floor; a pack may tighten, never weaken them.
-Changed digest, missing named checks/protection, incomplete pages or unsupported
-policy yields visible HOLD/shadow. Empty discovery is never "no requirements".
+An unapproved digest holds the proposal, not an unchanged approved revision.
+Provider-policy drift, missing checks/protection, incomplete pages or unsupported
+policy holds affected effects. Empty discovery is never "no requirements".
 Policy revisions, grants, connections and activation are separate records.
 
 ## 4. Native interface contract and node continuity
@@ -163,11 +166,15 @@ an audit/effect reference, never success-shaped defaults.
 | `Jobs.Wake/Observe` / host + engine | Durable event cursor/job key -> coalesced wake and off-host health projection; no model/worker polling, name-based promotion or script task. |
 | `Usage.Attribute/Admit` / host + engine | Provider units and IDs -> project/role cost, budget reservation and app view; missing usage is unknown and cannot manufacture available budget. |
 
-Proposed A3 resolution bound: ten minutes from the durably captured original
-attempt, never reset by lookup, retry, reconnect or queue movement. At that bound
-the sender UI records unconfirmed without new delivery; late authenticated proof
-may refine that same request. An offline sender applies the elapsed deadline on
-recovery. Accepted/pending is not delivered; positive refusal needs no-effect proof.
+Proposed A3 bound: ten minutes from relay-stamped original-attempt admission,
+authenticated in the envelope, never reset by lookup/reconnect/queue movement.
+Receiver rechecks expiry at final injection; expired never-injected payloads drop
+with proof, never type later. In-flight injection can remain unknown at the bound:
+sender records unconfirmed, never safe-to-resend; late proof refines that request.
+Offline recovery uses the original service deadline, not a reset local wall clock.
+Sender-correlation/receiver-phase/receipt metadata is durably journaled by the
+messaging service and hosts for 30 days; payloads remain non-durable, not in this
+engine store. Lost proof means unconfirmed, never a fabricated drop/refusal.
 
 The native engine runs as host-owned jobs on any eligible enrolled Windows host,
 including while the app UI is closed. No process or scheduled script is pinned to
@@ -197,7 +204,8 @@ device/session binding and action scope; a supplied partition ID is not authorit
 Service credentials never reach agents. Encryption in transit/at rest and audited
 operator access are required. No cross-person enrollment is implied by this design.
 
-Store: approved pack/policy digests and provider bindings; claim/lease/fence records;
+Store: approved pack snapshots/digests, immutable provenance and provider bindings;
+claim/lease/fence records;
 work assignments and effect intents/outcomes/dedupe; grant references, counters,
 kill/revoke generations; role epochs, handover references and audit-chain anchors;
 review tuples/receipts, provider event cursors, budget reservations/usage attribution
@@ -232,6 +240,10 @@ Expose reason, last verified revision/time, outstanding request and recovery own
 Read-only cached views are visibly stale; "no state" is never "no work/no holds".
 Reconnect performs a full baseline only on a stream gap, reconciles pending effects,
 and then resumes under current policy/grants. Do not retry mutations on reconnect.
+This does not block the person's existing local Stop/kill or a previously authorized
+host-local safety limit; agents acquire no store-outage stop/revoke bypass.
+Person-audited recovery may retire an unresolved operation, never refund unknown
+spend or free a conflicting claim/role without proof; tombstones still prevent replay.
 
 ## 6. Provider-neutral adapter, ADO first
 
@@ -247,7 +259,7 @@ conflict/unsupported/unknown-outcome, never an empty successful list.
 |---|---|
 | Discover policy/work | Work-item saved query plus project/repo/branch policy configurations; stable IDs and applicable scope, tags/states, required reviewer groups and build definitions. Reuse [S10a](https://github.com/danswett/slipgates-fleet/issues/297), not a parallel adapter epic. |
 | Read PR/head/diff/threads | Git PR + iterations/commits/changes/threads; resolve exact source/target and full pagination. Any partial diff means PARTIAL review, never a qualifying FULL receipt. |
-| Evaluate protection | Policy evaluations for the PR artifact, required reviewer votes/group membership and vote-reset/self-vote settings, blocking versus optional policy and human approvals. Unknown applicability or missing required evaluation blocks. A comment/status is not a human reviewer vote. |
+| Evaluate protection | Policy evaluations for the CodeReview artifact, required reviewer votes/group membership and vote-reset/self-vote settings, blocking versus optional policy and human approvals. Unknown applicability or missing required evaluation blocks. A comment/status is not a human reviewer vote. |
 | Build validation / CI | Branch build-validation policies -> build definition, PR merge validation and source/target binding, expiration and result; Pipelines/Build reads for timeline and bounded failing-job logs. A green unrelated/manual/old-source build never qualifies. |
 | Publish receipt/status | Person-authorized publisher uses a visibly AI-authored thread plus iteration-bound PR status with namespaced context, automation description and evidence URL. Validate actor/launch provenance, author independence, actual family, FULL scope, tuple and outcome in the durable ledger; a matching status string alone is not a receipt. |
 | Complete/reconcile | Git PR completion API with agreed merge strategy, no policy bypass, no ignored required config and exact-source precondition where supported; verify completed state/source/result after. Reuse [S10b](https://github.com/danswett/slipgates-fleet/issues/298). |
@@ -288,13 +300,20 @@ permissions using its `.default` scope, never legacy ADO OAuth or a PAT.
 Authenticate ADO identity/organization access and bind it to the Slipgates project;
 Slipgates sign-in does not silently grant ADO rights. Tenant admin consent may be needed.
 
-An enrolled host's product-owned adapter uses its protected MSAL/broker cache and
+An enrolled host's product-owned adapter uses a protected MSAL/broker cache and
 short-lived access tokens in memory, never exports them to agents, prompts, command
-lines, diagnostics or the engine store. Other eligible hosts establish their own
-person-consented broker binding during setup; no token transfer for failover.
+lines, diagnostics or the engine store. This requires a proved broker security
+boundary: same-OS-user process ACLs alone do not isolate agents from the cache.
+Before live delegated access, Engineering must prove isolation or obtain explicit
+owner acceptance of the [same-user residual](agent-principals.md); this doc grants none.
+Residual acceptance must name any waived isolation evidence; never record that as
+a strict isolation PASS. Other eligible hosts establish their own person-consented
+broker binding during setup; no token transfer for failover.
 ADO permissions bound the outer authority; the product action gateway enforces the
 narrower project/role grant on every write. Delegated tokens are not themselves
-role-scoped. Do not impersonate a distinct reviewer by posting as the tester.
+role-scoped. Accounts with provider bypass permissions require explicit risk
+disposition before write admission; the adapter never requests bypass.
+Do not impersonate a distinct reviewer by posting as the tester.
 Every agent-authored thread/status visibly says "AI-authored by Slipgates" and links
 the actual role/session/model/head evidence; provider audit still names the tester.
 
@@ -353,10 +372,13 @@ independently; E2/E3/E4 and A1-A4 join the final gate. No exit date is inferred.
    stronger enrolled/signed-roster prerequisites; neither scope default nor this
    contract admits the residual ([beta-messaging](beta-messaging.md), section 2).
 4. Validate Entra registration/consent, per-host unattended refresh under supported
-   tenant policies, and server-enforced ADO completion races before D4/live claims.
+   tenant policies, broker isolation/same-user residual, bypass-permission disposition
+   and server-enforced ADO completion races before D4/live claims.
    If unavailable, report the exact unsupported exit row, not full-fleet readiness.
 5. Retain invitation/signing/privacy and separately approved activation/rollout gates.
    Decide GitHub authority only when needed; no reopening engine-in-app or ADO-first.
+6. Accept or replace the proposed ten-minute sender deadline and 30-day receipt
+   retention before A3 wiring; replacement must preserve finite resolution/no replay.
 
 API references checked for this proposal:
 [Entra flow](https://learn.microsoft.com/en-us/azure/devops/integrate/get-started/authentication/entra-oauth?view=azure-devops),
