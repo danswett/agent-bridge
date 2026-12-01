@@ -92,7 +92,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         try
         {
             if (!typingBusy && !departureBlocked) { await injector.Entered.Task.WaitAsync(Bound); }
-            var result = await stopping.WaitAsync(TimeSpan.FromSeconds(2));
+            var result = await stopping.WaitAsync(Bound);
             if (committed)
             {
                 Assert.Equal(StopOutcome.Busy, result.Outcome);
