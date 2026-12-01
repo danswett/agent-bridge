@@ -302,3 +302,19 @@ three failed starts, or when no `Connected` arrives in 10 minutes while the prob
 (`CheckAfterFailedHost`) until a newer build is found ready. A host that connects, a relay that does not
 answer and a signed-out host end the watch quietly. There is no protocol change and no automatic
 downgrade (#568).
+
+## Reaper receipt-path link refusal
+
+The dry-run session reaper checks the supplied profile directory, its `reaper`
+child and the final `receipts` directory for existing links/junctions before
+creating directories, writing receipts or pruning receipt history. It rechecks
+after directory creation. Refusal uses the existing sanitized receipt-unavailable
+log, does not publish `Completed`, and never authorizes ending sessions.
+Ordinary new directories and the 256-file/16-MiB/7-day retention policy, including
+approval preservation, are unchanged.
+
+These are path-based checks, not handle-based protection against a concurrent
+path swap; ancestors above the supplied profile root are outside this check.
+[Issue 4933](https://github.com/danswett/agent-bridge/issues/4933) addresses only the
+linked-parent receipt finding. Orphan-temp sweeping and other canonical findings
+remain separate; no cleanup, live-mode or stop-authority changes are included.

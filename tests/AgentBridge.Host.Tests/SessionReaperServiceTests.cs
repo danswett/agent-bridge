@@ -278,6 +278,58 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.Contains(log, line => line.Contains("receipt unavailable", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("profile", true)]
+    [InlineData("reaper", true)]
+    [InlineData("reaper", false)]
+    [InlineData("receipts", true)]
+    public async Task Linked_receipt_paths_cannot_create_or_prune_files_in_the_link_target(string level, bool existing)
+    {
+        var profile = Path.Combine(folder, "profile");
+        var outside = Directory.CreateDirectory(Path.Combine(folder, "outside")).FullName;
+        var link = level == "profile" ? profile : level == "reaper"
+            ? Path.Combine(profile, "reaper") : Path.Combine(profile, "reaper", "receipts");
+        var receipts = level == "profile" ? Path.Combine(outside, "reaper", "receipts")
+            : level == "reaper" ? Path.Combine(outside, "receipts") : outside;
+        Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+        File.WriteAllText(Path.Combine(outside, "keep.txt"), "unrelated");
+        if (existing)
+        {
+            Directory.CreateDirectory(receipts);
+            var old = Path.Combine(receipts, Guid.NewGuid().ToString("N") + ".json");
+            File.WriteAllText(old, "old receipt");
+            File.SetLastWriteTimeUtc(old, clock.GetUtcNow().AddDays(-10).UtcDateTime);
+        }
+        var directories = Directory.GetDirectories(outside, "*", SearchOption.AllDirectories).Order().ToArray();
+        var files = Directory.GetFiles(outside, "*", SearchOption.AllDirectories)
+            .ToDictionary(path => path, File.ReadAllBytes);
+        if (OperatingSystem.IsWindows())
+        {
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe",
+                ["/c", "mklink", "/J", link, outside])
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            })!;
+            process.WaitForExit();
+            Assert.Equal(0, process.ExitCode);
+        }
+        else { Directory.CreateSymbolicLink(link, outside); }
+        try
+        {
+            await using var service = new SessionReaperService(profile, "fixture-vm",
+                _ => Task.FromResult(Evidence), () => Settings, log.Add, clock);
+            var completed = false;
+            service.Completed += _ => completed = true;
+            await Assert.ThrowsAnyAsync<IOException>(() => service.CycleAsync());
+            Assert.False(completed);
+            Assert.Contains(log, line => line.Contains("receipt unavailable", StringComparison.Ordinal));
+            Assert.Equal(directories, Directory.GetDirectories(outside, "*", SearchOption.AllDirectories).Order());
+            Assert.Equal(files.Keys.Order(), Directory.GetFiles(outside, "*", SearchOption.AllDirectories).Order());
+            foreach (var (path, bytes) in files) { Assert.Equal(bytes, File.ReadAllBytes(path)); }
+        }
+        finally { Directory.Delete(link); }
+    }
+
     string SeedReceipt(DateTimeOffset at, long bytes = 2)
     {
         var directory = Path.Combine(folder, "reaper", "receipts");
