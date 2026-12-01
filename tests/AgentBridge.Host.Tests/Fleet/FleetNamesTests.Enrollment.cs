@@ -34,7 +34,7 @@ public sealed partial class FleetNamesTests
         var result = await CallAsync(new { id = Id, name = " SG Quality Lead ", machine = "away" });
         Assert.Equal(expected, result.GetProperty("duplicateStatus").GetString());
         Assert.Equal(1, roster.Reads);
-        Assert.Equal([true], roster.Fresh); // a name-uniqueness check never reads the shared registry read (#1396)
+        Assert.Equal([true], roster.Fresh); // request local-publication freshness, not a new relay read
         Assert.Equal(["duplicateStatus", "id", "name"], result.EnumerateObject().Select(p => p.Name).Order().ToArray());
     }
 

@@ -221,6 +221,25 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   `registry-changed` frames are not ordered against each other, so a reader applies the epoch, `seq` and
   `at` order rule to both.
 
+* **Revisioned registry stream (`ready.capabilities`: `registryStreamV1`).** Every successful
+  `registry-get` frame, including the final `known` frame, additionally carries `generation`
+  (16 lowercase hexadecimal characters) and `revision` (a nonnegative Int64). All frames in one
+  response describe one atomic snapshot and carry the same watermark. The relay captures records,
+  online/known metadata and watermark under the account's change gate, then releases it before any
+  socket write. Existing `part`/`of` fields and the terminal `known` array still delimit completeness.
+  Every `registry-changed` adds that generation and its next revision, including offline and removed
+  events. Refused puts and reads do not increment the revision; changes advance it even without
+  subscribers. Generations belong to in-memory account stream state and change when it is replaced.
+  They are unrelated to a publishing machine's record `epoch`/`seq`.
+  A revisioned reader subscribes before fetching its baseline, buffers concurrent changes, and
+  discards same-generation changes at or below the complete baseline's watermark. Only contiguous
+  subsequent revisions may advance its published view. A gap, changed generation, incomplete
+  baseline or disconnect invalidates that view; resync before answering from it. Old connections'
+  callbacks cannot republish into a replacement connection. Full fetches are for connect/resync,
+  not local queries; local parallel read/cache wiring is a separate host change.
+  This is additive for old clients. A new revisioned reader requires the advertised capability,
+  rather than silently treating an older relay's unordered events as a complete stream.
+
 The host subscribes to source events before its first snapshot on each authenticated connection,
 then coalesces source-observed changes, removals and discovery clear within a fixed 75 ms window,
 with a 20-second unchanged-content heartbeat. Pending failed-put backoff is retained across

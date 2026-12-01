@@ -30,6 +30,7 @@ public sealed partial class HostRosterReader
     }
 
     public RosterVerifier? Verified { get; private set; }
+    public event Action? Changed;
 
     internal bool HasPin()
     {
@@ -44,14 +45,16 @@ public sealed partial class HostRosterReader
     public RosterCheck Update(RelayRoster? relay, string account)
     {
         // Also the verifier's own lock, which the fleet reader takes to read its serving hosts.
+        RosterCheck check;
         lock (sync)
         lock (Verified ?? sync)
         {
             RefreshPin();
-            var check = UpdateCore(relay, account);
+            check = UpdateCore(relay, account);
             pinReadbackFailed = (pin is not null || problem is not null) && check.Outcome != "verified";
-            return check;
         }
+        Changed?.Invoke();
+        return check;
     }
 
     // Call under sync. Only an absent pin is looked for again; an unreadable one stays refused.
