@@ -71,6 +71,16 @@ The future audited laneDelivery writer must hold this same lease across its
 snapshot, journal intent, config commit and terminal fact. This lease supplies
 serialization, not person authority, and does not change any caller guard.
 
+The dormant laneDelivery resource seam reads only plain UTF-8 config files
+(optional BOM), at most 1 MiB, and refuses duplicate properties, invalid sections
+and future schemas. Revisions hash exact bytes; absence has a distinct revision.
+Only the boolean leaf changes. Restoring an absent parent/file removes it only
+when empty, never discarding unrelated choices saved later. Unchanged leaf state
+does not reformat the file. Checked replace/remove reuses migration's flushed,
+displaced-file-verified commit primitive; a stale plan cannot overwrite a later
+save. No config contents are exposed through resource snapshot/plan serialization.
+This is not yet a receiver or a complete audited apply/undo transaction.
+
 ## Finding a live session
 
 `agent-bridge-host sessions find --session-id <ID> [--machine <device-ID>] [--json]`

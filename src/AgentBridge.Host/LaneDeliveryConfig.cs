@@ -1,0 +1,108 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using AgentBridge.Host.Migration;
+
+namespace AgentBridge.Host;
+
+// The caller holds HostConfigFile.Lock across planning, durable intent, commit and terminal audit.
+internal static class LaneDeliveryConfig
+{
+    const string Parent = "agentMessaging", Leaf = "laneDelivery";
+    internal const int MaxBytes = 1024 * 1024;
+    static readonly string AbsentRevision = Hash("agent-bridge absent host config v1"u8.ToArray());
+    static readonly UTF8Encoding Utf8 = new(false, true);
+    internal sealed record Snapshot(string Revision, bool FilePresent, bool ParentPresent, bool? Value);
+    internal sealed record Plan(Snapshot Before, string AfterRevision)
+    {
+        [JsonIgnore] internal byte[]? Contents { get; init; }
+    }
+
+    internal static Snapshot Read(string folder) => Load(folder).Snapshot;
+
+    internal static Plan Prepare(string folder, string revision, bool? value,
+        bool removeEmptyParent = false, bool removeEmptyFile = false)
+    {
+        var (before, root, original) = Load(folder);
+        if (before.Revision != revision) { throw new DurableFile.ChangedMeanwhileException(HostSettings.FileName); }
+        var parent = root[Parent] as JsonObject;
+        if (value is { } boolean)
+        {
+            if (parent is null) { root[Parent] = parent = []; }
+            parent[Leaf] = boolean;
+        }
+        else { parent?.Remove(Leaf); }
+        if (removeEmptyParent && parent is { Count: 0 }) { root.Remove(Parent); }
+        var absent = root.Count == 0 && (removeEmptyFile || !before.FilePresent);
+        byte[]? contents = absent ? null : Utf8.GetBytes(root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + Environment.NewLine);
+        if (before.FilePresent == !absent && before.ParentPresent == root.ContainsKey(Parent) && before.Value == value)
+        { contents = original; }
+        if (contents?.Length > MaxBytes) { throw new InvalidDataException("config candidate exceeds remote limit"); }
+        if (contents is not null) { Validate(Utf8.GetString(contents)); }
+        return new(before, contents is null ? AbsentRevision : Hash(contents)) { Contents = contents };
+    }
+
+    internal static void Commit(string folder, Plan plan)
+    {
+        if (Read(folder).Revision != plan.Before.Revision) { throw new DurableFile.ChangedMeanwhileException(HostSettings.FileName); }
+        if ((plan.Contents is null ? AbsentRevision : Hash(plan.Contents)) != plan.AfterRevision)
+        { throw new InvalidDataException("config plan changed"); }
+        if (plan.Before.Revision == plan.AfterRevision) { return; }
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var expected = plan.Before.FilePresent ? plan.Before.Revision : null;
+        if (plan.Contents is { } bytes) { DurableFile.Replace(path, bytes, expected); }
+        else { DurableFile.Remove(path, expected); }
+        if (Read(folder).Revision != plan.AfterRevision) { throw new IOException("config commit could not be confirmed"); }
+    }
+
+    static (Snapshot Snapshot, JsonObject Root, byte[]? Original) Load(string folder)
+    {
+        var path = Path.Combine(folder, HostSettings.FileName);
+        byte[] bytes;
+        try
+        {
+            if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+            { throw new InvalidDataException("remote config needs a plain file"); }
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (stream.Length > MaxBytes) { throw new InvalidDataException("config exceeds remote limit"); }
+            bytes = new byte[(int)stream.Length]; stream.ReadExactly(bytes);
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        { return (new(AbsentRevision, false, false, null), [], null); }
+        var text = Utf8.GetString(bytes);
+        if (text.StartsWith('\uFEFF')) { text = text[1..]; }
+        Validate(text);
+        var root = JsonNode.Parse(text, documentOptions: HostSettings.Options) as JsonObject
+            ?? throw new InvalidDataException("config is not an object");
+        var parent = root[Parent] as JsonObject;
+        if (root.ContainsKey(Parent) && parent is null) { throw new InvalidDataException("agentMessaging is not an object"); }
+        bool? value = null;
+        if (parent is not null && parent.TryGetPropertyValue(Leaf, out var leaf))
+        {
+            if (leaf is not JsonValue scalar || !scalar.TryGetValue<bool>(out var boolean))
+            { throw new InvalidDataException("laneDelivery is not boolean"); }
+            value = boolean;
+        }
+        return (new(Hash(bytes), true, parent is not null, value), root, bytes);
+    }
+
+    static void Validate(string text)
+    {
+        if (text.StartsWith('\uFEFF')) { text = text[1..]; }
+        using var document = JsonDocument.Parse(text, HostSettings.Options);
+        if (Duplicates(document.RootElement)) { throw new InvalidDataException("config has duplicate properties"); }
+        var (settings, problem) = HostSettings.Parse(text, HostSettings.FileName);
+        if (problem is not null || settings.SectionProblems.Any()) { throw new InvalidDataException("config validation failed"); }
+    }
+
+    static bool Duplicates(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.Object => element.EnumerateObject().GroupBy(p => p.Name, StringComparer.Ordinal).Any(g => g.Count() > 1)
+            || element.EnumerateObject().Any(p => Duplicates(p.Value)),
+        JsonValueKind.Array => element.EnumerateArray().Any(Duplicates),
+        _ => false,
+    };
+    static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
+}

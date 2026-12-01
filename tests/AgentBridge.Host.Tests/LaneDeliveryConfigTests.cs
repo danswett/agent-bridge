@@ -1,0 +1,127 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentBridge.Host;
+using AgentBridge.Host.Migration;
+using Xunit;
+
+public sealed class LaneDeliveryConfigTests : IDisposable
+{
+    readonly string folder = Directory.CreateTempSubdirectory("ab-lane-config-").FullName;
+    string PathName => Path.Combine(folder, HostSettings.FileName);
+    public void Dispose() => Directory.Delete(folder, true);
+    LaneDeliveryConfig.Snapshot Change(bool? value, bool removeParent = false, bool removeFile = false)
+    {
+        using var held = HostConfigFile.Lock(folder);
+        var plan = LaneDeliveryConfig.Prepare(folder, LaneDeliveryConfig.Read(folder).Revision, value, removeParent, removeFile);
+        LaneDeliveryConfig.Commit(folder, plan);
+        return LaneDeliveryConfig.Read(folder);
+    }
+
+    [Theory]
+    [InlineData(null), InlineData("{}"), InlineData("""{"agentMessaging":{}}""")]
+    [InlineData("""{"agentMessaging":{"laneDelivery":false}}""")]
+    public void A_change_and_before_state_restore_preserve_boolean_and_file_parent_leaf_absence(string? original)
+    {
+        if (original is not null) { File.WriteAllText(PathName, original); }
+        var before = LaneDeliveryConfig.Read(folder);
+        Assert.True(Change(true).Value);
+        var restored = Change(before.Value, !before.ParentPresent, !before.FilePresent);
+        Assert.Equal(before.FilePresent, restored.FilePresent);
+        Assert.Equal(before.ParentPresent, restored.ParentPresent);
+        Assert.Equal(before.Value, restored.Value);
+    }
+
+    [Fact]
+    public void Removing_an_originally_absent_file_or_parent_never_discards_unrelated_later_choices()
+    {
+        Change(true);
+        var root = JsonNode.Parse(File.ReadAllText(PathName))!;
+        root["name"] = "later"; root["agentMessaging"]!["scope"] = "same-person";
+        File.WriteAllText(PathName, root.ToJsonString());
+        var restored = Change(null, removeParent: true, removeFile: true);
+        Assert.True(restored.FilePresent && restored.ParentPresent);
+        Assert.Null(restored.Value);
+        root = JsonNode.Parse(File.ReadAllText(PathName))!;
+        Assert.Equal("later", root["name"]!.GetValue<string>());
+        Assert.Equal("same-person", root["agentMessaging"]!["scope"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_save_landing_after_planning_is_refused_and_kept_instead_of_overwritten(bool existingFile)
+    {
+        if (existingFile) { File.WriteAllText(PathName, "{}"); }
+        using var held = HostConfigFile.Lock(folder);
+        var plan = LaneDeliveryConfig.Prepare(folder, LaneDeliveryConfig.Read(folder).Revision, true);
+        const string later = """{"name":"later"}""";
+        DurableFile.BeforeCommit.Value = _ => File.WriteAllText(PathName, later);
+        try { Assert.Throws<DurableFile.ChangedMeanwhileException>(() => LaneDeliveryConfig.Commit(folder, plan)); }
+        finally { DurableFile.BeforeCommit.Value = null; }
+        Assert.Equal(later, File.ReadAllText(PathName));
+    }
+
+    [Fact]
+    public void A_stale_revision_cannot_plan_a_write_and_an_unchanged_leaf_does_not_reformat_the_file()
+    {
+        File.WriteAllText(PathName, """{ "agentMessaging": { "laneDelivery": true } }""");
+        var revision = LaneDeliveryConfig.Read(folder).Revision;
+        var before = File.ReadAllBytes(PathName);
+        Change(true);
+        Assert.Equal(before, File.ReadAllBytes(PathName));
+        File.WriteAllText(PathName, """{"name":"later"}""");
+        Assert.Throws<DurableFile.ChangedMeanwhileException>(() => LaneDeliveryConfig.Prepare(folder, revision, false));
+        Assert.Equal("""{"name":"later"}""", File.ReadAllText(PathName));
+    }
+
+    [Theory]
+    [InlineData("""{"version":999}"""), InlineData("""{"agentMessaging":null}""")]
+    [InlineData("""{"agentMessaging":{"laneDelivery":null}}""")]
+    [InlineData("""{"agentMessaging":{"laneDelivery":false,"laneDelivery":true}}""")]
+    [InlineData("""{"private":[{"x":1,"x":2}]}"""), InlineData("not json")]
+    public void Ambiguous_invalid_or_future_config_is_not_guessed_at_or_rewritten(string text)
+    {
+        File.WriteAllText(PathName, text);
+        var error = Record.Exception(() => LaneDeliveryConfig.Read(folder));
+        Assert.True(error is JsonException or InvalidDataException);
+        Assert.Equal(text, File.ReadAllText(PathName));
+    }
+
+    [Fact]
+    public void Read_and_plan_serialization_never_include_unrelated_config_contents()
+    {
+        File.WriteAllText(PathName, """{"privateFixture":"sentinel"}""");
+        var state = LaneDeliveryConfig.Read(folder);
+        var plan = LaneDeliveryConfig.Prepare(folder, state.Revision, true);
+        var json = JsonSerializer.Serialize(state) + JsonSerializer.Serialize(plan);
+        Assert.DoesNotContain("sentinel", json);
+        Assert.DoesNotContain("privateFixture", json);
+    }
+
+    [Fact]
+    public void An_unchanged_UTF8_BOM_file_is_read_and_preserved()
+    {
+        File.WriteAllBytes(PathName, [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes("""{"agentMessaging":{"laneDelivery":true}}""")]);
+        var before = File.ReadAllBytes(PathName);
+        Change(true);
+        Assert.Equal(before, File.ReadAllBytes(PathName));
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_directory_or_oversized_config_is_not_treated_as_an_absent_file(bool oversized)
+    {
+        if (oversized) { using var file = File.Create(PathName); file.SetLength(LaneDeliveryConfig.MaxBytes + 1); }
+        else { Directory.CreateDirectory(PathName); }
+        Assert.Throws<InvalidDataException>(() => LaneDeliveryConfig.Read(folder));
+    }
+
+    [Fact]
+    public void A_candidate_that_would_exceed_the_read_bound_is_refused_before_any_commit()
+    {
+        var text = JsonSerializer.Serialize(new { padding = new string('x', LaneDeliveryConfig.MaxBytes - 40) });
+        File.WriteAllText(PathName, text);
+        Assert.Throws<InvalidDataException>(() => LaneDeliveryConfig.Prepare(folder, LaneDeliveryConfig.Read(folder).Revision, true));
+        Assert.Equal(text, File.ReadAllText(PathName));
+    }
+}
