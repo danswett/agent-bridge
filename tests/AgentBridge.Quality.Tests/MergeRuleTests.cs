@@ -3475,7 +3475,8 @@ public class MergeRuleTests
         var path = WriteConfig();
         File.AppendAllText(path, "\n" + NativeWaiverYaml);
         var github = new FakeGitHub(WaiverPullRequest(name: "native-clients", workflow: "Apple clients",
-            receipt: "CLEAN claude-sonnet-5.5; native unverified"));
+            receipt: "CLEAN claude-sonnet-5.5; native unverified"),
+            files: """{"files": [{"filename": "docs/new.md"}]}""");
         try
         {
             MergeRuleCommand.Run(["--all", "--config", path, "--post"], new StringWriter(), github, OnMain,
