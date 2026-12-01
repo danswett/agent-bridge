@@ -293,6 +293,10 @@ not be in the future or leave an expired grant. Its complete normalized summary
 is displayed; the person types the exact SHA-256 digest in an unredirected console.
 HostCli requires a direct desktop (`explorer.exe`) parent; shell-parent mutations,
 including revoke, deliberately refuse with exit 4. No script or bypass flag qualifies.
+For an unredirected `grants issue` started directly by the desktop (for example
+Win+R), the console prints `Press Enter to close.` after success or refusal and
+waits for Enter. Terminal/script parents and redirected commands never gain this
+pause or any person authority.
 The digest excludes only issuer proof/digest and includes `allowAllLaunch`, an
 explicit boolean defaulting false. The receipt repeats that digest and boolean.
 This field conveys no Allow-all authority until G5 validator/policy wiring lands.
@@ -302,6 +306,14 @@ Policy/ancestry are rechecked after confirmation. Revoke acknowledges only after
 the audited tombstone is installed. Listing uses existing read locks and verifies
 MAC/audit without creating files, repairing state or changing ACLs; unavailable
 state refuses. No counters are claimed by the list.
+A first-use profile without `fleet-grants.bin.lock` reports `Missing
+(grant-lock: FileNotFoundException)` rather than `Unreadable`; this read creates
+nothing and does not latch a failure into a later person issuance. It does not
+prove that grant history is empty or bypass the first-issue rotation checks.
+Store refusals include a fixed operation step and exception type (or a closed
+validation reason such as `NotPrivate`), never exception messages, paths or key
+material. Identity/policy/pipe exceptions likewise name their CLI step. Audit
+write/rotation diagnostics go to stderr; a running host need not be stopped.
 
 The list/details screen shows issuer, subjects, actions/scope, expiry, spent
 hour/day counts, pending/live sessions, last caller/outcome, and remaining budget.
