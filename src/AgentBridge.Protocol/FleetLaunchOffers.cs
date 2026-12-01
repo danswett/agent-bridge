@@ -14,7 +14,7 @@ public static class FleetLaunchOffers
     public const int MaxBytes = 4 * 1024;
 
     public static bool IsLabel(string? label) => label is { Length: > 0 and <= LaunchProtocol.MaxLabel }
-        && !label.Any(c => char.IsControl(c) || c is '/' or '\\' or ':' || char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format);
+        && !label.EnumerateRunes().Any(c => Rune.IsControl(c) || c.Value is '/' or '\\' or ':' || Rune.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format);
 
     public static bool Valid(JsonElement value)
     {

@@ -18,7 +18,12 @@ prompts or credentials are published. Profile-requiring launchers are omitted.
 `launchRequest` reports native launcher availability, never permission to launch.
 
 The native producer reuses launcher tuning without session-history or Agency-profile
-scans; workspace probes apply the native existence/system-folder checks.
+scans; workspace probes apply the native existence/system-folder checks. Discovery
+and availability probes run single-flight off the publication path. Metadata is
+cached for at most 20 seconds from before discovery; cold, pending, expired or
+failed discovery reports unavailable with no choices. Failure diagnostics contain
+only the exception type, with retries no sooner than 20 seconds after failure.
+Cached availability is not a live readiness promise; native admission still applies.
 Oversized/invalid offers are omitted with a deduplicated fixed diagnostic,
 never partially advertised. The signed record remains capped at 16 KiB; offers
 are removed with a diagnostic before any session rows would be evicted for them.
@@ -30,6 +35,8 @@ transport, persistent home or per-query relay fetch. Each connected host holds
 its own in-memory copy; leaving clears availability, and reconnect rebuilds it.
 Native readers require the local-registry work in
 [P0 lookup](https://github.com/danswett/agent-bridge/issues/4801).
+The PWA accepts this optional opaque extension inside the original signed bytes,
+but never projects its choices or availability into session rows or launch authority.
 The typed machine view also suppresses offers whenever an offline, stale or
 expired-history copy clears `Online` or `HasRegistryRecord`; copied metadata
 cannot bypass those availability flags.
