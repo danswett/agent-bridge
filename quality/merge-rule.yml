@@ -71,8 +71,10 @@ arm64_waiver:
 # Owner Nov 30 21:23 PT: Apple is unused; do not hold merges for its native check.
 # Separate from arm64: only this exact github-actions job in Apple clients may waive FAILURE.
 # Cancelled, skipped and timed-out results are not waived; any other failure still blocks.
-# Every receipt must say "native unverified". Remove when the FolderTrustView Swift lint fix
-# lands (Engineering R14), or at Dec 7, 2026, 00:00 PT, whichever comes first.
+# Owner Dec 1 continuation: "Apple must not block anything"; retain the original deadline.
+# The FolderTrustView lint fix landed in #4848; this waiver is not native correctness evidence.
+# Every required receipt must say "native unverified". Quality owns earlier removal;
+# the waiver stops applying at Dec 7, 2026, 00:00 PT in all cases.
 native_waiver:
   jobs: [native-clients]
   expires_at: "2026-12-07T00:00:00-08:00"

@@ -1478,9 +1478,12 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
   skipped results cannot excuse a failed workflow. The raw check stays red. Every receipt
   must note **native unverified**; when a failure is waived the evaluator requires that exact
   phrase in each required receipt and shows it in the successful verdict.
-  Remove the block when Engineering R14's `FolderTrustView` Swift lint fix lands; it stops
-  applying at **Dec 7, 2026, 00:00 PT** regardless (`expires_at` requires an explicit offset
-  and cannot exceed that deadline). Missing or malformed expiry fails closed.
+  The Dec 1 owner continuation ("Apple must not block anything") retains the original
+  deadline after the `FolderTrustView` lint fix in
+  [PR 4848](https://github.com/danswett/agent-bridge/pull/4848); that fix is not verified
+  native correctness. Quality owns earlier removal. The waiver stops applying at
+  **Dec 7, 2026, 00:00 PT** regardless (`expires_at` requires an explicit offset and cannot
+  exceed that deadline). Missing or malformed expiry fails closed.
   `main_green.jobs` currently contains no native job (`native-clients` lives in `apple.yml`,
   not `ci.yml`); its exact-name failure waiver is also honored if explicitly listed.
   This does not widen `arm64_waiver`, change publishing, or prove native correctness.
