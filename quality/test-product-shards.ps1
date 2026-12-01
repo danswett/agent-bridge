@@ -63,8 +63,9 @@ function Start-Process {
     $state.specs.Add($state.worker)
     $selection = (Get-Content -LiteralPath $state.worker.Target -Raw | ConvertFrom-Json).solution
     Check ([IO.Path]::IsPathRooted($selection.path) -and @($selection.projects).Count -eq 1) 'each child uses one selected project and the original absolute solution'
-    if ($state.scenario -eq 'linux') {
-        $state.worker.Windows = $false
+    # Exercise each platform-specific worker path independently of the fixture host.
+    if ($state.scenario -in 'linux', 'summary') {
+        $state.worker.Windows = $state.scenario -eq 'summary'
         $state.worker | ConvertTo-Json | Set-Content -LiteralPath $file
     }
     $code = 0
@@ -138,7 +139,8 @@ try {
     $r = Run-Case 'linux'
     Check (-not $r.Message -and $state.commands.Count -eq 3) 'Linux keeps its one coverage attempt per selected project'
     $r = Run-Case 'summary'
-    Check (-not $r.Message -and @(Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY).Count -eq 3) 'the parent serially retains every worker summary'
+    Check (-not $r.Message -and @($state.specs | Where-Object { -not $_.Windows }).Count -eq 0 -and
+        @(Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY).Count -eq 3) 'the parent serially retains every Windows worker summary on either fixture host'
     $r = Run-Case 'empty'
     $manifest = Get-Content -LiteralPath (Join-Path $r.Results 'shard.json') -Raw | ConvertFrom-Json
     Check (-not $r.Message -and -not $state.specs.Count -and -not $state.merges.Count -and $manifest.runningProjects -eq 0) 'an explicitly empty shard records no work without an unfiltered test run'
