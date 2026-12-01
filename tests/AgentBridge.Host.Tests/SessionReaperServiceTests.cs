@@ -320,23 +320,27 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     [Fact]
     public async Task Faulted_loop_is_logged_during_disposal_without_replacing_the_callers_error()
     {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var service = new SessionReaperService(folder, "fixture-vm", _ => Task.FromResult(Evidence),
-            () => Settings, log.Add, new BrokenTimer());
+            () => Settings, line =>
+            {
+                if (line.Contains("loop unavailable")) { log.Add(line); }
+                else { entered.TrySetResult(); throw new InvalidOperationException("private logger detail"); }
+            }, clock);
         var callerError = new IOException("caller fixture");
         var error = await Assert.ThrowsAsync<IOException>(async () =>
         {
-            try { service.Start(); throw callerError; }
+            try
+            {
+                service.Start();
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                throw callerError;
+            }
             finally { await service.DisposeAsync(); }
         });
         Assert.Same(callerError, error);
         Assert.Contains(log, line => line.Contains("loop unavailable (InvalidOperationException)"));
-        Assert.DoesNotContain(log, line => line.Contains("private timer detail"));
-    }
-
-    sealed class BrokenTimer : TimeProvider
-    {
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
-            throw new InvalidOperationException("private timer detail");
+        Assert.DoesNotContain(log, line => line.Contains("private logger detail"));
     }
 
     [Fact]
