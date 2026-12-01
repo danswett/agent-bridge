@@ -13,6 +13,8 @@ static class Program
               The suites a change reaches, as JSON, or as a table with --explain. Without
               --files, the change is the diff from the merge base with --base (origin/main),
               plus uncommitted and untracked files unless --head is given.
+          arm64-foreground
+              Dismiss the hosted Windows Arm64 account popup and check foreground acquisition.
           check [--repo DIR]
               Fails when a test project, workflow job or pwa test folder is missing from the
               catalog, a catalog project doesn't exist, a tracked file is claimed by no rule, or
@@ -74,6 +76,12 @@ static class Program
             return MergeRuleCommand.Run(args[1..], output, GhCli.Instance);
         if (args[0] == "report")
             return ReportCommand.Run(args[1..], output, GhCli.Instance);
+        if (args[0] == "arm64-foreground")
+        {
+            if (args.Length != 1 || !OperatingSystem.IsWindows())
+                throw new ArgumentException("arm64-foreground takes no options and requires Windows.");
+            return Arm64Foreground.Run(new Arm64Foreground.Desktop(), output);
+        }
         var options = ParseOptions(args.Skip(1));
         // The flake hunt's reporter reads test results, not the catalog, so it runs anywhere.
         if (args[0] == "flakes")

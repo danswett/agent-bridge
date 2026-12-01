@@ -27,6 +27,14 @@ planned, and is the source of truth the tooling below reads.
 
 ## 1. Where we are (2026-11-02)
 
+The `arm64-foreground` composite action calls the native quality CLI's
+`arm64-foreground` command through `cmd`, with no PowerShell child. It prepares
+.NET 10 itself because some callers run before their SDK setup. The command keeps
+the known account-popup match, dismissal sequence and delays, foreground logs,
+retained-popup failure and no-popup warning rule. `CiPlanTests` covers the five
+popup/probe outcomes with every desktop boundary replaced; offline tests never
+send input or open a window.
+
 The base is strong. CI already tests what ships, not just the code:
 
 - **.NET:** 2,569 xUnit tests in 10 projects on Windows x64, Windows Arm64 and Linux. They
