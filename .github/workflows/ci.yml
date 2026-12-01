@@ -325,7 +325,7 @@ jobs:
           }
 
   product:
-    name: ${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}
+    name: product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})
     # The product itself (src/, tests/), separate from the spikes. Windows and Linux,
     # since nothing in it may depend on Windows, and Windows on Arm, which the Arm64 package
     # runs on: the injector's console calls and the hook are tried there natively (#222).

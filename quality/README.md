@@ -676,6 +676,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      light and app (`spikes`, `spikes-linux`, `pwa-ui` and `pwa-e2e` left it with S2 pieces 4, 5b and 5c: they are the FULL lane's), including every static shard and runtime. Product is a
      dynamic family: at least one entry must exist and every present instance must pass; runners
      omitted by the plan are not required. Entirely absent families still hold.
+     Product names pin the Ubuntu/Windows shards `1/4` through `4/4` and the exact
+     `product (windows-11-arm)` waiver identity; unknown legs hold. Its unevaluated name
+     retains the family prefix. Only the exact legacy conditional is mapped back to
+     `product`. Known pending placeholders are not evidence; a completed placeholder
+     must be skipped and cannot replace older tested product evidence.
      Optional `main_green.leg_families` adds lists of exact alternative check names to
      the universal `jobs`: exactly one complete family must be present and successful.
      Missing, mixed, extra or skipped legs cannot substitute for that family. An absent
