@@ -509,12 +509,17 @@ reply's words.
 A reply that timed out with its prompt not found (not recorded, or another message recorded)
 keeps its outcome, and the host keeps looking for its prompt, without taking it, for five minutes
 more (`ReplyOptions.LateWatch`, every 5 s), and logs a `late:` line: when it was recorded after
-all, or `not recorded within 300 s more`. `ops/tools/reply-confirm-delays.ps1` reads these lines
+all, or `not recorded within 300 s more`. The native quality CLI's `reply-confirm-delays` reads these lines
 from the host's log, read-only, into the delay from `typed` to `recorded` per agent and state. It
 counts a reply as never recorded only once its late watch is known to be over (its `not recorded`
 line, or a log line 300 s after it with no host `stopped` or start line in between); the rest, still
 watched or not observable (transcript unreadable, host stopped or started within the watch), are
 reported apart.
+
+Run `dotnet run --project tools/AgentBridge.Quality -- reply-confirm-delays` to read every
+profile's `host.log.1` and `host.log` (under `%LOCALAPPDATA%\AgentBridge` on Windows,
+`~/.agent-bridge` elsewhere). Repeat `--path FILE` for explicit logs; add `--as-json` for JSON
+instead of the table. Both formats retain the per-agent/state counts, percentiles and timeouts.
 
 ## Messages from other own-agents (AP5-lite, #1353)
 
