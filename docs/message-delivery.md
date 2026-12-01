@@ -4,7 +4,7 @@ rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 686754007
 
 With the flag on, an authorized busy Copilot send with a verified process binding is held in the **host's** protected queue as `queued`.
 `reply-session.ps1` returns exit 6: accepted, not yet delivered; never resend or fall back to Home Assistant.
-The host waits for a positively idle session and empty input box, then makes one fenced, journaled handoff.
+The host waits for a positively idle session and empty input box, then makes one fenced, journaled batch handoff.
 This is node-bound durable acceptance, not native Ctrl+Q submission: all native queue capabilities remain Unknown.
 A restart recovers authenticated never-handed-off payloads after rechecking account, process and current launch/grant authority.
 A possibly handed-off item stays `unconfirmed` unless verified delivered,
@@ -18,8 +18,7 @@ still demotes agent urgent, without evicting another message. Authorization, jou
 failure and final typing fences still fail closed.
 The core group now adds protected durable payload recovery and startup pump resumption.
 Offers without a positive process start stamp remain memory-only `pending`; no recovery guesses a process.
-Batched safe-point draining, per-sender abuse
-coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
+Per-sender abuse coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
 `DeliveryQueueStore` keeps one atomically
@@ -34,7 +33,21 @@ Unknown evidence holds; positive account/incarnation revocation drops through th
 An unreadable payload is logged and its UUID held unconfirmed, without blocking unrelated queue files.
 While disabled, discovery-triggered recovery probes read settings at most every 30 seconds; ingress still reads afresh.
 Recovery supplies no receiver capability: recovered agent urgent must pass the existing lapse/demotion path.
-Draining and per-sender retention/coalescing remain dependent work; this core group stays draft until they are complete.
+Per-sender retention/coalescing remain dependent work; this core group stays draft until they are complete.
+
+At a safe point, production dispatch takes a FIFO prefix of the selected urgent or
+queueable lane, preserving owner/system/agent urgent precedence, into one submission.
+The burst budget is 16 KiB UTF-8 including framing and maximum sequence-stamp space;
+an existing oversized single head still goes alone. This is not an admission cap:
+the remainder stays queued for subsequent safe points. Each member retains its
+original sender, UUID, body, timestamp and sequence, all final authority fences must
+pass, and every handoff reservation flushes before any batch keys go. A partial
+reservation failure types nothing; reserved UUIDs stay conservatively unconfirmed
+and never replay, while never-reserved items remain recoverable.
+One recorded batch prompt confirms its individual members; an uncertain result
+never retries the batch or invents per-item delivery. Inline frames use spaces, not
+terminal control characters: attribution requires a verified exact-length predecessor
+and each member's own session-bound journal MAC.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."
