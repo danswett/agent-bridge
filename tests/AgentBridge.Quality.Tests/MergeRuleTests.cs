@@ -2883,6 +2883,24 @@ public class MergeRuleTests
     }
 
     [Theory]
+    [InlineData("success", "success")]
+    [InlineData("failure", "failure")]
+    public void A_replaced_pending_push_with_no_jobs_preserves_the_newest_finished_main_verdict(string finished, string expected)
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head),
+            mainRuns: MainRuns((7, "queued", null, 1), (6, "completed", "cancelled", 1), (5, "completed", finished, 1)),
+            jobsByRun: new Dictionary<long, string> { [7] = """{"total_count":0,"jobs":[]}""", [6] = """{"total_count":0,"jobs":[]}""" });
+        var config = WriteConfig();
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+            Assert.Contains($" {expected} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Contains(github.RestPaths, p => p.Contains("/actions/runs/5/jobs?", StringComparison.Ordinal));
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Theory]
     [InlineData("success", "failure")]
     [InlineData("failure", "failure")]
     public void Cancelled_jobs_without_step_evidence_hold_even_after_an_older_green_run(string conclusion, string state)

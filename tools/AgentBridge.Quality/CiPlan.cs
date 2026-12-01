@@ -60,7 +60,7 @@ static partial class CiPlan
     // merely mentions the expression is not it (YAML comments never reach the parsed scalar).
     const string AppStepRun = "echo \"result=$(echo \"$NEEDS\" | jq -r '.app.result')\" >> \"$GITHUB_OUTPUT\"";
     const string ConcurrencyGroup =
-        "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && format('ci-main-{0}', github.sha) || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
+        "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'ci-main' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
     const string CancelInProgress = "${{ github.event_name == 'pull_request' }}";
     // publish's own group, keeping every waiting publish (queue: max) where the default lets the
     // next to arrive replace the one waiting: a re-run of an old run could otherwise replace a
@@ -132,8 +132,7 @@ static partial class CiPlan
             return problems;
         }
 
-        // Each push to main has a group of its own, ci-main-<sha>, never cancelled, so every merge gets its
-        // full run; a re-run has a run-id group of its own (quality/README.md §4.7).
+        // Main replaces only the pending run; the running run and reruns finish (quality/README.md §4.7).
         if (Child(root, "concurrency") is not YamlMappingNode concurrency
             || Normalize(Scalar(concurrency, "group") ?? "") != ConcurrencyGroup
             || Normalize(Scalar(concurrency, "cancel-in-progress") ?? "") != CancelInProgress)
