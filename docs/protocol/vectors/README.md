@@ -14,6 +14,11 @@ shared cases requires changing `ProtocolVectors.cs`, regenerating and replaying 
 implementations; it remains a #2468 follow-up, outside the doc-only correction.
 Do not hand-edit `sessions.json`: the generator-equality test would reject it.
 
+`sessions.json` includes `AgentFailure` and `AutoRecovery` contract vectors, including
+fail-closed unknown values. C# replays them; the PWA explicitly does not yet, because
+the initial classification slice neither populates this attention metadata nor adds
+its client reader or rendering ([#2127](https://github.com/danswett/agent-bridge/issues/2127)).
+
 | File | Records |
 |---|---|
 | `sessions.json` | `hello`, sessions and their parts, `sessions.list`, `sessions.subscribe` and its events (`session.patch` included), answers, replies, `session.stop` |

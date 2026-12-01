@@ -2259,6 +2259,8 @@ status rather than instead of it.
 | `retryAt` | time? | `error`: when the agent said it can be tried again (a rate limit, a quota) |
 | `signIn` | `"phone"` \| `"machine"` \| `"unknown"`? | `signInNeeded`: `phone` when this host can relay the agent's own device-code sign-in to a person's device; `machine` only when the host knows it can be signed in nowhere else. Absent while not known; a host never sends `unknown`. A value a client does not know reads as `unknown`, which claims nothing: no sign-in from the phone is offered on it, and it is not said to be the machine's only |
 | `recovery` | `"checking"` \| `"signingIn"` \| `"pending"` \| `"failed"`? | `signInNeeded`: the host is checking for a still-valid stored credential, a person has started signing in, the agent is signed in again and the host is waiting for the session to show it (`pending`), or the check found none (`failed`). Absent otherwise. Unknown reads as `failed` |
+| `failure` | object? | Optional closed classification: `cause` and derived `disposition` (`transient` only for `emptyResponse`, otherwise `critical`). Causes: `unknown`, `emptyResponse`, `auth`, `quota`, `context`, `hostWedge`, `repeated`, `crashLoop`, `noProgress`, `unconfirmed`, `audit`, `exhausted`, `interrupted`, `cancelled`, `unavailable`. Unknown causes are `unknown`/`critical`, never arbitrary agent text. Display metadata, not permission to send |
+| `autoRecovery` | object? | Optional, separate from sign-in `recovery`: `state` (`scheduled`, `sending`, `awaitingProgress`, `recovered`, `stopped`; unknown means `stopped`), `attempt` (integer; not range-checked by this contract), optional `nextAt`, `lastAt` and `stopCause` (the same closed causes). Older hosts omit both fields; readers ignore unknown fields. Neither is populated by the initial contract/classification slice; runtime wiring is a follow-up |
 | `lastEventAt` | time? | The transcript's last event, including while `error` or `signInNeeded` is present (#1844); not `updatedAt`, which can change without an agent event. Older hosts may omit it |
 
 * **`status` stays truthful.** A turn that ended on an error or a sign-in failure has ended, so
@@ -2324,11 +2326,15 @@ code when it is an HTTP status (100 to 599):
 | `error` / `other` | "*Agent* stopped with an error (*status*)." |
 | `notResponding` | "*Agent* isn't responding." |
 
-For exactly `errorType: "query"` with no `statusCode` or `remediation`, and the complete message
+For exactly `errorType: "query"` and the complete message
 `"No response was returned. Send your message again to retry."`, the host recognises an empty
-response (`CopilotTurnErrors.CanRetry`) and sends its own fixed template:
+response only when `CopilotTurnErrors.CanRetry` accepts the data: property names must be unique,
+and the only other fields allowed are `statusCode`, `remediation`, `code`, `status`, `error`,
+`retryable` and `retryAfter`, each absent or null. Only then does it send its fixed template:
 "Copilot returned no response. Sending your message again usually fixes it."
-Other errors keep their class template; no arbitrary agent text is copied.
+Any non-null extra signal (including `retryable: false`), unknown field (even null), or duplicate
+property keeps the class template instead. Other errors also keep their class template;
+no arbitrary agent text is copied.
 Details shows optional Error type, Message and Last activity age. The new rows appear only for errors.
 
 Copilot CLI follows the error that ends a turn with a notice of its own, an `assistant.message`
