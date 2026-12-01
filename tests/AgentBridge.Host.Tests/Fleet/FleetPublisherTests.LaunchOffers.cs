@@ -10,6 +10,17 @@ public sealed partial class FleetPublisherTests
 {
     static FleetLaunchOffer LaunchOffer() => new(1, true, [new("copilot", ["gpt-6.1-sol"], ["high"], [])], [new("repo")]);
 
+    [Theory]
+    [InlineData("repo\U000E0001", false)]
+    [InlineData("repo\U0001BCA0", false)]
+    [InlineData("repo\U0001F680", true)]
+    public void Workspace_labels_classify_supplementary_scalars_without_rejecting_visible_characters(string label, bool valid)
+    {
+        var offer = LaunchOffer() with { Workspaces = [new(label)] };
+        Assert.Equal(valid, FleetLaunchOffers.IsLabel(label));
+        Assert.Equal(valid, FleetLaunchOffers.Valid(JsonSerializer.SerializeToElement(offer, ProtocolJson.Options)));
+    }
+
     [Fact]
     public async Task Launch_offers_are_capability_gated_sharing_gated_and_ride_the_existing_record()
     {
