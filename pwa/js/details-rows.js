@@ -4,9 +4,11 @@
 // this returns. A row with no value is left out, never drawn empty.
 import { sessionStatus, silentSince } from './status.js';
 import { clockTime } from './auth-state.js';
-import { ago, duration } from './ui/time.js';
+import { ago, duration, elapsed } from './ui/time.js';
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+export const backlogPressure = (b) => b ? ({ normal: 'Normal', backingUp: 'Backing up', overloaded: 'Overloaded' }[b.pressure] ?? null) : null;
+export const backlogBadge = (b, away = false) => !away && b && b.pressure !== 'normal' && backlogPressure(b) ? `Queue ${backlogPressure(b).toLowerCase()}` : '';
 export function compactionText(n) {
   return n > 0 ? (n === 1 ? 'compacted once' : `compacted ${n} times`) : null;
 }
@@ -79,6 +81,12 @@ export function detailRows(s, { status = null, machine = null, away = false, now
   add('Started', startedText(s.startedAt, now), 'started', { at: s.startedAt });
   add('Updated', ago(s.updatedAt, now), 'updated');
   add('Background', [b?.agents ? plural(b.agents, 'background agent', 'background agents') : null, b?.shells ? plural(b.shells, 'background command', 'background commands') : null].filter(Boolean).join(' \u00b7 '), 'background');
+  if (s.backlog) {
+    add('Queue', plural(s.backlog.depth, 'message queued', 'messages queued'), 'queue');
+    add('Queue oldest', elapsed(s.backlog.oldestAgeSeconds), 'queue-oldest');
+    add('Queue senders', plural(s.backlog.distinctSenders, 'sender', 'senders'), 'queue-senders');
+    add('Queue pressure', backlogPressure(s.backlog), 'queue-pressure');
+  }
   add('Turns', turns === null || turns === undefined ? null : plural(turns, 'turn', 'turns'), 'turns');
   add('Compactions', compactionText(s.activity.compactions), 'compactions');
   add('Process', s.processId === null || s.processId === undefined ? null : `pid ${s.processId}`, 'pid');

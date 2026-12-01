@@ -7,12 +7,26 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readSession } from '../../js/protocol.js';
-import { awayWords, detailRows, startedText } from '../../js/details-rows.js';
+import { awayWords, backlogBadge, detailRows, startedText } from '../../js/details-rows.js';
 
 const here = (p) => path.join(path.dirname(fileURLToPath(import.meta.url)), p);
 const table = JSON.parse(readFileSync(here('../../../docs/design/session-details.json'), 'utf8'));
 const now = Date.parse(table.now);
 const order = table.rows.map((r) => r.row);
+
+test('Backlog metadata clears to zero, absent is unknown, bad metadata is omitted, and away hides the pressure badge', () => {
+  const base = { id: 'queued', agent: 'copilot', status: 'working', updatedAt: table.now, activity: {} };
+  const queued = { depth: 5, oldestAgeSeconds: 660, distinctSenders: 2, pressure: 'backingUp' };
+  const rows = (backlog) => detailRows(readSession({ ...base, backlog }), { now }).filter((r) => r.term.startsWith('Queue'));
+  assert.equal(backlogBadge(readSession({ ...base, backlog: queued }).backlog), 'Queue backing up');
+  assert.equal(backlogBadge(queued, true), '');
+  assert.equal(backlogBadge({ ...queued, pressure: 'overloaded' }), 'Queue overloaded');
+  assert.equal(rows({ depth: 0, oldestAgeSeconds: 0, distinctSenders: 0, pressure: 'normal' })[0].text, '0 messages queued');
+  for (const bad of [null, {}, { ...queued, depth: -1 }, { ...queued, distinctSenders: 6 },
+    { ...queued, oldestAgeSeconds: Infinity }, { ...queued, oldestAgeSeconds: -1 }, { ...queued, pressure: 'future' }]) {
+    assert.deepEqual(rows(bad), []);
+  }
+});
 
 test('Recovery removes error details, and unknown types and malformed activity times are safe', () => {
   const base = { id: 'error', agent: 'copilot', status: 'idle', activity: {} };

@@ -22,6 +22,7 @@ function span(s) {
   if (h < 48) { return `${h}h ${m % 60}m`; }
   return `${Math.floor(h / 24)}d`;
 }
+export function elapsed(seconds) { return span(Math.max(0, Math.floor(seconds))); }
 
 // How long a call took, as a clock: "0:07", "12:30", "1:02:05" (tabular figures line them up).
 // to: when it ended, or null while it runs (now).

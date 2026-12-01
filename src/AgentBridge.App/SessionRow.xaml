@@ -101,15 +101,25 @@
             Glyph="{x:Bind Card.Glyph, Mode=OneWay}"
             Driven="{x:Bind Card.Driven, Mode=OneWay}"
             Label="{x:Bind Card.GlyphLabel, Mode=OneWay}" />
-        <TextBlock
-            Grid.Row="1"
-            Grid.Column="1"
-            Style="{StaticResource AbTypeRow}"
-            TextTrimming="CharacterEllipsis"
-            TextWrapping="NoWrap"
-            AutomationProperties.AutomationId="RowTitle"
-            FontWeight="{x:Bind local:SessionRow.Weight(Card.Unread), Mode=OneWay}"
-            Text="{x:Bind Card.Title, Mode=OneWay}" />
+        <Grid Grid.Row="1" Grid.Column="1" ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock
+                Style="{StaticResource AbTypeRow}"
+                TextTrimming="CharacterEllipsis"
+                TextWrapping="NoWrap"
+                AutomationProperties.AutomationId="RowTitle"
+                FontWeight="{x:Bind local:SessionRow.Weight(Card.Unread), Mode=OneWay}"
+                Text="{x:Bind Card.Title, Mode=OneWay}" />
+            <Border Grid.Column="1" Padding="4,0" CornerRadius="4" BorderThickness="1"
+                BorderBrush="{ThemeResource AbStroke2}"
+                Visibility="{x:Bind local:Ui.Show(Card.HasBacklogBadge), Mode=OneWay}">
+                <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}"
+                    Text="{x:Bind Card.BacklogBadge, Mode=OneWay}" />
+            </Border>
+        </Grid>
         <!-- The same line height as the title, so the two share line 1's baseline. -->
         <Grid Grid.Row="1" Grid.Column="2" Height="20">
             <!-- Fades in, and out where it was as a copy that is only drawn (ui.md §5.3, Activity dot), both at
