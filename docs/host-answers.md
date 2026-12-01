@@ -67,20 +67,14 @@ Existing G5, #67 and replier guards are unchanged.
 
 ### Inert durable recovery journal
 
-`RecoveryJournal` records only session/error/request UUIDs, a normalized 64-hex
-failure fingerprint, times and closed outcomes; never agent words or answer keys.
-This independent preparatory cut has no production caller and enables no sends
-([home](https://github.com/danswett/agent-bridge/issues/2127),
-[related](https://github.com/danswett/agent-bridge/issues/2877)).
-Observe before claiming: a distinct identical failure within 30 minutes stays
-repeated; rereading the same event does not. One flushed claim per event, at most
-three per session in 30 minutes, survives restarts, progress and failed outcomes.
-An unset/uncertain outcome is never replayed. A five-minute-old event cannot claim.
-An exclusive file lease protects read/modify/replace; writes flush before atomic
-replacement. Missing, corrupt, locked, oversized or unwritable history, or clock
-rollback, refuses explicitly. Full history refuses rather than evicting live rows.
-First provisioning must explicitly use create-new semantics, never reopening a
-missing history as empty. Runtime provisioning/ownership remains a separate cut.
+`RecoveryJournal` stores UUIDs, normalized 64-hex digests, times and closed outcomes; never agent words or answer keys.
+Observe before claiming. Distinct identical failures within 30 minutes stay repeated; rereading an event does not.
+One flushed claim/event and three/session/30 minutes survive restarts, progress and failed delivery.
+Unset/uncertain outcomes never replay; five-minute-old events cannot claim. An exclusive lease guards read/modify/atomic replacement.
+Validated no-op/refused accesses also flush advancing clock watermarks; failed persistence returns `Audit`.
+Missing/corrupt/locked/oversized/unwritable history or rollback refuses; full history never evicts live rows.
+Explicit create-new provisioning never resets missing history. No production caller/sends; runtime wiring is separate.
+[Home](https://github.com/danswett/agent-bridge/issues/2127) / [related](https://github.com/danswett/agent-bridge/issues/2877).
 
 ## Person CLI: ordinary approval (#2491 C3)
 

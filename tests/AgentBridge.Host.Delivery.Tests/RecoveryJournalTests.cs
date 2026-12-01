@@ -9,6 +9,9 @@ public sealed class RecoveryJournalTests : IDisposable
     readonly Clock time = new();
     readonly List<string> logs = [];
     readonly Guid session = Guid.NewGuid();
+    readonly Guid error = Guid.NewGuid();
+    readonly Guid request = Guid.NewGuid();
+    readonly Guid next = Guid.NewGuid();
     string PathOf => Path.Combine(folder, "recovery.json");
     RecoveryJournal Open(bool createNew = false) => new(PathOf, time, logs.Add, createNew);
     static string Fingerprint(char value = 'A') => new(value, 64);
@@ -19,8 +22,6 @@ public sealed class RecoveryJournalTests : IDisposable
     public void A_flushed_claim_survives_restart_and_can_never_be_replayed()
     {
         var journal = Open(createNew: true);
-        var error = Guid.NewGuid();
-        var request = Guid.NewGuid();
         Assert.Equal(RecoveryDenial.None, journal.Observe(session, error, Fingerprint(), time.Now).Stop);
         Assert.Equal(new(RecoveryDenial.None, 1), journal.Claim(session, error, request));
         var restarted = Open();
@@ -35,11 +36,8 @@ public sealed class RecoveryJournalTests : IDisposable
     public void A_distinct_identical_failure_stays_repeated_after_progress_and_restart()
     {
         var journal = Open(createNew: true);
-        var first = Guid.NewGuid();
-        var next = Guid.NewGuid();
-        var request = Guid.NewGuid();
-        Assert.Equal(RecoveryDenial.None, journal.Observe(session, first, Fingerprint(), time.Now).Stop);
-        Assert.Equal(RecoveryDenial.None, journal.Claim(session, first, request).Stop);
+        Assert.Equal(RecoveryDenial.None, journal.Observe(session, error, Fingerprint(), time.Now).Stop);
+        Assert.Equal(RecoveryDenial.None, journal.Claim(session, error, request).Stop);
         Assert.Equal(RecoveryDenial.None, journal.Complete(request, AnswerOutcome.Delivered).Stop);
         time.Now += TimeSpan.FromSeconds(1799);
         Assert.Equal(RecoveryDenial.Repeated, Open().Observe(session, next, Fingerprint('a'), time.Now).Stop);
@@ -94,10 +92,13 @@ public sealed class RecoveryJournalTests : IDisposable
     [InlineData("write")]
     [InlineData("rollback")]
     [InlineData("localRollback")]
+    [InlineData("rereadRollback")]
+    [InlineData("staleRollback")]
+    [InlineData("rereadWrite")]
+    [InlineData("staleWrite")]
     public void Unsafe_or_full_history_refuses_without_reset_eviction_or_raw_logging(string fault)
     {
         var journal = Open(createNew: true);
-        var error = Guid.NewGuid();
         var at = time.Now;
         Assert.Equal(RecoveryDenial.None, journal.Observe(session, error, Fingerprint(), at).Stop);
         var root = JsonNode.Parse(File.ReadAllText(PathOf))!;
@@ -112,10 +113,20 @@ public sealed class RecoveryJournalTests : IDisposable
             case "oversized": File.AppendAllText(PathOf, new string(' ', RecoveryJournal.MaxBytes)); break;
             case "write": Directory.CreateDirectory(PathOf + ".tmp"); break;
             case "rollback": time.Now -= TimeSpan.FromSeconds(1); journal = Open(); break;
-            case "localRollback":
-                time.Now += TimeSpan.FromSeconds(10);
-                Assert.Equal(RecoveryDenial.None, journal.Observe(session, error, Fingerprint(), at).Stop);
-                time.Now -= TimeSpan.FromSeconds(5); break;
+            case "localRollback" or "rereadRollback" or "staleRollback":
+                var stale = fault == "staleRollback";
+                time.Now += stale ? TimeSpan.FromMinutes(6) : TimeSpan.FromSeconds(10);
+                Assert.Equal(stale ? RecoveryDenial.Stale : RecoveryDenial.None, stale
+                    ? journal.Claim(session, error, request).Stop : journal.Observe(session, error, Fingerprint(), at).Stop);
+                time.Now -= stale ? TimeSpan.FromMinutes(4) : TimeSpan.FromSeconds(5);
+                if (fault != "localRollback") { journal = Open(); }
+                break;
+            case "rereadWrite" or "staleWrite":
+                time.Now += fault == "staleWrite" ? TimeSpan.FromMinutes(6) : TimeSpan.FromSeconds(10);
+                Directory.CreateDirectory(PathOf + ".tmp");
+                Assert.Equal(RecoveryDenial.Audit, fault == "staleWrite"
+                    ? journal.Claim(session, error, request).Stop : journal.Observe(session, error, Fingerprint(), at).Stop);
+                break;
             default:
                 switch (fault)
                 {
@@ -139,7 +150,9 @@ public sealed class RecoveryJournalTests : IDisposable
         }
         using var lease = fault == "locked" ? new FileStream(PathOf + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite) : null;
         var before = File.Exists(PathOf) ? File.ReadAllBytes(PathOf) : [];
-        Assert.Equal(fault == "full" ? RecoveryDenial.Full : RecoveryDenial.Audit, journal.Observe(session, Guid.NewGuid(), Fingerprint('F'), time.Now).Stop);
+        var decision = fault is "rereadRollback" or "staleRollback"
+            ? journal.Claim(session, error, request) : journal.Observe(session, Guid.NewGuid(), Fingerprint('F'), time.Now);
+        Assert.Equal(fault == "full" ? RecoveryDenial.Full : RecoveryDenial.Audit, decision.Stop);
         Assert.Equal(before, File.Exists(PathOf) ? File.ReadAllBytes(PathOf) : []);
         Assert.DoesNotContain(logs, text => text.Contains("synthetic_secret", StringComparison.Ordinal));
         Assert.NotEmpty(logs);
@@ -149,8 +162,6 @@ public sealed class RecoveryJournalTests : IDisposable
     public void A_failed_outcome_write_keeps_the_claim_uncertain_and_latches_the_failed_writer()
     {
         var journal = Open(createNew: true);
-        var error = Guid.NewGuid();
-        var request = Guid.NewGuid();
         journal.Observe(session, error, Fingerprint(), time.Now);
         Assert.Equal(RecoveryDenial.None, journal.Claim(session, error, request).Stop);
         Directory.CreateDirectory(PathOf + ".tmp");
@@ -164,9 +175,6 @@ public sealed class RecoveryJournalTests : IDisposable
     public void Stale_unobserved_or_reused_requests_cannot_be_claimed_or_reprovisioned()
     {
         var journal = Open(createNew: true);
-        var error = Guid.NewGuid();
-        var next = Guid.NewGuid();
-        var request = Guid.NewGuid();
         Assert.Equal(RecoveryDenial.Invalid, journal.Claim(session, error, request).Stop);
         Assert.Equal(RecoveryDenial.None, journal.Observe(session, error, Fingerprint(), time.Now).Stop);
         Assert.Equal(RecoveryDenial.None, journal.Claim(session, error, request).Stop);
@@ -193,8 +201,6 @@ public sealed class RecoveryJournalTests : IDisposable
     public void Invalid_identity_fingerprints_and_times_never_admit_a_claim(string change)
     {
         var journal = Open(createNew: true);
-        var error = Guid.NewGuid();
-        var request = Guid.NewGuid();
         journal.Observe(session, error, Fingerprint(), time.Now);
         if (change == "outcome") { journal.Claim(session, error, request); }
         var result = change switch

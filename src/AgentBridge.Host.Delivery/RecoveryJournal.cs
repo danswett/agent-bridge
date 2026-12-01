@@ -105,7 +105,7 @@ internal sealed class RecoveryJournal
                     var data = Read(now);
                     var pruned = data.Rows.RemoveAll(r => now - (r.ClaimedAt ?? r.At) > Window) != 0;
                     var change = action(data, now);
-                    if (change.Changed || pruned) { Save(data with { Watermark = now }); }
+                    if (change.Changed || pruned || now > data.Watermark) { Save(data with { Watermark = now }); }
                     last = now;
                     result = change.Result;
                 }
