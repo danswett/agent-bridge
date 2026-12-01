@@ -18,7 +18,7 @@ still demotes agent urgent, without evicting another message. Authorization, jou
 failure and final typing fences still fail closed.
 The core group now adds protected durable payload recovery and startup pump resumption.
 Offers without a positive process start stamp remain memory-only `pending`; no recovery guesses a process.
-Per-sender abuse coalescing, app backlog visibility and episode alarms are subsequent slices of the issue;
+Per-sender abuse coalescing and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
 `DeliveryQueueStore` keeps one atomically
@@ -48,6 +48,16 @@ One recorded batch prompt confirms its individual members; an uncertain result
 never retries the batch or invents per-item delivery. Inline frames use spaces, not
 terminal control characters: attribution requires a verified exact-length predecessor
 and each member's own session-bound journal MAC.
+
+When more than one message is pending, the same safe-point submission starts with
+an authenticated native `system` digest: pending depth, distinct sender count,
+oldest age, this batch's count and remaining depth. It contains no sender IDs or
+message bodies and does not replace or rewrite any original. Its framing has
+reserved burst space; it adds no typing turn, authority or safe-point exception.
+Its journal reservation and delivery outcome follow the batch. A crash after only
+the digest reservation never consumes the original UUIDs; each new digest has a
+fresh UUID and historical handoffs never replay. Verified background-wait safe
+points remain dependent integration, not inferred from screen text here.
 
 The host can observe per-target pending depth, oldest age in seconds and distinct
 opaque sender identities (display-name changes do not multiply a sender; owner and

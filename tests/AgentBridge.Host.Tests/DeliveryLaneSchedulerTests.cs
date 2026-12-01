@@ -33,7 +33,7 @@ public sealed class DeliveryLaneSchedulerTests
         public DeliverySender? LastSender;
         public bool LastRequireIdle;
         public ReplyResult DispatchResult = new(AnswerOutcome.Delivered);
-        public Fake(IEnumerable<DeliveryJournalRecord>? reservations = null, bool dispatch = false, bool batch = false)
+        public Fake(IEnumerable<DeliveryJournalRecord>? reservations = null, bool dispatch = false, bool batch = false, bool digest = false)
         {
             Gate = new(Clock);
             Journal = new(new byte[32], b =>
@@ -50,6 +50,7 @@ public sealed class DeliveryLaneSchedulerTests
             }, n => { Assert.Equal("system", n.From); Notices.Add((n.Item.Id, n.Reason)); Causes.Add((n.Item.Id, n.Cause)); Noticing?.Invoke(); }, Clock)
             {
                 BatchDispatch = batch,
+                DigestDispatch = digest,
                 Dispatch = dispatch ? async (request, cancellation) =>
                 {
                     var attempt = Guid.Parse(request.Request);
@@ -145,6 +146,85 @@ public sealed class DeliveryLaneSchedulerTests
         for (var i = 0; i < depth; i++) { f.Scheduler.Offer(Guid.NewGuid(), "target", new("a"), "body", () => true); }
         f.Clock.Advance(TimeSpan.FromSeconds(age));
         Assert.Equal(pressure, f.Scheduler.Backlog("target").Pressure);
+    }
+
+    [Fact]
+    public async Task A_backlog_digest_is_system_authenticated_in_the_same_safe_point_submission_without_changing_original_bodies()
+    {
+        using var f = new Fake(dispatch: true, batch: true, digest: true) { Screen = (false, true) };
+        var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", new("a"), "first original", () => true);
+        f.Clock.Advance(TimeSpan.FromMinutes(11));
+        f.Scheduler.Offer(second, "target", new("b"), "second original", () => true);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(2, f.Records.Length); Assert.Null(f.LastFrame);
+        f.Screen = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        var entries = DeliveryEnvelope.Parse("target", f.LastFrame!, f.Journal.VerifyHandoff).Where(e => e.Header is not null).ToArray();
+        Assert.Equal("system", entries[0].Header?.From);
+        Assert.Contains("2 queued from 2 senders", entries[0].Text);
+        Assert.Contains("oldest 11.0 min", entries[0].Text);
+        Assert.Equal(["first original", "second original"], entries.Skip(1).Select(e => e.Text));
+        Assert.Equal([first.ToString(), second.ToString()], entries.Skip(1).Select(e => e.Header?.Id));
+        Assert.Equal(1, f.Dispatches); Assert.Equal(DeliveryBacklog.Empty, f.Scheduler.Backlog("target"));
+        Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(first, "target", new("a")).State);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_digest_shares_the_submission_outcome_and_stays_within_the_framed_byte_budget(bool confirmed)
+    {
+        using var f = new Fake(dispatch: true, batch: true, digest: true)
+        { DispatchResult = new(confirmed ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed) };
+        var ids = Enumerable.Range(0, 3).Select(_ => Guid.NewGuid()).ToArray();
+        foreach (var id in ids)
+        { f.Scheduler.Offer(id, "target", new("a"), new string('\u00E9', Limits.ReplyText / 6), () => true); }
+        await f.Next();
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(f.LastFrame!) <= Limits.ReplyText);
+        var entries = DeliveryEnvelope.Parse("target", f.LastFrame!, f.Journal.VerifyHandoff).Where(e => e.Header is not null).ToArray();
+        Assert.Equal("system", entries[0].Header?.From);
+        Assert.Contains("2 messages; 1 remain queued", entries[0].Text);
+        Assert.Equal(ids.Take(2).Select(id => id.ToString()), entries.Skip(1).Select(e => e.Header?.Id));
+        Assert.Equal(1, f.Scheduler.Backlog("target").Depth);
+        Assert.Equal(confirmed ? DeliveryState.Delivered : DeliveryState.Unconfirmed,
+            f.Journal.State("target", entries[0].Header!.Id));
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(ids[2], "target", new("a")).State);
+    }
+
+    [Fact]
+    public async Task A_failure_after_only_the_digest_reservation_does_not_consume_original_UUIDs_on_restart()
+    {
+        using var f = new Fake(dispatch: true, batch: true, digest: true);
+        var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", new("a"), "first", () => true);
+        f.Scheduler.Offer(second, "target", new("b"), "second", () => true);
+        f.FailAtWrite = f.Disk.Count + 2;
+        await Assert.ThrowsAsync<IOException>(() => f.Next());
+        Assert.Equal(0, f.Dispatches); Assert.Empty(f.Sent);
+        using var restarted = new Fake(f.Records, dispatch: true, batch: true, digest: true);
+        Assert.True(restarted.Journal.RecoverPending("target", first, "first", out _));
+        Assert.True(restarted.Journal.RecoverPending("target", second, "second", out _));
+        var digest = Assert.Single(f.Records, r => r.State == "handoff");
+        Assert.Equal("system", digest.Header.From);
+        Assert.Equal(DeliveryState.Unconfirmed, restarted.Journal.State("target", digest.Header.Id));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_digest_never_bypasses_the_final_safe_point_and_prefix_fences(bool changedPrefix)
+    {
+        using var f = new Fake(dispatch: true, batch: true, digest: true);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("a"), "first", () => true);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("b"), "second", () => true);
+        await f.Gate.WaitToTypeAsync();
+        var waiting = f.Next();
+        if (changedPrefix) { f.Scheduler.Offer(Guid.NewGuid(), "target", Person, "owner first", () => true); }
+        else { f.Screen = (false, true); }
+        f.Gate.DoneTyping();
+        Assert.Equal(LaneResult.Waiting, await waiting); Assert.Empty(f.Sent);
+        Assert.DoesNotContain(f.Records, r => r.Header.From == "system" || r.State == "handoff");
     }
 
     [Fact]

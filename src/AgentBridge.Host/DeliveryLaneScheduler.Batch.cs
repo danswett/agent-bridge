@@ -6,6 +6,7 @@ namespace AgentBridge.Host;
 internal sealed partial class DeliveryLaneScheduler
 {
     internal bool BatchDispatch { private get; init; }
+    internal bool DigestDispatch { private get; init; }
 
     bool ItemCurrent(string session, Item item) =>
         fences.TryGetValue((session, item.Header.Id), out var authority) &&
@@ -21,7 +22,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         if (!BatchDispatch) { return [head]; }
         List<Item> batch = [];
-        var bytes = 0;
+        var bytes = DigestDispatch ? DigestBytes : 0;
         foreach (var item in OrderedLane(session, head))
         {
             // Reserve room for the longest sequence stamp, not only today's counter.

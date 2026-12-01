@@ -176,7 +176,9 @@ public sealed class AgentLiteDeliveryTests
             await pump.WhenIdleAsync();
             var turn = InjectableText.Collapse(Assert.Single(f.Typed).Text!);
             var entries = DeliveryEnvelope.Parse(Target, turn, witness!.VerifyHandoff).Where(e => e.Header is not null).ToArray();
-            Assert.Equal(ids.Select(id => id.ToString()), entries.Select(e => e.Header!.Id));
+            Assert.Equal("system", entries[0].Header!.From);
+            Assert.Contains("51 queued from 1 senders", entries[0].Text);
+            Assert.Equal(ids.Select(id => id.ToString()), entries.Skip(1).Select(e => e.Header!.Id));
             Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Delivered, reopened.Status(id, Target, sender)!.State));
             Assert.False(reopened.HasPending(Target));
         }
