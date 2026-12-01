@@ -67,7 +67,11 @@ public sealed class ScrollGapTests
             view.Scroller.Wheel(delta);
             // WinUI reports this after measure/arrange has returned, with no extent change.
             view.Moved(Extent - 20, final: false);
+            view.GestureForProbe("scroll");
+            view.Follow();
+            Assert.Empty(view.Scroller.Targets);
             view.Moved(Extent - 20);
+            view.GestureForProbe("none");
             view.Follow();
             view.DrainForProbe();
             Assert.True(view.Pinned, view.PinState());
@@ -89,6 +93,9 @@ public sealed class ScrollGapTests
     [InlineData("wheel-up")]
     [InlineData("scrollbar")]
     [InlineData("navigation")]
+    [InlineData("pan")]
+    [InlineData("completed")]
+    [InlineData("reset")]
     [InlineData("expired")]
     public void Bottom_wheel_intent_never_overrides_subsequent_reader_navigation(string next)
     {
@@ -98,6 +105,9 @@ public sealed class ScrollGapTests
         if (next == "wheel-up") { view.Scroller.Wheel(120); }
         else if (next == "scrollbar") { view.Scroller.Press(new Microsoft.UI.Xaml.Controls.Primitives.ScrollBar { Parent = view.Scroller }); }
         else if (next == "navigation") { view.Scroller.Bring(new FrameworkElement()); }
+        else if (next == "pan") { view.GestureForProbe("pan"); view.ReleasePin(); }
+        else if (next == "completed") { view.Moved(Extent); }
+        else if (next == "reset") { view.ResetSessionForProbe(); }
         else { view.LapseWheelForProbe(); }
         view.Moved(Extent - 20);
         view.Follow();

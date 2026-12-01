@@ -105,6 +105,7 @@ public sealed partial class SessionView
     // flight, so identical notches moved different distances (#4243). A wheel that cannot move the view (at an
     // edge) raises no view change, so the hold lapses on its own after WheelStart.
     bool wheelStarting;
+    bool wheelAtEnd;
     // Pinned, and layout moved the view back from the end: follow the end even under the pointer (#4243).
     bool pinCoerced;
     int wheelInputs;
@@ -119,7 +120,14 @@ public sealed partial class SessionView
     // so a reply streaming in at the end is still followed (#4313). Positive is away from the person (up).
     void WheelTurned(ScrollViewer scroll, int delta)
     {
-        if (delta < 0 && scroll.VerticalOffset >= scroll.ScrollableHeight - 0.5 || delta > 0 && scroll.VerticalOffset <= 0.5) { return; }
+        if (delta < 0 && scroll.VerticalOffset >= scroll.ScrollableHeight - 0.5)
+        {
+            // A later SDK view change can land back from this edge without changing the extent.
+            // This input asked to stay at the end, not to release it as a UIA retreat would.
+            if (pinEnd) { wheelAtEnd = true; StartWheelLapse(); }
+            return;
+        }
+        if (delta > 0 && scroll.VerticalOffset <= 0.5) { return; }
         WheelInput(towardEnd: delta < 0);
     }
 
@@ -130,10 +138,15 @@ public sealed partial class SessionView
     void WheelInput(bool towardEnd)
     {
         wheelStarting = true;
-        var input = ++wheelInputs;
         var lost = endLost && towardEnd;
         ReleasePin();
         endLost = lost;
+        StartWheelLapse();
+    }
+
+    void StartWheelLapse()
+    {
+        var input = ++wheelInputs;
         wheelLapse?.Stop();
         wheelLapse = DispatcherQueue.CreateTimer();
         wheelLapse.Interval = WheelStart;
@@ -142,6 +155,7 @@ public sealed partial class SessionView
         {
             if (input != wheelInputs) { return; }
             wheelStarting = false;
+            wheelAtEnd = false;
             if (endLost) { FollowPinnedEnd(); }
         };
         wheelLapse.Start();
@@ -160,6 +174,7 @@ public sealed partial class SessionView
         (stationaryRemeasure, stationaryChange) = (0, 0);
         stationaryFromEnd = false;
         endLost = false;
+        wheelAtEnd = false;
     }
 
     (double Offset, double Extent)? seen;
@@ -209,7 +224,7 @@ public sealed partial class SessionView
             // A shrink above moves the view by at most the extent delta, and a real remeasure (seen before or
             // with this move) can shift the virtualised anchor to one viewport short of the end. A drop under a
             // text line is layout rounding. Anything else, such as a reader stepping or paging back, is the person's move.
-            var layoutOnly = gap <= 1.5 || drop <= 8 || shrink >= 0.5 && drop <= shrink + 1.5
+            var layoutOnly = wheelAtEnd || gap <= 1.5 || drop <= 8 || shrink >= 0.5 && drop <= shrink + 1.5
                 || Math.Max(remeasure, was.Offset - was.Extent) > 8 && Math.Abs(gap - scroll.ViewportHeight) <= 8;
             if (!layoutOnly && (anchoring is not { } asked || Math.Abs(offset - asked) >= 0.5)) { ReleasePin(); }
         }
@@ -227,6 +242,7 @@ public sealed partial class SessionView
             (stationaryRemeasure, stationaryChange) = (0, 0); stationaryFromEnd = false;
         }
         seen = (offset, extent);
+        if (final) { wheelAtEnd = false; }
         SyncConversationAnchoring();
     }
     // A final event can belong to a correction queued before this navigation request.
@@ -235,7 +251,7 @@ public sealed partial class SessionView
     // The person is scrolling: the view is theirs from here, and stays where they leave it.
     internal void ReleasePin([System.Runtime.CompilerServices.CallerMemberName] string by = "", [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
-        restoreReading = null; pinEnd = false; pinCoerced = false; endLost = false; navigationPending = null; anchoring = null; stationaryRemeasure = stationaryChange = 0; stationaryFromEnd = false; pinReleases++;
+        restoreReading = null; pinEnd = false; pinCoerced = false; endLost = false; wheelAtEnd = false; navigationPending = null; anchoring = null; stationaryRemeasure = stationaryChange = 0; stationaryFromEnd = false; pinReleases++;
         RecordPin(pinReleased, $"{by}:{line} at ({ConversationScroll?.VerticalOffset}, {ConversationScroll?.ScrollableHeight}) seen={seen} layoutDepth={conversationLayoutDepth}");
         SyncConversationAnchoring();
         if (historyFirstFrame is null && history is { } stored && historyVisible < stored.Turns.Count) { historyDraw?.Start(); }
@@ -274,7 +290,7 @@ public sealed partial class SessionView
     bool anchorHeld;
 
     // Every gate FollowPinnedEnd and KeepPlace consult, for a hosted failure to name the one that held.
-    internal string PinState() => $"pinEnd={pinEnd} anchoring={anchoring} scrolling={scrolling} panning={panning} held={follow.Held} keyTarget={keyTarget} bars={scrollbarPointers.Count} loaded={ConversationList.IsLoaded} navigating={navigationPending is not null} restoring={restoreReading is not null} releases={pinReleases} seen={seen} released=[{string.Join(" | ", pinReleased)}] requests=[{string.Join(" | ", pinRequests)}]";
+    internal string PinState() => $"pinEnd={pinEnd} anchoring={anchoring} scrolling={scrolling} wheelAtEnd={wheelAtEnd} panning={panning} held={follow.Held} keyTarget={keyTarget} bars={scrollbarPointers.Count} loaded={ConversationList.IsLoaded} navigating={navigationPending is not null} restoring={restoreReading is not null} releases={pinReleases} seen={seen} released=[{string.Join(" | ", pinReleased)}] requests=[{string.Join(" | ", pinRequests)}]";
 
     static void RecordPin(Queue<string> records, string record)
     {
