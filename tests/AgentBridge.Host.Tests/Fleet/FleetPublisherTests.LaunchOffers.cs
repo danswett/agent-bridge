@@ -26,6 +26,8 @@ public sealed partial class FleetPublisherTests
         Assert.Null(new SessionRegistry(time).Put("account", "machine", record));
         var parsed = Assert.Single(RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new { machine = "machine", online = true, record })]));
         Assert.Equal(record.GetProperty("launch").GetRawText(), parsed.Launch?.GetRawText());
+        Assert.Null((parsed with { Online = false }).Launch);
+        Assert.Null((parsed with { HasRegistryRecord = false }).Launch);
         Assert.DoesNotContain("private", record.GetProperty("launch").GetRawText());
     }
 
