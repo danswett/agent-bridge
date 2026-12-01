@@ -46,6 +46,16 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
 
     public JsonDocument Rest(string path) => JsonDocument.Parse(Run(["api", path], body: true));
 
+    internal string RestHeaders(string path, string? etag)
+    {
+        var (exit, stdout, stderr) = run(etag is null
+            ? ["api", "-i", path] : ["api", "-i", path, "-H", $"If-None-Match: {etag}"], null);
+        // The watcher judges HTTP status itself, including gh versions that exit nonzero for 304.
+        if (exit != 0 && !Regex.IsMatch(stdout, @"\AHTTP/\S+\s+\d{3}\b", RegexOptions.CultureInvariant))
+            throw new InvalidOperationException($"gh api {path} failed ({exit}): {stderr.Trim()}");
+        return stdout;
+    }
+
     // A job's log holds the runner's colour codes, which newer gh versions refuse to print without
     // this flag; older ones don't know it, and print them anyway.
     public string RestText(string path)

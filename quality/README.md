@@ -1257,6 +1257,26 @@ subject, the change's own number left out. It names the deleted test methods (a 
 `git diff main...HEAD --stat` and confirm it removes nothing that is not yours); this is the automatic backstop. It is **bounded** (#4490): the step fetches only the base's last 1000 commits, a line older than that
 is reported as not checked (never blamed on the shallow boundary), and a 90 s time box (read before each blame call of at most 500 lines; a git call itself has no timeout; the deleted tests are then named with one more git call, skipped with a note if the box is spent) and a 20,000-line budget stop it and say what it left (the clock is read only between blame calls and before the grep, so the only hard bound is the 5-minute step timeout, and a killed step prints no note). A local `blame.showRoot`, `diff.noprefix`, `diff.external` or `GIT_EXTERNAL_DIFF` cannot change what it reads (it passes `--no-root --no-ext-diff --no-textconv --inter-hunk-context=0` and fixed prefixes; `GIT_DIFF_OPTS` is not neutralised). On a pull request it runs as a step of `ci.yml`'s plan job (so on a draft too); through the catalog's command (`run.ps1`, Linux, ring 1) it compares only `HEAD^1` to `HEAD`, without `--pr`.
 
+### Native wake watcher (additive retirement stage)
+
+`agent-bridge-quality wake-watch --team TEAM [--prs 1,2] [--since ISO-TIMESTAMP]
+[--ignore-ids 1,2] [--comment-seconds 60] [--ci-seconds 180] [--max-minutes 120]
+[--async] [--state-path FILE]` is the native repo-side port of the wake watcher.
+It reads through `gh`, never a PowerShell child process. Without `--async` it caps
+the requested duration at one minute. A tagged comment, PR close/merge/head move,
+running CI finishing, or timeout exits 0; invalid arguments exit 2. Read failures
+are logged and retried, not mistaken for changes. Each comment page retains its
+ETag and the run's fixed inclusive `since` URL. Restart state uses the existing
+version-1 per-team file under `~/.copilot/wake-watch`; an explicit `--since`
+replays history. Unreadable state is left untouched, and failed saves warn once
+and continue in memory. Wakes are announced before progress is saved.
+
+This stage adds the command and native tests only: the PowerShell scripts,
+workflow/catalog callers and PR-event-relay design references remain unchanged
+until the removal stage. No installed watcher or registration is changed.
+This is not permission to start a watcher or bypass the no-polling rule.
+An event-driven replacement is follow-up design, not behavior retired by this port.
+
 ## 5. Coverage, timing, flakes and reports
 
 - **Coverage** (collected since #363, no gates yet): the `dotnet-coverage` tool (Cobertura,
