@@ -15,7 +15,9 @@ public enum SessionPresentation {
             .replacingOccurrences(of: "·", with: "-")
         let body = text.replacingOccurrences(
             of: #"^\[Slipgates · from an agent on [^\]·]+(?: · session [^\]·]+)?(?: · request [^\]·]+)? · not typed by your user\] ?"#,
-            with: "", options: .regularExpression)
+            with: "",
+            options: .regularExpression
+        )
         return AgentPrompt(label: sender.isEmpty ? "Show prompt" : "From: \(sender)", text: body)
     }
 
