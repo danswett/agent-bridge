@@ -1,0 +1,110 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace AgentBridge.Quality;
+
+internal static class ActionlintFindings
+{
+    static readonly Dictionary<string, string> Targets = new(StringComparer.Ordinal)
+    {
+        [".github/workflows/ci.yml"] = "publish",
+        [".github/workflows/merge-rule.yml"] = "evaluate",
+        [".github/workflows/full-red.yml"] = "report"
+    };
+
+    internal static int Run(Dictionary<string, string> options, TextWriter output)
+    {
+        string Need(string key) => options.GetValueOrDefault(key) ?? throw new ArgumentException($"actionlint-findings needs --{key}.");
+        var findings = Need("findings");
+        var exit = int.Parse(Need("exit-code"), CultureInfo.InvariantCulture);
+        var allowed = Need("allowed");
+        var root = options.GetValueOrDefault("repo") ?? Directory.GetCurrentDirectory();
+        int Unread(string why) { output.WriteLine($"::error title=actionlint::{Message(why)}"); return 1; }
+        if (exit is not (0 or 1)) return Unread($"actionlint couldn't lint the workflows (exit {exit})");
+        if (!File.Exists(findings)) return Unread($"actionlint wrote no findings to {findings}");
+        try
+        {
+            JsonDocument document;
+            try { document = JsonDocument.Parse(File.ReadAllText(findings), new JsonDocumentOptions { MaxDepth = 1024 }); }
+            catch (JsonException e) { return Unread($"actionlint's findings aren't JSON: {e.Message}"); }
+            using var parsed = document;
+            var items = parsed.RootElement;
+            if (items.ValueKind != JsonValueKind.Array) return Unread("actionlint's findings aren't a JSON array");
+            if ((exit == 0) != (items.GetArrayLength() == 0))
+                return Unread($"actionlint exited {exit} with {items.GetArrayLength()} findings");
+            var queues = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var (path, job) in Targets)
+                if (JobQueue(Path.Combine(root, path), job) is int line) queues.Add(path, line);
+            var let = new HashSet<string>(StringComparer.Ordinal);
+            var failed = false;
+            foreach (var item in items.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) return Unread("an actionlint finding isn't a JSON object");
+                foreach (var name in new[] { "message", "filepath", "kind", "line", "column" })
+                {
+                    if (!item.TryGetProperty(name, out var value) ||
+                        (name is "line" or "column"
+                            ? value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out _)
+                            : value.ValueKind != JsonValueKind.String))
+                        return Unread($"an actionlint finding has no {name}");
+                }
+                var message = item.GetProperty("message").GetString()!;
+                var path = item.GetProperty("filepath").GetString()!;
+                var kind = item.GetProperty("kind").GetString()!;
+                var line = item.GetProperty("line").GetInt64();
+                var column = item.GetProperty("column").GetInt64();
+                var file = FormattableString.Invariant($"file={Property(path)},line={line},col={column}");
+                if (queues.TryGetValue(path, out var queue) && !let.Contains(path) &&
+                    allowed.Length != 0 && message == allowed && kind == "syntax-check" && line == queue && column == 7)
+                {
+                    let.Add(path);
+                    output.WriteLine($"::notice {file},title=actionlint exception (#951)::{Message(message)}");
+                }
+                else
+                {
+                    failed = true;
+                    output.WriteLine($"::error {file},title=actionlint {Property(kind)}::{Message(message)}");
+                }
+            }
+            foreach (var path in queues.Keys)
+                if (allowed.Length != 0 && !let.Contains(path))
+                {
+                    failed = true;
+                    Unread($"{path}'s {Targets[path]} sets queue: max, but actionlint didn't report the exception workflow-lint.yml lets through; if actionlint now knows queue, remove the exception (#951)");
+                }
+            return failed ? 1 : 0;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return Unread(e.Message);
+        }
+    }
+
+    static string Message(string value) => value.Replace("%", "%25", StringComparison.Ordinal)
+        .Replace("\r", "%0D", StringComparison.Ordinal).Replace("\n", "%0A", StringComparison.Ordinal);
+    static string Property(string value) => Message(value).Replace(":", "%3A", StringComparison.Ordinal).Replace(",", "%2C", StringComparison.Ordinal);
+
+    // Match only the original scripts' exact indentation and unique block headers, not general YAML.
+    static (int From, int To)? Block(string[] lines, int from, int to, string key, int indent)
+    {
+        var header = new string(' ', indent) + key + ":";
+        var matches = Enumerable.Range(from, to - from).Where(i => lines[i].TrimEnd() == header).ToArray();
+        if (matches.Length != 1) return null;
+        var end = matches[0] + 1;
+        while (end < to && !Regex.IsMatch(lines[end], $@"^ {{0,{indent}}}[^\s#]", RegexOptions.CultureInvariant)) end++;
+        return (matches[0] + 1, end);
+    }
+
+    static int? JobQueue(string path, string job)
+    {
+        if (!File.Exists(path)) return null;
+        var lines = File.ReadAllLines(path);
+        if (Block(lines, 0, lines.Length, "jobs", 0) is not { } jobs ||
+            Block(lines, jobs.From, jobs.To, job, 2) is not { } target ||
+            Block(lines, target.From, target.To, "concurrency", 4) is not { } concurrency) return null;
+        var queues = Enumerable.Range(concurrency.From, concurrency.To - concurrency.From)
+            .Where(i => Regex.IsMatch(lines[i], @"^\s*queue\s*:", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)).ToArray();
+        return queues.Length == 1 && lines[queues[0]].TrimEnd() == "      queue: max" ? queues[0] + 1 : null;
+    }
+}
