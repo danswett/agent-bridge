@@ -79,6 +79,7 @@ public sealed class ReplyClearTests
         if (change == "before-text") h.BeforeKeys = () => h.Footer = "Working ctrl+c interrupt";
         Assert.NotEqual(AnswerOutcome.Delivered, (await h.Replier.ReplyAsync(BackgroundRequest(h))).Outcome);
         Assert.Equal(0, h.Replies);
+        Assert.Empty(h.EmittedText);
     }
 
     [Fact]
@@ -94,6 +95,7 @@ public sealed class ReplyClearTests
         Assert.Equal(result, await h.Replier.ReplyAsync(request));
         Assert.Equal(1, h.Attempts);
         Assert.Equal(0, h.Replies);
+        Assert.Equal("one background-wait handoff", Assert.Single(h.EmittedText));
     }
 
     [Theory]
@@ -434,6 +436,7 @@ public sealed class ReplyClearTests
         public readonly DeliveryGate Gate = new();
         public string Folder => f.Root;
         public readonly List<string> Log = [];
+        public readonly List<string> EmittedText = [];
         public string Draft = "unfinished draft";
         public bool Shell, Stuck, Unresponsive, Unreadable, HelperPrompt;
         public bool RecordPrompt = true;
@@ -489,25 +492,33 @@ public sealed class ReplyClearTests
             Attempts++;
             BeforeKeys?.Invoke();
             if (plan.Proceed?.Invoke() is { } why) return new(InjectionStatus.NothingTyped, why);
-            var rows = Rows();
-            if (plan.Sends.Any(s => (s.Expect ?? []).Any(r => r.Row >= rows.Count || rows[r.Row].TrimEnd(' ') != r.Text.TrimEnd(' '))
-                || (s.Checks ?? []).Any(c => !c.Passes(rows))))
-                return new(InjectionStatus.NothingTyped, "screen-changed");
-            if (!plan.Sends.Any(s => s.Enter))
+            var wrote = false;
+            foreach (var send in plan.Sends)
             {
-                Assert.Equal("\u001b[1;5F\u0015", Assert.Single(plan.Sends).Text);
-                Clears++;
-                if (!Stuck && DelayedEmpty == 0) Draft = "";
-                if (AfterClear is { } after) await after();
-            }
-            else
-            {
-                Assert.Equal("", Draft);
-                BeforeEnter?.Invoke();
-                if (plan.Sends[^1].Checks?.Any(check => !check.Passes(Rows())) == true)
-                    return new(InjectionStatus.Interrupted, WorkerInjector.ScreenChangedPartway);
-                Replies++;
-                if (RecordPrompt) Fixture.Append(events, Copilot.User(plan.Sends[0].Text, 10, agentId: HelperPrompt ? "helper" : null));
+                if (send.Enter) BeforeEnter?.Invoke();
+                var rows = Rows();
+                if ((send.Expect ?? []).Any(r => r.Row >= rows.Count || rows[r.Row].TrimEnd(' ') != r.Text.TrimEnd(' '))
+                    || (send.Checks ?? []).Any(c => !c.Passes(rows)))
+                    return wrote ? new(InjectionStatus.Interrupted, WorkerInjector.ScreenChangedPartway)
+                        : new(InjectionStatus.NothingTyped, "screen-changed");
+                if (!plan.Sends.Any(s => s.Enter))
+                {
+                    Assert.Equal("\u001b[1;5F\u0015", Assert.Single(plan.Sends).Text);
+                    Clears++;
+                    if (!Stuck && DelayedEmpty == 0) Draft = "";
+                    if (AfterClear is { } after) await after();
+                }
+                else
+                {
+                    Assert.Equal("", Draft);
+                    if (send.Text.Length > 0) EmittedText.Add(send.Text);
+                    if (send.Enter)
+                    {
+                        Replies++;
+                        if (RecordPrompt) Fixture.Append(events, Copilot.User(plan.Sends[0].Text, 10, agentId: HelperPrompt ? "helper" : null));
+                    }
+                }
+                wrote = true;
             }
             return new(InjectionStatus.Typed, "");
         }
