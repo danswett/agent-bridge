@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 . (Join-Path $PSScriptRoot 'dotnet-test-command.ps1')
 
-function Read-ProductTrx([string]$Directory) {
+function Read-ProductTrx([string]$Directory, [switch]$AllowEmpty) {
     $files = @(Get-ChildItem -LiteralPath $Directory -Filter *.trx -File)
     if (-not $files.Count) { throw "No TRX evidence in $Directory." }
     foreach ($file in $files) {
@@ -10,6 +10,8 @@ function Read-ProductTrx([string]$Directory) {
         $summary = $run.ResultSummary
         $rows = @($run.Results.UnitTestResult | Where-Object { $_ })
         $c = $summary.Counters
+        if (-not $c -or @('total', 'executed', 'passed', 'failed', 'error', 'aborted', 'timeout' |
+            Where-Object { $c.$_ -cnotmatch '^\d+$' }).Count) { throw 'TRX counters are missing or malformed.' }
         $failedNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($row in $rows) {
             if ($row.outcome -eq 'Failed' -and $row.Output.ErrorInfo.Message) {
@@ -41,6 +43,11 @@ function Read-ProductTrx([string]$Directory) {
             # A duplicate stays ambiguous, including when a third definition exists.
             if ($definitionsById.ContainsKey($id)) { $definitionsById[$id] = $null }
             else { $definitionsById[$id] = $definition }
+        }
+        if ($AllowEmpty -and -not $rows.Count) {
+            if ($definitionsById.Count -or $summary.outcome -notin @('Completed', 'Passed') -or
+                @($c.Attributes | Where-Object { $_.Value -cnotmatch '^\d+$' -or [long]$_.Value -ne 0 }).Count) { throw 'Invalid empty TRX.' }
+            [pscustomobject]@{ Assembly = ''; Empty = $true }
         }
         foreach ($row in $rows) {
             $id = [string]$row.testId
