@@ -39,14 +39,15 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     {
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
-        public IReadOnlyList<Session> Snapshot() => [new()
+        readonly Session session = new()
         {
             Id = SessionReaperPolicyTests.Builder().Id, Title = "SG Builder", Agent = AgentKind.Copilot,
             Status = SessionStatus.Idle, StatusSince = DateTimeOffset.UtcNow.AddHours(-2),
             UpdatedAt = DateTimeOffset.UtcNow, Activity = new(),
-        }];
+        };
+        public IReadOnlyList<Session> Snapshot() => [session];
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
-        public Session? Get(string id) => throw new NotSupportedException();
+        public Session? Get(string id) => Snapshot().SingleOrDefault(session => session.Id == id);
         public SessionSubscription Subscribe() => throw new NotSupportedException();
         public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;

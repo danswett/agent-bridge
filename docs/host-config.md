@@ -111,6 +111,13 @@ entry of `protectedIds` or of the stop intents is not a whole session id, or whe
 `protectedNames` has any entry: move those to `protectedIds`.
 `approvedReceipt` and `approvedSha256` bind SRE approval to a first dry-run receipt.
 Missing tool, custody, completion or PR evidence means KEEP, not a safe default.
+The dry-run adapter reads the host's untrimmed stop-safety session form for
+questions, errors, current tools and background work, including unaged shells.
+Missing process bindings leave tool/question evidence unknown. Held discovery,
+changed revisions, disappearing rows and process changes invalidate the read;
+its timestamp starts before refresh so a slow read cannot renew stale evidence.
+These observations grant no stop authority. Roles, custody, completion, git/PR
+state, verdicts and durable stop intents remain unproved; every native session is kept.
 Builders require clean, unstashed, non-operation git state and HEAD contained in
 the fresh same-name origin branch; no tracking upstream is required. Reviewers
 need explicit CLEAN, or NOT CLEAN at least 60 minutes old, and 60 idle minutes.
