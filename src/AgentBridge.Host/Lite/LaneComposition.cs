@@ -51,10 +51,12 @@ internal sealed class LaneComposition : IDisposable
         this.recovery = recovery;
         this.openQueue = openQueue ?? (() => new DeliveryQueueStore(folder));
         Time = time ?? TimeProvider.System;
+        TypingRate = new(Time);
         this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log));
     }
 
     public TimeProvider Time { get; }
+    internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.
     public LaneScreens Screens { get; }
@@ -83,7 +85,7 @@ internal sealed class LaneComposition : IDisposable
                 journal = open();
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
-                    Capture, Time)
+                    Capture, Time, TypingRate)
                 { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), QueueStore = queue };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }

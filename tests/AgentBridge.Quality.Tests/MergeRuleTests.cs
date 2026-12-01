@@ -3011,7 +3011,7 @@ public class MergeRuleTests
 
     // A finished main run with no product evidence is passed over only when nothing it owes failed or is missing (#4104). These read the
     // repository's real merge-rule.yml and catalog.yml, so the required and post-merge job names are the real ones.
-    static Dictionary<string, string?> ProductRun() => new[] { "plan", "product (ubuntu-latest)", "product (windows-latest)", "ha-integration",
+    static Dictionary<string, string?> ProductRun() => new[] { "plan", "product (ubuntu-latest)", "product (windows-latest)", "product-complete", "ha-integration",
         "light", "app (win-x64)", "app (win-arm64)", "app-installer (win-x64)" }.ToDictionary(n => n, _ => (string?)"success");
 
     const string NoApp = "app (${{ matrix.runtime }})";
@@ -3019,7 +3019,7 @@ public class MergeRuleTests
     // A docs or ordinary-test change's main push: the plan leaves product, ha-integration and the app out.
     static Dictionary<string, string?> NoProductRun() => new()
     {
-        ["plan"] = "success", ["product"] = "skipped", ["ha-integration"] = "skipped", ["light"] = "success", [NoApp] = "skipped",
+        ["plan"] = "success", ["product"] = "skipped", ["product-complete"] = "success", ["ha-integration"] = "skipped", ["light"] = "success", [NoApp] = "skipped",
     };
 
     static Dictionary<string, string?> With(Dictionary<string, string?> jobs, string name, string? conclusion)
@@ -3324,9 +3324,10 @@ public class MergeRuleTests
                     expanded.AddRange(CiPlan.Legs(group.Key, job)!.Value.All);
                 else
                 {
-                    // A plan-selected matrix must be configured by family, never fixed instances.
-                    Assert.All(matrix.Children.Values, value =>
-                        Assert.Contains("needs.plan.outputs.", ((YamlScalarNode)value).Value!, StringComparison.Ordinal));
+                    // Product's static shard/exclude axes are checked by CiPlan; only its OS axis is plan-selected.
+                    IEnumerable<YamlNode> selected = group.Key == "product" ? [matrix["os"]] : matrix.Children.Values;
+                    Assert.All(selected, value =>
+                        Assert.Contains("needs.plan.outputs.", Assert.IsType<YamlScalarNode>(value).Value!, StringComparison.Ordinal));
                     expanded.Add(group.Key);
                 }
             }

@@ -1,31 +1,39 @@
 # Host transport evidence run: the runbook
 
-Part of #3924. Docs only. This is the run plan for the launch-flip evidence run designed in
+Part of #3924. Docs only. This is the real-launch canary plan for the launch-default evidence in
 [host-transport-evidence.md](host-transport-evidence.md) (what runs, the pass bar, the receipt) and the
-cutover rows in [fleet-grants.md](fleet-grants.md). The owner approved the run (owner decision relayed by the lead, about 08:35 PT):
-it runs **after the G9 PRs land**, on disposable hosts SRE picks, with the owner issuing the launch grant and approving the induced
-restart and reconnect **at run time**. This document grants none of those approvals and changes no host, trust, credential, key or
-permission. No machine name appears here or in any record the run keeps.
+cutover rows in [fleet-grants.md](fleet-grants.md). REAL work only after G9, under person-issued grants; no new/test VMs, synthetic launches or induced faults. These docs grant no runtime approval or host/trust/credential/key/permission change; host identities stay private.
 
-**What this runbook overrides in the parent design, for this run only.** The parent still requires, as its pass bar, 50 compared launches inside 100 compared
-requests with an HA twin (items 1 and 5), 0 HA fallbacks (item 4) and 0 mismatches, against a disposable HA, and its "Person steps" give the relay drop to a person.
-The owner waived the HA comparison and there is no disposable HA, and Quality R9 ruled the reduced bar. So here: **pass-bar items 1, 4 and 5 and the HA-twin cases are
-superseded for this run only** (50 consecutive Host launches; the HA-fallback checks NOT COVERED; no mismatch bar; no parity claim), and the relay drop is done by the
-elevated relay-drop session below. The parent design is updated in a follow-up so a reader of the parent is not misled; until then this runbook wins for this run.
+**Authority:** Nov 30 amendments relayed by Quality Q12: twin waiver about 22:24 PT; real fleet canary about 22:31 PT; **"20 clean, then switch default; keep monitoring every launch with auto-rollback"** about 22:33 PT. Times are relayed, unreconciled. Chief S24's 23:23 PT Nov 30 ruling removes the soak. HA comparison is **NOT COVERED**/waived, not INCONCLUSIVE or parity proof; zero HA fallbacks and Host-table mismatches remain required.
+
+## CANARY
+
+Slice L0: numbers are fixed before request 1, not chosen in the receipt. SRE R6 fills only **[host pair A/B and real-work placement]** off-repo before request 1. Create no VMs.
+
+| Item | Fixed plan |
+|---|---|
+| Launch denominator / placement | N = 20 CONSECUTIVE clean REAL Host launches as defined in the design; ONE pair BOTH directions: 10 A-to-B named `SG Builder 1` through `SG Builder 10`, 10 B-to-A named `SG Worker 1` through `SG Worker 10`, actual assigned work only. Then switch after their late checks; no HA twins or excluded failures |
+| Live-session cap | 3 canary-launched sessions per target (6 across the pair); wait for actual work to finish, never end protected work for capacity |
+| Grant / receiver policy | Requested caps: 3/hour, 20/day, 3 live; effective caps intersect existing receiver policy (`FleetGrantLaunch`, `AgentLaunchLimits`). At most 3/origin/hour and 10/machine/hour, or lower configured limits; include existing usage and wait for headroom, never raise policy. Grant actions: `launch` / `stop`, NOT wire verbs `fleet.launch` / `fleet.end` |
+| Three-way / late checks | EVERY launch: tool result, host registry/session list and canonical `find-nodes`, matched by manifest name/request id; retain ALL-new-session/started-row/raw-usage reads. BEFORE equality, reconcile each usage component for independently proven exits/window expirations/refunds and other/proven-non-start admissions per the design; unknown adjustments are INCONCLUSIVE. Recheck at 5 minutes; retain raw proofs off-repo with hashes |
+| After the switch / rollback | Monitor/count EVERY launch, never stop at 20. FIRST double, lost launch OR HA fallback automatically restores HA and recounts from ZERO; SRE R6 owns rollback. Other failures also require immediate rollback/reset |
+| Prior induced schedule | **Not part of the canary; fake/test-suite only:** refusals 2 per kind (grant-missing/expired separately), 3 warm-ups; lost response 2; bursts 3 (3/3/2 launches); long prompts 3 (8/12/15 KiB); ONE restart + ONE reconnect on the old TEST pair BOTH directions. Never execute induced cases on live work or any fleet VM |
+| Tally | ONE off-repo Chief `host-canary-tally.txt`; launching coordinator appends after each 5-minute check: PT time, request/node/host, result, three-way/late checks, running count; Quality audits/attests and records resets |
 
 ## Roles: every step names who presses
 
-- **SRE** runs the evidence, presses every control the run needs that is not listed under OWNER, and keeps the raw records.
 - **Deploys are SRE-approved** (owner decision, about 08:27 PT): the owner is never asked to approve a deploy. But the host app update installs
-  through the app, and **the restart that finishes it is OWNER-only** (guard 67): the owner presses that restart on each disposable host.
-- **OWNER** is live for exactly these: **the dry run's elevated-session approval and Restart press (S-2)**, **the launch grant (S1)**, **the restart that finishes each deploy (S-1)**,
-  **each induced host restart (S8) and the host restart that ends the established relay connection in every relay-drop event (S5, S8)**, plus **the approvals the owner gives
-  through the Chief**: the quiet-hour drain, the main run's elevated session, the go to launch, each induced event, and recovery if it is ever needed. The owner runs no terminal step.
+  through the app, and any person-only restart remains a person step, never a manufactured canary event.
+- **OWNER** issues/confirms the launch grant (S1) and performs any required person-only restart.
   The only thing the owner types is **the grant digest at S1** (below); every other press is in the host's own person surface (the app) when SRE asks.
 - **Quality** attests the receipt against the bars; **the lead** approves the flip from the attested receipt.
 - A builder who wrote the code never witnesses the run.
 
-## Approvals: the only changes this run may make
+## Retired relay-drop reference (fake/test-suite only, NOT CANARY)
+
+All inherited approvals, commands, S-labels and gates below are **retired fake/test-suite reference only**: they authorize nothing and never gate the canary. Never execute them on live work or any fleet VM; preserve person-only/restore contracts with test doubles, not real restarts, relay/firewall changes, elevated sessions or tasks. Active canary steps are in the Steps table below.
+
+### Historical approvals and controls
 
 No host, trust, credential, key, ACL or permission change is made unless it is in this table with the owner's explicit approval at run
 time. Anything else is out of bounds and stops the run.
@@ -33,31 +41,25 @@ time. Anything else is out of bounds and stops the run.
 | Action | Who presses | Approved by |
 |---|---|---|
 | Issue and confirm the launch grant for the run | OWNER, in the app | The owner, at S1, after seeing scope and caps |
-| **Drain the three hosts** at the quiet hour (draining ends live sessions) | The lead who owns each host's sessions ends them by list; SRE verifies none remain | The owner, through the Chief, **on the day**, confirming the hour SRE proposes; nothing is drained before that |
-| **The main run's elevated session** on the drop host (separate from the dry run's) | Started by the person the approval names (see "Who starts it"); used by SRE | The owner, through the Chief, once, before S0; ended after the run |
+| **Drain the host pair** at the quiet hour (draining ends live sessions) | The lead who owns each host's sessions ends them by list; SRE verifies none remain | The owner, through the Chief, **on the day**, confirming the hour SRE proposes; nothing is drained before that |
+| **The run's elevated session** on the drop host | Started and operated by the person the approval names (see "Who starts it") | The owner, through the Chief, once, before S0; ended after the run |
 | **The owner's go to launch the run's sessions** (S2 onward) | SRE launches only the plan-named sessions under the person-issued grant | The Chief's go **and** the owner's go, through the Chief, before the first launch |
 | **Recovery:** a new elevated session (or administrator access) to run the removal command, only if both the dead-man and the script failed | The person the approval names | The owner, through the Chief, when it is needed |
-| Restart a disposable host (the restart that finishes each deploy at S-1, S8, the warm-up restarts, and the restart that ends the established relay connection in every relay drop at S5 and S8) | OWNER, from that host's own control | The owner, per event, before it happens |
-| Drop the **drop host's** relay connection, then restore it (S5, S8; the one host only) | The **elevated relay-drop session** (see below), at SRE's request, running exactly the command block below per event (arm the dead-man, drop, restore, disarm) and nothing else. Drop (**outbound only**, scoped to the AgentBridge host program **and** the relay addresses on TCP 443): `New-NetFirewallRule -DisplayName 'SG-relay-drop-<event id>' -Group 'SG-relay-drop' -Direction Outbound -Action Block -Program '<AgentBridge host exe path from the frozen plan>' -Protocol TCP -RemotePort 443 -RemoteAddress <relay addresses read for this event>`. Restore, one command: `Remove-NetFirewallRule -Group 'SG-relay-drop'` | The owner, per event, before it happens. A firewall rule is a host change, so it is these commands only: never an inbound rule, never a profile-wide or default-action change, never a process kill or a service stop |
+| Restart a disposable host (deploy completion at S-1; the ONE induced restart at S5/S8, also supplying all 3 warm-up requests) | OWNER, from that host's own control | The owner, per event, before it happens |
+| Drop the **drop host's** relay connection, then restore it (ONE event, S5/S8) | The **person-operated elevated relay-drop session**, running exactly the command block below (arm the dead-man, drop, restore, disarm). Drop: outbound only, scoped to the host program AND relay addresses on TCP 443. Restore: `Remove-NetFirewallRule -Group 'SG-relay-drop'` | The owner, before the event; never an inbound rule, profile-wide/default-action change, process kill or service stop |
 | Cut the response read to a disposable HA (S5) | **There is no disposable HA and the HA comparison is waived by the owner**, so the HA-side lost-response twin is not run and nothing is cut | n/a; the receipt says "no HA comparison" |
 | Start and stop the sessions the run itself launches | SRE, by list, through the existing end path | Already covered by the grant and the plan |
 | Deploy a build to a disposable host | SRE, approved by SRE | The gates (Quality merge, staging and smoke green, health check); never the owner |
-| **Dry run, before the main run:** the elevated session on the **spare host** | The owner approves launching it, through the Chief, as its own approval; SRE uses it | The owner, once, before the dry run. It is ended when the dry run ends; the main run's elevated session is a separate approval |
-| **Dry run:** the owner's **Restart** press on the spare host | OWNER, in the app, once per dry-run event | The owner, per event, before it happens |
-| **Dry run:** run `relay-drop-event.ps1` on the spare host (the block, the proofs, the restore, the disarm) | The elevated session on the spare host, **started by the person the approval names** (see "Who starts it") | The owner, per event; the commands are exactly the script below, nothing else |
 
-Nothing else: no trust change, no key or credential change, no ACL, no settings change, no new account, no change to the owner's real Home Assistant (there is no disposable HA: the HA-fallback checks are NOT COVERED and the HA comparison is waived by the owner).
+Nothing else: no trust, key, ACL or account change, no credential/settings change outside the explicitly person-approved refusal fixtures, and no real HA. HA comparison is waived; audit-based HA-fallback checks remain covered.
 
 ### The elevated relay-drop session
 
 The firewall commands need elevation, so the run uses **one elevated session, for this run only**, and it runs **on one host only**.
 
-- **ALL relay-drop events run on ONE target host, the drop host** (SRE ruling). The frozen plan names it (one of the three disposable hosts, never in this
-  repository), and the elevated session is started on that host and nowhere else: **no remoting, one approval**. The lost-response events (S5) use pairs
-  whose **target is the drop host**, so the reply is the one that is lost; the induced relay reconnect and its restarts (S8) are on it too. The other two hosts
-  take part in launches and the owner's plain restarts (the warm-up restarts and the deploy restarts), which need no elevation. The relay-drop coverage is
-  therefore **one host, not three**, and the receipt says so. If the run proves to need drops on several hosts, that is a **new owner decision** (remoting, or one
-  session per host); it is not done here.
+- **ONE relay-drop event runs on B, the drop host of the pair**, never named in this repository.
+  Both lost-response requests target B in that event; it also supplies the ONE induced restart/reconnect
+  and all 3 warm-up observations. No additional host, restart or drop is added.
 - **Its own approval.** It is launched later as its **own owner approval through the Chief**, not as part of any other approval here. This runbook does not
   launch it and the run does not start until it exists.
 - **Exactly what it runs.** Per induced event, after the owner approves that event, it runs the command block below (arm the dead-man, drop, scope check, restore, disarm), in order, with the
@@ -67,17 +69,14 @@ The firewall commands need elevation, so the run uses **one elevated session, fo
   established relay connection. **The exact control** is the app's **Settings, "Restart"** button (AutomationId `RestartHost`), or **"Restart now"** in the
   "Restart the host" bar when the app shows that a restart is required; wherever this runbook says "Restart" for the owner it means that control. **No relay-link
   restart command is added**: none is supported, and this run does not create one.
-- **Who starts it, and any UAC click.** The owner's approval names the **one person who starts the elevated session** on the drop host (for the dry run, on the spare
-  host), and that person, not the owner, clicks any UAC prompt or enters any administrator credential there. **The owner clicks and types nothing at that session.** If the
+- **Who starts it, and any UAC click.** The owner's approval names the **one person who starts and operates the elevated session** on the drop
+  host, and that person, not the owner, clicks any UAC prompt or enters any administrator credential there. **The owner clicks and types nothing at that session.** If the
   session cannot be started without the owner clicking or typing, the run waits and the owner is asked; nothing is improvised.
-- **The dry-run spare host.** It is **a fleet VM with no live sessions** that is **not one of the run's hosts**, so the owner's drain decision for the run does not
-  cover it and none is needed. It is **named off the repository in the dry-run approval**, and SRE verifies it has no live session before S-2. A Restart press and
-  a firewall block are never made on a host that has live sessions.
 - **Recovery if BOTH the dead-man and the script fail.** The removal command (`Remove-NetFirewallRule -Group 'SG-relay-drop'`) needs elevation, so recovery is a
   **new owner-approved elevated session, or administrator access (administrator RDP) by the person the owner names**, on the drop host (the approval row above).
   The impact until then is limited to that host program's outbound TCP 443 to those addresses on the one drop host: RDP and everything else are untouched. The
   dead-man is registered with `StartWhenAvailable`, so a whole-machine reboot across the 20-minute mark still runs it after boot; the event is void either way.
-  After a fired dead-man or a dead script, SRE removes any leftover `SG-relay-drop-revert` task before the next event (the script also registers it with `-Force`).
+  After a fired dead-man or dead script, the person removes any leftover `SG-relay-drop-revert` task; there is no next event in this run.
 - **RDP safety (owner ask).** The block rule is **outbound only**, scoped to the AgentBridge host program path **and** the relay remote addresses on TCP 443,
   so a remote-desktop connection (inbound) is never touched; it is **never** an inbound rule and **never** a profile-wide or default-action change. Every
   rule is in **one named group, `SG-relay-drop`**, so removal is one command: `Remove-NetFirewallRule -Group 'SG-relay-drop'`.
@@ -89,9 +88,8 @@ The firewall commands need elevation, so the run uses **one elevated session, fo
   separately, by the owner's own approval, and is not in the host's process tree. Even for the unelevated sessions the host starts, it uses `CreateProcessW` with
   `CREATE_NEW_CONSOLE`, closes its handles, and puts the process in **no job object**, so nothing ties the session's lifetime to the host process; the only place the
   host terminates a session is the stop path (`ProcessControl` `TerminateProcess` for an end), not shutdown or restart. A host restart therefore does not end the
-  elevated session, and the dead-man scheduled task (a SYSTEM task) is independent of both. **This is read from the code, not tested; to be confirmed in the dry run.**
-  **No dry run has happened yet**, and nothing here says it was confirmed. The dry run (a spare host, an owner-approved elevated session, an owner Restart press) is its own
-  approval, in the Approvals table below, and comes before the main run.
+  elevated session, and the dead-man scheduled task (a SYSTEM task) is independent of both. **This is read from the code, not tested.**
+  No dry run or session-survival PASS is claimed; missing proof in the run is recorded, never silently passed.
 - **Per-event record.** Each drop and restore is recorded with its event id, time, host and the owner's approval; the receipt carries no relay address.
 
 #### The final command block (what the owner sees)
@@ -102,7 +100,7 @@ that event's own result for its rule; SRE's S0 read is only recorded in the plan
 **The dead-man N = 20 minutes**, long enough that it cannot fire before the owner's restart and the proofs are done; **the dead-man task name is `SG-relay-drop-revert`**,
 registered with `StartWhenAvailable` and `-Force`. Nothing else is in the block.
 
-Pre-check, reads only, recorded before the first event on each host, and the RDP access path (inbound 3389 or Azure Bastion) confirmed up:
+Pre-check, reads only, recorded before the first event on each host, and the existing person-approved remote-desktop access path confirmed up:
 
 ```powershell
 Get-NetFirewallProfile | Select-Object Name, DefaultInboundAction, DefaultOutboundAction          # recorded; must be unchanged after every event
@@ -120,11 +118,8 @@ nothing can be sent while the relay is down. SRE reads and reports it **only aft
 dies** (the session is lost, the process is killed), **the dead-man covers it**: its scheduled task deletes the `SG-relay-drop` group after 20 minutes, so the block
 cannot outlive an event, and the missing 4b line in the log marks the event void.
 
-**Fallback if the session does not survive the host restart.** The answer above is read from the code and is not yet confirmed. If the dry run shows otherwise (the session dies with the host),
-the event is run by a **scheduled task the session registers before the block** instead: `Register-ScheduledTask -TaskName 'SG-relay-drop-event' -Action
-(New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -File "<script path>" -EventId "<event id>" -HostExe "<host exe path>" -HostPid <host pid> -Evidence "<evidence folder>" -RelayHostsCsv "<relay hostnames, comma-separated>"')
--Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(10)) -User 'SYSTEM' -RunLevel Highest`, started by `Start-ScheduledTask`, and removed with
-`Unregister-ScheduledTask -TaskName 'SG-relay-drop-event' -Confirm:$false -ErrorAction SilentlyContinue` afterwards. It runs the same script and nothing else. Its arguments are quoted and the hostnames are one comma-separated string, because a `[string[]]` cannot be passed through `-File`; **this fallback command is not tested**, and the dry run tests it only if the session does not survive the restart.
+If the session does not survive, the dead-man restores connectivity and the event is void; do not
+add an improvised scheduled-task execution path or another induced event to this frozen run.
 
 ```powershell
 # relay-drop-event.ps1: run by the elevated session on the drop host, one event per run. No secrets are logged.
@@ -200,123 +195,59 @@ pre-check, otherwise the run stops. **The exact rollback**, if anything looks wr
 `Remove-NetFirewallRule -Group 'SG-relay-drop'`, then `Unregister-ScheduledTask -TaskName 'SG-relay-drop-revert' -Confirm:$false`; even if the session is lost,
 the dead-man task runs that removal after N minutes.
 
-## Preconditions (SRE checks, records each)
+## Canary preconditions (SRE checks, records each)
 
-1. The G9 stack is merged on main and every disposable host runs a build that contains it, deployed at S-1 (SRE-approved, never the owner). Record each host's build head.
-2. **Hosts (owner answer, about 09:00 PT).** **A disposable host is a fleet VM with no live sessions.** The run uses **three hosts the owner approved
-   draining**: two named by the owner and one more, drained **at a quiet hour at run time**. SRE proposes the hour and the owner confirms it through the Chief
-   on the day; draining stops live sessions, so nothing is drained before that confirmation. The lead who owns a host's sessions ends them (by list) first. The
-   host names are written only in the frozen plan, kept off the repository, never in this runbook or any record the receipt carries. The 3 source-target
-   pairs run in both directions. SRE verifies each host shows no live session that is not the run's own; a host with any other live session is not disposable.
-3. **No disposable HA (owner answer, about 09:00 PT): the HA-fallback checks are SKIPPED and are NOT COVERED.** Pass bar item 4, the HA fallback counter
-   reads in S0 to S11, and the stop condition on an HA fallback cannot be observed without one. The evidence and the receipt say **NOT COVERED** for each,
-   in those words, so the lead's approval of the flip reads it. Nothing is improvised and the real Home Assistant is never used. **The HA twin comparison is
-   WAIVED by the owner (about 09:10 PT).** With no HA there is nothing to compare against, so the run proves the **Slipgates launch path on its own bars** and
-   claims no parity with HA: the receipt says **"no HA comparison"**, makes **no parity claim**, and no compared pairs, no 100-pair count and no mismatch bar are claimed. **Quality R9 ruled this reduced bar** (HA comparison waived by the owner): the run is judged on the Slipgates launch path alone and makes no parity claim.
-4. The launch grant is person-issued at S1; no script or builder creates, widens or reuses one.
-5. **The run plan is frozen before request 1** (it names the drop host) and attached to the receipt: **50 consecutive Host launches** (the HA comparison is waived: no "compared" launches and no pairs),
-   every coverage floor, the live-session cap, the unique launch names (from the fixed `SG Builder <n>` / `SG Worker <n>` list), the batch
-   sizes, the window, and the exact controls named per host. A number chosen or changed after a request is sent voids the run.
-6. An evidence folder exists **off the repository**, with a sha256 recorded for every raw record, and no name, token, URL, path or
-   machine name in anything the receipt carries.
-7. Load baseline taken (see "Load rule").
-
-## Load rule
-
-Before **and after** every phase SRE records, per host: run queue per core and CPU. A phase starts only if the run queue is at most 1 per
-core and CPU is under 50%. A reading above either limit before a phase means wait and re-read (the wait is recorded and counts against the
-time box); a reading above either limit after a phase marks that phase's results INCONCLUSIVE and the phase repeats from its start. A load
-reading that cannot be taken is INCONCLUSIVE, never a pass.
-
-The numbers come from **each disposable VM's own counters**: CPU percent and run queue per core, sampled every **15 seconds**, never from the
-real Home Assistant or any other fleet host. The samples (not just the summary) are kept in the evidence folder with a sha256.
-
-## Time box
-
-The whole run, S2 to S11, completes within **24 hours** of S2 starting, and no single step takes longer than the limit the frozen plan
-sets for it. Running over, on either limit, ends the run INCONCLUSIVE; a repeat is a new run from S0. The window floor (6 hours across at
-least 4 distinct hours) sits inside the time box.
-
-**If the owner is unreachable for an approval, the run pauses.** Every owner step (the grant at S1, a deploy restart at S-1, each induced
-restart or reconnect) waits for the owner. The wait counts against the time box. The run never proceeds without the approval and never skips the
-step; if the wait carries it past the time box, the run ends INCONCLUSIVE.
+1. The G9 stack is merged on main; record both builds. REQUIRED/PENDING before request 1: a gated wrapper launch-default selector and automatic HA rollback under SRE R6; these docs do not implement or verify either.
+2. HA twins are **NOT COVERED**/waived, not INCONCLUSIVE. #1401 `legacy-ha` LAUNCH intents correlated to Host-requested canary requests can observe fallbacks without disposable HA, but cannot reconstruct twins.
+   Exclude explicit HA, HA-only modes/ends and expected post-rollback HA use. Verify continuity/relevant audit failures; unreadable/unattributable retained evidence is INCONCLUSIVE, never zero; a fallback fails.
 
 ## Steps
 
-Each step records its raw outputs (command output, receipts, session lists, counter reads, host logs) into the evidence folder with a
-sha256, and the load readings before and after.
-
 | Step | Who | What | Evidence recorded |
 |---|---|---|---|
-| **S-2** | SRE; **OWNER presses the restart** | **Dry run** of `relay-drop-event.ps1` on a **spare host** (not a disposable host of the run), before anything else. It checks that the elevated session survives the host restart, the scope check, both proofs, the restore and the disarm, and that the profile defaults and the RDP rules are unchanged. **It sends no launch, so the S5 timing was NOT rehearsed**: the dry run has no grant, no grant row, no source host and no session name, and it must never put a live session on the spare host; it proves only session survival, the block, the restart, the proofs, the restore and the disarm. **Not started until the three dry-run approvals in the table above are given; no dry run has happened.** A failure stops the run until it is fixed and the dry run is repeated | The dry run's log with its sha256, the process ids before and after, and the result |
-| **S-1** | **SRE approves and installs; OWNER presses the restart** | **Deploy** the G9 build to each disposable host. Deploys never need the owner (owner decision, about 08:27 PT): SRE approves each one after the gates pass, namely the Quality merge, staging and smoke green, and a health check, with rollback by the deploy runbook. The update installs through the app; **the OWNER presses the restart** on each host, once, when SRE asks | Each host's build head, the owner's restart press and its time, the gate results, the health check, and the approving SRE |
-| **S0** | SRE | Freeze the run plan (Preconditions 5) and take the baseline: build heads, session lists on every host (empty), the receiver counters, load (the HA fallback counter is NOT COVERED: no disposable HA) | The plan, the baseline reads |
-| **S1** | **OWNER** (SRE asks) | The owner issues the launch grant in the app page **Fleet > Grants > New grant**: the grant document from the frozen plan is in the "Grant document" box, the owner presses **"Review grant"**, checks the receiver-verified summary, scope, caps and expiry, **types the displayed SHA-256 digest into "Type the exact digest to confirm"**, and presses **"Issue grant"** (AutomationIds `GrantPrepare`, `GrantPersonDigest`, `GrantConfirm`) | The grant id, scope and caps (no secret) |
-| **S2** | SRE | **Smoke:** one Host launch on one pair (no HA twin: the comparison is waived by the owner). Stop if it does not start and register exactly once | The receipt, the three double-launch counts |
-| **S3** | SRE | **Main Host launches** (the HA comparison is waived by the owner, so these are Slipgates-path launches on their own bars, not compared pairs; no parity claim), in batches no larger than the cap, each batch ended by list before the next | Per launch: the receipt and exit code, `sessions.list`, `launches list`, the counter rise |
-| **S4** | SRE | **Host-only refusals:** 5 of each Host-only case, 3 for the warm-up case (the warm-up needs a restart: S8) | Per case: the receipt, the refusal code, the unchanged counters |
-| **S5** | SRE; **OWNER presses the host restart** that ends the established relay connection in each drop, on the drop host | **Lost response x3**, by the S5 sequence below: the launch is sent while the block is in place and the owner restarts the drop host at once (no HA-side twin: the comparison is waived); each is resolved with `launches status` | The fault time, the receipt, the resolving read |
-| **S6** | SRE | **Concurrent bursts x3** inside the cap | The invariants: sessions equal accepted requests, one session per request, counter rise equal, no double |
-| **S7** | SRE | **Long prompts x5**, one near 60 KB | Receipts, and that the prompt text is not kept in any record |
-| **S8** | **OWNER** presses each restart, including the one that ends the established relay connection in each drop; the elevated relay-drop session adds and removes the block at SRE's request | **Window:** at least 6 hours across at least 4 distinct hours with one induced host restart and one relay reconnect, and the 3 warm-up restarts. The owner approves each event before it happens | Each event, its time, who pressed, the approval, and the receipts around it |
-| **S9** | SRE | **Late second session:** after each launch, wait 5 minutes and confirm no second session for that request | The late reads |
-| **S10** | SRE | **End-by-list sweep:** end whatever the plan's names still show live, by the ends rule below (two idle reads, name check, end only, worktrees stay), never a raw kill; confirm none of the plan's names remains on any disposable host | The sweep results and the final session lists |
-| **S11** | SRE, then Quality | Assemble the receipt (the frozen plan, actual counts and denominators per floor, every record with its sha256, the evidence path, failed and INCONCLUSIVE runs kept); Quality attests against the bars | The receipt |
-
-**The S5 sequence (lost response).** It is **not rehearsed in the dry run** (which sends no launch); its send timing is **first exercised as the first S5 event of the main run, under the S1 grant**. (1) The script's block is in place and scope-checked, which **SRE sees from the script's own evidence line** (`2-3 block in place, scope checked; waiting for the owner to press Restart` in `relay-drop-<event id>.log` on the drop host); it only stops **new** connections, so the established
-one still carries traffic. (2) **SRE sends** one Host-path launch from the source host to the drop host. (3) SRE tells the owner "sent" and **the owner presses Restart on the
-drop host at once**, which kills the connection mid-flight. (4) The source host sees the connection die: the receipt is **unconfirmed (exit 7)** if the request reached the
-drop host, or a `policy` or `target-offline` refusal if it did not. **Only an exit 7 counts toward the 3**; any other result is recorded and the case is repeated, **each repeat being a new event with its own event id, its own script run and its own approval from the owner**, up to
-a limit the frozen plan sets, after which S5 is INCONCLUSIVE. Each exit 7 is resolved with `launches status` on the drop host once it is back, and the 2.5 minute warm-up
-after its restart applies to any launch made in that window.
-
-**The first S5 event of the main run is a rehearsal in effect.** Because the dry run sends no launch, the first S5 event is the first time this timing runs. **Any
-unexpected result there stops the run:** a result that is not exit 7, a session that appears on the wrong host, or the dead-man firing. On any of those SRE restores
-(the script's `finally` and the group and task reads), **does not repeat the event**, and the run stays stopped **until SRE and the Chief have looked** and the lead
-decides how to go on. The "repeat up to a limit" rule above applies only after that first event has gone as expected.
+| **S0** | SRE R6 | Complete CANARY; capture existing sessions, raw grant usage, receiver admission/state records with actual `AdmittedAt`/read times, process-instance reconciliation and #1401 continuity/fallback evidence | Plan and baseline proofs; no assumed removals |
+| **S1** | **OWNER** (SRE asks) | In **Fleet > Grants > New grant**, review `launch`/`stop` actions (not `fleet.launch`/`fleet.end`), scope/caps/expiry; type the SHA-256 digest and press **Issue grant** (`GrantPrepare`, `GrantPersonDigest`, `GrantConfirm`) | Grant id, scope, requested/effective caps; no secret |
+| **S2** | SRE R6 | Route REAL fleet launches via `-Transport Host`, inside the cap; record every attempt, no replacement of failures | Receipt/exit, all new sessions, started rows, raw usage and attributable admissions/state changes |
+| **S3** | Launching coordinator; SRE R6 keeps evidence | EVERY launch: immediate/5-minute-late three-way/lost/fallback checks; independently reconcile exits/window expirations/refunds/non-start and other admissions BEFORE counter equality, then tally only clean launches | Raw reads/hashes and adjustment proofs; first-prompt-once proof; unknown is INCONCLUSIVE, not assumed zero |
+| **S4** | Quality Q12, then normal cutover authority | Attest 20 consecutive clean launches and their 5-minute late checks, then switch the default to Host | Receipt copies fixed numbers unchanged; continuous monitoring/automatic rollback; no builder witness |
+| **S5** | SRE R6 owns rollback; Quality records reset | Keep counting EVERY launch; FIRST double/lost/HA fallback automatically restores HA and resets to ZERO; seeing coordinator stops Host launches, records failure and alerts SRE R6/Quality | Automatic rollback is required; the message/manual procedure is not a substitute; preserve setting/time/evidence |
 
 ## Launching and ending the run's sessions
 
-- **Launches:** SRE launches **only the sessions the frozen plan names**, under the person-issued grant, and only with the **Chief's go and the owner's go, through the Chief**, for
+- **Launches:** SRE launches **only real assigned work that CANARY names**, under the person-issued grant, and only with the **Chief's go and the owner's go, through the Chief**, for
   the run. No other launch, name or target is used.
 - **Ends use SRE's rule:** a session is ended only after **two idle reads**, with a **name check** that it is one of the plan's names, and the
-  **end only**: its worktree stays. Never a raw kill, never a name outside the plan. This applies to the batch ends in S3 and the sweep in S10.
+  **end only**: its worktree stays. Never a raw kill, never a name outside the plan; only finished work with its owning lead's agreement.
+  Working, held, private and open-PR sessions are never drained or ended for this canary.
 - **No prompt text in the evidence:** nothing from a host log that carries prompt text is kept; records keep ids, outcomes, counts, times and
   sha256 values only.
 
 ## Stop conditions
 
-Any of these **stops the run at once**, fails or marks it INCONCLUSIVE as stated in the pass bar, and is never retried with a fresh id or
-excused as load:
+Confirmed failures below require immediate rollback/reset. Unreadable/unattributable counter/session/audit evidence is INCONCLUSIVE and pauses qualification without clean credit, not a confirmed failure. Never retry with a fresh id or excuse a failure as load:
 
-- a double launch, or any new session on a target in a request's window that the request does not explain;
-- any HA fallback press on a Host-path request (NOT COVERED: no disposable HA, so this cannot be observed; the receipt says so);
-- any launch whose outcome does not match what the receiver's own records show (there is no HA twin to compare: waived by the owner);
+- more than one session for the SAME request; first attribute other known real launches from the manifest/baseline;
+- a correlated HA dispatch/failure for a Host-requested canary launch, never explicit-HA/HA-only/expected post-rollback traffic;
+- any outcome, registration or refusal reason that mismatches the Host table or receiver records (HA comparison alone is waived);
 - a launch that lands on the wrong target;
 - a person-guard bypass (any action that needed a person and happened without one);
-- a counter, session list or load reading that cannot be read;
-- a change outside the Approvals table, or any sign of a token, key, credential or prompt text in a kept record;
-- the time box exceeded, or the live-session cap reached.
+- a lost launch;
+- an unapproved person-only action, or any sign of a token, key, credential or prompt text in a kept record;
+- an attempted batch that would exceed the live-session cap; reaching the cap itself is allowed.
 
-The lead decides which of these also triggers the rollback below; the receipt records which condition fired.
+## Required wrapper flip and rollback (pending, not shipped here)
 
-## The flip and the rollback: the exact commands
+After 20 consecutive clean launches and their late checks, switch the launch default to Host through the
+normal gated Fleet change, with monitoring/automatic rollback in place. Dispatcher `FleetLaunch.psm1` uses native `session.launch` and is EXCLUDED: no HA calls or `launchGrant`/`hostTargets`/`launchTransport` rollback settings exist there.
 
-The flip is **not** part of this run. It is two separate small Fleet PRs (the launch default and the dispatcher switch), each citing the
-attested receipt, and it happens only after the lead approves the receipt.
-
-- **Flip, launch:** a launch that gives `-Grant` or `-TargetNode` and no `-Transport` goes to Host. A Host launch looks like
-  `launch-remote.ps1 -Grant <grant id> -TargetNode <node id> -Name 'SG Worker <n>' -Workspace <label> -Prompt <text> -Permissions 'Allow all'`.
-  A `-Machine` launch with no `-Grant`/`-TargetNode` keeps HA and logs an explicit-HA call. Plain `-End` and the HA-only modes stay on HA.
-- **Flip, dispatcher:** set the dispatcher config `launchGrant` to the grant id and `hostTargets` per VM at run time; with no grant it is unchanged.
+- **Today:** the wrapper defaults to HA; `-Grant`/`-TargetNode` alone do NOT select Host. Canary calls use `launch-remote.ps1 -Transport Host -Grant <grant id> -TargetNode <node id> -Name 'SG Worker <n>' -Workspace <label> -Prompt <text> -Permissions 'Allow all'`.
+- **Required flip:** change the default for launches only after qualification; preserve plain `-End` and unsupported-mode HA routes. Implement the one-setting selector/automatic rollback before request 1; this is a prerequisite, not a shipped feature claim.
 - **Rollback, per call:** add `-Transport HA` to the call, for example `launch-remote.ps1 -Transport HA -Machine <machine> -Name <name> -Prompt <text>`.
-- **Rollback, dispatcher:** set the dispatcher config `launchTransport` to `HA`; the HA calls are still in the code.
-- **Rollback, default:** revert the flip PR (a new PR that reverts its merge commit). No HA code is removed before E4, so a revert restores the
-  previous behavior exactly.
+- **Rollback, default:** SRE R6 owns automatic restoration of HA on the FIRST double, lost launch or HA fallback;
+  route NEW wrapper launches through the existing `-Transport HA -Machine <target>` path, reset to ZERO and preserve evidence. Record the HA target mapping with SRE's pair/placement. A later revert PR is not instant rollback.
 
 An `unconfirmed` request is never resent by a rollback: it is resolved with `launches status --request <uuid> --json` first.
 
 ## Doc status
 
-New file. `host-transport-evidence.md` and `fleet-grants.md` are unchanged: they own the pass bar, the receipt and the cutover order this
-runbook follows.
+Docs only: no execution, runtime PASS, flip, deletion or approval is claimed.

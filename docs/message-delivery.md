@@ -35,6 +35,20 @@ An unreadable payload is logged and its UUID held unconfirmed, without blocking 
 While disabled, discovery-triggered recovery probes read settings at most every 30 seconds; ingress still reads afresh.
 Recovery supplies no receiver capability: recovered agent urgent must pass the existing lapse/demotion path.
 Draining and per-sender retention/coalescing remain dependent work; this core group stays draft until they are complete.
+
+**Queue-before-rate (Nov 30, 2026 PT, Chief-approved policy):** a lane-eligible
+Copilot offer enters the host queue even after six other offers.
+The aggregate six-per-target/minute window limits agent **handoffs**, not
+acceptance, and is shared with the legacy path across flag changes. The existing
+pump retries pending work when capacity returns; no sender resend is needed.
+The per-target depth ceiling is removed above; per-sender6/minute,60/hour limits remain. Questions,
+authorization, journal and final-effect fences still refuse or prevent keys.
+Target-host `lite refused:` rows contain bounded target/request identifiers and
+a closed cause, never message text. `State`, `Question`, `Journal`, `ReplayFull`,
+`TargetCap` (legacy admission) and `Rate` distinguish previously flattened busy
+causes. A receiver `Delivery` row is the callback boundary; LiteDeliver logs its
+specific guard separately. Only offers with recoverable process binding are durable `queued`;
+other pending offers remain memory only.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."

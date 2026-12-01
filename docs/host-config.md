@@ -76,8 +76,25 @@ Missing tool, custody, completion or PR evidence means KEEP, not a safe default.
 Builders require clean, unstashed, non-operation git state and HEAD contained in
 the fresh same-name origin branch; no tracking upstream is required. Reviewers
 need explicit CLEAN, or NOT CLEAN at least 60 minutes old, and 60 idle minutes.
-The host lifetime/receipts and existing `session.stop` adapter are subsequent
-stack cuts; this policy cut installs no timer, task or live action.
+The host runs one dry-run cycle when serving, then every 15 minutes; shutdown
+cancels it. It ships with the host, without a separate task or machine-specific
+deployment. Config and snapshot acquisition share a two-minute deadline on a
+background worker. A stalled read prevents another read until it finishes;
+late results are discarded, and shutdown never awaits that reader.
+Each completed cycle atomically writes `<profile>/reaper/receipts/<run-id>.json`
+with schema 1, run ID, machine, UTC time, mode, `ended`, and `kept` with reasons.
+Unavailable evidence writes a sanitized `problem`, not an empty success.
+Receipt I/O failures are logged and do not report a successful cycle.
+Receipts live in that host's private profile; no central scheduler or durable
+fleet ownership is introduced. If the host leaves, its cycles stop.
+This slice has no stop adapter: even `live: true` remains dry-run, and `ended`
+is always empty. Native launch roles, custody/completion/git/verdict evidence and
+recorded stop intents remain unproved by the host adapter, so it keeps every
+session. Live approval validation and canary activation are later slices; nothing
+here enables them. Stuck Agent-error and idle-reader stops
+([#2910](https://github.com/danswett/agent-bridge/issues/2910)) still require the
+same native evidence and verified host-enforced stop path in a later slice;
+display state alone never authorizes ending.
 
 
 ```jsonc
