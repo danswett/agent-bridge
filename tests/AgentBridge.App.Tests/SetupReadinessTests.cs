@@ -6,7 +6,7 @@ public sealed class SetupReadinessTests
 {
     static readonly DateTimeOffset Now = new(2026, 12, 1, 6, 0, 0, TimeSpan.Zero);
     static readonly ReadinessCheck Good = new(ReadinessState.Working, "Current test proof.");
-    static AgentReadinessRow Row(string id, ReadinessState hooks = ReadinessState.Working, HookSetup? setup = null) =>
+    static AgentReadinessRow Row(string id, ReadinessState hooks = ReadinessState.Working, HookSetup setup = HookSetup.Completed) =>
         new(new(id, id, "home", "cli", "1.0", Good, Good, new(hooks, "Hook status."),
             new(ReadinessState.Unknown, "Sign-in unprobed."), new(ReadinessState.Unknown, "Trust unprobed.")), setup: setup);
     static AgentVerificationReport Passed(string id) =>
@@ -91,6 +91,18 @@ public sealed class SetupReadinessTests
         {
             Assert.False(Reduce(new(["copilot"]), [incomplete]).CanFinish);
         }
+    }
+
+    [Theory]
+    [InlineData(HookSetup.NotSetUp, ReadinessState.Unknown)]
+    [InlineData(HookSetup.NotSetUp, ReadinessState.Working)]
+    [InlineData(HookSetup.Unknown, ReadinessState.Unknown)]
+    [InlineData(HookSetup.Unknown, ReadinessState.Working)]
+    public void Removed_or_uncheckable_hook_setup_cannot_reuse_a_passed_test(HookSetup setup, ReadinessState hooks)
+    {
+        var result = Reduce(new(["copilot"]), [Passed("copilot")], rows: [Row("copilot", hooks, setup)]);
+        Assert.False(result.CanFinish);
+        Assert.Equal(SetupCheckState.NeedsAction, result.Checks.Single(c => c.Id == "agent:copilot").State);
     }
 
     [Theory]

@@ -972,7 +972,8 @@ public sealed class SettingsTests : IAsyncLifetime
     [Fact]
     public async Task Settings_reduces_the_selected_configuration_and_keeps_remote_paths_incomplete()
     {
-        await WithAgents([Agent("claude", "Claude", ReadinessState.Working), Agent("codex", "Codex", ReadinessState.Working)]);
+        await WithAgents([Agent("claude", "Claude", ReadinessState.Working, setup: HookSetupState.Completed),
+            Agent("codex", "Codex", ReadinessState.Working, setup: HookSetupState.Completed)]);
         var good = new ReadinessCheck(ReadinessState.Working, "Correlated test proof.");
         var report = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude",
             Launch = good, Discovery = good, Provider = good, Hooks = good };

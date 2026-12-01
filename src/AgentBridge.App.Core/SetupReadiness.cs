@@ -30,7 +30,7 @@ public static class SetupReadinessReducer
                 : !hostRunning ? (SetupCheckState.Offline, "Reconnect before checking this agent.")
                 : unavailable is not null ? (SetupCheckState.Blocked, unavailable)
                 : row is null || !row.IsInstalled ? (SetupCheckState.Missing, "Install this selected agent and check again.")
-                : row.Setup == HookSetup.Incomplete
+                : row.Setup != HookSetup.Completed
                     || row.HookState is ReadinessState.Blocked or ReadinessState.Failed or ReadinessState.Missing or ReadinessState.NeedsAction
                     ? (SetupCheckState.NeedsAction, "Resolve this agent's hook status before verifying it.")
                 : Verify(id);
