@@ -3999,7 +3999,8 @@ Decisions the reviews of `f3559996` asked to make explicit:
     "nothing queued; working-session reply refused `notIdle`" no longer governs that
     path. The [mode-specific contract](../protocol/v1-sessions.md#sessionreply) applies,
     with every other §5.2 guard retained. Gate holds keep their §5.7 G approval,
-    next-idle delivery and expiry rules. Older hosts and AP5-lite remain idle-only;
+    next-idle delivery and expiry rules.     Older hosts remain idle-only. AP5-lite remains idle-only
+        except for the guarded Copilot [background-only wait](../protocol/agent-lite.md#copilot-background-only-wait);
     this is not a grant to bypass authorization or to answer an approval.
 36. **Q36. Agent launches with `permissions` or `profile` absent.** **Recommended:** refuse.
     `permissions` must be explicit, never filled from the machine's defaults: `ask` for an
