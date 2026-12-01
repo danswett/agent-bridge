@@ -26,7 +26,8 @@ internal sealed partial class DeliveryLaneScheduler
         {
             // Reserve room for the longest sequence stamp, not only today's counter.
             var size = Encoding.UTF8.GetByteCount(DeliveryEnvelope.Format(item.Header with { Seq = "q9223372036854775807" }, item.Body)) + (batch.Count == 0 ? 0 : 2);
-            if (batch.Count > 0 && bytes + size > Limits.ReplyText || !ItemCurrent(session, item)) { break; }
+            if (batch.Count > 0 && bytes + size > Limits.ReplyText || !ItemCurrent(session, item) ||
+                item.Sender == DeliveryClass.Agent && !TypingRate.Allows(session)) { break; }
             batch.Add(item); bytes += size;
         }
         return [.. batch];

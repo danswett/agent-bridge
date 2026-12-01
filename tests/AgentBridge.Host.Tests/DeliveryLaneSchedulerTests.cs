@@ -105,10 +105,29 @@ public sealed class DeliveryLaneSchedulerTests
         f.Screen = (true, true);
         foreach (var id in ids)
         {
+            if (!owner && f.Sent.Count > 0 && f.Sent.Count % TargetTypingRate.MaxPerMinute == 0)
+            { Assert.Equal(LaneResult.Waiting, await f.Next()); f.Clock.Advance(TimeSpan.FromMinutes(1)); }
             Assert.Equal(LaneResult.HandedOff, await f.Next());
             Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(id, "target", sender).State);
         }
         Assert.Equal(ids.Select(id => id.ToString()), f.Sent.Select(h => h.Id));
+    }
+
+    [Fact]
+    public async Task A_full_target_window_keeps_agents_out_of_an_owner_batch_without_blocking_the_owner()
+    {
+        using var f = new Fake(dispatch: true, batch: true); f.Grant();
+        for (var i = 0; i < TargetTypingRate.MaxPerMinute; i++)
+        { Assert.True(f.Scheduler.TypingRate.Allows("target", spend: true)); }
+        var owner = Guid.NewGuid(); var agent = Guid.NewGuid();
+        f.Scheduler.Offer(owner, "target", Person, "owner", () => true); f.Urgent(agent);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(owner.ToString(), Assert.Single(f.Sent).Id);
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(agent, "target", new("agent")).State);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        f.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal([owner.ToString(), agent.ToString()], f.Sent.Select(h => h.Id));
     }
 
     [Fact]
@@ -160,6 +179,9 @@ public sealed class DeliveryLaneSchedulerTests
         Assert.Equal(1, f.Dispatches);
         Assert.Equal(["agent:a", "agent:b"], f.Sent.Select(h => h.From));
         Assert.Equal(["q1", "q2"], f.Sent.Select(h => h.Seq));
+        for (var i = 1; i < TargetTypingRate.MaxPerMinute; i++)
+        { Assert.True(f.Scheduler.TypingRate.Allows("target", spend: true)); }
+        Assert.False(f.Scheduler.TypingRate.Allows("target"));
         Assert.Equal(confirmed ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed, f.Scheduler.Query(first, "target", new("a")).State);
         Assert.Equal(confirmed ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed, f.Scheduler.Query(second, "target", new("b")).State);
         using var restarted = new Fake(f.Records, dispatch: true, batch: true);

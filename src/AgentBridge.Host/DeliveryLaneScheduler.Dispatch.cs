@@ -12,6 +12,7 @@ internal sealed partial class DeliveryLaneScheduler
     readonly Dictionary<(string, string), (DeliverySender Sender, Func<bool> Current, Func<bool> Revoked)> fences = [];
     readonly HashSet<string> dispatching = [];
     readonly HashSet<Guid> recoverable = [];
+    sealed class TargetRateHeldException : Exception;
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
     internal DeliveryQueueStore? QueueStore { private get; init; }
 
@@ -63,12 +64,8 @@ internal sealed partial class DeliveryLaneScheduler
             if (uncertain) { throw new InvalidOperationException("The delivery journal is uncertain; no offer can be saved."); }
             if (QueueStore is not null && durable is not null)
             {
-                try
-                {
-                    if (!QueueStore.Save(durable)) { return new(DeliveryOfferState.Refused, $"Target {target}: queued UUID is unavailable or bound to another offer."); }
-                    recoverable.Add(request);
-                }
-                catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
+                if (!QueueStore.Save(durable)) { return new(DeliveryOfferState.Refused, $"Target {target}: queued UUID is unavailable or bound to another offer."); }
+                recoverable.Add(request);
             }
             fences[(target, id)] = (sender, current, Revoked);
             Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted);
@@ -176,6 +173,7 @@ internal sealed partial class DeliveryLaneScheduler
                 var box = screen(session);
                 return !uncertain && !cancellation.IsCancellationRequested && batch.All(member => ItemCurrent(session, member)) &&
                     (handedOff.Count > 0 || PrefixCurrent(session, batch)) &&
+                    (handedOff.Count > 0 || !batch.Any(member => member.Sender == DeliveryClass.Agent) || TypingRate.Allows(session)) &&
                     QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit;
             }
         }
@@ -184,6 +182,8 @@ internal sealed partial class DeliveryLaneScheduler
             lock (sync)
             {
                 if (handedOff.Count > 0 || !Current()) { throw new InvalidOperationException($"Target {session}: handoff is no longer current."); }
+                if (batch.Any(member => member.Sender == DeliveryClass.Agent) && !TypingRate.Allows(session, spend: true))
+                { throw new TargetRateHeldException(); }
                 try
                 {
                     foreach (var member in batch)
@@ -217,6 +217,7 @@ internal sealed partial class DeliveryLaneScheduler
             foreach (var header in unconfirmed) { Unconfirmed(header); }
             return LaneResult.Unconfirmed;
         }
+        catch (TargetRateHeldException) when (handedOff.Count == 0) { return LaneResult.Waiting; }
         catch
         {
             if (handedOff.Count > 0)

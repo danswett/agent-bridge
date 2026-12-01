@@ -41,29 +41,25 @@ public interface IScopedFleetRoster : IFleetRoster
     Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct);
 }
 
-// Reads the registry over the host's relay connection, which is the host's own account: the relay
+// Reads locally published views of the host's relay connection, which is the host's own account: the relay
 // never sends another account's machines. Once this host holds a pinned, verified device roster,
 // only that roster's serving hosts are read (#2643); with no pin, rows pass unverified as before.
-public sealed class RelayFleetRoster : IScopedFleetRoster
+public sealed partial class RelayFleetRoster : IScopedFleetRoster
 {
     public static readonly TimeSpan CacheAge = TimeSpan.FromHours(24);
-    RelayClient? relay;
+    ILocalFleetRegistry? relay;
     readonly Func<RosterVerifier?>? signedRoster;
+    readonly Func<string?>? currentAccount;
     readonly TimeProvider clock;
     readonly object accountGate;
     long connectionEpoch;
     readonly Dictionary<string, (FleetMachine Machine, long Seen)> cache = new(StringComparer.Ordinal);
-    // 1 s: no reader needs fresher, liveness is judged on the registry's own lastSeen and the target re-resolves.
-    public static readonly TimeSpan ReadFreshness = TimeSpan.FromSeconds(1);
-    SharedRead<IReadOnlyList<System.Text.Json.JsonElement>> registryRead;
-    // The host's two roster readers share one read (Program.cs), so one relay get serves both.
-    internal void ShareReadWith(RelayFleetRoster other) => registryRead = other.registryRead;
 
-    public RelayFleetRoster(Func<RosterVerifier?>? verifiedRoster = null, TimeProvider? time = null, object? accountGate = null)
+    public RelayFleetRoster(Func<RosterVerifier?>? verifiedRoster = null, TimeProvider? time = null, object? accountGate = null, Func<string?>? currentAccount = null)
     {
         signedRoster = verifiedRoster;
+        this.currentAccount = currentAccount;
         clock = time ?? TimeProvider.System;
-        registryRead = new(clock, ReadFreshness);
         this.accountGate = accountGate ?? new();
     }
 
@@ -74,7 +70,7 @@ public sealed class RelayFleetRoster : IScopedFleetRoster
     // snapshot); a new epoch needs a later `at`. Once an order is cached, a record whose own order is
     // missing or malformed is refused too, so the relay cannot erase it. A refused record leaves the
     // last accepted rows stale.
-    public IReadOnlyList<FleetMachine> Read(IEnumerable<JsonElement> frames)
+    public IReadOnlyList<FleetMachine> Read(IEnumerable<JsonElement> frames, bool enforceFreshness = false)
     {
         lock (cache)
         {
@@ -85,6 +81,8 @@ public sealed class RelayFleetRoster : IScopedFleetRoster
             for (var i = 0; i < machines.Count; i++)
             {
                 var m = machines[i];
+                if (enforceFreshness && m.HasRegistryRecord && (m.Order is not { } order || (order.At - clock.GetUtcNow()).Duration() > FleetRegistryReader.LiveWindow))
+                { machines[i] = m = m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false }; }
                 FleetMachine? held = cache.TryGetValue(m.Id, out var c) ? c.Machine : null;
                 if (m.Online && m.HasRegistryRecord && (held?.Order is not { } a || m.Order is { } b && (a.Epoch == b.Epoch ? b.Seq >= a.Seq : b.At > a.At)))
                 {
@@ -111,7 +109,21 @@ public sealed class RelayFleetRoster : IScopedFleetRoster
     // A new connection may be another account's, so nothing cached carries over.
     public void Attach(RelayClient? connection)
     {
-        lock (accountGate) { lock (cache) { cache.Clear(); registryRead.Reset(); connectionEpoch++; Volatile.Write(ref relay, connection); } }
+        connection?.StartRegistryStream();
+        AttachRegistry(connection is null ? null : new RelayLocalFleetRegistry(connection));
+    }
+
+    internal void AttachRegistry(ILocalFleetRegistry? connection)
+    {
+        lock (accountGate)
+        lock (cache)
+        {
+            if (relay is { } previous) { previous.RegistryChanged -= Refresh; previous.PresenceChanged -= PresenceUpdated; }
+            cache.Clear(); removed.Clear(); previousRegistry = null; Volatile.Write(ref published, null); connectionEpoch++;
+            Volatile.Write(ref relay, connection);
+            if (connection is not null) { connection.RegistryChanged += Refresh; connection.PresenceChanged += PresenceUpdated; }
+        }
+        Refresh();
     }
 
     public async Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => (await ReadScopedAsync(ct)).Machines;
@@ -128,22 +140,13 @@ public sealed class RelayFleetRoster : IScopedFleetRoster
         {
             var current = Volatile.Read(ref relay);
             var epoch = connectionEpoch;
-            return current is null ? null : new(current.AccountId, current.Presence.ToArray(),
-                ct => ReadConnectionAsync(current, ct), () => epoch == Volatile.Read(ref connectionEpoch) && ReferenceEquals(current, Volatile.Read(ref relay)));
+            var view = Volatile.Read(ref published);
+            return current is null ? null : new(current.AccountId, view?.Presence.Presence ?? [],
+                ct => ReadViewAsync(current, view, ct), () => epoch == Volatile.Read(ref connectionEpoch) && ReferenceEquals(current, Volatile.Read(ref relay)));
         }
     }
 
-    async Task<FleetRosterSnapshot> ReadConnectionAsync(RelayClient current, CancellationToken ct)
-    {
-        if (string.IsNullOrWhiteSpace(current.AccountId)) { throw new InvalidOperationException("refused: the fleet connection has no authenticated account scope"); }
-        // One read for every local caller (#1396): fleet.list, fleet.find and the Lite checks share this connection.
-        var frames = await registryRead.GetAsync(current, () => current.RegistryGetAsync(includeKnown: true), ct, RegistryReads.FreshRequested);
-        lock (cache)
-        {
-            if (!ReferenceEquals(current, Volatile.Read(ref relay))) { throw new InvalidOperationException("refused: the fleet connection changed during lookup"); }
-            return new(current.AccountId, Read(frames));
-        }
-    }
+    Task<FleetRosterSnapshot> ReadConnectionAsync(ILocalFleetRegistry current, CancellationToken ct) => ReadViewAsync(current, Volatile.Read(ref published), ct);
 
     // Known-only machines have no sessions; registry liveness and supplied metadata take precedence.
     // A machine outside `members` is skipped before its record is read.
@@ -278,7 +281,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         // Only include, fresh and page are read; a principal or account in the body is ignored. Names are what a
         // person typed, so they come only when asked for (design §5.8).
         var withNames = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("include", out var inc) && inc.ValueKind == JsonValueKind.String && inc.GetString() == "content";
-        // `fresh: true` (the send-time name fence): a read that starts after this request, never the shared one.
+        // A fresh name fence needs the latest fully published local stream, never a network get.
         using var fresh = RegistryReads.Scope(IsFresh(data));
         AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
         return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("page", out var page)
@@ -316,7 +319,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         { throw new InvalidOperationException($"fleet.find registry-get: {e.Message}", e); }
         var fleetScope = snapshot.FleetScope;
         if (string.IsNullOrWhiteSpace(fleetScope)) { throw new InvalidOperationException("refused: fleet.find has no authenticated account scope"); }
-        var result = snapshot.CompleteRead(() => Complete(caller, Find(snapshot, sessionId, machine)));
+        var found = Find(snapshot, sessionId, machine);
+        var result = snapshot.CompleteRead(() => Complete(caller, found));
         return result is FindRefusal refused ? throw new InvalidOperationException(refused.Reason) : result;
     }
 
@@ -384,7 +388,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     async Task<object> ListAsync(bool withNames, AgentCredential caller, CancellationToken ct)
     {
         var snapshot = await ReadAsync(ct);
-        return snapshot.CompleteRead(() => Complete(caller, List(snapshot.Machines, withNames, (time ?? TimeProvider.System).GetUtcNow())));
+        var result = List(snapshot.Machines, withNames, (time ?? TimeProvider.System).GetUtcNow());
+        return snapshot.CompleteRead(() => Complete(caller, result));
     }
 
     static object List(IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now)

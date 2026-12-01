@@ -47,7 +47,21 @@ and never replay, while never-reserved items remain recoverable.
 One recorded batch prompt confirms its individual members; an uncertain result
 never retries the batch or invents per-item delivery. Inline frames use spaces, not
 terminal control characters: attribution requires a verified exact-length predecessor
-and each member's own session-bound journal MAC.
+and each member's own session-bound journal MAC. An agent-containing batch spends
+one target handoff slot; a full window never blocks an owner/system-only prefix.
+
+**Queue-before-rate (Nov 30, 2026 PT, Chief-approved policy):** a lane-eligible
+Copilot offer enters the host queue even after six other offers.
+The aggregate six-per-target/minute window limits agent **handoffs**, not
+acceptance, and is shared with the legacy path across flag changes. The existing
+pump retries pending work when capacity returns; no sender resend is needed.
+The per-target depth ceiling is removed above; per-sender6/minute,60/hour limits remain. Questions,
+authorization, journal and final-effect fences still refuse or prevent keys.
+Target-host `lite refused:` rows contain bounded target/request identifiers and
+a closed cause, never message text. `State`, `Question`, `Journal`, `ReplayFull`,
+`TargetCap` (legacy admission) and `Rate` distinguish previously flattened busy
+causes. A receiver `Delivery` row is the callback boundary; LiteDeliver logs its
+specific guard separately. Memory-only `pending` is not durable `queued` acceptance.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."
