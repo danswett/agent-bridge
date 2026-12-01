@@ -33,6 +33,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
     {
         try { journal.Write(session, header, body, state, reason: reason); }
         catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
+        RetirePayload(session, header, body);
     }
 
     public bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender) =>

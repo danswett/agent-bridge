@@ -28,6 +28,102 @@ public sealed class DeliveryQueueStoreTests : IDisposable
     }
 
     [Fact]
+    public void Terminal_retirement_requires_the_exact_body_sender_target_and_flushed_final_evidence_after_restart()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var item = Item(); var store = new DeliveryQueueStore(folder); store.Save(item);
+        List<byte[]> lines = [];
+        using (var journal = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            var header = new DeliveryHeader(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0);
+            journal.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
+            header = journal.ReserveHandoff(item.Target, header, item.Body, 'q');
+            journal.Write(item.Target, header, item.Body, DeliveryState.Delivered);
+        }
+        var records = lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!).ToArray();
+        using var reopened = new DeliveryJournal(new byte[32], _ => { }, _ => { }, records);
+        store.Retire(reopened, "other", item.Request, item.Sender.From, item.Body, Assert.Fail);
+        store.Retire(reopened, item.Target, item.Request, "agent:other", item.Body, Assert.Fail);
+        store.Retire(reopened, item.Target, item.Request, item.Sender.From, "changed", Assert.Fail);
+        Assert.Equal(item, Assert.Single(store.ReadAll(Assert.Fail)));
+        store.Retire(reopened, item.Target, item.Request, item.Sender.From, item.Body, Assert.Fail);
+        Assert.Empty(store.ReadAll(Assert.Fail));
+        Assert.False(reopened.RecoverPending(item.Target, item.Request, item.Body, out _));
+    }
+
+    [Theory]
+    [InlineData(DeliveryState.Enqueued, false)]
+    [InlineData(DeliveryState.Handoff, false)]
+    [InlineData(DeliveryState.Unconfirmed, false)]
+    [InlineData(DeliveryState.Dropped, true)]
+    [InlineData(DeliveryState.Delivered, true)]
+    [InlineData(DeliveryState.Acked, true)]
+    public void Retirement_removes_only_proven_terminal_payloads(DeliveryState state, bool retired)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var item = Item(); var store = new DeliveryQueueStore(folder); store.Save(item);
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, Assert.Fail);
+        var header = new DeliveryHeader(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0);
+        journal.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
+        if (state is not (DeliveryState.Enqueued or DeliveryState.Dropped))
+        { header = journal.ReserveHandoff(item.Target, header, item.Body, 'q'); }
+        if (state == DeliveryState.Acked) { journal.Write(item.Target, header, item.Body, DeliveryState.Delivered); }
+        if (state is not (DeliveryState.Enqueued or DeliveryState.Handoff)) { journal.Write(item.Target, header, item.Body, state); }
+        store.Retire(journal, item.Target, item.Request, item.Sender.From, item.Body, Assert.Fail);
+        Assert.Equal(retired ? 0 : 1, store.ReadAll(Assert.Fail).Length);
+    }
+
+    [Fact]
+    public void Startup_retires_a_proven_drop_left_after_a_crash_without_requesting_new_delivery_authority()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var item = Item(); var store = new DeliveryQueueStore(folder); store.Save(item); List<byte[]> lines = [];
+        using (var journal = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            var header = new DeliveryHeader(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0);
+            journal.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
+            journal.Write(item.Target, header, item.Body, DeliveryState.Dropped, reason: "revoked authority");
+        }
+        var records = lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!).ToArray();
+        using var reopened = new DeliveryJournal(new byte[32], _ => { }, _ => { }, records);
+        var scheduler = new DeliveryLaneScheduler(reopened, new(TimeProvider.System), _ => (false, true),
+            (_, _, _) => throw new InvalidOperationException("No terminal payload may be submitted."),
+            _ => Assert.Fail("No new delivery notice expected."), TimeProvider.System)
+        { QueueStore = store, PayloadLog = Assert.Fail };
+        scheduler.Restore(store.ReadAll(Assert.Fail),
+            _ => throw new InvalidOperationException("No terminal payload may request delivery authority."));
+        Assert.Empty(store.ReadAll(Assert.Fail)); Assert.Empty(scheduler.PendingTargets());
+    }
+
+    [Fact]
+    public void A_failed_final_flush_keeps_the_payload_and_a_failed_delete_logs_without_rewriting_delivery()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var item = Item(); var store = new DeliveryQueueStore(folder); store.Save(item);
+        var fail = false; List<string> logs = [];
+        using var journal = new DeliveryJournal(new byte[32], _ => { if (fail) { throw new IOException("full"); } }, logs.Add);
+        var header = new DeliveryHeader(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0);
+        journal.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
+        header = journal.ReserveHandoff(item.Target, header, item.Body, 'q');
+        fail = true;
+        Assert.Equal(DeliveryState.Unconfirmed, journal.Write(item.Target, header, item.Body, DeliveryState.Delivered));
+        store.Retire(journal, item.Target, item.Request, item.Sender.From, item.Body, logs.Add);
+        Assert.Equal(item, Assert.Single(store.ReadAll(Assert.Fail)));
+        using var certain = new DeliveryJournal(new byte[32], _ => { }, Assert.Fail);
+        header = header with { Seq = null };
+        certain.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
+        header = certain.ReserveHandoff(item.Target, header, item.Body, 'q');
+        certain.Write(item.Target, header, item.Body, DeliveryState.Delivered);
+        using (var held = File.Open(Path.Combine(folder, "delivery-queue", item.Request.ToString("N") + ".bin"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        { store.Retire(certain, item.Target, item.Request, item.Sender.From, item.Body, logs.Add); }
+        Assert.Contains(logs, line => line.Contains("cleanup failed", StringComparison.Ordinal));
+        Assert.Equal(DeliveryState.Delivered, certain.State(item.Target, header.Id));
+        Assert.Equal(item, Assert.Single(store.ReadAll(Assert.Fail)));
+        store.Retire(certain, item.Target, item.Request, item.Sender.From, item.Body, Assert.Fail);
+        Assert.Empty(store.ReadAll(Assert.Fail));
+    }
+
+    [Fact]
     public void A_damaged_payload_never_becomes_a_deliverable_record()
     {
         if (!OperatingSystem.IsWindows()) { return; }

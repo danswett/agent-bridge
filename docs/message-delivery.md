@@ -34,6 +34,14 @@ An unreadable payload is logged and its UUID held unconfirmed, without blocking 
 While disabled, discovery-triggered recovery probes read settings at most every 30 seconds; ingress still reads afresh.
 Recovery supplies no receiver capability: recovered agent urgent must pass the existing lapse/demotion path.
 Per-sender retention/coalescing remain dependent work; this core group stays draft until they are complete.
+After a flushed delivered/acked or proven-drop record, the host retires the exact
+protected payload. Recovery also reclaims matching terminal leftovers from a crash
+between the final journal append and deletion. Cleanup verifies the terminal body
+MAC, sender and target; delivered/acked also require the original handoff MAC.
+Pending, unconfirmed, orphaned, mismatched and uncertain/quarantined evidence is
+not deleted. A deletion failure is logged and retained for retry at recovery,
+without changing delivery outcome. Metadata/no-replay history remains; this is
+not pending-message shedding or a claim that disk/retention is bounded.
 
 At a safe point, production dispatch takes a FIFO prefix of the selected urgent or
 queueable lane, preserving owner/system/agent urgent precedence, into one submission.
