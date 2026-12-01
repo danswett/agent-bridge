@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Threading.Channels;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Reaping;
+using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -19,6 +21,36 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     {
         if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); }
         return Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task Host_adapter_never_infers_a_role_from_a_builder_title()
+    {
+        await using var source = new Source();
+        await using var service = SessionReaperHost.Create(folder, "fixture-vm", source, log.Add);
+        var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Null(result.Problem);
+        Assert.Null(Assert.Single(result.Kept).Role);
+        Assert.False(Assert.Single(result.Kept).Eligible);
+        Assert.Empty(result.Ended);
+    }
+
+    sealed class Source : ISessionSource
+    {
+        public long Revision => 0;
+        public event EventHandler<SessionChange>? Changed { add { } remove { } }
+        public IReadOnlyList<Session> Snapshot() => [new()
+        {
+            Id = SessionReaperPolicyTests.Builder().Id, Title = "SG Builder", Agent = AgentKind.Copilot,
+            Status = SessionStatus.Idle, StatusSince = DateTimeOffset.UtcNow.AddHours(-2),
+            UpdatedAt = DateTimeOffset.UtcNow, Activity = new(),
+        }];
+        public SessionList List(string? cursor = null) => throw new NotSupportedException();
+        public Session? Get(string id) => throw new NotSupportedException();
+        public SessionSubscription Subscribe() => throw new NotSupportedException();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     [Fact]
@@ -181,6 +213,58 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.Single(recovered.Kept);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Blocking_config_or_snapshot_cannot_hold_shutdown(bool blockConfig)
+    {
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource<Thread>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Block()
+        {
+            entered.TrySetResult(Thread.CurrentThread);
+            try { release.Wait(); }
+            finally { exited.TrySetResult(); }
+        }
+        await using var service = Service(
+            _ => { if (!blockConfig) { Block(); } return Task.FromResult(Evidence); },
+            () => { if (blockConfig) { Block(); } return Settings; });
+        var receipts = Channel.CreateUnbounded<SessionReaperReceipt>();
+        service.Completed += receipt => receipts.Writer.TryWrite(receipt);
+        service.Start();
+        try
+        {
+            var reader = await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(reader.IsThreadPoolThread);
+            Assert.True(reader.IsBackground);
+            await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            var failed = await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.NotNull(failed.Problem);
+            Assert.Empty(failed.Ended);
+            Assert.Empty(failed.Kept);
+        }
+        finally
+        {
+            release.Set();
+            await exited.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Fact]
+    public async Task Non_io_receipt_failure_is_logged_and_does_not_break_later_ticks_or_shutdown()
+    {
+        var failures = Channel.CreateUnbounded<string>();
+        await using var service = new SessionReaperService(folder + "\0", "fixture-vm",
+            _ => Task.FromResult(Evidence), () => Settings,
+            line => { if (line.Contains("cycle unavailable")) { failures.Writer.TryWrite(line); } }, clock);
+        service.Start();
+        await failures.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await failures.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
     [Fact]
     public async Task Receipt_io_failure_is_not_reported_as_a_successful_cycle()
     {
@@ -192,5 +276,79 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         await Assert.ThrowsAnyAsync<IOException>(() => service.CycleAsync());
         Assert.False(completed);
         Assert.Contains(log, line => line.Contains("receipt unavailable", StringComparison.Ordinal));
+    }
+
+    string SeedReceipt(DateTimeOffset at, long bytes = 2)
+    {
+        var directory = Path.Combine(folder, "reaper", "receipts");
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".json");
+        using (var file = File.Create(path)) { file.SetLength(bytes); }
+        File.SetLastWriteTimeUtc(path, at.UtcDateTime);
+        return path;
+    }
+
+    [Theory]
+    [InlineData("age", "id")]
+    [InlineData("count", "filename")]
+    [InlineData("bytes", "absolute")]
+    [InlineData("age", "relative")]
+    public async Task Receipt_retention_bounds_history_without_deleting_approval_or_unrelated_files(string bound, string reference)
+    {
+        var now = clock.GetUtcNow();
+        var pinned = SeedReceipt(now.AddDays(-10));
+        var removable = SeedReceipt(bound == "age" ? now.AddDays(-8) : now.AddMinutes(-1),
+            bound == "bytes" ? 16 * 1024 * 1024 : 2);
+        if (bound == "count") { for (var i = 0; i < 254; i++) { SeedReceipt(now); } }
+        var unrelated = Path.Combine(Path.GetDirectoryName(pinned)!, "notes.json");
+        File.WriteAllText(unrelated, "keep");
+        var approval = reference switch
+        {
+            "id" => Path.GetFileNameWithoutExtension(pinned),
+            "filename" => Path.GetFileName(pinned),
+            "relative" => Path.Combine("reaper", "receipts", Path.GetFileName(pinned)),
+            _ => pinned,
+        };
+        await using var service = Service(config: () => Settings with { ApprovedReceipt = approval });
+        var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Null(result.Problem);
+        Assert.True(File.Exists(pinned));
+        Assert.Equal(2, new FileInfo(pinned).Length);
+        Assert.False(File.Exists(removable));
+        Assert.Equal("keep", File.ReadAllText(unrelated));
+        var receipts = Directory.GetFiles(Path.GetDirectoryName(pinned)!, "*.json")
+            .Where(file => file != unrelated).ToArray();
+        Assert.Contains(receipts, file => Path.GetFileNameWithoutExtension(file) == result.Id);
+        Assert.True(receipts.Length <= 256);
+        Assert.True(receipts.Sum(file => new FileInfo(file).Length) <= 16 * 1024 * 1024);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Full_receipt_budget_refuses_growth_when_approval_is_pinned_or_unknown(bool unknown)
+    {
+        var pinned = SeedReceipt(clock.GetUtcNow().AddDays(-10), 16 * 1024 * 1024);
+        await using var service = Service(config: () => unknown ? throw new IOException("fixture")
+            : Settings with { ApprovedReceipt = pinned });
+        var completed = false;
+        service.Completed += _ => completed = true;
+        await Assert.ThrowsAnyAsync<IOException>(() => service.CycleAsync());
+        Assert.False(completed);
+        Assert.Equal(pinned, Assert.Single(Directory.GetFiles(Path.GetDirectoryName(pinned)!)));
+        Assert.Equal(16 * 1024 * 1024, new FileInfo(pinned).Length);
+        Assert.Contains(log, line => line.Contains("receipt unavailable", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Unavailable_discovery_preserves_unknown_approval_and_can_receipt_within_budget()
+    {
+        var pinned = SeedReceipt(clock.GetUtcNow().AddDays(-10));
+        await using var service = Service(_ => throw new IOException("fixture"),
+            () => Settings with { ApprovedReceipt = pinned });
+        var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.NotNull(result.Problem);
+        Assert.True(File.Exists(pinned));
+        Assert.Equal(2, Directory.GetFiles(Path.GetDirectoryName(pinned)!, "*.json").Length);
     }
 }

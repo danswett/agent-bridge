@@ -17,6 +17,23 @@ Until the app has a settings screen, it is edited with the host's own commands, 
 machine (below), or by hand. The app will edit the same file; this page is the schema both
 follow.
 
+## Remote-change journal foundation (not enabled)
+
+`HostConfigJournal` is a dormant laneDelivery-only storage seam, not a remote
+config endpoint or authorization service. In the profile's `host-config-changes`
+folder it keeps private, device-MACed `journal.bin` and `head.bin` files, with
+atomic flushed writes, bounded history, request/payload/person binding, explicit
+prepared/applied/failed/unconfirmed phases and protected before-state for undo.
+An unresolved intent, unverifiable file, partial write or mismatched journal/head
+refuses further changes; evidence is never silently truncated to make room.
+The pair detects corruption, missing sides and rollback of either side alone;
+it cannot detect restoration or deletion of the entire matching pair. An
+independent host-audit witness must therefore detect missing or rolled-back
+journal history before enabling any writes. Receiver integration also requires
+authenticated person commands, durable replay checks and actual-config
+revision/undo conflict checks. No receiver uses this seam yet, and no existing
+config-write or agent-session guard changes.
+
 ## Finding a live session
 
 `agent-bridge-host sessions find --session-id <ID> [--machine <device-ID>] [--json]`
@@ -77,14 +94,26 @@ Builders require clean, unstashed, non-operation git state and HEAD contained in
 the fresh same-name origin branch; no tracking upstream is required. Reviewers
 need explicit CLEAN, or NOT CLEAN at least 60 minutes old, and 60 idle minutes.
 The host runs one dry-run cycle when serving, then every 15 minutes; shutdown
-cancels it. It ships with the host, without a separate task or machine-specific
+cancels it. This prototype cadence does not meet the
+[session supervisor](https://github.com/danswett/agent-bridge/issues/4887)'s
+within-minutes target. The 30-minute builder/60-minute reviewer idle thresholds
+and one-local-reviewer reserve are unchanged.
+It ships with the host, without a separate task or machine-specific
 deployment. Config and snapshot acquisition share a two-minute deadline on a
 background worker. A stalled read prevents another read until it finishes;
 late results are discarded, and shutdown never awaits that reader.
 Each completed cycle atomically writes `<profile>/reaper/receipts/<run-id>.json`
 with schema 1, run ID, machine, UTC time, mode, `ended`, and `kept` with reasons.
 Unavailable evidence writes a sanitized `problem`, not an empty success.
-Receipt I/O failures are logged and do not report a successful cycle.
+Filesystem receipt failures are logged, do not report a successful cycle, and
+do not fault later timer ticks or host shutdown.
+GUID-named receipts are retained for seven days, capped at 256 files and 16 MiB,
+including the next receipt. Oldest unpinned receipts go first; unrelated files
+and links are not pruned. `approvedReceipt` pins its receipt by run ID, filename
+or path, even beyond the age limit. If evidence acquisition cannot establish
+the approval setting, nothing is pruned. A full budget (including pinned bytes)
+refuses new receipts with a logged failure rather than deleting approval
+evidence or growing without limit; later timer ticks still run.
 Receipts live in that host's private profile; no central scheduler or durable
 fleet ownership is introduced. If the host leaves, its cycles stop.
 This slice has no stop adapter: even `live: true` remains dry-run, and `ended`

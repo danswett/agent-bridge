@@ -3204,6 +3204,116 @@
         }
       ]
     },
+    "AgentFailure": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "captured-empty-response",
+          "json": {
+            "cause": "emptyResponse",
+            "disposition": "transient"
+          }
+        },
+        {
+          "name": "authentication-is-critical",
+          "json": {
+            "cause": "auth",
+            "disposition": "critical"
+          }
+        },
+        {
+          "name": "unknown-cause-cannot-claim-transient",
+          "json": {
+            "cause": "future",
+            "disposition": "transient"
+          },
+          "reads": {
+            "cause": "unknown",
+            "disposition": "critical"
+          }
+        }
+      ],
+      "refused": []
+    },
+    "AutoRecovery": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "scheduled",
+          "json": {
+            "state": "scheduled",
+            "attempt": 1,
+            "nextAt": "2026-10-28T04:25:43.182Z",
+            "lastAt": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "stopped",
+          "json": {
+            "state": "stopped",
+            "attempt": 3,
+            "stopCause": "exhausted"
+          }
+        },
+        {
+          "name": "unknown-state-and-stop-cause",
+          "json": {
+            "state": "future",
+            "attempt": 1,
+            "stopCause": "future"
+          },
+          "reads": {
+            "state": "stopped",
+            "attempt": 1,
+            "stopCause": "unknown"
+          }
+        },
+        {
+          "name": "missing-state",
+          "json": {
+            "attempt": 1,
+            "nextAt": "2026-10-28T04:25:43.182Z",
+            "lastAt": "2026-10-28T04:22:43.182Z"
+          },
+          "reads": {
+            "state": "stopped",
+            "attempt": 1,
+            "nextAt": "2026-10-28T04:25:43.182Z",
+            "lastAt": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "missing-attempt",
+          "json": {
+            "state": "scheduled",
+            "nextAt": "2026-10-28T04:25:43.182Z",
+            "lastAt": "2026-10-28T04:22:43.182Z"
+          },
+          "reads": {
+            "state": "scheduled",
+            "attempt": 0,
+            "nextAt": "2026-10-28T04:25:43.182Z",
+            "lastAt": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "wrong-type-attempt",
+          "json": {
+            "state": "scheduled",
+            "attempt": "many",
+            "nextAt": "2026-10-28T04:25:43.182Z",
+            "lastAt": "2026-10-28T04:22:43.182Z"
+          },
+          "reads": {
+            "state": "scheduled",
+            "attempt": 0,
+            "nextAt": "2026-10-28T04:25:43.182Z",
+            "lastAt": "2026-10-28T04:22:43.182Z"
+          }
+        }
+      ],
+      "refused": []
+    },
     "Attention": {
       "direction": "host",
       "valid": [
