@@ -5,7 +5,7 @@ namespace AgentBridge.Host.Core.Watch;
 public sealed record StaleSessionObservation(Session Session, SessionProcess? Process);
 public sealed record StaleSessionNotice(string Request, string Session, string Lead, string State)
 {
-    public string Text => $"Session {Session} remains {State} after one native probe; a successor is needed. It has not been ended.";
+    public string Text => $"Session {Session} remains {State} after one native probe attempt; a successor is needed. It has not been ended.";
 }
 public sealed record SupervisorSessionState(string Session, string State, DateTimeOffset EnteredAt,
     long SecondsInState, bool Marked, string NextAction, string? ProbeOutcome, string? NoticeOutcome);
@@ -43,7 +43,7 @@ public sealed class StaleSessionPolicy
         {
             return episodes.Select(p => new SupervisorSessionState(p.Key, p.Value.State, p.Value.EnteredAt,
                 Math.Max(0, (long)Age(p.Value).TotalSeconds), p.Value.Marked,
-                p.Value.Marked ? p.Value.NoticeOutcome is null or "pending" ? "lead-notice"
+                p.Value.Marked ? p.Value.NoticeOutcome is null ? "lead-notice"
                     : p.Value.NoticeOutcome is "delivered" or "queued" ? "none" : "blocked"
                     : Bad(p.Value.State) ? "probe" : "none",
                 p.Value.ProbeOutcome, p.Value.NoticeOutcome)).ToArray();
@@ -114,6 +114,7 @@ public sealed class StaleSessionPolicy
                 lock (gate) { e.NoticeOutcome = "pending"; }
                 using var noticeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10), time);
                 using var noticeLimit = CancellationTokenSource.CreateLinkedTokenSource(ct, noticeTimeout.Token);
+                var answered = false;
                 try
                 {
                     var send = Task.Run(() => notifySession(new(e.Request, latest.Session.Id, lead, e.State), noticeLimit.Token), noticeLimit.Token);
@@ -125,6 +126,7 @@ public sealed class StaleSessionPolicy
                         e.NoticeOutcome = result is "delivered" or "queued" or "pending" or "refused" or "unavailable"
                         ? result : "unconfirmed";
                     }
+                    answered = true;
                 }
                 catch (OperationCanceledException)
                 {
@@ -133,6 +135,7 @@ public sealed class StaleSessionPolicy
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException or InvalidOperationException)
                 { lock (gate) { e.NoticeOutcome = "unconfirmed"; } }
+                finally { if (!answered) { lock (gate) { e.NoticeOutcome = "unconfirmed"; } } }
             }
         }
         finally { cycle.Release(); }

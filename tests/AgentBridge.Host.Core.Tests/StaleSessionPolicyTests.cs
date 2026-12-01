@@ -199,4 +199,21 @@ public sealed class StaleSessionPolicyTests
         Assert.Equal(1, probes);
         Assert.Equal(180, Assert.Single(policy.Roster()).SecondsInState);
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Pending_notices_and_unexpected_send_failures_never_advertise_a_fresh_send(bool fail)
+    {
+        var policy = new StaleSessionPolicy(TimeSpan.FromSeconds(1), clock);
+        async Task Pass() => await policy.CycleAsync([new(Session(), Process)], false, () => false,
+            _ => new(Session(), Process), _ => "lead", (_, _) => Task.CompletedTask,
+            (_, _) => fail ? throw new NotSupportedException() : Task.FromResult("pending"));
+        await Pass();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        if (fail) { await Assert.ThrowsAsync<NotSupportedException>(Pass); }
+        else { await Pass(); }
+        Assert.Equal("blocked", Assert.Single(policy.Roster()).NextAction);
+        await Pass();
+    }
 }
