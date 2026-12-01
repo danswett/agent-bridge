@@ -51,7 +51,8 @@ namespace AgentBridge.Host;
 // CurrentAgentMessaging: no restart needed.
 //
 // agents (#1295): the agents policy (AgentPolicy, docs/host-config.md). Absent means agents are off;
-// a section that cannot be read denies everything and is said; a bad key takes its narrowest value.
+// a section that cannot be read turns that policy off and is said (agent.send and Home Assistant launches do not read it and
+// carry on); a bad key takes its default.
 //
 // sessions.restoreOnStart: whether sessions a reboot or a crash took are kept offered to resume,
 // and later (#780) resumed, idle, when the host starts again (docs/host-launch.md). On when absent.
@@ -116,7 +117,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public static AgentMessagingSettings CurrentAgentMessaging(string folder) => Load(folder).Settings.AgentMessaging;
 
     // What agents may do on this machine (#1295, design/agent-principals.md 5.1): off unless
-    // turned on here, and off for everything whenever the section or the file cannot be read.
+    // turned on here, and off whenever the section or the file cannot be read, for what reads it: a broken section stops
+    // neither agent.send nor Home Assistant launches.
     // Changed only at the machine; agent launch policy reads it afresh before each check.
     public AgentPolicy Agents { get; init; } = AgentPolicy.Off;
 
@@ -149,6 +151,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool RestoreOnStart { get; init; } = true;
     // permissions.phoneSignIn: off unless set true.
     public bool PhoneSignIn { get; init; }
+    // replies.clearAndSend (#804): ReplyClear.Confirm or .Off. Off unless it is exactly confirm.
+    public string ClearAndSend { get; init; } = AgentBridge.Protocol.ReplyClear.Off;
     // permissions.escapedApproval: EscapedApproval.Confirm or .Machine.
     public string EscapedApproval { get; init; } = AgentBridge.Protocol.EscapedApproval.Confirm;
 
@@ -309,6 +313,11 @@ public sealed record HostSettings(bool RemoteApproval)
                         _ => throw new JsonException("fleet.share is not true or false"),
                     } };
                 }
+            }
+            if (root.TryGetProperty("replies", out var replies) && replies.ValueKind == JsonValueKind.Object && replies.TryGetProperty("clearAndSend", out var clear))
+            {
+                // Read in the direction that does least: anything but the exact word confirm is off.
+                settings = settings with { ClearAndSend = clear.ValueKind == JsonValueKind.String && clear.GetString() == AgentBridge.Protocol.ReplyClear.Confirm ? AgentBridge.Protocol.ReplyClear.Confirm : AgentBridge.Protocol.ReplyClear.Off };
             }
             if (!root.TryGetProperty("permissions", out var permissions)) { return (settings, null); }
             if (permissions.ValueKind != JsonValueKind.Object) { throw new JsonException("permissions is not an object"); }

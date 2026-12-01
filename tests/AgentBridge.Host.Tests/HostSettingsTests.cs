@@ -1,3 +1,4 @@
+using AgentBridge.HomeAssistant;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Protocol;
@@ -39,6 +40,18 @@ public sealed class HostSettingsTests : IDisposable
         Assert.True(With("{ \"permissions\": { \"remoteApproval\": true } }").Settings.RemoteApproval);
         Assert.Equal((new HostSettings(false), (string?)null), With("{ // mine\n \"permissions\": { \"remoteApproval\": false, } }"));
     }
+
+    // Clear and send (#804): nothing clears a box from another device unless replies.clearAndSend is exactly "confirm".
+    [Theory]
+    [InlineData("{}", "off")]
+    [InlineData("{ \"replies\": {} }", "off")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": \"confirm\" } }", "confirm")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": \"off\" } }", "off")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": \"always\" } }", "off")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": true } }", "off")]
+    [InlineData("{ \"replies\": \"confirm\" }", "off")]
+    public void Clear_and_send_is_off_unless_the_policy_is_exactly_confirm(string json, string expected) =>
+        Assert.Equal(expected, With(json).Settings.ClearAndSend);
 
     [Fact]
     public void Escaped_approvals_are_confirmed_from_the_folder_trust_devices_until_a_list_of_their_own_replaces_them()
@@ -204,6 +217,23 @@ public sealed class HostSettingsTests : IDisposable
     }
 
     [Theory]
+    [InlineData("{}", "same-person", false)]
+    [InlineData("""{"agentMessaging":{"scope":"same-person"}}""", "same-person", false)]
+    [InlineData("""{"agentMessaging":{"scope":"off"}}""", "off", false)]
+    [InlineData("""{"agentMessaging":{"remote":"off"}}""", "off", false)]
+    [InlineData("""{"agentMessaging":{"remote":"off","scope":"same-person"}}""", "off", false)]
+    [InlineData("""{"agentMessaging":{"scope":"everyone"}}""", "off", true)]
+    [InlineData("""{"agentMessaging":false}""", "off", true)]
+    public void The_view_reports_the_effective_agent_messaging_scope_and_an_unknown_value_reads_off(string text, string scope, bool invalid)
+    {
+        var (settings, _) = With(text);
+        var view = System.Text.Json.JsonSerializer.SerializeToElement(HostControl.Settings(settings, null), ProtocolJson.Options);
+
+        Assert.Equal(scope, view.GetProperty("agentMessagingScope").GetString());
+        Assert.Equal(invalid, settings.AgentMessagingProblems.Count > 0);
+    }
+
+    [Theory]
     [InlineData("{}", false)]
     [InlineData("{\"permissions\":{\"trustedPeers\":false}}", false)]
     [InlineData("{\"permissions\":{\"trustedPeers\":true}}", true)]
@@ -360,13 +390,14 @@ public sealed class HostSettingsTests : IDisposable
         Assert.False(settings.HomeAssistant.Enabled);
         Assert.Contains(settings.HomeAssistantProblems, p => p.Contains("baseUrl", StringComparison.Ordinal));
 
-        // Set at the machine, checked as serve would read it: on without an address is not written.
+        // The generic setter cannot bypass the audited connection control.
         File.Delete(Path.Combine(folder, HostSettings.FileName));
-        Assert.Equal(1, Run("config", "set", "homeAssistant.enabled", "true"));
-        Assert.Contains("Not written", Said);
+        Assert.Equal(2, Run("config", "set", "homeAssistant.enabled", "true"));
+        Assert.Contains("ha on", Said);
         Assert.Equal(0, Run("config", "set", "homeAssistant.baseUrl", "http://ha.test:8123"));
-        Assert.Equal(0, Run("config", "set", "homeAssistant.enabled", "true"));
         Assert.Equal(0, Run("config", "set", "homeAssistant.disposable", "true"));
+        HaTokenStore.Save(folder, "fixture-ha-token");
+        Assert.Equal(0, HaCommands.Run(["ha", "on"], folder, () => null, new StringWriter(), new StringWriter(), true, () => null));
         var ha = HostSettings.Load(folder).Settings.HomeAssistant;
         Assert.True(ha is { Enabled: true, Disposable: true });
         Assert.Equal(new Uri("http://ha.test:8123"), ha.BaseUrl);

@@ -512,7 +512,8 @@ public class CiPlanTests
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
         var jobs = (YamlDotNet.RepresentationModel.YamlMappingNode)((YamlDotNet.RepresentationModel.YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
         var steps = (YamlDotNet.RepresentationModel.YamlSequenceNode)((YamlDotNet.RepresentationModel.YamlMappingNode)jobs[job])["steps"];
-        var prep = (YamlDotNet.RepresentationModel.YamlMappingNode)steps.Children[1];
+        // app holds the per-job state step (a reused ab-ci machine, CachePolicy) between checkout and the foreground step (#4104).
+        var prep = (YamlDotNet.RepresentationModel.YamlMappingNode)steps.Children[job == "app" ? 2 : 1];
         Assert.Equal("./.github/actions/arm64-foreground", prep["uses"].ToString());
         Assert.Equal("matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'", prep["if"].ToString());
         Assert.False(prep.Children.ContainsKey("continue-on-error"));
@@ -561,8 +562,8 @@ public class CiPlanTests
         var jobs = (YamlDotNet.RepresentationModel.YamlMappingNode)workflow["jobs"];
         var gate = (YamlDotNet.RepresentationModel.YamlMappingNode)jobs["quality-gate"];
         var needs = (YamlDotNet.RepresentationModel.YamlSequenceNode)gate["needs"];
-        Assert.Equal(new[] { "plan", "product", "ha-integration", "spikes", "spikes-linux", "app",
-            "app-installer", "light", "pwa-ui", "pwa-e2e" }.Order(), needs.Children.Select(n => n.ToString()).Order());
+        Assert.Equal(new[] { "plan", "product", "ha-integration", "app",
+            "app-installer", "light" }.Order(), needs.Children.Select(n => n.ToString()).Order());
         var installer = (YamlDotNet.RepresentationModel.YamlMappingNode)jobs["app-installer"];
         var installerNeeds = Assert.IsType<YamlDotNet.RepresentationModel.YamlSequenceNode>(installer["needs"]);
         Assert.Equal(new[] { "plan", "app" },

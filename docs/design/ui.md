@@ -820,7 +820,9 @@ their view models (`pwa/js/session-order.js`, `App.Core`), not in the markup.
   most every 5 seconds, and not while you are pointing at the list, a row or Needs you has
   focus, a finger is down or scrolling, or you are typing in a reply or answer. The last
   hold ending applies the pending batch once 5 seconds have passed. A new session or new
-  question goes to the top of its group at once; no other held move is released. In the PWA
+  question goes to the top of its group at once; no other held move is released, except that in
+  the Windows app a pin, unpin or group change (create, rename, delete, move to or from) shows
+  the whole waiting order at once, even while held. In the PWA
   these moves glide with `reorder`, neighbours with `shift`; reduced motion is instant,
   focus stays on the same element and scroll stays anchored. Approval targets still wait
   500 ms from rest and pass the synchronous target check (§5.3, #491/#559).
@@ -1809,10 +1811,21 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   even before navigation first moves.
   An unrelated final scroll event cannot end that custody before the requested target is reached.
   A held scrollbar owns the view from its press until release or cancellation, before its
-  first movement as well as during the drag; history arriving meanwhile cannot restore the pin.
+  first movement as well as during the drag; history arriving meanwhile cannot restore the pin,
+  and the layout's top-block correction cannot move the view under it (#1756): a thumb drag's
+  steps are final view changes, and rows realised taller than estimated otherwise bounced the bar back up.
+  A layout drawn while the person held the thumb or a pan is not undone on release, which may
+  raise no view change: the top-block anchor starts again from where they left it (#4243, trackpad release).
   Losing capture or rewatching history cancels that pointer's scrollbar custody and pressed hold even if its release happens outside the window.
+  A wheel notch owns the view from its input, before its first view change arrives, so no correction
+  cancels it in flight; a wheel event that raises no view change lets go after 250 ms (#4243). A wheel
+  turned toward the edge the view is already at (down at the end) leaves the pin and the view alone, so a
+  reply streaming in is still followed (#4313).
+  The person's own scroll landing on the very end (wheel, arrow, key) re-engages the pin (#4243).
   End-following also waits while a finger is down or the pointer is over or pressed in the
-  conversation, then follows the latest measured end when the last hold ends, if still pinned.
+  conversation, then follows the latest measured end when the last hold ends, if still pinned;
+  under the pointer it still undoes a layout move back from the end while pinned, which would
+  otherwise land the view a viewport short and loop as the wheel spins (#4243).
   A held end-pinned view stops the older-prepend timer until the last hold ends, so no prepend lacks its end correction.
   Opening another session still places its latest reply despite an inherited hold; subsequent
   scrolling or navigation cancels that queued placement. Unloading or replacing the session
@@ -1860,10 +1873,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     - empty: "No messages yet", centred;
     - the first page loading: "Loading conversation…", centred, with the reply box usable;
     - an earlier page failed: "Couldn't load earlier messages" and Try again, at the top, with
-      what is shown kept;
+      what is shown kept and the reader's place unmoved;
     - a host that sends no history: "Earlier messages aren't available from this machine",
       above the oldest message shown;
-    - the start reached: "Start of session · Mon, Nov 9, 8:31 AM", in local time as above;
+    - the start reached: "Start of session · Mon, Nov 9, 8:31 AM", in local time as above, shown
+      once the oldest held turn is drawn and without moving the reader's place;
     - a turn the host couldn't read: "A turn here couldn't be read", in its place, the turns
       around it kept;
     - a turn cut short (over the host's cap): its text as sent, ending "Cut short · see the
@@ -2026,13 +2040,22 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   window and announcements (the owner's #600 decision, below). As §6.4's "While an answer
   goes" says, the ring is on Send answer, and the chosen value stays selected and read-only.
   No client draws a ring on an option.
-- **Phone: one line at rest (#935, the owner, 2026-11-05).** Below 760 the box starts at one
-  line, 52 tall, with Attach before the text and Send after it, as the native composers do. It
-  grows a line at a time to six lines of text, then scrolls inside.
+- **Phone: three lines when expanded (the owner, 2026-11-23 about 23:30 PT, relayed by the
+  Chief; was one line at rest, #935, 2026-11-05).** The owner: "It's supposed to collapse when
+  scrolling to make more space, but the expanded version isn't tall enough. I think it should be
+  [three] lined to fill the space." Below 760 the expanded box is three lines of text, 100 tall
+  (the text 92), with Attach before the text and Send after it, both at its foot, as the native
+  composers do. The stylesheet holds the three lines from the first paint, so no frame is
+  shorter and nothing changes height after layout to move the conversation: the box's height is
+  never a scroll, so a wheel or a trackpad moves the conversation exactly as far as it says
+  (#4243). It grows a line at a time from the fourth to six lines of text (164), then scrolls
+  inside. Only a phone with less room than three lines (a short screen with the keyboard up)
+  lowers it, to what is there. The collapse is unchanged: reading away from the end still folds
+  the area to its 48 bar, and that is the intended look, not a missing control.
 - **While a question waits** (§5.3), one line above the box in `needs` text: "Answer its
   question first. Go to the question". The link is a scroll the app makes to the question
   (§6.2: it leaves the header as it was) and puts focus on its first choice. With the notice,
-  the reply area is 99 at rest on a phone.
+  the reply area is 147 at rest on a phone.
 - **While its machine is offline** (§6.1, #950 rule 8), the box says why in text2, in place of
   its usual actions: "*machine* is offline · you can answer once it's back". Focus on a control it
   replaces moves to the line (§6.1, rule 8). During a return's hold, its controls are held as
@@ -2977,6 +3000,7 @@ up / Repair and Remove connection. You can't tell whether anything is needed. No
 |---|---|---|---|
 | Ready | `done` in `ready` | "Ready · last hook 3:01 PM" (or "· test session passed 3:01 PM") | None |
 | Not tested yet | `idle`, Neutral | "Set up · not tested yet" | **Run test session** (#716). Until it ships: no button, and a hint. "Start a session in it to confirm" |
+| Not tested yet, on a migrated profile | `idle`, Neutral | "Set up · not tested yet" | As Not tested yet. No Set up (migration re-pointed this agent's hooks, so there is nothing to set up) and no Remove (this profile has no owned record for the host to undo) |
 | Not set up | `needs` | "Not set up" | **Set up** |
 | Needs repair | `failed`, Danger | "Setup didn't finish" | **Repair hooks** |
 | Managed elsewhere | None; neutral secondary text, no status colour | "Read-only · *why*" ("another bridge profile owns its hooks", "this machine's bridge is older" or "set in this bridge's settings") | None |
@@ -3689,10 +3713,15 @@ question, as choosing its row does.
 **Session groups on each platform (#767).** The rules are §6.1's on every client; only the
 controls are each platform's. Where marked *to verify*, the pattern is still to be checked
 against that platform's own guidelines before it is built.
-- **Windows:** the header is an item of the sessions `ListView`, drawn as a disclosure button
-  with the ExpandCollapse automation pattern, so arrows, selection and drag stay the list's own,
-  rather than an `Expander` per group or `ListView`'s grouped `CollectionViewSource`, whose
-  headers don't collapse on their own. *To verify* against Fluent's list and tree guidance.
+- **Windows:** the header is a disclosure button with the ExpandCollapse automation pattern, so
+  arrows, selection and drag stay the list's own, rather than an `Expander` per group or
+  `ListView`'s grouped `CollectionViewSource`, whose headers don't collapse on their own. Built
+  (#1618 G5a): it sits over the group's first listed row (the next row when the group has none
+  listed, the list's end when none follows); a collapsed group lists its rows that need you and the
+  session open. Collapse is this device's, outside the group registers. Not built yet: the unread
+  dot, hiding a group with no match under a machine tab, a header's menu, ← and →, headers in the
+  arrow order, moving a group, creating or filling a group from the app, UIA Expand and Collapse
+  folding the list (a press does), and a UIA self-test stage. *To verify* against Fluent's list and tree guidance.
 - **PWA:** the header is a `<button aria-expanded aria-controls>` in the list's arrow order,
   and its rows sit in an element with `role="group"` named for the group. A phone's Move to
   group is a sheet.
@@ -3736,6 +3765,8 @@ line does (the Windows card's failed/refused answer receipt is an exception, #22
 - **A folder-trust question the machine stops listing** is one neutral line, "*Machine* no longer
   lists this question.", for 5 s, and then goes. What the person's own answer did (started,
   declined, not confirmed) keeps its words.
+- **A launch left waiting at a question** (#4742) stays on Launch while listed: "*Agent* is waiting at a
+  question: answer at the machine *Machine*", folder, "It was asking at *time*" (local), no controls.
 
 Windows follows the same rule in its own words for the same lines (#1195); the PWA is checked by
 `test/answer.spec.mjs`, `reply.spec.mjs`, `stop.spec.mjs` and `launch.spec.mjs`.

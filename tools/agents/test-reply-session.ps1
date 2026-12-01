@@ -1,10 +1,18 @@
 #Requires -Version 7
 # Offline checks of tools/agents/reply-session.ps1 against a throwaway fake Home Assistant on localhost (#1634):
 # it prints 'sent' (exit 0) only when the host said 'delivered' for its own request id, exits 3 when the host refused
-# or said nothing, and three rapid sends to one node all arrive once, in order. Nothing here reaches a real Home Assistant.
+# or said nothing, three rapid sends to one node all arrive once, in order, and only a session id or node id is a target
+# (#4745). Nothing here reaches a real Home Assistant.
 $ErrorActionPreference = 'Stop'
-$script = Join-Path $PSScriptRoot 'reply-session.ps1'
+# The script prefers the User-scope token to this process's, so a run on a developer's machine would send their real token
+# to the fake. The tests run a copy with that one read removed, and run nothing if it cannot be removed.
+$source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'reply-session.ps1') -Raw
+$copy = $source -replace "\[Environment\]::GetEnvironmentVariable\([^)]*'User'\)", '$null'
+if ($copy -ceq $source -or $copy -match 'GetEnvironmentVariable') { throw 'the User-scope token read could not be removed; nothing was run' }
+$script = Join-Path ([IO.Path]::GetTempPath()) "reply-session-under-test-$([Guid]::NewGuid().ToString('N')).ps1"
+Set-Content -LiteralPath $script -Value $copy
 $node = 'agent_bridge_0123456789abcdef'
+$other = 'agent_bridge_fedcba9876543210'
 $failures = 0
 
 function Assert([bool]$Ok, [string]$Name) {
@@ -15,23 +23,29 @@ $port = Get-Random -Minimum 20000 -Maximum 40000
 # Status is the session's status sensor: a delivered reply starts a turn, so it moves to 'working' (#150).
 # Moves = $false keeps it still, as a session whose box never took the reply.
 $fake = [hashtable]::Synchronized(@{ Mode = 'deliver'; Slot = $null; Ack = $null; Delivered = [System.Collections.ArrayList]::new(); Stop = $false
-    Status = 'idle'; StatusChanged = '2026-11-10T08:00:00+00:00'; Moves = $true; FlipTo = $null; Rids = [System.Collections.ArrayList]::new() })
+    Status = 'idle'; StatusChanged = '2026-11-10T08:00:00+00:00'; Moves = $true; FlipTo = $null; Rids = [System.Collections.ArrayList]::new()
+    # What the state list answers (the session roster), every request made, and every node Send was pressed on.
+    Roster = '[]'; RosterCode = 200; Calls = [System.Collections.ArrayList]::new(); Pressed = [System.Collections.ArrayList]::new() })
 $listener = [System.Net.HttpListener]::new()
 $listener.Prefixes.Add("http://127.0.0.1:$port/")
 $listener.Start()
 
-$server = Start-ThreadJob -ArgumentList $listener, $fake, $node -ScriptBlock {
-    param($listener, $fake, $node)
+$server = Start-ThreadJob -ArgumentList $listener, $fake -ScriptBlock {
+    param($listener, $fake)
     while ($listener.IsListening) {
         try { $ctx = $listener.GetContext() } catch { break }
         $path = $ctx.Request.Url.AbsolutePath -replace '^/api/', ''
         $body = [IO.StreamReader]::new($ctx.Request.InputStream).ReadToEnd()
+        [void]$fake.Calls.Add($path)
         $out = @{}
-        if ($path -eq 'services/script/agent_bridge_reply_payload') {
+        $raw = $null
+        if ($path -eq 'states') { $raw = $fake.Roster; $ctx.Response.StatusCode = $fake.RosterCode }
+        elseif ($path -eq 'services/script/agent_bridge_reply_payload') {
             $fake.Slot = ($body | ConvertFrom-Json).payload | ConvertFrom-Json
         }
         elseif ($path -eq 'services/button/press') {
             # The host takes whatever is in the single slot when Send is pressed.
+            [void]$fake.Pressed.Add((($body | ConvertFrom-Json).entity_id -replace '^button\.|_submit$', ''))
             $slot = $fake.Slot
             # A status change that is not a turn, such as background agents finishing, made as Send is pressed.
             if ($fake.FlipTo) { $fake.Status = $fake.FlipTo; $fake.StatusChanged = [DateTime]::UtcNow.ToString('o') }
@@ -58,18 +72,20 @@ $server = Start-ThreadJob -ArgumentList $listener, $fake, $node -ScriptBlock {
                 $fake.Ack = @{ rid = $slot.rid; outcome = 'refused'; at = [DateTime]::UtcNow.Ticks; error = "something is already typed in Copilot's input box at the machine (364 characters, not shown here); send or clear it there first" }
             }
         }
-        elseif ($path -eq "states/sensor.${node}_reply_payload") {
+        # Every node answers, a lookalike's too, so a send that picks the wrong session would go through here.
+        elseif ($path -like 'states/sensor.*_reply_payload') {
             $out = @{ state = 'x'; attributes = @{ at = $fake.Slot.at } }
         }
-        elseif ($path -eq "states/sensor.${node}_activity") {
+        elseif ($path -like 'states/sensor.*_activity') {
             $attrs = @{}
             if ($fake.Ack) { $attrs.reply_ack = $fake.Ack; if ($fake.Ack.error) { $attrs.error = $fake.Ack.error } }
             $out = @{ state = 'Done'; attributes = $attrs }
         }
-        elseif ($path -eq "states/sensor.${node}_status") {
+        elseif ($path -like 'states/sensor.*_status') {
             $out = @{ state = $fake.Status; last_changed = $fake.StatusChanged; attributes = @{} }
         }
-        $bytes = [Text.Encoding]::UTF8.GetBytes(($out | ConvertTo-Json -Depth 5 -Compress))
+        if ($null -eq $raw) { $raw = $out | ConvertTo-Json -Depth 5 -Compress }
+        $bytes = [Text.Encoding]::UTF8.GetBytes([string]$raw)
         $ctx.Response.ContentType = 'application/json'
         $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
         $ctx.Response.Close()
@@ -79,8 +95,8 @@ $server = Start-ThreadJob -ArgumentList $listener, $fake, $node -ScriptBlock {
 $env:AGENT_HA_URL = "http://127.0.0.1:$port/api"
 $env:AGENT_HA_AGENT_TOKEN = 'test-token-not-real'
 
-function Send([string]$Text, [string]$Rid) {
-    $a = @('-NoProfile', '-File', $script, '-Session', $node, '-Text', $Text, '-Rid', $Rid, '-AckSeconds', '3', '-SeenPolls', '4', '-Attempts', '1', '-StatusSeconds', '3')
+function Send([string]$Text, [string]$Rid, [string]$Target = $node) {
+    $a = @('-NoProfile', '-File', $script, '-Session', $Target, '-Text', $Text, '-Rid', $Rid, '-AckSeconds', '3', '-SeenPolls', '4', '-Attempts', '1', '-StatusSeconds', '3')
     $out = & pwsh @a 2>&1 | Out-String
     [pscustomobject]@{ Exit = $LASTEXITCODE; Out = $out }
 }
@@ -159,8 +175,53 @@ try {
     $procs | Wait-Process -Timeout 60
     Assert (@($procs | Where-Object { $_.ExitCode -ne 0 }).Count -eq 0) 'three rapid sends all exit 0'
     Assert (($fake.Delivered -join ',') -eq 'm1,m2,m3') 'three rapid sends arrive once each, in order'
+
+    # Only an exact session id or node id is a target (#4745). A name is not an identity, so nothing is looked up from
+    # one: whatever the roster would answer, nothing is asked and nothing is sent.
+    function Row([string]$Name, [string]$Of = $other) { @{ entity_id = "sensor.${Of}_status"; state = 'idle'; attributes = @{ friendly_name = "$Name Status" } } }
+    function Rows([object[]]$Items) { ConvertTo-Json -InputObject @($Items) -Depth 5 -Compress }
+    # The halves differ, and the second is the other node, so a node cut from the wrong end of the id shows.
+    $guid = '01234567-89ab-cdef-fedc-ba9876543210'
+    $one = Rows (Row 'Copilot: SG Team Lead')
+    $refused = @(
+        @{ Case = 'a title one other session carries'; Target = 'SG Team Lead'; Roster = $one }
+        @{ Case = 'a short form of a title'; Target = 'Team Lead'; Roster = $one }
+        @{ Case = 'a folder name'; Target = 'some-repo'; Roster = Rows (Row 'Claude: some-repo') }
+        @{ Case = 'a name two sessions carry'; Target = 'SG Team Lead'; Roster = Rows (Row 'Copilot: SG Team Lead'), (Row 'Codex: SG Team Lead' $node) }
+        @{ Case = 'a name with an empty roster'; Target = 'SG Team Lead'; Roster = '[]' }
+        @{ Case = 'a name with a null roster'; Target = 'SG Team Lead'; Roster = 'null' }
+        @{ Case = 'a name with an absent roster answer'; Target = 'SG Team Lead'; Roster = '' }
+        @{ Case = 'a name with an unreadable roster'; Target = 'SG Team Lead'; Roster = 'not json'; Code = 500 }
+        @{ Case = 'a bare 8 hex prefix'; Target = '01234567' }
+        @{ Case = 'a bare 16 hex prefix'; Target = '0123456789abcdef' }
+        @{ Case = 'a session id without its dashes'; Target = $guid -replace '-', '' }
+        @{ Case = 'a cut-off session id'; Target = '01234567-89ab-cdef' }
+        @{ Case = 'text before a session id'; Target = "x$guid" }
+        @{ Case = 'text after a session id'; Target = "${guid}0" }
+        @{ Case = 'a line break after a session id'; Target = "$guid`n" }
+        @{ Case = 'a name holding a node id'; Target = "SG $node" }
+        @{ Case = 'text after a node id'; Target = "${node}0" }
+        @{ Case = 'a line break after a node id'; Target = "$node`n" }
+        @{ Case = 'a node id in capitals'; Target = $node.ToUpper() }
+    )
+    $fake.Status = 'idle'
+    foreach ($c in $refused) {
+        $fake.Roster = if ($c.ContainsKey('Roster')) { $c.Roster } else { $one }
+        $fake.RosterCode = if ($c.Code) { $c.Code } else { 200 }
+        $fake.Ack = $null; $fake.Calls.Clear(); $fake.Pressed.Clear()
+        $r = Send 'for one session only' "r-$([Guid]::NewGuid().ToString('N'))" $c.Target
+        Assert ($r.Exit -eq 1 -and $r.Out -match 'Not sent' -and $r.Out -match 'Names are not looked up' -and $r.Out -notmatch '(?m)^sent to' -and $fake.Calls.Count -eq 0) "$($c.Case) is not sent, and says why (exit $($r.Exit), $($fake.Calls.Count) requests, pressed '$($fake.Pressed -join ',')')"
+    }
+    # A full session id reaches its own node and no other, in either letter case, whatever the roster calls anyone.
+    $fake.Roster = Rows (Row "Copilot: $guid"); $fake.RosterCode = 200
+    foreach ($id in $guid, $guid.ToUpper()) {
+        $fake.Ack = $null; $fake.Status = 'idle'; $fake.Pressed.Clear()
+        $r = Send 'by id' "r-$([Guid]::NewGuid().ToString('N'))" $id
+        Assert ($r.Exit -eq 0 -and $r.Out -cmatch "(?m)^sent to $node" -and ($fake.Pressed -join ',') -ceq $node) "the full session id $id reaches only its own node"
+    }
 }
 finally {
+    Remove-Item -LiteralPath $script -ErrorAction SilentlyContinue
     $listener.Stop(); $listener.Close()
     Stop-Job $server -ErrorAction SilentlyContinue; Remove-Job $server -Force -ErrorAction SilentlyContinue
     Remove-Item Env:\AGENT_HA_URL, Env:\AGENT_HA_AGENT_TOKEN -ErrorAction SilentlyContinue
