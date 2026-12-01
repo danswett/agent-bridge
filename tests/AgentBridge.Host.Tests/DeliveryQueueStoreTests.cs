@@ -77,4 +77,25 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         using var reopened = new DeliveryJournal(new byte[32], _ => { }, _ => { }, records);
         Assert.False(reopened.RecoverPending(item.Target, item.Request, item.Body, out _));
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Replayed_enqueue_or_demotion_cannot_resurrect_a_dropped_payload(bool demoted)
+    {
+        var item = Item(); var lines = new List<byte[]>();
+        var header = new DeliveryHeader(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0);
+        using (var journal = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        {
+            journal.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
+            journal.Write(item.Target, header, item.Body, DeliveryState.Demoted, reason: "priority lapsed");
+            journal.Write(item.Target, header, item.Body, DeliveryState.Dropped, reason: "revoked authority");
+        }
+        var records = lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!).ToArray();
+        using var reopened = new DeliveryJournal(new byte[32], _ => { }, _ => { },
+            [records[0], records[2], records[demoted ? 1 : 0]]);
+        Assert.False(reopened.RecoverPending(item.Target, item.Request, item.Body, out var recovered));
+        Assert.Null(recovered);
+        Assert.Equal(DeliveryState.Dropped, reopened.State(item.Target, header.Id));
+    }
 }
