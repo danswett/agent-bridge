@@ -246,10 +246,12 @@ update path with #819 (fleet convergence) and #801 (remote host management).
 * the "Restart to update now?" dialog at the machine: nobody is there, and the phone's
   confirmation stands in for it.
 
-It waits for nothing the person confirmed. If, when it is ready to go, the machine is busier
-than the person confirmed, it keeps the download and waits for the next quiet moment (Install
-between turns' five-second settled gap, with no backstop), or for a fresh confirmation (Product,
-settled decision 3).
+**Owner correction, 2026-11-30:** "update anyway should always push it through".
+Show what will be interrupted before the press; once confirmed, turns, questions, approvals
+and unknown discovery never hold the update, even if the snapshot changes. The owner's rationale:
+"questions and approvals rehydrate when the app comes back, and updates are fairly fast
+(although they should be faster)". This supersedes settled decision 3's busy-state holds for
+confirmed presses. A quiet machine still needs no confirmation.
 
 It skips nothing else. In particular it never skips **#805's quiet lease**
 ([host-lifecycle.md](../host-lifecycle.md)): the host still leaves only through
@@ -257,8 +259,8 @@ It skips nothing else. In particular it never skips **#805's quiet lease**
 a reply or a stop is being typed or delivered, and no answer is ever typed twice. That lease
 looks at deliveries and typing only; it never looks at running turns or waiting questions, and
 neither Update now nor #819 adds an idle test or a second fence to it. Running turns and
-waiting questions are what the person is **told** and **confirms**, and what the host compares
-with that confirmation when it acts ([Going](#going-the-lease-and-the-departure)); they are
+waiting questions are what the person is **told** before confirming; the confirmation covers
+all later session churn ([Going](#going-the-lease-and-the-departure)). They are
 never a lease condition. There is no force flag. `ForcedRecovery` and `WatchdogRecovery` are #805's slice 2 (a
 durable input journal and a recovered queue), are refused `JournalUncertain` today, and are
 never a person's skip; the `departure-stuck` watchdog restarts a host only after a graceful
@@ -273,9 +275,9 @@ when the lease cannot be had, never forced, never carried out later" (owner, Q-O
 [v1-sessions.md](v1-sessions.md#managing-a-machine)). The owner's 2026-11-07 decision above
 supersedes the "never carried out later" part for an update a person asks to go **now**: the
 download comes first and may take minutes, the lease is tried for a bounded minute
-([Going](#going-the-lease-and-the-departure)), and a machine that became busier meanwhile
-installs at its next quiet moment (decision 3), but only within the press's life of **15
-minutes from `issuedAt`**, after which the press is dropped (security review). "Never forced"
+([Going](#going-the-lease-and-the-departure)), but only within the press's life of **15
+minutes from `issuedAt`**, after which the press is dropped (security review). A confirmed
+press never waits for a quiet session snapshot. "Never forced"
 still holds: no lease, no departure. `manage.restart` keeps Q-O7 exactly.
 
 ### The press
@@ -369,7 +371,7 @@ Update now interrupts what Install would wait for.
 | Update now's **own allowance** (1 committed restart per machine in 6 hours) **and** the **shared cap** (2 committed restarts in 6 hours, counted together with `manage.restart`; 6 an hour once #55's roster is enforced) both used | `restart-cap` at departure | At the press, an otherwise eligible signed Update becomes one ordinary Install (Update when idle), with `now` absent from the app's ask and no slot spent. The signed release, device, lifetime, busy/queue guards and replay checks still apply; a carried waiting press is replaced by the app's ordinary Install path, keeping its download. A slot lost later, at departure, still refuses `restart-cap`. The counters and settled Q7's own-first rule are unchanged |
 | The same press sent again | (none) | The same-press rule: one request is one press. The host's durable record of verified `request`s, kept 15 minutes from `issuedAt` plus `Skew` across its own restart ([The press](#the-press)), decides it; the app's record of its last 32 is a second line |
 | The release offered is no longer `args.release` | `release-changed` | The person confirmed one version |
-| More busy than the person accepted | (outcome `confirm`) | [The confirmation](#the-confirmation) |
+| Busy without a person's confirmation (`accept` absent) | (outcome `confirm`) | [The confirmation](#the-confirmation) |
 
 ### What the phone sees before the press
 
@@ -392,29 +394,22 @@ from the app's report:
   left-out sessions with an approval waiting, and **`moreOther`**, the other left-out busy
   sessions (questions and turns). In `accept`, a client sends back the counts, `unknown` if it
   was shown, the `sessions` it listed, `moreApprovals` and `moreOther`, so the
-  person's confirmation names the sessions it covers, not only how many (security review, Low).
+  person sees what will be interrupted. The snapshot describes the warning, not limits on
+  what Update anyway may go over.
 
-**Covered by the confirmation**, the one comparison the host makes at the press and again when
-it acts: a person's **Update anyway** covers running turns regardless of churn, including
-new sessions and higher working counts. Restarting the bridge does not end the agents.
-A session now waiting on a question or approval that is in `accept.sessions` must still have
-the same state there: a session accepted as `working` that gains a prompt is not covered.
-Unlisted waiting sessions are, by kind, no more than the confirmation left out: approvals
-no more than `accept.moreApprovals` (so a left-out question becoming an approval is not
-covered), all waiting sessions no more than `accept.moreApprovals` plus `accept.moreOther`,
-and no more than `accept.waiting` minus the listed `question` and `approval`.
-The total `waiting` count is no more than accepted, and the host is unsure only if
-`accept.unknown` was set. Running turns never consume these waiting allowances. An
+**Covered by the confirmation**, checked at the press and again when the host acts:
+a person's **Update anyway** (`accept` present) covers every running turn, waiting question,
+approval and unknown snapshot, including new sessions, changed states and increased counts.
+None of these holds a confirmed update. Restarting the bridge does not end the agents, and
+questions and approvals rehydrate when the app returns (owner, 2026-11-30). An
 `accept` whose numbers don't match its list is refused `bad-args`: either left-out number above
 0 with fewer than 32 `sessions`; `moreApprovals` above 0 unless all 32 listed are approvals
 (approvals come first); or the listed sessions plus `moreApprovals` plus `moreOther` not equal
 to `working` plus `waiting`. So a client can't skip the list on a machine with 32 or fewer
-busy, where both are absent and every waiting session must have been listed. Past 32 the
-confirmation covers left-out waiting sessions by number and kind only. A new unconfirmed
-question or approval, a changed listed prompt state, or a left-out prompt beyond those
-allowances gets the usual answer:
-`confirm` at the press, back to `waiting` when the host acts. A press with no `accept` is
-covered only while the machine is quiet and its sessions are known.
+busy, where both are absent and every busy session must be listed in the warning.
+These are payload-shape checks, not a comparison with later busyness. A press with no
+`accept` is covered only while the machine is quiet and its sessions are known; otherwise
+it gets `confirm` at the press or returns to `waiting` when the host acts.
 
 Ids and states only: never a session's title, prompt text, question text or answer. The devices
 that may read `update.*` already see those sessions, with their names, through `sessions.*`, so
@@ -439,18 +434,19 @@ waiting. A quiet machine updates on one press.
   `waiting` both 0 and not `unknown`, the press goes at once, with no `accept`. Otherwise,
   `unknown` included (Product: "if it cannot tell, treat the machine as busy"), it shows the
   confirmation (below), and the press carries `accept`: what the person saw.
-* **The host checks, twice.** At the press, from its snapshot then, as an early answer: the
+* **The host enforces consent.** At the press, from its snapshot then, as an early answer: the
   press is taken only if what is busy is [covered by the confirmation](#what-the-phone-sees-before-the-press).
   Otherwise the outcome is `confirm`, nothing is asked of the app, and `state.busy` says what is busy now;
   the client shows the confirmation again with the sessions busy now. The check that decides is the
-  same comparison made again **when the host acts**, with the lease held (Connection, decision
-  6; [Going](#going-the-lease-and-the-departure) step 3). Both are the host's, as
+  same check made before announcing and before committing **when the host acts**, with the
+  lease held (Connection, decision 6; [Going](#going-the-lease-and-the-departure) step 3). These are the host's, as
   `session.stop`'s is, so an old or careless client can't skip the person; they are a seatbelt,
   not the security boundary, which is the signature and the caps.
-* **After the press: never over a busy session the confirmation didn't cover** (Product, settled
-  decision 3; it is the bridge's view of the sessions, so a session it doesn't see isn't
-  counted, as above). When the download is done and checked, the app looks at the machine
-  again. It leaves at once if what is busy is covered. Otherwise it **keeps the download and
+* **After Update anyway, session state never holds the update** (owner correction,
+  2026-11-30, superseding Product's settled decision 3 for confirmed presses). The snapshot
+  may change during download: new turns, questions, approvals and unknown discovery are
+  all covered. Only a quiet-machine press **without** `accept` can then find unconfirmed
+  busyness. In that case the app **keeps the download and
   does not install**: the phase is `waiting` with `waitingCode` `turn-running`,
   `question-waiting` or `unknown`, and the release installs at the **next quiet moment** (no
   turn running, no question waiting, its sessions known, settled for five seconds: Install
@@ -573,14 +569,13 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    its own before any quiet check, not "the next quiet moment". It waits up to 11 minutes for a
    Codex usage check to end (settled Q5); waiting spends no restart slot (slots are spent only at
    the commit, step 3) and touches no lease. When the check ends, what is busy is compared again
-   with what the person confirmed, as below, before anything else. If the 11 minutes run out
+   with the press, as below; Update anyway covers every session state. If the 11 minutes run out
    first, the press ends `refused` with code `usage-check`; if its own 15-minute life runs out
    first (the 11 minutes plus a slow download can pass it), it ends `expired`, as below. A new
    press during the hold replaces this one like one waiting for a quiet moment (it keeps the
    download and the hold, whose 11 minutes don't start again, and has its own 15-minute life). It does not wait
-   for a quiet machine unless, when it is ready, what is busy isn't covered by the person's
-   confirmation: then it keeps the download and waits for the next quiet moment ([After the
-   press](#the-confirmation)), never going on sessions the confirmation didn't cover. Throughout,
+   for a quiet machine after Update anyway. Only a quiet-machine press without `accept`
+   can wait for newly busy sessions ([After the press](#the-confirmation)). Throughout,
    the press lives at most **15 minutes from `issuedAt`**; at that moment, wherever it is, it is
    dropped with `last` code `expired`, before any lease, cap slot or sign-in is touched.
 3. The app asks the host to leave: one app-only pipe op (`host.update.depart`,
@@ -882,17 +877,16 @@ owns what the host keeps on disk; slice 0 lands only with all of Trust's conditi
    forced, never carried out later (owner, Q-O7)" to "never forced; a restart is never carried
    out later (owner, Q-O7); an update a person asks for now (#1159, owner 2026-11-07) waits for
    its download, up to 11 minutes for a Codex usage check and up to a minute for the lease, lives at most 15 minutes from its signature,
-   and goes over no busy session its confirmation didn't cover: if the machine became busier
-   meanwhile it keeps the download and installs at the next quiet moment within that life
-   (Product and the security review, #1161)". Vectors in `update.json`
+   and, without confirmation, keeps the download if the machine became busier meanwhile
+   and installs at the next quiet moment within that life; Update anyway covers all
+   session churn (owner correction, 2026-11-30)". Vectors in `update.json`
    and `signed-command.json`. Tests, among others: "Update now on a quiet machine is accepted on
    one press"; "Update now with a turn running and no accept is answered confirm and asks the
-   app nothing"; "Update now goes over no busy session the confirmation didn't list"; "with 40
-   busy sessions, a confirmation of the 32 listed and 8 more is covered while nothing changes,
-   and not once a ninth unlisted session or a listed session's new question appears"; "with more
-   than 32 busy, an unlisted turn that gains an approval while a listed approval clears is not
-   covered"; "with 32 listed approvals and 1 left-out question, that question becoming an
-   approval is not covered"; "an accept with left-out numbers and a short list, or
+   app nothing"; "Update anyway covers new turns, questions, approvals and unknown discovery
+   at admission and both departure checks"; "with 40 busy sessions, confirmation still covers
+   more turns and a listed session's new question"; "with more than 32 busy, an unlisted turn
+   gaining an approval is covered"; "with 32 listed approvals and 1 left-out question, that
+   question becoming an approval is covered"; "an accept with left-out numbers and a short list, or
    `moreApprovals` beside a listed question or turn, is refused bad-args"; "Update
    now is refused on a read-only machine, reads included"; "Update now is refused with remote
    management off"; "Update now from this machine's own app is refused"; "an Update now signed
@@ -903,7 +897,7 @@ owns what the host keeps on disk; slice 0 lands only with all of Trust's conditi
    refused restart-cap"; "busy names a waiting approval as an approval and never carries any text"; "the departure is refused
    while an answer is being typed, and nothing is typed twice"; "an Update now press with no
    signed request is refused, never taken as an Install"; "a plain Install can't be replayed as an
-   Update now"; "a turn started after the press sends the Update now back to waiting, with its
+   Update now"; "a turn started after a press without accept sends Update now back to waiting, with its
    download, when the host acts"; "a request the host verified is refused as the same press
    after the host restarts"; "a press carrying request beside now is refused bad-args"; "an
    Update now past 15 minutes from its signature is dropped expired, spending no cap slot and
@@ -966,7 +960,9 @@ Order: 0 (Update now ships only once it has landed), 1, then 2, then 3 and 4 tog
    `Legacy` sends nothing, so the host logs the line); and "When the planned announcement lands,
    switch over and delete the old path in the same PR."
    Specified in [Announced as planned](#announced-as-planned-498).
-- **Q3. A machine that turns busy during the download** (Product, 2026-11-07, on #1161): "finish the
+- **Q3. A machine that turns busy during the download** (historical Product ruling,
+   2026-11-07, on #1161; superseded for confirmed presses by the owner's 2026-11-30
+   correction above): "finish the
    download but do NOT install. The phone shows 'Update ready - waiting for the current turn to
    finish'. It installs at the next quiet moment, or the person presses Update now again and sees
    the confirmation again. Never interrupt a running turn without a fresh confirmation, and never

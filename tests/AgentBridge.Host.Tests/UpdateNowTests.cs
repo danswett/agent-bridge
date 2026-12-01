@@ -12,8 +12,8 @@ using Xunit;
 
 // Update now (#1159 slice 1, docs/protocol/v1-update.md): a person's device signs an update.install
 // that skips the app's wait for a quiet machine. The press passes remote management's signed-command
-// gate (SignedPress), is recorded durably, and is answered confirm when the machine is busier than
-// the person confirmed; the host's half of the departure (UpdateService.DepartAsync) leaves through
+// gate (SignedPress), is recorded durably, and is answered confirm when busy without a person's
+// confirmation; the host's half of the departure (UpdateService.DepartAsync) leaves through
 // #805's lease as purpose Update and spends Update now's own restart slot before a shared one. The
 // app's half is slice 2, and the pipe op that calls DepartAsync is #870's: here the test calls it.
 [Trait("Category", "Network")]
@@ -422,7 +422,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public void With_40_busy_sessions_more_running_turns_are_covered_but_a_listed_sessions_new_question_is_not()
+    public void With_40_busy_sessions_confirmation_covers_more_turns_and_new_questions()
     {
         var busy = Many(40);
         var accept = UpdateBusyView.Of(busy, false).Shown();
@@ -432,21 +432,21 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Equal(UpdateBusyView.Cover.Covered, UpdateBusyView.Of(busy, false).CoveredBy(accept));
         Assert.Equal(UpdateBusyView.Cover.Covered, UpdateBusyView.Of([.. busy, S(Id(40), SessionStatus.Working)], false).CoveredBy(accept));
         var asked = busy.Select((s, i) => i == 0 ? S(s.Id, question: QuestionKind.Form) : s).ToList();
-        Assert.Equal(UpdateBusyView.Cover.Question, UpdateBusyView.Of(asked, false).CoveredBy(accept));
+        Assert.Equal(UpdateBusyView.Cover.Covered, UpdateBusyView.Of(asked, false).CoveredBy(accept));
     }
 
     [Theory]
     [InlineData(QuestionKind.Approval)]
     [InlineData(QuestionKind.Form)]
-    public async Task A_new_unlisted_prompt_still_needs_confirmation_even_when_a_confirmed_turn_finishes(QuestionKind kind)
+    public async Task A_confirmed_update_goes_ahead_when_a_new_unlisted_prompt_appears_before_the_press(QuestionKind kind)
     {
         sessions.Set(S(Id(1), SessionStatus.Working));
         var (phone, ch) = await OpenAsync();
         var shown = (await StateAsync(ch)).Busy!;
         sessions.Set(S(Id(2), question: kind));
 
-        Assert.Equal(UpdateAck.Confirm, (await PressAsync(ch, Press(phone, shown))).Outcome);
-        Assert.Empty(updates.Asks);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, Press(phone, shown))).Outcome);
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(Assert.Single(updates.Asks).Request)).Outcome);
     }
 
     [Theory]
@@ -454,7 +454,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     [InlineData(QuestionKind.Approval, true)]
     [InlineData(QuestionKind.Form, false)]
     [InlineData(QuestionKind.Form, true)]
-    public async Task A_new_unlisted_prompt_at_either_departure_check_still_waits_without_spending_a_slot(QuestionKind kind, bool late)
+    public async Task A_confirmed_update_goes_ahead_when_a_new_unlisted_prompt_appears_at_either_departure_check(QuestionKind kind, bool late)
     {
         sessions.Set(S(Id(1), SessionStatus.Working));
         var (phone, ch) = await OpenAsync();
@@ -463,47 +463,49 @@ public sealed class UpdateNowTests : IAsyncLifetime
         if (late) { composedOtherHosts = () => { sessions.Set(S(Id(2), question: kind)); return null; }; }
         else { sessions.Set(S(Id(2), question: kind)); }
 
-        Assert.Equal((UpdateDepartureOutcome.Waiting, UpdateWaitingCode.QuestionWaiting), Outcome(await updates.DepartAsync(RequestOf(press))));
-        AssertServing();
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press))).Outcome);
+        Compose();
         Assert.Equal(Shared, (await ManageStateAsync(ch)).Restarts.Left);
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task An_unknown_snapshot_after_confirmation_still_waits_unless_unknown_was_accepted(bool acceptedUnknown)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task A_confirmed_update_goes_ahead_when_discovery_becomes_unknown_before_or_after_the_press(bool beforePress, bool late)
     {
         sessions.Set(S(Id(1), SessionStatus.Working));
         var held = new DiscoveryHeld("the claude processes could not be listed", [AgentKind.Claude]);
-        if (acceptedUnknown) { sessions.Held = held; }
         var (phone, ch) = await OpenAsync();
         var press = Press(phone, (await StateAsync(ch)).Busy!);
+        if (beforePress) { sessions.Held = held; }
         Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
-        sessions.Held = held;
+        if (late) { composedOtherHosts = () => { sessions.Held = held; return null; }; }
+        else { sessions.Held = held; }
 
         var departure = await updates.DepartAsync(RequestOf(press));
 
-        Assert.Equal(acceptedUnknown ? UpdateDepartureOutcome.Committed : UpdateDepartureOutcome.Waiting, departure.Outcome);
-        Assert.Equal(acceptedUnknown ? null : UpdateWaitingCode.Unknown, departure.Code);
+        Assert.Equal(UpdateDepartureOutcome.Committed, departure.Outcome);
+        Assert.Null(departure.Code);
     }
 
     [Fact]
-    public void With_more_than_32_busy_an_unlisted_turn_that_gains_an_approval_while_a_listed_approval_clears_is_not_covered()
+    public void With_more_than_32_busy_confirmation_covers_an_unlisted_turn_gaining_an_approval()
     {
         IReadOnlyList<Session> busy = [S(Id(0), question: QuestionKind.Approval), .. Many(39, from: 1)];
         var accept = UpdateBusyView.Of(busy, false).Shown();
         Assert.Equal(((int?)0, (int?)8), (accept.MoreApprovals, accept.MoreOther));
         Assert.Equal(new UpdateBusySession(Id(0), UpdateBusyState.Approval), accept.Sessions![0]);
 
-        // The listed approval is answered, and a turn left out of the list stops at an approval: the
-        // left-out count still fits, but that approval was never confirmed.
+        // A listed approval clears while an unlisted turn gains one: the person already chose
+        // Update anyway, so changed prompts must not hold the update.
         var now = busy.Select(s => s.Id == Id(0) ? S(s.Id, SessionStatus.Idle) : s.Id == Id(39) ? S(s.Id, question: QuestionKind.Approval) : s).ToList();
 
-        Assert.Equal(UpdateBusyView.Cover.Question, UpdateBusyView.Of(now, false).CoveredBy(accept));
+        Assert.Equal(UpdateBusyView.Cover.Covered, UpdateBusyView.Of(now, false).CoveredBy(accept));
     }
 
     [Fact]
-    public void With_32_listed_approvals_and_1_left_out_question_that_question_becoming_an_approval_is_not_covered()
+    public void With_32_listed_approvals_confirmation_covers_a_left_out_question_becoming_an_approval()
     {
         IReadOnlyList<Session> busy = [.. Many(32, question: QuestionKind.Approval), S(Id(32), question: QuestionKind.Form)];
         var accept = UpdateBusyView.Of(busy, false).Shown();
@@ -512,7 +514,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         IReadOnlyList<Session> now = [.. Many(32, question: QuestionKind.Approval), S(Id(32), question: QuestionKind.Approval)];
 
-        Assert.Equal(UpdateBusyView.Cover.Question, UpdateBusyView.Of(now, false).CoveredBy(accept));
+        Assert.Equal(UpdateBusyView.Cover.Covered, UpdateBusyView.Of(now, false).CoveredBy(accept));
     }
 
     [Fact]
@@ -1024,7 +1026,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public void Coverage_counts_left_out_sessions_without_overflowing_however_large_the_counts()
+    public void Confirmation_covers_busyness_but_oversize_accept_counts_are_still_rejected()
     {
         var busy = Many(40);
         var shown = UpdateBusyView.Of(busy, false).Shown();
