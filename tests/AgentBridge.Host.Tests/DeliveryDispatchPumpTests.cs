@@ -212,7 +212,7 @@ public sealed class DeliveryDispatchPumpTests
         await f.Pump.WhenIdleAsync();
         Assert.Equal(["t"], f.Sent);
         Assert.Equal([first.ToString(), second.ToString()], DeliveryEnvelope.Parse("t", Assert.Single(f.SentText), f.Journal!.VerifyHandoff)
-            .Where(e => e.Header is not null).Select(e => e.Header!.Id));
+            .Where(e => e.Header is { From: not "system" }).Select(e => e.Header!.Id));
         var reads = f.Reads;
         f.Clock.Advance(TimeSpan.FromSeconds(20));
         await f.Pump.WhenIdleAsync();
@@ -235,7 +235,7 @@ public sealed class DeliveryDispatchPumpTests
         await f.Pump.WhenIdleAsync();
         Assert.Equal(["t"], f.Sent);
         Assert.Equal([first.ToString(), second.ToString()], DeliveryEnvelope.Parse("t", Assert.Single(f.SentText), f.Journal!.VerifyHandoff)
-            .Where(e => e.Header is not null).Select(e => e.Header!.Id));
+            .Where(e => e.Header is { From: not "system" }).Select(e => e.Header!.Id));
     }
 
     [Fact]

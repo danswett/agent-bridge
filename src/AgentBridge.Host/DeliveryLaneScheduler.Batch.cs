@@ -6,6 +6,7 @@ namespace AgentBridge.Host;
 internal sealed partial class DeliveryLaneScheduler
 {
     internal bool BatchDispatch { private get; init; }
+    internal bool DigestDispatch { private get; init; }
 
     bool ItemCurrent(string session, Item item) =>
         fences.TryGetValue((session, item.Header.Id), out var authority) &&
@@ -17,15 +18,18 @@ internal sealed partial class DeliveryLaneScheduler
     bool PrefixCurrent(string session, Item[] batch) =>
         ReferenceEquals(Head(session), batch[0]) && OrderedLane(session, batch[0]).Take(batch.Length).SequenceEqual(batch);
 
+    static int FrameBytes(Item item) =>
+        Encoding.UTF8.GetByteCount(DeliveryEnvelope.Format(item.Header with { Seq = "q9223372036854775807" }, item.Body));
+
     Item[] BatchFor(string session, Item head)
     {
         if (!BatchDispatch) { return [head]; }
         List<Item> batch = [];
-        var bytes = 0;
+        var bytes = DigestDispatch ? DigestBytes : 0;
         foreach (var item in OrderedLane(session, head))
         {
             // Reserve room for the longest sequence stamp, not only today's counter.
-            var size = Encoding.UTF8.GetByteCount(DeliveryEnvelope.Format(item.Header with { Seq = "q9223372036854775807" }, item.Body)) + (batch.Count == 0 ? 0 : 2);
+            var size = FrameBytes(item) + (batch.Count == 0 ? 0 : 2);
             if (batch.Count > 0 && bytes + size > Limits.ReplyText || !ItemCurrent(session, item)) { break; }
             batch.Add(item); bytes += size;
         }

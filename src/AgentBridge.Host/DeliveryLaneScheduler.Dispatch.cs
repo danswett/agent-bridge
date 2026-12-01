@@ -191,7 +191,10 @@ internal sealed partial class DeliveryLaneScheduler
                 if (handedOff.Count > 0 || !Current()) { throw new InvalidOperationException($"Target {session}: handoff is no longer current."); }
                 try
                 {
-                    foreach (var member in batch)
+                    var digest = DigestFor(session, batch.Length, item);
+                    if (digest is not null) { Record(session, digest.Header, digest.Body, DeliveryState.Enqueued); }
+                    IEnumerable<Item> submission = digest is null ? batch : batch.Prepend(digest);
+                    foreach (var member in submission)
                     {
                         var header = journal.ReserveHandoff(session, member.Header, member.Body, member.Header.Priority == "urgent" ? 'u' : 'q');
                         handedOff.Add((member, header)); RemoveItem(session, member.Header.Id);
