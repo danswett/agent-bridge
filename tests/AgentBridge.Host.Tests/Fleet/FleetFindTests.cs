@@ -71,6 +71,15 @@ public sealed class FleetFindTests : IDisposable
 
     static JsonElement Body(object o) => JsonSerializer.SerializeToElement(o);
 
+    static async Task AttachAsync(RelayFleetRoster reader, RelayClient client)
+    {
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Changed() { if (client.RegistrySnapshot is not null) { ready.TrySetResult(); } }
+        client.RegistryChanged += Changed;
+        try { client.StartRegistryStream(); Changed(); await ready.Task.WaitAsync(TimeSpan.FromSeconds(10)); reader.Attach(client); }
+        finally { client.RegistryChanged -= Changed; }
+    }
+
     async Task<JsonElement> Find(FleetList op, object data) =>
         JsonSerializer.SerializeToElement(await op.FindAsync(Hello(AgentProtocol.ScopeRead), Body(data)), Web);
 
@@ -710,7 +719,7 @@ public sealed class FleetFindTests : IDisposable
         await using var app = await relay.ConnectAsync(relay.TokenFor(1, "own"), "own-app", "app");
         await using var foreign = await relay.ConnectAsync(relay.TokenFor(2, "other"), "foreign-host", "host");
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
+        await AttachAsync(roster, own.Relay);
         var op = new FleetList(store, roster, audit: new AgentAuditLog(root));
         var reply = JsonSerializer.SerializeToElement(await op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { })), Web);
         Assert.Empty(reply.GetProperty("sessions").EnumerateArray());
@@ -757,7 +766,7 @@ public sealed class FleetFindTests : IDisposable
             Assert.Equal(Started.AddSeconds(20), metadata.LastSeen);
         }
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
+        await AttachAsync(roster, own.Relay);
         var chan = script ? new Chan() : Hello(AgentProtocol.ScopeRead);
         if (script) { store.Accept(chan, store.MintScript("roster-reader").Credential); }
         var op = new FleetList(store, roster, audit: new AgentAuditLog(root));
@@ -797,7 +806,7 @@ public sealed class FleetFindTests : IDisposable
         await Wait.UntilAsync(() => own.Relay.Known?.Any(k => k.Id == leaving.Id) == true, "the disconnected machine is known");
         var metadata = Assert.Single(own.Relay.Known!, k => k.Id == leaving.Id);
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
+        await AttachAsync(roster, own.Relay);
         var snapshot = await roster.ReadScopedAsync(default);
         Assert.Equal(own.Relay.AccountId, snapshot.FleetScope);
         var gone = Assert.Single(snapshot.Machines, m => m.Id == leaving.Id);
@@ -847,7 +856,7 @@ public sealed class FleetFindTests : IDisposable
             sessions = new[] { new { id = hex, node = "agent_bridge_" + hex, name = "SG Other", state = "idle", since = Started } },
         }));
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
+        await AttachAsync(roster, own.Relay);
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(new FleetList(store, roster, audit: new AgentAuditLog(root)),
             new { sessionId = "agent_bridge_" + hex, fleetScope = other.Relay.AccountId, account = other.Relay.AccountId }));
         Assert.Contains("agent_bridge_" + hex, refusal.Message);

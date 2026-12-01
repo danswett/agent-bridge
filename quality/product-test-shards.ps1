@@ -29,8 +29,9 @@ if ($JobFile) {
         dotnet tool run dotnet-coverage collect --nologo -s build/coverage.settings.xml -f cobertura -o "$($job.Results)/coverage.cobertura.xml" $command | Out-Host
         $code = $LASTEXITCODE
     }
-    $rows = @(Read-ProductTrx $job.Results)
-    if (-not $rows.Count -or @($rows | Where-Object Assembly -CNE $job.Assembly).Count) {
+    $rows = @(Read-ProductTrx $job.Results -AllowEmpty)
+    # VSTest lowercases TRX storage paths, including on Linux.
+    if (-not $rows.Count -or @($rows | Where-Object { -not $_.Empty -and -not [string]::Equals($_.Assembly, $job.Assembly, [StringComparison]::OrdinalIgnoreCase) }).Count) {
         throw "Missing or unexpected TRX evidence for $($job.Assembly)."
     }
     exit $code
@@ -113,7 +114,7 @@ try {
 }
 finally {
     foreach ($item in $running) {
-        if (-not $item.Process.HasExited) { Stop-Process -Id $item.Process.Id -Force }
+        if (-not $item.Process.HasExited) { $item.Process.Kill($true) }
         $item.Process.WaitForExit()
         $item.Process.Dispose()
     }
