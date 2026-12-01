@@ -37,11 +37,12 @@ public class LiteReceiverTests
         public readonly FakeTimeProvider Time = new(Start);
         public readonly Deliver Deliver;
         public readonly LiteReceiver Receiver;
+        public readonly List<string> Log = [];
         public LiteChannel Channel = new(Peer, "host", PeerStatic, Self, Account, true);
         public Rig(LiteDelivery? delivery = null, ILiteDeliver? custom = null)
         {
             Deliver = new(delivery ?? new LiteDelivery(true, null));
-            Receiver = new(Mode, custom ?? Deliver, Time);
+            Receiver = new(Mode, custom ?? Deliver, Time, Log.Add);
         }
 
         public byte[] Point { get { var q = Key.ExportParameters(false).Q; return [0x04, .. q.X!, .. q.Y!]; } }
@@ -131,6 +132,7 @@ public class LiteReceiverTests
         using var r = new Rig();
         r.Mode.On = false;
         Refused(await r.Send(r.Request()), LiteReceiver.Off);
+        Assert.Contains(r.Log, l => l.EndsWith("cause=Off", StringComparison.Ordinal));
         Assert.Equal(0, r.Deliver.Calls + r.Receiver.Replays.Count);
         Assert.Equal("", (await r.Send(JsonSerializer.SerializeToElement(new[] { 1 }))).Request);
     }
@@ -231,6 +233,7 @@ public class LiteReceiverTests
         using var r = new Rig();
         for (var i = 0; i < ReplayStore.Max; i++) { Assert.Equal(ReplayStore.Result.Added, r.Receiver.Replays.Add("x/" + i)); }
         Refused(await r.Send(r.Request()), LiteReceiver.Busy);
+        Assert.Contains(r.Log, l => l.EndsWith("cause=ReplayFull", StringComparison.Ordinal) && l.Contains(Id("1")));
         r.Time.Advance(TimeSpan.FromSeconds(151));
         Assert.Equal("delivered", (await r.Send(r.Request(id: Id("9")))).Status);
     }
@@ -244,11 +247,24 @@ public class LiteReceiverTests
     }
 
     [Fact]
+    public async Task Refusal_logs_never_copy_message_text_or_an_arbitrary_callback_reason()
+    {
+        using var r = new Rig(new LiteDelivery(false, "private reason\r\ncause=Off"));
+        Refused(await r.Send(r.Request("private message")), "private reason\r\ncause=Off");
+        var line = Assert.Single(r.Log);
+        Assert.EndsWith("cause=Delivery", line);
+        Assert.DoesNotContain("private", line);
+        LiteRefusals.Log(r.Log.Add, "bad\r\ntarget", new string('x', 81), LiteRefusalCause.Rate);
+        Assert.Equal("lite refused: target=- request=- cause=Rate", r.Log[^1]);
+    }
+
+    [Fact]
     public async Task A_pair_is_capped_at_6_a_minute_and_60_an_hour_()
     {
         using var r = new Rig();
         for (var i = 1; i <= 6; i++) { Assert.Equal("delivered", (await r.Send(r.Request(id: Id(i.ToString())))).Status); }
         Refused(await r.Send(r.Request(id: Id("7"))), LiteReceiver.Rate);
+        Assert.Contains(r.Log, l => l.EndsWith("cause=Rate", StringComparison.Ordinal) && l.Contains(Id("7")));
         r.Time.Advance(TimeSpan.FromSeconds(61));
         Assert.Equal("delivered", (await r.Send(r.Request(id: Id("8")))).Status);
     }
