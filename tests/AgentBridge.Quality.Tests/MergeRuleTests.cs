@@ -2311,14 +2311,25 @@ public class MergeRuleTests
 
     // Like any other read, main's CI unread or with unfinished named jobs fails every pull request it would
     // block, rather than let one merge onto a main no one could see.
-    [Fact]
-    public void Main_unreadable_or_with_unfinished_named_jobs_fails_closed()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Main_unreadable_or_with_unfinished_named_jobs_fails_closed(bool fixPostsFirst)
     {
-        var plain = GraphQLPullRequest(Head);
+        using var fixPosted = new ManualResetEventSlim(false);
+        // A hidden receipt lets the error head's read wait for the exempt head, without sleeps.
+        var plain = GraphQLPullRequest(Head, receiptCreator: fixPostsFirst ? "unlisted" : "danswett");
         var fix = GraphQLPullRequest(Older, labels: ["fixes-main"], number: 7);
         var unreadable = new FakeGitHub(plain, listed: [plain, fix], byNumber: new Dictionary<int, string> { [42] = plain, [7] = fix }, failMain: true,
-            files: """{"files": [{"filename": "tests/AgentBridge.Quality.Tests/MergeRuleTests.cs"}]}""");
-        var unfinished = new FakeGitHub(plain, mainRuns: MainRuns((5, "in_progress", null, 1)));
+            files: """{"files": [{"filename": "tests/AgentBridge.Quality.Tests/MergeRuleTests.cs"}]}""",
+            statuses: """[{"context":"independent-review","state":"success","description":"sec-42 CLEAN","creator":{"login":"danswett"},"created_at":"2026-11-03T20:00:00Z"}]""",
+            beforeRest: path =>
+            {
+                if (fixPostsFirst && path.Contains($"/commits/{Head}/statuses", StringComparison.Ordinal))
+                    Assert.True(fixPosted.Wait(TimeSpan.FromSeconds(20)), "the exempt head did not post while the error head waited");
+            },
+            onPost: sha => { if (sha == Older) fixPosted.Set(); });
+        var unfinished = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: MainRuns((5, "in_progress", null, 1)));
         var config = WriteConfig();
         try
         {
@@ -2326,10 +2337,11 @@ public class MergeRuleTests
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), unfinished, OnMain);
 
             Assert.Equal(1, exit);
+            // Heads post as their assessments finish, not in open-list order.
             Assert.Equal(
-                [$"{Head} error merge-rule Couldn't read main's CI: gh: HTTP 502 ",
-                 $"{Older} success merge-rule Copilot reviewed 0000000; every check passed; independent review on file; fixes-main tests-only bypass used "],
-                unreadable.Posted);
+                new[] { $"{Head} error merge-rule Couldn't read main's CI: gh: HTTP 502 ",
+                    $"{Older} success merge-rule Copilot reviewed 0000000; every check passed; independent review on file; fixes-main tests-only bypass used " }.Order(StringComparer.Ordinal),
+                unreadable.Posted.Order(StringComparer.Ordinal));
             Assert.Equal([$"{Head} failure merge-rule No completed CI product evidence on main: waiting for one "], unfinished.Posted);
         }
         finally
