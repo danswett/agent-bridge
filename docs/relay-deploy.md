@@ -436,11 +436,10 @@ Staging has its own keys in `kv-abrelay-stg-wus2`; rotating them affects only th
 
 ## Who approves a production deploy
 
-The `production` environment's required reviewer was removed following the owner's Dec 1, 2026 10:51 PT decision.
-Production image deploys now proceed automatically after staging smoke passes, on `main` only.
-This supersedes the Nov 23 SRE-via-owner-account approval procedure, not Quality's merge gates.
-Production smoke and automatic rollback run inside the same serialized production job; manual
-`workflow_dispatch` rollback remains available without a second approval.
+The `production` required reviewer was removed following the owner's Dec 1, 2026 10:51 PT decision.
+Image deploys automatically follow staging smoke on `main`, superseding Nov 23's SRE approval,
+not Quality's merge gates. Production smoke/recovery share one serialized job; manual
+`workflow_dispatch` rollback remains available without approval.
 
 This does not authorize changes to enforce flags, kill switches, repository settings or variables,
 or credentials. Infrastructure is still applied by a person with `infra/deploy.ps1`, never by CI.

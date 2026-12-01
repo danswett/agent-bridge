@@ -234,9 +234,8 @@ both. The client rings are already decided (#451, owner, 2026-11-03):
 The quality plan's ring 3 runs the installed product end to end on lab VMs every night
 (quality §6). The relay gets matching **service rings**:
 
-The PPE/nightly train and timed bake below remain proposals, not shipped by the smoke-recovery
-workflow. Production currently promotes automatically after staging smoke; there is no person
-approval gate (owner decision Dec 1, 2026, 10:51 PT; [runbook](../docs/relay-deploy.md)).
+PPE/nightly promotion and timed bake below remain proposals; current production follows staging
+smoke automatically, without person approval ([Dec 1 policy](../docs/relay-deploy.md#who-approves-a-production-deploy)).
 
 | Service ring | Relay app | Gets a build | Who's on it | Answers |
 |---|---|---|---|---|
@@ -324,11 +323,10 @@ The rollback returns to an image production just ran, so its blast radius is sma
 the bad deploy's (§2.5). The same issue automates cancelling superseded runs that are waiting
 at the production gate.
 
-The current pipeline scans with Trivy and smoke-tests staging before automatic `main`-only
-production promotion; attestations remain separate. Production smoke failure restores the
-validated previously ready digest in the same job and smoke-tests recovery, leaving the run red.
-Manual digest rollback remains available. No per-deploy person approval is required; the PPE,
-timed bake, device-recovery monitoring and incident automation above remain deferred.
+The current pipeline scans with Trivy, smoke-tests staging, then automatically promotes on `main`.
+Production smoke failure restores the validated previously ready digest and smoke-tests recovery
+in the same job, leaving the run red. Manual digest rollback remains; PPE, timed bake,
+device-recovery monitoring and incident automation above remain deferred.
 
 ### 6.2 Reconnects that don't stampede ([#578](https://github.com/danswett/agent-bridge/issues/578))
 
