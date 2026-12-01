@@ -96,6 +96,7 @@ public sealed class RelayClient : IAsyncDisposable
     public string? RegistryStreamError => registryStream.Error;
     public event Action? RegistryChanged;
     readonly RelayRegistryStream registryStream;
+    public void StartRegistryStream() => registryStream.Start(Capabilities.Contains("registryStreamV1"));
 
     // Called in order, one frame at a time, so frames from one sender are handled in the
     // order they were sent, which Noise transport messages require. Set once.
@@ -334,7 +335,7 @@ public sealed class RelayClient : IAsyncDisposable
         }
         c.loop = Task.Run(c.RunAsync);
         c.dispatch = Task.Run(c.DispatchAsync);
-        if (streamRegistry) { c.registryStream.Start(c.Capabilities.Contains("registryStreamV1")); }
+        if (streamRegistry) { c.StartRegistryStream(); }
         return c;
     }
 

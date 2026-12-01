@@ -3,6 +3,7 @@
 Opting into `RelayClient.ConnectAsync(..., streamRegistry: true)` subscribes once,
 then bootstraps the revisioned cache. Only a detected gap requests another baseline;
 snapshot reads never start I/O. `RegistryChanged` signals publication/invalidation.
+`StartRegistryStream()` also permits idempotent activation when attaching a host reader.
 Disconnect cancels pending work and fences late completions; a replacement client
 has new account-scoped memory. Unsupported relays expose `unsupported`, not a
 legacy network-read fallback. Baselines are bounded to 256 frames / 8 MiB; malformed,
