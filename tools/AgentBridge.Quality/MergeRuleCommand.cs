@@ -389,7 +389,7 @@ static class MergeRuleCommand
 
         var rows = new List<string>();
         var heads = prs.GroupBy(p => p.HeadSha.ToLowerInvariant()).ToList();
-        foreach (var answer in AssessCompleted(session, heads, clock))
+        foreach (var answer in AssessCompleted(session, heads, clock, output))
         {
             var sha = answer.Sha;
             var consumedAt = clock.ElapsedMilliseconds;
@@ -486,7 +486,7 @@ static class MergeRuleCommand
     /// Refill only after the caller's fresh reread/post, reserving that finished read's slot
     /// for the single writer so assessment plus revalidation never exceeds HeadsAtOnce.
     /// </summary>
-    static IEnumerable<HeadAssessment> AssessCompleted(Session session, List<IGrouping<string, PullRequestFacts>> heads, Stopwatch clock)
+    static IEnumerable<HeadAssessment> AssessCompleted(Session session, List<IGrouping<string, PullRequestFacts>> heads, Stopwatch clock, TextWriter output)
     {
         var pending = new List<Task<HeadAssessment>>();
         var next = 0;
@@ -512,7 +512,11 @@ static class MergeRuleCommand
         finally
         {
             // No reads or counter writes may outlive Run, even if a reader or the writer throws.
-            Task.WhenAll(pending).GetAwaiter().GetResult();
+            // Report drain failures without replacing the reader/writer exception already propagating.
+            Task drain = Task.WhenAll(pending);
+            drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+            if (drain.Exception is { } error)
+                output.WriteLine($"Read failures while draining merge-rule assessments: {error.Flatten()}");
         }
     }
 

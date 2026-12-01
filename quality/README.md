@@ -788,7 +788,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      same points and calls (2026-11-23); that is not a measurement of incremental posting.
      `Timing` lines report monotonic milliseconds from command entry: main/list readiness, each head's
      assessment readiness, writer consumption, action completion and readiness-to-action delay.
-     Actions distinguish posted, unchanged, dry-run, moved heads and failed posts; compare each
+     Actions distinguish posted, unchanged, dry-run, not judged, moved heads and failed posts; compare each
      eligible head's correct-status latency, not merely total job time. No new saving is measured yet.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),

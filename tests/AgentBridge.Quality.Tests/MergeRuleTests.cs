@@ -1541,14 +1541,18 @@ public class MergeRuleTests
         var byNumber = prs.Select((p, i) => (n: 40 + i, p)).ToDictionary(x => x.n, x => x.p);
         byNumber[7] = held;
         using var release = new ManualResetEventSlim(false);
+        using var allComparisonsStarted = new ManualResetEventSlim(false);
         var comparisons = 0;
         var github = new FakeGitHub(prs[0], listed: [.. prs, held], byNumber: byNumber,
             overlapOf: MergeRuleCommand.HeadsAtOnce, overlapOn: path => path.Contains("/compare/", StringComparison.Ordinal),
             beforeRest: path =>
             {
                 if (!path.Contains("/compare/", StringComparison.Ordinal)) return;
-                Interlocked.Increment(ref comparisons);
-                if (!path.EndsWith(Older, StringComparison.Ordinal))
+                if (Interlocked.Increment(ref comparisons) == MergeRuleCommand.HeadsAtOnce)
+                    allComparisonsStarted.Set();
+                if (path.EndsWith(Older, StringComparison.Ordinal))
+                    Assert.True(allComparisonsStarted.Wait(TimeSpan.FromSeconds(20)), "the initial comparisons did not all start");
+                else
                     Assert.True(release.Wait(TimeSpan.FromSeconds(20)), "the ready head waited for unrelated assessments");
             },
             onPost: sha =>
@@ -1605,9 +1609,11 @@ public class MergeRuleTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_sweep_drains_its_other_readers_when_an_assessment_or_the_writer_throws(bool writerThrows)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_sweep_drains_its_other_readers_when_an_assessment_or_the_writer_throws(bool writerThrows, bool drainThrows)
     {
         var a = GraphQLPullRequest(Head, number: 42);
         var b = GraphQLPullRequest(Older, number: 7);
@@ -1627,12 +1633,14 @@ public class MergeRuleTests
                 {
                     blocked.Set();
                     Assert.True(release.Wait(TimeSpan.FromSeconds(20)));
+                    if (drainThrows) throw new NotImplementedException("reader failed while draining");
                 }
                 else if (!writerThrows && path.EndsWith(Older, StringComparison.Ordinal)) Fail();
             },
             onPost: sha => { if (writerThrows && sha == Older) Fail(); });
         var config = WriteConfig();
-        var run = Task.Run(() => MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain));
+        var shown = new StringWriter();
+        var run = Task.Run(() => MergeRuleCommand.Run(["--all", "--config", config, "--post"], shown, github, OnMain));
         try
         {
             Assert.True(throwing.Wait(TimeSpan.FromSeconds(20)));
@@ -1641,6 +1649,7 @@ public class MergeRuleTests
             release.Set();
             var error = await Assert.ThrowsAsync<NotSupportedException>(async () => { await run.WaitAsync(TimeSpan.FromSeconds(20)); });
             Assert.Equal("unexpected failure", error.Message);
+            if (drainThrows) Assert.Contains("reader failed while draining", shown.ToString(), StringComparison.Ordinal);
         }
         finally
         {
