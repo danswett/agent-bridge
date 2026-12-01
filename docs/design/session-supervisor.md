@@ -9,9 +9,10 @@ coordinator sweeps. The reaper is its first policy, not a second fleet controlle
 
 The target is deterministic detection and management within minutes: role-aware
 completion, agent-error recovery, stale probes, queue exceptions and launch caps.
-PR/CI watching, arming and merging are explicitly OUT; they remain a separate
-engine loop. This design grants no permission, answers no trust or question
-prompt, changes no kill switch and introduces no owner paging.
+PR/CI watching, arming and merging are explicitly OUT: repo-side merge-rule
+App/workflow orchestration owns that loop, not the engine. This design grants no
+permission, answers no trust or question prompt, changes no kill switch and
+introduces no owner paging.
 
 [Session watch](session-watch.md) is the earlier notification-only design, not
 automatic-end authority. Reuse its ownership, episode deduplication and digest
@@ -106,6 +107,12 @@ immediate verdict-idle/one-shot target requires a separately reviewed policy
 migration, explicitly covering thresholds and reserve semantics; this design
 does not silently reinterpret the current policy or enable new defaults.
 Builder PR evidence is lifecycle input only, not a PR/CI management loop.
+
+The engine's generic **notify session** hook is an interface only here: an
+authorized caller names an exact session and bounded notice through the existing
+audited delivery boundary. It adds no CI policy, repository credentials, arming
+or merge capability to the engine. Repo-side orchestration may use that same
+interface; its CI-loop design follows the reaper slices and is not specified here.
 
 No automatic agent-error end bypasses an unresolved work-preservation check.
 [Recovery work][recovery-a], [its continuation][recovery-b] and
