@@ -11,6 +11,7 @@ public sealed class CiAppJobTests
     [Theory]
     [InlineData("test-app-ci-checks.ps1")]
     [InlineData("test-app-full.ps1")]
+    [InlineData("test-app-full-release.ps1")]
     [Trait("Category", "Process")]
     public async Task App_ci_contracts_preserve_evidence_and_failures_without_running_the_app_or_scanner(string fixture)
     {
