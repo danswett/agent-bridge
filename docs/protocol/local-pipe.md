@@ -91,6 +91,36 @@ the connection closes:
 { "ev": "local.refused", "seq": 1, "data": { "reason": "the app runs elevated and the host does not" } }
 ```
 
+## Queued-message read contract (partial #4891)
+
+`session.queue` is a pipe-only read for the freshly classified local app, with no
+agent/script credential. Other callers and non-local channels are refused before
+the journal is read. It does not extend `fleet.list` or expose message bodies to
+agents. Data is exactly `{ "id": "<session UUID>", "cursor": "<optional opaque cursor>" }`.
+Unknown/duplicate keys, malformed UUIDs and empty/non-string cursors are refused.
+Cursors are at most 256 characters.
+
+The result has `session`, `totalCount`, `messages`, and optional `nextCursor`.
+Each message has `id`, `sender` (`kind`: `person` or `session`, optional `name`
+and `node`), `queuedAt` (UTC), `priority` (`normal`, `fyi`, `urgent`), `text`,
+`preview` (first line), and `sizeBytes` (UTF-8 text bytes). Clients calculate age
+from `queuedAt`; render text as text, never markup. There are at most 50 messages
+per page and at most 48 KiB of serialized result; oversize pages are refused,
+never silently truncated. Follow `nextCursor` for the rest.
+
+This slice supplies `IQueuedMessageJournal` and the native handler, not a durable
+storage implementation. The #4880/#4882 adapter must be injected into
+`LocalApi.Handler`; production composition does not yet supply it, so the op
+explicitly refuses with `durable queue journal is unavailable`, not an empty
+queue. The adapter must read only pending, undelivered entries, bind cursors to
+the requested session, preserve ordering and cursors across host restarts, and
+return a consistent journal page (including total count). Read/corruption failures
+must throw. The native handler retains no queue state and creates no service,
+script, HA dependency or machine-specific component. Durable state remains the
+adapter's responsibility; another node does not inherit local state implicitly.
+Rail badges, the Queue view, durable adapter wiring and all audited person-only
+mutations remain follow-ups; this read never delivers, promotes or discards.
+
 ## Who may manage the host
 
 `launches.status`: exactly `{ "request": "<guid>" }`; `launches.list`: optional
