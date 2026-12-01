@@ -134,7 +134,7 @@ try {
     Check ($state.commands.Count -eq 3 -and @($state.commands | Where-Object { $_ -notmatch '--no-build' -or $_ -notmatch '--blame-crash' }).Count -eq 0) 'all selected projects retain no-build and crash diagnostics'
     Check ($state.merges.Count -eq 1 -and @($state.merges[0] | Where-Object { $_ -like '*project-*/coverage.cobertura.xml' -or $_ -like '*project-*\coverage.cobertura.xml' }).Count -eq 3) 'all project coverage inputs are merged once into the shard report'
     $r = Run-Case 'whole' 'all.slnx'
-    Check (-not $r.Message -and $state.specs.Count -eq 6 -and $state.maxRunning -eq 4) 'whole-solution execution bounds hosted child processes to four'
+    Check (-not $r.Message -and $state.specs.Count -eq 6 -and $state.maxRunning -eq 1) 'hosted shards run every selected project without overlapping their test hosts'
     $env:RUNNER_ENVIRONMENT = 'self-hosted'
     $env:AB_TEST_THREADS = '3'
     $r = Run-Case 'capped' 'all.slnx'
@@ -142,7 +142,7 @@ try {
     $env:RUNNER_ENVIRONMENT = 'github-hosted'
     $env:AB_TEST_THREADS = $null
     $r = Run-Case 'linux'
-    Check (-not $r.Message -and $state.commands.Count -eq 3) 'Linux keeps its one coverage attempt per selected project'
+    Check (-not $r.Message -and $state.commands.Count -eq 3 -and $state.maxRunning -eq 1) 'Linux keeps one coverage attempt per selected project without overlapping test hosts'
     $r = Run-Case 'summary'
     Check (-not $r.Message -and @($state.specs | Where-Object { -not $_.Windows }).Count -eq 0 -and
         @(Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY).Count -eq 3) 'the parent serially retains every Windows worker summary on either fixture host'
@@ -161,8 +161,12 @@ try {
         $r = Run-Case $name
         Check ([bool]$r.Message -and $state.specs.Count -eq 3) "$name stays failed while the other selected projects finish"
     }
+    $env:RUNNER_ENVIRONMENT = 'self-hosted'
+    $env:AB_TEST_THREADS = '3'
     $r = Run-Case 'start-error'
     Check ([bool]$r.Message -and $state.stopped -eq 1) 'a failed child start kills the complete owned worker tree'
+    $env:RUNNER_ENVIRONMENT = 'github-hosted'
+    $env:AB_TEST_THREADS = $null
     $r = Run-Case 'selected'
     Check ($r.Message -like '*fresh results directory*' -and -not $state.specs.Count) 'previous results cannot satisfy a new shard run'
 }

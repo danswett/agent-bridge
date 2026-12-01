@@ -42,7 +42,7 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
             TimeSpan.FromSeconds(5), null, TimeProvider.System, () =>
             {
                 if (advance()) { foreach (var clock in clocks) { clock.Advance(TimeSpan.FromSeconds(1)); } }
-                return Task.Delay(5);
+                return Task.Delay(Wait.Look);
             });
         await work;
     }

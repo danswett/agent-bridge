@@ -72,7 +72,9 @@ try {
     @{ shard = $Shard; of = $Of; selectedProjects = @($selection.Projects.Keys); runningProjects = $jobs.Count } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ResultsDirectory 'shard.json')
     $cap = Get-ProductTestCap
-    $parallel = if ($cap) { $cap } else { 4 }
+    # The matrix already splits hosted work four ways. Each project's xUnit host uses
+    # the runner's cores; overlapping four hosts multiplies that budget again.
+    $parallel = if ($cap) { $cap } else { 1 }
     $pending = [Collections.Generic.Queue[object]]::new()
     foreach ($job in $jobs) { $pending.Enqueue($job) }
     while ($pending.Count -or $running.Count) {
