@@ -706,12 +706,6 @@ for an absent product operation. Authorized lab fault injection and observation
 are evidence instrumentation, never a way to perform the missing product action.
 An unavailable product route leaves its cell blocked, not passed with a workaround.
 
-Neither test machine may become a permanent coordinator or state home. The
-accepted state contract must preserve account/project scope, fenced ownership
-generations and fail-closed admission when the relay-owned state is unavailable.
-Repository-specific CI/PR gates and arming stay repository-side, not in the
-engine's generic session-ID notification path.
-
 | Prerequisite / custodian | Required proof before execution |
 |---|---|
 | Signed eligible builds / release Engineering, signing custodian, Quality | Pin eligible source/target releases, full SHAs, package identities, architecture, hashes and publisher/signature/attestation verification for both machines. Verify installed app, host and helper identities, not just Setup.exe or a release tag. Signing is documented as off in [the signing contract](app-windows.md#signing); do not infer enablement or use unsigned legacy builds as invitation-ready evidence. |
