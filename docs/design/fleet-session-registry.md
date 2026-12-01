@@ -176,7 +176,8 @@ All members are required unless noted.
   truncated), `sessions` and `sig`, and per session `id`, `node`, `name` (optional), `state`,
   `since` today; the planned contract adds optional `startedAt`, omitted when unobservable.
   Today's relay refuses that field (`RosterFields.cs:26,68`); deploy the reviewed new
-  allow-list before its publisher. No other field becomes allowed. No `cwd`,
+  allow-list before its publisher. Optional `sessionRole` (`one-shot` or `lead`, #4745, [roster.md](../protocol/roster.md))
+  is allowed too, only toward a relay that advertises `rosterSessionRole`. No other field becomes allowed. No `cwd`,
   `repository`, `branch`, `model`, `question`, `title`, summaries, counts of tokens, or anything
   from a prompt or a folder.
 * **name** (optional). Present only when the session has a name that came from an allowed source
@@ -622,6 +623,7 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Machine names, last seen | Relay sees | Same | Unchanged |
 | Session name | Never | Relay sees (cap 64, optional) | Only person-set names; filter; per-machine off switch (Decision 2); not stored, not logged |
 | Session state and since | Never | Relay sees | Coarse enum only |
+| Session role (`sessionRole`, #4745) | Never | Relay sees, only when recorded | `one-shot` or `lead`; absent means unknown |
 | Process startedAt (#2360, planned) | Never | Relay sees | Optional process time only; signed before ranking |
 | Session owner principal, PR number, finished flag (#2643) | Never | Relay sees, only once known | Bounded closed shapes; unknown sent as absent; not stored, not logged |
 | Count of sessions per machine | Never | Relay sees | Capped at 64, `total` when more |

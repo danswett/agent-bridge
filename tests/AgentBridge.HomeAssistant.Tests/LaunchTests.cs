@@ -369,6 +369,16 @@ public sealed class LaunchTests : IDisposable
         Assert.Equal("agent", activity["driver"]!.GetValue<string>());
     }
 
+    [Fact]
+    public async Task An_agents_request_can_name_the_new_sessions_role()
+    {
+        await using var c = await Ready();
+        Payload(new JsonObject { ["text"] = "go", ["request"] = "req-0200-role", ["settings"] = new JsonObject { ["sessionRole"] = "one-shot" } });
+        await Launch(c, AgentUser);
+
+        Assert.Equal("one-shot", Assert.Single(launched).SessionRole);
+    }
+
     public static TheoryData<string> Refusals => [.. Loaded.Value["refusals"]!.AsObject().Select(r => r.Key)];
 
     [Theory]

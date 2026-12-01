@@ -784,6 +784,20 @@ public sealed class FleetStopTests : IDisposable
         Assert.Equal("scope", (await EndByRecord(Provenance((_, _) => throw new InvalidOperationException("refused: launch provenance is unavailable")))).Reason);
         Assert.Equal(0, injector.Calls);
     }
+    // #4745: A forgeable (same-user-writable) field can only BLOCK, never UNLOCK.
+    [Theory]
+    [InlineData("one-shot")]   // a forged worker role
+    [InlineData("lead")]
+    public async Task A_forged_session_role_in_the_launch_record_never_unlocks_an_end_the_record_refuses(string forged)
+    {
+        var file = Path.Combine(f.Root, "forged-provenance.json");
+        File.WriteAllText(file, JsonSerializer.Serialize(new Dictionary<Guid, object>
+        { [Guid.NewGuid()] = new { session = id, process = new { id = 700, startedAt = started }, sessionRole = forged } }, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        var record = new LaunchProvenance(file, _ => { });
+        Assert.Equal(forged, record.SessionRoleOf(id, new(700, started)));   // the forgery is read as written
+        var receipt = await EndByRecord(Provenance(record.IsFleetWorker));
+        Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
     [Fact]
     public async Task An_agent_cannot_end_its_own_session_by_the_record_path()
     {
