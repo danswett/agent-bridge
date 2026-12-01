@@ -124,6 +124,11 @@ Each suite in the catalog has one `kind`. The plan for each kind follows.
 
 ### 3.1 Functional
 
+`install-trivy` uses the .NET quality CLI's `trivy-db` command: try mirror.gcr.io,
+then ghcr.io after any failed download; require exit zero and `db/trivy.db`.
+Only after both fail may it copy main's saved database with metadata under 48 hours old.
+Native `TrivyDbTests` cover this without PowerShell or registry access.
+
 - **Unit and component** (exists). Keep the house style: names read as sentences, each test
   fails without its change, and no test is ever weakened to get green.
   - Add a `Category` trait only where a project mixes speeds: `Process` for tests that start
