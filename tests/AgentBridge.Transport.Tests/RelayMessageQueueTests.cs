@@ -106,17 +106,20 @@ public class RelayMessageQueueTests
         Assert.Equal(2, store.Inner.Writes);
     }
 
-    [Fact]
-    public async Task Conditional_writes_retain_both_racing_accepts_and_one_copy_of_a_racing_duplicate()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Conditional_writes_retain_racing_accepts_and_reject_a_conflicting_write(bool duplicate)
     {
-        var store = new RaceStore(); var first = Offer(); var second = Offer();
+        var store = new RaceStore(); var first = Offer(); var second = duplicate ? first : Offer();
         await Task.WhenAll(Queue(store).AcceptAsync("7", Host, first), Queue(store).AcceptAsync("7", Host, second));
-        Assert.Equal(2, store.Inner.Writes);
-        await Queue(store).AcknowledgeAsync("7", Host, (await Queue(store).PendingAsync("7", Host))[0].Message.Request);
-        Assert.Single(await Queue(store).PendingAsync("7", Host));
-        var duplicates = new RaceStore();
-        await Task.WhenAll(Queue(duplicates).AcceptAsync("7", Host, first), Queue(duplicates).AcceptAsync("7", Host, first));
-        Assert.Equal(1, duplicates.Inner.Writes);
+        Assert.Equal(duplicate ? 1 : 2, store.Inner.Writes);
+        Assert.Equal(1, store.RejectedWrites);
+        if (!duplicate)
+        {
+            await Queue(store).AcknowledgeAsync("7", Host, (await Queue(store).PendingAsync("7", Host))[0].Message.Request);
+            Assert.Single(await Queue(store).PendingAsync("7", Host));
+        }
     }
 
     [Fact]
@@ -256,9 +259,15 @@ public class RelayMessageQueueTests
     {
         public readonly MemoryRosterStore Inner = new();
         public bool FailWrite;
+        public int RejectedWrites;
         public virtual Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) { ct.ThrowIfCancellationRequested(); return Inner.ReadAsync(name, ct); }
-        public Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct)
-        { ct.ThrowIfCancellationRequested(); return FailWrite ? throw new IOException("private storage path") : Inner.WriteAsync(name, body, etag, ct); }
+        public async Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            var result = FailWrite ? throw new IOException("private storage path") : await Inner.WriteAsync(name, body, etag, ct);
+            if (result is null) { Interlocked.Increment(ref RejectedWrites); }
+            return result;
+        }
         public Task<bool> DeleteAsync(string name, string etag, CancellationToken ct) => throw new NotSupportedException();
     }
     sealed class RaceStore : Store
@@ -268,6 +277,7 @@ public class RelayMessageQueueTests
         public override async Task<StoredRoster?> ReadAsync(string name, CancellationToken ct)
         {
             var snapshot = await base.ReadAsync(name, ct);
+            if (!name.StartsWith("messages/v2/", StringComparison.Ordinal)) { return snapshot; }
             if (Interlocked.Increment(ref reads) == 2) { release.SetResult(); }
             await release.Task.WaitAsync(ct);
             return snapshot;
