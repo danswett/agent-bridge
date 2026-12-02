@@ -77,6 +77,11 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               Exits 0 when spacing is clear (or no published release exists), 1 for an age
               under 15 minutes, 2 for invalid/unreadable input. This spacing-only query
               never grants publish permission and never fetches or publishes anything.
+          shadow-task-xml --user USER --launcher PATH --description TEXT [--delay DURATION]
+                          [-- ARGUMENT...]
+              Prints the shadow logon task XML offline; never registers or starts a task,
+              reads profile config, or runs the host. Arguments after -- retain their order.
+              Staged port of shadow-week's XML generation only, not an installer replacement.
         """;
 
     [Theory]
