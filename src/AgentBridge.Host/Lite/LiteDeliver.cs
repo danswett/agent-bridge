@@ -72,6 +72,7 @@ public sealed class LiteDeliver(
         var body = envelope.Body;
         if (query && Lane is null && Composition?.Enabled() != true) { return Refused(LiteReceiver.Replay); }
         string safe;
+        string? preview = null;
         if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(Encoding.UTF8.GetBytes(text)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
         var id = target;
         Session? session = null;
@@ -96,8 +97,16 @@ public sealed class LiteDeliver(
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
         DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, durable) : lane!.Offer(offered, to, from, text, current, revoked, durable: durable);
-        try { safe = Escape(lane is null ? text : DeliveryEnvelope.NormalizeBody(text)); }
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable) : lane!.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable);
+        try
+        {
+            safe = Escape(lane is null ? text : DeliveryEnvelope.NormalizeBody(text));
+            if (lane is not null)
+            {
+                var newline = text.IndexOfAny(['\r', '\n']);
+                preview = Escape(DeliveryEnvelope.NormalizeBody(newline < 0 ? text : text[..newline])).Replace("\uFF20", "(at)", StringComparison.Ordinal);
+            }
+        }
         catch (ArgumentException) { return Refused(LiteCodes.NotReplyTarget); } // not valid Unicode
         var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId :
             $"{body.Principal.Machine}/{body.Principal.SenderId}");

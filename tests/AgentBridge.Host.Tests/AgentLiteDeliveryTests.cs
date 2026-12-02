@@ -336,6 +336,26 @@ public sealed class AgentLiteDeliveryTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    [Theory]
+    [InlineData("first line\nsecond line", "first line")]
+    [InlineData("@file\r\nsecond line", "(at)file")]
+    [InlineData("\nsecond line", "")]
+    public async Task Lane_queue_previews_keep_the_first_line_without_changing_the_escaped_delivery(string text, string preview)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var result = await f.Build(composition: lane).DeliverAsync(Envelope(text), text, default);
+        Assert.Equal(LiteKind.Pending, result.Outcome);
+        Assert.Equal(preview, Assert.Single(lane.ReadQueue(Target).Messages).Preview);
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        var delivered = Assert.Single(f.Typed).Text!;
+        Assert.Contains("second line", delivered);
+        Assert.DoesNotContain("\n", delivered);
+        Assert.DoesNotContain("\r", delivered);
+        Assert.DoesNotContain("@file", delivered);
+    }
+
     [Fact]
     public async Task With_the_lane_flag_off_a_Copilot_send_types_through_the_legacy_path()
     {
