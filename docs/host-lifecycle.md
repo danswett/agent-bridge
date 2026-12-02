@@ -19,6 +19,8 @@ retried on the next fifteen-minute tick. A failing `Completed` subscriber is
 logged separately after receipt persistence; it cannot block other subscribers
 or later cycles. Disposal logs non-fatal cancellation/loop faults rather than
 replacing a caller's error, and releases its cancellation source.
+Fatal subscriber and shutdown faults propagate even when nested in exception
+wrappers or aggregate entries.
 
 Requested caller/shutdown cancellation propagates without an evidence-failure
 receipt. A reader cancellation without either request, or the two-minute read

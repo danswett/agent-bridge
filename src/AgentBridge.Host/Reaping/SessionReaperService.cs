@@ -193,5 +193,7 @@ public sealed class SessionReaperService : IAsyncDisposable
     }
 
     static bool NonFatal(Exception error) =>
-        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException);
+        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException)
+        && (error is AggregateException aggregate ? aggregate.InnerExceptions.All(NonFatal)
+            : error.InnerException is null || NonFatal(error.InnerException));
 }

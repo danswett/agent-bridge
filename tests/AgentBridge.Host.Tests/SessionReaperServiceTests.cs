@@ -249,15 +249,18 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         }
     }
 
-    [Fact]
-    public async Task Throwing_subscriber_is_logged_without_blocking_other_subscribers_or_later_ticks()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Throwing_subscriber_is_logged_without_blocking_other_subscribers_or_later_ticks(bool wrapped)
     {
         var receipts = Channel.CreateUnbounded<SessionReaperReceipt>();
         var failures = Channel.CreateUnbounded<string>();
         await using var service = new SessionReaperService(folder, "fixture-vm",
             _ => Task.FromResult(Evidence with { Snapshot = Evidence.Snapshot with { At = clock.GetUtcNow() } }),
             () => Settings, line => { if (line.Contains("subscriber unavailable")) { failures.Writer.TryWrite(line); } }, clock);
-        service.Completed += _ => throw new ApplicationException("private subscriber detail");
+        var fault = new ApplicationException("private subscriber detail");
+        service.Completed += _ => throw (wrapped ? new AggregateException(fault) : fault);
         service.Completed += receipt => receipts.Writer.TryWrite(receipt);
         service.Start();
         var failure = await failures.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
@@ -270,6 +273,68 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.NotEqual(first.Id, next.Id);
         Assert.Empty(next.Ended);
         await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Wrapped_fatal_subscriber_faults_escape_before_other_subscribers_run(bool aggregate)
+    {
+        await using var service = Service();
+        var fatal = new OutOfMemoryException("private subscriber detail");
+        Exception fault = aggregate
+            ? new AggregateException(new ApplicationException("nonfatal fixture"),
+                new AggregateException(new ApplicationException("wrapper", fatal)))
+            : new ApplicationException("wrapper", fatal);
+        var completed = false;
+        service.Completed += _ => throw fault;
+        service.Completed += _ => completed = true;
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => service.CycleAsync());
+        Assert.Same(fault, error);
+        Assert.False(completed);
+        Assert.Single(Directory.GetFiles(Path.Combine(folder, "reaper", "receipts"), "*.json"));
+        Assert.DoesNotContain(log, line => line.Contains("subscriber unavailable"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cancellation_callback_faults_are_contained_only_when_non_fatal(bool fatal)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Exception fault = fatal ? new OutOfMemoryException("private callback detail")
+            : new ApplicationException("private callback detail");
+        await using var service = Service(async ct =>
+        {
+            using var callback = ct.Register(() => throw fault);
+            var pending = Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            entered.TrySetResult();
+            await pending;
+            return Evidence;
+        });
+        var cycle = service.CycleAsync();
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (fatal)
+            {
+                var error = await Assert.ThrowsAsync<AggregateException>(() =>
+                    service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.Contains(error.Flatten().InnerExceptions, inner => ReferenceEquals(inner, fault));
+                Assert.DoesNotContain(log, line => line.Contains("cancellation unavailable"));
+            }
+            else
+            {
+                await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Contains(log, line => line.Contains("cancellation unavailable (AggregateException)"));
+            }
+            Assert.DoesNotContain(log, line => line.Contains("private callback detail"));
+        }
+        finally
+        {
+            await service.DisposeAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cycle.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
     }
 
     [Fact]
