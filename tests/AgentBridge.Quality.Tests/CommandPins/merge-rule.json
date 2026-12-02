@@ -1,6 +1,6 @@
 {"Order":7,"Args":[],"Code":null,"Text":"merge-rule needs exactly one of --pr N, --sha SHA or --all.","Usage":[
   "  merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]",
-  "             [--post] [--coalesce] [--target-url URL] [--summary FILE] [--allow-non-main]",
+  "             [--post] [--coalesce] [--force-sweep] [--target-url URL] [--summary FILE] [--allow-non-main]",
   "      Judges open pull requests into main against quality/merge-rule.yml: those on the",
   "      numbered one's head, those whose head is SHA, or all of them. Main's CI comes",
   "      first: while the newest product evidence isn't green, or a newer finished run without it",

@@ -1459,6 +1459,23 @@ public class MergeRuleTests
             File.Delete(config);
         }
     }
+    [Theory]
+    [InlineData("--force-sweep", "--force-sweep requires --coalesce.")]
+    [InlineData("--coalesce", "--coalesce requires --post")]
+    public void Invalid_coalescing_modes_are_rejected_before_any_GitHub_read_or_post(string flag, string message)
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head));
+        var config = WriteConfig();
+        try
+        {
+            var error = Assert.Throws<ArgumentException>(() => MergeRuleCommand.Run(["--all", flag, "--config", config], new StringWriter(), github, OnMain));
+            Assert.StartsWith(message, error.Message, StringComparison.Ordinal);
+            Assert.Empty(github.RestPaths);
+            Assert.Empty(github.Posted);
+        }
+        finally { File.Delete(config); }
+    }
+
     [Fact]
     public void Duplicate_red_main_events_share_a_generation_but_each_scoped_head_is_still_judged()
     {
@@ -1478,6 +1495,8 @@ public class MergeRuleTests
             Assert.StartsWith($"{Head} failure merge-rule Main is red", github.Posted[0], StringComparison.Ordinal);
             Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config, "--post", "--coalesce"], new StringWriter(), github, OnMain));
             Assert.Single(github.Posted);
+            Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config, "--post", "--coalesce", "--force-sweep"], new StringWriter(), github, OnMain));
+            Assert.Equal(3, github.Posted.Count(p => p.Contains(" failure merge-rule ", StringComparison.Ordinal)));
         }
         finally { File.Delete(config); }
     }
@@ -1531,8 +1550,10 @@ public class MergeRuleTests
         finally { File.Delete(config); }
     }
 
-    [Fact]
-    public void Main_recovery_during_a_sweep_sets_dirty_and_drains_latest_heads_before_checkpointing()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Main_recovery_during_a_sweep_sets_dirty_and_drains_latest_heads_before_checkpointing(bool backstop)
     {
         var a = GraphQLPullRequest(Head, number: 42);
         var b = GraphQLPullRequest(Older, number: 7);
@@ -1550,7 +1571,8 @@ public class MergeRuleTests
         var config = WriteConfig();
         try
         {
-            Assert.Equal(0, MergeRuleCommand.Run(["--sha", Head, "--config", config, "--post", "--coalesce"], new StringWriter(), github, OnMain, utcNow: () => at));
+            string[] force = backstop ? ["--force-sweep"] : [];
+            Assert.Equal(0, MergeRuleCommand.Run(["--sha", Head, "--config", config, "--post", "--coalesce", .. force], new StringWriter(), github, OnMain, utcNow: () => at));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
             Assert.DoesNotContain(github.Posted, p => p.StartsWith($"{Older} failure merge-rule ", StringComparison.Ordinal));

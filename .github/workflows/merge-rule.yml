@@ -225,8 +225,9 @@ jobs:
           scope=(--all)
           coalescing=()
           if [ "$FAST" = true ]; then
-            # Timer/manual sweeps remain unconditional lost-wakeup backstops.
-            if [ "$EVENT" != schedule ] && [ "$EVENT" != workflow_dispatch ]; then coalescing=(--coalesce); fi
+            coalescing=(--coalesce)
+            # Backstops always sweep, but still preempt obsolete evidence during recovery.
+            if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then coalescing+=(--force-sweep); fi
             case "$EVENT" in
               pull_request_target) [ -n "$PR_NUMBER" ] && scope=(--pr "$PR_NUMBER") ;;
               status) [ -n "$STATUS_SHA" ] && scope=(--sha "$STATUS_SHA") ;;

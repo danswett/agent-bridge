@@ -121,7 +121,7 @@ static class MergeRuleCommand
 {
     internal const string Usage = """
           merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]
-                     [--post] [--coalesce] [--target-url URL] [--summary FILE] [--allow-non-main]
+                     [--post] [--coalesce] [--force-sweep] [--target-url URL] [--summary FILE] [--allow-non-main]
               Judges open pull requests into main against quality/merge-rule.yml: those on the
               numbered one's head, those whose head is SHA, or all of them. Main's CI comes
               first: while the newest product evidence isn't green, or a newer finished run without it
@@ -344,6 +344,8 @@ static class MergeRuleCommand
         var coalesce = options.ContainsKey("coalesce");
         if (coalesce && (!post || origin.Dirty || origin.OtherRules || origin.BaseCommit is null || !SameSha(origin.Head, origin.BaseCommit)))
             throw new ArgumentException("--coalesce requires --post with main's unmodified evaluator and rules.");
+        if (options.ContainsKey("force-sweep") && !coalesce)
+            throw new ArgumentException("--force-sweep requires --coalesce.");
         var now = (utcNow ?? (() => DateTimeOffset.UtcNow))();
         var session = new Session(github, config, slug, config.Arm64Waiver?.Active() == true)
         {
@@ -362,7 +364,7 @@ static class MergeRuleCommand
 
         string Generation(string log) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(log)));
         var generation = Generation(mainLog);
-        var sweep = coalesce && !GenerationCompleted(session, origin.Head, generation, output);
+        var sweep = coalesce && (options.ContainsKey("force-sweep") || !GenerationCompleted(session, origin.Head, generation, output));
         if (coalesce && options.ContainsKey("all") && !sweep)
         {
             output.WriteLine("Main evidence generation already drained; duplicate sweep coalesced.");
@@ -1758,7 +1760,7 @@ static class MergeRuleCommand
         return (parts[0], parts[1]);
     }
 
-    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce" };
+    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep" };
     static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary" };
 
     static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)

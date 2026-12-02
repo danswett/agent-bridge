@@ -41,7 +41,8 @@ Long sweeps probe fresh main evidence between heads at 20-second intervals and a
 changed evidence or a moved head drains again before releasing the writer. This targets
 sub-minute recovery verdicts without parallel writers; runner/API delays are not a hosted
 latency guarantee. The state lives on GitHub, not a particular runner. Timer/manual sweeps
-remain unconditional, and `FLEET_MERGERULE=off` retains the earlier full-sweep path.
+use `--force-sweep`: unconditional, but still probing for recovery during a long sweep.
+`FLEET_MERGERULE=off` retains the earlier full-sweep path.
 Cancelled main, receipt, hold, shared-head and per-head pre-post checks are unchanged.
 
 ## Owner's steps (about 10 minutes, all in the browser)
