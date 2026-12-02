@@ -248,7 +248,7 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
     sealed class SocketProfile : IDisposable
     {
         public LocalEndpoint Endpoint { get; } = LocalEndpoint.For(Path.Combine(Path.GetTempPath(), "ablt-" + Guid.NewGuid().ToString("N")[..8]));
-        public SocketProfile() => Assert.InRange(Endpoint.Address.Length, 1, 103);
+        public SocketProfile() { Assert.InRange(Endpoint.Address.Length, 1, 103); Directory.CreateDirectory(Endpoint.Folder); }
         public void Dispose() { if (Directory.Exists(Endpoint.Folder)) { Directory.Delete(Endpoint.Folder, true); } }
     }
 
