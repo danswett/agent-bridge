@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -194,7 +195,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
                 }
             }
             JsonElement? launch = hasRegistryRecord && rec.TryGetProperty("launch", out var offer) && FleetLaunchOffers.Valid(offer) ? offer.Clone() : null;
-            machines.Add(new FleetMachine(id, f.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions, truncated, Name: name, LastSeen: LastSeen(f), HasRegistryRecord: hasRegistryRecord, Order: order)
+            machines.Add(new FleetMachine(id, f.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions.ToImmutableList(), truncated, Name: name, LastSeen: LastSeen(f), HasRegistryRecord: hasRegistryRecord, Order: order)
             { Launch = launch });
         }
         foreach (var entry in known)
@@ -328,13 +329,11 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         return result is FindRefusal refused ? throw new InvalidOperationException(refused.Reason) : result;
     }
 
-    static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine)
+    internal static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine)
     {
         var fleetScope = snapshot.FleetScope;
         var scope = snapshot.Machines.Where(x => machine is null || x.Id == machine).ToList();
-        var incomplete = scope.Where(x => x.Online && x.Truncated).Select(x => x.Id).ToList();
-        if (incomplete.Count > 0) { return new { result = "incomplete", fleetScope, machines = incomplete }; }
-        var hits = scope.Select(x => (Machine: x, Sessions: x.Sessions.Where(s => FleetSessionMatch.Matches(s, sessionId)).ToList())).Where(h => h.Sessions.Count > 0).ToList();
+        var hits = scope.Select(x => (Machine: x, Sessions: FleetSessionIndex.Find(x.Sessions, sessionId).ToList())).Where(h => h.Sessions.Count > 0).ToList();
         var live = hits.Where(h => h.Machine.Online).ToList();
         if (live.Any(h => !h.Machine.Verified && h.Machine.MessagingTrust != LiteFleetRoster.Trust)) { return new { result = "unverified", fleetScope, machines = live.Select(h => new FindMachine(h.Machine.Id, h.Machine.Name, Online: true)) }; }
         var cands = live.SelectMany(h => h.Sessions.Select(s => new FindSession(s.Id ?? s.Node, s.Node, h.Machine.Id, s.State, s.Since, true, h.Machine.Name, s.Model, SessionId: FleetSessionId.ForNode(s.SessionId, s.Node), Trust: h.Machine.MessagingTrust,
@@ -342,6 +341,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         if (cands.Count >= 2) { return new { result = "ambiguous", fleetScope, candidates = cands }; }
         if (cands.Count == 0)
         {
+            var incomplete = scope.Where(x => x.Online && x.Truncated).Select(x => x.Id).ToList();
+            if (incomplete.Count > 0) { return new { result = "incomplete", fleetScope, machines = incomplete }; }
             // Finish the scoped read and credential-rotation fence before surfacing a refusal.
             return new FindRefusal($"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline");
         }
