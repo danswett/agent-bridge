@@ -86,6 +86,30 @@ public class DurableMessageAdmissionTests
         e.Refuses(reason);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Target_agreement_failures_refuse_without_admitting(bool providerThrows)
+    {
+        using var e = new Example();
+        using var unavailable = P256KeyPair.FromAgreement(e.Current.TargetKey!.Public.ToArray(),
+            _ => providerThrows ? throw new CryptographicException() : new byte[31]);
+        e.Current = e.Current with { TargetKey = unavailable };
+        e.Refuses("device-proof");
+    }
+
+    [Theory]
+    [InlineData("claim", "binding")]
+    [InlineData("current", "account")]
+    [InlineData("opened-binding", "binding")]
+    public void Missing_admission_inputs_refuse_without_admitting(string field, string reason)
+    {
+        using var e = new Example();
+        Assert.Equal(reason, Assert.Throws<CapsuleException>(() => DurableMessageAdmission.Admit(
+            field == "opened-binding" ? null! : e.Opened, field == "claim" ? null! : e.Claim,
+            e.Body, e.Signature, e.Proof, field == "current" ? null! : e.Current)).Code);
+    }
+
     [Fact]
     public void All_pass_admits_only_a_message_and_retains_no_mutable_body_alias()
     {

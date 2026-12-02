@@ -89,7 +89,8 @@ the account. Strict low-S P-256 signatures and SHA-256 bind the
 principal, request, exact target, action and body. These are not lite envelopes.
 Fixed `CapsuleException.Code` refusals are `binding`, `principal`, `action`, `signature`,
 `device-proof`, `body-hash`, `account`, `killed`, `device-approval`, `target-incarnation`
-and `grant`; no refusal returns an admitted message. The result carries only a
+and `grant`; no refusal returns an admitted message. Device-key agreement failures
+(including an unavailable provider) refuse as `device-proof`. The result carries only a
 copied body and authenticated identities, never a priority/approval/renewal command.
 This is not acceptance storage, lane admission or permission to type: adapters must
 retain acceptance evidence, deduplicate reoffers and recheck current authority and

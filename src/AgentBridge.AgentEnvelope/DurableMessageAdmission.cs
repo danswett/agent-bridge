@@ -38,7 +38,9 @@ public static class DurableMessageAdmission
         var nonce = SHA256.HashData(SigningBytes(claim)); var b = claim.Binding;
         var info = Framing.F(Framing.Label("agent-bridge durable message device proof v1"),
             Framing.Utf8(b.Account), Framing.Utf8(b.SenderHost), Framing.Utf8(b.TargetHost));
-        var shared = local.Dh(peer);
+        byte[] shared;
+        try { shared = local.Dh(peer); }
+        catch (CryptographicException) { throw new CapsuleException("device-proof"); }
         try
         {
             var key = HKDF.DeriveKey(HashAlgorithmName.SHA256, shared, 32, nonce, info);
