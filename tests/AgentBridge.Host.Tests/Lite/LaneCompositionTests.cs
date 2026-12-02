@@ -32,9 +32,9 @@ public sealed class LaneCompositionTests : IDisposable
     public LaneCompositionTests() => Directory.CreateDirectory(root);
     public void Dispose() => Directory.Delete(root, true);
 
-    LaneComposition Create() => new(
+    LaneComposition Create(Func<DeliveryJournal>? openPriority = null) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flag },
-        () => kill, new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open, open);
+        () => kill, new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open, openPriority ?? open);
 
     static DeliveryJournal Memory() => new(new byte[32], _ => { }, _ => { });
     static DeliveryHeader Header(string id) => new("owner:user", id, null, DateTimeOffset.UnixEpoch, "normal", 0);
@@ -97,6 +97,22 @@ public sealed class LaneCompositionTests : IDisposable
         Assert.False(lane.HasPending("t"));
         Assert.Null(lane.Status(Guid.NewGuid(), "t", new("user")));
         Assert.Empty(Directory.GetFileSystemEntries(root));
+    }
+
+    [Fact]
+    public void Queue_reads_never_build_a_lane_and_hide_it_when_disabled()
+    {
+        var opens = 0;
+        open = () => { opens++; return Memory(); };
+        using var lane = Create(openPriority: Memory);
+        Assert.False(lane.ReadQueue("t").Available);
+        Assert.Equal(0, opens);
+        lane.Offer(Guid.NewGuid(), "t", new("user"), "body", () => true);
+        Assert.Equal(1, opens);
+        Assert.Single(lane.ReadQueue("t").Messages);
+        flag = false;
+        Assert.False(lane.ReadQueue("t").Available);
+        Assert.Equal(1, opens);
     }
 
     [Fact]

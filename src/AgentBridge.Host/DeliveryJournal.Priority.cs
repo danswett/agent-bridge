@@ -214,6 +214,7 @@ public sealed partial class DeliveryJournal
     {
         var id = (record.Session, record.Header.Id);
         latest[id] = record;
+        laneOrder[id] = ++position;
         replayed.Add(id);
         unverified.Add(id);
     }

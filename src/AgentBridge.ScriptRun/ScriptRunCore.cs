@@ -24,8 +24,14 @@ public interface ITokenSource
 
 public interface IChildStarter
 {
-    // Starts the program with exactly this environment block (Unicode, sorted, double-null terminated), waits, and returns its exit code.
-    Task<int> RunAsync(string program, IReadOnlyList<string> arguments, char[] environment, CancellationToken ct);
+    // Starts the program with exactly this environment block (Unicode, sorted, double-null terminated) and returns once it runs: the block is zeroed on return.
+    IChildProcess Start(string program, IReadOnlyList<string> arguments, char[] environment);
+}
+
+public interface IChildProcess : IDisposable
+{
+    // The child's exit code, once it has ended.
+    Task<int> WaitAsync(CancellationToken ct);
 }
 
 public sealed record ChildCommand(string Name, string Program, IReadOnlyList<string> Arguments, string? Script = null);
@@ -35,6 +41,13 @@ public sealed record ChildCommand(string Name, string Program, IReadOnlyList<str
 public static class CommandLine
 {
     static readonly HashSet<string> Interpreters = new(["pwsh.exe", "powershell.exe"], StringComparer.OrdinalIgnoreCase);
+    // Programs that run a script or another program from their surroundings (a profile, cmd's AutoRun), so never a program on their own. The pin has the same list.
+    static readonly HashSet<string> ScriptHosts = new(["cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "pwsh.exe", "powershell.exe", "powershell_ise.exe", "rundll32.exe",
+        "regsvr32.exe", "msiexec.exe", "conhost.exe", "wsl.exe", "bash.exe", "sh.exe", "python.exe", "pythonw.exe", "py.exe", "node.exe", "perl.exe", "ruby.exe", "java.exe",
+        "javaw.exe", "dotnet.exe"], StringComparer.OrdinalIgnoreCase);
+
+    // A program run on its own (#4643): a real .exe name, so Windows adds no extension and drops no trailing dot or space, with no ~ short-name alias, and no script host.
+    static bool Standalone(string file) => file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && !file.Contains('~') && !ScriptHosts.Contains(file);
     static readonly HashSet<string> PlainSwitches = ["nologo", "mta", "sta"];
     static readonly HashSet<string> ValuedSwitches = ["executionpolicy", "windowstyle"];
 
@@ -43,7 +56,8 @@ public static class CommandLine
         if (args.Count < 3 || args[1] != "--" || !ValidName(args[0]) || !Pinnable(args[2])) { return null; }
         var program = args[2];
         var rest = args.Skip(3).ToList();
-        if (!Interpreters.Contains(program[(program.LastIndexOfAny(['\\', '/']) + 1)..])) { return rest.Count == 0 ? new(args[0], program, rest) : null; }
+        var file = program[(program.LastIndexOfAny(['\\', '/']) + 1)..];
+        if (!Interpreters.Contains(file)) { return rest.Count == 0 && Standalone(file) ? new(args[0], program, rest) : null; }
         bool noProfile = false, nonInteractive = false;
         for (var i = 0; i < rest.Count; i++)
         {
@@ -109,30 +123,42 @@ public sealed class Launcher(IHostPort host, ITokenSource tokens, IChildStarter 
     {
         if (CommandLine.Parse(args) is not { } command) { return Refuse("bad-command"); }
         Admission admission;
+        // Every way out is a closed code (#4643): an unreachable, silent or cancelled host is unavailable; anything else it does is a refusal.
         try { admission = await host.AdmitAsync(command.Name, Version, ct); }
-        catch (HostUnavailableException) { return Refuse("host-unavailable"); }
-        catch (HostRefusedException) { return Refuse("refused"); }
-        // What the OS handed this process must be exactly what the host pinned (the same program and script), or nothing runs.
+        catch (Exception e) { return Refuse(e is HostUnavailableException or IOException or TimeoutException or OperationCanceledException ? "host-unavailable" : "refused"); }
+        // What the OS handed this process must be exactly what the host pinned (the same program and script), or nothing runs. The host's list is the action's files
+        // first (launcher, program, script) and then any the person added, so only those leading entries are compared.
         var expected = command.Script is null ? 2 : 3;
-        if (admission.Pinned.Count != expected || !Same(admission.Pinned[1], command.Program) || command.Script is { } script && !Same(admission.Pinned[2], script)) { return Refuse("refused"); }
+        if (admission.Pinned.Count < expected || !Same(admission.Pinned[1], command.Program) || command.Script is { } script && !Same(admission.Pinned[2], script)) { return Refuse("refused"); }
         // The token is read only after the host has admitted this caller, held as bytes, written straight into the child's environment block and zeroed on every path.
-        if (tokens.Read(admission.File) is not { } token) { return Refuse("refused"); }
+        byte[]? token;
+        try { token = tokens.Read(admission.File); }
+        catch (Exception) { token = null; }
+        if (token is null) { return Refuse("refused"); }
         char[]? block = null;
-        int exit;
+        IChildProcess child;
         try
         {
             block = Environment(environment, token);
-            try { exit = await starter.RunAsync(command.Program, command.Arguments, block, ct); }
-            catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception or InvalidOperationException) { return Refuse("bad-command"); }
+            child = starter.Start(command.Program, command.Arguments, block);
         }
+        catch (Exception) { return Refuse("bad-command"); }
         finally
         {
+            // Before the wait: the token is in this process only while the child is being started (design section 5).
             Array.Clear(token);
             if (block is not null) { Array.Clear(block); }
         }
+        int exit;
+        using (child)
+        {
+            // A wait that fails is no refusal (the child ran) and its outcome is unknown.
+            try { exit = await child.WaitAsync(ct); }
+            catch (Exception) { return 1; }
+        }
         // The host hears how it ended, best effort: a lost message is not a refusal and changes nothing.
         try { await host.FinishedAsync(admission.Id, exit, ct); }
-        catch (Exception e) when (e is IOException or HostRefusedException or HostUnavailableException or OperationCanceledException) { }
+        catch (Exception) { }
         return exit == Refusal ? 1 : exit;
     }
 
@@ -149,7 +175,8 @@ public sealed class Launcher(IHostPort host, ITokenSource tokens, IChildStarter 
     {
         var entries = environment.Where(p => !p.Key.StartsWith("AGENT_BRIDGE_", StringComparison.OrdinalIgnoreCase)).Select(p => (p.Key, (string?)p.Value))
             .Append((TokenVariable, null)).OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase).ToList();
-        var block = new char[entries.Sum(p => p.Key.Length + 1 + (p.Item2?.Length ?? token.Length) + 1) + 1];
+        // Pinned, so the collector never moves it and leaves a copy of the token behind.
+        var block = GC.AllocateArray<char>(entries.Sum(p => p.Key.Length + 1 + (p.Item2?.Length ?? token.Length) + 1) + 1, pinned: true);
         var at = 0;
         foreach (var (key, value) in entries)
         {

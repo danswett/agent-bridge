@@ -821,7 +821,12 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
 * **The card's choices are the host's**: its approved workspaces, its installed agents, Agency's
   profiles, the selected agent's models, efforts and context sizes (with `Agent default` first),
   and the host's resumable sessions as its launcher lists them (newest first, cut to
-  `newSession.resumeCount`, each titled as the daemon labels it), offered verbatim. They are
+  `newSession.resumeCount`, each titled as the daemon labels it), offered verbatim except that
+  **a resume option is chosen by its session's id**: every one ends with its own id's first eight
+  characters in brackets (added where the host's title does not already end so), so a label
+  keeps meaning the same session across refreshes; two sessions whose labels still come out alike are
+  not offered. An agent's `resume` setting is that whole label or the full id; a title alone, or
+  a value naming more than one session, is refused and nothing is resumed. They are
   read from the launcher every 30 s and when the agent selector changes; the configs are
   republished only when what they offer changes. A selector holding nothing usable (`unknown`
   after a Home Assistant restart, or a value no longer offered) is driven to the machine's
@@ -926,6 +931,7 @@ Where stage 5 knowingly differs from the daemon:
 | Difference | Why |
 |---|---|
 | A launched session's folder-trust prompt is never answered from Home Assistant | The host leaves trust to a person at the machine ([host-launch.md](host-launch.md)); the daemon's `trustFolders` is not carried over |
+| A resume option always ends with its session's id start, and a title alone resumes nothing; the daemon's newest session of a title has the title alone | A session's id identifies it; its title does not |
 | The transfer request (`sensor.agent_bridge_<slug>_transfer_request`) stays withdrawn | Sharing a session between machines is not a host feature yet |
 | Refusals the host makes itself (an unapproved workspace, an agent that is not installed) carry the host's reason, not the daemon's, on the card's path | The host's launcher decides what may start; the connector does not second-guess it |
 | Whether the card is served is decided when the connector starts | The host's launcher does not come and go while it runs |

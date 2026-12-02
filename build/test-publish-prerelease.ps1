@@ -204,13 +204,6 @@ function global:gh {
     } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/compare/*") {
         if ($global:PpCompare -eq 'fail') { $global:LASTEXITCODE = 1; return }
         $global:PpCompare
-    } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/actions/workflows/ci.yml/runs?*") {
-        # Main's CI runs, and each run's jobs, for publish-pending.ps1.
-        if ($global:PpRuns -is [string]) { $global:LASTEXITCODE = 1; return }
-        foreach ($r in $global:PpRuns) { $r | ConvertTo-Json -Compress }
-    } elseif ($a[0] -eq 'api' -and $a[1] -match '^repos/[^/]+/[^/]+/actions/runs/(\d+)/jobs\?') {
-        foreach ($j in @($global:PpJobs[$Matches[1]])) { if ($j) { $j | ConvertTo-Json -Compress } }
-    } elseif ($a[0] -eq 'api' -and $a[1] -eq '-X' -and $a[2] -eq 'POST' -and $a[3] -like "repos/$repo/actions/jobs/*/rerun") {
     } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/commits/*") {
         'The commit being built (#200)'
     } else { throw "stand-in gh: unexpected $($a -join ' ')" }
@@ -339,7 +332,7 @@ function Reset([int]$prereleases = 0) {
     $global:PpPublishedBody = $null
     $global:PpListFailures = 0; $global:PpListings = 0; $global:PpFailListAfter = -1; $global:PpDeleteFailures = 0; $global:PpDeleteGoesThrough = $false; $global:PpSleeps.Clear()
     $global:PpMain = @($ancestor, $commit, $descendant); $global:PpTagSha = @{}; $global:PpTagType = 'commit'; $global:PpTagRef = $null; $global:PpAncestry = $null
-    $global:PpSelect = $null; $global:PpNow = $null; $global:PpRuns = @(); $global:PpJobs = @{}
+    $global:PpSelect = $null; $global:PpNow = $null
     for ($i = 1; $i -le $prereleases; $i++) { New-PpRelease "v0.1.$(500 + $i)" }
     if (Test-Path $scratch) { Remove-Item $scratch -Recurse -Force }
 }
@@ -721,7 +714,7 @@ Check 'A green run whose newest release is under 15 minutes old publishes nothin
     Assert (@(Uploads).Count -eq 0) "uploads: $(Uploads)"
     Assert (-not ($global:PpCalls | Where-Object { $_ -like 'gh api -X*' -or $_ -like 'gh release*' })) "writes: $($global:PpCalls -join '; ')"
     Assert (-not ($global:PpReleases | Where-Object tag_name -EQ 'v0.1.600')) 'a deferred run left a release or a draft'
-    Assert ($run.Plan -like '*::warning::*v0.1.600 waits*v0.1.504*15-minute*publish-pending*') "plan: $($run.Plan)"
+    Assert ($run.Plan -like '*::warning::*v0.1.600 waits*v0.1.504*15-minute*native publish-pending command*') "plan: $($run.Plan)"
     Assert ($run.Output -ceq 'deferred=true') "output: '$($run.Output)'"
 }
 
@@ -743,7 +736,7 @@ Check 'At 15 minutes the run publishes; the newest release is the last published
 Check "A deferred run's changes are never dropped: main's next run that passes publishes them with its own" {
     # S -> A -> B. A's run (0.1.600) is deferred; it leaves nothing to block a later run. B's run
     # (0.1.601), 40 minutes on, publishes B, which holds A, its notes running from the release
-    # before A's, so A's changes are listed. With main idle, publish-pending re-runs A (below).
+    # before A's, so A's changes are listed. Idle-main re-runs are covered by PublishPendingCommandTests.
     Reset 3
     $global:PpNow = $spacingNow
     New-PpRelease 'v0.1.504' $true $false $spacingNow.AddMinutes(-5).ToString('o')
@@ -755,66 +748,6 @@ Check "A deferred run's changes are never dropped: main's next run that passes p
     & $publishScript -Version '0.1.601' -ReleasesDir $dirs -Repository $repo -Commit $descendant -MainHead $descendant 6>$null
     Assert (@(Uploads).Count -eq 2 -and -not (Uploads | Where-Object { $_ -notlike "*--tag v0.1.601 --targetCommitish $descendant *" })) "B didn't publish: $(Uploads)"
     Assert ((Get-Notes) -like "*target_commitish=$descendant *previous_tag_name=v0.1.504") "B's notes don't cover A: $(Get-Notes)"
-}
-
-$pendingScript = Join-Path $PSScriptRoot 'publish-pending.ps1'
-function New-PpRun([long]$number, [string]$sha, [string]$status = 'completed', [string]$conclusion = 'success', [int]$attempt = 1, [int]$startedMinutes = -50) {
-    [pscustomobject]@{ id = 9000 + $number; run_number = $number; run_attempt = $attempt; head_sha = $sha; status = $status; conclusion = $conclusion; created_at = $spacingNow.AddMinutes($startedMinutes).ToString('o') }
-}
-function Set-PpPending {
-    # Release v0.1.504 at T on the ancestor; main's run 600 of the commit passed quality-gate and its
-    # publish job (7600) succeeded, deferred.
-    Reset 3
-    New-PpRelease 'v0.1.504' $true $false $spacingNow.ToString('o')
-    $global:PpRuns = @(New-PpRun 600 $commit)
-    $global:PpJobs = @{ '9600' = @([pscustomobject]@{ id = 7599; name = 'quality-gate'; conclusion = 'success' }, [pscustomobject]@{ id = 7600; name = 'publish'; conclusion = 'success' }) }
-}
-function Invoke-Pending([int]$minutes) { $global:PpNow = $spacingNow.AddMinutes($minutes); & $pendingScript -Repository $repo 6>&1 | Out-String }
-function Reruns { @($global:PpCalls | Where-Object { $_ -like 'gh api -X POST *rerun*' }) }
-
-Check 'Release at T, green at T+5, no push: the pending check re-runs the deferred publish, published at T+15' {
-    Set-PpPending
-    $global:PpNow = $spacingNow.AddMinutes(5)
-    Invoke-Publish '0.1.600'
-    Assert (@(Uploads).Count -eq 0) "published inside the spacing: $(Uploads)"
-    $said = Invoke-Pending 10
-    Assert (@(Reruns).Count -eq 0 -and $said -like '*v0.1.600 waits*') "re-ran at T+10: $(Reruns); said: $said"
-    $said = Invoke-Pending 15
-    Assert ((Reruns) -ceq "gh api -X POST repos/$repo/actions/jobs/7600/rerun") "T+15: $(Reruns); said: $said"
-    # The re-run is that publish job again, under the lock.
-    Remove-Item (Get-PpDir 'win'), (Get-PpDir 'win-arm64') -Recurse -Force
-    Invoke-Publish '0.1.600'
-    $r = $global:PpReleases | Where-Object tag_name -EQ 'v0.1.600'
-    Assert ($r -and -not $r.draft -and [DateTimeOffset]::Parse($r.published_at) -eq $spacingNow.AddMinutes(15)) "release: $($r | ConvertTo-Json -Compress)"
-    # Released, nothing is pending: the next tick re-runs nothing.
-    $global:PpCalls.Clear()
-    $said = Invoke-Pending 20
-    Assert (@(Reruns).Count -eq 0) "re-ran a released version: $said"
-}
-
-Check 'The pending check re-runs only the newest run whose quality-gate and publish passed, a bounded number of times, and nothing it cannot read' {
-    foreach ($case in @(
-        @{ Name = 'a waived red run (Arm64, #2454)'; Set = { $global:PpRuns[0].conclusion = 'failure' }; Reruns = 1 },
-        @{ Name = 'a newer run red'; Set = { $global:PpRuns += New-PpRun 601 $descendant 'completed' 'failure' }; Reruns = 1 },
-        @{ Name = 'a newer run still going'; Set = { $global:PpRuns += New-PpRun 601 $descendant 'in_progress' $null }; Reruns = 0 },
-        @{ Name = 'a newer run stuck for 4 hours'; Set = { $global:PpRuns += New-PpRun 601 $descendant 'in_progress' $null 1 -240 }; Reruns = 1 },
-        @{ Name = 'quality-gate failed'; Set = { $global:PpJobs['9600'][0].conclusion = 'failure' }; Reruns = 0 },
-        @{ Name = 'no publish job (the app unchanged)'; Set = { $global:PpJobs['9600'] = @($global:PpJobs['9600'][0]) }; Reruns = 0 },
-        @{ Name = 'its version released'; Set = { New-PpRelease 'v0.1.600' $true $false $spacingNow.ToString('o') }; Reruns = 0 },
-        @{ Name = 'its tag surviving a deleted release'; Set = { $global:PpTags.Add('refs/tags/v0.1.600') }; Reruns = 0 },
-        @{ Name = 'a fifth attempt'; Set = { $global:PpRuns[0].run_attempt = 5 }; Reruns = 0; Says = '*::warning::*run 600 was run 5 times*' },
-        @{ Name = 'a commit behind the latest release'; Set = { $global:PpTagSha['v0.1.504'] = $descendant }; Reruns = 0 },
-        @{ Name = 'runs that cannot be read'; Set = { $global:PpRuns = 'fail' }; Reruns = 0; Says = '*::warning::*the next check tries again*' },
-        @{ Name = 'a release time that cannot be read'; Set = { New-PpRelease 'v0.1.100' $false $false 'not a time' }; Reruns = 0; Says = '*::warning::*publication time*the next check tries again*' },
-        @{ Name = 'a release dated in the future'; Set = { New-PpRelease 'v0.1.100' $false $false $spacingNow.AddMinutes(30).ToString('o') }; Reruns = 0; Says = '*::warning::*in the future*' }
-    )) {
-        Set-PpPending
-        & $case.Set
-        $said = Invoke-Pending 20
-        Assert (@(Reruns).Count -eq $case.Reruns) "$($case.Name): re-runs $(Reruns); said: $said"
-        if ($case.Contains('Says')) { Assert ($said -like $case.Says) "$($case.Name): said: $said" }
-        Assert ($global:LASTEXITCODE -eq 0) "$($case.Name): exit $global:LASTEXITCODE"
-    }
 }
 
 Check 'The critical-fix override publishes inside the spacing, says so in the run and the notes, and skips no other check' {

@@ -25,6 +25,8 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly Action<string> log;
     readonly Dictionary<(string, string), DeliveryJournalRecord> latest = [];
     readonly Dictionary<(string, string), DeliveryJournalRecord> handoffs = [];
+    readonly HashSet<(string, string)> handoffHistory = [];
+    readonly HashSet<(string, string)> droppedHistory = [];
     readonly Dictionary<(string, char), long> reserved = [];
     readonly HashSet<(string, string)> replayed = [];
     readonly HashSet<(string, string)> unverified = [];
@@ -52,6 +54,9 @@ public sealed partial class DeliveryJournal : IDisposable
         foreach (var r in records)
         {
             var validState = Enum.TryParse<DeliveryState>(r.State, true, out var state) && Enum.IsDefined(state);
+            var id = (r.Session, r.Header.Id);
+            // Quarantine must not erase a possible submission when a later authentic enqueue reappears.
+            if (validState && state == DeliveryState.Handoff) { handoffHistory.Add(id); }
             if (validState && state == DeliveryState.Priority) { ReplayPriority(r, facts); continue; }
             var refused = RefusePriorityChain(r, facts);
             if (!validState || r.Capability is not null || r.PriorityReason is not null || r.PriorityPrevious is not null ||
@@ -60,13 +65,14 @@ public sealed partial class DeliveryJournal : IDisposable
                 if (refused) { UnconfirmedReplay(r); continue; }
                 throw new InvalidDataException("Delivery journal evidence cannot enter legacy replay.");
             }
-            var id = (r.Session, r.Header.Id);
+            if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
             if (r.Header.N != 0 && (refused || state is not (DeliveryState.Enqueued or DeliveryState.Demoted)))
             { unverified.Add(id); log("delivery journal body unavailable; replay is unconfirmed and inert for authority"); }
             // A MAC-valid zero-body record linked to refused priority evidence is still inert history, never Dropped.
             else if (refused) { unverified.Add(id); }
             else { unverified.Remove(id); }
             latest[id] = r;
+            laneOrder[id] = ++position;
             replayed.Add(id);
             if (state != DeliveryState.Handoff || refused && r.Header.Seq is null) { continue; }
             _ = DeliveryEnvelope.Format(r.Header, "");
@@ -102,7 +108,7 @@ public sealed partial class DeliveryJournal : IDisposable
         lock (gate)
         {
             var key = (session, id);
-            return replayed.Contains(key) ? unverified.Contains(key) || handoffs.ContainsKey(key) ? DeliveryState.Unconfirmed : DeliveryState.Dropped :
+            return replayed.Contains(key) ? unverified.Contains(key) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) ? DeliveryState.Unconfirmed : DeliveryState.Dropped :
                 latest.TryGetValue(key, out var r) ? Enum.Parse<DeliveryState>(r.State, true) : null;
         }
     }
@@ -154,6 +160,8 @@ public sealed partial class DeliveryJournal : IDisposable
                 return DeliveryState.Unconfirmed;
             }
             latest[id] = record;
+            laneOrder[id] = ++position;
+            if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
             replayed.Remove(id);
             unverified.Remove(id);
             if (state == DeliveryState.Handoff)
