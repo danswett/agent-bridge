@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Transport;
 using Azure;
 using Azure.Identity;
@@ -21,10 +22,12 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
     public const string Queued = "queued", DeliveredToHost = "delivered-to-host";
     readonly TimeProvider clock = time ?? TimeProvider.System;
     public sealed record Offer(Guid Request, string SenderHost, string Principal, string Session, byte[] Capsule);
-    public sealed record Receipt(Guid Request, string State);
+    public sealed record Receipt(Guid Request, string State, string? Reason = null);
     public sealed record Delivery(Offer Message, DateTimeOffset AcceptedAt);
     sealed record Entry(Guid Request, string SenderHost, string Principal, string Session,
-        string Digest, byte[]? Capsule, DateTimeOffset AcceptedAt, string State);
+        string Digest, byte[]? Capsule, DateTimeOffset AcceptedAt, string State,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Reason = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? ReceiptExpiresAt = null);
     sealed record Document(int Version, List<Entry> Entries);
 
     public Task<Receipt> AcceptAsync(string account, string host, Offer offer, CancellationToken ct = default)
@@ -43,7 +46,7 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
                 if (prior.SenderHost != offer.SenderHost || prior.Principal != offer.Principal ||
                     prior.Session != offer.Session || prior.Digest != digest)
                 { throw new RelayQueueException("request-conflict"); }
-                return (new Receipt(prior.Request, prior.State), false);
+                return (new Receipt(prior.Request, prior.State, prior.Reason), false);
             }
             if (entries.Count >= MaxMessages) { throw new RelayQueueException("queue-bound"); }
             entries.Add(new(offer.Request, offer.SenderHost, offer.Principal, offer.Session,
@@ -73,7 +76,7 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
             if (index < 0) { throw new RelayQueueException("not-found"); }
             var entry = entries[index];
             if (session is not null && entry.Session != session) { throw new RelayQueueException("request-conflict"); }
-            if (entry.State == DeliveredToHost) { return (new Receipt(request, entry.State), false); }
+            if (entry.State != Queued) { return (new Receipt(request, entry.State, entry.Reason), false); }
             // Preserve the digest and binding after retirement so an old UUID cannot acquire new text.
             entries[index] = entry with { Capsule = null, State = DeliveredToHost };
             return (new Receipt(request, DeliveredToHost), true);
@@ -85,7 +88,11 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
             var (_, document) = await ReadAsync(Name(account, host), token);
             var entry = document.Entries.Find(e => e.Request == request &&
                 string.Equals(e.SenderHost, senderHost, StringComparison.OrdinalIgnoreCase) && e.Principal == principal);
-            return entry is null ? null : new Receipt(request, entry.State);
+            if (entry is null) { return null; }
+            // Check ownership before retention so another sender cannot detect even an expired receipt.
+            if (entry.ReceiptExpiresAt is { } expires && clock.GetUtcNow() >= expires)
+            { throw new RelayQueueException("receipt-expired"); }
+            return new Receipt(request, entry.State, entry.Reason);
         }, ct);
 
     // Called on host reconnect by a future wire adapter. True must mean an authenticated host
@@ -148,7 +155,9 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
         {
             if (e is null || e.Request == Guid.Empty || !ids.Add(e.Request) || !Wire.IsDeviceId(e.SenderHost) ||
                 !Text(e.Principal) || !Text(e.Session) || e.Digest is not { Length: 64 } ||
-                e.State is not (Queued or DeliveredToHost) ||
+                e.State is not (Queued or DeliveredToHost or "delivered-to-session" or "failed") ||
+                (e.State == "failed" ? e.Reason is not ("expired" or "queue-bound" or "target-ended" or "revoked" or "key-unavailable")
+                    : e.Reason is not null) || (e.State == Queued && e.ReceiptExpiresAt is not null) ||
                 (e.State == Queued ? e.Capsule is not { Length: > 0 and <= MaxCapsuleBytes } ||
                     Convert.ToHexString(SHA256.HashData(e.Capsule)) != e.Digest : e.Capsule is not null))
             { throw new InvalidDataException(); }

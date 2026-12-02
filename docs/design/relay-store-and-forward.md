@@ -154,6 +154,9 @@ lookup; then TTL/bounds, roster/ended-seat handling and rollout. Each PR stays
 below 400 whole lines.
 The inert `RelayMessageQueue` and per-socket `RelayMessageHandlers` cores are
 implemented, including periodic shared-store reconciliation and bounded retry.
+An inert receipt-query handler now reads sender-authorized mailbox receipts,
+including stored terminal outcomes and optional receipt-retention deadlines.
+Terminal outcome/retention writers and policy remain deferred; no TTL or GC runs.
 Production socket/admission adapters and worker lifecycle wiring remain deferred.
 Do not advertise the capability until all required production pieces exist.
 Mixed versions explicitly report unsupported; never downgrade an accepted

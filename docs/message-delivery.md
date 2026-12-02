@@ -74,6 +74,12 @@ approved target socket's exact-session ack commits retirement. The production
 socket adapter/worker lifecycle wiring, capsule/profile and host adapter remain deferred.
 Receipts are never purged: document bytes impose a permanent mailbox lifetime
 ceiling, often below 1024 entries. Production admission also requires receipt GC.
+An inert `RelayMessageReceiptHandler` answers `message-receipt` using the authenticated
+account, sender device/principal and explicit target host/request. Other senders see
+the same `not-found` as unknown; owners separately see `receipt-expired` or storage
+`unavailable`. Stored terminal states preserve fixed failure reasons. Optional
+`ReceiptExpiresAt` is read-only retention metadata here: outcome/retention writers,
+policy and GC remain deferred, as do dispatch, CLI and the legacy replay lookup.
 
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
