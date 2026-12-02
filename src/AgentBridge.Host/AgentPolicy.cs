@@ -23,6 +23,7 @@ public sealed record AgentPolicy
     public bool LaunchEnabled { get; init; }
     // The fleet launch route (launch:fleet script credentials). Off until the owner sets agents.fleetLaunch.enabled in config.json; never read from a wire request (#2770).
     public bool FleetLaunchEnabled { get; init; }
+    public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
     public string IssueLaunched { get; init; } = ScopeNone;
@@ -54,6 +55,9 @@ public sealed record AgentPolicy
             switch (p.Name)
             {
                 case "enabled": policy = policy with { Enabled = Bool(p.Value, "agents.enabled", problems) }; break;
+                case "fleetRoleLaunch":
+                    policy = policy with { FleetRoleLaunch = FleetRoleLaunchPolicy.Read(p.Value, problems) };
+                    break;
                 case "fleet":
                     if (!Object(p.Value, "agents.fleet", problems, out var fleet)) { return Denied(problems); }
                     foreach (var f in fleet.EnumerateObject())

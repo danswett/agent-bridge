@@ -1,5 +1,12 @@
 # Agent launch scope: ask-only launches by agents, with an hourly cap and an audit (#1403)
 
+**Fleet exception superseded, December 1, 2026, 21:35/21:40 PT:**
+the dispatcher/per-process-grant fleet proposal below is historical.
+[Standing role launch and fenced succession](fleet-launch-by-role.md), tracked in
+[5054](https://github.com/danswett/agent-bridge/issues/5054), is the new fleet direction.
+Ordinary non-fleet agent restrictions remain; no replacement path is available
+merely because this design changed, and existing runtime refusals must not be bypassed.
+
 **Status: design for the owner's sign-off. No code changes with this note.** Slice 2a of the
 Home Assistant retirement epic (#1396). It decides what slices 2b (#1404), 2c (#1413) and 2d
 (the fleet repository's #106) build. It narrows [agent-principals.md](agent-principals.md) §3 and §5
