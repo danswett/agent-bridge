@@ -110,7 +110,8 @@ public sealed class AppCiSbomTests : IDisposable
         if (OperatingSystem.IsWindows())
         {
             using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe",
-                ["/c", "mklink", "/J", Path.Combine(Publish, "ThirdPartyNotices"), target]) { CreateNoWindow = true })!;
+                ["/c", "mklink", "/J", Path.Combine(Publish, "ThirdPartyNotices"), target])
+            { CreateNoWindow = true })!;
             process.WaitForExit();
             Assert.Equal(0, process.ExitCode);
         }
