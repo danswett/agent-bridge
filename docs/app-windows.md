@@ -1132,7 +1132,7 @@ connector's Install button on a machine the dashboard drives.
   its age read from the API's `published_at` under the publish lock (`build/release-spacing.ps1`). A run inside that, or
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle: every 5
-  minutes `publish-pending.yml` runs `build/publish-pending.ps1`, which takes main's newest finished CI run whose
+  minutes `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO`, which takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,
   its commit follows the latest release's and the window is open, re-runs its `publish` job, at most 4 times. So a release
