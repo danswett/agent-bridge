@@ -262,7 +262,7 @@ An explicit `remoteFolderTrust` or `remoteFolderTrustDevices` field retains the 
 No CLI trusted-folder entry is created and no trust is accepted automatically.
 
 The local App does not need relay, pairing, or remote-trust settings. Its pipe request is
-`{ "request": UUID, "question": id, "choice": "trust" | "quit" }`, without a signed command.
+`{ "request": UUID, "question": id, "choice": "trust" | "remember" | "quit" }`, without a signed command.
 Fresh App process ancestry, no agent/script credential, and an open local channel are required;
 CLI, agent, script and untraceable callers are refused. This authority is checked again before
 every key, including under the injector's typing slot. The same window, highlight, idempotency
