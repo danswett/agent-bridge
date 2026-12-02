@@ -77,6 +77,10 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               Exits 0 when spacing is clear (or no published release exists), 1 for an age
               under 15 minutes, 2 for invalid/unreadable input. This spacing-only query
               never grants publish permission and never fetches or publishes anything.
+          release-full-run --sha SHA [--repository OWNER/REPO] [--rows JSON]
+              Without rows, prints the bounded FULL-run API path scoped to repository and SHA.
+              With a JSON array of TSV rows, prints the first exact-SHA main push, workflow_run
+              or workflow_dispatch row as JSON (Id, Conclusion), or null. No network or publish.
         """;
 
     [Theory]
