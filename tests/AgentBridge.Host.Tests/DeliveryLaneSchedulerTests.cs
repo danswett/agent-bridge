@@ -108,6 +108,54 @@ public sealed class DeliveryLaneSchedulerTests
     }
 
     [Fact]
+    public async Task Queue_reads_show_pending_metadata_without_handing_off_or_writing_evidence()
+    {
+        using var f = new Fake();
+        var id = Guid.NewGuid().ToString();
+        f.Scheduler.Enqueue("target", new("agent:user (Sender)", id, null, f.Clock.GetUtcNow(), "fyi", 0),
+            "first line\nsecond line", DeliveryClass.Agent);
+        f.Add("another", session: "other");
+        var writes = f.Disk.Count;
+        f.Clock.Advance(TimeSpan.FromSeconds(15));
+        var queue = f.Scheduler.ReadQueue("target");
+        var message = Assert.Single(queue.Messages);
+        Assert.True(queue.Available);
+        Assert.False(queue.Durable);
+        Assert.Equal(1, queue.Count);
+        Assert.Equal(("agent:user (Sender)", "fyi", "first line", 15L),
+            (message.Sender, message.Priority, message.Preview, message.AgeSeconds));
+        Assert.Equal(System.Text.Encoding.UTF8.GetByteCount("first line second line"), message.SizeBytes);
+        Assert.Equal(writes, f.Disk.Count);
+        Assert.Empty(f.Sent);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Empty(f.Scheduler.ReadQueue("target").Messages);
+    }
+
+    [Fact]
+    public void Queue_reads_bound_the_wire_size_and_do_not_recreate_restart_lost_payloads()
+    {
+        using var f = new Fake();
+        for (var i = 0; i < 30; i++)
+        {
+            f.Scheduler.Enqueue("target", new("agent:user", "m" + i, null, f.Clock.GetUtcNow(), "normal", 0),
+                string.Concat(Enumerable.Repeat(char.ConvertFromUtf32(0x1f600), 100)), DeliveryClass.Agent);
+        }
+        var queue = f.Scheduler.ReadQueue("target");
+        Assert.Equal(30, queue.Count);
+        Assert.True(queue.Truncated);
+        Assert.InRange(queue.Messages.Count, 1, 20);
+        Assert.True(ProtocolJson.ByteCount(queue) <= 8 * 1024);
+        Assert.All(queue.Messages, m =>
+        {
+            Assert.True(System.Text.Encoding.UTF8.GetByteCount(m.Preview) <= 160);
+            Assert.Equal(400, m.SizeBytes);
+        });
+        using var restarted = new Fake(f.Records);
+        Assert.Empty(restarted.Scheduler.ReadQueue("target").Messages);
+        Assert.Empty(restarted.Disk);
+    }
+
+    [Fact]
     public async Task Revocation_tells_the_sender_with_its_own_closed_cause()
     {
         using var f = new Fake(dispatch: true);
