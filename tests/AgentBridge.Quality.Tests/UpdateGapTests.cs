@@ -43,7 +43,7 @@ public sealed class UpdateGapTests
     public void Handoff_keeps_paths_as_single_arguments_and_waits_for_the_old_app()
     {
         Assert.Equal(new[] { "--silent", "apply", "--package", @"C:\scratch space\app.nupkg", "--waitPid", "42",
-            "--rootDir", @"C:\scratch space\root", "--packageDir", @"C:\scratch space\root\packages",
+            "--rootDir", @"C:\scratch space\root", "--packageDir", Path.Combine(@"C:\scratch space\root", "packages"),
             "--log", @"C:\scratch space\update.log", "--", "--demo" },
             UpdateGap.ApplyArguments(@"C:\scratch space\app.nupkg", 42, @"C:\scratch space\root", @"C:\scratch space\update.log"));
     }
