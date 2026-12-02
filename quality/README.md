@@ -1563,6 +1563,10 @@ the existing Fleet dispatcher/feedback caller. Part of [the native form cut](htt
   either exists for that culprit or `main-red` issue, later runs do nothing. It refuses to revert from a shallow history. It never arms or merges: Quality gates the revert like
   any PR. It runs in a GitHub Actions job, so no machine owns it; its state is the branch, PR and issue on GitHub.
   Offline test: `quality/test-revert-culprit.ps1`.
+  The internal native `RevertCulprit` evaluator has focused offline tests in
+  `RevertCulpritTests`; missing evidence requests the next read, preserving green-main
+  short-circuiting. It shares pure spell calculation with `RedMinutesCommand`.
+  This is not a registered command or caller migration; scripts and workflows stay active.
 - **Red minutes on main** (owner target, 2026-11-09): `pwsh quality/red-minutes.ps1` prints how long
   main's CI was red over the last 24 h, the same way the main guardian counts it (a spell runs from a
   failed push run of `ci.yml` to the next success; cancelled and running runs say nothing). Target:
