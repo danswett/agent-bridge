@@ -32,6 +32,7 @@ public sealed class TrustCard : Observable
     public string Warning => Question.Warning ?? "";
     public bool ShowWarning => Question.Warning is { Length: > 0 };
     public bool CanAnswer { get; private set; }
+    public bool CanRemember => CanAnswer && Question.Kind == AgentKind.Copilot && page.CanRemember(this);
     public bool ShowResend { get; private set; }
     public string AtMachine { get; private set; } = "";
     public bool ShowAtMachine => AtMachine.Length > 0;
@@ -43,6 +44,7 @@ public sealed class TrustCard : Observable
     public string State { get; private set; } = "waiting";
 
     public void Trust() => page.AnswerTrust(this, TrustProtocol.Trust);
+    public void Remember() { if (CanRemember) { page.AnswerTrust(this, "remember"); } }
     public void Quit() => page.AnswerTrust(this, TrustProtocol.Quit);
     public void Resend() => page.ResendTrust(this);
     public Task AllowHereAsync() => page.AllowHereAsync();
@@ -57,6 +59,7 @@ public sealed class TrustCard : Observable
         }
         if (Title != title) { Title = title; Raise(nameof(Title)); }
         if (CanAnswer != canAnswer) { CanAnswer = canAnswer; Raise(nameof(CanAnswer)); }
+        Raise(nameof(CanRemember));
         if (ShowResend != resend) { ShowResend = resend; Raise(nameof(ShowResend)); }
         if (AtMachine != atMachine) { AtMachine = atMachine; Raise(nameof(AtMachine)); Raise(nameof(ShowAtMachine)); }
         if (ShowAllowHere != allowHere) { ShowAllowHere = allowHere; Raise(nameof(ShowAllowHere)); }
@@ -208,7 +211,7 @@ public sealed partial class LaunchViewModel
     // What an answer's progress or outcome says (describeTrust in the PWA).
     static (string Text, Tone Tone) DescribeTrust(Delivery d, TrustAnswer a, string label, string machineName)
     {
-        var trust = a.Choice == TrustProtocol.Trust;
+        var trust = a.Choice != TrustProtocol.Quit;
         switch (d.State)
         {
             case DeliveryState.Sending:
@@ -257,6 +260,8 @@ public sealed partial class LaunchViewModel
         if (via.Deliveries.Get(TrustKey + question.Id) is { State: DeliveryState.Done } done && done.Request == sent.Request) { OnTrustDelivery(m, done); }
         else { DrawTrust(); }
     }
+
+    internal bool CanRemember(TrustCard card) => card.MachineKey == Machine.LocalKey && main.Local.Host.Can(HostOps.LaunchFolder);
 
     // After an error: that same request again, which the machine answers with its first outcome.
     internal void ResendTrust(TrustCard card)

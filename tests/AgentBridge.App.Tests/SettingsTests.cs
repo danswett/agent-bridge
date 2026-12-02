@@ -100,6 +100,35 @@ public sealed class SettingsTests : IAsyncLifetime
 
     Task Connected() => Wait.UntilAsync(() => settings.HostRunning && connection.Status is not null, "the connection");
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Fixed_launch_folder_preview_is_read_only_until_the_person_confirms(bool confirm)
+    {
+        host.Capabilities.Add(HostOps.LaunchFolder);
+        host.On(HostOps.LaunchFolder, data => data.TryGetProperty("confirmed", out _)
+            ? JsonSerializer.SerializeToElement(new LaunchResult(LaunchOutcome.Unconfirmed, "Trust question waiting"), ProtocolJson.Options)
+            : JsonSerializer.SerializeToElement(new { path = @"C:\launch", baseline = "snapshot" }));
+        await Connected();
+        await Wait.UntilAsync(() => settings.CanSetUpLaunchFolder, "folder setup");
+        var consent = Assert.IsType<LaunchFolderConsent>(await settings.PreviewLaunchFolderAsync());
+        Assert.Contains(@"C:\launch", consent.Text, StringComparison.Ordinal);
+        Assert.Single(host.Sent(HostOps.LaunchFolder));
+        var opened = false;
+        settings.LaunchFolderOpened += () => opened = true;
+        if (confirm) { await settings.OpenLaunchFolderAsync(consent); }
+        Assert.Null(settings.Error);
+        Assert.Equal(confirm, opened);
+        Assert.Equal(confirm ? 2 : 1, host.Sent(HostOps.LaunchFolder).Count);
+        if (confirm)
+        {
+            var sent = host.Sent(HostOps.LaunchFolder).Last();
+            Assert.True(sent.GetProperty("confirmed").GetBoolean());
+            Assert.Equal(consent.Path, sent.GetProperty("path").GetString());
+            Assert.Equal(consent.Baseline, sent.GetProperty("baseline").GetString());
+        }
+    }
+
     [Fact]
     public async Task The_reply_Return_choice_is_local_persisted_and_updates_existing_cards_at_once()
     {
@@ -918,7 +947,7 @@ public sealed class SettingsTests : IAsyncLifetime
         var fresh = SetupGuide.Steps(true, [Row(Agent("claude", "Claude Code", ReadinessState.NeedsAction, installation: ReadinessState.Missing))], false);
         Assert.Equal(("Done", "Next", "Later"), (Mark(fresh, "bridge"), Mark(fresh, "install"), Mark(fresh, "hooks")));
         Assert.Contains("Install CLI on one of the agents below", fresh.Single(x => x.Id == "install").Detail);
-        Assert.Equal("Next, step 2 of 6, Install an agent's CLI. Choose Install CLI on one of the agents below.", fresh.Single(x => x.Id == "install").AccessibleName);
+        Assert.Equal("Next, step 2 of 7, Install an agent's CLI. Choose Install CLI on one of the agents below.", fresh.Single(x => x.Id == "install").AccessibleName);
 
         var installed = SetupGuide.Steps(true, [Row(Agent("claude", "Claude Code", ReadinessState.NeedsAction))], false);
         Assert.Equal(("Done", "Next"), (Mark(installed, "install"), Mark(installed, "hooks")));

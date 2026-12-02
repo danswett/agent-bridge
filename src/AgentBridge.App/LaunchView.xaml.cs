@@ -105,6 +105,7 @@ public sealed partial class LaunchView : UserControl
 
     static TrustCard? CardOf(object sender) => (sender as FrameworkElement)?.DataContext as TrustCard;
     void OnTrust(object sender, RoutedEventArgs e) => CardOf(sender)?.Trust();
+    void OnRemember(object sender, RoutedEventArgs e) => CardOf(sender)?.Remember();
     void OnQuit(object sender, RoutedEventArgs e) => CardOf(sender)?.Quit();
     void OnTrustResend(object sender, RoutedEventArgs e) => CardOf(sender)?.Resend();
     async void OnTrustAllow(object sender, RoutedEventArgs e) { if (CardOf(sender) is { } c) { await c.AllowHereAsync(); } }

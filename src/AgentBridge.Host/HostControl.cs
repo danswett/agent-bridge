@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -75,6 +76,10 @@ public sealed class HostControlOptions
     public LifecycleCoordinator? Lifecycle { get; init; }
     public AgentVerificationService? AgentVerification { get; init; }
     public AgentCliSignInService? AgentSignIn { get; init; }
+    public Func<LaunchConfig>? LaunchFolderConfig { get; init; }
+    public Action<WorkspaceConfig>? ApplyLaunchFolder { get; init; }
+    public Func<LaunchRequest, Task<LaunchResult>>? OpenLaunchFolder { get; init; }
+    internal Func<string, bool> LaunchFolderSystemCheck { get; init; } = Folders.IsSystemDirectory;
     // Approve-gesture enrollment's descriptor and attempt state (HostEnrollment), app-only on the pipe.
     public Func<(string? Descriptor, string? Refusal)>? EnrollDescribe { get; init; }
     public Func<string>? EnrollStatus { get; init; }
@@ -94,6 +99,41 @@ public sealed class HostControl
     // Deliberately not in HostStatus: that is the app's local-pipe contract.
     public DepartureStatus Departure => options.Lifecycle?.Departure ?? DepartureStatus.None;
     readonly HostControlOptions options;
+    internal async Task<object> LaunchFolderAsync(JsonElement data, Func<string?> authorized)
+    {
+        try
+        {
+            if (options.LaunchFolderConfig is null || options.ApplyLaunchFolder is null || options.OpenLaunchFolder is null)
+            { throw new InvalidOperationException("Fixed launch-folder setup is unavailable on this host."); }
+            WorkspaceConfig workspace;
+            string request;
+            lock (settingsGate)
+            {
+                if (authorized() is { } why) { throw new InvalidOperationException(why); }
+                if ((options.ReadOnlyNow ?? options.ReadOnly)() is { } readOnly) { throw new InvalidOperationException(readOnly); }
+                var config = options.LaunchFolderConfig();
+                if (data.ValueKind == JsonValueKind.Object && !data.EnumerateObject().Any())
+                { return LaunchFolderSetup.Describe(options.Folder, config, options.LaunchFolderSystemCheck); }
+                if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Count() != 4
+                    || !data.TryGetProperty("confirmed", out var consent) || consent.ValueKind != JsonValueKind.True
+                    || !data.TryGetProperty("path", out var path) || path.ValueKind != JsonValueKind.String
+                    || !data.TryGetProperty("baseline", out var baseline) || baseline.ValueKind != JsonValueKind.String
+                    || !data.TryGetProperty("request", out var id) || id.ValueKind != JsonValueKind.String
+                    || !Guid.TryParseExact(id.GetString(), "D", out _))
+                { throw new InvalidOperationException("Explicit launch-folder confirmation is required."); }
+                request = id.GetString()!;
+                workspace = LaunchFolderSetup.Approve(options.Folder, new(path.GetString()!, baseline.GetString()!), config, options.LaunchFolderSystemCheck);
+                options.ApplyLaunchFolder(workspace);
+                log("fixed launch-folder setup: approved by local app; CLI trust unchanged");
+            }
+            if (authorized() is { } refused) { throw new InvalidOperationException(refused); }
+            LaunchFolderSetup.Check(workspace.Path, options.LaunchFolderSystemCheck);
+            return await options.OpenLaunchFolder(new LaunchRequest { Request = request, Agent = "copilot", Workspace = workspace.Label, Permissions = LaunchProtocol.Ask });
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        { log("fixed launch-folder setup: refused or unconfirmed"); throw; }
+    }
+
     internal object WorkspaceFleetWorkers(JsonElement data)
     {
         lock (settingsGate) { return FleetWorkerSettings.Handle(options.Folder, data, log); }
@@ -181,6 +221,7 @@ public sealed class HostControl
     public bool HasAgentInstall => options.AgentInstall is not null;
     public bool HasAgentVerification => options.AgentVerification is not null;
     public bool HasAgentSignIn => options.AgentSignIn is not null;
+    public bool HasLaunchFolder => options.LaunchFolderConfig is not null && options.ApplyLaunchFolder is not null && options.OpenLaunchFolder is not null;
 
     HostStatus StatusLocked(bool fresh = false)
     {

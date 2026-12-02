@@ -113,6 +113,16 @@ public sealed partial class SettingsView : UserControl
     async void OnRemoveAgent(object sender, RoutedEventArgs e) => await ConfirmAgentAsync(sender, remove: true);
     async void OnCancelAgentInstall(object sender, RoutedEventArgs e) { if (viewModel is { } v) { await v.CancelAgentInstallAsync(); } }
     async void OnLoadVerification(object sender, RoutedEventArgs e) { if (viewModel is { } v) { await v.LoadVerificationChoicesAsync(); } }
+    async void OnLaunchFolder(object sender, RoutedEventArgs e)
+    {
+        if (viewModel is not { } v || await v.PreviewLaunchFolderAsync() is not { } consent) { return; }
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "Set up the Slipgates launch folder?", Content = consent.Text,
+            PrimaryButtonText = "Open Copilot", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
+        };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary) { await v.OpenLaunchFolderAsync(consent); }
+    }
     async void OnRefreshVerification(object sender, RoutedEventArgs e) { if (viewModel is { } v) { await v.RefreshVerificationAsync(); } }
     async void OnCancelVerification(object sender, RoutedEventArgs e)
     {

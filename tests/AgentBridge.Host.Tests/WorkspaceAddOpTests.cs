@@ -35,6 +35,10 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
             SignedIn = (_, _) => throw new NotSupportedException(),
             Stop = () => throw new NotSupportedException(),
             Restart = () => throw new NotSupportedException(),
+            LaunchFolderConfig = () => HostSettings.Load(folder).Settings.Launch,
+            ApplyLaunchFolder = _ => { },
+            OpenLaunchFolder = request => { Assert.Equal("ask", request.Permissions); return Task.FromResult(new LaunchResult(LaunchOutcome.Unconfirmed, "Trust question waiting")); },
+            LaunchFolderSystemCheck = _ => false,
         }, logged.Add);
         handler = LocalApi.Handler(null!, control, callers, logged.Add);
         server = LocalServer.Start(LocalEndpoint.For(folder), handler);
@@ -91,6 +95,65 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
         var before = File.ReadAllBytes(ConfigPath);
         await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync("host.launchFolder", new { }));
         Assert.Equal(before, File.ReadAllBytes(ConfigPath));
+    }
+
+    [Theory]
+    [InlineData("changed")]
+    [InlineData("cancelled")]
+    public async Task Fixed_launch_folder_stale_or_cancelled_consent_writes_nothing(string reason)
+    {
+        var root = Path.Combine(dirs, "launch");
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new { version = 1, launch = new { worktrees = new { root } } }));
+        await using var ch = await Connect();
+        var preview = await ch.CallAsync(HostOps.LaunchFolder, new { });
+        if (reason == "changed") { File.AppendAllText(ConfigPath, " "); }
+        var before = File.ReadAllBytes(ConfigPath);
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.LaunchFolder,
+            new { path = root, baseline = Text(preview, "baseline"), confirmed = reason != "cancelled", request = Guid.NewGuid().ToString("D") }));
+        Assert.Equal(before, File.ReadAllBytes(ConfigPath));
+        Assert.False(Directory.Exists(root));
+    }
+
+    [Theory]
+    [InlineData("root")]
+    [InlineData("profile")]
+    [InlineData("alias")]
+    [InlineData("link")]
+    [InlineData("malformed")]
+    [InlineData("foreign")]
+    public async Task Fixed_launch_folder_refuses_ambiguous_paths_and_unreadable_config(string reason)
+    {
+        var root = reason switch
+        {
+            "root" => Path.GetPathRoot(dirs)!,
+            "profile" => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "alias" => Path.Combine(dirs, "..", "launch"),
+            _ => Path.Combine(dirs, "launch"),
+        };
+        if (reason == "link") { Directory.CreateSymbolicLink(root, Dir("target")); }
+        File.WriteAllText(ConfigPath, reason == "malformed" ? "{broken" : JsonSerializer.Serialize(new
+        { version = reason == "foreign" ? 999 : 1, launch = new { worktrees = new { root } } }));
+        var before = File.ReadAllBytes(ConfigPath);
+        await using var ch = await Connect();
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.LaunchFolder, new { }));
+        Assert.Equal(before, File.ReadAllBytes(ConfigPath));
+    }
+
+    [Fact]
+    public async Task Fixed_launch_folder_repeated_setup_keeps_one_workspace_and_a_content_free_audit()
+    {
+        var root = Dir("launch");
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new { version = 1, launch = new { worktrees = new { root } } }));
+        await using var ch = await Connect();
+        async Task Approve()
+        {
+            var preview = await ch.CallAsync(HostOps.LaunchFolder, new { });
+            await ch.CallAsync(HostOps.LaunchFolder, new { path = root, baseline = Text(preview, "baseline"), confirmed = true, request = Guid.NewGuid().ToString("D") });
+        }
+        await Approve();
+        await Approve();
+        Assert.Single(HostSettings.Load(folder).Settings.Launch.Workspaces);
+        Assert.DoesNotContain(logged, line => line.Contains(root, StringComparison.Ordinal));
     }
 
     [Fact]

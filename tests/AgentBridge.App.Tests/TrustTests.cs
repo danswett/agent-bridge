@@ -46,6 +46,7 @@ public sealed class TrustTests : IAsyncLifetime
     {
         localHost.Capabilities.Add(LaunchProtocol.Capability);
         localHost.Capabilities.Add(TrustProtocol.Capability);
+        localHost.Capabilities.Add(HostOps.LaunchFolder);
         localHost.On(LaunchProtocol.Options, _ => Options("here", localTrust));
         remoteHost.On(LaunchProtocol.Options, _ => Options("there", remoteTrust));
         remoteHost.On(TrustProtocol.Answer, d => answer(d));
@@ -630,19 +631,22 @@ public sealed class TrustTests : IAsyncLifetime
         await Wait.UntilAsync(() => page.State == "busy" && page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "Trust offered");
     }
 
-    [Fact]
-    public async Task This_machines_question_uses_the_local_app_route_even_when_the_relay_is_connected()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task This_machines_question_uses_the_local_app_route_even_when_the_relay_is_connected(bool remember)
     {
-        localTrust = [Question() with { Workspace = "here" }];
+        localTrust = [Question() with { Workspace = "here", Kind = AgentKind.Copilot }];
         localHost.On(TrustProtocol.Answer, d => answer(d));
         link.Set(FleetState.Connected, ("host-id", "Test PC"));
         var page = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "an answerable question");
 
-        ui.Post(page.TrustQuestions[0].Trust);
+        ui.Post(() => { if (remember) { page.TrustQuestions[0].Remember(); } else { page.TrustQuestions[0].Trust(); } });
 
         await Wait.UntilAsync(() => page.TrustQuestions[0].State == "started", "started");
         Assert.Empty(link.Trusted);
         Assert.Equal("q-1", Assert.Single(localHost.Sent(TrustProtocol.Answer)).GetProperty("question").GetString());
+        Assert.Equal(remember ? "remember" : "trust", Assert.Single(localHost.Sent(TrustProtocol.Answer)).GetProperty("choice").GetString());
     }
 }
