@@ -139,10 +139,7 @@ public sealed class AgentLiteDeliveryTests
         new DeliveryGate(), f, new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
         "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)), open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add))) { ReceivingAccount = () => f.Account };
 
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
+    [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true)]
     public async Task Person_issued_urgent_reaches_a_working_Copilot_but_revoke_or_exhaustion_waits_for_idle(bool revoked, bool exhausted)
     {
         var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
@@ -194,6 +191,23 @@ public sealed class AgentLiteDeliveryTests
             Assert.Contains("pri=normal", Assert.Single(f.Typed).Text);
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    [Fact]
+    public async Task Priority_persistence_failure_while_a_normal_batch_waits_for_typing_prevents_handoff()
+    {
+        var opened = 0; var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f, open: () => ++opened == 1
+            ? new(new byte[32], _ => { }, f.Log.Add) : new(new byte[32], _ => throw new IOException("fake priority disk"), f.Log.Add));
+        Assert.Equal(LiteKind.Pending, (await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        f.OnWait = _ => Assert.Throws<IOException>(() => lane.ChangePriority("priority.issue",
+            System.Text.Json.JsonSerializer.SerializeToElement(new { principal = "SENDER/sess-9", hourly = 1, minutes = 60 }),
+            () => "acct", new(new string('a', 32), "profile"), () => true));
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.False(f.LastReply!.StillCurrent!()); Assert.Empty(f.Typed);
+        Assert.True(lane.JournalUncertain); Assert.True(lane.Uncertain);
+        Assert.True(lane.HasPending(Target));
     }
 
     static LaneComposition DurableComposition(Fixture f, string folder, Func<DeliveryJournal>? open = null, Func<bool>? enabled = null) => new(

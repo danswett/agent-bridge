@@ -171,6 +171,7 @@ internal sealed partial class DeliveryLaneScheduler
         {
             lock (sync)
             {
+                LatchJournalUncertainty();
                 var box = screen(session);
                 return !uncertain && !cancellation.IsCancellationRequested && batch.All(member => ItemCurrent(session, member)) &&
                     (handedOff.Count > 0 || PrefixCurrent(session, batch)) &&

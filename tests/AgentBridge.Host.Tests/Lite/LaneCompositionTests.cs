@@ -39,10 +39,7 @@ public sealed class LaneCompositionTests : IDisposable
     static DeliveryJournal Memory() => new(new byte[32], _ => { }, _ => { });
     static DeliveryHeader Header(string id) => new("owner:user", id, null, DateTimeOffset.UnixEpoch, "normal", 0);
 
-    [Theory]
-    [InlineData(false, 1, 60)]
-    [InlineData(true, 4, 60)]
-    [InlineData(true, 1, 1441)]
+    [Theory, InlineData(false, 1, 60), InlineData(true, 4, 60), InlineData(true, 1, 1441)]
     public void Priority_issuance_refuses_nonperson_or_excessive_caps_without_an_issue_record(bool person, int hourly, int minutes)
     {
         var records = new List<byte[]>();
