@@ -172,16 +172,20 @@ public sealed partial class LaunchViewModel
         var pending = !orphaned && d?.State is DeliveryState.Sending or DeliveryState.Waiting;
         var retry = !orphaned && d?.State == DeliveryState.Failed;
         var live = liveTrust.Contains(q.Id);
-        var canAnswer = q.Answerable && live && Answers(via) && !settled && !pending && !retry;
+        // Listed after its machine stopped reading the window (#4742): nothing to answer or to allow from here.
+        var unread = q.WasAskingAt;
+        var canAnswer = unread is null && q.Answerable && live && Answers(via) && !settled && !pending && !retry;
         var name = m.Name;
-        var atMachine = canAnswer || settled || pending || retry ? ""
+        var atMachine = unread is { } at && live ? $"It was asking at {TimeZoneInfo.ConvertTime(at, main.Time.LocalTimeZone):t}. Its window is no longer read, so it can't be answered from here."
+            : canAnswer || settled || pending || retry ? ""
             : !live && (options is not null || localTrust is not null) ? $"{name} no longer lists this question as waiting."
             : q.AtMachine ?? (q.Answerable ? $"Answer at the machine: this app cannot answer it on {name} now." : "Answer at the machine.");
         var status = orphaned
             ? ("Not confirmed: answer at the machine. The relay connection changed before it said what the answer did.", Tone.Warn)
             : answer is null || d is null ? ("", Tone.None) : DescribeTrust(d, answer, q.Label, name);
         var state = orphaned ? "unconfirmed" : d is null ? "waiting" : d.State == DeliveryState.Done ? outcome! : d.State.ToString().ToLowerInvariant();
-        card.Update(q, $"{q.Label} on {name} is asking whether to trust a folder", canAnswer, retry, atMachine, !canAnswer && live && !settled && !pending && !retry && AllowsHere(m, q), status, state);
+        var title = unread is null ? $"{q.Label} on {name} is asking whether to trust a folder" : $"{q.Label} is waiting at a question: answer at the machine {name}";
+        card.Update(q, title, canAnswer, retry, atMachine, unread is null && !canAnswer && live && !settled && !pending && !retry && AllowsHere(m, q), status, state);
     }
 
     // Whether a person here can allow answering this machine's question from this app: the

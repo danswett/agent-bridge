@@ -54,6 +54,8 @@ static class Completeness
         // The merge waits on the FAST lane only (S2, #4104): every job main_green names is a ci.yml job, never one of full.yml's (the FULL lane never gates a merge).
         if (inputs.MainGreenJobs is { } mainGreen && inputs.WorkflowJobs.TryGetValue("ci.yml", out var fastJobs))
         {
+            if (fastJobs.Contains("product-complete") && !mainGreen.Contains("product-complete"))
+                problems.Add(new("main-green", "main_green must require product-complete's planned shard evidence"));
             inputs.WorkflowJobs.TryGetValue("full.yml", out var fullJobs);
             foreach (var job in mainGreen.Where(j => !fastJobs.Contains(j.Split(" (")[0], StringComparer.Ordinal)))
                 problems.Add(new("main-green", fullJobs?.Contains(job.Split(" (")[0], StringComparer.Ordinal) == true

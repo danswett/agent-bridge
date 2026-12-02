@@ -820,7 +820,9 @@ their view models (`pwa/js/session-order.js`, `App.Core`), not in the markup.
   most every 5 seconds, and not while you are pointing at the list, a row or Needs you has
   focus, a finger is down or scrolling, or you are typing in a reply or answer. The last
   hold ending applies the pending batch once 5 seconds have passed. A new session or new
-  question goes to the top of its group at once; no other held move is released. In the PWA
+  question goes to the top of its group at once; no other held move is released, except that in
+  the Windows app a pin, unpin or group change (create, rename, delete, move to or from) shows
+  the whole waiting order at once, even while held. In the PWA
   these moves glide with `reorder`, neighbours with `shift`; reduced motion is instant,
   focus stays on the same element and scroll stays anchored. Approval targets still wait
   500 ms from rest and pass the synchronous target check (§5.3, #491/#559).
@@ -3711,10 +3713,15 @@ question, as choosing its row does.
 **Session groups on each platform (#767).** The rules are §6.1's on every client; only the
 controls are each platform's. Where marked *to verify*, the pattern is still to be checked
 against that platform's own guidelines before it is built.
-- **Windows:** the header is an item of the sessions `ListView`, drawn as a disclosure button
-  with the ExpandCollapse automation pattern, so arrows, selection and drag stay the list's own,
-  rather than an `Expander` per group or `ListView`'s grouped `CollectionViewSource`, whose
-  headers don't collapse on their own. *To verify* against Fluent's list and tree guidance.
+- **Windows:** the header is a disclosure button with the ExpandCollapse automation pattern, so
+  arrows, selection and drag stay the list's own, rather than an `Expander` per group or
+  `ListView`'s grouped `CollectionViewSource`, whose headers don't collapse on their own. Built
+  (#1618 G5a): it sits over the group's first listed row (the next row when the group has none
+  listed, the list's end when none follows); a collapsed group lists its rows that need you and the
+  session open. Collapse is this device's, outside the group registers. Not built yet: the unread
+  dot, hiding a group with no match under a machine tab, a header's menu, ← and →, headers in the
+  arrow order, moving a group, creating or filling a group from the app, UIA Expand and Collapse
+  folding the list (a press does), and a UIA self-test stage. *To verify* against Fluent's list and tree guidance.
 - **PWA:** the header is a `<button aria-expanded aria-controls>` in the list's arrow order,
   and its rows sit in an element with `role="group"` named for the group. A phone's Move to
   group is a sheet.
@@ -3758,6 +3765,8 @@ line does (the Windows card's failed/refused answer receipt is an exception, #22
 - **A folder-trust question the machine stops listing** is one neutral line, "*Machine* no longer
   lists this question.", for 5 s, and then goes. What the person's own answer did (started,
   declined, not confirmed) keeps its words.
+- **A launch left waiting at a question** (#4742) stays on Launch while listed: "*Agent* is waiting at a
+  question: answer at the machine *Machine*", folder, "It was asking at *time*" (local), no controls.
 
 Windows follows the same rule in its own words for the same lines (#1195); the PWA is checked by
 `test/answer.spec.mjs`, `reply.spec.mjs`, `stop.spec.mjs` and `launch.spec.mjs`.

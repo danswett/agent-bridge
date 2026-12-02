@@ -63,6 +63,11 @@ public static partial class LaunchProtocol
         if (launch.AgentScope is not null && launch.AgentScope != AgentProtocol.ScopeReadReplyLaunch)
         { return $"'{Cut(launch.AgentScope)}' is not an agent scope a launch can ask for; the only one is \"{AgentProtocol.ScopeReadReplyLaunch}\""; }
         if (launch.AgentScope is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "an agent scope is for a new session"; }
+        if (launch.SessionRole is not null)
+        {
+            if (launch.SessionRole != SessionRoles.OneShot) { return "unknown sessionRole; a launch may say only one-shot (a coordinator is given coordinatorRole)"; }
+            if (launch.Resume is not null || launch.Transfer is not null) { return "sessionRole is only for a new session"; }
+        }
         if (launch.Resume is not null && launch.Workspace is not null)
         {
             return "a resumed session reopens in its own folder; name a workspace or a session to resume, not both";
@@ -149,6 +154,8 @@ public sealed record LaunchRequest
     // The app's "May start agents" tick (#2777), a PERSON's launch only: the launched session gets the agent launch scope, read+reply+launch (the
     // only value), instead of read. The host refuses it unless its agent launch switch is on, and refuses an agent's or a script's launch carrying it.
     public string? AgentScope { get; init; }
+    // What a new session is for, for the fleet roster (SessionRoles). Separate from Role: it narrows nothing and grants nothing.
+    public string? SessionRole { get; init; }
     public string? Prompt { get; init; }
     public IReadOnlyList<AttachmentRef>? Attachments { get; init; }
     // With sessions.transfer: a session from another machine, resumed here as one of its own
@@ -316,4 +323,17 @@ public sealed record LaunchDefaults
     // What a launch runs with unless the person picks otherwise: never guessed.
     [Strict(Strictness.Security)]
     public required string Permissions { get; init; }
+}
+
+// `sessionRole` (#4745) in the fleet roster, never said by the session itself: `one-shot` is the launcher's word about a new
+// session; `lead` is read from the coordinator role only a person's launch records (coordinatorRole). Absent is unknown. It
+// comes from same-user-writable host state, untrusted wherever it is read.
+// A forgeable (same-user-writable) field can only BLOCK, never UNLOCK.
+public static class SessionRoles
+{
+    public const string OneShot = "one-shot";
+    public const string Lead = "lead";
+    // In the relay's ready when its roster allow-list takes sessionRole; an older relay refuses a whole record that carries it.
+    public const string RelayCapability = "rosterSessionRole";
+    public static string? Known(string? role) => role is OneShot or Lead ? role : null;
 }

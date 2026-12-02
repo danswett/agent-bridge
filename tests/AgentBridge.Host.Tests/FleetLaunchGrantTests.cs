@@ -260,6 +260,9 @@ public sealed class FleetLaunchGrantTests : IDisposable
         var ancestry = await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, LaunchProtocol.Launch,
             JsonSerializer.SerializeToElement(Request, ProtocolJson.Options)));
         Assert.Contains("ancestry", ancestry.Message);
+        var roled = await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, LaunchProtocol.Launch,
+            JsonSerializer.SerializeToElement(Request with { SessionRole = "one-shot" }, ProtocolJson.Options)));
+        Assert.Contains("ancestry", roled.Message);   // sessionRole is a field a fleet launch may carry
     }
 
     sealed class Channel : IProtocolChannel

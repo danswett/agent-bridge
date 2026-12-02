@@ -10,8 +10,12 @@ public enum GrantStoreProblem { None, Missing, Unreadable, Oversize, BadMac, Ver
 public sealed record GrantStoreResult(GrantStoreProblem Problem, GrantDocument? Grant = null, bool Rotated = false)
 {
     public bool Usable => Problem == GrantStoreProblem.None;
+    public string? Diagnostic { get; init; }
 }
-public sealed record GrantListResult(GrantStoreProblem Problem, GrantDocument[] Grants);
+public sealed record GrantListResult(GrantStoreProblem Problem, GrantDocument[] Grants)
+{
+    public string? Diagnostic { get; init; }
+}
 
 // Inputs are already person-authenticated by the receiver. No ingress or acting authority is enabled here.
 public sealed class GrantStore
@@ -34,6 +38,7 @@ public sealed class GrantStore
     readonly Action<string, byte[]> write;
     readonly int maxBytes;
     GrantStoreProblem failure;
+    string? failureDiagnostic;
 
     public GrantStore(string profileFolder, P256KeyPair key, AgentAuditLog audit, GrantScope knownOptions, TimeProvider? time = null)
         : this(profileFolder, key, audit, knownOptions, time, null) { }
@@ -80,7 +85,7 @@ public sealed class GrantStore
         GrantDocument[] grants = [];
         var result = Transaction(state => { grants = state.Grants; return (null, new(GrantStoreProblem.None)); },
             allowNew: false, readOnly: true);
-        return new(result.Problem, grants);
+        return new(result.Problem, grants) { Diagnostic = result.Diagnostic };
     }
 
     internal static State Next(State state, Guid id, string action) => state with { Generation = state.Generation + 1,
@@ -94,30 +99,44 @@ public sealed class GrantStore
         var now = observedAt ?? time.GetUtcNow();
         return checkTime && (now < grant.NotBefore || state.Counters is { } counters && now < counters.ObservedAt)
             ? new(GrantStoreProblem.NotYetValid)
-            : checkTime && now >= GrantValidator.Expiry(grant) ? new(GrantStoreProblem.Expired) : new(GrantStoreProblem.None, grant);
+            : checkTime && GrantValidator.Expiry(grant) is { } expiry && now >= expiry
+                ? new(GrantStoreProblem.Expired) : new(GrantStoreProblem.None, grant);
     }
 
     internal GrantStoreResult Transaction(Func<State, (State? Next, GrantStoreResult Result)> change, bool allowNew = true, bool readOnly = false, Guid? firstGrant = null)
     {
-        if (failure != GrantStoreProblem.None) { return new(failure); }
+        GrantStoreResult Failed(GrantStoreProblem problem, string? diagnostic)
+        {
+            failure = problem; failureDiagnostic = diagnostic;
+            return new(problem) { Diagnostic = diagnostic };
+        }
+        var step = "profile-privacy";
+        void Step(string name) => step = name;
+        if (failure != GrantStoreProblem.None) { return new(failure) { Diagnostic = failureDiagnostic }; }
         try
         {
             if (!readOnly) { PrivateFolder.Ensure(folder); }
+            Step("grant-lock");
             using var held = AgentAuditLog.Lock(path, read: readOnly);
+            Step("audit-lock");
             using var auditHeld = readOnly ? AgentAuditLog.Lock(Path.Combine(folder, "audit"), read: true) : null;
-            if (failure != GrantStoreProblem.None) { return new(failure); }
+            if (failure != GrantStoreProblem.None) { return new(failure) { Diagnostic = failureDiagnostic }; }
             State state;
+            Step("audit-rotation-resume");
             var rotated = !readOnly && audit.FinishRotation(key) && firstGrant is not null;
-            try { state = Load(allowNew, readOnly); }
+            try { state = Load(allowNew, readOnly, Step); }
             catch (StoreFault e) when (e.Problem == GrantStoreProblem.RotationRequired && firstGrant is { } id)
             {
                 // Only a person-confirmed issue retires a pre-grant audit, as part of this issuance and only once it
                 // would succeed: with no grant history, the store after rotation is exactly this empty state.
                 var trial = change(new(1, 0, [], [], []));
                 if (trial.Next is null) { return trial.Result; }
-                if (audit.RotateForFirstGrant(key, id) is not null) { return new(GrantStoreProblem.RotationRequired); }
-                (state, rotated) = (Load(allowNew, readOnly), true);
+                Step("audit-first-grant-rotation");
+                if (audit.RotateForFirstGrant(key, id) is { } reason)
+                { return new(GrantStoreProblem.RotationRequired) { Diagnostic = $"{step}: {reason}" }; }
+                (state, rotated) = (Load(allowNew, readOnly, Step), true);
             }
+            Step("grant-change");
             var (next, result) = change(state);
             result = result with { Rotated = rotated };
             if (next is null) { return result; }
@@ -129,34 +148,45 @@ public sealed class GrantStore
                 "person-client", intent.Grant, "none", GrantBinding: Convert.ToHexString(SHA256.HashData(body)));
             var entry = new AgentAuditEntry("local", intent.Operation.ToString(), "person:local", [], intent.Action,
                 intent.Grant.ToString(), "reserved", Gate: metadata) { Grant = intent.Grant.ToString() };
-            if (!audit.Append(entry)) { return new(failure = GrantStoreProblem.WriteFailed); }
+            Step("audit-intent");
+            if (!audit.Append(entry)) { return Failed(GrantStoreProblem.WriteFailed, $"{step}: AppendFailed"); }
+            Step("grant-write");
             try { write(path, [.. Mac(body), .. body]); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException or System.Security.SecurityException)
-            { return new(failure = GrantStoreProblem.WriteFailed); }
+            { return Failed(GrantStoreProblem.WriteFailed, $"{step}: {e.GetType().Name}"); }
+            Step("audit-terminal");
             return audit.Append(entry with { Outcome = GateAuditProjection.SuccessFor(intent.Action)!,
-                Gate = metadata with { Phase = "terminal" } }) ? result : new(failure = GrantStoreProblem.WriteFailed);
+                Gate = metadata with { Phase = "terminal" } }) ? result : Failed(GrantStoreProblem.WriteFailed, $"{step}: AppendFailed");
         }
-        catch (StoreFault e) when (e.Problem == GrantStoreProblem.RotationRequired) { return new(e.Problem); }
-        catch (StoreFault e) { return new(failure = e.Problem); }
+        // A read must not create its missing lock, nor latch a first-use read failure into a later person issue.
+        catch (Exception e) when (readOnly && step == "grant-lock" && e is FileNotFoundException or DirectoryNotFoundException)
+        { return new(GrantStoreProblem.Missing) { Diagnostic = $"{step}: {e.GetType().Name}" }; }
+        catch (StoreFault e) when (e.Problem == GrantStoreProblem.RotationRequired) { return new(e.Problem) { Diagnostic = e.Diagnostic }; }
+        catch (StoreFault e) { return Failed(e.Problem, e.Diagnostic ?? step); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-        { return new(failure = GrantStoreProblem.Unreadable); }
-        catch (CryptographicException) { return new(failure = GrantStoreProblem.BadMac); }
-        catch (JsonException) { return new(failure = GrantStoreProblem.Malformed); }
+        { return Failed(GrantStoreProblem.Unreadable, $"{step}: {e.GetType().Name}"); }
+        catch (CryptographicException e) { return Failed(GrantStoreProblem.BadMac, $"{step}: {e.GetType().Name}"); }
+        catch (JsonException e) { return Failed(GrantStoreProblem.Malformed, $"{step}: {e.GetType().Name}"); }
     }
 
-    State Load(bool allowNew, bool readOnly = false)
+    State Load(bool allowNew, bool readOnly, Action<string> step)
     {
         byte[]? body = null;
         State state;
         try
         {
-            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) { throw new StoreFault(GrantStoreProblem.Unreadable); }
+            step("grant-file");
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) { throw new StoreFault(GrantStoreProblem.Unreadable, "grant-file: ReparsePoint"); }
             using var stream = File.OpenRead(path);
-            if (!DeviceMacFile.IsPrivate(path)) { throw new StoreFault(GrantStoreProblem.Unreadable); }
+            step("grant-file-privacy");
+            if (!DeviceMacFile.IsPrivate(path)) { throw new StoreFault(GrantStoreProblem.Unreadable, "grant-file-privacy: NotPrivate"); }
             if (stream.Length > maxBytes) { throw new StoreFault(GrantStoreProblem.Oversize); }
             if (stream.Length < 32) { throw new StoreFault(GrantStoreProblem.BadMac); }
+            step("grant-file-read");
             var bytes = new byte[(int)stream.Length]; stream.ReadExactly(bytes); body = bytes[32..];
+            step("grant-mac");
             if (!CryptographicOperations.FixedTimeEquals(bytes.AsSpan(0, 32), Mac(body))) { throw new StoreFault(GrantStoreProblem.BadMac); }
+            step("grant-json");
             state = JsonSerializer.Deserialize<State>(body, Json) ?? throw new StoreFault(GrantStoreProblem.Malformed);
             if (state.Version != 1) { throw new StoreFault(GrantStoreProblem.Version); }
             if (state.Generation <= 0 || state.Grants is null || state.Tombstones is null || state.Intents is null
@@ -172,12 +202,15 @@ public sealed class GrantStore
         var adopted = false;
         string? rotation = null;
         // Rotation is read under the same audit lock as the rows, so a concurrent write never makes it look absent.
-        var (rows, complete) = GateAuditProjection.Load(folder, alreadyLocked: readOnly, boundary: (floor, unproven) => { retained = floor; adopted = unproven; rotation = AgentAuditLog.Rotation(folder, key); });
+        step("audit-projection");
+        var (rows, complete) = GateAuditProjection.Load(folder, alreadyLocked: readOnly, boundary: (floor, unproven) =>
+        { retained = floor; adopted = unproven; step("audit-rotation-read"); rotation = AgentAuditLog.Rotation(folder, key); step("audit-projection"); });
         // Heads never prove a cutoff: grants need both streams to start with one verified rotation genesis. Only a
         // profile with no grant history can still rotate; for any other, a lost genesis is lost evidence.
         if (rotation is null) { throw new StoreFault(body is null && retained == 0
             && !rows.Any(r => r.Action is "grant.issue" or "grant.revoke") ? GrantStoreProblem.RotationRequired : GrantStoreProblem.AuditIncomplete); }
         // Adopted history is unproven, and per-stream chains cannot see a rollback of one stream: require one global gated sequence.
+        step("audit-verification");
         if (!complete || adopted || retained > 0 || !audit.Verify(readOnly: readOnly, key: key).Intact || !audit.Verify(launch: true, readOnly: readOnly, key: key).Intact
             || rows.Where(r => r.Gate is not null).Select(r => r.Gate!.Sequence).Order().Where((s, i) => s != i + 1L).Any())
         { throw new StoreFault(GrantStoreProblem.AuditIncomplete); }
@@ -205,5 +238,9 @@ public sealed class GrantStore
         return state;
     }
     byte[] Mac(byte[] body) => DeviceMacFile.Mac(body, key, "agent-bridge fleet grant store v1"u8);
-    sealed class StoreFault(GrantStoreProblem problem) : Exception { internal GrantStoreProblem Problem => problem; }
+    sealed class StoreFault(GrantStoreProblem problem, string? diagnostic = null) : Exception
+    {
+        internal GrantStoreProblem Problem => problem;
+        internal string? Diagnostic => diagnostic;
+    }
 }

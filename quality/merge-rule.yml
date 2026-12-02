@@ -80,6 +80,9 @@ codex_waiver:
 # any named job below isn't completed successfully at its latest attempt in main's latest push
 # run, every pull request fails. Main's commit, not run finish time, determines the run.
 # Plan must succeed. Only then may a skipped job (or unexpanded skipped family) count as green.
+# A finished run without product evidence is passed over for an older one only when its plan and
+# named jobs hold nothing; otherwise it holds main red. While it is re-run it counts as still
+# going, so that hold is off (quality/README.md section 4, item 9).
 # Exact display names pin every selected matrix instance: missing or renamed holds.
 # Owner decision Nov 18 15:05 PT: infra-only failures never hold main red. They need network or
 # runner evidence in the job's annotations; after the one rerun they escalate as INFRA-PERSISTENT.
@@ -98,6 +101,7 @@ main_green:
   reliance_record_from: "2026-11-24T18:34:48Z"   # #3944 merged: from here a main run must carry its plan-base record (item A)
   jobs:
     - product
+    - product-complete
     - ha-integration
     - light
     - app (win-x64)

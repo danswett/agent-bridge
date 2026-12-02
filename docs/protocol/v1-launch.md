@@ -70,7 +70,7 @@ Request `data`: `{}`. Result, what `session.launch` can name on this machine now
 | `defaults` | `agent` and `workspace` a launch gets when it names none, and `permissions`, `ask` or `allowAll` |
 | `busy` | Present when a launch now would be `busy`, saying why, as what the machine is waiting on rather than as a launch turned away: the person reading it may be the one whose launch is waiting. A folder-trust or Bypass Permissions busy lasts at most two minutes from the newest such question (see `session.launch` below), and ends sooner once its agent starts (for Claude and Codex, when its session registers); a client lists again then |
 | `agentLaunch` | `true` when the host's agent launch switch is on (`agents.enabled` and `agents.launch.enabled`): a client may then offer the "May start agents" tick (`agentScope` on the launch). Absent otherwise (#2777) |
-| `trust` | Present when launched agents are waiting on folder-trust questions: at most 4 [`TrustQuestion`s](#folder-trust), newest first |
+| `trust` | Present when launched agents are waiting on a question: at most 4 folder-trust [`TrustQuestion`s](#folder-trust), newest first, then up to 16 launches [left waiting](#left-waiting-at-a-question) |
 
 The result fits 40 KiB: a host drops the oldest resumable sessions, then the longest model
 lists, until it does.
@@ -107,6 +107,7 @@ Request `data`:
 | `role` | Coordinators only: the job a worker is started for (letters, digits and hyphens, at most 64, matched exactly). With a role, a direct `copilot` launch has every MCP server of the machine owner's own list disabled except those `launch.workerMcp` lists for that role (a role not listed keeps none) and Copilot's built-in servers off unless listed; Agency is already narrowed by its profile and is unchanged. Absent: a person's launch, which keeps their own MCP servers. A role the machine cannot narrow for (its server list cannot be read) is `refused` |
 | `coordinatorRole` | A PERSON's launch only (the app's Role box): the role a coordinator session (a lead, Quality, SRE, the Chief) is recorded with, letters, digits and hyphens, at most 64, for a new session only. It narrows no MCP servers (unlike `role`) and is only recorded in the launch record, which `fleet.resume` reads (docs/design/agent-resume.md). A launch by an agent or a script that carries it is refused. When the machine lists roles in `agents.resume.roles`, a person's launch naming a role not in that list is refused as a typo, saying which roles are allowed; with no list the role is recorded and has no authority |
 | `agentScope` | A PERSON's launch only (the app's "May start agents" tick): `read+reply+launch`, the only value, for a new session; the launched session's credential then carries the agent launch scope instead of `read`. Refused when the host's agent launch switch (`agents.enabled` and `agents.launch.enabled`) is off, even if sent, and for any launch by an agent or a script. Recorded in the launch record and on the launch audit rows, next to `coordinatorRole` |
+| `sessionRole` | Optional, only for a new session (not with `resume` or `transfer`): the one value a launch may say is `one-shot` (a worker that is done after its task); anything else is refused. The fleet roster ([roster.md](roster.md)) publishes `one-shot`, or `lead` for a session whose launch record carries a coordinator role: that comes only from a person's `coordinatorRole` above, and it reads `lead` whatever else is recorded. Separate from `role`: it narrows no MCP server and no host path allows anything because of it. A session never sets or changes its own. Any launcher, an agent included, may record only `one-shot`, on its own new session. A resume, restore or transfer keeps only what this machine's own record already says for that session. **Absent means unknown, and a reader must refuse unknown**; sessions launched before this field stay unknown, unless a person gave one a coordinator role. A forgeable (same-user-writable) field can only BLOCK, never UNLOCK. See the [design](../design/session-role.md). An agent's `session.launch`, a fleet script's launch and a Home Assistant launch request may carry it; grant and remote fleet launches do not yet |
 | `prompt` | The opening prompt, at most **16 KiB** of UTF-8. Optional, except for an agent with `needsPrompt` |
 | `attachments` | Optional, for an agent with `attachments`: files the same device sent with `attachment.start` and `attachment.chunk` first, at most 10, as for a reply ([Attachments](v1-sessions.md#attachments)) |
 
@@ -131,7 +132,7 @@ Result: `{ "outcome", "reason", "session", "launched" }`:
 | `outcome` | Meaning | Started? |
 |---|---|---|
 | `started` | The session registered: it is live on the host, and `session` is its `id`. It arrives through `sessions.subscribe` as any other, normally before this result | Yes |
-| `unconfirmed` | The agent's process was started, but the host cannot say its session runs: it had not registered within the host's wait (60 s; a first launch that has to sign in can take longer), or the agent is asking a question in its window that only a person at the machine answers (whether to trust the folder; Codex's hook review). `reason` says which; `session` is set when the id is known in advance (Copilot, Agency, Claude, a resume). Never retried | Yes |
+| `unconfirmed` | The agent's process was started, but the host cannot say its session runs: it had not registered within the host's wait (60 s; a first launch that has to sign in can take longer), or the agent is asking a question in its window that only a person at the machine answers (whether to trust the folder; Codex's hook review). `reason` says which; `session` is set when the id is known in advance (Copilot, Agency, Claude, a resume). Never retried | Only the process: it may be [waiting at a question](#left-waiting-at-a-question) with no session |
 | `failed` | The host tried, and the agent did not run: it could not be started, or its process exited before its session registered | No session |
 | `busy` | A session launched earlier on this machine is waiting for a person to answer whether to trust its folder, or the host's discovery is held ([below](#while-discovery-is-held)). `reason` says which. Nothing was started | No |
 | `refused` | Nothing was started: an invalid request, a value the machine does not offer (`reason` lists what it does), no approved workspace, a session to resume that is not on the list or is running, its folder no longer approved, worktree isolation that failed or is at its cap, a session from another machine that could not be brought (the reason says only that, "the session couldn't be brought from the other machine"; the other machine's own words go to this host's log, #1021), a prompt too long for the command line, attachments the agent cannot take, launching off, agent-ha-bridge active for the user, an elevated host or one not on the desktop, or a platform without launching | No |
@@ -152,7 +153,7 @@ two minutes, while the question shows, other launches on that machine are `busy`
 press is ever taken as its answer and nothing new starts over it, as agent-ha-bridge does.
 Claude's Bypass Permissions warning (Allow all, "No, exit / Yes, I accept") makes launches
 `busy` in the same way, but is not a folder-trust question: the outcome and the busy reason name
-it, it carries no `trust` question, and only a person at the machine answers it. A person answers it at the machine or, where the machine allows it, from
+it, its result carries no `trust` question, and only a person at the machine answers it. A person answers it at the machine or, where the machine allows it, from
 their phone, browser or Windows app ([Folder trust](#folder-trust)); the session then registers
 and appears like any other.
 
@@ -192,9 +193,30 @@ A pending folder-trust question, in `launch.options`' `trust` and a launch resul
 | `root`, `rootNote` | When trusting applies to an enclosing repository instead (Codex): that folder, and the agent's note saying so |
 | `warning` | The agent's own words, from its window (paragraphs separated by `\n`), at most 2 KiB. Absent when its window could not be read in full |
 | `askedAt` | When it was first seen |
+| `wasAskingAt` | Only on a launch [left waiting](#left-waiting-at-a-question): when the host last read the question in its window |
 | `answerable` | Whether `launch.trust.answer` from **this** device can answer it now. When not, `atMachine` says why, and how to change that where a person can: the machine's setting is off (the default), no device or not this one is approved there, this device is not a person's (`host`), the machine is read-only or agent-ha-bridge runs there, an answer was already typed or one is being typed, or its window could not be read in full. Always false on a host's own pipe |
 
 A client that does not know these fields ignores them, as it ignores any; old hosts send none.
+
+### Left waiting at a question
+
+When the host stops following a launch (10 minutes; 30 for a folder-trust question devices may answer)
+whose last readable window showed a folder-trust, Bypass Permissions or Codex hook-review question,
+its process still runs and no session has registered, it stays in `launch.options`' `trust`:
+
+- `wasAskingAt` is set, `answerable` is false and `root`, `rootNote` and `warning` are absent, as the
+  window is no longer read. `atMachine` says "Waiting at a question: answer at the machine <name>",
+  when and what it was asking. A client names the machine, says it "was asking at" that time in the
+  viewer's local time, and offers no answer (an app where an earlier answer failed may still say try again). `launch.trust.answer` for its `id` is `refused`.
+- It goes only when the process exits or the session appears (for Codex, one running in that process
+  or under it), never by age. It is held in memory, so a host restart forgets it.
+- At most 16 are listed, those the host stopped following first, so the list stays inside the 40 KiB.
+  A further one is not dropped: the host's log says it is not listed, naming its process, the last
+  entry's `label` ends "(N more waiting, not listed)", a count with no names, and it is listed once
+  one of the 16 goes. A newer launch never pushes an older one off.
+- It sends no notice. A launch gets at most one notice for a folder-trust question, only while followed (none if it first asks in the last two minutes of that, or passes the cap before its notice went),
+  however often the question's `id` changes; a Bypass Permissions or hooks-review question gets none.
+- It makes no launch `busy`, and is not a session: there is no roster row.
 
 ### `launch.trust.answer`
 

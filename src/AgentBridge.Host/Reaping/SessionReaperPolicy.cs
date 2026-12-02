@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Reaping;
 
@@ -32,23 +33,25 @@ public static class SessionReaperPolicy
     public static bool Fresh(DateTimeOffset? at, DateTimeOffset now) =>
         at is { Offset: var offset } stamp && offset == TimeSpan.Zero && stamp <= now && now - stamp <= TimeSpan.FromSeconds(90);
 
-    public static ReaperRole? RoleOf(string name)
-    {
-        var builder = Regex.IsMatch(name, @"\bbuilder\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        var reviewer = Regex.IsMatch(name, @"\breviewer\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        return builder == reviewer ? null : builder ? ReaperRole.Builder : ReaperRole.Reviewer;
-    }
-
+    // IDs only (#4745): a name is not an identity, so no name protects a session, makes one eligible or tells two apart.
+    // A list that was not read, or cannot be read as session ids, keeps every session:
+    // skipping it would end a session it was meant to keep. A listed protected name cannot be honoured by id, so it too
+    // keeps every session rather than being dropped in silence.
     public static IReadOnlyList<ReaperDecision> Plan(ReaperSnapshot snapshot, DateTimeOffset now,
-        IReadOnlyList<string>? protectedIds = null, IReadOnlyList<string>? protectedNames = null, IReadOnlyList<string>? reserved = null)
+        IReadOnlyList<string>? protectedIds, IReadOnlyList<string>? protectedNames, IReadOnlyList<string>? reserved)
     {
-        var rows = snapshot.Sessions.Where(row => row.Machine == snapshot.Machine).Select(row =>
+        var unread = protectedIds?.All(IsId) != true ? "protected session ids unreadable"
+            : reserved?.All(IsId) != true ? "recorded stop intents unreadable"
+            : protectedNames is not { Count: 0 } ? "protectedNames must be read and empty; list session ids in protectedIds"
+            : null;
+        var sessions = snapshot.Sessions ?? [];
+        var rows = sessions.Where(row => row.Machine == snapshot.Machine).Select(row =>
         {
             var reason = Reason(row, snapshot, now);
-            if (snapshot.Sessions.Count(other => other.Id == row.Id || other.Name == row.Name) != 1) { reason = "ambiguous identity"; }
-            if (protectedIds?.Contains(row.Id) == true || protectedNames?.Contains(row.Name, StringComparer.OrdinalIgnoreCase) == true)
-                reason = "explicit preservation";
-            if (reserved?.Contains(row.Id) == true) { reason = "local stop intent already recorded; never retry"; }
+            if (sessions.Count(other => Same(other.Id, row.Id)) != 1) { reason = "ambiguous identity"; }
+            if (protectedIds?.Any(id => Same(id, row.Id)) == true) { reason = "explicit preservation"; }
+            if (reserved?.Any(id => Same(id, row.Id)) == true) { reason = "local stop intent already recorded; never retry"; }
+            reason = unread ?? reason;
             return new ReaperDecision(row.Id, row.Name, row.Machine, row.Role, reason == "eligible", reason);
         }).ToArray();
         var reserve = rows.Where(row => row.Eligible && row.Role == ReaperRole.Reviewer).OrderBy(row => row.Id, StringComparer.Ordinal).FirstOrDefault();
@@ -58,11 +61,8 @@ public static class SessionReaperPolicy
     static string Reason(ReaperSession row, ReaperSnapshot snapshot, DateTimeOffset now)
     {
         if (!snapshot.Complete || !Fresh(snapshot.At, now)) { return "unknown or stale discovery"; }
-        if (new[] { row.Id, row.Name, row.Machine }.Any(value => string.IsNullOrWhiteSpace(value) || value.Any(char.IsControl)))
-            return "unknown identity";
-        if (Regex.IsMatch(row.Name, @"Lead|Chief|Reader|F[- _]?Chain|KEEP|held|private|Builder[- _]*618\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
-            return "protected name";
-        if (row.Role is null || RoleOf(row.Name) != row.Role) { return "protected or ambiguous role"; }
+        if (!IsId(row.Id) || string.IsNullOrWhiteSpace(row.Machine) || row.Machine.Any(char.IsControl)) { return "unknown identity"; }
+        if (row.Role is not (ReaperRole.Builder or ReaperRole.Reviewer)) { return "protected or unknown role"; }
         if (snapshot.IsVm != true || snapshot.OwnerLaptop != false) { return "protected or unknown host"; }
         if (row.State != "idle" || !Fresh(row.At, now)) { return "not freshly idle"; }
         if (row.RunningTools != 0) { return "running or unknown tools"; }
@@ -82,6 +82,11 @@ public static class SessionReaperPolicy
             || !Hash(git.Head) || !Hash(git.Remote)) { return "git containment or cleanliness unproved"; }
         return "eligible";
     }
+
+    // A whole session id in either letter case; Same compares two the same way, so a listed id matches however it was typed.
+    static bool IsId(string? value) => FleetSessionId.IsCanonical(value?.ToLowerInvariant());
+
+    static bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
     static bool Hash(string? value) => value is not null && Regex.IsMatch(value, @"\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z");
 }

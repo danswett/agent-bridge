@@ -88,7 +88,7 @@ public sealed partial class LaunchFlowTests
 
     sealed class NoCredentials : AgentBridge.Host.Delivery.ILaunchCredentials
     {
-        public string? Prepare(string session, string launchId) => null;
+        public string? Prepare(string session, string launchId, int depth = 1) => null;
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) { }
         public void Abandon(string launchId) { }
     }

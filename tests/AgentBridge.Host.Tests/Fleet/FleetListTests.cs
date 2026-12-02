@@ -470,7 +470,8 @@ public sealed partial class FleetListTests : IDisposable
         public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) =>
             Task.FromResult(Machines ?? [new FleetMachine("m2", true, [new FleetSession("n1", "my project", "working", Started)])]);
         public List<bool> SeenFresh { get; } = [];
-        public async Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) { SeenFresh.Add(RegistryReads.FreshRequested); return new("account-a", await ReadAsync(ct)); }
+        public Func<Func<object>, object>? Completion { get; set; }
+        public async Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) { SeenFresh.Add(RegistryReads.FreshRequested); return new("account-a", await ReadAsync(ct)) { Completion = Completion }; }
     }
 
     sealed class FixedTime(DateTimeOffset now) : TimeProvider
