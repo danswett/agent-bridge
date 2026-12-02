@@ -34,7 +34,7 @@ public static class GrantCommands
             Console.In, error);
 
     internal static bool DesktopIssue(string[] args, bool redirected, ProcessAncestry ancestry, string? image, PeerProcess? shell) =>
-        args is ["grants", "issue", ..] && !redirected
+        args is ["grants", "issue", ..] or ["grants", "priority", "issue", ..] && !redirected
             && new CallerGuard(() => [], null, hostImage: image, desktopShell: () => shell).Classify(ancestry).Kind == CallerKind.HostCli;
 
     static async Task<int> RunCoreAsync(string[] args, string root, TextWriter output, TextWriter error)
