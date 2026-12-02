@@ -1002,10 +1002,9 @@ public sealed class AutoUpdater
             // feed): still the release downloaded, or nothing is stopped. Should it change even
             // while the host stops, ApplyAndRestart refuses it and the host is started again.
             if (Stale()) { return; }
-            // And not while a usage probe tied to the host is running or in its grace (#238): the
-            // host would be stopped under it. The host starts no new one while this is asked
-            // every tick; the install goes ahead at the first tick after it is done, if still due.
-            if (await ProbeBusyAsync() is { } probe)
+            // Update now still reports its usage-check phase before asking the host to depart.
+            // Other installs abandon usage probes; ordinary host Stop retains its own wait.
+            if (NowPress && await ProbeBusyAsync() is { } probe)
             {
                 if (probe != lastProbe) { log($"auto-update: waiting to install {Pending}: {probe}"); }
                 lastProbe = probe;
@@ -1613,7 +1612,6 @@ public sealed class AutoUpdater
             {
                 fileBudget ??= await WaitForFilesAsync();
                 var nonFileWork = time.GetTimestamp();
-                if (!local && await ProbeBusyAsync() is { } probe) { lastProbe = probe; Changed(); return NotNow; }
                 lastProbe = null;
                 var vetted = await VetAsync(asked, local);
                 if (vetted.Why is { } why) { throw new InstallRefusedException(why, vetted.Code); }
@@ -1651,7 +1649,7 @@ public sealed class AutoUpdater
                 // release chosen, from the source it was chosen on, is applied (Copilot, r4487830884).
                 if (updater.Ready != to || updater.Source != source) { throw new PackageReplacedException(); }
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
-            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: local);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: departed is null);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What

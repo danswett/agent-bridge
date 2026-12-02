@@ -532,36 +532,24 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await Wait.UntilAsync(() => connection.Sessions.Get(id)?.Status == SessionStatus.Idle, "the session going idle");
     }
 
-    // #238's probe hold, carried into #719's tick: an install going ahead by itself, a device's
-    // Install or Install between turns, waits while a usage probe on the host finishes, however
-    // long (the backstop's six hours too), says so to the devices, and goes ahead once it is done.
-    [Fact]
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     [Trait("Category", "Network")]
-    public async Task A_devices_Install_due_while_a_Codex_probe_finishes_on_the_host_waits_until_the_host_says_it_is_done()
+    public async Task A_devices_due_Install_abandons_busy_or_unanswering_usage_probes(bool answers)
     {
         await StartAsync();
-        var finishing = true;
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(finishing, finishing ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null));
+        host.On(HostOps.ProbeHold, _ =>
+        {
+            held.Advance(manager.ProbeWait + TimeSpan.FromSeconds(1));
+            return answers ? new ProbeHoldResult(true, "a probe never finishes") : throw new IOException("the probe cannot answer");
+        });
 
         await AskedAsync(UpdateAskKind.Install);
         await TwoIdleTicksAsync();
-        // Said to the devices, not an idle timer or "installs at the next look".
-        Assert.Equal("Codex's app-server, started to read its allowance, is still answering or finishing; it installs once that is done", auto.State.Waiting);
-        // Six hours on, it still waits, and the reminder names the probe, not the sessions.
-        time.Advance(AutoUpdater.WaitAtMost);
-        await auto.TickAsync();
-
-        Assert.False(updater.Applied);
-        Assert.Empty(host.Sent(HostOps.Stop));
-        Assert.True(host.Sent(HostOps.ProbeHold).Count >= 2);
-        Assert.Single(log, l => l.Contains("waiting to install 0.2.0: Codex's app-server", StringComparison.Ordinal));
-        Assert.StartsWith("Needs you: the update to 0.2.0 has waited since ", auto.State.Waiting);
-        Assert.EndsWith("because Codex's app-server, started to read its allowance, is still answering or finishing", auto.State.Waiting);
-
-        finishing = false;
-        await auto.TickAsync();
 
         Assert.True(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.ProbeHold));
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
@@ -620,31 +608,21 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Set_to_install_between_turns_a_gap_while_a_Codex_probe_finishes_on_the_host_waits_until_the_host_says_it_is_done()
+    public async Task An_automatic_install_abandons_a_usage_probe_that_stays_busy()
     {
         InstallBetweenTurns();
         await StartAsync();
-        var finishing = true;
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(finishing, finishing ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null));
+        host.On(HostOps.ProbeHold, _ =>
+        {
+            held.Advance(manager.ProbeWait + TimeSpan.FromSeconds(1));
+            return new ProbeHoldResult(true, "a probe never finishes");
+        });
 
         await auto.TickAsync();
-        // The gap settles: its tick (Arm) finds the probe still finishing.
         time.Advance(AutoUpdater.SettleFor);
-        await Wait.UntilAsync(() => log.Any(l => l.Contains("waiting to install 0.2.0: Codex's app-server", StringComparison.Ordinal)), "the hold for the probe");
-        // Past the backstop too: still waits.
-        time.Advance(AutoUpdater.WaitAtMost);
-        await auto.TickAsync();
-        await Wait.UntilAsync(() => host.Sent(HostOps.ProbeHold).Count >= 2, "the probe asked about again");
 
-        Assert.False(updater.Applied);
-        Assert.Empty(host.Sent(HostOps.Stop));
-        Assert.Single(log, l => l.Contains("waiting to install 0.2.0: Codex's app-server", StringComparison.Ordinal));
-        Assert.Equal("Codex's app-server, started to read its allowance, is still answering or finishing; it installs once that is done", auto.State.Waiting);
-
-        finishing = false;
-        await auto.TickAsync();
-
-        await Wait.UntilAsync(() => updater.Applied, "the install once the probe is done", TimeSpan.FromSeconds(5));
+        await Wait.UntilAsync(() => updater.Applied, "the automatic install despite the probe", TimeSpan.FromSeconds(5));
+        Assert.Empty(host.Sent(HostOps.ProbeHold));
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
@@ -1035,24 +1013,19 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         };
     }
 
-    // #238: the switch turned off while the host answers about its probes stops the install. Since
-    // #516 that switch, "Download updates automatically", is what lets Install between turns
-    // install by itself.
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Turning_it_off_while_the_host_is_asked_about_its_usage_probes_stops_the_install()
+    public async Task Turning_it_off_while_the_host_status_is_rechecked_stops_the_install()
     {
         InstallBetweenTurns();
         await StartAsync();
-        // The switch goes off while the host answers whether a probe is finishing: none is.
-        host.On(HostOps.ProbeHold, _ => { prefs = prefs with { AutoUpdate = false }; return new ProbeHoldResult(false); });
+        host.On(HostOps.Status, _ => { prefs = prefs with { AutoUpdate = false }; return host.Status; });
 
         await auto.TickAsync();
-        // The gap settles, and its tick (Arm) asks about the probes; then it looks again as of now.
         time.Advance(AutoUpdater.SettleFor);
-        await Wait.UntilAsync(() => log.Contains($"auto-update: not installing updates: {AutoUpdater.SwitchedOff} (reason=disabled)"), "the switch seen off after the probe question");
+        await Wait.UntilAsync(() => log.Contains($"auto-update: not installing updates: {AutoUpdater.SwitchedOff} (reason=disabled)"), "the switch seen off after the status recheck");
 
-        Assert.NotEmpty(host.Sent(HostOps.ProbeHold));
+        Assert.Empty(host.Sent(HostOps.ProbeHold));
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
     }

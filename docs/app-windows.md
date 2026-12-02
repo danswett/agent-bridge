@@ -650,7 +650,7 @@ controls consume that same contract; this extraction does not disable or remove 
   A local Restart to update press is always logged, including refusals before installation
   begins, with a reason code and the exact reason. The banner and Settings retain the
   full refusal beside the summary, so a failed press cannot silently do nothing (#2869).
-  Local presses abandon in-flight usage probes rather than waiting for them. Ordinary host
+  Local presses, automatic installs and due device Installs abandon in-flight usage probes. Ordinary host
   Stop still waits; package identity, file-lock and host delivery refusals remain enforced.
   * **Restart to update** (*For a machine you use*), the default for a new install and any
     machine not set: it waits, for as long as it takes, for the person's Restart to update:
