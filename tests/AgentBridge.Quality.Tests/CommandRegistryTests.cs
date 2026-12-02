@@ -82,6 +82,16 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               file, never an argument. Requires an owned, new output file; applies no settings.
               Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
               host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
+          dispatch-hold-plan --snapshot FILE
+              Offline, hypothetical/non-authoritative policy query only; no assignment or launch.
+              JSON: {"candidates":[],"inFlight":[],"reviewerFreeSlots":{"Claude":1,"OpenAI":1}}
+              Both arrays must be complete. Every member needs labels (strings or {"name":"..."}
+              objects) and a normalized boolean sensitive, even when labelled sensitive.
+              Labels, group keys, member fields and reviewer-family keys are case-insensitive.
+              Unknown snapshots exit 2/HOLD (Fleet issue 1462); explicit empty arrays are known.
+              Missing/invalid slots refuse sensitive items only; a valid query exits 0 even
+              when hypothetical decisions refuse items. Output never grants dispatch authority.
+
         """;
 
     [Theory]
@@ -110,6 +120,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [InlineData("trivy-db", null, "trivy-db needs --cache-dir or TRIVY_CACHE_DIR.")]
     [InlineData("release-spacing", 2, "spacing undetermined")]
     [InlineData("nuget-mirror-config", 2, "nuget-mirror-config: invalid options/source or unreadable input/unwritable new output.")]
+    [InlineData("dispatch-hold-plan", 2, "Expected dispatch-hold-plan --snapshot FILE.")]
     public void Every_existing_verb_dispatches_to_its_original_handler(string verb, int? expectedCode, string expectedText)
     {
         Directory.CreateDirectory(Path.Combine(Repo, "quality"));

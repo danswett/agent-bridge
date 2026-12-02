@@ -15,9 +15,13 @@ static class DispatchHoldPlanCommand
               Unknown snapshots exit 2/HOLD (Fleet issue 1462); explicit empty arrays are known.
               Missing/invalid slots refuse sensitive items only; a valid query exits 0 even
               when hypothetical decisions refuse items. Output never grants dispatch authority.
+
         """;
 
     sealed record Item(JsonElement Issue, string[] Labels, bool Sensitive);
+
+    [QualityCommand("dispatch-hold-plan", Usage)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args.ToArray(), output);
 
     public static int Run(string[] args, TextWriter output)
     {
