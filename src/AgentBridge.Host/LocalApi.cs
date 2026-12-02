@@ -324,6 +324,12 @@ public static class LocalApi
         {
             throw Refuse(op, reader, "reading a session's history is for the person, from the app or a phone", log);
         }
+        if (op == Ops.SessionGet && data.ValueKind == JsonValueKind.Object
+            && data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "queue"
+            && callers.Classify(channel) is { Kind: CallerKind.Agent } queueReader)
+        {
+            throw Refuse(op, queueReader, "reading pending messages is for the person, from the app or a phone", log);
+        }
         var replyCaller = op == Ops.SessionReply && channel is LocalChannel && credentials?.Of(channel) is null
             ? callers.Classify(channel, fresh: true).Kind : CallerKind.Other;
         ReplyIntent ReplyIntentNow() => replyCaller is (CallerKind.App or CallerKind.HostCli)

@@ -452,6 +452,8 @@ const BUILDS = {
 
 // Records the PWA neither reads nor builds through a function these tests can call, and why.
 const NOT_REPLAYED = {
+  PendingMessage: 'opt-in queue metadata; the PWA queue view is deferred (#4891)',
+  SessionQueue: 'opt-in session.get queue result; the PWA does not request it yet (#4891)',
   MachineLoadFigures: 'the local pipe\'s load.get reply, for launch admission; the PWA only talks to the relay and never receives it',
   SubscribeResult: 'the PWA waits for sessions.synced and uses nothing of this result',
   SubscribeSince: 'built only within SubscribeRequest, from what the store holds',

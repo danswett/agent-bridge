@@ -333,6 +333,9 @@ public static class ProtocolVectors
 
     static void Sessions(VectorFileBuilder f)
     {
+        f.Record<PendingMessage>(Host)
+            .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
+        f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })

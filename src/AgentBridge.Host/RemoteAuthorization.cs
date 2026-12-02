@@ -103,6 +103,9 @@ public sealed class RemoteAuthorization : IDisposable
             _ => throw new InvalidOperationException("the peer role is not authorized"),
         };
         if (!operations.Contains(op)) { throw new InvalidOperationException("the peer role does not allow this operation"); }
+        if (op == Ops.SessionGet && lease.Role != TrustedPeerStore.Person && data.ValueKind == JsonValueKind.Object
+            && data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "queue")
+        { throw new InvalidOperationException("the peer role does not allow this operation"); }
         ReplyIntent ReplyIntentNow() => !channel.Closed.IsCompleted && Store.Current(lease, channel.Relay.AccountId)
             ? ReplyIntent.Steer : ReplyIntent.Unknown;
         return await sessions.HandleAsync(channel, op, data, hello => Shape(channel, hello), op == Ops.SessionStop ? launchAudit : audit, ingress,

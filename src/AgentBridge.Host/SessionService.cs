@@ -53,6 +53,7 @@ public sealed class SessionService
     public SessionDrivers? Drivers { get; init; }
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Fleet.FleetNames? FleetNames { get; init; }
+    internal Func<string, SessionQueue>? PendingQueue { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
@@ -359,7 +360,12 @@ public sealed class SessionService
                 {
                     var id = String(data, "id") ?? throw new ArgumentException("session.get needs an id");
                     if (String(data, "agent") is { } agent) { return (object?)await source.GetAgentAsync(id, agent) ?? new { missing = true }; }
-                    return (object?)source.Get(id) ?? new { missing = true };
+                    var session = source.Get(id);
+                    if (session is null) { return new { missing = true }; }
+                    if (String(data, "include") != "queue") { return session; }
+                    var queue = PendingQueue?.Invoke(id) ?? SessionQueue.Unavailable;
+                    return SessionBudget.Fit(session, SessionBudget.MaxSessionBytes - ProtocolJson.ByteCount(queue) - 16)
+                        with { Queue = queue };
                 }
             case Ops.SessionsSubscribe:
                 return await SubscribeAsync(channel, data);
