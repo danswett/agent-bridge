@@ -7,9 +7,10 @@ authorized by this document.
 ## Custody and placement
 
 The relay accepts an agent message by committing it to shared relay storage,
-then returns `queued` with its request id. An offline host or busy session is not
-a refusal. A socket write, Noise response or memory-only enqueue is not durable
-acceptance. A failed storage operation never produces an accept receipt.
+then returns `queued` with its target-host mailbox and request id. An offline
+host or busy session is not a refusal. A socket write, Noise response or
+memory-only enqueue is not durable acceptance. A failed storage operation never
+produces an accept receipt.
 
 The queue runs in the relay service, not on a fleet machine. State lives in a
 dedicated Azure Blob container, through managed identity, with conditional ETag
@@ -58,8 +59,14 @@ and lite operations retain their contracts.
    capsule. After the conditional storage commit, `message-result` says
    `queued`. Retrying an identical request returns its existing receipt.
 2. A capable host subscribes after its durable lane adapter is attached.
-   The relay forwards the oldest queued entry of each target session as
-   `message-deliver`, on admission/subscription and again after reconnect.
+   The replica holding that subscription reads the shared mailbox immediately
+   and reconciles it periodically while the host stays connected, at a bounded
+   interval even when there are no local puts or outstanding deliveries.
+   Shared storage alone does not wake another replica's process-local socket:
+   accepting on A must not require the host on B to reconnect. Each reconciliation
+   forwards the oldest queued entry of each target session as `message-deliver`.
+   Subscription/reconnect restarts reconciliation; optional cross-replica
+   notifications may accelerate it but never replace periodic storage reads.
    Missing acknowledgements trigger bounded-backoff retransmission, not failure.
 3. The host decrypts, authenticates and writes the lane payload **and enqueue
    journal**, including request/body/account/sender/process binding. Only after
@@ -82,11 +89,12 @@ handoff merely because its session receipt is missing.
 
 ## Deduplication, ordering and concurrency
 
-Within an account/host mailbox, request UUIDs are unique, including terminal
+Within an account/target-host mailbox, request UUIDs are unique, including terminal
 receipts. Bind the id permanently to sender host/principal, target session and
 capsule digest. Same id/same binding is idempotent; any difference is a visible
 `request-conflict`, not an overwrite. Sender retries retain the original capsule
-bytes and id. Reads return copies, not mutable storage-owned buffers.
+bytes, mailbox and id. The same UUID may exist in different target-host mailboxes.
+Reads return copies, not mutable storage-owned buffers.
 
 ETag compare-and-swap is the linearization point for acceptance, ordering and
 acknowledgement across replicas. A conflict retries against the latest document;
@@ -118,7 +126,10 @@ The foundational queue below has a hard document bound and retains receipts;
 it deliberately has no automatic TTL, garbage collection or runtime caller.
 Its finite store cannot claim the complete never-full requirement.
 
-Receipt lookup is account AND original-sender/principal scoped by request id.
+Receipt lookup addresses `(authenticated account, target host, request id)` and
+authorizes only the original sender host/principal within that mailbox. A
+request id alone is ambiguous across target hosts; knowing the full address
+does not grant access to another sender's receipt.
 Extend [the receipt lookup](https://github.com/danswett/agent-bridge/pull/3889);
 its 150-second in-memory replay table is not the durable queue's receipt store.
 Unknown, expired retention and unavailable storage are distinct outcomes.
@@ -137,9 +148,10 @@ release those holds or substitute for their review.
 
 Land small plain PRs: this design; an inert conditional-storage queue with
 in-process restart/dedup/order/ack tests; capsule and durable admission profile;
-relay control handlers and reconnect worker; host adapter above the landed
-durable lane; sender/key discovery and receipt lookup; then TTL/bounds,
-roster/ended-seat handling and rollout. Each PR stays below 400 whole lines.
+relay control handlers and subscription/reconnect reconciliation worker;
+host adapter above the landed durable lane; sender/key discovery and receipt
+lookup; then TTL/bounds, roster/ended-seat handling and rollout. Each PR stays
+below 400 whole lines.
 Do not advertise the capability until all required production pieces exist.
 Mixed versions explicitly report unsupported; never downgrade an accepted
 durable message to legacy immediate typing or ask the sender to resend a new id.
@@ -148,4 +160,8 @@ Rollback disables new admission, not retention or ownership of existing items.
 Validation uses fake shared storage and in-process endpoints/lanes only:
 restart after accept; commit failure and CAS races; lost ack and host reopen;
 same-id conflicting body/principal; account/host isolation; same-session FIFO
-and unrelated-session progress. No live relay, live host or load test is needed.
+and unrelated-session progress; accepted on A while the host stays connected
+to B, with no notification or reconnect, delivered by B's periodic reconciliation;
+same sender/principal and UUID in two target-host mailboxes with different
+outcomes, each lookup returning only that mailbox's receipt and refusing a
+different sender/principal. No live relay, live host or load test is needed.
