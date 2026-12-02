@@ -47,6 +47,28 @@ public sealed class ManualUpdateFeedbackTests
         Assert.Null(await first);
     }
 
+    [Theory]
+    [InlineData("this profile's host (pid 4242) could not be reached to stop it and is still running, so its usage probes cannot be held and nothing was stopped; try again later", "install-refused")]
+    [InlineData("a host running from this installation (pid 4242) was not this profile's host held for the update, so nothing was installed; try again", "install-refused")]
+    [InlineData("profile work's host could not say whether a usage probe it started is still finishing, so nothing was stopped: the pipe closed", "install-refused")]
+    [InlineData("bridge profile 'work' host (pid 77) runs from this installation", "other-profile")]
+    [InlineData("bridge profile unknown app (pid 88) runs and cannot be looked at", "other-profile")]
+    public async Task Profile_mentions_are_not_mistaken_for_the_other_profile_package_blocker(string reason, string code)
+    {
+        await using var host = new FakeHost();
+        await using var connection = host.Connect(new LockedDispatcher(), start: false);
+        var manager = new HostManager(new InstallLayout(Path.GetTempPath(), host.Folder, "test"),
+            new FakeTasks(), new FakeProcesses(), _ => throw new InvalidOperationException("no host should be called"));
+        var prefs = new AppPreferences();
+        var log = new List<string>();
+        var auto = new AutoUpdater(new NoPackage(true), connection, manager, () => prefs, _ => { },
+            log.Add, _ => null, new FakeTimeProvider(Make.T0));
+
+        auto.LogManualRefusal(reason);
+
+        Assert.Equal($"auto-update: manual Restart to update refused reason={code}: {reason}", Assert.Single(log));
+    }
+
     sealed class NoPackage(bool installed) : IUpdater
     {
         public string? InstalledVersion => installed ? "0.1.0" : null;

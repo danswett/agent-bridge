@@ -514,8 +514,6 @@ public sealed class AutoUpdater
         if (lastWhyNot is { } why) { return Chosen(why) ? null : why; }
         if (Ready is not null)
         {
-            // A device's Install held past it by a usage probe on the host (#238) says so, not the
-            // sessions it no longer waits for.
             if (Asked(UpdateAskKind.Install) is not null) { return lastProbe ?? Busyness(); }
             // Install between turns: only the backstop held by a question (or not knowing) keeps
             // it; until then it installs at the first gap, or at ForcedAt.
@@ -1353,7 +1351,7 @@ public sealed class AutoUpdater
         PolicyHold => UpdateCode.PolicyUnreadable,
         _ when why.Contains("already being installed", StringComparison.Ordinal) => ManageReason.Busy,
         _ when why.StartsWith("no update has been downloaded", StringComparison.Ordinal) => "not-downloaded",
-        _ when why.Contains("profile", StringComparison.Ordinal) => UpdateCode.OtherProfile,
+        _ when why.StartsWith("bridge profile ", StringComparison.Ordinal) => UpdateCode.OtherProfile,
         _ when why.StartsWith("the update downloaded", StringComparison.Ordinal) => UpdateCode.ReleaseChanged,
         _ => "install-refused",
     };

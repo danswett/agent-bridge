@@ -568,7 +568,7 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    per-profile copy). Checked, it abandons usage probes and goes straight to the signed
    departure below. Update anyway covers every session state. A quiet press without `accept`
    that finds new busyness ends refused, keeping the download for a fresh confirmation.
-   the press lives at most **15 minutes from `issuedAt`**; at that moment, wherever it is, it is
+   The press lives at most **15 minutes from `issuedAt`**; at that moment, wherever it is, it is
    dropped with `last` code `expired`, before any lease, cap slot or sign-in is touched.
 3. The app asks the host to leave: one app-only pipe op (`host.update.depart`,
    `{ "request" }`), the step #870 owns, which #819's installs move to later ([settled decision 1](#settled-decisions)). The

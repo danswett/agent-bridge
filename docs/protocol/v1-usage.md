@@ -346,7 +346,7 @@ failure or a rate-limited answer the next waits 15 minutes, then 30, 60 and at m
 one works; the last reading stands meanwhile. A finished probe's reading is read at once, not at
 the next turn.
 
-**Never ending a probe.** An agent ended between its token endpoint's answer and its own write of
+**Probe shutdown and update exceptions.** An agent ended between its token endpoint's answer and its own write of
 the new tokens loses the rotated refresh token, and the next refresh signs the machine out (spike
 E4). So the host never kills a probe:
 * Claude's is waited for 120 s; one still running then is a failure, and is left to finish, with
@@ -357,17 +357,20 @@ E4). So the host never kills a probe:
   the process running with its input open; a late answer is still followed by the grace period.
   Only at 10 minutes is it given up on as hung, with its input closed. A Codex process left running
   counts as another Codex process, so no standalone probe starts beside it. Its input goes with the
-  host, so the host is never stopped under it (#238). The app asks the host to hold its probes
-  (`host.probes.hold`, [local-pipe.md](local-pipe.md)) before every stop, restart and update: no
+  host. Before ordinary Settings Stop and Restart, the app asks the host to hold its probes
+  (`host.probes.hold`, [local-pipe.md](local-pipe.md)): no
   standalone probe starts for the next 15 minutes, and the app waits until any running one has
   had its answers and its grace, at most 11 minutes, before it stops the host; a host that cannot
-  say, or is still busy then, is not stopped (nor ended) at all. An update waits
-  for it however long it has waited already, a forced one at six hours too. A host restarting
+  say, or is still busy then, is not stopped (nor ended) at all. Local Restart to update,
+  automatic installs (the six-hour backstop included) and due legacy device Installs skip these
+  app-side holds, including other profiles' probe holds. Signed Update now retains its separate
+  probe check and departure path. A host restarting
   itself (`host.restart`, or `manage.restart` from a person's device) waits the same way, at most
   90 s, before it starts its replacement; stopped meanwhile (Ctrl+C, the OS, the app's Stop), it
   just stops, and starts none (#886). A
-  host stopped by anything else holds its probes and waits for the answers and the grace, at most
-  90 s from the stop. Before an update the app also holds and waits for every other profile's host
+  host stopped normally holds its probes and waits for the answers and the grace, at most
+  90 s from the stop. Only an update's explicit abandonment skips this drain, after the stop lease.
+  On signed Update now's install path the app also holds and waits for every other profile's host
   running from the package, which Velopack ends too: each is held again every round, so no hold
   lapses while another is waited for, and again just before the hand-over, the package looked at
   again once they are done so that a host started meanwhile is held too; one of the package's
@@ -380,8 +383,8 @@ E4). So the host never kills a probe:
   (the host stopping) leaves the probe running. Velopack's own update and uninstall hooks wait
   only a few seconds, within the 15 s Velopack gives the update hook and the 30 s it gives the
   uninstall hook, and leave a busy host to Velopack. The app turns off Velopack's own apply of a
-  downloaded update when the app starts, so nothing applies an update by itself without that
-  wait. So only a host that is killed outright, or a busy one Velopack ends because a person ran
+  downloaded update when the app starts. A host killed outright or stopped for an update, or a busy
+  one Velopack ends because a person ran
   `Update.exe` by hand, ran a newer setup over the app, or uninstalled it, can still have a probe
   cut short: while the probe runs (up to about 10 minutes for one slow to answer, then 30 s more,
   usually under a minute), and if Codex is refreshing its sign-in just then, the person may have
