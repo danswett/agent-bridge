@@ -31,7 +31,7 @@ public sealed class AgentPolicyTests
             "local": { "read": "any", "reply": "forced-ask", "gate": "quiet", "allowAllTargets": { "workspaces": "same" },
                        "launch": { "workspaces": "approved", "permissions": "ask", "agents": ["copilot"], "profiles": [] } },
             "remote": { "fromMachines": "any", "read": "agent-launched", "coordinationGroups": { "maxHours": 8, "perMemberPerDay": 100, "perGroupPerMinute": 5 } },
-            "exclude": { "sessions": ["s1"], "workspaces": ["private"] } },
+            "exclude": { "sessions": ["11111111-2222-3333-4444-555555555555"], "workspaces": ["private"] } },
           "limits": { "maxDepth": 2, "perPairPerMinute": 4 }, "label": "none" } }
         """);
         var a = s.Agents;

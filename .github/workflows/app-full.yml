@@ -105,7 +105,7 @@ jobs:
       - uses: ./.github/actions/install-trivy
       - name: SBOM of those same published bytes
         shell: pwsh
-        run: ./build/app-ci-sbom.ps1 -Publish out/app/publish -Version $env:APP_VERSION -Runtime win-x64 -Out "$env:RUNNER_TEMP/sbom"
+        run: dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom --publish out/app/publish --version $env:APP_VERSION --runtime win-x64 --out "$env:RUNNER_TEMP/sbom"
       - name: Tested unsigned packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -14,9 +14,11 @@ Assert ($text -notmatch '(?m)^\s+(contents|id-token|attestations): write') 'no r
 Assert ($text -match 'ref: \$\{\{ needs.verify.outputs.tested \}\}') 'checkout uses verified source'
 Assert ($text -match 'APP_VERSION: \$\{\{ needs.verify.outputs.version \}\}') 'version uses verified FAST counter'
 Assert ($text -notmatch 'github\.(sha|run_number)') 'never substitute caller source or FULL counter'
-foreach ($command in 'pack-app.ps1', 'app-ci-self-test.ps1', 'app-ci-sbom.ps1') {
+foreach ($command in 'pack-app.ps1', 'app-ci-self-test.ps1') {
     Assert ($text.Contains("./build/$command")) "calls $command"
 }
+Assert ($text.Contains('dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom --publish')) 'calls native app-ci-sbom'
+Assert (-not $text.Contains('./build/app-ci-sbom.ps1')) 'does not call the retired SBOM script'
 Assert ($text -notmatch 'continue-on-error:') 'x64 self-test and SBOM failures are strict'
 Assert ($text -notmatch 'publish-prerelease.ps1|azure/login@|actions/attest@') 'no release activation'
 Assert ($text -match 'if-no-files-found: error') 'missing output fails closed'

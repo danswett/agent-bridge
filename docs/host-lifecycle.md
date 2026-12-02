@@ -11,6 +11,27 @@ remote restart (`manage.restart`, [v1-sessions.md](protocol/v1-sessions.md#manag
 which leaves only through `TryAcquireQuiet`, `AnnouncePlanned` and `CommitDeparture` with
 purpose `RemoteRestart`.
 
+## Session reaper dry-run fault boundaries
+
+The reaper remains dry-run: every session is kept, with live-mode gates and stop
+authority unchanged. Non-fatal cycle failures are logged by exception type and
+retried on the next fifteen-minute tick. A failing `Completed` subscriber is
+logged separately after receipt persistence; it cannot block other subscribers
+or later cycles. Disposal logs non-fatal cancellation/loop faults rather than
+replacing a caller's error, and releases its cancellation source.
+Fatal subscriber and shutdown faults propagate even when nested in exception
+wrappers or aggregate entries.
+
+Requested caller/shutdown cancellation propagates without an evidence-failure
+receipt. A reader cancellation without either request, or the two-minute read
+timeout, still produces unavailable-evidence diagnostics and never authorizes ending.
+JSON retention is unchanged: 256 files, 16 MiB, seven days, preserving the approved
+receipt and refusing unsafe deletion when approval/settings are unknown.
+This addresses only the loop/disposal/cancellation findings from
+[issue 4901](https://github.com/danswett/agent-bridge/issues/4901).
+That issue remains open for deferred orphan-temp sweeping and linked-parent
+hardening; this change adds no filesystem cleanup or receipt-writer changes.
+
 ## One host, one delivery gate
 
 `ServeAsync` creates one `DeliveryGate` and shares it with answers, replies
