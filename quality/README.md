@@ -1643,7 +1643,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   expiry: `ARM64_WAIVER` and the date are ignored. A leftover `until:` or `switch:`
   in `merge-rule.yml`'s `arm64_waiver` block fails the config load (the block takes only `jobs`). The warning and
   summary identify each waived job and
-  its run. [arm64-waiver.ps1](arm64-waiver.ps1) reads the run's jobs from the API, because a matrix is
+  its run. `agent-bridge-quality arm64-waiver --needs FILE --jobs FILE --out FILE --summary FILE` reads the run's jobs fetched by `ci.yml`, because a matrix is
   one result in `needs`. Any API error, any other failed job (x64, `relay-image-sarif`, `pwa-e2e`,
   any `product (ubuntu-latest, N/4)` shard), and a cancelled, timed-out or skipped Arm64 leg waive nothing, in the
   merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. This change does not touch
@@ -1659,7 +1659,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   `build/app-self-test.ps1` records the setting before the first attempt, and a later attempt stops
   what is left of the app, puts the setting back and refuses to run if it cannot
   (`build/test-app-self-test-desktop.ps1`, fake boundaries).
-  Offline test: `quality/test-arm64-waiver.ps1` (catalog suite `arm64-waiver-script`).
+  Offline test: `dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~Arm64WaiverTests`
+  (catalog suite `quality-tool`, in `ci.yml product`). Only when a needed job fails, the gate restores from the package feeds and builds the native Quality tool without caching;
+  [the signed-tool delivery follow-up](https://github.com/danswett/agent-bridge/issues/4983) replaces that build later.
 - **The weekly report** (`weekly-report`, [weekly-report.yml](../.github/workflows/weekly-report.yml))
   is how the flake record gets read, so flakes are fixed rather than re-run. Every Monday at 08:00
   PT, `agent-bridge-quality report` reads the past 7 days from GitHub and the workflow comments it
