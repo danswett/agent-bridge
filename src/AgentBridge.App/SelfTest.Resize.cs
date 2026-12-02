@@ -42,8 +42,6 @@ static partial class SelfTest
         Resize(window, SweepWide, SweepHeight);
         var view = await Choose(window, main, DemoHost.HeavyId, "Response");
         layout.CloseDelegate();
-        // The pass scrolls by code, which a person's wheel or touch would have ended the pin at the end for.
-        view?.ReleasePin();
         var card = view?.Card;
         var list = view is null ? null : ById<ListView>(view, "Conversation");
         // The strip with every delegate in it, the finished ones unfolded, not six and "14 finished".
@@ -60,6 +58,10 @@ static partial class SelfTest
         };
         check(drawn && data["sessions"] > 15 && data["responseBlocks"] + data["delegateEvents"] > 200 && data["delegates"] == DemoHost.HeavyDelegates,
             $"draws a window as heavy as a real one for the resize pass, every delegate in its strip ({string.Join(", ", data.Select(d => $"{d.Value} {d.Key}"))})");
+        // Opening can still finish at the end during setup and re-engage its pin. Settle first, then
+        // take the driver's scroll custody, as a person's wheel would, immediately before positioning.
+        if (list is not null && SessionView.Shallowest<ScrollViewer>(list) is { } scroll) { await Still(scroll); }
+        view?.ReleasePin();
         // A block in the middle of the response at the top of the conversation, part scrolled past.
         var anchored = list is null ? null : await Anchor(list, outFile);
         await Task.Delay(700);
