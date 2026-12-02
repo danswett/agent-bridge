@@ -96,7 +96,7 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
         }
     }
 
-    static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token)
+    internal static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token)
     {
         var start = new ProcessStartInfo("gh") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         if (token is not null)
@@ -293,9 +293,12 @@ static class MergeRuleCommand
         {
             baseCommit = null;
         }
-        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality").Trim().Length > 0;
+        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality", "src/AgentBridge.Transport/ProfileFolders.cs").Trim().Length > 0;
         return new(head, baseCommit, dirty, otherRules);
     }
+
+    [QualityCommand("merge-rule", Usage, 7)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, GhCli.Instance);
 
     public static int Run(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout = null,
         Func<DateTimeOffset>? utcNow = null, Func<string, string?>? variable = null,

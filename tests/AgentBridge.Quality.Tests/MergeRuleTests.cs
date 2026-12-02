@@ -1098,6 +1098,7 @@ public class MergeRuleTests
     //   verdict and a finished one needn't re-judge anything, #2454),
     //   Release feed deploy (dispatch only, main only: it deploys the release feed Worker and judges no pull request).
     //   Full (S2, #4104: workflow_run of CI on main and dispatch; the FULL lane never gates a merge, so a finished run needn't re-judge anything).
+    //   FULL app preparation (uncalled workflow_call only, main-guarded; never gates a merge).
     //   ab-ci smoke (dispatch only: proves an ab-ci runner's environment by hand, judges no pull request, #4104).
     //   Stale PWA alarm (schedule every 4 h and dispatch, on main: reads the served site and main's history, judges no pull request, #4369).
     //   Publish pending release (schedule every 5 min, dispatch: re-runs a deferred publish job of main's, judges no pull
@@ -1105,7 +1106,7 @@ public class MergeRuleTests
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
         "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Beta acceptance", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
-        "Full", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
+        "Full", "FULL app preparation", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
 
     static YamlMappingNode LoadWorkflow(string file)
@@ -2596,8 +2597,8 @@ public class MergeRuleTests
 
     /// <summary>
     /// Just enough of GitHub's expression language for a job's <c>if</c>: (), !, ==, !=, &amp;&amp;
-    /// and ||, over string literals and context values, compared without regard to case as
-    /// GitHub does. A value the context doesn't hold is null, which equals no string.
+    /// and ||, over string and nonnegative integer literals and context values. Strings are
+    /// compared without regard to case as GitHub does. Missing context values are null.
     /// </summary>
     internal static class IfExpression
     {
@@ -2611,7 +2612,7 @@ public class MergeRuleTests
 
         public static object? Value(string condition, IReadOnlyDictionary<string, string?> context)
         {
-            var tokens = System.Text.RegularExpressions.Regex.Matches(condition, @"\s*(\(|\)|,|&&|\|\||==|!=|!|'(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.\-]*)\s*")
+            var tokens = System.Text.RegularExpressions.Regex.Matches(condition, @"\s*(\(|\)|,|&&|\|\||==|!=|!|'(?:[^']|'')*'|[0-9]+|[A-Za-z_][A-Za-z0-9_.\-]*)\s*")
                 .Select(m => m.Groups[1].Value).ToList();
             Assert.Equal(System.Text.RegularExpressions.Regex.Replace(condition, @"\s", ""), string.Concat(tokens).Replace(" ", "", StringComparison.Ordinal));
             var position = 0;
@@ -2671,6 +2672,8 @@ public class MergeRuleTests
                     return !Truthy(Primary());
                 if (token is "true" or "false")
                     return token == "true";
+                if (int.TryParse(token, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var number))
+                    return number;
                 if (token == "format")
                 {
                     Assert.Equal("(", tokens[position++]);
@@ -2703,7 +2706,7 @@ public class MergeRuleTests
 
         }
 
-        static bool Truthy(object? value) => value switch { bool b => b, string s => s.Length > 0, _ => false };
+        static bool Truthy(object? value) => value switch { bool b => b, int n => n != 0, string s => s.Length > 0, _ => false };
     }
 
     // The merge-rule GitHub App (docs/merge-rule-app.md).

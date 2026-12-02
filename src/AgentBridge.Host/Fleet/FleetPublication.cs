@@ -24,24 +24,25 @@ public sealed class FleetPublication
 
     public FleetPublication(ISessionSource source, string machine, bool share, Func<string, string?>? name = null,
         TimeProvider? time = null, Action<string>? log = null, Func<JsonElement, JsonElement>? sign = null,
-        Func<string, SessionProcess?, string?>? sessionRole = null, Func<FleetLaunchOffer>? launchOffers = null)
+        Func<string, SessionProcess?, string?>? sessionRole = null, Func<FleetLaunchOffer>? launchOffers = null,
+        Func<string, SessionProcess?, string?>? displayRole = null)
     {
         this.source = source; this.share = share; this.log = log;
         clock = time ?? TimeProvider.System;
-        publisher = new FleetPublisher(source, machine, name, clock, sign, sessionRole, launchOffers, log);
+        publisher = new FleetPublisher(source, machine, name, clock, sign, sessionRole, launchOffers, log, displayRole);
     }
 
     public FleetPublicationStatus Status => Volatile.Read(ref status);
 
     public async Task<bool> PollAsync(Func<JsonElement, CancellationToken, Task> put, bool force = false, CancellationToken ct = default,
-        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false)
+        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false)
     {
         ct.ThrowIfCancellationRequested();
         if (failedAt is { } at && clock.GetElapsedTime(at) < retry) { return false; }
         try
         {
             var sent = await publisher.PublishAsync(put, share: share, force: force, ct: ct, relaySupportsSessionId: relaySupportsSessionId,
-                relaySupportsEvidence: relaySupportsEvidence, relaySupportsSessionRole: relaySupportsSessionRole, relaySupportsLaunchOffers: relaySupportsLaunchOffers);
+                relaySupportsEvidence: relaySupportsEvidence, relaySupportsSessionRole: relaySupportsSessionRole, relaySupportsLaunchOffers: relaySupportsLaunchOffers, relaySupportsDisplayRole: relaySupportsDisplayRole);
             if (sent)
             {
                 failedAt = null;
@@ -77,7 +78,7 @@ public sealed class FleetPublication
 
     // relaySupportsSessionId is what this connection's relay advertised; each connection passes its own.
     public async Task RunAsync(Func<JsonElement, CancellationToken, Task> put, Task disconnected, CancellationToken ct = default, bool relaySupportsSessionId = false,
-        bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false)
+        bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false)
     {
         ct.ThrowIfCancellationRequested();
         if (disconnected.IsCompleted) { await disconnected; return; }
@@ -116,7 +117,7 @@ public sealed class FleetPublication
             var force = true;
             while (true)
             {
-                if (await PollAsync(put, force, token, relaySupportsSessionId, relaySupportsEvidence, relaySupportsSessionRole, relaySupportsLaunchOffers)) { force = false; }
+                if (await PollAsync(put, force, token, relaySupportsSessionId, relaySupportsEvidence, relaySupportsSessionRole, relaySupportsLaunchOffers, relaySupportsDisplayRole)) { force = false; }
                 var backoff = failedAt is { } at ? retry - clock.GetElapsedTime(at) : TimeSpan.Zero;
                 if (backoff > TimeSpan.Zero)
                 {
