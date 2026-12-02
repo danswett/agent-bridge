@@ -20,7 +20,7 @@ internal static class ConsoleStartup
 
     public static Shape For(bool hidden) => new(UseShowWindow, hidden ? Hide : ShowNormal);
 
-    internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden, int CpuPercent = 0, int MemoryMb = 0);
+    internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden);
 
     public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem)
     {
@@ -71,7 +71,7 @@ public interface IAgentStarter
 // starts nothing (Unavailable) rather than putting an administrator's agent, or one nobody
 // can see, on the machine.
 [SupportedOSPlatform("windows")]
-public sealed class WindowsAgentStarter(bool hidden = false, int cpuPercent = 0, int memoryMb = 0) : IAgentStarter
+public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
 {
     public string? Unavailable()
     {
@@ -93,8 +93,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, int cpuPercent = 0,
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register)
     {
         using var pipe = SessionConsole.Server(out var name);
-        var plan = (ConsoleStartup.Command(spec, name, hidden, out var problem) ?? throw new InvalidOperationException(problem))
-            with { CpuPercent = cpuPercent, MemoryMb = memoryMb };
+        var plan = ConsoleStartup.Command(spec, name, hidden, out var problem) ?? throw new InvalidOperationException(problem);
         var line = plan.Console;
         var shape = ConsoleStartup.For(hidden);
         var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
@@ -120,31 +119,31 @@ public sealed class WindowsAgentStarter(bool hidden = false, int cpuPercent = 0,
     {
         Console.CancelKeyPress += SessionConsole.KeepAlive;
         ProcessInformation child = default;
-        SessionConsoleJob? job = null;
+        var resumed = false;
         try
         {
             return SessionConsole.Run(pipe, client =>
             {
-                job = new SessionConsoleJob(client.CpuPercent, client.MemoryMb);
                 var shape = ConsoleStartup.For(client.Hidden);
                 var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
                 ShowWindow(GetConsoleWindow(), shape.Show);
                 if (!SetConsoleTitleW(client.Application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
                 if (!CreateProcessW(client.Application, new StringBuilder(client.CommandLine), 0, 0, false, CreateUnicodeEnvironment | 4, 0, null, ref info, out child))
                 { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                job.Assign(child.Process);
-                return Finish(child, close: false);
+                return Finish(child);
             }, () =>
             {
                 if (ResumeThread(child.Thread) == uint.MaxValue) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                using var process = new ProcessWait(child.Process);
-                process.WaitOne();
+                resumed = true;
             });
         }
         finally
         {
-            job?.Dispose();
-            if (child.Process != 0) { TerminateProcess(child.Process, 1); CloseHandle(child.Thread); CloseHandle(child.Process); }
+            if (child.Process != 0)
+            {
+                if (!resumed) { TerminateProcess(child.Process, 1); }
+                CloseHandle(child.Thread); CloseHandle(child.Process);
+            }
         }
     }
 
@@ -169,17 +168,10 @@ public sealed class WindowsAgentStarter(bool hidden = false, int cpuPercent = 0,
         return block.Append('\0').ToString();
     }
 
-    static Started Finish(ProcessInformation process, bool close = true)
+    static Started Finish(ProcessInformation process)
     {
-        try
-        {
-            if (!GetProcessTimes(process.Process, out var created, out _, out _, out _)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            return new Started(process.ProcessId, DateTimeOffset.FromFileTime(created).ToUniversalTime());
-        }
-        finally
-        {
-            if (close) { CloseHandle(process.Thread); CloseHandle(process.Process); }
-        }
+        if (!GetProcessTimes(process.Process, out var created, out _, out _, out _)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        return new Started(process.ProcessId, DateTimeOffset.FromFileTime(created).ToUniversalTime());
     }
 
     public bool Running(Started started)

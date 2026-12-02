@@ -417,19 +417,15 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Theory]
-    [InlineData("""{"hiddenConsole":true,"consoleCpuPercent":25,"consoleMemoryMb":1024}""", true)]
+    [InlineData("""{"hiddenConsole":true}""", true)]
     [InlineData("""{"hiddenConsole":"true"}""", false)]
-    [InlineData("""{"consoleCpuPercent":101}""", false)]
-    [InlineData("""{"consoleMemoryMb":-1}""", false)]
-    public void Console_settings_are_opt_in_and_invalid_limits_refuse_launching(string json, bool valid)
+    public void Console_settings_are_opt_in_and_invalid_visibility_refuses_launching(string json, bool valid)
     {
         using var document = JsonDocument.Parse(json);
         var (config, problems) = LaunchConfig.Read(document.RootElement);
         Assert.Equal((valid, valid), (config.Enabled, problems.Count == 0));
-        Assert.Equal((valid, valid ? 25 : 0, valid ? 1024 : 0), (config.HiddenConsole, config.ConsoleCpuPercent, config.ConsoleMemoryMb));
-        Assert.Equal((false, 0, 0), (LaunchConfig.Default.HiddenConsole, LaunchConfig.Default.ConsoleCpuPercent, LaunchConfig.Default.ConsoleMemoryMb));
-        var limits = SessionConsoleJob.Limits(config.ConsoleCpuPercent, config.ConsoleMemoryMb);
-        Assert.Equal((valid ? 0x2200u : 0x2000u, valid ? (nuint)1073741824 : 0, valid ? 2500u : 0), (limits.Job.Flags, limits.Job.Memory, limits.Cpu.Rate));
+        Assert.Equal(valid, config.HiddenConsole);
+        Assert.False(LaunchConfig.Default.HiddenConsole);
     }
 
     [WindowsFact]
