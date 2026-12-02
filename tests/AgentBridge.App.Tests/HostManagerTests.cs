@@ -1,6 +1,7 @@
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using AgentBridge.App.Core;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -331,6 +332,100 @@ public sealed class HostManagerTests : IAsyncLifetime
         Assert.Equal("the package is damaged", failed.Message);
         Assert.Empty(tasks.Ignored);
         Assert.True(await manager.IsRunningAsync());
+    }
+
+    sealed class PendingUsage(Task release) : IUsageCollector
+    {
+        public AgentKind Agent => AgentKind.Codex;
+        public Task<AgentUsage?> CollectAsync(CancellationToken cancellationToken = default) => Task.FromResult<AgentUsage?>(null);
+        public Task StoppingAsync() => release;
+    }
+
+    sealed class DrainingProcesses(Func<bool> alive, FakeTimeProvider clock, Action start) : IProcesses
+    {
+        int killed;
+        public int Killed => Volatile.Read(ref killed);
+        public int Start(string path, IReadOnlyList<string> arguments) { start(); return 99; }
+        public bool IsRunning(int pid)
+        {
+            if (pid is not (4242 or 77)) { return false; }
+            clock.Advance(TimeSpan.FromSeconds(1));
+            return alive();
+        }
+        public DateTimeOffset? StartedAt(int pid) => Make.T0;
+        public bool Adopt(int pid, long startedTicks) => pid == 77 && startedTicks == Make.T0.UtcTicks && alive();
+        public void Kill(int pid) => Interlocked.Increment(ref killed);
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Failed_update_recovers_after_an_old_hosts_probe_drain_outlasts_stop_and_start_budgets(bool logonTask)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        var probe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var sessions = new SessionSource(new SessionSourceOptions { CopilotHome = app, ClaudeHome = app, CodexHome = app });
+        var monitor = new UsageMonitor([new PendingUsage(probe.Task)], sessions,
+            new UsageOptions { CopilotHome = app, ClaudeHome = app, CodexHome = app }, clock);
+        Task? drain = null;
+        var pipeDown = 0;
+        var replacements = 0;
+        void StartReplacement()
+        {
+            Interlocked.Increment(ref replacements);
+            host.Status = host.Status with { ProcessId = 4343 };
+            host.Start();
+            Volatile.Write(ref pipeDown, 0);
+        }
+        var old = new DrainingProcesses(() => Volatile.Read(ref drain) is not { IsCompleted: true }, clock, StartReplacement);
+        var m = new HostManager(manager.Layout, tasks, old, async ct =>
+        {
+            if (Volatile.Read(ref pipeDown) == 1) { clock.Advance(TimeSpan.FromSeconds(1)); throw new IOException("the old host's pipe is closed"); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock,
+            Poll = TimeSpan.FromMilliseconds(1),
+        };
+        Hermetic(m);
+        using var launcherFiles = new AgentBridge.HostLauncher.LauncherFiles(m.Layout.ProfileFolder, _ => { });
+        Assert.True(launcherFiles.HoldRecord(77, Make.T0.UtcDateTime));
+        if (logonTask) { m.SetStartAtSignIn(true); }
+        tasks.StillRunningWhile = () => old.IsRunning(77);
+        tasks.OnRun = StartReplacement;
+        host.StopsWhenAsked(_ =>
+        {
+            Volatile.Write(ref drain, monitor.DisposeAsync().AsTask());
+            Volatile.Write(ref pipeDown, 1);
+        });
+        host.Start();
+        var applied = false;
+        try
+        {
+            var error = await Record.ExceptionAsync(() => m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true))
+                .WaitAsync(TimeSpan.FromSeconds(15));
+            var returnedAt = clock.GetUtcNow();
+            clock.Advance(TimeSpan.FromSeconds(90));
+            Assert.NotNull(drain);
+            await drain.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(await m.IsRunningAsync(), "an answering replacement must follow the old host's delayed clean exit");
+            Assert.Equal(4343, host.Status.ProcessId);
+            Assert.IsType<HostBusyException>(error);
+            Assert.False(applied);
+            Assert.Equal(1, replacements);
+            Assert.Empty(tasks.Ignored);
+            Assert.Equal(0, old.Killed);
+            Assert.False(probe.Task.IsCompleted);
+            Assert.True(returnedAt - Make.T0 >= TimeSpan.FromSeconds(90));
+        }
+        finally
+        {
+            probe.TrySetResult();
+            if (drain is not null) { await drain; }
+            else { await monitor.DisposeAsync(); }
+        }
     }
 
     [Fact]
