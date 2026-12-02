@@ -571,6 +571,7 @@ public sealed class FleetFindTests : IDisposable
 
     // #4745: as sessionId, sessionRole goes only to a relay that advertised it, and the relay takes only the known words.
     [Theory]
+    [Trait("Category", "Network")]
     [InlineData(false, "builder", false)]
     [InlineData(true, "builder", true)]
     [InlineData(true, "reviewer", true)]
