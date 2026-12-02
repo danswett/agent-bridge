@@ -11,7 +11,11 @@ internal static class PagesRollbackCommand
               unreadable:true refuses it. No GitHub reads, deployment or catalog loading.
               JSON: held, fence, reason, loud. Exit 0 is a decision (possibly held);
               exit 2 is a loud input/history refusal. --help shows this help.
+
         """;
+
+    [QualityCommand("pages-rollback", Usage)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
 
     internal sealed record Decision(bool Held, string Fence, string Reason, bool Loud);
     static readonly Decision Unavailable = new(true, "", "rollback-history-unavailable", true);
