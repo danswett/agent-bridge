@@ -467,9 +467,11 @@ sender, which answers
 | `off` | the mode is off, killed, or no sender is wired; no channel was opened | legacy fallback to Home Assistant |
 
 `refused` with `laneStopped` means the enabled lane's pump is stopped or globally
-faulted and accepted no new offer, whether cold or already built. The receiver
+faulted and this call accepted no new offer, whether cold or already built. The receiver
 forwards this code unchanged. It is final: never retry or fall back to Home
-Assistant, which would bypass the stopped lane. Prior UUIDs keep their authenticated outcomes.
+Assistant, which would bypass the stopped lane. An already built lane preserves
+authenticated prior UUID outcomes; a cold stopped lane does not open history,
+so its refusal says nothing about an earlier attempt.
 
 A script's credential is checked against the host's stable machine ID even while the
 relay is detached. A live, correctly bound script sending to a pinned peer then receives

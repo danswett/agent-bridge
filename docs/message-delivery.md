@@ -253,8 +253,9 @@ BeginStop cancels retries and new wakes, never an admitted injector; S6 owns its
 The composition checks its owning pump before new admission: a stopped/faulted
 pump refuses a new UUID without an enqueue or journal write, even if its journal
 has not opened yet. A stopped enabled lane never falls through to legacy typing.
-Authenticated same-UUID queries keep their original sender/target/body binding
-and outcome; pump shutdown is not evidence that an earlier message was refused.
+An already built lane keeps authenticated same-UUID queries' original sender/target/body
+binding and outcome; a cold stopped lane does not open the journal to read history.
+Pump shutdown is not evidence that an earlier message was refused.
 The laneDelivery flag stays default off; this adds no agent urgent or cross-node queued acceptance.
 Phase 1 S4 wires LiteDeliver to the lane through LaneComposition. Only while laneDelivery is on, and only for
 Copilot targets: a Claude target, or the flag off, keeps the legacy idle-typing path unchanged (a Claude lane comes later).
