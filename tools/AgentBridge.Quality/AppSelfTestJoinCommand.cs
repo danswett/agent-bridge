@@ -12,6 +12,9 @@ static class AppSelfTestJoinCommand
     const string Prefix = "::error::self-test shards: ";
     static readonly StringComparer StageComparer = StringComparer.OrdinalIgnoreCase;
 
+    [QualityCommand("app-self-test-join", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
+
     internal static int Run(IReadOnlyList<string> args, TextWriter output)
     {
         if (args.Count == 1 && args[0] is "--help" or "-h")
