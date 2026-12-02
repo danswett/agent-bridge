@@ -90,7 +90,55 @@ jobs:
       whole-solution: ${{ steps.whole-ring.outputs.whole-ring == 'true' && 'true' || steps.select.outputs.whole-solution }}
       product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && (github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
       test-filter: ${{ steps.select.outputs.test-filter }}
+      ab-ci-shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
     steps:
+      # Before checkout or repository code: the administration-read token never reaches the build.
+      - name: Runner pool credentials available
+        id: pool-credentials
+        if: vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
+        shell: pwsh
+        env:
+          HAS_POOL_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
+        run: |
+          "available=$env:HAS_POOL_KEY" >> $env:GITHUB_OUTPUT
+          if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::AB_CI_AUTOMATION_APP_PRIVATE_KEY absent; using hosted Windows runners' }
+      - name: Mint runner pool read token
+        id: pool-token
+        if: steps.pool-credentials.outputs.available == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: '6005029'
+          private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
+          permission-administration: read
+      - name: Idle runners in this run's reserved pool
+        id: runner-pool
+        if: steps.pool-token.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ steps.pool-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          $shards = @()
+          try {
+            $pages = gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or -not $pages -or @($pages | Where-Object { $null -eq $_.runners }).Count) { throw 'unreadable runner inventory' }
+            if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { throw 'overlapping runner pools' }
+            $pool, $other = if ($env:EVENT -eq 'push') { 'ab-ci-main', 'ab-ci-pr' } else { 'ab-ci-pr', 'ab-ci-main' }
+            $idle = @($pages.runners | Where-Object {
+              $labels = @($_.labels.name)
+              $_.status -eq 'online' -and $_.busy -eq $false -and
+                @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
+            })
+            $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
+            $shards = @($eligible | Select-Object -First $idle.Count)
+          } catch { '::warning title=runner pool::Runner inventory unavailable; using hosted Windows runners' }
+          "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
+          $global:LASTEXITCODE = 0
       # A run by hand is Quality's critical release of main's head and nothing else (the apt fallback
       # proof is full.yml's): a reason is required and is checked here, before checkout, so a run that
       # asks for anything else, or for another branch, fails and every job after the plan is skipped.
@@ -277,7 +325,7 @@ jobs:
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
       # #4465: the silent-revert guard. A warning, never a failure: for every line this pull request deletes against its base it names the merged pull request that last changed it (git blame at the
-      # base, which on a pull request is HEAD^1 of the merge commit) and the public or internal test method on the line right after a deleted [Fact] or [Theory] line, static or not (a method whose attribute line the diff keeps, a [Theory] with [InlineData] between, or another attribute between is not named; see quality/README.md). The plan job has no secrets; blame needs history, so the 2-commit checkout is deepened first.
+      # base, which on a pull request is HEAD^1 of the merge commit) and the public or internal test method on the line right after a deleted [Fact] or [Theory] line, static or not (a method whose attribute line the diff keeps, a [Theory] with [InlineData] between, or another attribute between is not named; see quality/README.md). Blame needs history, so the 2-commit checkout is deepened first; the pool token is scoped to its earlier step.
       - name: Silent-revert guard (a warning only, #4465)
         if: github.event_name == 'pull_request'
         continue-on-error: true
@@ -342,8 +390,8 @@ jobs:
           - { os: windows-11-arm, shard: 2 }
           - { os: windows-11-arm, shard: 3 }
           - { os: windows-11-arm, shard: 4 }
-    # Main uses ab-ci; same-repo PRs split Windows evenly across hosted (1-2) and ab-ci (3-4).
-    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || matrix.shard == '3' || matrix.shard == '4') && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","windows","x64","ab-ci"]') || matrix.os }}
+    # Disjoint pools; only as many shards as the plan saw idle runners, otherwise hosted.
+    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || matrix.shard == '3' || matrix.shard == '4') && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON(needs.plan.outputs.ab-ci-shards || '[]'), matrix.shard)) && fromJSON(github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     timeout-minutes: 30

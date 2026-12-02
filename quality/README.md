@@ -1059,9 +1059,19 @@ now. Release order no longer rests on `ci.yml`: the release train orders release
 the **`ab-ci` pool**, labels `[self-hosted, windows, x64, ab-ci]`, ephemeral repo-level runners that SRE R4 registers on
 SRE-owned machines (tools: git, pwsh 7, the .NET SDK from `global.json`, Node 20, Visual Studio Build Tools and the
 Windows SDK). **Use both Windows pools:** with `AB_CI_SELF_HOSTED=true`, main push
-product legs use `ab-ci`; same-repository PR Windows product shards 1-2 use hosted
-`windows-latest`, and shards 3-4 use `ab-ci`. Fork PRs use hosted runners for all shards.
+product legs require `ab-ci-main`; same-repository PR Windows product shards 1-2 use hosted
+`windows-latest`, and shards 3-4 require `ab-ci-pr`. Both pools also require `ab-ci`,
+and no runner may carry both pool labels. Fork PRs use hosted runners for all shards.
 Linux, Windows on Arm and the entire `app` job stay hosted.
+
+The plan checks online/idle inventory with automation App 6005029
+(`AB_CI_AUTOMATION_APP_PRIVATE_KEY`, administration read), before repository code runs.
+It admits at most the idle count to self-hosting and overflows the rest to hosted.
+An absent secret, failed mint/API/check or overlapping pools defaults to hosted.
+The owner creates that secret and labels non-reserved runners `ab-ci-pr`; this PR
+changes no runner or variable. Remove a runner's `ab-ci` label via the runners API
+to take it out of rotation. [CI runner design](../docs/design/ci-runners.md) gives
+the API route, snapshot/rerun limitations and the three-day queue targets.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
   `push` or a pull request whose head is this repository:
@@ -1069,9 +1079,9 @@ Linux, Windows on Arm and the entire `app` job stay hosted.
   and falls back to the hosted label otherwise. A fork pull request, and anything run by `pull_request_target`, never
   reaches a self-hosted runner (the owner also set fork-PR approval to every external contributor). The repository
   variable `AB_CI_SELF_HOSTED` flips every leg back to hosted runners when not `true`, without a
-  workflow change. The routing lint pins the hybrid shard split as well as the fork guard. **Capacity first
+  workflow change. The routing lint pins the hybrid shard split, disjoint label choice and idle-shard condition as well as the fork guard. **Capacity first
 (proposed):** even after pending main runs are coalesced, a selected full run costs about 101 job-minutes today and about 55 once
-pack, installer and `sign` are off the gate, and the pool is first-come first-served. Before `AB_CI_SELF_HOSTED` is set to
+pack, installer and `sign` are off the gate, and each disjoint pool is first-come first-served. Before `AB_CI_SELF_HOSTED` is set to
 `true`, SRE R4 checks the pool's queue (runners registered against the jobs a busy hour sends it) and sets it only while jobs
 start within about a minute; a queue that grows is the signal to add runners or flip it back.
   `tools/AgentBridge.Quality/RunnerRouting.cs` parses each `runs-on` (and each caller's `with:` input naming the pool) as an

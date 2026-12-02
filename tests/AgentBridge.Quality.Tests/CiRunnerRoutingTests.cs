@@ -12,31 +12,38 @@ public sealed class CiRunnerRoutingTests
     const string Guard = "vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)";
 
     [Theory]
-    [InlineData("push", 1, "true", false, "windows-latest", "ab-ci")]
-    [InlineData("push", 4, "true", false, "windows-latest", "ab-ci")]
+    [InlineData("push", 1, "true", false, "windows-latest", "ab-ci-main")]
+    [InlineData("push", 4, "true", false, "windows-latest", "ab-ci-main")]
     [InlineData("pull_request", 1, "true", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 2, "true", false, "windows-latest", "windows-latest")]
-    [InlineData("pull_request", 3, "true", false, "windows-latest", "ab-ci")]
-    [InlineData("pull_request", 4, "true", false, "windows-latest", "ab-ci")]
+    [InlineData("pull_request", 3, "true", false, "windows-latest", "ab-ci-pr")]
+    [InlineData("pull_request", 4, "true", false, "windows-latest", "ab-ci-pr")]
+    [InlineData("push", 1, "true", false, "windows-latest", "windows-latest", false)]
+    [InlineData("pull_request", 3, "true", false, "windows-latest", "windows-latest", false)]
+    [InlineData("workflow_dispatch", 4, "true", false, "windows-latest", "windows-latest", false)]
     [InlineData("pull_request", 4, "true", true, "windows-latest", "windows-latest")]
     [InlineData("push", 4, "false", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 4, "false", false, "windows-latest", "windows-latest")]
     [InlineData("push", 4, "true", false, "ubuntu-latest", "ubuntu-latest")]
     [InlineData("push", 1, "true", false, "windows-11-arm", "windows-11-arm")]
     public void Windows_product_uses_both_pools_without_admitting_forks_or_ignoring_the_off_switch(
-        string eventName, int shard, string enabled, bool fork, string os, string expected)
+        string eventName, int shard, string enabled, bool fork, string os, string expected, bool idle = true)
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(RepositoryWorkflow()));
         var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
         var route = ((YamlMappingNode)jobs["product"])["runs-on"].ToString()[3..^2]
-            .Replace("fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]')", "'ab-ci'", StringComparison.Ordinal);
+            .Replace(RunnerRouting.ProductCapacity, "poolReady == 'true'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'", "'ab-ci-main'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'", "'ab-ci-pr'", StringComparison.Ordinal)
+            .Replace("fromJSON(", "(", StringComparison.Ordinal);
         Assert.DoesNotContain("fromJSON", route, StringComparison.Ordinal);
         Assert.Equal(expected, MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
         {
             ["github.event_name"] = eventName, ["matrix.shard"] = shard.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["matrix.os"] = os, ["vars.AB_CI_SELF_HOSTED"] = enabled, ["github.repository"] = "owner/repo",
             ["github.event.pull_request.head.repo.full_name"] = fork ? "fork/repo" : "owner/repo",
+            ["poolReady"] = idle ? "true" : "false",
         }));
     }
 
@@ -49,6 +56,14 @@ public sealed class CiRunnerRoutingTests
         Assert.Contains(RunnerRouting.Violations(yaml.Replace(split, "", StringComparison.Ordinal), "ci.yml"),
             p => p.Contains("hybrid", StringComparison.Ordinal));
     }
+
+    [Theory]
+    [InlineData("ab-ci-main", "ab-ci")]
+    [InlineData("ab-ci-pr", "ab-ci")]
+    [InlineData(" && " + RunnerRouting.ProductCapacity, "")]
+    public void Routing_lint_pins_the_reservation_and_hosted_overflow(string before, string after)
+        => Assert.Contains(RunnerRouting.Violations(RepositoryWorkflow().Replace(before, after, StringComparison.Ordinal), "ci.yml"),
+            p => p.Contains("hybrid", StringComparison.Ordinal));
 
     static string RepositoryWorkflow() => File.ReadAllText(Path.Combine(
         ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
