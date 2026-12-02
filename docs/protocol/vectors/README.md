@@ -7,6 +7,10 @@ a limit moved in one of them fails in the others. The specs ([v1-sessions.md](..
 and the other `v1-*.md` files) stay the contract. These files are its worked examples, and they
 are generated.
 
+`PendingMessage` and `SessionQueue` cover the opt-in host queue read. The PWA does
+not request or replay them yet; its Queue view remains deferred to
+https://github.com/danswett/agent-bridge/issues/4891.
+
 **#2468 coverage gap:** `sessions.json` still has the legacy reply vectors. The
 new request/result `mode`, reply `stage` and interim `queued` progress are covered
 by C# `ReplyModeTests`, not new shared vectors or PWA replay coverage. Adding their
@@ -42,7 +46,8 @@ its client reader or rendering ([#2127](https://github.com/danswett/agent-bridge
 | `roster.json` | Not records: the signed device roster's encoding ([devices.md](../devices.md), #55): framing, keys, ids, entries and the code each refused one gets, presence assertions, enrollment values, and the v3 (capSign) genesis bytes, T3 transcript and key collisions. `RosterVectorTests.cs` in `tests/AgentBridge.Roster.Tests` writes it, and `pwa/test/unit/roster-vectors.test.mjs` replays it |
 | `roster-state.json` | Not records: the roster's acceptance rule and state ([devices.md](../devices.md), #55): the §10 scenarios as entries offered in order, each verdict and refusal code, and the state a verifier then applies. `RosterStateVectorTests.cs` in `tests/AgentBridge.Roster.Tests` writes it, and `pwa/test/unit/roster-state.test.mjs` replays it through the PWA's port of the rule |
 | `roster-commands.json` | Not records: the roster's vetoes, person commands and head attestations ([devices.md](../devices.md), #55): each case's parser refusal or check code against one roster, and an attestation's key, message and MAC beside a signed command's under the same key. `RosterCommandTests.cs` in `tests/AgentBridge.Roster.Tests` writes it, and `pwa/test/unit/roster-commands.test.mjs` replays it |
-| `order-records.json` | Not records: the sealed order record's plaintext ([order-records.md](../order-records.md), #759 S2): valid and refused records, the expansion to the merge form, the limits, aging and what goes first when over. `order-record.test.mjs` replays it. |
+| `order-records.json` | Not records: the sealed order record's plaintext ([order-records.md](../order-records.md), #759 S2): valid and refused records, the expansion to the merge form, the limits, aging and what goes first when over; and K2 sealed objects: fixed test key/nonce, header/AAD/ciphertext, name/header/tag/size refusals, writer counters and predecessor hash. `order-record.test.mjs` and `record-seal.test.mjs` replay it; the latter regenerates only the sealed section with `UPDATE_PROTOCOL_VECTORS=1`. |
+| `account-key.json` | Not records: [account-key.md](../account-key.md), #759 K1: epoch manifest signature, record HKDF and ephemeral-static device wrap. WebCrypto reference `pwa/test/unit/account-key.test.mjs` replays the committed bytes; only `UPDATE_PROTOCOL_VECTORS=1` regenerates them. Fixed keys are public test-only values. |
 
 ## Shape
 
@@ -130,7 +135,8 @@ replay until its entry goes.
 
 ## Payload size report
 
-Run `pwsh docs/protocol/vectors/report-payload-sizes.ps1` from the repository root.
+Run `dotnet run --project tools\AgentBridge.Quality -- payload-sizes` from the repository root
+(use `tools/AgentBridge.Quality` on Unix). The command is native .NET; it starts no PowerShell process.
 The read-only report prints each record type's minimum and maximum serialized UTF-8
 bytes and vector count as tab-separated columns, sorted by ordinal record name.
 It measures the compact `json` payloads in both `valid` and `refused`, not the
@@ -139,7 +145,7 @@ relaxed JSON escaping. Non-record fixtures (such as Noise and roster vectors) ar
 not message types and are excluded. Invalid JSON or malformed record vectors fail
 with the file name, before any report is printed.
 
-Use `-VectorPath <folder>` to measure another vector folder. This is measurement
+Use `--vector-path <folder>` to measure another vector folder. This is measurement
 only: there is no byte budget or CI gate.
 
 ## Regenerating

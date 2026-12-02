@@ -35,7 +35,7 @@ static partial class CiPlan
     static readonly string ProductOsBinding =
         $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && (github.event_name == 'pull_request' && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
-    const string ProductShardName = "${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}";
+    internal const string ProductShardName = "product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})";
 
     // Any read of the plan in a job's if:, in either property syntax and with or without a
     // comparison: a bare needs.plan.outputs.x once escaped a match that wanted "== 'true'" (#523).
@@ -60,7 +60,7 @@ static partial class CiPlan
     // merely mentions the expression is not it (YAML comments never reach the parsed scalar).
     const string AppStepRun = "echo \"result=$(echo \"$NEEDS\" | jq -r '.app.result')\" >> \"$GITHUB_OUTPUT\"";
     const string ConcurrencyGroup =
-        "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && format('ci-main-{0}', github.sha) || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
+        "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'ci-main' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
     const string CancelInProgress = "${{ github.event_name == 'pull_request' }}";
     // publish's own group, keeping every waiting publish (queue: max) where the default lets the
     // next to arrive replace the one waiting: a re-run of an old run could otherwise replace a
@@ -132,8 +132,7 @@ static partial class CiPlan
             return problems;
         }
 
-        // Each push to main has a group of its own, ci-main-<sha>, never cancelled, so every merge gets its
-        // full run; a re-run has a run-id group of its own (quality/README.md §4.7).
+        // Main replaces only the pending run; the running run and reruns finish (quality/README.md §4.7).
         if (Child(root, "concurrency") is not YamlMappingNode concurrency
             || Normalize(Scalar(concurrency, "group") ?? "") != ConcurrencyGroup
             || Normalize(Scalar(concurrency, "cancel-in-progress") ?? "") != CancelInProgress)
@@ -240,9 +239,16 @@ static partial class CiPlan
                 if (!jobs.TryGetValue("product-complete", out var complete) || !Needs(complete).SetEquals([Plan, "product"])
                     || Expression(Scalar(complete, "if") ?? "") != "always()")
                     Add("ci.yml product-complete must always check plan and product");
-                else if (!Steps(complete).Any(s => Scalar(s, "shell") == "pwsh" && Child(s, "if") is null && Child(s, "continue-on-error") is null
-                    && Normalize(Scalar(s, "run") ?? "") == "./quality/product-shard-gate.ps1 -Results \"$env:RUNNER_TEMP/product-results\""))
-                    Add("ci.yml product-complete must run the blocking planned shard evidence check");
+                else
+                {
+                    var proofSteps = Steps(complete).ToList();
+                    var build = proofSteps.FindIndex(s => Child(s, "if") is null && Child(s, "continue-on-error") is null &&
+                        Normalize(Scalar(s, "run") ?? "") == "dotnet build tools/AgentBridge.Quality -c Release");
+                    var check = proofSteps.FindIndex(s => Scalar(s, "shell") == "bash" && Child(s, "if") is null && Child(s, "continue-on-error") is null &&
+                        Normalize(Scalar(s, "run") ?? "") == "dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-shard-gate --results \"$RUNNER_TEMP/product-results\"");
+                    if (build < 0 || check <= build)
+                        Add("ci.yml product-complete must build and run the blocking planned shard evidence check");
+                }
                 if (complete is not null)
                     foreach (var (key, binding) in new[] {
                         ("PLAN_RESULT", "${{ needs.plan.result }}"), ("PRODUCT_RESULT", "${{ needs.product.result }}"),

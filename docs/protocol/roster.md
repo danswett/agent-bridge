@@ -200,6 +200,10 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   A session never sets its own. The launch record is writable by any process of the same user and an unverified row is
   unsigned: untrusted information. A forgeable (same-user-writable) field can only BLOCK, never UNLOCK. A reader must use it only to refuse
   ([design](../design/session-role.md)).
+  Optional `displayRole` is the separate, untrusted launcher claim `lead`, `builder`, `reviewer` or `helper`.
+  Unknown words, nonstrings and duplicate members refuse the record. Hosts send it only when this connection's
+  `ready` advertises `rosterDisplayRole`; older peers omit it. It follows existing whole-record stream replacement,
+  sharing, byte/session caps and publish cadence; it grants no authority. `name` remains content-gated at read time.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
   observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished`, with the bounded types and
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
@@ -240,9 +244,12 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   This is additive for old clients. A new revisioned reader requires the advertised capability,
   rather than silently treating an older relay's unordered events as a complete stream.
 
-The host normally publishes immediately on each authenticated connection, then polls every two seconds
-with a 20-second heartbeat. Pending failed-put backoff is retained across reconnects before that
-first publication. Discovery holds publish nothing; `fleet.share=false` explicitly
+The host subscribes to source events before its first snapshot on each authenticated connection,
+then coalesces source-observed changes, removals, discovery clear and committed host-name/launch-role
+changes within a fixed 75 ms window (failed saves do not wake publication),
+with a 20-second unchanged-content heartbeat. Pending failed-put backoff is retained across
+reconnects before that first publication; retries wake at their deadline even if the source is quiet.
+Discovery holds publish nothing; `fleet.share=false` explicitly
 publishes an empty list. Invalid session IDs are skipped and counted in `host.status`.
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
 On truncation, `total` counts usable IDs; skipped-invalid-ID counts remain separate in host status.

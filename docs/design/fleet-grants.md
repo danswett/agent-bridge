@@ -1,5 +1,13 @@
 # Person-issued fleet launch and stop grants
 
+**Superseded fleet design direction, December 1, 2026, 21:35 PT:**
+[5054](https://github.com/danswett/agent-bridge/issues/5054) replaces per-process
+fleet grants with default-off standing lead-role permission. The 21:40 amendment
+adds fenced lead successors; see [the replacement plan](fleet-launch-by-role.md).
+The contract below is historical design and a reference for existing enforcement,
+not the new issuance workflow. Until replacement admission is wired and tested,
+old host/wire checks remain binding; this notice authorizes no bypass or rollout.
+
 **Status: design contract; implementation in progress, brief 246, updated November 21, 2026 (Pacific Time).**
 No code, grant issuance, policy change, rollout or tool retirement is authorized
 by this document. Implementation needs separately assigned briefs and review.
@@ -73,7 +81,8 @@ Reuse these mechanisms, not parallel launchers or stopping code:
   Lite presence alone does **not** authorize remote launch or stop.
 - `src/AgentBridge.Host/GateLaunchAudit.cs`: durable request binding, intent
   before launch, terminal outcome and incomplete-audit refusal.
-- `src/AgentBridge.Host/Fleet/FleetLaunchNames.cs`: fixed SG name validation
+- `src/AgentBridge.Host/Fleet/FleetLaunchNames.cs`: generic name validation
+  (1-64 ASCII `A-Za-z0-9 _.+()-`, no surrounding whitespace, using `FleetNames.IsValidName`)
   and pending/live collision checks. Display names are not caller credentials.
 - https://github.com/danswett/agent-bridge/pull/3526 at
   `8f986677448e58f14816974699db5bf26e2e7e58`: proposed `LiteLaunchLog`,
@@ -82,7 +91,10 @@ Reuse these mechanisms, not parallel launchers or stopping code:
 
 This contract supersedes the older AP1 design's unconditional prohibition on
 agent stop only for the explicit granted path. It does not silently expand AP1
-launch permissions or implement the paused role-identity design.
+launch permissions or implement the role-identity design. The
+[Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026) unpauses display-role metadata,
+canonical successor-stable role-ID/presentation binding and role-addressed routing;
+holder authority, grants and autonomous succession remain paused.
 
 ## Grant shape
 
@@ -101,7 +113,7 @@ Unknown versions, fields, identifiers or enum values refuse, not ignore.
 | `scope` | Exact machines, workspace identities/labels, agent ids, models, profiles, effort/context and permission modes |
 | `stopTargets` | Default: sessions this exact subject launched under this grant; optionally enumerated existing session/process bindings approved by the person |
 | `caps` | Strict positive JSON integers: at most 1000 hourly, 5000 daily, 100 live/reserved; hourly <= daily; no unlimited/zero/null interpretation |
-| `notBefore`, `expiresAt` | Default lifetime 8 hours; hard maximum 24 hours; no agent renewal |
+| `notBefore`, `expiresAt`, `untilRevoked` | One-off default 8 hours. A person may choose any representable expiry after `notBefore`, or explicit `untilRevoked: true` with absent/null expiry; never agent renewal |
 | `generation` | Immutable issuance revision; changing scope/caps/subjects means revoke and issue a new id |
 
 The app shows both the approved role name and exact subject. Role successors do
@@ -116,7 +128,13 @@ only to a value recorded in that snapshot; no newly widened host default is inhe
 Omitted permissions use `ask` only when in the grant-policy intersection, otherwise refuse; never implicit `allowAll`.
 Other omitted choices resolve in recorded grant order within the policy intersection, not receiver-default order.
 Model, effort and context identifiers reuse the launch-tuning grammar, including `opus[1m]`.
-Times normalize to UTC; issuance must leave a representable 24-hour lifetime horizon.
+Times normalize to UTC. Only the default lifetime needs a representable 8-hour horizon.
+`untilRevoked` defaults to false; missing/null expiry alone never means indefinite.
+True plus a non-null expiry refuses. The signed normalized document includes true
+for an indefinite grant and null expiry; false is omitted to preserve legacy finite
+document bytes. Older strict receivers refuse the extension, not silently accept it.
+Owner direction Nov 30, 22:36 PT (relayed by Chief S24): fleet operation must not
+require daily person action; person-selected expiry has no duration ceiling.
 Stops check exact target authority before launch-only choices; narrowed launch options do not prevent stopping.
 Canonical approved workspace identity and isolation policy are checked again;
 an isolated worktree derives only from that approved workspace.
@@ -130,9 +148,10 @@ kill/off and all existing launch safety gates. Host settings cannot be widened
 by a grant, CLI flag, request payload or remote device.
 Admission persists min(document caps, receiver-policy snapshot); dispatch rechecks the narrowed snapshot and current policy, and a missing snapshot after restart refuses.
 
-Current inbound launch supports explicit `ask`, and agent launch ceilings are
-3/origin/hour, 10/machine/hour and 6 live. Keep those narrower limits; a grant
-cannot reinterpret them as `allowAll` or exceed them. Owner approval Nov 21,
+Agent launch defaults are 3/origin/hour, 10/machine/hour and 6 live. A person may
+configure each up to 60; attempts default to 20/origin/hour with a ceiling of 120.
+Invalid values fail closed. A grant cannot exceed current host limits or reinterpret
+them as `allowAll`; raising policy does not widen existing document caps. Owner approval Nov 21,
 12:47 PT puts the Allow-all receiver-policy extension in G5, not a separate G11.
 Explicit `allowAll` requires both the person-confirmed `allowAllLaunch` flag
 (default false) and current receiver policy for that origin; before G5 lands, it refuses.
@@ -286,7 +305,8 @@ Phone issuance/revocation is a later separately reviewed person-device slice.
 G4 CLI: `grants issue <document.json>`, `grants revoke <id> <generation>` and
 `grants list`, each with optional trailing `--profile <name>`. Issue consumes the
 strict G1 document with explicit subject tuples, scope, all three caps, times and
-expiry; it supplies no cap/lifetime defaults. The existing signed-in Windows
+expiry or explicit until-revoked choice; caps remain required. Omitted expiry
+without until-revoked uses 8 hours, normalized before digest confirmation. The existing signed-in Windows
 identity is required; no key is provisioned. Issuer account/device and proof/digest
 are replaced by the verified local person path. The document's issued time must
 not be in the future or leave an expired grant. Its complete normalized summary
@@ -327,7 +347,11 @@ may finish; revoke does not kill previously launched sessions automatically.
 Return any in-flight request ids so the UI does not promise undo.
 Revoke-all on several machines reports each acknowledgment separately.
 An offline receiver is **Revocation pending**, not revoked; no future-use
-guarantee exists there until its receipt or the maximum 24-hour expiry.
+guarantee exists there until its receipt or a finite grant's chosen expiry.
+Until-revoked grants have no automatic expiry backstop: the person accepts the
+longer compromise window and must obtain each receiver's revocation receipt.
+On the receiving host, a durable tombstone immediately blocks subsequent admission;
+in-flight sessions are not retroactively stopped. No daily reissue or agent renewal is needed.
 The app never reissues the same id to repair missing state.
 
 ### Sealed grant.prepareRevoke prepared value and person-confirm RPC
@@ -426,8 +450,9 @@ or `InvalidDataException`. No producer, UI, dispatch, policy or authority is ena
 The required camelCase page fields are offset, requestedGeneration, generation,
 observedAt, grants, next, total. Rows are exactly document/counters/stale, reusing
 the normalized full G1 grant document and App counters: every constructor field
-is required, including explicit expiresAt/roles/stopTargets/allowAllLaunch.
-Only counters.lastCaller/lastOutcome permit explicit null; missing, unknown,
+is required, including explicit expiresAt/roles/stopTargets/allowAllLaunch;
+optional untilRevoked defaults false and is serialized only when true.
+Only counters.lastCaller/lastOutcome and expiresAt for untilRevoked true permit explicit null; missing, unknown,
 duplicate, wrong-case, wrong-type and other null fields refuse recursively.
 
 Offsets and sealed total are 0..256; pages contain 0..16 complete id-ascending,
@@ -567,7 +592,10 @@ Never retry an uncertain launch/stop with a fresh operation id automatically.
 
 Stop is allowed only for a subject's own grant-launched process, unless the person
 explicitly named that existing process in `stopTargets`. Grant action `stop` does
-not grant force termination or release protected/held/working-session constraints.
+not release protected/held/working-session constraints. An otherwise idle target that
+ignores graceful exit may have its held process terminated through the native stopper,
+only after fresh grant/policy/audit, protected-state and process-identity checks, with
+G5 and injector-quiescence proof intact. Unknown exit never releases live capacity.
 If the existing stopper requires person confirmation, return `personRequired`;
 no agent may obtain or consume `--confirm` to bypass that requirement.
 No ask/answer/reply/trust op, key/sign-in/config/update, grant issuance, delegated
@@ -609,7 +637,7 @@ Grant counters derive from durable admissions, not a mutable UI number.
 | Runaway or prompt-injected agent | Hour/day/live caps including pending work, shared origin/machine ceilings, attempt/depth limits, expiry, person revoke and existing kill gates |
 | JSON edit, truncation or old-file rollback | MAC, bounded strict parse and audit reconciliation; corrupt/missing state never resets budgets or revocations |
 | Restart / pid reuse / stale role successor | Durable admissions, exact pid/start-time fence and explicit new person binding; no inherited successor grant |
-| Revocation race / disconnected receiver | Serialized execution slot checks, durable tombstone and per-receiver receipt; offline stays pending and expires within 24 hours |
+| Revocation race / disconnected receiver | Serialized execution slot checks, durable tombstone and per-receiver receipt; offline stays pending until receipt or chosen finite expiry, with no expiry backstop for until-revoked grants |
 | Cross-machine quota multiplication | Separate audience grants with person-signed partitioned caps; no borrowing or minting child grants |
 | Caller disguised as person | Complete caller guard, agent credentials retain classification, person-bound confirmation; relay kind alone never proves person |
 
@@ -628,12 +656,12 @@ exception. Assignments and rollout need separate briefs and review; this contrac
 
 | Order | Bounded deliverable and prerequisite | Focused acceptance |
 |---|---|---|
-| G1, first briefable | Versioned grant/subject/scope/cap validator and pure intersection evaluator; no storage, pipe handler or authority enabled | Missing caps, >24h, names-only subjects, unknown fields and wider policy refuse; explicit narrower choices pass |
+| G1, first briefable | Versioned grant/subject/scope/cap validator and pure intersection evaluator; no storage, pipe handler or authority enabled | Missing caps, invalid/conflicting lifetimes, names-only subjects, unknown fields and wider policy refuse; explicit narrower choices pass. The original >24h refusal is superseded by the Nov 30 person-chosen finite/until-revoked lifetime contract above |
 | G2 | Private MAC store and audit-backed issue/revoke recovery; after G1 and persisted-launch dependency | Corrupt/foreign-key/oversize/write failures and rollback refuse; restart retains expiry/tombstones |
 | G3 | Durable reservations, rolling counters and launch/process reconciliation; after G2 | Hour/day/live boundaries, competing requests, pending crash, pid reuse, backwards time; no refund on uncertain outcome |
 | G4 | Person-only local issue/revoke CLI and receiver receipts; after G2/G3 | Agent/script/unknown ancestry denied before mutation; exact person digest and revoke acknowledgment |
 | G5 | Local grant launch pipe/CLI adapter through existing queue, name gate and audit; after G3/G4 and AP1 launch authentication; includes receiver Allow-all policy (Nov 21, 12:47 PT) | Scope, exclusions, duplicate payload binding, execution-time revoke and failed audit; explicit Allow-all requires grant flag AND receiver policy, default false |
-| G6 | Local grant stop adapter; after G5. G6a: receiver adapter and non-confirming, non-terminating agent stopper; G6b: durable stop replay, audit metadata and CLI contract reconciliation, stacked on G6a. CLI/queue/launch wiring stays with G5b2. | Own launches only, exact persisted exception, canonical approved workspace (including managed isolation provenance) and exclusions at preparation/dispatch; after the Ending await and at the injector slot, grant/current policy and intent audit finish before the final protected-state and process-identity check before keys; graceful timeout stays running and never calls Terminate; person stop unchanged |
+| G6 | Local grant stop adapter; after G5. G6a: receiver adapter and non-confirming agent stopper; G6b: durable stop replay, audit metadata and CLI contract reconciliation, stacked on G6a. CLI/queue/launch wiring stays with G5b2. | Own launches only, exact persisted exception, canonical approved workspace (including managed isolation provenance) and exclusions at preparation/dispatch; after the Ending await, at the injector slot and before timeout termination, grant/current policy and intent audit finish before the final protected-state and process-identity check; timeout termination requires an idle, unprotected target and proven worker quiescence; person stop unchanged |
 | G7 | Windows app issuance summary/person confirmation; after G4 | Explicit subjects/caps, effective policy, signed receiver receipt; no unattended issue |
 | G8 | Windows app list/counters/revoke and pending/offline state; after G7 | Receiver counters, tombstone receipt, in-flight visibility and stale-state labeling |
 | G9 | Remote grant launch via signed FleetActionEnvelope v1; after G5 and existing own-peer messaging trust, no separate roster gate (Nov 21, 12:50 PT) | Wrong account/audience, envelope replay, stolen id, offline target and kill switch; receiver-side grant and same caps as local |

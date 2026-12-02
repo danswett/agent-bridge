@@ -65,6 +65,11 @@ public static partial class LaunchProtocol
             if (launch.SessionRole != SessionRoles.OneShot) { return "unknown sessionRole; a launch may say only one-shot (a coordinator is given coordinatorRole)"; }
             if (launch.Resume is not null || launch.Transfer is not null) { return "sessionRole is only for a new session"; }
         }
+        if (launch.DisplayRole is not null)
+        {
+            if (DisplayRoles.Known(launch.DisplayRole) is null) { return "unknown displayRole"; }
+            if (launch.Resume is not null || launch.Transfer is not null) { return "displayRole is only for a new session"; }
+        }
         if (launch.Resume is not null && launch.Workspace is not null)
         {
             return "a resumed session reopens in its own folder; name a workspace or a session to resume, not both";
@@ -88,6 +93,9 @@ public static partial class LaunchProtocol
 
         var prompt = launch.Prompt ?? "";
         if (Encoding.UTF8.GetByteCount(prompt) > MaxPrompt) { return $"the prompt is longer than {MaxPrompt / 1024} KiB; send the rest as an attachment or a reply once it has started"; }
+        if (launch.OneShot == true && launch.FleetName is not null) { return "oneShot does not support fleetName"; }
+        if (launch.OneShot == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || Flatten(prompt).Length == 0))
+        { return "oneShot requires an explicit new copilot session with a prompt"; }
         // The agent takes the prompt as its first input, so the rules for a reply hold: one
         // beginning with / or ! would run as a command on the machine, however many invisible
         // characters come first (Invisible).
@@ -131,6 +139,7 @@ public static partial class LaunchProtocol
 public sealed record LaunchRequest
 {
     public required string Request { get; init; }
+    public bool? OneShot { get; init; }
     public string? Agent { get; init; }
     public string? Workspace { get; init; }
     public string? Resume { get; init; }
@@ -150,6 +159,7 @@ public sealed record LaunchRequest
     public string? CoordinatorRole { get; init; }
     // What a new session is for, for the fleet roster (SessionRoles). Separate from Role: it narrows nothing and grants nothing.
     public string? SessionRole { get; init; }
+    public string? DisplayRole { get; init; }
     public string? Prompt { get; init; }
     public IReadOnlyList<AttachmentRef>? Attachments { get; init; }
     // With sessions.transfer: a session from another machine, resumed here as one of its own
@@ -175,6 +185,7 @@ public enum LaunchOutcome { Started, Unconfirmed, Busy, Refused, Failed }
 public sealed record LaunchedWith
 {
     public required string Agent { get; init; }
+    public bool? OneShot { get; init; }
     public string? Workspace { get; init; }
     public string? Resume { get; init; }
     public string? Cwd { get; init; }
@@ -261,6 +272,7 @@ sealed class ResumableIncompleteConverter : JsonConverter<ResumableIncomplete>
 // agent's own default, which a client offers as well and sends as "".
 public sealed record LaunchAgent
 {
+    public bool? OneShot { get; init; }
     [Strict(Strictness.Identity)]
     public required string Id { get; init; }
     public required string Label { get; init; }
@@ -328,4 +340,11 @@ public static class SessionRoles
     // In the relay's ready when its roster allow-list takes sessionRole; an older relay refuses a whole record that carries it.
     public const string RelayCapability = "rosterSessionRole";
     public static string? Known(string? role) => role is OneShot or Lead ? role : null;
+}
+
+// Display-only launcher claims; never coordinator identity, lifecycle eligibility or permission.
+public static class DisplayRoles
+{
+    public const string RelayCapability = "rosterDisplayRole";
+    public static string? Known(string? role) => role is "lead" or "builder" or "reviewer" or "helper" ? role : null;
 }

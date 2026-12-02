@@ -90,6 +90,45 @@ public sealed class ScrollGapTests
     }
 
     [Theory]
+    [InlineData(-120, false)]
+    [InlineData(-120, true)]
+    [InlineData(-15, false)]
+    [InlineData(-15, true)]
+    public void Another_downward_notch_before_the_bottom_correction_settles_keeps_the_end_destination(int delta, bool hovered)
+    {
+        foreach (var correctionPending in new[] { false, true })
+        {
+            var view = Mid();
+            view.Moved(Extent);
+            if (hovered) { view.FollowState.PointerOver(7); }
+            view.Scroller.Wheel(delta);
+            view.Moved(Extent - 20, final: false);
+            view.GestureForProbe("scroll");
+            view.Follow();
+            Assert.Empty(view.Scroller.Targets);
+            if (correctionPending)
+            {
+                view.Moved(Extent - 20);
+                view.GestureForProbe("none");
+                view.Follow();
+                Assert.Equal(Extent, Assert.Single(view.Scroller.Targets));
+                view.Scroller.Targets.Clear();
+            }
+
+            view.Scroller.Wheel(delta);
+            view.Follow();
+            Assert.Empty(view.Scroller.Targets);
+            view.Moved(Extent - 2);
+            view.GestureForProbe("none");
+            view.Follow();
+            view.DrainForProbe();
+            Assert.Equal(Extent, Assert.Single(view.Scroller.Targets));
+            view.Moved(Extent);
+            Assert.True(view.Pinned, view.PinState());
+        }
+    }
+
+    [Theory]
     [InlineData("wheel-up")]
     [InlineData("scrollbar")]
     [InlineData("navigation")]

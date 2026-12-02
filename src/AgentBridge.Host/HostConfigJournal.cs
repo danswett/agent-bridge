@@ -28,14 +28,17 @@ public sealed class HostConfigJournal
     readonly Action<string> log;
     readonly Action<string, byte[]> write;
     readonly int maxBytes;
+    readonly IHostConfigJournalWitness? witness;
     bool failed;
 
     public HostConfigJournal(string profileFolder, P256KeyPair key, Action<string> log)
-        : this(profileFolder, key, log, null) { }
-    internal HostConfigJournal(string profileFolder, P256KeyPair key, Action<string> log, Action<string, byte[]>? write, int maxBytes = MaxBytes)
+        : this(profileFolder, key, log, null, witness: new HostConfigAuditWitness(profileFolder, key, log)) { }
+    internal HostConfigJournal(string profileFolder, P256KeyPair key, Action<string> log, Action<string, byte[]>? write,
+        int maxBytes = MaxBytes, IHostConfigJournalWitness? witness = null)
     {
         if (maxBytes is < 32 or > MaxBytes) { throw new ArgumentOutOfRangeException(nameof(maxBytes)); }
         this.maxBytes = maxBytes;
+        this.witness = witness;
         folder = Path.Combine(Path.GetFullPath(profileFolder), FolderName);
         path = Path.Combine(folder, FileName); headPath = Path.Combine(folder, HeadName);
         this.key = key; this.log = log;
@@ -93,8 +96,13 @@ public sealed class HostConfigJournal
                 append with { Phase = "applied", AfterRevision = new('f', 64) }, Json).Length + 1 : 0;
             if (body.Length > maxBytes - 32 - reserve) { return (null, "journal-full"); }
             var head = JsonSerializer.SerializeToUtf8Bytes(new Head(1, next.Events.Length, Hash(body)), Json);
+            var operation = witness?.Reserve(append, Hash(body), next.Events.Length);
+            if (witness is not null && (operation is null || operation == Guid.Empty))
+            { throw new IOException("audit witness did not reserve the snapshot"); }
             write(path, Seal(body, false));
             write(headPath, Seal(head, true));
+            if (witness is { } audit && (operation is not { } id || !audit.Complete(id)))
+            { throw new IOException("audit witness did not commit the snapshot"); }
             return (entry, null);
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException
@@ -110,14 +118,18 @@ public sealed class HostConfigJournal
     {
         var body = Read(path, maxBytes, false);
         var headBody = Read(headPath, 512, true);
-        if (body is null && headBody is null) { return new(1, []); }
+        if (body is null && headBody is null)
+        {
+            if (witness?.Check(null, 0) == false) { throw new InvalidDataException("missing witnessed snapshot"); }
+            return new(1, []);
+        }
         if (body is null || headBody is null) { throw new InvalidDataException("missing journal evidence"); }
         var state = JsonSerializer.Deserialize<State>(body, Json) ?? throw new InvalidDataException("missing journal");
         var head = JsonSerializer.Deserialize<Head>(headBody, Json) ?? throw new InvalidDataException("missing journal head");
         var digest = Hash(body);
         if (state.V != 1 || head.V != 1 || state.Events is not { Length: > 0 and <= MaxEvents }
             || head.Sequence != state.Events.Length || head.Digest != digest
-            || !ValidHistory(state.Events))
+            || !ValidHistory(state.Events) || witness?.Check(digest, state.Events.Length) == false)
         { throw new InvalidDataException("unverified journal history"); }
         return state;
     }
@@ -139,7 +151,7 @@ public sealed class HostConfigJournal
         catch (FileNotFoundException) { return null; }
     }
 
-    static bool ValidHistory(HostConfigEvent[] events)
+    internal static bool ValidHistory(HostConfigEvent[] events)
     {
         var latest = new Dictionary<Guid, HostConfigEvent>();
         foreach (var entry in events)
@@ -165,7 +177,7 @@ public sealed class HostConfigJournal
         && Digest(intent.PayloadSha256) && Digest(intent.BeforeRevision) && intent.At > DateTimeOffset.UnixEpoch
         && (intent.UndoOf is null || intent.UndoOf != Guid.Empty && intent.UndoOf != intent.Request)
         && (intent.FilePresent || !intent.ParentPresent) && (intent.ParentPresent || intent.Before is null);
-    static bool Digest(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigitLower);
+    internal static bool Digest(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigitLower);
     static string Hash(byte[] body) => Convert.ToHexStringLower(SHA256.HashData(body));
     byte[] Mac(byte[] body, bool head) => DeviceMacFile.Mac(body, key,
         head ? "agent-bridge host config journal head v1"u8 : "agent-bridge host config journal v1"u8);

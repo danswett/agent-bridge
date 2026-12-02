@@ -53,6 +53,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     RelayAccount? credential;
     string? probesFinishing;
     int probeHolds;
+    int probesAbandoned;
     Func<Task<IDisposable?>> prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
 
     public LocalApiTests()
@@ -108,6 +109,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             SignIn = (relay, show, ct) => signIn(relay, show, ct),
             SignedIn = (account, relay) => saved = (account, relay),
             Stop = () => Interlocked.Increment(ref stops),
+            AbandonUsageProbes = () => Interlocked.Increment(ref probesAbandoned),
             PrepareStop = () => prepareStop(),
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
@@ -140,6 +142,19 @@ public sealed class LocalApiTests : IAsyncLifetime
     {
         using var cts = new CancellationTokenSource(Patience);
         return await ch.Events.ReadAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task Pending_queue_content_is_for_the_person_not_an_agent()
+    {
+        var channel = await ConnectAsync();
+        var person = await channel.CallAsync<Session>(Ops.SessionGet, new { id = Id, include = "queue" });
+        Assert.NotNull(person.Queue);
+        callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture agent"));
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() =>
+            channel.CallAsync(Ops.SessionGet, new { id = Id, include = "queue" }));
+        Assert.Contains("reading pending messages is for the person", refused.Message);
+        Assert.Equal(Id, (await channel.CallAsync<Session>(Ops.SessionGet, new { id = Id })).Id);
     }
 
     [Theory]
@@ -968,14 +983,17 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(new RelayAccount("https://relay.example/", "token-1", "acct-1", "octo"), account);
     }
 
-    [Fact]
-    public async Task Stop_and_restart_answer_first_and_then_act()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stop_and_restart_answer_first_and_then_act(bool update)
     {
         var ch = await ConnectAsync();
 
-        var stopping = await ch.CallAsync(HostOps.Stop);
+        var stopping = await ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = update });
         Assert.True(stopping.GetProperty("stopping").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the stop to follow its response", Patience);
+        Assert.Equal(update ? 1 : 0, Volatile.Read(ref probesAbandoned));
         var restarting = await ch.CallAsync(HostOps.Restart);
         Assert.True(restarting.GetProperty("restarting").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref restarts) == 1, "the restart to follow its response", Patience);
@@ -983,21 +1001,24 @@ public sealed class LocalApiTests : IAsyncLifetime
 
     // #4134: the action a client asked for and the host accepted does not depend on the client hearing the answer. The client hangs up while the
     // host is still preparing its stop, so the answer cannot be sent; the host stops all the same.
-    [Fact]
-    public async Task A_stop_the_host_accepted_stops_it_though_the_client_hung_up_before_the_answer()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stop_the_host_accepted_stops_it_though_the_client_hung_up_before_the_answer(bool update)
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         prepareStop = async () => { entered.TrySetResult(); await release.Task; return new CancellationTokenSource(); };
         var ch = await ConnectAsync();
 
-        var asked = ch.RequestAsync(HostOps.Stop);
+        var asked = ch.RequestAsync(HostOps.Stop, new { abandonUsageProbes = update });
         await entered.Task.WaitAsync(Patience);
         await ch.DisposeAsync();
         release.SetResult();
         try { await asked; } catch (IOException) { }
 
         await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the stop the client never heard the answer to", Patience);
+        Assert.Equal(update ? 1 : 0, Volatile.Read(ref probesAbandoned));
     }
 
     [Fact]
@@ -1038,10 +1059,11 @@ public sealed class LocalApiTests : IAsyncLifetime
         prepareStop = () => gate.PrepareStopAsync(TimeSpan.FromMilliseconds(50));
         var ch = await ConnectAsync();
 
-        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop));
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = true }));
 
         Assert.Contains("delivery or typing is still in progress", refused.Message);
         Assert.Equal(0, Volatile.Read(ref stops));
+        Assert.Equal(0, Volatile.Read(ref probesAbandoned));
         using var next = gate.TryEnterDelivery();
         Assert.NotNull(next);
     }

@@ -1,0 +1,5 @@
+{"Order":100,"Args":[],"Code":2,"Text":"dotnet-test-command requires one command argument.","Usage":[
+  "  dotnet-test-command COMMAND",
+  "      Adds --blame-crash once to a leading dotnet test command, otherwise unchanged.",
+  "      Prints a JSON string preserving whitespace and quoting; never executes COMMAND."
+]}
