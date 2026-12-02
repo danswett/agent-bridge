@@ -6,6 +6,7 @@ using Xunit;
 public sealed class HookIntakeSchedulingTests
 {
     static readonly TimeSpan Ceiling = TimeSpan.FromSeconds(30);
+    static readonly TimeSpan Patience = TimeSpan.FromMinutes(1);
 
     [Fact]
     public async Task Idle_intake_backs_off_to_at_most_fourteen_sweeps_in_five_minutes()
@@ -205,8 +206,8 @@ public sealed class HookIntakeSchedulingTests
         var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var intake = Intake(fixture, time, beat: () => { stop.Cancel(); reached.TrySetResult(); });
         intake.Start(stop.Token);
-        try { await reached.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
-        finally { await intake.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)); }
+        try { await reached.Task.WaitAsync(Patience); }
+        finally { await intake.DisposeAsync().AsTask().WaitAsync(Patience); }
 
         Assert.Equal(0, time.Created);
     }
@@ -230,7 +231,7 @@ public sealed class HookIntakeSchedulingTests
             await ReachIdleCeiling(time);
 
             if (cancel) { await stop.CancelAsync(); }
-            await intake.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await intake.DisposeAsync().AsTask().WaitAsync(Patience);
             disposed = true;
 
             Assert.Equal(0, time.Active);
@@ -271,9 +272,11 @@ public sealed class HookIntakeSchedulingTests
         public int Fired => Volatile.Read(ref fired);
         public override DateTimeOffset GetUtcNow() => fixture.Time.GetUtcNow();
         public void Advance(TimeSpan by) => fixture.Time.Advance(by);
+        // The channel signals an armed timer; wall time is only a hang backstop.
+        // A loaded runner need not schedule each pass within five seconds.
         public async Task<TimeSpan> NextWait()
         {
-            try { return await waits.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)); }
+            try { return await waits.Reader.ReadAsync().AsTask().WaitAsync(Patience); }
             catch (TimeoutException) { throw new Xunit.Sdk.XunitException("The intake did not schedule its safety wait through the injected clock."); }
         }
 

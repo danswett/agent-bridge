@@ -3709,23 +3709,33 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Contains("resume=resumed resumes=1", await AttemptLineAsync());
     }
 
-    [Fact]
-    public async Task A_reset_form_asked_again_exactly_is_answered_afresh_once_for_the_same_card()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_reset_form_asked_again_exactly_is_answered_afresh_once_for_the_same_card(bool observeAfterResult)
     {
-        Serve(Answerer(resume: true));
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock, resume: true));
         await AskFieldsAsync(TwoLists, 2, TwoPicked);
         var asked = false;
+        var reset = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         injector.Screen = () => StuckScreen(() => asked);
         injector.OnInject = () => { if (EntersAfterEscape() == 2) { Fixture.Append(events, Recorded("q3", TwoPicked)); } };
+        // The CLI takes Esc before injection completes, not when a test observer next runs.
+        injector.OnInjectAsync = async () =>
+        {
+            if (!IsEscape(injector.Plans[^1].Plan)) { return; }
+            Assert.Equal(0, EntersAfterEscape());
+            Fixture.Append(events, Copilot.ToolDone("q2", second++), Copilot.ToolStart("q3", "ask_user", new { message = "Tell me", requestedSchema = new { properties = TwoLists } }, second++));
+            asked = true;
+            await source.RefreshAsync();
+            reset.SetResult();
+        };
         var ch = await OpenAsync();
 
         var answering = AnswerResultAsync(ch, TwoPicked, Guid.NewGuid().ToString());
-        await Wait.UntilAsync(() => Escaped(), "the Esc that resets the form", Patience);
-        // Cancelled, the session asks the very same question again, under a new call id.
-        Assert.Equal(0, EntersAfterEscape());
-        Fixture.Append(events, Copilot.ToolDone("q2", second++), Copilot.ToolStart("q3", "ask_user", new { message = "Tell me", requestedSchema = new { properties = TwoLists } }, second++));
-        asked = true;
-        await source.RefreshAsync();
+        if (observeAfterResult) { await answering; }
+        await reset.Task.WaitAsync(Patience);
         var result = await answering;
 
         Assert.Equal("delivered", result.GetProperty("outcome").GetString());
