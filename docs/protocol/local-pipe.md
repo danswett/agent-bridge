@@ -93,6 +93,15 @@ the connection closes:
 
 ## Who may manage the host
 
+`host.launchFolder` (also its capability) is local-App-only, with fresh caller checks.
+`{}` previews `{ "path", "baseline" }` without writing. Exactly those fields plus
+`"confirmed": true` and a request UUID approve the configured worktree parent as the
+live default workspace and open Copilot there in `ask` mode. Changed settings,
+roots, aliases and links are refused; permission defaults and CLI config stay unchanged.
+The person then answers the CLI's question on Launch: the local-only `"remember"`
+choice of `launch.trust.answer` selects Copilot's persistent option, with the same
+full-screen and fresh-authority checks. Ordinary Trust remains session-only.
+
 `launches.status`: exactly `{ "request": "<guid>" }`; `launches.list`: optional
 `{ "since": <minutes> }` (default 15; integer 0-43200). Pipe-only reads, agents included;
 script-credential restrictions are unchanged. Result: one row or at most 128 rows with

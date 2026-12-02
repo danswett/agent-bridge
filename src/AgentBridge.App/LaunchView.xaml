@@ -43,6 +43,7 @@
                     <local:WrapRow Spacing="8" Visibility="{x:Bind local:Ui.Show(CanAnswer), Mode=OneWay}">
                         <Button Style="{StaticResource AccentButtonStyle}" Content="Trust" AutomationProperties.AutomationId="TrustYes" Click="OnTrust" />
                         <Button Content="Quit" AutomationProperties.AutomationId="TrustNo" Click="OnQuit" />
+                        <Button Content="Trust and remember this folder" Click="OnRemember" Visibility="{x:Bind local:Ui.Show(CanRemember), Mode=OneWay}" />
                     </local:WrapRow>
                     <Button
                         Content="Try again" AutomationProperties.AutomationId="TrustResend"

@@ -132,6 +132,7 @@
                 </StackPanel>
 
                 <TextBlock Style="{StaticResource AbSectionTitle}" Text="Agents on this machine" AutomationProperties.HeadingLevel="Level2" />
+                <Button Content="Set up launch folder..." Click="OnLaunchFolder" IsEnabled="{x:Bind ViewModel.CanSetUpLaunchFolder, Mode=OneWay}" AutomationProperties.AutomationId="SetUpLaunchFolder" />
                 <TextBlock Text="{x:Bind ViewModel.AgentSignInStatus, Mode=OneWay}" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.AutomationId="AgentSignInStatus" />
                 <TextBlock Style="{StaticResource AbSecondaryText}" AutomationProperties.AutomationId="AgentsState" Text="{x:Bind ViewModel.AgentsState, Mode=OneWay}" />
                 <Button x:Name="CheckAgentsButton" Content="Check agents again" AutomationProperties.AutomationId="CheckAgents" Click="OnCheckAgents" IsEnabled="{x:Bind ViewModel.CanCheckAgents, Mode=OneWay}" />

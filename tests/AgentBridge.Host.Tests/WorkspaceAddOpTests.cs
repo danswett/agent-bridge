@@ -35,6 +35,10 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
             SignedIn = (_, _) => throw new NotSupportedException(),
             Stop = () => throw new NotSupportedException(),
             Restart = () => throw new NotSupportedException(),
+            LaunchFolderConfig = () => HostSettings.Load(folder).Settings.Launch,
+            ApplyLaunchFolder = _ => { },
+            OpenLaunchFolder = request => { Assert.Equal("ask", request.Permissions); return Task.FromResult(new LaunchResult(LaunchOutcome.Unconfirmed, "Trust question waiting")); },
+            LaunchFolderSystemCheck = _ => false,
         }, logged.Add);
         handler = LocalApi.Handler(null!, control, callers, logged.Add);
         server = LocalServer.Start(LocalEndpoint.For(folder), handler);
@@ -49,6 +53,108 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
     }
 
     Task<LocalChannel> Connect() => LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
+
+    [Fact]
+    public async Task Fixed_launch_folder_preview_changes_nothing_and_cancel_starts_nothing()
+    {
+        var root = Path.Combine(dirs, "launch");
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new { version = 1, launch = new { worktrees = new { root } } }));
+        var before = File.ReadAllBytes(ConfigPath);
+        await using var ch = await Connect();
+        var preview = await ch.CallAsync("host.launchFolder", new { });
+        Assert.Equal(root, Text(preview, "path"));
+        Assert.False(Directory.Exists(root));
+        Assert.Equal(before, File.ReadAllBytes(ConfigPath));
+    }
+
+    [Fact]
+    public async Task Fixed_launch_folder_consent_creates_the_worktree_parent_and_selects_it_without_changing_permissions()
+    {
+        var root = Path.Combine(dirs, "launch");
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new
+        { version = 1, retained = 7, launch = new { permissions = "allowAll", worktrees = new { root } } }));
+        await using var ch = await Connect();
+        var preview = await ch.CallAsync("host.launchFolder", new { });
+        await ch.CallAsync("host.launchFolder", new { path = root, baseline = Text(preview, "baseline"), confirmed = true, request = Guid.NewGuid().ToString("D") });
+        var (saved, problem) = HostSettings.Load(folder);
+        Assert.Null(problem);
+        Assert.Equal(root, Assert.Single(saved.Launch.Workspaces).Path);
+        Assert.Equal(saved.Launch.DefaultWorkspace, saved.Launch.Workspaces[0].Label);
+        Assert.Equal("allowAll", saved.Launch.Permissions);
+        Assert.True(Directory.Exists(root));
+    }
+
+    [Theory]
+    [InlineData(CallerKind.Agent)]
+    [InlineData(CallerKind.Other)]
+    [InlineData(CallerKind.HostCli)]
+    public async Task Fixed_launch_folder_is_person_only_even_for_preview(CallerKind kind)
+    {
+        callers.Kind = kind;
+        await using var ch = await Connect();
+        var before = File.ReadAllBytes(ConfigPath);
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync("host.launchFolder", new { }));
+        Assert.Equal(before, File.ReadAllBytes(ConfigPath));
+    }
+
+    [Theory]
+    [InlineData("changed")]
+    [InlineData("cancelled")]
+    public async Task Fixed_launch_folder_stale_or_cancelled_consent_writes_nothing(string reason)
+    {
+        var root = Path.Combine(dirs, "launch");
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new { version = 1, launch = new { worktrees = new { root } } }));
+        await using var ch = await Connect();
+        var preview = await ch.CallAsync(HostOps.LaunchFolder, new { });
+        if (reason == "changed") { File.AppendAllText(ConfigPath, " "); }
+        var before = File.ReadAllBytes(ConfigPath);
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.LaunchFolder,
+            new { path = root, baseline = Text(preview, "baseline"), confirmed = reason != "cancelled", request = Guid.NewGuid().ToString("D") }));
+        Assert.Equal(before, File.ReadAllBytes(ConfigPath));
+        Assert.False(Directory.Exists(root));
+    }
+
+    [Theory]
+    [InlineData("root")]
+    [InlineData("profile")]
+    [InlineData("alias")]
+    [InlineData("link")]
+    [InlineData("malformed")]
+    [InlineData("foreign")]
+    public async Task Fixed_launch_folder_refuses_ambiguous_paths_and_unreadable_config(string reason)
+    {
+        var root = reason switch
+        {
+            "root" => Path.GetPathRoot(dirs)!,
+            "profile" => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "alias" => Path.Combine(dirs, "..", "launch"),
+            _ => Path.Combine(dirs, "launch"),
+        };
+        if (reason == "link") { Directory.CreateSymbolicLink(root, Dir("target")); }
+        File.WriteAllText(ConfigPath, reason == "malformed" ? "{broken" : JsonSerializer.Serialize(new
+        { version = reason == "foreign" ? 999 : 1, launch = new { worktrees = new { root } } }));
+        var before = File.ReadAllBytes(ConfigPath);
+        await using var ch = await Connect();
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.LaunchFolder, new { }));
+        Assert.Equal(before, File.ReadAllBytes(ConfigPath));
+    }
+
+    [Fact]
+    public async Task Fixed_launch_folder_repeated_setup_keeps_one_workspace_and_a_content_free_audit()
+    {
+        var root = Dir("launch");
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new { version = 1, launch = new { worktrees = new { root } } }));
+        await using var ch = await Connect();
+        async Task Approve()
+        {
+            var preview = await ch.CallAsync(HostOps.LaunchFolder, new { });
+            await ch.CallAsync(HostOps.LaunchFolder, new { path = root, baseline = Text(preview, "baseline"), confirmed = true, request = Guid.NewGuid().ToString("D") });
+        }
+        await Approve();
+        await Approve();
+        Assert.Single(HostSettings.Load(folder).Settings.Launch.Workspaces);
+        Assert.DoesNotContain(logged, line => line.Contains(root, StringComparison.Ordinal));
+    }
 
     [Fact]
     public async Task The_app_approves_a_folder_and_is_told_it_takes_effect_after_a_restart()

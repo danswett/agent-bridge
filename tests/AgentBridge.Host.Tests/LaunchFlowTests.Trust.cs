@@ -180,8 +180,12 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
     }
 
     [Theory]
-    [InlineData(CallerKind.App), InlineData(CallerKind.Agent), InlineData(CallerKind.HostCli), InlineData(CallerKind.Other)]
-    public async Task Only_the_local_app_can_answer_without_relay_or_remote_trust_settings(CallerKind kind)
+    [InlineData(CallerKind.App)]
+    [InlineData(CallerKind.Agent)]
+    [InlineData(CallerKind.HostCli)]
+    [InlineData(CallerKind.Other)]
+    [InlineData(CallerKind.App, true)]
+    public async Task Only_the_local_app_can_answer_without_relay_or_remote_trust_settings(CallerKind kind, bool remember = false)
     {
         screens.Rows = CopilotAsks();
         var launcher = Launcher(Config(c => c with { RemoteFolderTrust = false }));
@@ -196,12 +200,13 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
             : Assert.IsType<LaunchOptions>(await service.HandleAsync(new PipeChannel(), LaunchProtocol.Options, JsonSerializer.SerializeToElement(new { })));
         var q = Assert.Single(choices.Trust!);
         Assert.Equal(kind == CallerKind.App, q.Answerable);
-        screens.OnTyped = _ => screens.Rows = ["╻", "┃"];
-        var data = new { request = Guid.NewGuid().ToString(), question = q.Id, choice = "trust" };
+        screens.OnTyped = _ => screens.Rows = remember && screens.Typed.Count == 1
+            ? CopilotAsks().Select(row => row.Replace("❯ 1.", "  1.", StringComparison.Ordinal).Replace("  2.", "❯ 2.", StringComparison.Ordinal)).ToArray() : ["╻", "┃"];
+        var data = new { request = Guid.NewGuid().ToString(), question = q.Id, choice = remember ? "remember" : "trust" };
         if (kind == CallerKind.App)
         {
             Assert.Equal(TrustAnswerOutcome.Started, (await ch.CallAsync<TrustAnswerResult>(TrustProtocol.Answer, data)).Outcome);
-            Assert.Single(screens.Typed);
+            Assert.Equal(remember ? 2 : 1, screens.Typed.Count);
         }
         else
         {
