@@ -97,7 +97,7 @@ public sealed class LiteDeliver(
         // A query is never a send: without a lane here (a Claude target stays on the legacy path) a replay is refused and nothing is typed.
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
-        var priority = new DeliveryPriorityRequest(envelope.Priority, envelope.PriorityReason);
+        var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
         var receiver = Receiver;
         DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
             Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview, durable) : lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview, durable);
@@ -139,7 +139,7 @@ public sealed class LiteDeliver(
         }
         if (lane is not null) { Resolve(); }
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
-        if (envelope.Priority == "urgent" && (lane is null || session.Agent != AgentKind.Copilot))
+        if (priority.Priority == "urgent" && (lane is null || session.Agent != AgentKind.Copilot))
         { return Refused("urgent-unavailable"); }
         var stillAllowed = targetFence?.Invoke(id);
         if (!await AllowedAsync(envelope, id)) { return Refused(LiteCodes.NotReplyTarget); }

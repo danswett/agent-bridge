@@ -34,26 +34,26 @@ public sealed class LiteAgentSendTests : IDisposable
     const string Body = """{"machine":"33333333333333333333333333333333","session":"agent_bridge_0123456789abcdef","text":"hi"}""";
 
     [Fact]
-    public async Task Urgent_and_its_reason_reach_the_sender_without_changing_the_authenticated_caller()
+    public async Task Urgency_and_reason_reach_the_sender_without_changing_the_authenticated_caller()
     {
-        await Send(hello, $$"""{"machine":"{{Device}}","session":"{{Sess}}","text":"hi","priority":"urgent","reason":"stop stale work"}""");
+        await Send(hello, Body[..^1] + ",\"priority\":\"urgent\",\"reason\":\"release blocked\"}");
         var call = Assert.Single(sender.Calls);
-        var data = JsonSerializer.SerializeToElement(call.Input, ProtocolJson.Options);
-        Assert.Equal("urgent", data.GetProperty("priority").GetString());
-        Assert.Equal("stop stale work", data.GetProperty("reason").GetString());
+        Assert.Equal("urgent", call.Input.Priority);
+        Assert.Equal("release blocked", call.Input.Reason);
     }
 
     [Theory]
     [InlineData("\"urgent\"", "null")]
     [InlineData("\"urgent\"", "\" \"")]
-    [InlineData("\"bogus\"", "\"reason\"")]
-    [InlineData("\"fyi\"", "\"reason\"")]
+    [InlineData("\"owner\"", "\"reason\"")]
     [InlineData("true", "\"reason\"")]
-    public async Task Invalid_priority_or_missing_urgent_reason_refuses_before_sending(string priority, string reason)
+    [InlineData("\"urgent\"", "\"control\\nreason\"")]
+    [InlineData("\"normal\"", "\"reason\"")]
+    public async Task Invalid_priority_is_rejected_before_sender_or_audit(string priority, string reason)
     {
-        await Assert.ThrowsAsync<ArgumentException>(() => Send(hello,
-            $$"""{"machine":"{{Device}}","session":"{{Sess}}","text":"hi","priority":{{priority}},"reason":{{reason}}}"""));
+        await Assert.ThrowsAsync<ArgumentException>(() => Send(hello, Body[..^1] + $",\"priority\":{priority},\"reason\":{reason}}}"));
         Assert.Empty(sender.Calls);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
     }
 
     // #4435: a tool that retries a busy send may pass the time of its first request. It is optional and only ever ordering and display:

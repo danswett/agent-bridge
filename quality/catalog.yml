@@ -616,18 +616,6 @@ suites:
     where: ci.yml light
     status: exists
 
-  - id: wake-watch-script
-    validation_plan: native
-    kind: unit
-    ring: 0
-    select: affected
-    platforms: [win-x64, linux-x64]
-    runner: local
-    triggers: [tools/agents/wake-watch.ps1, tools/agents/wake-watch.Tests.ps1, tools/agents/test-wake-watch.ps1]
-    command: pwsh -NoProfile -File tools/agents/test-wake-watch.ps1
-    where: ci.yml light
-    status: exists
-
   - id: reply-session-script
     validation_plan: native
     kind: unit
@@ -686,7 +674,7 @@ suites:
     where: ci.yml light, full-red.yml report
     status: exists
 
-  - id: stale-pwa-script
+  - id: stale-pwa
     validation_plan: native
     kind: unit
     ring: 0
@@ -695,9 +683,10 @@ suites:
     # commit; more than 24 h behind fails loudly, and anything unreadable fails closed. On files, offline: no request, no token.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/stale-pwa.ps1, quality/test-stale-pwa.ps1]
-    command: pwsh -NoProfile -File quality/test-stale-pwa.ps1
-    where: ci.yml light, stale-pwa.yml check
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/StalePwaCommand.cs, tests/AgentBridge.Quality.Tests/StalePwaCommandTests.cs, tests/AgentBridge.Quality.Tests/StalePwaWorkflowTests.cs, .github/workflows/stale-pwa.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~StalePwa"
+    where: ci.yml product, stale-pwa.yml check
     status: exists
 
   - id: host-shards

@@ -11,70 +11,72 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    internal static (string Profile, LiteSendInput Input) Parse(IReadOnlyList<string> args)
-    {
-        var values = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (var i = 1; i < args.Count; i++)
-        {
-            var flag = args[i];
-            if (flag is not ("--machine" or "--session" or "--text" or "--urgent" or "--reason" or "--profile") ||
-                !values.TryAdd(flag, flag == "--urgent" ? "true" : ++i < args.Count ? args[i] : throw new ArgumentException("missing value")))
-            { throw new ArgumentException("unknown or duplicate option"); }
-        }
-        var profile = values.GetValueOrDefault("--profile", "default");
-        var priority = values.ContainsKey("--urgent") ? "urgent" : "normal";
-        var reason = values.GetValueOrDefault("--reason");
-        if (!Identity.IsValidProfile(profile) || !values.ContainsKey("--machine") || !values.ContainsKey("--session") ||
-            !values.ContainsKey("--text") || priority == "normal" && reason is not null)
-        { throw new ArgumentException("send --machine <id> --session <node> --text <text> [--urgent --reason <text>] [--profile <name>]"); }
-        DeliveryPriorityRequest.Validate(priority, reason);
-        return (profile, new(values["--machine"], values["--session"], values["--text"], Priority: priority, Reason: reason));
-    }
+    public const string Usage = "agent-bridge-host send --machine <device-id> --session <session-node> --text <text> [--urgent --reason <text>] [--profile <name>]";
 
-    public static async Task<int> RunAsync(string[] args, string root, TextWriter output, TextWriter error)
-    {
-        var token = Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN");
-        try
-        {
-            var (profile, input) = Parse(args);
-            if (string.IsNullOrWhiteSpace(token)) { error.WriteLine("refused: an agent session credential is required"); return 4; }
-            await using var local = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
-            return await ExecuteAsync(input, token, output, error,
-                async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await local.HelloAsync())
-                    : await local.CallAsync(op, data));
-        }
-        catch (Exception e) when (Failure(e)) { return Report(e, false, token, error); }
-    }
+    public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
+        RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null);
 
-    internal static async Task<int> ExecuteAsync(LiteSendInput input, string token, TextWriter output, TextWriter error,
-        Func<string, object?, Task<JsonElement>> request)
+    internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
+        string? token, Func<string, object?, Task<JsonElement>>? exchange)
     {
         var sent = false;
         try
         {
-            await request(Ops.Hello, null);
-            await request(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+            var values = new Dictionary<string, string>(StringComparer.Ordinal);
+            var urgent = false;
+            if (args.Count == 0 || args[0] != "send") { throw new ArgumentException(); }
+            for (var i = 1; i < args.Count; i++)
+            {
+                var flag = args[i];
+                if (flag == "--urgent" && !urgent) { urgent = true; continue; }
+                if (flag.StartsWith("--text=", StringComparison.Ordinal) || flag.StartsWith("--reason=", StringComparison.Ordinal))
+                {
+                    var equals = flag.IndexOf('=');
+                    if (!values.TryAdd(flag[..equals], flag[(equals + 1)..])) { throw new ArgumentException(); }
+                    continue;
+                }
+                if (flag is not ("--machine" or "--session" or "--text" or "--reason" or "--profile") ||
+                    i + 1 == args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
+                    !values.TryAdd(flag, args[++i])) { throw new ArgumentException(); }
+            }
+            var profile = values.GetValueOrDefault("--profile", "default");
+            var machine = values.GetValueOrDefault("--machine");
+            var session = values.GetValueOrDefault("--session");
+            var text = values.GetValueOrDefault("--text");
+            var reason = values.GetValueOrDefault("--reason");
+            var priority = urgent ? "urgent" : "normal";
+            DeliveryPriorityRequest.Validate(priority, reason);
+            if (!Identity.IsValidProfile(profile) || machine is null || !Wire.IsDeviceId(machine) ||
+                session is not { Length: 29 } || !session.StartsWith("agent_bridge_", StringComparison.Ordinal) ||
+                !session[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f') ||
+                string.IsNullOrWhiteSpace(text) || text.Length > LiteAgentSend.MaxText ||
+                text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
+            if (string.IsNullOrWhiteSpace(token)) { error.WriteLine("send: agent credential required"); return 1; }
+            await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
+            exchange ??= async (op, data) => op == Ops.Hello
+                ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options) : await channel!.CallAsync(op, data);
+            await exchange(Ops.Hello, null);
+            await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
             sent = true;
-            var reply = (await request(LiteAgentSend.Op, input)).Deserialize<LiteSendReply>(ProtocolJson.Options)
-                ?? throw new HostErrorException($"{LiteAgentSend.Op} returned nothing");
+            var reply = (await exchange(LiteAgentSend.Op, new { machine, session, text, priority, reason })).Deserialize<LiteSendReply>(ProtocolJson.Options)
+                ?? throw new JsonException();
+            if ((reply.Outcome != "off" || reply.Request != "") &&
+                (!Guid.TryParseExact(reply.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
+            var exit = reply.Outcome switch
+            {
+                "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" => 2,
+                "refused" or "off" or "undeliverable" => 1, _ => throw new JsonException(),
+            };
             output.WriteLine(JsonSerializer.Serialize(reply, ProtocolJson.Options));
-            return reply.Outcome switch { "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" => 7, _ => 1 };
+            return exit;
         }
-        catch (Exception e) when (Failure(e)) { return Report(e, sent, token, error); }
-    }
-
-    static bool Failure(Exception e) => e is ArgumentException or IOException or HostErrorException or TimeoutException or JsonException;
-
-    static int Report(Exception e, bool sent, string? token, TextWriter error)
-    {
-        var reason = e switch
+        catch (ArgumentException) when (!sent) { error.WriteLine("usage: " + Usage); return 2; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or HostErrorException or TimeoutException or JsonException or InvalidOperationException)
         {
-            HostErrorException => McpHost.Scrub(e.Message, token),
-            ArgumentException => e.Message,
-            _ => e.GetType().Name
-        };
-        error.WriteLine($"send: {reason}; {(sent ? "delivery may have occurred; do not resend" : "nothing sent")}");
-        return sent ? 7 : 2;
+            var reason = e is HostErrorException ? McpHost.Scrub(e.Message, token) : e.GetType().Name;
+            error.WriteLine($"send: {(sent ? "unconfirmed; do not resend" : "not sent")}; {reason}");
+            return sent ? 2 : 1;
+        }
     }
 
     internal static async Task<int> PriorityAsync(string[] args, string folder, Func<bool> refused, TextWriter output, TextWriter error)

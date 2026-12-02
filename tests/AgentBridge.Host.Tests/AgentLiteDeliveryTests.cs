@@ -152,7 +152,7 @@ public sealed class AgentLiteDeliveryTests
             () => "acct", receiver, () => true));
         if (revoked) { lane.ChangePriority("priority.revoke", System.Text.Json.JsonSerializer.SerializeToElement(new { id = cap.Id }), () => "acct", receiver, () => true); }
         var deliver = f.Build(composition: lane);
-        var urgent = Envelope("hi") with { Priority = "urgent", PriorityReason = "stop stale work" };
+        var urgent = Envelope("hi") with { RequestedPriority = "urgent", PriorityReason = "stop stale work" };
         Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(urgent, "hi", default)).Outcome);
         await lane.Screens.RefreshAsync(Target);
         await lane.Resolve().Scheduler!.DeliverNextAsync(Target);
@@ -181,7 +181,7 @@ public sealed class AgentLiteDeliveryTests
                 System.Text.Json.JsonSerializer.SerializeToElement(new { principal = "SENDER/sess-9", hourly = 1, minutes = 60 }),
                 () => f.Account, new(new string('a', 32), "profile"), () => true);
             f.Account = "other";
-            var urgent = Envelope("hi") with { Priority = "urgent", PriorityReason = "stop stale work" };
+            var urgent = Envelope("hi") with { RequestedPriority = "urgent", PriorityReason = "stop stale work" };
             urgent = urgent with { Body = urgent.Body with { Account = f.Account, Target = urgent.Body.Target with { Account = f.Account } } };
             Assert.Equal(LiteKind.Queued, (await f.Build(composition: lane).DeliverAsync(urgent, "hi", default)).Outcome);
             await lane.Screens.RefreshAsync(Target);
@@ -512,6 +512,28 @@ public sealed class AgentLiteDeliveryTests
         Assert.DoesNotContain("\n", delivered);
         Assert.DoesNotContain("\r", delivered);
         Assert.DoesNotContain("@file", delivered);
+    }
+
+    [Fact]
+    public async Task An_urgent_agent_offer_without_a_capability_is_demoted_by_the_existing_journal()
+    {
+        var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var envelope = Envelope("hi") with { RequestedPriority = "urgent", PriorityReason = "release blocked" };
+        var result = await f.Build(composition: lane).DeliverAsync(envelope, "hi", default);
+        Assert.Equal(LiteKind.Pending, result.Outcome);
+        Assert.Contains("no-capability", result.Code);
+        Assert.Empty(f.Typed);
+    }
+
+    [Fact]
+    public async Task Urgent_cannot_silently_use_legacy_typing_when_the_lane_is_off()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var result = await f.Build().DeliverAsync(Envelope("hi") with
+            { RequestedPriority = "urgent", PriorityReason = "release blocked" }, "hi", default);
+        Assert.Equal("urgent-unavailable", result.Code);
+        Assert.Empty(f.Typed);
     }
 
     [Fact]
