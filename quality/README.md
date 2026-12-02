@@ -58,6 +58,8 @@ platform trailing newline. This additive command does not read GitHub or change
 | §8 | The plan, in phases |
 | §9 | Decisions for the owner |
 
+`ha-contract-compare --recorded DIR --upstream COMMIT --out-dir DIR [--fixtures DIR]` compares the eight recorded HA artifacts offline; `ha-contract-publish --code 0|1|2 --out-dir DIR --repository OWNER/REPO [--run-url URL] [--dry-run]` preserves drift-issue publishing (dry-run only reads GitHub). Source-checkout recording/exporter exit 2 remain PowerShell; scripts and workflow are unchanged pending cutover.
+
 ### Adding a native Quality command
 
 `ci-waste --runs-file snapshot.json [--limit N]` replaces the offline PowerShell
