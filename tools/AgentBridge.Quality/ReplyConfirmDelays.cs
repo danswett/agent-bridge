@@ -25,6 +25,7 @@ static class ReplyConfirmDelays
     {
         try { return Run(args.ToArray(), output); }
         catch (UnauthorizedAccessException e) { throw new IOException(e.Message, e); }
+        catch (OverflowException e) { throw new FormatException(e.Message, e); }
     }
 
     internal static int Run(string[] args, TextWriter output)

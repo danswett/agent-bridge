@@ -73,16 +73,22 @@ public sealed class ReplyConfirmDelaysTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Unreadable_and_missing_logs_return_one_diagnostic_and_exit_two(bool missing)
+    [InlineData("unreadable")]
+    [InlineData("missing")]
+    [InlineData("typed 9223372036854775808, recorded 75, timeout 60")]
+    [InlineData("typed 25, recorded 9223372036854775808, timeout 60")]
+    [InlineData("typed 25, recorded ~9223372036854775808, timeout 60")]
+    [InlineData("typed 25, recorded 75, timeout 2147483648")]
+    public void Unreadable_missing_and_out_of_range_logs_return_one_diagnostic_and_exit_two(string input)
     {
+        var path = input == "missing" ? Path.Combine(folder, "missing") : input == "unreadable" ? folder :
+            Log("overflow", Confirm("00000001", "75").Replace("typed 25, recorded 75, timeout 60", input));
         using var error = new StringWriter();
         var saved = Console.Error;
         try
         {
             Console.SetError(error);
-            Assert.Equal(2, Program.Main(["reply-confirm-delays", "--path", missing ? Path.Combine(folder, "missing") : folder]));
+            Assert.Equal(2, Program.Main(["reply-confirm-delays", "--path", path]));
             Assert.StartsWith("agent-bridge-quality: ", error.ToString());
             Assert.Single(error.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries));
         }
