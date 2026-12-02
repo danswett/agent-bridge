@@ -29,6 +29,9 @@ static class LabNightlyGateCommand
         "v1-scenario (Engineering): The shared runner's v1 scenario, nightly-v1 (#736): launch, reply, answer, stop and an explicit update pair, writing result.json schema version 1."
     ];
 
+    [QualityCommand("lab-nightly-gate", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
+
     internal static int Run(IReadOnlyList<string> args, TextWriter output)
     {
         if (args.Count == 1 && args[0] is "-h" or "--help")
