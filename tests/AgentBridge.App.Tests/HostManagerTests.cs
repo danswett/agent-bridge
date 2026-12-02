@@ -495,6 +495,78 @@ public sealed class HostManagerTests : IAsyncLifetime
         }
     }
 
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Update_recovery_preserves_a_later_Stop_from_another_manager(bool logonTask, bool oldDeparts)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pipeDown = 0;
+        var departed = 0;
+        var replacements = 0;
+        void StartReplacement()
+        {
+            Interlocked.Increment(ref replacements);
+            host.Status = host.Status with { ProcessId = 4343 };
+            host.Start();
+            Volatile.Write(ref pipeDown, 0);
+        }
+        var old = new DrainingProcesses(pid =>
+        {
+            if (pid != 4242 || Volatile.Read(ref departed) == 1) { return false; }
+            if (clock.GetUtcNow() - Make.T0 >= TimeSpan.FromSeconds(25)) { waiting.TrySetResult(); }
+            return true;
+        }, clock, StartReplacement);
+        async Task<LocalChannel> Connect(CancellationToken ct)
+        {
+            if (Volatile.Read(ref pipeDown) == 1) { clock.Advance(TimeSpan.FromSeconds(1)); throw new IOException("the old host's pipe is closed"); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        }
+        HostManager Manager() => new(manager.Layout, tasks, old, Connect, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock,
+            Poll = TimeSpan.FromMilliseconds(1),
+        };
+        var m = Manager();
+        var other = Manager();
+        Hermetic(m);
+        Hermetic(other);
+        if (logonTask) { m.SetStartAtSignIn(true); }
+        tasks.OnRun = StartReplacement;
+        host.StopsWhenAsked(_ => Volatile.Write(ref pipeDown, 1));
+        host.Start();
+        var applied = false;
+        var update = m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true);
+        try
+        {
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(update.IsCompleted);
+            await other.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            var laterMarker = File.ReadAllText(StopMarker);
+            if (oldDeparts) { Volatile.Write(ref departed, 1); }
+
+            var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            Assert.True(File.Exists(StopMarker), "recovery must preserve the other manager's later Stop");
+            Assert.Equal(laterMarker, File.ReadAllText(StopMarker));
+            Assert.Contains("a stop was asked for", Assert.IsType<InvalidOperationException>(error).Message);
+            Assert.Equal(0, replacements);
+            Assert.Empty(tasks.Ran);
+            Assert.False(applied);
+            Assert.Equal(0, old.Killed);
+        }
+        finally
+        {
+            Volatile.Write(ref departed, 1);
+            if (!update.IsCompleted) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Update_recovery_does_not_wait_for_a_refusing_replacement_after_the_first_host_accepted_its_stop()
