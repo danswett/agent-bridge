@@ -1155,9 +1155,13 @@ now. Release order no longer rests on `ci.yml`: the release train orders release
 **Where jobs run.** The Windows x64 product build-and-test jobs (`product (windows-latest, N/4)`) can run on
 the **`ab-ci` pool**, labels `[self-hosted, windows, x64, ab-ci]`, ephemeral repo-level runners that SRE R4 registers on
 SRE-owned machines (tools: git, pwsh 7, the .NET SDK from `global.json`, Node 20, Visual Studio Build Tools and the
-Windows SDK). **Use both Windows pools:** with `AB_CI_SELF_HOSTED=true`, main push
-product legs use `ab-ci`; same-repository PR Windows product shards 1-2 use hosted
-`windows-latest`, and shards 3-4 use `ab-ci`. Fork PRs use hosted runners for all shards.
+Windows SDK). **Main has `ab-ci` first:** with `AB_CI_SELF_HOSTED=true`, main push
+product legs use `ab-ci`, and same-repository PR Windows product shards run on hosted `windows-latest`. Shards 3-4 of a
+same-repository PR use `ab-ci` too only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
+so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
+`ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
+shards queued behind them (#5034). This is the credential-free interim; #5038's reserved `ab-ci-main`/`ab-ci-pr`
+labels with hosted overflow remain the long-term design. Fork PRs use hosted runners for all shards.
 Linux, Windows on Arm and the entire `app` job stay hosted.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
@@ -1166,7 +1170,7 @@ Linux, Windows on Arm and the entire `app` job stay hosted.
   and falls back to the hosted label otherwise. A fork pull request, and anything run by `pull_request_target`, never
   reaches a self-hosted runner (the owner also set fork-PR approval to every external contributor). The repository
   variable `AB_CI_SELF_HOSTED` flips every leg back to hosted runners when not `true`, without a
-  workflow change. The routing lint pins the hybrid shard split as well as the fork guard. **Capacity first
+  workflow change. The routing lint pins the main-first shard rule and its `AB_CI_PR_SHARDS` switch as well as the fork guard. **Capacity first
 (proposed):** even after pending main runs are coalesced, a selected full run costs about 101 job-minutes today and about 55 once
 pack, installer and `sign` are off the gate, and the pool is first-come first-served. Before `AB_CI_SELF_HOSTED` is set to
 `true`, SRE R4 checks the pool's queue (runners registered against the jobs a busy hour sends it) and sets it only while jobs
