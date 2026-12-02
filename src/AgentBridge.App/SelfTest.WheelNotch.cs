@@ -194,19 +194,21 @@ static partial class SelfTest
                 var startPin = view.PinState();
                 var (releases, landed) = (view.PinReleases, 0);
                 var measure = new ScrollStreamMeasure(scroll.VerticalOffset);
-                for (var step = 0; step < 12; step++)
+                EventHandler<object> observe = (_, _) => measure.Observe(scroll.VerticalOffset, scroll.ScrollableHeight);
+                CompositionTarget.Rendering += observe;
+                try
                 {
-                    var response = card.Response + $"\n\nStreamed line {step} of the reply at the end.";
-                    await demo.PutAsync(fixture with { Activity = fixture.Activity with { Response = response } });
-                    if (wheel) { RealNotches(1); }
-                    for (var n = 0; n < 180 && (n < 8 || card.Response != response); n++)
+                    for (var step = 0; step < 12; step++)
                     {
-                        var seen = await Frame();
-                        measure.Observe(seen, scroll.ScrollableHeight);
+                        var response = card.Response + $"\n\nStreamed line {step} of the reply at the end.";
+                        await demo.PutAsync(fixture with { Activity = fixture.Activity with { Response = response } });
+                        if (wheel) { RealNotches(1); }
+                        for (var n = 0; n < 180 && (n < 8 || card.Response != response); n++) { await Frame(); }
+                        landed += card.Response == response ? 1 : 0;
                     }
-                    landed += card.Response == response ? 1 : 0;
+                    for (var n = 0; n < 30; n++) { await Frame(); }
                 }
-                for (var n = 0; n < 30; n++) { await Frame(); }
+                finally { CompositionTarget.Rendering -= observe; }
                 check(true, $"streaming reply at the end, pointer over, {(wheel ? "wheel down at the end" : "no wheel")} (report-only; {landed} of 12 lines landed, start pin {startPin}): rests {scroll.ScrollableHeight - scroll.VerticalOffset:0.#} from the end; "
                     + $"short of the end on {measure.ShortFrames} of {measure.Frames} frames, by up to {measure.WorstGap:0.#}; moved back up by up to {measure.WorstBack:0.#}; pin releases {view.PinReleases - releases}; pin {view.PinState()}");
             }
