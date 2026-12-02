@@ -301,7 +301,12 @@ public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
     }
     public bool InGroup => main.Order.Groups.GroupOf(Key) is not null;
     public bool CanRemoveFromGroup => InGroup;
-    public void MoveToGroup(string id) => main.MoveToGroup(card, id);
+    public void MoveToGroup(string id)
+    {
+        main.MoveToGroup(card, id);
+        // A hidden row must not take focus later when its group is expanded.
+        if (!main.Sessions.Contains(card)) { card.WantsRowFocus = false; }
+    }
     public void RemoveFromGroup() => main.RemoveFromGroup(card);
     // Why a new group can't be made with this name, in words for the dialog; null when it can.
     public string? NewGroupProblem(string name)

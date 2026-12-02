@@ -39,6 +39,28 @@ public sealed class GroupMenuTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Moving_into_a_collapsed_group_keeps_a_focus_request_only_if_the_row_stays_visible(bool asks, bool open)
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b");
+        var work = main.CreateGroup("Work");
+        main.SetGroupCollapsed(work, true);
+        if (asks) { local.Sessions.Upsert(Make.Session("a", question: Make.Choice())); }
+        if (open) { main.Open(null, "a"); }
+        var card = Card(main, "a");
+        card.WantsRowFocus = true;
+        card.Row!.MoveToGroup(work);
+        Assert.Equal(asks || open, main.Sessions.Contains(card));
+        Assert.Equal(asks || open, card.WantsRowFocus);
+        main.SetGroupCollapsed(work, false);
+        Assert.Contains(card, main.Sessions);
+        Assert.Equal(asks || open, card.WantsRowFocus);
+    }
+
+    [Theory]
     [InlineData("")]
     [InlineData("   ")]
     [InlineData("work")]
