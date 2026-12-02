@@ -67,7 +67,9 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             reserved = true;
             var account = link.Account;
             var self = link.Self;
-            if (string.IsNullOrWhiteSpace(account) || !Wire.IsDeviceId(self)) { return Refuse("target-offline"); }
+            var roster = link.AuthenticatedPresence;
+            if (string.IsNullOrWhiteSpace(account) || !Wire.IsDeviceId(self) || roster is null)
+            { return Refuse("target-offline"); }
             var query = new FleetPlacementQuery(input.Workspace, input.Agent, input.Model, input.Effort, input.Context);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             async Task<FleetPlacementCandidate> Observe(string id)
@@ -83,8 +85,9 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                     Eligibility = eligibility with { ObservedAt = started } }; }
                 return candidate;
             }
-            bool Current() => mode.On && credentials.IsLive(caller) && account == link.Account && self == link.Self;
-            var hosts = link.Presence.Where(p => p.Kind == "host").Select(p => p.Id).Append(self).Distinct(StringComparer.Ordinal).ToArray();
+            bool Current() => mode.On && credentials.IsLive(caller) && account == link.Account && self == link.Self
+                && ReferenceEquals(roster, link.AuthenticatedPresence);
+            var hosts = roster.Presence.Where(p => p.Kind == "host").Select(p => p.Id).Append(self).Distinct(StringComparer.Ordinal).ToArray();
             var candidates = new List<FleetPlacementCandidate>();
             foreach (var id in hosts)
             {
@@ -97,6 +100,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             target = choice.DeviceId;
             if (target is null) { requests.Refuse(key, "target-offline"); return Refuse("target-offline"); }
             var fresh = await Observe(target);
+            if (!ReferenceEquals(roster, link.AuthenticatedPresence)) { return Refuse("target-offline"); }
             if (!Current() || fresh.DeviceId != target
                 || FleetPlacement.Recommend([fresh], true, Limits, time.GetUtcNow()).DeviceId != target)
             { requests.Refuse(key, "policy"); return Refuse("policy"); }

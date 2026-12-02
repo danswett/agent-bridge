@@ -77,6 +77,29 @@ public sealed class FleetAutoLaunchTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_missing_or_lost_authenticated_roster_never_dispatches_even_locally(bool duringRecheck)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var link = new Link { Connected = duringRecheck };
+        var observations = 0;
+        var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root),
+            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!, _ =>
+            {
+                if (++observations == 2) { link.Connected = false; }
+                return Task.FromResult(Candidate(Self));
+            }, (_, _) => throw new Exception("must not dispatch without a current roster"));
+        var receipt = await adapter.RunAsync(caller, new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto"));
+        Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
+        Assert.Equal("target-offline", receipt.Reason);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task Only_a_present_authenticated_host_can_probe_placement(bool host)
@@ -132,6 +155,9 @@ public sealed class FleetAutoLaunchTests
     {
         public string Self => FleetAutoLaunchTests.Self;
         public string Account => "fixture-account";
+        public bool Connected { get; set; } = true;
+        readonly PresenceSnapshot snapshot = new([new(Peer, "fixture", "host", DateTimeOffset.UtcNow)], null);
+        public PresenceSnapshot? AuthenticatedPresence => Connected ? snapshot : null;
         public IReadOnlyList<PresenceEntry> Presence => [new(Peer, "fixture", "host", DateTimeOffset.UtcNow)];
         public string? Failure { get; init; }
         int reads;

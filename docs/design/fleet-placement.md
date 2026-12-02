@@ -26,7 +26,10 @@ generic evaluators and final host admission are unchanged.
 
 The host probes its account's present hosts and itself over authenticated host
 channels (`fleet.placement`), sharing only machine totals and eligibility, never
-prompts, paths or per-session data. Existing sampler readings, discovery holds,
+prompts, paths or per-session data.
+An authenticated presence snapshot must remain current through recheck; absent,
+disconnected or changed rosters refuse `target-offline`, even for local selection.
+Existing sampler readings, discovery holds,
 launch options and current policy supply the evidence; disabled load sharing
 means unknown load. The adapter rechecks the chosen exact ID before dispatch
 with a 15-second freshness window. Peer sample age uses its own clock plus the
