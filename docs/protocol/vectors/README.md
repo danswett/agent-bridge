@@ -7,6 +7,10 @@ a limit moved in one of them fails in the others. The specs ([v1-sessions.md](..
 and the other `v1-*.md` files) stay the contract. These files are its worked examples, and they
 are generated.
 
+`PendingMessage` and `SessionQueue` cover the opt-in host queue read. The PWA does
+not request or replay them yet; its Queue view remains deferred to
+https://github.com/danswett/agent-bridge/issues/4891.
+
 **#2468 coverage gap:** `sessions.json` still has the legacy reply vectors. The
 new request/result `mode`, reply `stage` and interim `queued` progress are covered
 by C# `ReplyModeTests`, not new shared vectors or PWA replay coverage. Adding their

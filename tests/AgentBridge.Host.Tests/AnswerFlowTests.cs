@@ -3709,7 +3709,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Contains("resume=resumed resumes=1", await AttemptLineAsync());
     }
 
-    [Fact]
+    [Fact(Skip = "Quarantined: Windows flake (delivered vs unconfirmed) failing run and retry on PRs 5058, 5004, 5002 and 5003; owner approved 2026-12-02 00:32 PT; owner SG Quality Lead Q15; expires 2026-12-09 00:32 PT; tracking https://github.com/danswett/agent-bridge/issues/4238; fix-forward https://github.com/danswett/agent-bridge/pull/5074")]
     public async Task A_reset_form_asked_again_exactly_is_answered_afresh_once_for_the_same_card()
     {
         Serve(Answerer(resume: true));
