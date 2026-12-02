@@ -208,6 +208,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly OutcomeMemory<LaunchResult> requests;
     readonly OutcomeMemory<TrustAnswerResult> trustAnswers;
     readonly SemaphoreSlim starting = new(1, 1);
+    readonly SemaphoreSlim processCreation = new(1, 1);
     readonly Lock pendingGate = new();
     PendingCopilotLaunch? creatingConsole;
     // Sessions whose launch here was never seen ready, with whether the agent it started still runs
@@ -1418,7 +1419,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         pending.Add(follow);
                         preparing = follow;
                     }
-                });
+                }, plan.Launcher.Kind == AgentKind.Copilot ? processCreation : null);
                 created = null;
             }
             catch (Exception e)
@@ -1719,13 +1720,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public IReadOnlyList<PendingCopilotLaunch> PendingCopilotLaunches()
     {
-        lock (pendingGate)
+        processCreation.Wait();
+        try
         {
-            return [.. creatingConsole is { } creating ? new[] { creating } : [], .. pending.Where(p => p.Launcher.Kind == AgentKind.Copilot && !p.Closed && p.RegisteredAt is null && starter.Running(p.Started))
-                .Select(p => new PendingCopilotLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt,
-                    p.At + ((RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
-                        ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor)))];
+            lock (pendingGate)
+            {
+                return [.. creatingConsole is { } creating ? new[] { creating } : [], .. pending.Where(p => p.Launcher.Kind == AgentKind.Copilot && !p.Closed && p.RegisteredAt is null && starter.Running(p.Started))
+                    .Select(p => new PendingCopilotLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt,
+                        p.At + ((RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
+                            ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor)))];
+            }
         }
+        finally { processCreation.Release(); }
     }
 
     // Whether a Codex session is new to a launch: not there when it started, and started after.

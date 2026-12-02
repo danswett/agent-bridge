@@ -52,11 +52,17 @@ public interface IAgentStarter
 
     Started Start(StartSpec spec);
 
-    Task<Started> StartAsync(StartSpec spec, Action<Started> register)
+    // Discovery waits only from client creation through register, never for asynchronous setup.
+    Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
-        var started = Start(spec);
-        register(started);
-        return Task.FromResult(started);
+        creation?.Wait();
+        try
+        {
+            var started = Start(spec);
+            register(started);
+            return Task.FromResult(started);
+        }
+        finally { creation?.Release(); }
     }
 
     // Whether the process started is still the one running under its id.
@@ -93,7 +99,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     public Started Start(StartSpec spec) => StartAsync(spec, _ => { }).GetAwaiter().GetResult();
 
-    public async Task<Started> StartAsync(StartSpec spec, Action<Started> register)
+    public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
         using var image = caps is null ? null : SessionConsoleImage.Prepare();
         using var pipe = SessionConsole.Server(out var name);
@@ -112,7 +118,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
             using var exited = new CancellationTokenSource();
             using var process = new ProcessWait(started.Process);
             var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
-            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token); }
+            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation); }
             catch { TerminateProcess(started.Process, 1); throw; }
             finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }
         }

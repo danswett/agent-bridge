@@ -40,7 +40,7 @@ providing this URL does not itself establish that an HA agent credential is avai
 
 Windows launches, restore and `fleet.resume` use `conhost.exe -ForceNoHandoff`, never shared Terminal.
 The bootstrap authenticates both pipe ends, preserves commands/cwd/environment/titles, and suspends the client until its startup record is published.
-Handshakes never lock discovery; console exit cancels them, with no fallback.
+Pipe connection waits never lock discovery; only client creation through startup-record publication delays a scan, without locking existing session state. Console exit cancels startup, with no fallback.
 Machine setting: `launch.hiddenConsole` (default false). CLI sign-in stays visible.
 
 The bootstrap holds an unnamed, non-inheritable kill-on-close job until its entire job
