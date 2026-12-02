@@ -1414,7 +1414,6 @@ jobs:
     #  - post-receipt-script: the receipts App's posting script, refusals and a dry run, offline;
     #  - red-minutes-script: the red-minutes figure's spell counting, offline (quality/red-minutes.ps1);
     #  - full-red-script: the native FULL lane's red alert (one issue per commit), on offline gh fixtures;
-    #  - stale-pwa-script: the stale-PWA alarm's decision on files, offline (quality/stale-pwa.ps1);
     #  - rerun-known-flakes: the automatic re-run of a known flake on main, refusals included, offline;
     #  - forms-soak-scripts: the forms soak rig's redaction checks and a syntax check of its stub
     #    server, offline (tools/lab/forms-soak);
@@ -1470,11 +1469,6 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'red-minutes-script')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-red-minutes.ps1
-      - name: The stale-PWA alarm fails when the served build is over 24 hours behind main and fails closed on anything unreadable
-        # Fixed files: no request, no token, nothing reaches GitHub or the site.
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'stale-pwa-script')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-stale-pwa.ps1
       - name: Known-flake re-runs refuse real failures
         # Against a stand-in for gh: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'rerun-known-flakes')) }}

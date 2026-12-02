@@ -30,7 +30,8 @@ to the existing quality-tool product tests, without a PowerShell process or work
 `agent-bridge-quality stale-pwa --config-path config.js --newest-path newest.json [--max-age-hours 24]`
 preserves the alarm's workflow annotations, step-summary lines and 0/1 fresh/stale-or-unreadable
 exit codes. It reads files only; the scheduled workflow still owns both read-only GETs.
-The legacy scripts, their CI test step and catalog row remain for a separate deletion slice.
+The `stale-pwa` catalog suite runs `StalePwaCommandTests` and `StalePwaWorkflowTests`
+in CI's existing product job; no separate PowerShell script or light-job test remains.
 
 ### Offline package release notes
 
