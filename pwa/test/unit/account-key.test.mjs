@@ -2,8 +2,9 @@ import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { frame, utf8, sha256 } from '../../js/roster/framing.js';
-import { verify, checkRosterSignature } from '../../js/roster/p256.js';
-import { deriveRecordKey, wrapEpochKey, unwrapEpochKey, AccountKeyError } from '../../js/account-key.js';
+import { der, fromRaw, readDer } from '../../js/roster/p256.js';
+import { canonical } from '../../js/order-record.js';
+import { deriveRecordKey, wrapEpochKey, unwrapEpochKey, verifyEpochManifest, AccountKeyError } from '../../js/account-key.js';
 
 const file = new URL('../../../docs/protocol/vectors/account-key.json', import.meta.url);
 const hex = (b) => Buffer.from(b).toString('hex');
@@ -29,15 +30,37 @@ async function gcm(op, key, nonce, aad, data) {
 }
 const v = JSON.parse(readFileSync(file, 'utf8')), c = v.context;
 
+// Independently verified roster snapshots are a trusted input, not supplied by the relay.
+function manifestRoster(m = v.manifest, overrides = {}) {
+  const body = JSON.parse(m.body), heads = body.heads.map((h) => new Uint8Array(Buffer.from(h, 'base64url')));
+  const device = { kind: 'pwa', sign: points[2], presence: 'key' };
+  return { account: c.account, generation: c.generation, heads,
+    state: { activeAdd: (by) => by === body.by ? 0 : null },
+    graph: { at: () => ({ hash: bytes('aa'.repeat(32)), body: { device } }) },
+    onProbation: () => false, held: new Set(), signerKeyCollides: () => false,
+    holds: (h) => [v.manifest, v.successor.manifest].some((m) => JSON.parse(m.body).heads.includes(b64(h))),
+    ...overrides };
+}
+const manifestOptions = (m = v.manifest) => ({ roster: manifestRoster(m), pinnedHash: bytes(c.manifestHash) });
+const checkManifest = (m = v.manifest, options = {}) => verifyEpochManifest(utf8(m.wrapper), { ...manifestOptions(m), ...options });
+const changedWrapper = (changes) => ({ ...v.manifest, wrapper: JSON.stringify({ ...JSON.parse(v.manifest.wrapper), ...changes }) });
+async function signedManifest(body) {
+  const text = canonical(body), sig = fromRaw(new Uint8Array(await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' }, await privateKey(3, 'ECDSA'), frame(utf8('agent-bridge account key manifest v1'), utf8(text)))));
+  return { body: text, wrapper: JSON.stringify({ body: b64(utf8(text)), sig: b64(sig) }) };
+}
+
 async function open(object, context = c) {
   return unwrapEpochKey(await privateKey(2), context, object,
     new Uint8Array(Buffer.from(JSON.parse(v.manifest.body).commitment, 'base64url')));
 }
 test('the committed manifest signature and deterministic derivation bytes replay', async () => {
   for (const m of [v.manifest, v.successor.manifest]) {
-    checkRosterSignature(bytes(m.sig), 'manifest');
+    const accepted = await checkManifest(m);
+    assert.deepEqual(accepted.bodyBytes, utf8(m.body));
+    assert.equal(hex(accepted.hash), m === v.manifest ? c.manifestHash : v.successor.manifestHash);
+    assert.equal(b64(accepted.commitment), JSON.parse(m.body).commitment);
     assert.equal(hex(frame(utf8('agent-bridge account key manifest v1'), utf8(m.body))), m.signed);
-    assert.ok(await verify(bytes(m.public), bytes(m.signed), bytes(m.sig)));
     assert.equal(hex(await sha256(frame(utf8('agent-bridge presence v1'), utf8('account-key'), utf8(m.body)))), m.presenceChallenge);
     assert.equal(JSON.parse(m.wrapper).body, b64(utf8(m.body)));
     assert.equal(JSON.parse(m.wrapper).sig, b64(bytes(m.sig)));
@@ -48,9 +71,122 @@ test('the committed manifest signature and deterministic derivation bytes replay
   assert.equal(next.previous, b64(bytes(c.manifestHash)));
   assert.equal(next.epoch, first.epoch); assert.equal(next.commitment, first.commitment);
   assert.equal(first.epoch, c.epoch); assert.equal(first.account, c.account); assert.equal(first.generation, c.generation);
-  const changed = bytes(v.manifest.signed); changed[changed.length - 2] ^= 1;
-  assert.equal(await verify(bytes(v.manifest.public), changed, bytes(v.manifest.sig)), false);
+  const changed = JSON.parse(v.manifest.body); changed.epoch = 'ff'.repeat(16);
+  await assert.rejects(() => checkManifest(changedWrapper({ body: b64(utf8(canonical(changed))) })), { code: 'signature' });
   assert.deepEqual(await open(bytes(v.wrap.sealed)), bytes(c.key));
+});
+test('manifest parsing refuses ambiguous JSON, noncanonical bodies, encodings and signatures in order', async () => {
+  const w = JSON.parse(v.manifest.wrapper), body = JSON.parse(v.manifest.body), rs = readDer(bytes(v.manifest.sig));
+  const high = der(rs.r, 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n - rs.s);
+  const cases = [
+    ['{', 'json'], [`{"body":"${w.body}","body":"${w.body}","sig":"${w.sig}"}`, 'duplicate-member'],
+    [JSON.stringify({ ...w, other: 1 }), 'unknown-member'], [JSON.stringify({ body: w.body }), 'missing-member'],
+    [JSON.stringify({ ...w, body: `${w.body}=` }), 'base64'],
+    [JSON.stringify({ ...w, sig: b64(concat(bytes(v.manifest.sig), bytes('00'))) }), 'der'],
+    [JSON.stringify({ ...w, sig: b64(high), body: b64(utf8('{')) }), 'high-s'],
+    [JSON.stringify({ ...w, body: b64(utf8('{"v":1,"v":1}')) }), 'duplicate-member'],
+    [JSON.stringify({ ...w, body: b64(utf8('{"v":1,"by":"\\ud800"}')) }), 'json'],
+    [JSON.stringify({ ...w, body: b64(Uint8Array.of(0xff)) }), 'json'],
+    [JSON.stringify({ ...w, body: b64(utf8(v.manifest.body + ' ')) }), 'canonical'],
+    [JSON.stringify({ ...w, body: b64(utf8(canonical({ ...body, v: 2 }))) }), 'version'],
+    [JSON.stringify({ ...w, body: b64(utf8(canonical({ ...body, account: '1\n' }))) }), 'account'],
+    [JSON.stringify({ ...w, body: b64(utf8(canonical({ ...body, heads: [...body.heads, ...body.heads] }))) }), 'order'],
+    [JSON.stringify({ ...w, body: b64(utf8(canonical({ ...body, commitment: 'AA' }))) }), 'length'],
+    [JSON.stringify({ ...w, uv: {} }), 'value'],
+    [JSON.stringify({ ...w, body: b64(utf8(' '.repeat(8192))) }), 'size'], [' '.repeat(65537), 'size'],
+  ];
+  for (const [wrapper, code] of cases) await assert.rejects(() => checkManifest({ ...v.manifest, wrapper }), { name: 'AccountKeyError', code });
+});
+test('manifest authority is the exact current ACTIVE person admission and frontier, with ordered refusals', async () => {
+  const base = manifestRoster(), node = base.graph.at(0);
+  for (const [changes, code] of [
+    [{ account: '999', generation: 'ff'.repeat(16) }, 'account'], [{ generation: 'ff'.repeat(16) }, 'generation'],
+    [{ heads: [] }, 'heads'], [{ state: { activeAdd: () => null } }, 'signer'],
+    [{ graph: { at: () => ({ ...node, body: { device: { ...node.body.device, kind: 'host' } } }) } }, 'signer'],
+    [{ onProbation: () => true, signerKeyCollides: () => true }, 'probation'],
+    [{ held: new Set([JSON.parse(v.manifest.body).by]) }, 'probation'],
+    [{ graph: { at: () => ({ ...node, body: { device: { ...node.body.device, sign: points[1] } } }) } }, 'signature'],
+    [{ graph: { at: () => ({ ...node, body: { device: { ...node.body.device, presence: 'none' } } }) }, signerKeyCollides: () => true }, 'presence'],
+    [{ signerKeyCollides: () => true }, 'host-key'],
+  ]) await assert.rejects(() => checkManifest(v.manifest, { roster: { ...base, ...changes } }), { code });
+  for (const pinnedHash of [null, new Uint8Array(31), 'relay hash']) {
+    await assert.rejects(() => checkManifest(v.manifest, { pinnedHash }), { code: 'pin' });
+  }
+});
+test('manifest presence binds the account-key role and exact bytes, never command or entry assertions', async () => {
+  const credential = { rpId: 'example.com', key: points[2], backupEligible: false };
+  const r = manifestRoster(), node = r.graph.at(0);
+  r.graph.at = () => ({ ...node, body: { device: { ...node.body.device, presence: 'webauthn', webauthn: credential } } });
+  for (const role of ['account-key', 'command', 'by']) {
+    const challenge = await sha256(frame(utf8('agent-bridge presence v1'), utf8(role), utf8(v.manifest.body)));
+    if (role === 'account-key') assert.equal(hex(challenge), v.manifest.presenceChallenge);
+    const data = concat(await sha256(utf8(credential.rpId)), Uint8Array.of(5, 0, 0, 0, 0));
+    const client = utf8(JSON.stringify({ type: 'webauthn.get', challenge: b64(challenge), origin: 'https://example.com' }));
+    const sig = fromRaw(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' },
+      await privateKey(3, 'ECDSA'), concat(data, await sha256(client)))));
+    const m = changedWrapper({ uv: { by: { authenticatorData: b64(data), clientDataJSON: b64(client), signature: b64(sig) } } });
+    if (role === 'account-key') {
+      await checkManifest(m, { roster: r });
+      await assert.rejects(() => checkManifest(m), { code: 'presence' });
+    } else await assert.rejects(() => checkManifest(m, { roster: r }), { code: 'presence' });
+  }
+  await assert.rejects(() => checkManifest(v.manifest, { roster: r }), { code: 'presence' });
+});
+test('manifest history reaches the protected full-hash pin through authenticated retained predecessors', async () => {
+  const body = JSON.parse(v.successor.manifest.body);
+  const latest = await signedManifest({ ...body, previous: b64(bytes(v.successor.manifestHash)) });
+  const options = { ...manifestOptions(v.successor.manifest), historicalRosters: [manifestRoster()] };
+  const locators = [];
+  options.readHistory = async (id) => { locators.push(id); return utf8(v.successor.manifest.wrapper); };
+  await checkManifest(latest, options);
+  assert.deepEqual(locators, [v.successor.manifestHash.slice(0, 32)]);
+  assert.equal(hex(options.pinnedHash), c.manifestHash, 'verification never overwrites the pin');
+  for (const predecessor of [null, utf8(v.manifest.wrapper)]) {
+    await assert.rejects(() => checkManifest(latest, { ...options, readHistory: async () => predecessor }), { code: 'history' });
+  }
+  await assert.rejects(() => checkManifest(v.manifest, { pinnedHash: bytes(v.successor.manifestHash) }), { code: 'history' });
+  await assert.rejects(() => checkManifest(v.manifest, { pinnedHash: bytes('00'.repeat(32)) }), { code: 'history' });
+  const bad = JSON.parse(v.successor.manifest.wrapper); bad.sig = b64(der(1n, 1n));
+  await assert.rejects(() => checkManifest(latest, { ...options, readHistory: async () => utf8(JSON.stringify(bad)) }), { code: 'signature' });
+  const differentFrontier = await signedManifest({ ...JSON.parse(v.manifest.body), epoch: 'ff'.repeat(16), previous: b64(bytes(c.manifestHash)) });
+  const head = await signedManifest({ ...body, previous: b64(await sha256(utf8(differentFrontier.body))) });
+  await assert.rejects(() => checkManifest(head, { ...options, historicalRosters: [], readHistory: async () => utf8(differentFrontier.wrapper) }), { code: 'history' });
+  await checkManifest(head, { ...options, readHistory: async () => utf8(differentFrontier.wrapper) });
+});
+test('historical presence and admission cannot be replayed or replaced by an unverified frontier', async () => {
+  const body = JSON.parse(v.manifest.body), past = await signedManifest({ ...body, previous: b64(bytes(c.manifestHash)) });
+  const latest = await signedManifest({ ...JSON.parse(v.successor.manifest.body), previous: b64(await sha256(utf8(past.body))) });
+  const options = { ...manifestOptions(v.successor.manifest), readHistory: async () => utf8(past.wrapper) };
+  const snapshot = manifestRoster(), node = snapshot.graph.at(0);
+  for (const [changes, code] of [
+    [{ state: { activeAdd: () => null } }, 'signer'],
+    [{ held: new Set([body.by]) }, 'probation'],
+    [{ graph: { at: () => ({ ...node, body: { device: { ...node.body.device, presence: 'webauthn' } } }) } }, 'presence'],
+    [{ signerKeyCollides: () => true }, 'host-key'],
+  ]) await assert.rejects(() => checkManifest(latest, { ...options, historicalRosters: [{ ...snapshot, ...changes }] }), { code });
+  await assert.rejects(() => checkManifest(latest, { ...options, roster: manifestRoster(v.successor.manifest, { holds: () => false }),
+    historicalRosters: [snapshot] }), { code: 'history' });
+  for (const [change, code] of [
+    [(r) => { r.heads = []; }, 'heads'],
+    [(r) => { r.state = { activeAdd: () => null }; }, 'signer'],
+    [(r) => { r.graph = { at: () => ({ ...node, hash: bytes('bb'.repeat(32)) }) }; }, 'signer'],
+  ]) {
+    const roster = manifestRoster(v.successor.manifest);
+    await assert.rejects(() => checkManifest(latest, { ...options, roster, historicalRosters: [snapshot],
+      readHistory: async () => { change(roster); return utf8(past.wrapper); } }), { code });
+  }
+});
+test('a cycle refuses even if a hostile history source can repeat a hash', async (t) => {
+  const link = bytes('11'.repeat(32));
+  const past = await signedManifest({ ...JSON.parse(v.manifest.body), previous: b64(link) });
+  const latest = await signedManifest({ ...JSON.parse(v.successor.manifest.body), previous: b64(link) });
+  mock.method(crypto.subtle, 'digest', async (_, input) =>
+    bytes(hex(input) === hex(utf8(past.body)) ? '11'.repeat(32) : '22'.repeat(32)).buffer);
+  t.after(() => mock.restoreAll());
+  let reads = 0;
+  await assert.rejects(() => checkManifest(latest, { ...manifestOptions(v.successor.manifest),
+    historicalRosters: [manifestRoster()], readHistory: async () => { reads++; return utf8(past.wrapper); } }), { code: 'history' });
+  assert.equal(reads, 2);
 });
 test('a verified successor retaining the key needs a wrap refreshed against its new hash', async () => {
   const next = { ...c, manifestHash: v.successor.manifestHash };
