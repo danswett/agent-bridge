@@ -249,8 +249,10 @@ for role-ID code. Display/lifecycle hints confer no new stop/launch authority.
 ## 6. Implementation slices, dependency order
 
 Each linked issue owns one bounded deliverable, not permission to start overlapping
-work. Existing consumer issues retain their implementation owners. Before coding,
-split any cut exceeding 400 WHOLE; this docs-only design is capped at 800 WHOLE.
+work. Existing consumer issues retain their implementation owners. Size and split
+decisions, including this docs-only design, follow the
+[current owner policy](../contributor-workflow.md#current-owner-policy) and the
+[Fleet pipeline rules](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md#rules-in-force).
 
 | Order | Slice | Prerequisites / acceptance |
 |---|---|---|
