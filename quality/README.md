@@ -21,6 +21,18 @@ to 3. One shard prints an empty line; invalid numbers or an empty multi-shard fi
 `HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
 to the existing quality-tool product tests, without a PowerShell process or workflow change.
 
+### Offline package release notes
+
+`agent-bridge-quality release-notes render --snapshot input.json --commit COMMIT --out notes.md [--most N]`
+renders the package Markdown locally (default: 15 bullets). The JSON object requires
+`latestTag` (string or null) and `compareSubjects` (string array in GitHub's oldest-first
+order, or null); `commitSubject` is an optional string or null. Use null explicitly for
+unavailable sources. Empty/unavailable compares fall back to the commit subject, then
+`Built from COMMIT.`, with a visible `degraded` diagnostic. Invalid input/I/O exits 2.
+Only the supplied output is written, in UTF-8 without BOM, with LF between bullets and a
+platform trailing newline. This additive command does not read GitHub or change
+`build/release-notes.ps1`, packaging callers, publishing or retirement status.
+
 | Read | For |
 |---|---|
 | [catalog.yml](catalog.yml) | Every suite: kind, ring, platforms, runner, triggers, command, baseline, status |
@@ -1016,6 +1028,10 @@ An empty ring/shard intersection is accepted only with complete zero-result TRX;
 whole process tree. The existing offline retry checks also run `quality/test-product-shards.ps1` and the completeness fixtures.
 `ci.yml` runs four hosted shards per selected Ubuntu/Windows x64 OS; the exact legacy `product (windows-11-arm)` remains unsharded and keeps only its existing
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
+PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner
+contention alongside main and app jobs. This is a per-run cap, not reserved capacity or a repository-wide limit:
+all selected shards still run, potentially in two waves. Main and critical-release dispatches retain all nine
+possible product legs in parallel (four per x64 OS plus Arm64); their cancellation and publish rules are unchanged.
 `product-complete`, required by both `quality-gate` and `main_green`, matches typed result records to every planned OS/shard and the current run/SHA.
 Missing, duplicate, cancelled or failed blocking legs fail closed. Successful records from earlier attempts of the same run/SHA support failed-only reruns.
 Each leg records its status after build-server cleanup and preserves cleanup failures; only artifact uploads may follow that final script.
@@ -1338,6 +1354,16 @@ each reader posts its own receipt comment (naming its model family) and sets its
 `independent-review` or `independent-review-2` status on the exact head, through the approved
 per-command route. Quality spot-checks them and alone gates, arms and merges.
 To roll back, revoke the App's key or suspend it in GitHub settings; nothing else depends on it.
+
+The additive native publisher is `dotnet run --project tools/AgentBridge.Quality --
+post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
+--receipt independent-review=<model>,independent-review-2=<model> --key-path <pinned-file>`.
+`AGENT_BRIDGE_RECEIPTS_KEY_PATH` can supply the pin; `--dry-run` signs offline without
+network access. It records approved evidence, not review or merge authorization.
+Effects are never retried automatically; a transport failure is unconfirmed.
+Failed token revocation fails the command even when posting succeeded.
+The existing PowerShell publisher and CI script tests remain until the separate
+caller-migration/deletion cut; native fake-HTTP tests live in `AgentBridge.Quality.Tests`.
 
 ### The silent-revert guard (#4465)
 

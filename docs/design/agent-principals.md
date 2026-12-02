@@ -88,8 +88,9 @@ the third-party connector API that Home Assistant is the first client of.
   explicitly `ask` (§5.2, §5.3). The owner's opt-ins (§5.7) add a per-message approval, a
   same-account setting the owner enables knowingly, a time-limited coordination group the owner
   approves with presence, and read-only cross-account access.
-* **G4. Owner control per machine.** Each machine's policy is set at that machine (the app's
-  Settings, or `agent-bridge-host config`, refused inside agent sessions, local-pipe.md:85-141).
+* **G4. Owner control per machine.** Each machine's policy is set at that machine, today by editing its
+  `config.json` (`agent-bridge-host config set` accepts no `agents.*` key; a control in the app's
+  Settings is proposed, not built).
 * **G5. Bounded automation.** Hop limits, conversation budgets and rate limits stop agent loops
   (A → B → A → …) and fan-out (an agent launching agents launching agents).
 * **G6. Federation-ready.** The envelope, policy and display carry an account from day one, so

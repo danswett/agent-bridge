@@ -23,11 +23,33 @@ Slice L0: numbers are fixed before request 1, not chosen in the receipt. SRE R6 
 ## Roles: every step names who presses
 
 - **Deploys are SRE-approved** (owner decision, about 08:27 PT): the owner is never asked to approve a deploy. But the host app update installs
-  through the app, and any person-only restart remains a person step, never a manufactured canary event.
+  through the app. **SRE installs host builds and restarts hosts end to end** under the Nov 30 instruction below;
+  any person-only step stays with a person. A restart is never a manufactured canary event.
 - **OWNER** issues/confirms the launch grant (S1) and performs any required person-only restart.
   The only thing the owner types is **the grant digest at S1** (below); every other press is in the host's own person surface (the app) when SRE asks.
 - **Quality** attests the receipt against the bars; **the lead** approves the flip from the attested receipt.
 - A builder who wrote the code never witnesses the run.
+
+### What is SRE's and what stays a person's
+
+**The owner's Nov 30 message to SRE**, quoted in the [owner-decision record](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-30)
+(day only; no verified time): "You may install host builds and restart hosts end to end, and only trust,
+permission, credential and hand-cycle steps stay with a person".
+
+- **SRE's active canary steps:** S0's plan and baseline, S2's real launches, keeping evidence with the launching
+  coordinator at S3, and continuous monitoring/automatic rollback at S5. S4 remains Quality's attestation followed
+  by normal cutover authority. The install/restart assignment adds no induced event or canary prerequisite.
+- **Person-only:** S1's grant review, exact digest and issue; trust, folder-trust, bypass or permission questions;
+  credentials, keys and ACLs; elevation/UAC or administrator credentials; and any hand-cycle step, including F7.
+  A deploy is SRE's, not permission to answer any of those questions.
+- **No wider approval:** the install/restart instruction grants no enforcement-flag, kill-switch, repository-setting
+  or variable change. The Chief's and owner's go to launch below remains required. No drain, dry run, elevated
+  relay-drop session or induced restart/reconnect is part of this canary; the retired reference below stays retired.
+
+**A restart step may still be unable to run.** The host refuses a restart requested from inside an agent session,
+in the app and on its command line ([local-pipe.md](../protocol/local-pipe.md#who-may-manage-the-host), guard 67).
+This runbook names no install/restart command an agent can use to bypass that guard. A refused action waits;
+SRE's assignment neither bypasses the guard nor transfers a person-only press to an agent.
 
 ## Retired relay-drop reference (fake/test-suite only, NOT CANARY)
 
