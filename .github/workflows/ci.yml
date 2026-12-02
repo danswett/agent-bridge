@@ -344,8 +344,9 @@ jobs:
           - { os: windows-11-arm, shard: 2 }
           - { os: windows-11-arm, shard: 3 }
           - { os: windows-11-arm, shard: 4 }
-    # Main uses ab-ci; same-repo PRs split Windows evenly across hosted (1-2) and ab-ci (3-4).
-    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || matrix.shard == '3' || matrix.shard == '4') && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","windows","x64","ab-ci"]') || matrix.os }}
+    # Main gets ab-ci to itself: PR shards 3-4 queued main's shards behind them (median 13, max 52 minutes against
+    # hosted's 5 and 13, Dec 2), so a same-repo PR takes ab-ci for shards 3-4 only while AB_CI_PR_SHARDS is 'true'.
+    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","windows","x64","ab-ci"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     timeout-minutes: 30
