@@ -1370,6 +1370,11 @@ restart also costs the sender time:
 | `launchesPerMachinePerHour` | 10 | target machine, from all agents |
 | reads | 60/min per origin session | `session.read` with a wait counts once per wait |
 
+Launch defaults remain 3/origin/hour and 10/machine/hour; a person can configure
+each up to 60, and the shared live cap from 6 up to 60. Attempts default to 20 and
+can be set up to 120. Invalid agent-launch limits fail closed; existing grants
+remain narrowed by their own caps. See [host tuning](../host-launch.md#tuning-the-limits-2768).
+
 Refusals are `rate-limited` with `retryAfter` seconds. The MCP server surfaces that to the agent
 rather than retrying silently.
 

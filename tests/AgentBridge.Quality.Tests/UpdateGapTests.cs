@@ -2,6 +2,24 @@ using AgentBridge.Quality;
 public sealed class UpdateGapTests
 {
     [Fact]
+    public void Dispatch_accepts_command_local_options_before_validating_the_runtime()
+    {
+        using var output = new StringWriter();
+        var error = Assert.Throws<ArgumentException>(() => Program.Run(["measure-update-gap",
+            "--publish", "publish with spaces", "--work", "work with spaces", "--runtime", "invalid",
+            "--runs", "2", "--real-hooks", "--vpk", "vpk with spaces"], output));
+        Assert.Equal("runtime must be win-x64 or win-arm64.", error.Message);
+    }
+    [Theory]
+    [InlineData("--publish", "--publish needs a value.")]
+    [InlineData("--unknown", "Unexpected argument '--unknown'.")]
+    public void Dispatch_rejects_missing_values_and_unknown_options(string option, string expected)
+    {
+        using var output = new StringWriter();
+        Assert.Equal(expected, Assert.Throws<ArgumentException>(() =>
+            Program.Run(["measure-update-gap", option], output)).Message);
+    }
+    [Fact]
     public void Missing_windows_fail_even_when_the_update_installed_successfully()
     {
         var rows = new[] { new UpdateGap.Sample(1, "1.0.1", null, null, 0) };

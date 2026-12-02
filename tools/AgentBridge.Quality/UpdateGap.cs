@@ -7,6 +7,30 @@ using System.Text.RegularExpressions;
 namespace AgentBridge.Quality;
 internal static class UpdateGap
 {
+    const string Usage = "  measure-update-gap --publish DIR --work DIR [--runtime win-x64|win-arm64] [--runs 5] [--real-hooks] [--vpk PATH]";
+
+    [QualityCommand("measure-update-gap", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Count; i++)
+        {
+            var name = args[i];
+            if (name == "--real-hooks")
+                options["real-hooks"] = "";
+            else if (name is "--publish" or "--work" or "--runtime" or "--runs" or "--vpk")
+            {
+                if (i + 1 >= args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    throw new ArgumentException($"{name} needs a value.");
+                options[name[2..]] = args[++i];
+            }
+            else
+                throw new ArgumentException($"Unexpected argument '{name}'.");
+        }
+        try { return Run(options, output); }
+        catch (Win32Exception error) { throw new InvalidOperationException(error.Message, error); }
+    }
+
     internal sealed record Sample(int Run, string Installed, double? StartS, double? WindowS, int UpdateExit);
     internal static double? Median(IEnumerable<double?> values)
     {

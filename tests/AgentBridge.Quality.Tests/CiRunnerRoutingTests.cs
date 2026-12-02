@@ -1,4 +1,5 @@
 using Xunit;
+using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
@@ -9,6 +10,48 @@ namespace AgentBridge.Quality.Tests;
 public sealed class CiRunnerRoutingTests
 {
     const string Guard = "vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)";
+
+    [Theory]
+    [InlineData("push", 1, "true", false, "windows-latest", "ab-ci")]
+    [InlineData("push", 4, "true", false, "windows-latest", "ab-ci")]
+    [InlineData("pull_request", 1, "true", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 2, "true", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 3, "true", false, "windows-latest", "ab-ci")]
+    [InlineData("pull_request", 4, "true", false, "windows-latest", "ab-ci")]
+    [InlineData("pull_request", 4, "true", true, "windows-latest", "windows-latest")]
+    [InlineData("push", 4, "false", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 4, "false", false, "windows-latest", "windows-latest")]
+    [InlineData("push", 4, "true", false, "ubuntu-latest", "ubuntu-latest")]
+    [InlineData("push", 1, "true", false, "windows-11-arm", "windows-11-arm")]
+    public void Windows_product_uses_both_pools_without_admitting_forks_or_ignoring_the_off_switch(
+        string eventName, int shard, string enabled, bool fork, string os, string expected)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        var route = ((YamlMappingNode)jobs["product"])["runs-on"].ToString()[3..^2]
+            .Replace("fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]')", "'ab-ci'", StringComparison.Ordinal);
+        Assert.DoesNotContain("fromJSON", route, StringComparison.Ordinal);
+        Assert.Equal(expected, MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
+        {
+            ["github.event_name"] = eventName, ["matrix.shard"] = shard.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ["matrix.os"] = os, ["vars.AB_CI_SELF_HOSTED"] = enabled, ["github.repository"] = "owner/repo",
+            ["github.event.pull_request.head.repo.full_name"] = fork ? "fork/repo" : "owner/repo",
+        }));
+    }
+
+    [Fact]
+    public void Routing_lint_rejects_sending_every_PR_shard_back_to_the_self_hosted_pool()
+    {
+        var yaml = RepositoryWorkflow();
+        const string split = " && (github.event_name == 'push' || matrix.shard == '3' || matrix.shard == '4')";
+        Assert.Contains(split, yaml, StringComparison.Ordinal);
+        Assert.Contains(RunnerRouting.Violations(yaml.Replace(split, "", StringComparison.Ordinal), "ci.yml"),
+            p => p.Contains("hybrid", StringComparison.Ordinal));
+    }
+
+    static string RepositoryWorkflow() => File.ReadAllText(Path.Combine(
+        ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
 
     static string Workflow(string runsOn, string triggers = "on: [push, pull_request]", string extra = "") => $$"""
         name: ci
