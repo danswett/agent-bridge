@@ -52,6 +52,22 @@ public sealed class LaneCompositionTests : IDisposable
     }
 
     [Fact]
+    public void Queue_reads_never_build_a_lane_and_hide_it_when_disabled()
+    {
+        var opens = 0;
+        open = () => { opens++; return Memory(); };
+        using var lane = Create();
+        Assert.False(lane.ReadQueue("t").Available);
+        Assert.Equal(0, opens);
+        lane.Offer(Guid.NewGuid(), "t", new("user"), "body", () => true);
+        Assert.Equal(1, opens);
+        Assert.Single(lane.ReadQueue("t").Messages);
+        flag = false;
+        Assert.False(lane.ReadQueue("t").Available);
+        Assert.Equal(1, opens);
+    }
+
+    [Fact]
     public void The_real_journal_opens_once_with_its_private_key_and_observers_never_build_it()
     {
         if (!OperatingSystem.IsWindows()) { return; }
