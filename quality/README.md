@@ -1613,7 +1613,7 @@ the existing Fleet dispatcher/feedback caller. Part of [the native form cut](htt
   what is left of the app, puts the setting back and refuses to run if it cannot
   (`build/test-app-self-test-desktop.ps1`, fake boundaries).
   Offline test: `dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~Arm64WaiverTests`
-  (catalog suite `quality-tool`, in `ci.yml product`). The gate builds the native Quality tool with a restore cache;
+  (catalog suite `quality-tool`, in `ci.yml product`). Only when a needed job fails, the gate restores from the package feeds and builds the native Quality tool without caching;
   [the signed-tool delivery follow-up](https://github.com/danswett/agent-bridge/issues/4983) replaces that build later.
 - **The weekly report** (`weekly-report`, [weekly-report.yml](../.github/workflows/weekly-report.yml))
   is how the flake record gets read, so flakes are fixed rather than re-run. Every Monday at 08:00
