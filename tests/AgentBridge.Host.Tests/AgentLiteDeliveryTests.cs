@@ -549,6 +549,38 @@ public sealed class AgentLiteDeliveryTests
         Assert.DoesNotContain(f.Log, line => line.Contains("cause=Journal"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stop_during_the_first_journal_or_queue_open_that_throws_refuses_as_laneStopped(bool queueFails)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var opens = 0; var writes = 0;
+        Action stop = () => throw new InvalidOperationException("pump not initialized");
+        using var lane = new LaneComposition(
+            () => new AgentMessagingSettings { LaneDelivery = true }, () => true, new DeliveryGate(f.Clock), f,
+            new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add, f.Clock,
+            open: () =>
+            {
+                opens++;
+                if (!queueFails) { stop(); throw new InvalidDataException("no journal"); }
+                return new DeliveryJournal(new byte[32], _ => writes++, f.Log.Add);
+            },
+            recovery: _ => (() => true, () => false),
+            openQueue: () => { stop(); throw new InvalidDataException("no queue"); });
+        await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add, startHeld: true);
+        stop = pump.BeginStop;
+        var refused = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
+        Assert.False(refused.Typed);
+        Assert.Equal(LiteCodes.LaneStopped, refused.Code);
+        Assert.Equal(1, opens);
+        Assert.Equal(0, writes);
+        Assert.False(lane.HasPending(Target));
+        Assert.Empty(f.Typed);
+        Assert.Contains(f.Log, line => line.Contains("cause=Lane"));
+        Assert.DoesNotContain(f.Log, line => line.Contains("cause=Journal"));
+    }
+
     [Fact]
     public async Task A_built_stopped_lane_with_a_pending_question_refuses_new_requests_but_preserves_authenticated_history()
     {
