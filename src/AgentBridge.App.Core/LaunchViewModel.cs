@@ -240,7 +240,7 @@ public sealed partial class LaunchViewModel : Observable
     // The "May start agents" tick (#2777): the launched session gets the agent launch scope. Shown only while the host says its agent launch switch is
     // on, for a new session; off again after a launch, so a second launch never widens a session unasked.
     public bool MayStartAgents { get => mayStartAgents; set => Set(ref mayStartAgents, value); }
-    public bool ShowMayStartAgents => options?.AgentLaunch == true && Resumed is null && Brought is null;
+    public bool ShowMayStartAgents => options?.AgentLaunch == true && Resumed is null && Brought is null && AgentOf(agent?.Value) is { Kind: not AgentKind.Codex };
     public string CountText
     {
         get
@@ -771,10 +771,10 @@ public sealed partial class LaunchViewModel : Observable
         // that went with it. A later busy launch naming it does not replace it.
         if (outcome == "unconfirmed" && Result(d)?.Trust is { } asking && d.Payload is LaunchRequest went) { askedBy[m.Key] = (asking, went.Prompt, d.Request); }
         FollowLate(m, d);
+        if (outcome is "started" or "unconfirmed" && d.Payload is LaunchRequest { AgentScope: not null }) { MayStartAgents = false; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.
-            if (d.Payload is LaunchRequest { AgentScope: not null }) { MayStartAgents = false; }
             if (d.Payload is LaunchRequest sent && (string.IsNullOrWhiteSpace(prompt) ? null : prompt) == sent.Prompt) { Prompt = ""; CoordinatorRole = ""; }
             Open(m, d);
         }

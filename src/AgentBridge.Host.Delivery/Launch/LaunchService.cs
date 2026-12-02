@@ -1405,6 +1405,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;
+            if (plan.AgentScope is not null && options.AgentLaunchOn?.Invoke() != true)
+            { provenance.Abandon(key); return Refused("agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope"); }
             if (credentials is not null && sessionId.Length > 0)
             {
                 try { environment[Launchers.TokenVariable] = fleet ? credentials.PrepareFleet(sessionId, launchId) : plan.AgentScope is { } wider ? credentials.PrepareScoped(sessionId, launchId, wider) : credentials.Prepare(sessionId, launchId, depth); credentialIssued = environment[Launchers.TokenVariable] is not null; }

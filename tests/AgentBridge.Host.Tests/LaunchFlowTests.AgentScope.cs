@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Restore;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -40,6 +41,41 @@ public sealed partial class LaunchFlowTests
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Contains("agents.launch.enabled", result.Reason);
         Assert.Empty(starter.Specs);
+    }
+
+    sealed class ScopeCheckAccount(Action check) : ILaunchAccount
+    {
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken)
+        { check(); return Task.FromResult(LaunchAccount.Allowed("fake-scope-account")); }
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task Turning_off_agent_launch_during_preparation_refuses_only_a_scoped_launch(bool worktree, bool scoped)
+    {
+        var enabled = true;
+        if (worktree)
+        {
+            Git(f.Root, "init", "-q", "-b", "main", app);
+            File.WriteAllText(Path.Combine(app, "README.md"), "hi\n");
+            Git(app, "add", "README.md");
+            Git(app, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one");
+        }
+        var profile = Directory.CreateDirectory(Path.Combine(f.Root, "scope-changed")).FullName;
+        var launcher = Launcher(Config(c => c with { Workspaces = [new("App", app, worktree)] }),
+            credentials: new AgentCredentials(profile, "machine"), agentLaunchCheck: () => enabled,
+            account: new ScopeCheckAccount(() => { if (!worktree) { enabled = false; } }),
+            now: () => { enabled = false; return DateTime.Now; });
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot",
+            Workspace = "App", Prompt = "go", AgentScope = scoped ? AgentProtocol.ScopeReadReplyLaunch : null }, "app");
+        Assert.False(enabled);
+        Assert.Equal(scoped ? LaunchOutcome.Refused : LaunchOutcome.Started, result.Outcome);
+        if (!scoped) { Assert.Equal("read", SavedScope(profile)); return; }
+        Assert.Contains("agents.launch.enabled", result.Reason);
+        Assert.Empty(starter.Specs);
+        Assert.False(File.Exists(Path.Combine(profile, AgentCredentials.FileName)));
     }
 
     [Theory]

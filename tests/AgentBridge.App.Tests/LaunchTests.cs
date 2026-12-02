@@ -122,6 +122,38 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(Sent().Last().TryGetProperty("agentScope", out _));   // hidden means not sent, even if it was ticked before
     }
 
+    [Fact]
+    public async Task Codex_never_offers_or_sends_the_agent_launch_scope_even_if_previously_ticked()
+    {
+        options = options with { AgentLaunch = true };
+        ui.Post(launch.Opened);
+        await Wait.UntilAsync(() => launch.ShowMayStartAgents, "the Copilot tick");
+        ui.Post(() => { launch.MayStartAgents = true; launch.Agent = Pick(launch.Agents, "codex"); });
+        Assert.False(launch.ShowMayStartAgents);
+        Assert.Null(launch.Settings().AgentScope);
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "Codex started");
+        Assert.False(Assert.Single(Sent()).TryGetProperty("agentScope", out _));
+    }
+
+    [Fact]
+    public async Task An_unconfirmed_scoped_launch_clears_the_tick_without_changing_its_saved_payload_or_next_prompt()
+    {
+        options = options with { AgentLaunch = true };
+        ui.Post(launch.Opened);
+        await Wait.UntilAsync(() => launch.ShowMayStartAgents, "the tick");
+        outcome = _ => new LaunchResult(LaunchOutcome.Unconfirmed) { Session = "new-1" };
+        ui.Post(() => { launch.MayStartAgents = true; launch.Prompt = "first"; launch.Launch(); launch.Prompt = "next"; });
+        await Wait.UntilAsync(() => launch.State == "unconfirmed", "unconfirmed");
+        Assert.False(launch.MayStartAgents);
+        Assert.Equal("next", launch.Prompt);
+        var saved = Assert.IsType<LaunchRequest>(main.AllMachines.Single().Deliveries.Get("launch")!.Payload);
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, saved.AgentScope);
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => Sent().Length == 2, "next launch");
+        Assert.False(Sent()[1].TryGetProperty("agentScope", out _));
+    }
+
     // #4318: the Role box. A coordinator role a person types goes with a NEW session only; blank is not sent.
     [Fact]
     public async Task A_typed_coordinator_role_is_sent_with_a_new_session_and_blank_is_not()
