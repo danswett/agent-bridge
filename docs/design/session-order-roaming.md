@@ -71,8 +71,10 @@ Hosts never hold the account key. The #1190 send-time rule reads the host's loca
 
 ## 4. Records and limits
 
-Two sealed records in the roster storage container, ciphertext only to the relay: the order
-record (written rarely) and the marker record (batched). Limits: 64 KiB per sealed object, 1 MiB
+The relay holds one sealed, revisioned account record per order (positions, pins, group names
+and membership); markers are separate and batched. Clients keep an offline cache and pending-edit
+queue, use version compare-and-swap writes, and on conflict re-read and rebase with §5's existing
+merge function, not per-device relay full copies. Collapse stays per device. Limits: 64 KiB per sealed object, 1 MiB
 and 30 writes a minute per account, coalesced. Each synced order (§9) is its own sealed object,
 so Your order never shares its 64 KiB with another order; 8 orders of at most 64 KiB each stay
 inside the 1 MiB account limit.
@@ -194,6 +196,16 @@ signed roster is enforced; its date is unset.
 Owner defaults, unless told otherwise: shared-member trust is accepted for preferences; no
 recovery in the first release; sync is off until switched on. The account-purge procedure is not
 decided (same unknown as #744).
+Owner-approved Dec 2, 2026, 09:21 PT: the relay account record is the arrangement authority;
+clients cache and rebase pending edits on CAS conflicts (§4), not merge-everywhere replicas.
+Key creation/wrapping/removal follows [account-key.md](../protocol/account-key.md); sync remains
+dark until its authenticated epoch-cutover prerequisites and roster enforcement are met.
+
+### D1. Session-set authority
+
+The Dec 2 account-registry direction, current coverage gaps, client cutover and ordered
+follow-up slices are in [Session set from the relay account registry](session-set.md).
+That design does not enable sync or approve CHANGE C1-C6 below.
 
 ## 11. Stable presentation identity (CHANGE C1)
 
