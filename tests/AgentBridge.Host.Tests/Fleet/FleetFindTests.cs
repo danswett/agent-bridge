@@ -11,7 +11,7 @@ using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-public sealed class FleetFindTests : IDisposable
+public sealed partial class FleetFindTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "abfind-" + Guid.NewGuid().ToString("N")[..8]);
     static readonly DateTimeOffset Started = new(2026, 11, 7, 12, 0, 0, TimeSpan.Zero);
@@ -20,9 +20,11 @@ public sealed class FleetFindTests : IDisposable
     const string Uuid = "12345678-90ab-cdef-1111-111111111111";
     readonly AgentCredentials store;
     readonly List<string> audited = [];
+    readonly Xunit.Abstractions.ITestOutputHelper output;
 
-    public FleetFindTests()
+    public FleetFindTests(Xunit.Abstractions.ITestOutputHelper output)
     {
+        this.output = output;
         Directory.CreateDirectory(root);
         store = new AgentCredentials(root, "machine1");
     }
@@ -941,15 +943,17 @@ public sealed class FleetFindTests : IDisposable
     }
 
     [Fact]
-    public async Task A_truncated_live_machine_makes_the_answer_incomplete_even_with_a_verified_match()
+    public async Task A_truncated_live_machine_does_not_block_a_known_verified_id_elsewhere()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var device = new string('a', 32);
         var op = Op(M(device, true, "SG Quality", verified: true), M("b", true, null, truncated: true));
         var r = await Find(op, new { sessionId = Node });
-        Assert.Equal("incomplete", r.GetProperty("result").GetString());
-        Assert.Equal("b", r.GetProperty("machines")[0].GetString());
+        Assert.Equal("found", r.GetProperty("result").GetString());
+        Assert.Equal(device, r.GetProperty("session").GetProperty("machine").GetString());
         Assert.Equal("found", (await Find(op, new { sessionId = Node, machine = device })).GetProperty("result").GetString());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op,
+            new { sessionId = "agent_bridge_fedcba0987654321", machine = device }));
     }
 
     [Fact]
