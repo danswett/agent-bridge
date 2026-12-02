@@ -85,7 +85,7 @@ remain distinguishable; a host signature proves origin, not truth of a claim.
 | Display role | New `displayRole`: `lead`, `builder`, `reviewer`, `helper`; person-set or bounded launcher claim in the launch record. | Counts and cost grouping, not a routing identity. Do not overload existing `sessionRole` (`one-shot`/`lead`) or infer a role from a name, prompt, folder or model. |
 | Role class and seat | `roleClass` (stable class key, e.g. Quality lead), `roleId` (canonical successor-stable seat UUID), class policy revision. Authenticated seat metadata service; section 5's verified binding prerequisites apply. | One class has several stable seats, not one holder. Human-readable seat labels are display-only; class and seat IDs are distinct typed addresses, never friendly-name matching. |
 | Current seat holder | `currentHolder`: exact machine/node, session UUID/activation, seat assignment revision/epoch and verification state; verified binding service, observed by the owning host. | At most one current live holder per seat. Duplicate, unknown, stale or conflicting bindings HOLD routing, never select a plausible holder. No authority follows from holding a seat. |
-| Subject/lane custody | Bounded `custody` references: provider/repository + issue/PR or lane ID, owning seat UUID and revision; durable engine work claim commits. `seatLoad` is a host/engine-produced bounded work count with measurement time and policy revision. | Class routes choose the subject's custodial seat, otherwise the least-loaded eligible seat in that class. Seat routes resolve only that seat's current holder; no cross-seat fallback when its holder is unavailable. |
+| Subject/lane custody | Seat-scoped, bounded paged `custody` entries: provider/repository + issue/PR or lane ID, owning seat UUID, snapshot revision and completeness; durable engine work claim commits. `seatLoad` is a host/engine-produced bounded work count with measurement time and policy revision. | Class routes choose the subject's custodial seat, otherwise the least-loaded eligible seat in that class. Seat routes resolve only that seat's current holder; no cross-seat fallback when its holder is unavailable. |
 | Lifecycle classification | `lifecycle.class`: `persistent`, `reviewer-once`, `builder-assignment`, `manual`; approved policy revision reference. Person-approved project policy, selected by the launcher and recorded by the host. | Supervisor policy hint. A reviewer needs correlated verdict completion plus idle; a builder needs its exact assigned PR's terminal provider evidence. Classification alone never authorizes ending. |
 | Launch provenance | New `launch`: opaque request ID, exact launcher session/activation, lead session/activation and optional lead role ID; host-journaled origin, with verified service assignment reference where available. | Routes a finding to the responsible execution and proves who launched whom. Not the existing composer `provenance` field and not a grant. No arbitrary parent chain or prompt. |
 | Assignment | `assignment`: project ID, provider/repository binding, work-item ref and optional PR ref, assignee execution, assignment revision/evidence ref. Launcher proposes; durable engine work claim commits; provider adapter supplies PR outcome evidence. | PR owner routing and builder completion. Existing `owner.principal` and integer `pr.number` are retained but are insufficient to identify a repository/PR or prove merge. |
@@ -144,13 +144,19 @@ client order/preferences remain sealed under the roaming design.
 
 Proposed ingress limits, to be fixed in the protocol slice:
 64 permitted name characters (reuse current host validator); canonical UUIDs/
-device IDs; closed enums; at most 4 combined assignment/custody references, 4 usage buckets and
+device IDs; closed enums; at most 4 assignment references, 4 usage buckets and
 4 provenance/evidence references per session. References are typed opaque IDs,
 at most 128 printable ASCII characters each, never arbitrary URLs or log text.
 New session groups share a 1 KiB encoded budget; new machine fields share 512
 bytes. Numeric counts are nonnegative bounded integers; times are validated UTC;
 usage amounts are nonnegative fixed-point values with explicit unit/scale.
 Reject duplicates, unknown members, wrong types and oversize records explicitly.
+
+Seat custody is not capped by those four per-session assignment references.
+R1 and the real-time authority follow-up must size bounded roster custody pages
+for every admitted seat's lane/open-PR capacity, preserving complete snapshots.
+R9 routing cannot enable before that contract and transport exist. Incomplete
+custody means unknown/HOLD, never an empty set or a side-store lookup.
 
 Keep existing 16 KiB signed-record, 64-session, 24 KiB registry-frame and 60,000-byte
 list-page limits; budget includes signatures/JSON overhead. Richer rows can reach
@@ -286,7 +292,7 @@ decisions, including this docs-only design, follow the
 
 | Order | Slice | Prerequisites / acceptance |
 |---|---|---|
-| [R1](https://github.com/danswett/agent-bridge/issues/4968) | Strict additive contract and redacted vectors | This design accepted. Exact groups, scopes, caps, source/trust/unknown states and capability; typed class, seat UUID, current holder and subject/lane custody, per-seat uniqueness and load semantics; legacy projection unchanged. |
+| [R1](https://github.com/danswett/agent-bridge/issues/4968) | Strict additive contract and redacted vectors | This design accepted. Exact groups, scopes, caps, source/trust/unknown states and capability; typed class, seat UUID, current holder, per-seat uniqueness and load. Custody pages sized for admitted seat capacity with snapshot completeness, including more than four subjects; legacy projection unchanged. |
 | [R2](https://github.com/danswett/agent-bridge/issues/4969) | Relay ingress and stream transport | R1. Allow-list/capability, rejection and byte budgets; round-trip every group including class/seat/holder/custody without trimming; old peers omit safely. |
 | [R3a](https://github.com/danswett/agent-bridge/issues/4970) | Friendly-name producer | Existing name contract/store; no R2 or B2 dependency. Native initial label/person rename, generic names, explicit capture failure; no workspace scraping or SG-only requirement. |
 | [R3b](https://github.com/danswett/agent-bridge/issues/4971) | Shared same-session metadata | R1-R2, R3a and Beta P0 lane B2 durable CAS primitive. Versioned person override/clear, account-scoped proven same-process reattachment and offline conflict handling; new activations/moves need R9, no successor adoption here. |
@@ -295,7 +301,7 @@ decisions, including this docs-only design, follow the
 | [R6](https://github.com/danswett/agent-bridge/issues/4974) | Machine summary producer | R1-R2. Person role vs sampled load/version/liveness; no grant from tags; coordinate existing Machines scope. |
 | [R7](https://github.com/danswett/agent-bridge/issues/4975) | Usage attribution summary | R1-R2, R4, native usage events and B2 durable checkpoints. Deduped provider units, historical display-role/class/seat attribution at measurement time, unknown/partial coverage and price absence; no fabricated dollars. |
 | [R8](https://github.com/danswett/agent-bridge/issues/4976) | Local projection and installed read surfaces | R2; each producer enables independently. Stream-only immutable account/project/content/usage and typed class/seat/holder/custody projections; pagination, scope switch, stale/gap tests and zero query I/O. |
-| [R9](https://github.com/danswett/agent-bridge/issues/4977) | Seat ID, routing and roaming binding | Canonical signed-adoption/continuation and fenced-delivery prerequisites, B2, R3b-R4 and R8; no unanswered owner gate. Verified successor preserves seat ID and custody, renews session ID. Class custody/least-load and exact-seat routing vectors; replay, duplicate holders per seat, foreign scope and unknown stop refuse. No holder authority/grants or autonomous succession. |
+| [R9](https://github.com/danswett/agent-bridge/issues/4977) | Seat ID, routing and roaming binding | Canonical signed-adoption/continuation and fenced-delivery prerequisites, complete paged roster custody, B2, R3b-R4 and R8; no unanswered owner gate. Verified successor preserves seat ID and custody, renews session ID. Class custody/least-load and exact-seat routing vectors; replay, duplicate holders per seat, foreign scope and unknown stop refuse. No holder authority/grants or autonomous succession. |
 | [R10](https://github.com/danswett/agent-bridge/issues/4978) | Consumer joins and retirement acceptance | R3a-R8; role routing/stable successor joins additionally wait for R9. Existing watcher/supervisor/queue/backlog/Machines/cost owners use one native roster; no HA/ledger/name regex. Complete decision-field cutover/performance remains the linked real-time authority epic. Product-only proof on disposable Azure VMs only, not live hosts. |
 
 The answered owner gate is removed from R1/R2/R4/R7/R8/R9 for display roles,
