@@ -104,7 +104,10 @@ internal static class LaneDeliveryConfig
         else if (linux || OperatingSystem.IsMacOS())
         {
             // O_NOFOLLOW rejects a swapped leaf link; O_NONBLOCK also avoids waiting on a swapped FIFO.
-            const int linuxNoFollow = 0x20000, linuxCloseOnExec = 0x80000, linuxNonBlock = 0x800;
+            const int linuxCloseOnExec = 0x80000, linuxNonBlock = 0x800;
+            // Linux ARM and PowerPC override the generic O_NOFOLLOW value.
+            var linuxNoFollow = RuntimeInformation.ProcessArchitecture is
+                Architecture.Arm or Architecture.Arm64 or Architecture.Armv6 or Architecture.Ppc64le ? 0x8000 : 0x20000;
             const int macNoFollow = 0x100, macCloseOnExec = 0x1000000, macNonBlock = 4;
             var flags = linux ? linuxNoFollow | linuxCloseOnExec | linuxNonBlock : macNoFollow | macCloseOnExec | macNonBlock;
             handle = new SafeFileHandle((nint)OpenUnixFile(path, flags), ownsHandle: true);
