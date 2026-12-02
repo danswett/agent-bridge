@@ -176,7 +176,8 @@ All members are required unless noted.
   truncated), `sessions` and `sig`, and per session `id`, `node`, `name` (optional), `state`,
   `since` today; the planned contract adds optional `startedAt`, omitted when unobservable.
   Today's relay refuses that field (`RosterFields.cs:26,68`); deploy the reviewed new
-  allow-list before its publisher. No other field becomes allowed. No `cwd`,
+  allow-list before its publisher. Optional `sessionRole` (`one-shot` or `lead`, #4745, [roster.md](../protocol/roster.md))
+  is allowed too, only toward a relay that advertises `rosterSessionRole`. No other field becomes allowed. No `cwd`,
   `repository`, `branch`, `model`, `question`, `title`, summaries, counts of tokens, or anything
   from a prompt or a folder.
 * **name** (optional). Present only when the session has a name that came from an allowed source
@@ -309,36 +310,38 @@ wired to `fleet.list`. Signature checks are still to come (#1776).
     reader that was offline learns it from the next `registry-get`, which no longer lists the
     machine, and drops cache entries for machines not listed in `registry` or `known`.
 
-## One registry read for every local caller (#1396)
+## Connection-local registry views (supersedes #1396 single-flight)
 
-A host has one relay connection, and every local reader shares it: `fleet.list` and `fleet.find` for each
-agent session on the machine, and the Lite receiver's account and roster checks. Each used to make its own
-`registry-get`, so two sessions replying within the same two seconds made the relay answer `slow-down`
-(seen as "fleet.list refused: the relay allows one registry read every 2 seconds" from `reply-session`).
-The relay's rate is now a token bucket (see "Size and paging", #3787); this rule removes the avoidable reads
-so the bucket is spent on distinct work.
+The [host-local read contract](local-fleet-registry.md) replaces the shared `registry-get`
+and 1 s reuse window. `fleet.list`, `fleet.find` and Lite roster reads project immutable
+views published from the connection's registry stream and presence snapshots. Queries
+do not fetch, wait for a single flight or take the writer's parse/cache lock.
 
-* **Single flight.** While a `registry-get` is in flight on the host's relay connection, readers that may share
-  wait for that one read and get its result. One shared read serves both of the host's roster readers
-  (the fleet roster and the Lite messaging roster), not one each.
-* **Freshness window.** A successful read is reused for `RegistryReadFreshness` (1 s, monotonic clock) by a reader that may
-  share. Liveness is judged on the registry's own `lastSeen` (5 s and 60 s windows), and the target host
-  resolves a node id again itself before typing.
-* **Who may share, and who must not.** Sharing is for listing and routing: `fleet.list` and `fleet.find` as an agent
-  session calls them to send to a node id or to look at the fleet. These **bypass it and always start their own
-  read, after the request arrived**: (1) the send-time name fence, which asks `fleet.list` with `fresh: true`
-  (a name that moved from A to B must never send to A); (2) name-uniqueness checks, the rename enrollment's duplicate
-  test and a named launch's availability test; any caller that sends `fresh: true`. A shared read is never used for
-  a decision about whether a name is free or still belongs to a node.
-* **Never cached:** a failed or refused read (a `slow-down` or a transport failure is reported to each caller, never
-  answered from an older copy), a read after the connection changed (attaching a new connection resets the shared
-  read, and a read still in flight for the old connection is not kept for the new one), and anything across accounts.
-* **Same answer.** The reply shape and scoping of `fleet.list` and `fleet.find` do not change; `fresh` is the only new
-  request field, and a value that is not the boolean `true` means not fresh. The shared read is the account snapshot
-  before each caller's own filtering and authorization.
-* **Not changed:** the sender's refusal when the target is not live in the read, the expected-node fence and the
-  name fence (now fresh by the rule above). A held discovery pass on the target is a separate refusal
-  (`sessionResolutionIncomplete`, #3802). The 30 s pin on a lost reply is not changed here (follow-up).
+* **`fresh: true` means locally fully published.** For `fleet.list`/`fleet.find`, the
+  captured view must match the connection's latest registry and presence snapshots
+  both at read and reply completion; an update still being published refuses.
+  Only boolean `true` requests this extra check. It starts no network read and does
+  not wait for publication. Without it, a same-generation published view may lag
+  an update; connection/account, stream availability/generation and membership
+  completion fences still apply.
+* **Name/send-time fence limits.** A caller rechecking a name with `fleet.list`
+  and `fresh: true` gets that local-publication guarantee, not a relay observation
+  after its request arrived. A rename already received in the latest snapshots
+  cannot be hidden behind an older published view in a successful fresh reply.
+  A rename not yet received, or one after the check, is not covered; the check
+  does not reserve a name or atomically bind a later send. Enrollment duplicate
+  checks and named-launch availability checks also request local freshness, not
+  a separate relay read or an account-wide uniqueness transaction.
+* **Unchanged safety boundaries.** Record liveness is the 60 s `at` rule; accepted
+  history is bounded to 24 h on a monotonic clock. Reconnect clears local history,
+  and unavailable reads refuse instead of fetching on demand. Authorization,
+  own-account messaging restrictions and target expected-node/discovery fences
+  remain separate. Names remain display text, not `fleet.find` selectors.
+
+**Deploy relay first:** the relay from [PR #4814](https://github.com/danswett/agent-bridge/pull/4814)
+advertising `registryStreamV1` must be deployed before host activation. Without it,
+`fleet.list`/`fleet.find`, Lite roster reads and registry-dependent named sends
+refuse with `unsupported`; there is no per-query registry-get fallback.
 
 ## Offline machines and the cache
 
@@ -622,6 +625,7 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Machine names, last seen | Relay sees | Same | Unchanged |
 | Session name | Never | Relay sees (cap 64, optional) | Only person-set names; filter; per-machine off switch (Decision 2); not stored, not logged |
 | Session state and since | Never | Relay sees | Coarse enum only |
+| Session role (`sessionRole`, #4745) | Never | Relay sees, only when recorded | `one-shot` or `lead`; absent means unknown |
 | Process startedAt (#2360, planned) | Never | Relay sees | Optional process time only; signed before ranking |
 | Session owner principal, PR number, finished flag (#2643) | Never | Relay sees, only once known | Bounded closed shapes; unknown sent as absent; not stored, not logged |
 | Count of sessions per machine | Never | Relay sees | Capped at 64, `total` when more |

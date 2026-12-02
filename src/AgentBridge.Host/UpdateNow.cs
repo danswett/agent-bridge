@@ -54,43 +54,12 @@ public sealed class UpdateBusyView
 
     public enum Cover { Covered, Unknown, Question, Turn }
 
-    // Whether what is busy now is covered by what the person confirmed (accept): every busy session
-    // now that the confirmation listed has the same state there; the ones it didn't list are, by
-    // kind, no more than it left out (approvals no more than moreApprovals, all of them no more than
-    // moreApprovals plus moreOther, turns no more than working less the listed turns, questions and
-    // approvals no more than waiting less the listed ones); working and waiting are each no more than
-    // accepted; and the host is unsure only if the confirmation said so. With no accept, only a quiet
-    // machine is covered. Otherwise why not, as the waiting code it becomes.
+    // Update anyway covers all busyness, even if the snapshot changes after the warning.
+    // Agents keep running and prompts rehydrate; only an unconfirmed press needs quiet.
     public Cover CoveredBy(UpdateBusy? accept)
     {
-        if (Quiet) { return Cover.Covered; }
-        if (accept is null) { return Unknown ? Cover.Unknown : All.Any(s => s.State != UpdateBusyState.Working) ? Cover.Question : Cover.Turn; }
-        if (Unknown && accept.Unknown != true) { return Cover.Unknown; }
-        var listed = (accept.Sessions ?? []).ToDictionary(s => s.Id, s => s.State, StringComparer.Ordinal);
-        var unlisted = new List<UpdateBusySession>();
-        var question = false;
-        var turn = false;
-        foreach (var s in All)
-        {
-            if (!listed.TryGetValue(s.Id, out var was)) { unlisted.Add(s); continue; }
-            if (was == s.State) { continue; }
-            if (s.State == UpdateBusyState.Working) { turn = true; } else { question = true; }
-        }
-        var listedWorking = listed.Values.Count(v => v == UpdateBusyState.Working);
-        var listedWaiting = listed.Count - listedWorking;
-        // In long: an accept built past Check could carry counts whose int sum wraps negative.
-        long moreApprovals = accept.MoreApprovals ?? 0;
-        long moreOther = accept.MoreOther ?? 0;
-        var unlistedApprovals = unlisted.Count(s => s.State == UpdateBusyState.Approval);
-        var unlistedWorking = unlisted.Count(s => s.State == UpdateBusyState.Working);
-        var unlistedWaiting = unlisted.Count - unlistedWorking;
-        if (unlistedApprovals > moreApprovals || unlistedWaiting > (long)accept.Waiting - listedWaiting || Waiting > accept.Waiting) { question = true; }
-        if (unlistedWorking > (long)accept.Working - listedWorking || Working > accept.Working) { turn = true; }
-        if (unlisted.Count > moreApprovals + moreOther)
-        {
-            if (unlistedWaiting > 0) { question = true; } else { turn = true; }
-        }
-        return question ? Cover.Question : turn ? Cover.Turn : Cover.Covered;
+        if (accept is not null || Quiet) { return Cover.Covered; }
+        return Unknown ? Cover.Unknown : All.Any(s => s.State != UpdateBusyState.Working) ? Cover.Question : Cover.Turn;
     }
 
     public static string WaitingCode(Cover c) => c switch
@@ -102,8 +71,8 @@ public sealed class UpdateBusyView
 }
 
 // How an Update now's departure ended (UpdateService.DepartAsync): committed (the host is fenced
-// until it exits, and the app stops it and installs), waiting (the machine is busier than the person
-// confirmed: Code is the waiting code, and the download is kept for the next quiet moment), or
+// until it exits, and the app stops it and installs), waiting (an unconfirmed machine became busy:
+// Code is the waiting code, and the download is kept for the next quiet moment), or
 // refused (Code is why, and the host serves on).
 public enum UpdateDepartureOutcome { Committed, Waiting, Refused }
 

@@ -642,18 +642,35 @@ case-distinct ids remain distinct.
 
 Sessions of the other agents are removed and resumed as usual. `reason` says what holds it, in
 words for a person, at most 512 bytes; a client shows it as it is ("discovery held: …", as the
-Home Assistant status line did). An agent is held when:
+Home Assistant status line did).
+
+Native Copilot or VS Code shim startup launched by this host is accounted for, not
+a discovery hold (#118):
+the launch service publishes its actual root PID and exact creation time before any
+await, under the same lock its discovery callback reads after observing processes.
+Until registration or the existing follow deadline (including its folder-trust
+extension), that root generation and its single proved VS Code shim/real-CLI child
+are accounted for. The existing shim-child rule still requires matching arguments,
+known creation times and a parent no newer than its child; ambiguous children are
+not startup-accounted. A missing record, unknown creation time, reused PID, exited
+or closed launch, or expired follow receives no exemption. This creates no session,
+does not exempt unrelated descendants or in-place CLI restarts, and does not change
+worktree usage/reclaim protection. Other incomplete-discovery reasons still hold.
+
+An agent is held when:
 
 | | `reason` says |
 |---|---|
 | Its processes could not be listed at all | `the copilot processes could not be listed` |
 | The runtime (`node`, `bun`) a live session ran in could not be read this time, by pid and start time; or a Copilot lock or a registration names a runtime that could not be read and was written by it, not by an earlier process with its pid | `a copilot process that could not be read (pid 4120)` |
-| An agent process no session or registration accounts for, for its first 2 minutes. A registration accounts only for the process that wrote it, not a later one given its pid. A session registers within seconds, so one still unaccounted for after that is not a session: the host carries on without it and logs that once. One whose start time cannot be read is never carried on without, since a new session given its pid could not be told from it. A process that only starts the agent's own executable and waits on it is counted as that executable, not as one more, while the executable runs: npm's node loader (`npm-loader.js`, `codex.js`), and VS Code's copilot shim (which Agency runs), known by its program's folder, `copilot-shim\copilot.exe`, when its child is the real CLI, given the same arguments, and the shim started no later than that child. A real CLI that starts another is never taken for a launcher. Scout's embedded `copilot --headless`, Codex's `app-server`, a host's Claude usage probe, and the `claude auth status` this host started before one ([v1-usage.md](v1-usage.md)) are nobody's session and never hold. Nor does an invocation that cannot open a session (#3933): the program, or a runtime and its script, with exactly one argument that only prints information or runs a management command. Claude: `--version`, `-v`, `--help`, `-h`, `update`, `doctor`, `install`. Copilot: `--version`, `--help`, `login`. Codex: `--version`, `-V`, `--help`, `-h`, `login`. Anything else, a prompt, print mode, `exec`, a resume, a model, a second argument, a word after an option, another case, or a command line that cannot be read, is not exempt and holds as before: an unfamiliar shape fails open to a hold, never to a missed session | `an unrecognised copilot process (pid 4120)` |
+| An agent process no session or registration accounts for, for its first 2 minutes. A registration accounts only for the process that wrote it, not a later one given its pid. A session registers within seconds, so one still unaccounted for after that is not a session: the host carries on without it and logs that once. One whose start time cannot be read is never carried on without, since a new session given its pid could not be told from it. A process that only starts the agent's own executable and waits on it is counted as that executable, not as one more, while the executable runs: npm's node loader (`npm-loader.js`, `codex.js`), and VS Code's copilot shim (which Agency runs), known by its program's folder, `copilot-shim\copilot.exe`, when its child is the real CLI, given the same arguments, and the shim started no later than that child. A real CLI that starts another is never taken for a launcher. Scout's embedded `copilot --headless`, Codex's `app-server`, a host's Claude usage probe, and the `claude auth status` this host started before one ([v1-usage.md](v1-usage.md)) are nobody's session and never hold. Nor does an invocation that cannot open a session (#3933): the program, or a runtime and its script, with exactly one argument that only prints information or runs a management command. Claude: `--version`, `-v`, `--help`, `-h`, `update`, `doctor`, `install`. Copilot: `--version`, `--help`, `login`. Codex: `--version`, `-V`, `--help`, `-h`, `login`. Anything else, a prompt, print mode, `exec`, a resume, a model, a second argument, a word after an option, another case, or a command line that cannot be read, is not exempt and holds as before: an unfamiliar shape fails open to a hold, never to a missed session. Nor, on the conditions that follow, does a process shaped like Claude Code's search (#3933): Claude Code 2.1.330 runs ripgrep by starting its own executable again as `rg`, which is listed as one more Claude process. It holds nothing only if all of these are true: its image is `claude`; its program (the first argument) is exactly `rg` and the next argument exactly `--no-config` (what follows is not read); its direct parent is any process listed for Claude (one with the `claude` image, or a `node` or `bun` one whose command line names `@anthropic-ai/claude-code` or has an argument ending in `/claude` or `/claude.js`) whose command line was read and does not itself have this shape; and both start times are known, the parent's no later. The parent need not be genuine Claude Code, a session or accounted for, and image and arguments are whatever the process's creator chose, so none of this proves a search. A process of this shape that fails any condition holds as any unaccounted process does. This rule does not exempt a search whose direct parent is a shell, nor one of another shape, as a later Claude Code may run (no version is checked). On macOS the host cannot read a process's parent, so this exemption never applies there; the shape has been seen only on Windows. Worktree reclaim still counts a search. Not held for, inside the trust boundary: a process of the same user given this image, these arguments and such a parent. A search that exits before its command line is read can still hold for about one pass. This is not a general rule that Claude-shaped processes are fine: any proposal to widen it goes to the Chief | `an unrecognised copilot process (pid 4120)` |
 | A registration (Claude, Codex) that cannot be read (its details included), is a link, is not named for its own session, names no process, or changed while it was read | `a claude registration changed while it was read` |
 | An unended Codex registration that names no process (its hooks fired before they could tell which Codex was theirs) holds for 2 minutes after its `Updated` (the file's write time when it has none) and while the Codex processes cannot be listed. Exception (#3644, Codex 0.172, whose hooks name no process at all): one that is the session of a Codex this host launched and still follows is that session, bound to the launch's process, and holds nothing. The host lists Codex processes by image: `codex`, a vendored `codex-<arch>-<vendor>-<os>-<abi>` binary (never Codex's helper programs), and the node and bun runtimes; a launch whose image it did not list was never bound. While a launch stays unbound the host logs once per launch and reason the first condition it fails (not listed, start times apart, accounted for, no terminal, folder differs with both folders, another Codex that could have written it, or more than one fit). The launch's process must be listed with the start time the launch recorded (2 seconds of slack), be no server, and be named by no other registration; the registration must have been written no earlier than one second before that start, and name the folder the launch was asked to run in (compared without separators, a trailing separator or the extended-length prefix, and without case on Windows); no other launch fits the registration, nor other registration the launch; and no other running Codex could have written it (HoldForPidless's test: nothing accounts for it, it is interactive or unread, and it started no later than a second after the write), or none is bound. The binding runs after the thread locks, so a session they already list, with its true process, is never pointed at a launch, and a terminal they account for is not a rival writer. The binding is kept while that process (pid and start time) runs, since the launch stops being followed once it has confirmed and the hook goes on writing the file with no process, and is taken again at a host restart from what the host listed when it last ran (the process must still run with that start time); the session carries the registration, so its status and approvals show. Trust model: nothing authenticates the registration except its folder, its write time and uniqueness, and processes of the same user are inside the trust boundary; two fits bind nothing, which is a denial of the card, never a hijack. Availability: while any other interactive Codex that started no later than a second after the write runs on the machine and nothing accounts for it (the thread locks do not see Codex 0.172 terminals until their helper holders are counted), the launched Codex stays unlisted: it fails safe, never wrong, and appears, within the launch's follow window (10 minutes, 30 with a trust question), once the others exit or are accounted for; past it the launch stays unlisted. The restart re-take refuses a server, a process whose command line cannot be read and one whose start time cannot be read; a state file of the same user can still name another running interactive Codex (the trust boundary of a pid-named registration). Otherwise, past that, it holds only while a Codex process nothing accounts for could be its session and have written it, and for at most an hour after its `Updated`. Such a process is an interactive one by its subcommand (none, a prompt, `resume` or `fork`; a server's name as a prompt or an option's value does not count, nor does a node or bun preload named codex; under npx or bunx the first argument named codex or naming `@openai/codex` at any version is Codex, as is the command in npx's `-c`), or one whose command line could not be read, never a server (`app-server`, `mcp-server`) or `exec` run; it is no launcher (npx, bunx, `pnpm dlx`, a version manager's shim: a `codex` whose own folder is `shims`, or Volta's `bin`; not a Codex that started another through its shell tool) of an interactive Codex executable it started, which is the session if any is and is counted itself (what started what is read up the executable's ancestry only as far as each process started no later than the one below it, so a reused parent pid ends it, and a process whose start time cannot be read launched nothing); and it started no later than one second after the registration's `Updated` (the slack the host allows elsewhere for start times the OS rounds; a wall clock stepped back by more than that between the Codex starting and its hook firing can let the grace end while it still waits), or its start time cannot be read. The reason then names that process, and the host logs once that it holds for it. Past both, no running Codex is taken for its session (one that exited before its `SessionEnd` left it behind): the host carries on without it and logs that once, naming why each running Codex was excluded (accounted for, a launcher, started after the write, not interactive). A session left waiting on its hooks-trust question for more than the hour is carried on without too. A Claude registration that names no process holds as above | `a codex registration names no process`, or past the grace `a codex registration names no process (codex pid 960 could have written it)` |
 | Claude Code's own `sessions/<pid>.json` for a running Claude process (of its generation) that cannot be read whole, unless that process is a host's usage probe known by its exact options, which is set aside before its file is read. One that says the run is not interactive (SDK, print mode), or whose process is a host's usage probe (which Claude Code 2.1.316 records as interactive), accounts for its process as nobody's session | `a claude session file could not be read (pid 4120)` |
 | A session discovery found running whose transcript could not be read when it was first found, until it can | `a claude session that could not be read` |
 | A session, registration or Codex thread-lock folder that is there but cannot be read or listed, or is a link (a thread lock only while a Codex terminal runs). Only the OS saying a folder is not there is absence | `copilot's session folders could not be listed` |
+
+An agent's own search helper can make the host hold, and so refuse sends: Claude Code 2.1.330's search, listed as one more Claude nothing accounted for, held Claude discovery while it ran (up to the 2-minute grace), and a send by node id to a Claude session was then refused `sessionResolutionIncomplete` ([agent-lite.md](agent-lite.md)). By inference, not yet measured, the busier a machine's agents are, the more they search and the more such refusals there are. A search that meets every condition above no longer holds; that rule exempts no other.
 
 The next complete pass clears the hold with no restart, and removes what has really gone. A hold is said as soon as it begins, and said to clear (or to let an agent go) only once the sessions that pass found are listed, so a client never sees a session neither listed nor held; a pass that does both names the new agent at once and keeps the old one until then. An
 agent that is not installed (no registration folder, and for Claude no `sessions` folder) is never held.
@@ -1487,9 +1504,9 @@ stored with the subscription and removed with it, and is not returned by `push.l
 and the other notice kinds are not filtered. An older host that does not know `notify` ignores it
 and keeps sending everything. A request with a `notify` of the wrong shape fails as a request.
 A launched agent that waits on a folder-trust answer for two minutes (`TrustWaitAfter`, documented here, not a setting) is told to the owner by the host
-itself, once per question: the `question` kind in the `needsYou` class, with host-built words (the agent's name, the machine's name, and "A launched session is
+itself, once per launch, however often the question's `id` changes (it does when its words change, and on every look while its window can't be read in full): the `question` kind in the `needsYou` class, with host-built words (the agent's name, the machine's name, and "A launched session is
 waiting for a folder-trust answer"), nothing the agent said and no folder, opening the machine's Needs you. It is not a new kind and not a planner: nothing
-sends a tap, and a question answered or gone first is forgotten without a notice. It follows the device's own `notify` filters for the `question` kind.
+sends a tap, and a question answered or gone before any device was sent it is forgotten without a notice. No other startup question is notified, and a launch that first asks in its last two minutes of being followed, or is past the [listed cap](v1-launch.md#left-waiting-at-a-question) before its notice went, gets none. It follows the device's own `notify` filters for the `question` kind.
 A device that filters a session's finished turns is still told when a question it was shown is no longer waiting: the host sends it the `resolved` notice, and drops a question not yet sent, when the turn ends.
 
 ### `push.unsubscribe`
@@ -1530,6 +1547,43 @@ The sender turns that into exactly one outcome:
 Each attempt uses a fresh request id. A resend is a new message and is never automatic.
 
 ### Managing a machine
+
+#### Remote lane-delivery configuration: contract only
+
+The first protocol slice of [the no-RDP route](https://github.com/danswett/agent-bridge/issues/4834)
+adds `RemoteConfigProtocol` argument validation only. **No receiver, capability,
+config write, audit producer or client UI is enabled by this slice.** Existing
+`manage.config.get/set` remain held, and the local pipe and LifecycleGuard
+refusals are unchanged. The later route is a person's action, not an agent grant.
+
+The reserved capability is `manage.config.laneDelivery`; operations are
+`manage.config.read`, `manage.config.change`, `manage.config.undo` and
+`manage.config.history`. Before implementing their receiver, require the existing
+device-signed person-command verification over the relay, current remote-management
+and read-only gates, bounded replay records, durable host audit and app-visible
+one-step undo. Same-account presence, a role name or a valid argument shape alone
+is never authority. Windows and PWA clients must show verified outcomes, not infer
+success from submission.
+
+Change and undo carry a `ManageCommand`; all inputs are inside its signed body's
+`args`, with no `contentSha256` or session/question/shown target. The signed
+`action` must match the operation. Parsers refuse duplicate, unknown and wrong-case
+argument names. `revision` is a receiver-produced 64-character lowercase hex
+SHA-256 revision of the configuration snapshot, checked again before commit.
+
+| Action | Exact signed arguments |
+|---|---|
+| `manage.config.change`, set | `{ "key": "agentMessaging.laneDelivery", "revision": "<revision>", "operation": "set", "value": true }` (`false` is also valid) |
+| `manage.config.change`, unset | `{ "key": "agentMessaging.laneDelivery", "revision": "<revision>", "operation": "unset" }` (no `value`, including JSON null) |
+| `manage.config.undo` | `{ "change": "<nonzero canonical lowercase hyphenated UUID>", "revision": "<current revision>" }` |
+
+Only the exact lane-delivery key is admitted. No prefixes, wildcards, arbitrary
+values, trust settings, kill switches or grant changes are delegated.
+`RemoteConfigChange.Value == null` means remove the explicit setting, not write
+JSON null. A parsed change/undo is not a committed change or an authorization
+receipt; storage, conflict handling and audit/undo execution are later slices.
+
+#### Existing person management
 
 **New (#801 slice A).** A person's phone, browser or Windows app restarts a machine's host, or
 repairs the hooks of an agent that machine's installation set up, so nobody has to sign in to
@@ -1987,7 +2041,7 @@ is for disposable evaluation, not production service enrollment.
 | `pr` | object? | `{"state":"unknown"}`, confirmed `{"state":"none"}`, or `{"state":"known","number":...}` |
 | `finished` | object? | `{"state":"unknown"}` until known; otherwise `{"state":"known","value":true\|false}`. Idle, merged PRs and closed-unmerged PRs do not establish this evidence |
 | `agent` | `"copilot"` \| `"claude"` \| `"codex"` | Hosts send only these. A client reads anything else as `unknown` |
-| `title` | string? | The session's name if it has one (Copilot's `workspace.yaml` `name`). Otherwise the first user message, cut to 240 bytes |
+| `title` | string? | The session's name if it has one: Copilot's `workspace.yaml` `name`; for Claude, the session's set name (the last non-blank `custom-title` read: a person's rename, but a hook or a branch can write it too; the host cannot tell who wrote it. Past the skim byte limit a name in unread bytes is not found, and an older one can show), else Claude's own title (the latest `ai-title`; before any, the first `summary` record), which never replaces a set name; sidechain records name nothing. Otherwise the first user message. Cut to 240 bytes. Display text only: it is never the session's name in the fleet roster |
 | `cwd` | string? | Working directory |
 | `repository` | string? | `owner/name`, if known |
 | `branch` | string? | |
@@ -2205,6 +2259,8 @@ status rather than instead of it.
 | `retryAt` | time? | `error`: when the agent said it can be tried again (a rate limit, a quota) |
 | `signIn` | `"phone"` \| `"machine"` \| `"unknown"`? | `signInNeeded`: `phone` when this host can relay the agent's own device-code sign-in to a person's device; `machine` only when the host knows it can be signed in nowhere else. Absent while not known; a host never sends `unknown`. A value a client does not know reads as `unknown`, which claims nothing: no sign-in from the phone is offered on it, and it is not said to be the machine's only |
 | `recovery` | `"checking"` \| `"signingIn"` \| `"pending"` \| `"failed"`? | `signInNeeded`: the host is checking for a still-valid stored credential, a person has started signing in, the agent is signed in again and the host is waiting for the session to show it (`pending`), or the check found none (`failed`). Absent otherwise. Unknown reads as `failed` |
+| `failure` | object? | Optional closed classification: `cause` and derived `disposition` (`transient` only for `emptyResponse`, otherwise `critical`). Causes: `unknown`, `emptyResponse`, `auth`, `quota`, `context`, `hostWedge`, `repeated`, `crashLoop`, `noProgress`, `unconfirmed`, `audit`, `exhausted`, `interrupted`, `cancelled`, `unavailable`. Unknown causes are `unknown`/`critical`, never arbitrary agent text. Display metadata, not permission to send |
+| `autoRecovery` | object? | Optional, separate from sign-in `recovery`: `state` (`scheduled`, `sending`, `awaitingProgress`, `recovered`, `stopped`; unknown means `stopped`), `attempt` (integer; not range-checked by this contract), optional `nextAt`, `lastAt` and `stopCause` (the same closed causes). Older hosts omit both fields; readers ignore unknown fields. Neither is populated by the initial contract/classification slice; runtime wiring is a follow-up |
 | `lastEventAt` | time? | The transcript's last event, including while `error` or `signInNeeded` is present (#1844); not `updatedAt`, which can change without an agent event. Older hosts may omit it |
 
 * **`status` stays truthful.** A turn that ended on an error or a sign-in failure has ended, so
@@ -2270,11 +2326,15 @@ code when it is an HTTP status (100 to 599):
 | `error` / `other` | "*Agent* stopped with an error (*status*)." |
 | `notResponding` | "*Agent* isn't responding." |
 
-For exactly `errorType: "query"` with no `statusCode` or `remediation`, and the complete message
+For exactly `errorType: "query"` and the complete message
 `"No response was returned. Send your message again to retry."`, the host recognises an empty
-response (`CopilotTurnErrors.CanRetry`) and sends its own fixed template:
+response only when `CopilotTurnErrors.CanRetry` accepts the data: property names must be unique,
+and the only other fields allowed are `statusCode`, `remediation`, `code`, `status`, `error`,
+`retryable` and `retryAfter`, each absent or null. Only then does it send its fixed template:
 "Copilot returned no response. Sending your message again usually fixes it."
-Other errors keep their class template; no arbitrary agent text is copied.
+Any non-null extra signal (including `retryable: false`), unknown field (even null), or duplicate
+property keeps the class template instead. Other errors also keep their class template;
+no arbitrary agent text is copied.
 Details shows optional Error type, Message and Last activity age. The new rows appear only for errors.
 
 Copilot CLI follows the error that ends a turn with a notice of its own, an `assistant.message`
