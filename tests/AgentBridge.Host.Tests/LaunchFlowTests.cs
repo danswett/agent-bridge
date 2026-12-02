@@ -1797,7 +1797,7 @@ public abstract partial class LaunchFlowFixture
         // Starting the agent fails with this.
         public Exception? Throws;
         public Action? BeforeStart;
-        public Action<Started>? AfterStart;
+        public Action<StartSpec>? Connecting;
         // The launcher hands its session to a process of its own (its pid + 3000) and exits.
         public bool HandsOn;
         public readonly string CodexId = "66666666-6666-4666-8666-666666666666";
@@ -1810,6 +1810,14 @@ public abstract partial class LaunchFlowFixture
 
         public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "fixture-pipe", false, out problem)?.Console.CommandLine;
 
+        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+        {
+            Connecting?.Invoke(spec);
+            creation?.Wait();
+            try { var started = Start(spec); register(started); return Task.FromResult(started); }
+            finally { creation?.Release(); }
+        }
+
         public Started Start(StartSpec spec)
         {
             BeforeStart?.Invoke();
@@ -1818,7 +1826,6 @@ public abstract partial class LaunchFlowFixture
             lock (Specs) { Specs.Add(spec); pid = ++next; Pids.Add(pid); if (!ExitsAtOnce) { running.Add(pid); } if (HandsOn) { running.Add(pid + 3000); } }
             if (Registers) { Register(spec, HandsOn ? pid + 3000 : pid); }
             var started = new Started(pid, DateTimeOffset.UtcNow);
-            AfterStart?.Invoke(started);
             return started;
         }
 
