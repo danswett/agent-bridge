@@ -47,6 +47,7 @@ its client reader or rendering ([#2127](https://github.com/danswett/agent-bridge
 | `roster-state.json` | Not records: the roster's acceptance rule and state ([devices.md](../devices.md), #55): the §10 scenarios as entries offered in order, each verdict and refusal code, and the state a verifier then applies. `RosterStateVectorTests.cs` in `tests/AgentBridge.Roster.Tests` writes it, and `pwa/test/unit/roster-state.test.mjs` replays it through the PWA's port of the rule |
 | `roster-commands.json` | Not records: the roster's vetoes, person commands and head attestations ([devices.md](../devices.md), #55): each case's parser refusal or check code against one roster, and an attestation's key, message and MAC beside a signed command's under the same key. `RosterCommandTests.cs` in `tests/AgentBridge.Roster.Tests` writes it, and `pwa/test/unit/roster-commands.test.mjs` replays it |
 | `order-records.json` | Not records: the sealed order record's plaintext ([order-records.md](../order-records.md), #759 S2): valid and refused records, the expansion to the merge form, the limits, aging and what goes first when over. `order-record.test.mjs` replays it. |
+| `account-key.json` | Not records: [account-key.md](../account-key.md), #759 K1: epoch manifest signature, record HKDF and ephemeral-static device wrap. WebCrypto reference `pwa/test/unit/account-key.test.mjs` replays the committed bytes; only `UPDATE_PROTOCOL_VECTORS=1` regenerates them. Fixed keys are public test-only values. |
 
 ## Shape
 

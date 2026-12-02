@@ -34,7 +34,7 @@ bytes.
 |---|---|
 | `agent-bridge roster entry v1` | `sig`: `by`'s signature over `F(label, bodyBytes)` |
 | `agent-bridge roster cosign v1` | `cosig`: the cosigner's signature over `F(label, bodyBytes)` |
-| `agent-bridge presence v1` | A presence assertion's challenge: `SHA-256(F(label, role, bodyBytes))`, `role` being `by` or `cosigner` for an entry, `veto` for a veto and `command` for a person command |
+| `agent-bridge presence v1` | A presence assertion's challenge: `SHA-256(F(label, role, bodyBytes))`, `role` being `by` or `cosigner` for an entry, `veto` for a veto, `command` for a person command, and `account-key` for an [account epoch manifest](account-key.md) |
 | `agent-bridge enroll commit v1` | `C = SHA-256(F(label, h, nN))` |
 | `agent-bridge enroll v1` | `T = SHA-256(F(label, account, h, nA, nN))` |
 | `agent-bridge enroll code1 v1`, `… code2 v1` | `codeN = U32(SHA-256(F(label, T))) mod 10⁶`, six digits, zero-padded |
