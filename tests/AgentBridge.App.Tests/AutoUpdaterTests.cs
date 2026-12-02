@@ -550,7 +550,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         Assert.True(updater.Applied);
         Assert.Empty(host.Sent(HostOps.ProbeHold));
-        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.True(Assert.Single(host.Sent(HostOps.Stop)).GetProperty("abandonUsageProbes").GetBoolean());
     }
 
     [Fact]
@@ -623,7 +623,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => updater.Applied, "the automatic install despite the probe", TimeSpan.FromSeconds(5));
         Assert.Empty(host.Sent(HostOps.ProbeHold));
-        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.True(Assert.Single(host.Sent(HostOps.Stop)).GetProperty("abandonUsageProbes").GetBoolean());
     }
 
     [Fact]

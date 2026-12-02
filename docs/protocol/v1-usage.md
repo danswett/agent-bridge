@@ -368,11 +368,8 @@ E4). So the host never kills a probe:
   itself (`host.restart`, or `manage.restart` from a person's device) waits the same way, at most
   90 s, before it starts its replacement; stopped meanwhile (Ctrl+C, the OS, the app's Stop), it
   just stops, and starts none (#886). A
-  host stopped by anything else holds its probes and waits for the answers and the grace, at most
-  90 s from the stop. This drain still applies to an update's ordinary `host.stop`: it can outlast
-  the app's 10 s host-exit timeout, making the install fail before apply and retry under its
-  existing backoff. App-side abandonment is not yet a host-shutdown abandonment signal
-  ([app-windows.md](../app-windows.md)).
+  host stopped normally holds its probes and waits for the answers and the grace, at most
+  90 s from the stop. Only an update's explicit abandonment skips this drain, after the stop lease.
   On signed Update now's install path the app also holds and waits for every other profile's host
   running from the package, which Velopack ends too: each is held again every round, so no hold
   lapses while another is waited for, and again just before the hand-over, the package looked at
@@ -386,11 +383,10 @@ E4). So the host never kills a probe:
   (the host stopping) leaves the probe running. Velopack's own update and uninstall hooks wait
   only a few seconds, within the 15 s Velopack gives the update hook and the 30 s it gives the
   uninstall hook, and leave a busy host to Velopack. The app turns off Velopack's own apply of a
-  downloaded update when the app starts; this does not restore the app-side probe waits skipped
-  by local, automatic and due device installs. A host that exits before a standalone probe has
-  released its input, or a busy one Velopack ends because a person ran `Update.exe` by hand,
-  ran a newer setup over the app, or uninstalled it, can still have a probe cut short:
-  while the probe runs (up to about 10 minutes for one slow to answer, then 30 s more,
+  downloaded update when the app starts. A host killed outright or stopped for an update, or a busy
+  one Velopack ends because a person ran
+  `Update.exe` by hand, ran a newer setup over the app, or uninstalled it, can still have a probe
+  cut short: while the probe runs (up to about 10 minutes for one slow to answer, then 30 s more,
   usually under a minute), and if Codex is refreshing its sign-in just then, the person may have
   to sign in to Codex again (#974).
 
