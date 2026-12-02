@@ -86,6 +86,31 @@ public sealed class GitPushTests
     }
 
     [Fact]
+    public void Empty_inherited_count_and_parameters_are_treated_as_unset()
+    {
+        var start = StandIn();
+        start.Environment["GIT_CONFIG_COUNT"] = "";
+        start.Environment["GIT_CONFIG_PARAMETERS"] = "";
+        GitPush.Push(AppContext.BaseDirectory, "revert-culprit/offline", Fake.Token, () => start);
+    }
+
+    [Theory]
+    [InlineData("'http.extraheader='")]
+    [InlineData("'http.https://github.com/.extraheader=AUTHORIZATION: inherited'")]
+    [InlineData("'HTTP.EXTRAHEADER'='AUTHORIZATION: inherited'")]
+    [InlineData("'core.askpass=offline'")]
+    public void Nonempty_inherited_parameters_refuse_before_starting_the_child(string parameters)
+    {
+        var start = StandIn();
+        start.Environment["GIT_CONFIG_PARAMETERS"] = parameters;
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            GitPush.Push(AppContext.BaseDirectory, "revert-culprit/offline", Fake.Token, () => start));
+        Assert.Equal("Inherited GIT_CONFIG_PARAMETERS is not supported for authenticated pushes.", error.Message);
+        Assert.Null(error.InnerException);
+        Assert.DoesNotContain("push", start.ArgumentList);
+    }
+
+    [Fact]
     public void Child_start_failures_are_also_masked_without_an_inner_exception()
     {
         var error = Assert.Throws<InvalidOperationException>(() =>

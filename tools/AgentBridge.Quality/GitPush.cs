@@ -26,8 +26,11 @@ static class GitPush
             start.RedirectStandardError = true;
             start.RedirectStandardInput = true;
             var env = start.Environment;
+            // Git applies these after numbered entries; refuse rather than duplicate its quoting parser.
+            if (env.TryGetValue("GIT_CONFIG_PARAMETERS", out var parameters) && !string.IsNullOrEmpty(parameters))
+                throw new InvalidOperationException("Inherited GIT_CONFIG_PARAMETERS is not supported for authenticated pushes.");
             var count = 0;
-            if (env.TryGetValue("GIT_CONFIG_COUNT", out var inherited) && inherited is not null &&
+            if (env.TryGetValue("GIT_CONFIG_COUNT", out var inherited) && !string.IsNullOrEmpty(inherited) &&
                 (!int.TryParse(inherited, NumberStyles.None, CultureInfo.InvariantCulture, out count) || count > int.MaxValue - 2))
                 throw new InvalidOperationException("Invalid inherited GIT_CONFIG_COUNT.");
             // extraheader is a list: reset it before appending this child's credential.

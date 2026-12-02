@@ -54,8 +54,13 @@ platform trailing newline. This additive command does not read GitHub or change
 
 `GitPush.Push` is internal child-process support for the future native revert-culprit
 command, not a registered command or a caller cutover. It requires the caller's token,
-appends a reset and authorization header to inherited `GIT_CONFIG_*` entries only in
+appends a reset and authorization header to inherited numbered `GIT_CONFIG_*` entries only in
 the push child's environment, disables tracing, and masks credentials on failures.
+An empty inherited `GIT_CONFIG_COUNT` is treated as unset. Any nonempty inherited
+`GIT_CONFIG_PARAMETERS` is refused before git starts, with a fixed error that never
+echoes its contents: Git applies it after numbered entries, and refusing the entire
+mechanism avoids duplicating Git's quoting parser. Callers must use numbered
+entries for inherited configuration; empty or unset parameters remain supported.
 `GitPushTests` uses the native `AgentBridge.FakeGit` executable offline; it makes no
 network requests. The existing PowerShell command and workflow remain unchanged.
 
