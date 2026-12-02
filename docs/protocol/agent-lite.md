@@ -48,9 +48,10 @@ without typing or holding ReplyService's claim/typing slot. The authenticated
 sender, resolved target and captured launch/grant/process fence stay bound to it.
 An ended ingress request does not revoke that authority; each dispatch rechecks it.
 
-Without recoverable protected shared payload storage the outcome is `pending`,
-not durable acceptance; this adapter never invents `queued` or `delivered`.
-The current `reply-session.ps1` maps this initial `pending` acknowledgement to
+With a verified process start binding, the host flushes a DPAPI-protected payload and
+its enqueue journal record before returning node-bound durable `queued`. Without
+that binding it returns memory-only `pending`, never invented durability.
+The current `reply-session.ps1` maps either initial acknowledgement to
 **exit 6**, just as it maps `queued`: accepted, not yet delivered. Neither permits
 a resend or a Home Assistant fallback. The host waits for a positively idle
 session and empty input box, then makes one fenced, journaled handoff.
@@ -59,7 +60,9 @@ host `pending` does not mean the CLI's own queue accepted anything.
 The receiver and sender preserve `pending`, `queued` and `unconfirmed` separately.
 Same-ID signed reoffers query existing bound state, never enqueue again or bypass
 channel, signature, body or target checks. Restarted handoffs remain unconfirmed
-without new keys; memory-only pending payloads follow the kernel's restart drop.
+without new keys. Never-handed-off durable payloads recover in journal FIFO after
+current account, exact process and launch/grant fences pass; missing evidence holds.
+Memory-only pending payloads follow the kernel's restart drop.
 The failed-stop pump limitation in [message-delivery](../message-delivery.md#lanes-and-key-path-slice-2)
 still applies. S5 notices are memory-only and returned on an authenticated same-ID
 reoffer/replay; they do not push an eventual receipt to the sender.
@@ -74,7 +77,8 @@ An optional positive-revocation predicate distinguishes an identified PID/start
 stamp or account change from a temporarily false current fence. Proven revocation
 flushes `dropped: revoked authority` before removing the item and notifying through
 the existing notice seam. After admission, busy, questions, holds and missing
-dispatch evidence keep the item pending. Phase 1 adds no shared payload store or live probe.
+dispatch evidence keep the item queued/pending. The queue store is node-bound, not
+shared cross-node storage; no live probe is added.
 
 - ID-first host selection ([#3607](https://github.com/danswett/agent-bridge/issues/3607)): `machine` is an exact present host device ID (32 hex digits; publishers use canonical lowercase and comparisons are exact). Names are display only; names, fragments and a name-reusing successor never retarget. Unknown or offline IDs refuse loudly with the ID, before signing or opening a channel; the host never retries or falls back to HA.
 - Sender boundary: this cut acquires no session roster. The pipe still takes the receiver's exact session node, and the receiver retains its existing full-ID/node resolution and final-effect fences below. No role IDs or claims are introduced.
@@ -189,7 +193,7 @@ journal is **memory only, 150 s**: a restart forgets it, and a lookup after one 
 2. Then run `agent-bridge-host agents lite kill [--profile <name>]` (L6) at a machine's own command line; it is
    refused inside an agent session. It turns that machine off at once: it saves a new kill epoch, sets
    `agentMessaging.remote` to `off` and cancels the sends in flight there (they end `unconfirmed`). If the setting
-   cannot be written (another part of `config.json` is invalid), the kill record holds the
+   cannot be written (any section of `config.json` has a problem, `agentMessaging` or a name read as it included), the kill record holds the
    machine off (the command exits 0 when it does; it exits 1 only if messaging is still on afterwards), across restarts, until a start can write the setting off. Within about 5 seconds the running host
    tells each host the relay lists as present on this account, which turns off too; it retries a host that
    answers with an error or has not taken the epoch. A kill is believed only from such a host whose channel key

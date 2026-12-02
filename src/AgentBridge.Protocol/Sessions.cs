@@ -475,6 +475,8 @@ public sealed record Session
     // Restored by the host after a reboot or a crash (#780, RestoreProtocol). Absent otherwise,
     // and from a host that does not restore.
     public SessionRestored? Restored { get; init; }
+    // Opt-in session.get only: not part of list pages or subscriptions.
+    public SessionQueue? Queue { get; init; }
 
     // The list and event form: everything but the tool history.
     public Session WithoutHistory() => Activity.History is null ? this : this with { Activity = Activity with { History = null } };

@@ -13,6 +13,8 @@ public sealed class FleetNames
     readonly string path;
     readonly object gate = new();
     Dictionary<string, string> names;
+    // Signal-only handlers: commits notify under the store gate.
+    public event Action? Committed;
 
     public FleetNames(string folder)
     {
@@ -43,6 +45,7 @@ public sealed class FleetNames
             // Publish the in-memory change only after the durable replacement succeeds.
             DurableFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(next, ProtocolJson.Options));
             names = next;
+            Committed?.Invoke();
         }
         return new { id, name = value };
     }

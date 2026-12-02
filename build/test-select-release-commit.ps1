@@ -1,5 +1,6 @@
 # Checks build/select-release-commit.ps1 against fixtures: nothing is read from GitHub.
 #
+#   dotnet build tools/AgentBridge.Quality -c Release
 #   pwsh build/test-select-release-commit.ps1
 #
 # What it guards: the release train publishes the newest main commit whose FAST lane passed (ci.yml's
@@ -125,8 +126,6 @@ Check 'FULL packages: no Arm64 package is incomplete' (Get-FullPackages (Names 1
 Check 'FULL packages: no x64 SBOM is incomplete' (Get-FullPackages (Names 103 @('sbom-win-x64-0.1.103')) 103).Complete $false
 Check 'FULL packages: packages under FULL''s own run number are not the FAST run''s' (Get-FullPackages (Names 7) 103).Complete $false
 Check 'FULL packages: none at all is incomplete and names what is missing' ((Get-FullPackages @() 103).Missing.Count -gt 0) $true
-Check 'the FULL run is looked up by head_sha' ((Get-FullRunsPath 'o/r' ('a' * 40)) -match 'workflows/full\.yml/runs\?head_sha=a{40}') $true
-Check 'the FULL run is never looked up by branch' ((Get-FullRunsPath 'o/r' ('a' * 40)) -match 'branch=') $false
 Check 'a run with an Arm64 SBOM missing (packages incomplete) is not publishable' (Pick @((Run 'sha103' 103 -fullFresh $false), (Run 'sha102' 102))) 'sha102'
 Check 'a failed x64 app job is not a pass' (Pick @((Run 'sha103' 103 -x64 failure), (Run 'sha102' 102))) 'sha102'
 Check 'a cancelled run counts when quality-gate and both apps succeeded' (Pick @((Run 'sha103' 103 -conclusion cancelled))) 'sha103'
@@ -179,21 +178,6 @@ Check "a null descendant answer is not a yes" ((Select-ReleaseCommit -Runs @((Ru
 Check "signing unset may publish" (Signed "") "published"
 foreach ($v in "True", "TRUE", " true", "true ", "yes", "1") { Check "signing $v refuses" (Signed $v) "refused" }
 foreach ($v in "false", "False", " FALSE ", $null) { Check "signing $v may publish" (Signed $v) "published" }
-
-# A FULL run counts for a commit by its head_sha, a main branch and an event of this repository's own: a push, a workflow_run, or a run BY HAND on main (a workflow_run run reports the default
-# branch's tip as its head_sha, so only a by-hand run on main names an older commit; Pages needs it to deploy one). A by-hand run on a BRANCH never counts: no one may deploy a branch's PWA by
-# dispatching FULL on it (#4503, Q10's condition B).
-$sha = 'a' * 40; $other = 'b' * 40
-function Row([string]$evt, [string]$branch, [string]$head = $sha, [string]$repo = '') { $r = "9`tsuccess`t$head`t$evt`t$branch"; if ($repo) { $r += "`t$repo" }; $r }
-foreach ($evt in 'push', 'workflow_run', 'workflow_dispatch') { Check "a FULL $evt run on main at the commit counts" ((Select-FullRunRow @(Row $evt 'main') $sha).Id) '9' }
-Check 'a by-hand FULL run on a BRANCH at the commit is ignored' (Select-FullRunRow @(Row 'workflow_dispatch' 'topic') $sha) $null
-Check 'a by-hand FULL run on a branch NAMED like main but with a prefix is ignored' (Select-FullRunRow @(Row 'workflow_dispatch' 'refs/heads/main') $sha) $null
-Check 'a by-hand FULL run on main at ANOTHER commit is ignored' (Select-FullRunRow @(Row 'workflow_dispatch' 'main' $other) $sha) $null
-foreach ($evt in 'pull_request', 'pull_request_target', 'schedule', 'merge_group', '') { Check "a FULL '$evt' run is ignored" (Select-FullRunRow @(Row $evt 'main') $sha) $null }
-Check 'a by-hand run of a fork on main is ignored' (Select-FullRunRow @(Row 'workflow_dispatch' 'main' $sha 'evil/r') $sha 'o/r') $null
-Check 'a by-hand run of this repository on main counts when the row names its repository' ((Select-FullRunRow @(Row 'workflow_dispatch' 'main' $sha 'o/r') $sha 'o/r').Id) '9'
-Check 'a row that names a repository is ignored when none is given to compare with' (Select-FullRunRow @(Row 'workflow_dispatch' 'main' $sha 'o/r') $sha) $null
-Check 'the first row that counts wins: a branch run before a main run is skipped' ((Select-FullRunRow @((Row 'workflow_dispatch' 'topic'), (Row 'workflow_dispatch' 'main')) $sha).Id) '9'
 
 if ($failures) { Write-Host "$failures failed"; exit 1 }
 Write-Host 'all passed'

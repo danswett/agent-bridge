@@ -23,7 +23,8 @@ $permissions = [regex]::Match($gate, '(?ms)^    permissions:\r?\n(.*?)(?=^    \S
 $scopes = @($permissions -split '\r?\n' | ForEach-Object { ($_ -replace '\s+#.*$', '').Trim() } | Where-Object { $_ -and $_ -notmatch '^#' } | Sort-Object)
 Require ($text -match '(?m)^permissions: \{\}\r?$' -and $scopes.Count -eq 3 -and ($scopes -join ',') -ceq 'actions: read,contents: read,pages: read') 'the gate must have exactly actions:read, contents:read and pages:read with no inherited or added writes'
 $build = [regex]::Match($text, '(?ms)^  build:\r?\n(.*?)^  deploy:').Groups[1].Value
-Require ($text -match '-GetFull' -and $text -match 'Get-FullRunsPath' -and $text -match 'Select-FullRunRow') 'Pages must read the commit''s FULL run, found by head_sha with the release train''s helpers, never deploy on the FAST run alone'
+Require ($gate -match 'release-full-run --repository \$env:GITHUB_REPOSITORY --sha \$sha' -and $gate -match 'release-full-run --sha \$sha --rows' -and $gate -match '-GetFull') 'Pages must use the native release FULL lookup and selection boundary for the exact commit'
+Require ($gate -match 'dotnet build tools/AgentBridge.Quality -c Release' -and $gate -match 'actions/cache@' -and $gate -notmatch '\. ./build/select-release-commit\.ps1') 'Pages must build the native boundary with a restore cache, not load its retired PowerShell helpers'
 Require ($build -cmatch "(?m)^    if: needs\.gate\.outputs\.deploy == 'true'\r?$") 'the build must wait for the gate deploy output'
 $deploy = [regex]::Match($text, '(?ms)^  deploy:\r?\n(.*)').Groups[1].Value
 $guard = [regex]::Match($deploy, '(?m)^\s+run: (if \(\$env:GITHUB_EVENT_NAME[^\r\n]+)').Groups[1].Value
@@ -35,7 +36,6 @@ foreach ($case in @(@('workflow_dispatch', '1', $false), @('workflow_dispatch', 
 }
 Require ($text -match 'quality/pages-gate\.ps1' -and $text -notmatch 'commits/main') 'the gate must skip only a commit already live or older, not one that is not main''s tip'
 Require ($text -match 'quality/pages-candidate\.ps1' -and $text -match 'per_page=20' -and $text -notmatch 'workflow_run\.conclusion') 'Pages must select bounded same-SHA named-job evidence, not the whole CI conclusion'
-Require ($text -match '-GetFull' -and $text -match 'Get-FullRunsPath' -and $text -match 'Select-FullRunRow') 'Pages must read the commit''s FULL run, found by head_sha with the release train''s helpers, never deploy on the FAST run alone'
 Require ($build -cmatch '(?m)^          TARGET_SHA: \$\{\{ needs\.gate\.outputs\.sha \|\| inputs\.ref \|\| github\.sha \}\}\r?$') 'the build must prefer the tested SHA, then the manual rollback ref, then the current SHA'
 Require ($build -match 'merge-base --is-ancestor \"\$TARGET_SHA\" origin/main') 'the build job must prove the commit is on main before building it'
 Require ($build -notmatch '(?m)^\s+ref: ') 'the build job must not check out an event-supplied ref (CodeQL cache-poisoning)'
