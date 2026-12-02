@@ -306,8 +306,8 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
             : new ApplicationException("private callback detail");
         await using var service = Service(async ct =>
         {
-            using var callback = ct.Register(() => throw fault);
             var pending = Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            using var callback = ct.Register(() => throw fault);
             entered.TrySetResult();
             await pending;
             return Evidence;
