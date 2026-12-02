@@ -19,6 +19,9 @@ static class ReplyConfirmDelays
     internal static string[] DefaultPaths(string root) => Directory.Exists(root)
         ? Directory.EnumerateDirectories(root).SelectMany(p => new[] { Path.Combine(p, "logs", "host.log.1"), Path.Combine(p, "logs", "host.log") }).Where(File.Exists).ToArray() : [];
 
+    [QualityCommand("reply-confirm-delays", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args.ToArray(), output);
+
     internal static int Run(string[] args, TextWriter output)
     {
         var paths = new List<string>();

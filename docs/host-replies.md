@@ -282,6 +282,19 @@ that space trimmed away, every Claude reply read as a box that had changed and w
   from what it is given and leaves the rest in its box unsent, so a reply `"\u3164/"`
   could leave a bare `/` there ([#448](https://github.com/danswett/agent-bridge/issues/448)).
   A box holding one is refused ("holds a command that a reply would run").
+- Claude's top rule may carry a label
+  ([#4791](https://github.com/danswett/agent-bridge/issues/4791)). The shape is a hypothesis
+  from a person's screenshots of one session, where it looked like the session's name; no such
+  screen has been captured. Only this counts: at the left edge, at least seven `─`, one space,
+  a label of 1 to 60 characters with no box-drawing, block or control character and no white
+  space at either end, one space, then one or more `─` to the end. It counts only as the
+  **top** rule: the bottom is still the lowest unlabeled rule, so a labeled line never closes a
+  box. Under a labeled top, any labeled line below the bottom refuses the screen; under an
+  unlabeled top such a line is ignored. The dialog words refuse from the top rule down, the
+  label included. A box found this way is typed into **only while it is empty** (or shows
+  exactly `Press up to edit queued messages`), whatever `claudeBusyQueue` says, so a suggested
+  prompt in it is refused too. The label is among the rows the first key is held to, so a label
+  that changes in between types nothing. Any other line is not a rule, and the box is not found.
 - Codex 0.165: the last row starting `›` with "? for shortcuts" in the footer below it,
   which Codex shows only while nothing is typed (idle or working; the box's own text is one
   of several placeholders). An approval's first option also starts `›`, but has no such
