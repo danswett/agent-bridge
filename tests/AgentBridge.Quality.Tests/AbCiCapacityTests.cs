@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Xunit;
 
 namespace AgentBridge.Quality.Tests;
@@ -28,6 +29,11 @@ public sealed class AbCiCapacityTests
 
         Assert.True(result.Ok);
         Assert.Equal((2, 1, 1, 0), (result.Online, result.Busy, result.Idle, result.Queued));
+        Assert.Equal(new[]
+        {
+            "ab-ci pool: 2 online (1 busy, 1 idle), 0 offline; 0 ab-ci job(s) queued, oldest 0 s",
+            "OK: the pool keeps up"
+        }, result.Lines);
     }
 
     [Fact]
@@ -58,6 +64,20 @@ public sealed class AbCiCapacityTests
 
         Assert.False(result.Ok);
         Assert.Contains(result.Lines, l => l.Contains("95 s", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Every_capacity_failure_line_is_preserved()
+    {
+        var result = Check(Runners(Runner("a", online: false)), Jobs(Job(95)));
+        Assert.Equal(new[]
+        {
+            "ab-ci pool: 0 online (0 busy, 0 idle), 1 offline; 1 ab-ci job(s) queued, oldest 95 s",
+            "FAIL: 0 ab-ci runner(s) online, fewer than 1",
+            "FAIL: 1 ab-ci job(s) queued, more than 0: add runners or set AB_CI_SELF_HOSTED back",
+            "FAIL: an ab-ci job has waited 95 s, longer than 60 s",
+            "Not OK: leave AB_CI_SELF_HOSTED unset, or set it back"
+        }, result.Lines);
     }
 
     [Fact]
@@ -94,7 +114,7 @@ public sealed class AbCiCapacityTests
             var output = new StringWriter();
 
             Assert.Equal(1, Program.Run(args, output));
-            Assert.Equal(0, Program.Run([.. args, "--max-queued", "1"], new StringWriter()));
+            Assert.Equal(0, Program.Run([.. args, "--max-queued", "0", "--max-queued", "1"], new StringWriter()));
             Assert.Contains("1 ab-ci job(s) queued", output.ToString(), StringComparison.Ordinal);
         }
         finally { Directory.Delete(dir, recursive: true); }
@@ -106,4 +126,116 @@ public sealed class AbCiCapacityTests
     [InlineData("{}")]
     public void Input_this_check_cannot_read_throws_rather_than_passing(string runners)
         => Assert.ThrowsAny<Exception>(() => Check(runners, Jobs()));
+
+    static Dictionary<string, string> LiveOptions() => new() { ["live"] = "true", ["now"] = Now.ToString("O") };
+
+    sealed class Api
+    {
+        public Dictionary<string, string> Answers { get; } = new()
+        {
+            ["actions/runners?per_page=100"] = Runners(Runner("a")),
+            ["actions/runs?status=queued&per_page=30"] = """{"workflow_runs":[{"id":7}]}""",
+            ["actions/runs?status=in_progress&per_page=30"] = """{"workflow_runs":[{"id":8}]}""",
+            ["actions/runs/7/jobs?filter=latest&per_page=100"] = """{"total_count":0,"jobs":[]}""",
+            ["actions/runs/8/jobs?filter=latest&per_page=100"] = """{"total_count":0,"jobs":[]}"""
+        };
+        public List<string> Calls { get; } = [];
+        public JsonDocument Read(string path)
+        {
+            Calls.Add(path);
+            return JsonDocument.Parse(Answers[path[(path.IndexOf("/actions/", StringComparison.Ordinal) + 1)..]]);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(61, 1)]
+    public void Live_collection_keeps_the_evaluators_exact_output(int wait, int expected)
+    {
+        var api = new Api();
+        var jobs = wait == 0 ? Jobs() : Jobs(Job(wait));
+        api.Answers["actions/runs/8/jobs?filter=latest&per_page=100"] = jobs.Replace("{\"jobs\":", "{\"total_count\":1,\"jobs\":", StringComparison.Ordinal);
+        var options = LiveOptions();
+        var output = new StringWriter();
+
+        Assert.Equal(expected, AbCiCapacity.Run(options, output, api.Read));
+        var result = Check(Runners(Runner("a")), jobs);
+        Assert.Equal(string.Join(Environment.NewLine, result.Lines) + Environment.NewLine, output.ToString());
+        Assert.Equal(new[]
+        {
+            "repos/danswett/agent-bridge/actions/runners?per_page=100",
+            "repos/danswett/agent-bridge/actions/runs?status=queued&per_page=30",
+            "repos/danswett/agent-bridge/actions/runs/7/jobs?filter=latest&per_page=100",
+            "repos/danswett/agent-bridge/actions/runs?status=in_progress&per_page=30",
+            "repos/danswett/agent-bridge/actions/runs/8/jobs?filter=latest&per_page=100"
+        }, api.Calls);
+    }
+
+    [Fact]
+    public void Custom_repository_run_and_capacity_limits_are_forwarded_and_duplicate_runs_count_once()
+    {
+        var api = new Api();
+        api.Answers["actions/runs?status=queued&per_page=2"] = """{"workflow_runs":[{"id":7}]}""";
+        api.Answers["actions/runs?status=in_progress&per_page=2"] = """{"workflow_runs":[{"id":7}]}""";
+        api.Answers["actions/runs/7/jobs?filter=latest&per_page=100"] = """{"total_count":1,"jobs":[]}"""
+            .Replace("[]", $"[{Job(95)}]", StringComparison.Ordinal);
+        var options = LiveOptions();
+        options["repository"] = "other/.github"; options["runs"] = "2";
+        options["max-queued"] = "1"; options["max-wait"] = "100"; options["min-online"] = "1";
+        var output = new StringWriter();
+
+        Assert.Equal(0, AbCiCapacity.Run(options, output, api.Read));
+        Assert.All(api.Calls, p => Assert.StartsWith("repos/other/.github/", p, StringComparison.Ordinal));
+        Assert.Contains("1 ab-ci job(s) queued, oldest 95 s", output.ToString(), StringComparison.Ordinal);
+        options["min-online"] = "2";
+        Assert.Equal(1, AbCiCapacity.Run(options, new StringWriter(), api.Read));
+    }
+
+    [Theory]
+    [InlineData("actions/runners?per_page=100", "couldn't list the runners: the token needs administration read")]
+    [InlineData("actions/runs?status=queued&per_page=30", "couldn't list queued runs")]
+    [InlineData("actions/runs?status=in_progress&per_page=30", "couldn't list in_progress runs")]
+    [InlineData("actions/runs/7/jobs?filter=latest&per_page=100", "couldn't read run 7's jobs")]
+    public void Failed_reads_exit_2_with_the_failed_operation_and_never_report_capacity(string path, string diagnostic)
+    {
+        var api = new Api();
+        var output = new StringWriter();
+        JsonDocument Read(string p) => p.EndsWith(path, StringComparison.Ordinal)
+            ? throw new InvalidOperationException("gh failed (403)") : api.Read(p);
+
+        Assert.Equal(2, AbCiCapacity.Run(LiveOptions(), output, Read));
+        Assert.Contains(diagnostic, output.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("pool:", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("actions/runners?per_page=100", "{\"total_count\":101,\"runners\":[]}", "more than 100 runners")]
+    [InlineData("actions/runs/7/jobs?filter=latest&per_page=100", "{\"total_count\":101,\"jobs\":[]}", "more than 100 jobs in run 7")]
+    [InlineData("actions/runners?per_page=100", "not json", "couldn't list the runners")]
+    [InlineData("actions/runs?status=queued&per_page=30", "{}", "ab-ci-capacity:")]
+    public void Incomplete_or_malformed_reads_are_never_a_pass(string path, string response, string diagnostic)
+    {
+        var api = new Api(); api.Answers[path] = response;
+        var output = new StringWriter();
+        Assert.Equal(2, AbCiCapacity.Run(LiveOptions(), output, api.Read));
+        Assert.Contains(diagnostic, output.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("OK: the pool keeps up", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("--runs", "0")]
+    [InlineData("--runs", "101")]
+    [InlineData("--repository", "../other/repo")]
+    [InlineData("--runners", "file")]
+    [InlineData("--jobs", "dir")]
+    [InlineData("--max-queued", "bad")]
+    [InlineData("--max-wait", "bad")]
+    [InlineData("--min-online", "bad")]
+    [InlineData("--now", "bad")]
+    public void Invalid_live_options_fail_before_any_api_read(string name, string value)
+    {
+        var options = LiveOptions(); options[name[2..]] = value;
+        Assert.Equal(2, AbCiCapacity.Run(options, new StringWriter(), _ => throw new Xunit.Sdk.XunitException("Unexpected API read")));
+        Assert.Equal(2, Program.Run(["ab-ci-capacity", "--live", name, value], new StringWriter()));
+    }
 }

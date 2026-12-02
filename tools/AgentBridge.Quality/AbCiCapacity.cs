@@ -7,7 +7,7 @@ namespace AgentBridge.Quality;
 /// The capacity check before <c>AB_CI_SELF_HOSTED</c> is set to <c>true</c>, and while it is (quality/README.md, "CI:
 /// speed, runners and what gates main", capacity first; #2454): the ab-ci pool has enough runners online and its queue
 /// moves, no more than <c>--max-queued</c> ab-ci jobs waiting and none waiting longer than <c>--max-wait</c>. It reads
-/// what quality/ab-ci-capacity.ps1 fetched: the repository's runners (GET /repos/{repo}/actions/runners, which needs
+/// snapshots or, with --live, the repository's runners (GET /repos/{repo}/actions/runners, which needs
 /// administration read) and the jobs of its queued and in-progress runs. Input it can't read throws: unread is never a pass.
 /// </summary>
 static class AbCiCapacity
@@ -16,10 +16,13 @@ static class AbCiCapacity
 
     public const string Usage = """
           ab-ci-capacity --runners FILE --jobs DIR [--max-queued N] [--max-wait SECONDS] [--min-online N] [--now ISO-8601]
-              The ab-ci pool's capacity check (quality/ab-ci-capacity.ps1 fetches its input): FILE is the repository's
+          ab-ci-capacity --live [--repository OWNER/REPO] [--runs N] [--max-queued N] [--max-wait SECONDS] [--min-online N]
+              The ab-ci pool's capacity check: --live reads GitHub through gh (administration read required);
+              repository defaults to danswett/agent-bridge, runs to 30 per status (1..100). Otherwise FILE is the repository's
               runners (GET actions/runners), DIR holds one jobs JSON per queued or in-progress run. Exits 1 when fewer
               than --min-online (1) ab-ci runners are online, more than --max-queued (0) ab-ci jobs are queued, or one
               has waited longer than --max-wait (60) seconds; set AB_CI_SELF_HOSTED to true only while it exits 0.
+              Exit 2 means unreadable input; --live refuses more than 100 runners or jobs in a run. It changes no settings.
         """;
 
     public sealed record Result(bool Ok, int Online, int Busy, int Idle, int Queued, TimeSpan OldestWait, IReadOnlyList<string> Lines);
@@ -59,16 +62,87 @@ static class AbCiCapacity
             && labels.EnumerateArray().Any(l => string.Equals(name(l), Label, StringComparison.OrdinalIgnoreCase));
 
     [QualityCommand("ab-ci-capacity", Usage, 9)]
-    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(Program.ParseOptions(args), output);
-
-    public static int Run(Dictionary<string, string> options, TextWriter output)
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
     {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Count; i++)
+        {
+            var name = args[i];
+            if (name == "--live") { options["live"] = "true"; continue; }
+            if (name is not ("--repository" or "--runs" or "--runners" or "--jobs" or "--now" or "--max-queued" or "--max-wait" or "--min-online"))
+                throw new ArgumentException($"Unexpected argument '{name}'.");
+            if (i + 1 >= args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                throw new ArgumentException($"{name} needs a value.");
+            options[name[2..]] = args[++i];
+        }
+        return Run(options, output);
+    }
+
+    public static int Run(Dictionary<string, string> options, TextWriter output, Func<string, JsonDocument>? read = null)
+    {
+        if (options.ContainsKey("live"))
+        {
+            try
+            {
+                if (options.ContainsKey("runners") || options.ContainsKey("jobs"))
+                    throw new ArgumentException("--live cannot be combined with --runners or --jobs.");
+                var repository = options.GetValueOrDefault("repository") ?? "danswett/agent-bridge";
+                if (!System.Text.RegularExpressions.Regex.IsMatch(repository, @"\A[a-zA-Z0-9_-][a-zA-Z0-9_.-]*/[a-zA-Z0-9_.-]+\z"))
+                    throw new ArgumentException("--repository needs OWNER/REPO.");
+                var runs = Number(options, "runs", 30);
+                if (runs is < 1 or > 100) throw new ArgumentException("--runs must be 1..100.");
+                var maxQueued = Number(options, "max-queued", 0);
+                var maxWait = TimeSpan.FromSeconds(Number(options, "max-wait", 60));
+                var minOnline = Number(options, "min-online", 1);
+                DateTimeOffset? now = options.ContainsKey("now") ? Now(options) : null;
+                read ??= GhCli.Instance.Rest;
+                using var runnersDoc = Read($"repos/{repository}/actions/runners?per_page=100", "list the runners: the token needs administration read");
+                if (runnersDoc.RootElement.GetProperty("total_count").GetInt32() > 100)
+                    throw new InvalidOperationException("more than 100 runners: page through them before trusting this check");
+                var collectedJobs = new Dictionary<long, string>();
+                foreach (var status in new[] { "queued", "in_progress" })
+                {
+                    using var runDoc = Read($"repos/{repository}/actions/runs?status={status}&per_page={runs}", $"list {status} runs");
+                    foreach (var run in runDoc.RootElement.GetProperty("workflow_runs").EnumerateArray())
+                    {
+                        var id = run.GetProperty("id").GetInt64();
+                        using var jobDoc = Read($"repos/{repository}/actions/runs/{id}/jobs?filter=latest&per_page=100", $"read run {id}'s jobs");
+                        if (jobDoc.RootElement.GetProperty("total_count").GetInt32() > 100)
+                            throw new InvalidOperationException($"more than 100 jobs in run {id}: page through them before trusting this check");
+                        collectedJobs[id] = jobDoc.RootElement.GetRawText();
+                    }
+                }
+                return Write(Evaluate(runnersDoc.RootElement.GetRawText(), collectedJobs.OrderBy(j => j.Key).Select(j => j.Value),
+                    now ?? DateTimeOffset.UtcNow, maxQueued, maxWait, minOnline), output);
+
+                JsonDocument Read(string path, string action)
+                {
+                    try { return read(path); }
+                    catch (Exception e) when (e is InvalidOperationException or JsonException or System.ComponentModel.Win32Exception)
+                    { throw new InvalidOperationException($"couldn't {action} ({e.Message})", e); }
+                }
+            }
+            catch (Exception e) when (e is ArgumentException or InvalidOperationException or JsonException or KeyNotFoundException or FormatException or OverflowException)
+            {
+                output.WriteLine($"ab-ci-capacity: {e.Message}");
+                return 2;
+            }
+        }
+        if (options.ContainsKey("repository") || options.ContainsKey("runs"))
+            throw new ArgumentException("--repository and --runs require --live.");
         var runners = options.GetValueOrDefault("runners") ?? throw new ArgumentException("ab-ci-capacity needs --runners FILE.");
         var jobs = options.GetValueOrDefault("jobs") ?? throw new ArgumentException("ab-ci-capacity needs --jobs DIR.");
-        var now = options.TryGetValue("now", out var n) ? DateTimeOffset.Parse(n, CultureInfo.InvariantCulture) : DateTimeOffset.UtcNow;
-        int Number(string key, int fallback) => options.TryGetValue(key, out var v) ? int.Parse(v, CultureInfo.InvariantCulture) : fallback;
         var result = Evaluate(File.ReadAllText(runners), Directory.EnumerateFiles(jobs, "*.json").Order(StringComparer.Ordinal).Select(File.ReadAllText),
-            now, Number("max-queued", 0), TimeSpan.FromSeconds(Number("max-wait", 60)), Number("min-online", 1));
+            Now(options), Number(options, "max-queued", 0), TimeSpan.FromSeconds(Number(options, "max-wait", 60)), Number(options, "min-online", 1));
+        return Write(result, output);
+    }
+
+    static DateTimeOffset Now(Dictionary<string, string> options)
+        => options.TryGetValue("now", out var n) ? DateTimeOffset.Parse(n, CultureInfo.InvariantCulture) : DateTimeOffset.UtcNow;
+    static int Number(Dictionary<string, string> options, string key, int fallback)
+        => options.TryGetValue(key, out var v) ? int.Parse(v, CultureInfo.InvariantCulture) : fallback;
+    static int Write(Result result, TextWriter output)
+    {
         foreach (var line in result.Lines) { output.WriteLine(line); }
         return result.Ok ? 0 : 1;
     }

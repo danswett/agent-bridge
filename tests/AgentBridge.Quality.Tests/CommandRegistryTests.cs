@@ -69,10 +69,13 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               posts it on the quality epic. --max-logs (default 30) caps the failed CI test jobs
               whose logs are read for the tests that failed.
           ab-ci-capacity --runners FILE --jobs DIR [--max-queued N] [--max-wait SECONDS] [--min-online N] [--now ISO-8601]
-              The ab-ci pool's capacity check (quality/ab-ci-capacity.ps1 fetches its input): FILE is the repository's
+          ab-ci-capacity --live [--repository OWNER/REPO] [--runs N] [--max-queued N] [--max-wait SECONDS] [--min-online N]
+              The ab-ci pool's capacity check: --live reads GitHub through gh (administration read required);
+              repository defaults to danswett/agent-bridge, runs to 30 per status (1..100). Otherwise FILE is the repository's
               runners (GET actions/runners), DIR holds one jobs JSON per queued or in-progress run. Exits 1 when fewer
               than --min-online (1) ab-ci runners are online, more than --max-queued (0) ab-ci jobs are queued, or one
               has waited longer than --max-wait (60) seconds; set AB_CI_SELF_HOSTED to true only while it exits 0.
+              Exit 2 means unreadable input; --live refuses more than 100 runners or jobs in a run. It changes no settings.
           trivy-db [--cache-dir DIR] [--fallback-dir DIR] [--trivy EXE] [--output FILE]
               Download the vulnerability database, falling back to a saved database under 48 hours old.
           release-spacing --releases FILE --now TIMESTAMP
