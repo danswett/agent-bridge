@@ -4,6 +4,8 @@ namespace AgentBridge.Host.Delivery.Launch;
 
 public sealed partial class LaunchService
 {
+    public bool RegistryLaunchReady => Available && BusyReason(status: true) is null;
+
     static readonly TimeSpan RegistryOffersKeep = TimeSpan.FromSeconds(20);
     static readonly FleetLaunchOffer UnknownRegistryOffers = new(1, false, [], []);
     readonly Lock registryOffersGate = new();

@@ -18,6 +18,7 @@
   <ItemGroup>
     <Compile Include="..\..\src\AgentBridge.Transport\ProfileFolders.cs" Link="ProfileFolders.cs" />
     <InternalsVisibleTo Include="AgentBridge.Quality.Tests" />
+    <EmbeddedResource Include="..\..\quality\efficiency-baseline.schema.json" LogicalName="AgentBridge.Quality.efficiency-baseline.schema.json" />
   </ItemGroup>
 
 </Project>
