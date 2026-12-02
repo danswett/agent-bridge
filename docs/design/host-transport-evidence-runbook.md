@@ -238,7 +238,9 @@ Confirmed failures below require immediate rollback/reset. Unreadable/unattribut
 ## Required wrapper flip and rollback (pending, not shipped here)
 
 After 20 consecutive clean launches and their late checks, switch the launch default to Host through the
-normal gated Fleet change, with monitoring/automatic rollback in place. Dispatcher `FleetLaunch.psm1` uses native `session.launch` and is EXCLUDED: no HA calls or `launchGrant`/`hostTargets`/`launchTransport` rollback settings exist there.
+normal gated Fleet change, with monitoring/automatic rollback in place. Dispatcher `FleetLaunch.psm1` already uses
+native `session.launch` and is EXCLUDED: no HA launch calls or `launchGrant`/`hostTargets`/`launchTransport` rollback settings exist there.
+Separate dispatcher qualification is still to be defined and met (inventory A7); this wrapper canary cannot supply it.
 
 - **Today:** the wrapper defaults to HA; `-Grant`/`-TargetNode` alone do NOT select Host. Canary calls use `launch-remote.ps1 -Transport Host -Grant <grant id> -TargetNode <node id> -Name 'SG Worker <n>' -Workspace <label> -Prompt <text> -Permissions 'Allow all'`.
 - **Required flip:** change the default for launches only after qualification; preserve plain `-End` and unsupported-mode HA routes. Implement the one-setting selector/automatic rollback before request 1; this is a prerequisite, not a shipped feature claim.
