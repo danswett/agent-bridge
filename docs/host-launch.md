@@ -36,6 +36,22 @@ errors log only the exception type, never its potentially credential-bearing mes
 Non-HA launches and all credential handling stay unchanged;
 providing this URL does not itself establish that an HA agent credential is available.
 
+## Terminal process isolation
+
+On Windows, every host launch owns a separate `conhost.exe -ForceNoHandoff` process,
+not a window in the shared Windows Terminal process. This applies equally to new
+sessions, reboot restore and `fleet.resume`; their existing admission checks are
+unchanged. A short-lived `agent-bridge-host --session-console` bootstrap receives
+the already-validated client command over a random, same-user-only pipe, starts it
+in that console with the selected working directory and environment, and reports
+the actual client PID and creation time. No prompt or credential is written to a
+temporary script. Batch quoting and command-length limits are unchanged. The console
+opens normally (or hidden for an explicitly hidden starter), with the original
+executable's initial title; the agent can update its title as before. A failed
+bootstrap closes only its own console and fails the launch, never falls back to
+Windows Terminal. This deliberately trades Terminal's tabs for per-session crash
+isolation ([scope](https://github.com/danswett/agent-bridge/issues/5047), items 1-3).
+
 ## Fleet launch provenance
 
 The host's fleet launch route persists `grant: "fleet"` in `launch-provenance.json`
@@ -232,11 +248,9 @@ From `hooks/daemon-launch.ps1` (`Use-DaemonLaunchRequest`, `Resolve-DaemonReques
   daemon runs unelevated in the user's logon session (a logon task, hidden through a `.vbs`),
   so the agent's console is a normal window on the person's desktop. No window title is set
   on Windows.
-* **Width.** The host's launches (Windows) open the agent's console in a normal window, shown
-  as any program started from the desktop is. When Windows Terminal is the
-  default terminal it takes the console over (tabs, scrollbars, a live title), and the person
-  can type into it at the machine; otherwise the console host shows it. The width is whatever
-  that window gives. #1160 made the host start every launch minimized and widen its console to
+* **Width.** The host's launches (Windows) open the agent's dedicated console in a normal
+  conhost window, independent of the default terminal. The person can type into it at
+  the machine; the width is whatever that window gives. #1160 made the host start every launch minimized and widen its console to
   250 columns, so a long Copilot form's tab bar would show every title; the console host then
   kept the console, and the session opened as a bare console window instead of in Windows
   Terminal, without tabs, with a cut-off footer and a stale title, and the owner could not type

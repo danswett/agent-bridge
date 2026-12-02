@@ -346,10 +346,78 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Fact]
-    public void A_launched_console_is_shown_normally_so_Windows_Terminal_takes_it_and_a_hidden_one_stays_hidden()
+    public void A_launched_console_is_shown_normally_and_a_hidden_one_stays_hidden()
     {
         Assert.Equal(new ConsoleStartup.Shape(ConsoleStartup.UseShowWindow, ConsoleStartup.ShowNormal), ConsoleStartup.For(hidden: false));
         Assert.Equal(ConsoleStartup.Hide, ConsoleStartup.For(hidden: true).Show);
+    }
+
+    [Theory]
+    [InlineData(@"C:\bin\copilot.exe")]
+    [InlineData(@"C:\npm & tools\copilot.cmd")]
+    public void Agent_consoles_use_a_dedicated_conhost_and_preserve_the_exact_client_command(string executable)
+    {
+        var spec = new StartSpec(executable, ["--session-id", "S", .. Nasty], root);
+        var plan = ConsoleStartup.Command(spec, "fixture-pipe", hidden: false, out var problem);
+        Assert.Null(problem);
+        Assert.NotNull(plan);
+        var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        Assert.Equal(Path.Combine(system, "conhost.exe"), plan.Console.Application);
+        Assert.Equal(WindowsCommandLine.For(Path.Combine(system, "conhost.exe"),
+            ["-ForceNoHandoff", "--", Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe"), "--session-console", "fixture-pipe"], out _)!.Value.CommandLine,
+            plan.Console.CommandLine);
+        var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out _)!.Value;
+        Assert.Equal((client.Application, client.CommandLine), (plan.Application, plan.CommandLine));
+        Assert.False(plan.Hidden);
+        Assert.DoesNotContain("wt.exe", plan.Console.CommandLine, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("--session-id", plan.Console.CommandLine);
+    }
+
+    [Fact]
+    public void Isolation_still_refuses_client_lines_that_exceed_the_shell_limit()
+    {
+        Assert.Null(ConsoleStartup.Command(new(@"C:\npm\copilot.cmd", ["-i", new string('a', 9000)], root),
+            "fixture-pipe", false, out var problem));
+        Assert.Contains("cmd.exe takes at most 8191", problem);
+    }
+
+    [WindowsFact]
+    public async Task The_console_bootstrap_transfers_the_raw_line_and_returns_the_agent_identity_without_launching_anything()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var pipe = SessionConsole.Server(out var name);
+        var plan = ConsoleStartup.Command(new(@"C:\npm & tools\copilot.cmd", Nasty, root), name, true, out _)!;
+        var identity = new Started(4242, DateTimeOffset.UtcNow);
+        var bootstrap = Task.Run(() =>
+        {
+            if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException(); }
+            return SessionConsole.Run(name, (application, commandLine, hidden) =>
+            {
+                Assert.Equal((plan.Application, plan.CommandLine, true), (application, commandLine, hidden));
+                return identity;
+            });
+        });
+        Assert.Equal(identity, SessionConsole.Exchange(pipe, plan));
+        Assert.Equal(0, await bootstrap);
+    }
+
+    [WindowsFact]
+    public async Task A_failed_console_bootstrap_reports_failure_instead_of_a_started_session()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var pipe = SessionConsole.Server(out var name);
+        var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root), name, false, out _)!;
+        var bootstrap = Task.Run(() =>
+        {
+            if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException(); }
+            return SessionConsole.Run(name, (_, _, _) => throw new System.ComponentModel.Win32Exception(2));
+        });
+        Assert.Throws<IOException>(() =>
+        {
+            if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException(); }
+            SessionConsole.Exchange(pipe, plan);
+        });
+        Assert.Equal(1, await bootstrap);
     }
 
     [WindowsFact]
