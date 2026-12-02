@@ -1,0 +1,112 @@
+using AgentBridge.Host.Fleet.Grants;
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host;
+
+// Host-only evidence, never deserialized from a launch payload. The authority adapter must read
+// current account policy/membership and reserve caps and successor seats atomically around Check.
+internal sealed record FleetRoleCaller(GrantSubject Subject, string[] Chain, string RecordedCoordinatorRole, string Seat);
+internal sealed record FleetRoleSeat(string Id, string Role, GrantSubject Holder, string State = "active",
+    bool Fenced = false, bool PendingSuccessor = false);
+internal sealed record FleetRoleTarget(string Session, string Role);
+internal sealed record FleetRoleSnapshot(string Account, string Receiver, string ChiefRole, IReadOnlySet<string> Devices,
+    FleetRoleLaunchPolicy Policy, IReadOnlyList<FleetRoleSeat> Seats, int LiveReservations, int CallerLaunchesLastHour);
+internal sealed record FleetRoleRequest(Guid Request, string Action, string Role,
+    string? Session = null, string? Seat = null, string? Predecessor = null);
+internal sealed record FleetRoleDecision(bool Allowed, string Reason);
+
+internal static class FleetRoleAuthorization
+{
+    internal static FleetRoleCaller CaptureLocal(AgentCredentials credentials, AgentCredential caller,
+        LaunchService launcher, string account, string device, string seat)
+    {
+        if (!credentials.IsLive(caller) || caller.Kind != "session" || caller.Scope != AgentProtocol.ScopeReadReplyLaunch
+            || caller.LaunchId == AgentCredentials.AdoptedLaunch)
+        { throw new FleetLaunchDenied("caller"); }
+        var role = launcher.LaunchRole(caller.Session);
+        if (role is null || launcher.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) != SessionRoles.Lead)
+        { throw new FleetLaunchDenied("caller-role"); }
+        return new(new(account, device, caller.Session, caller.Id, new(caller.RootPid, caller.RootStartUtc)),
+            caller.Chain, role, seat);
+    }
+
+    internal static FleetRoleDecision Check(FleetRoleCaller caller, FleetRoleRequest request,
+        FleetRoleLaunchPolicy local, FleetRoleSnapshot? account, bool hostAllowed,
+        FleetRoleTarget? endTarget, Func<AgentAuditEntry, bool> append)
+    {
+        var reason = Evaluate(caller, request, local, account, hostAllowed, endTarget);
+        var entry = new AgentAuditEntry("local", request.Request.ToString("D"),
+            AgentProtocol.Principal(caller.Subject.SourceHost, caller.Subject.Session), caller.Chain,
+            "fleet.role.authorize", request.Request.ToString("D"), reason is null ? "allowed" : "refused",
+            reason ?? "none")
+        { RoleAuthorization = new(request.Action is LaunchProtocol.Launch or FleetStopCommands.Op ? request.Action : "unknown",
+            Word(caller.RecordedCoordinatorRole), Word(caller.Seat), Word(request.Role),
+            Session(request.Session), request.Seat is null ? null : Word(request.Seat), Session(request.Predecessor)) };
+        return append(entry) ? new(reason is null, reason ?? "none") : new(false, "audit-unavailable");
+    }
+
+    static string? Evaluate(FleetRoleCaller caller, FleetRoleRequest request, FleetRoleLaunchPolicy local,
+        FleetRoleSnapshot? account, bool hostAllowed, FleetRoleTarget? endTarget)
+    {
+        if (request.Request == Guid.Empty || request.Action is not (LaunchProtocol.Launch or FleetStopCommands.Op)
+            || !LaunchProtocol.IsRole(request.Role)) { return "bad-argument"; }
+        if (account is null) { return "authority-unavailable"; }
+        if (!local.Enabled || !account.Policy.Enabled || !hostAllowed) { return "kill-switch"; }
+        if (!Valid(local) || !Valid(account.Policy) || account.LiveReservations < 0 || account.CallerLaunchesLastHour < 0)
+        { return "policy"; }
+        if (!account.Policy.LeadRoles.Contains(account.ChiefRole, StringComparer.Ordinal)) { return "policy"; }
+        var subject = caller.Subject;
+        if (!FleetSessionId.IsCanonical(subject.Session) || string.IsNullOrWhiteSpace(subject.Credential)
+            || subject.ProcessInstance.Pid <= 0 || subject.ProcessInstance.StartedAt == default)
+        { return "caller"; }
+        if (string.IsNullOrWhiteSpace(account.Account) || subject.Account != account.Account
+            || !account.Devices.Contains(subject.SourceHost) || !account.Devices.Contains(account.Receiver))
+        { return "peer-not-trusted"; }
+        if (!local.LeadRoles.Contains(caller.RecordedCoordinatorRole, StringComparer.Ordinal)
+            || !account.Policy.LeadRoles.Contains(caller.RecordedCoordinatorRole, StringComparer.Ordinal))
+        { return "caller-role"; }
+        if (account.Seats.Any(s => !LaunchProtocol.IsRole(s.Id))
+            || account.Seats.Select(s => s.Id).Distinct(StringComparer.Ordinal).Count() != account.Seats.Count)
+        { return "seat"; }
+        if (!LaunchProtocol.IsRole(caller.Seat)) { return "caller-seat"; }
+        var holder = account.Seats.SingleOrDefault(s => s.Id == caller.Seat);
+        if (holder is null || holder.Holder != subject || holder.Role != caller.RecordedCoordinatorRole
+            || holder.State != "active" || holder.Fenced || holder.PendingSuccessor)
+        { return "caller-seat"; }
+        if (request.Action == FleetStopCommands.Op)
+        {
+            return request.Seat is null && request.Predecessor is null
+                && request.Session is { } session && FleetSessionId.IsCanonical(session)
+                && endTarget is not null && endTarget.Session == session && endTarget.Role == request.Role
+                && Worker(endTarget.Role) ? null : "scope";
+        }
+        if (request.Session is not null) { return "bad-argument"; }
+        if (account.LiveReservations >= Math.Min(local.LivePerMachine, account.Policy.LivePerMachine)
+            || account.CallerLaunchesLastHour >= Math.Min(local.LaunchesPerCallerPerHour, account.Policy.LaunchesPerCallerPerHour))
+        { return "cap"; }
+        if (Worker(request.Role))
+        { return request.Seat is null && request.Predecessor is null ? null : "scope"; }
+        if (!local.LeadRoles.Contains(request.Role, StringComparer.Ordinal)
+            || !account.Policy.LeadRoles.Contains(request.Role, StringComparer.Ordinal)
+            || request.Seat is null || request.Predecessor is null || !FleetSessionId.IsCanonical(request.Predecessor))
+        { return "successor"; }
+        var seat = account.Seats.SingleOrDefault(s => s.Id == request.Seat);
+        if (seat is null || seat.Role != request.Role || seat.Holder.Session != request.Predecessor
+            || seat.Holder.Account != account.Account || !seat.Fenced || seat.PendingSuccessor
+            || seat.State is not ("ended" or "unreachable"))
+        { return "successor-seat"; }
+        return request.Role == account.ChiefRole || caller.RecordedCoordinatorRole == account.ChiefRole ? null : "successor-caller";
+    }
+
+    static bool Worker(string role) => role is "builder" or "reviewer";
+    static string Word(string value) => LaunchProtocol.IsRole(value) ? value : "unknown";
+    static string? Session(string? value) => value is not null && FleetSessionId.IsCanonical(value) ? value : null;
+    static bool Valid(FleetRoleLaunchPolicy policy) => policy.LivePerMachine is >= 1 and <= 60
+        && policy.LaunchesPerCallerPerHour is >= 1 and <= 60 && policy.LeadRoles.Count is > 0 and <= 16
+        && policy.LeadRoles.All(LaunchProtocol.IsRole)
+        && policy.LeadRoles.Distinct(StringComparer.Ordinal).Count() == policy.LeadRoles.Count;
+}
+
+public sealed record FleetRoleAuthorizationAudit(string Action, string CallerRole, string CallerSeat,
+    string TargetRole, string? TargetSession, string? Seat, string? Predecessor);

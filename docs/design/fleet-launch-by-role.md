@@ -2,7 +2,8 @@
 
 Status: implementation plan for [5054](https://github.com/danswett/agent-bridge/issues/5054),
 December 1, 2026, Pacific. The 21:35 owner decision replaces per-process grants;
-the 21:40 amendment also permits bounded lead succession. This document enables
+the 21:40 amendment also permits bounded lead succession, and the 21:45 correction
+makes uniqueness per seat, not per role class. This document enables
 nothing. Runtime and UI wiring must land before the feature is described as available.
 
 ## Contract
@@ -46,6 +47,36 @@ Successors additionally record predecessor and role lineage, for app/roster
 projection with [5040](https://github.com/danswett/agent-bridge/issues/5040).
 Refusals contain bounded reason codes, no prompt or credential.
 
+## Receiver authorization core
+
+`FleetRoleAuthorization.Check` evaluates grant-free `session.launch` and
+`fleet.end` authorization and writes an attributed authorization decision through
+`AgentAuditLog`. It intersects local/account role sets and caps, verifies the
+caller's exact recorded seat/subject binding and both devices' account membership,
+and refuses missing authority or an unwritable audit. End targets must be recorded
+builders/reviewers, not caller-asserted worker names; launch caps do not prevent
+ending workers. Fenced ended/unreachable predecessors permit a successor for an
+existing seat: any lead may replace Chief, Chief may replace other lead classes.
+The account authority supplies the exact Chief class identifier; no case-folded
+display-name inference is used.
+
+This is a decision core, NOT runtime admission. Its internal evidence records are
+never wire DTOs. The future trusted adapter must obtain `RecordedCoordinatorRole`
+from authenticated launch provenance, verify the live process/credential, read
+fresh person-authorized account policy/membership and reserve durable caller,
+machine and seat capacity atomically around the check. It must recheck at dispatch,
+bind replay outcomes and retain uncertain reservations. The snapshot alone proves
+none of those properties. A successful authorization audit is not a launch intent,
+reservation or proof of a launch/end. Existing runtime grant gates remain unchanged.
+Outgoing-holder handover, actual successor inheritance and app/roster projections
+remain separate work; no fleet-wide kill or launch availability is claimed.
+`CaptureLocal` binds the recorded lead role to the credential's exact process.
+It intentionally does not copy the legacy grant's depth-zero restriction:
+agent-launched lead successors must inherit role authority at nonzero depth.
+A worker's depth or requested role alone never establishes coordinator authority.
+Today's `RoleFor` still strips coordinator roles from agent launches, so actual
+depth-one successor inheritance remains unavailable until its separate slice.
+
 ## Fleet-wide state and succession
 
 One switch in the app or phone revokes launch, end and successor authority.
@@ -55,15 +86,20 @@ account-scoped policy/version read at dispatch; an offline or stale read refuses
 Policy writes must require person authority, not merely a same-account host key.
 Do not silently enable a fallback when policy storage is unavailable.
 
-Successor requests name the predecessor's exact session and the same recorded
-role. Chief successors may be launched by any admitted lead. Other successors may
+Roles are classes with multiple stable seats (`quality-2`, `eng-lane-ci`), with
+one live holder and at most one pending successor per seat, not per class.
+Successor requests name the predecessor's exact session, seat and recorded
+class. Chief successors may be launched by any admitted lead. Other successors may
 be launched by Chief or the outgoing holder itself. The predecessor must be ended,
 unreachable with authoritative fencing, or handing over. Silence is not proof of
-death. An account-wide compare-and-swap role reservation/fence allows at most one
+death. An account-wide compare-and-swap seat reservation/fence allows at most one
 pending successor and one active holder; an outgoing holder loses acting authority
 before its successor becomes active. A crash or uncertain registration retains the
 reservation until reconciled, never an automatic retry or a second successor.
-Creating a new lead role stays person-only.
+New seats are opened/closed by Chief (later placement) under person-set fleet
+ratios and total-seat caps; creating a new role class or raising caps stays
+person-only. Seat identity preserves lanes/custody and routes to its current
+holder; class routing uses subject custody, otherwise the least-loaded seat.
 
 ## Small ordinary PRs
 
