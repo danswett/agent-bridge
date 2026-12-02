@@ -650,6 +650,10 @@ controls consume that same contract; this extraction does not disable or remove 
   full refusal beside the summary, so a failed press cannot silently do nothing (#2869).
   All installs, including signed Update now, abandon in-flight usage probes. Ordinary host
   Stop still waits; package identity, file-lock and host delivery refusals remain enforced.
+  Refusals and remaining install deferrals log a fixed `reason=` code. Manual mode, explicit
+  Hold, stale policy, retry backoff, legacy idle waits and file waits are logged on change and
+  again hourly while unchanged. Replaced presses log `superseded`; a press during an install
+  ends refused `busy` without replacing that install. Probe/quiet requeue state is not retained.
   * **Install immediately** is the default for a new install or an unset machine (#2869, owner
     Dec 1). A download installs through the same package-safe path as Restart to update as soon
     as it is ready, with no between-turns, busy-session, question, session-count, usage-probe,
