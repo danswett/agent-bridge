@@ -262,6 +262,9 @@ security boundary. An agent or credentialed connection, including a revoked one,
 one outstanding per script, voided by any change to the script's credentials (see
 [script-credentials.md](../design/script-credentials.md) section 5). `scripts.list` returns each script's name, scope, latest expiry,
 live count, `launch:fleet` tick and, when it has authenticated since the host started, `lastUse`; never a token, hash, path or id.
+`scripts.add` from the app may also carry `"task"` (such as `\Slipgates\dispatcher`), `"files"` (the extra files to pin) and `"shown"` (every file the person was shown, in pin order: the launcher,
+the program, its script, then the extras): the host pins through the task reader and refuses unless the files it reads now are exactly `"shown"` (a task press with no
+`"shown"` is refused). The host command line cannot bind a task. See [script-credentials-run.md](../design/script-credentials-run.md) sections 4 and 8.
 See [host-config.md](../host-config.md#script-credentials-at-the-machine) for names, limits and exit codes. Add returns
 `{ "id", "principal", "scope", "expiresAt", "path" }`, never a token. Revoke returns `{ "name", "revoked": true }` after removing both
 rotations from the running and persisted store; an unknown name is an error. An `attempted` audit entry precedes each accepted press;
@@ -303,12 +306,15 @@ connection that checks its credential): the answer is then `refused: no live cre
 bound session process the host only cannot read is refused `...: the session's process could not be read` and the record kept.
 
 A script credential (`kind` `script`) refuses an agent in its caller's ancestry. Unbound, it needs
-that ancestry read in full, so a scheduled task (SYSTEM service host) is refused. Minted with
-`--task`, it needs the Scheduler-reported engine of a running instance of that task (same pid and
-start) among the ancestors, read in full up to it, and the task and files unchanged and writable
-only elevated; that chain is read again at `agent.hello`, not taken from connect
+that ancestry read in full, so a scheduled task (SYSTEM service host) is refused. The app's
+confirmed `scripts.add` press can bind one with `task`, `files` and `shown`, as above; the host
+command line cannot bind a task. The Windows host uses `WindowsScriptTaskReader` to pin an
+administratively locked, `InteractiveToken` task and its files, refusing if the pinned list
+differs from what the person was shown. A bound credential is accepted only with the
+Scheduler-reported engine of a running instance of that task (same pid and start) among the
+ancestors, read in full up to it, and the task and files unchanged and writable only elevated.
+Those checks and the ancestry read run again at `agent.hello`, not just at connect
 ([design/script-credentials.md §6](../design/script-credentials.md#6-limits-and-what-holds-them), rule 3).
-Until the Windows Scheduler reader and `--task` land, every bound credential is refused.
 
 This is a safety rail, not a boundary: a same-user process that spoofs its parent or joins the
 session's Job object gets through (design/agent-principals.md §3.4). A new credential for a
@@ -401,7 +407,7 @@ fleet worker in place with its recorded launch settings; a running session is re
 | `bad-argument` | The request is not that shape |
 | `policy` | The caller fails the credential or role check, the host settings are unreadable or have problems, there are no recorded launch settings, or the launcher refused |
 | `kill-switch` | `delivery.readOnly` is set, or `agents.enabled` or `launch.enabled` is off. A host held because agent-ha-bridge is active answers `policy` |
-| `scope` | The caller's own session; an excluded caller, session, fleet name or workspace; a workspace not approved; or not a fleet-launched session |
+| `scope` | The caller's own session; a caller or session excluded by its id; an excluded workspace; a workspace not approved; or not a fleet-launched session |
 | `running` | The session is running |
 | `busy` | The launcher is busy; a repeat of the same request id is tried again |
 | `failed` | With `unconfirmed`: the launcher did not confirm the start |
