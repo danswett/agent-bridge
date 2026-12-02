@@ -52,25 +52,38 @@ internal static class LaneDeliveryConfig
         if (plan.Before.Revision == plan.AfterRevision) { return; }
         var path = Path.Combine(folder, HostSettings.FileName);
         var expected = plan.Before.FilePresent ? plan.Before.Revision : null;
-        if (plan.Contents is { } bytes) { DurableFile.Replace(path, bytes, expected); }
-        else { DurableFile.Remove(path, expected); }
+        if (plan.Contents is { } bytes) { DurableFile.Replace(path, bytes, expected, MatchesPlain); }
+        else { DurableFile.Remove(path, expected, MatchesPlain); }
         if (Read(folder).Revision != plan.AfterRevision) { throw new IOException("config commit could not be confirmed"); }
     }
 
-    static (Snapshot Snapshot, JsonObject Root, byte[]? Original) Load(string folder)
+    static bool MatchesPlain(string path, string? revision)
     {
-        var path = Path.Combine(folder, HostSettings.FileName);
-        byte[] bytes;
+        try { var bytes = ReadBytes(path); return (bytes is null ? null : Hash(bytes)) == revision; }
+        catch (InvalidDataException) { return false; }
+    }
+
+    static byte[]? ReadBytes(string path)
+    {
         try
         {
             if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
             { throw new InvalidDataException("remote config needs a plain file"); }
+            if (new FileInfo(path).Length > MaxBytes) { throw new InvalidDataException("config exceeds remote limit"); }
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             if (stream.Length > MaxBytes) { throw new InvalidDataException("config exceeds remote limit"); }
-            bytes = new byte[(int)stream.Length]; stream.ReadExactly(bytes);
+            var bytes = new byte[(int)stream.Length]; stream.ReadExactly(bytes);
+            if (stream.ReadByte() != -1) { throw new InvalidDataException("config grew past its read bound"); }
+            return bytes;
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
-        { return (new(AbsentRevision, false, false, null), [], null); }
+        { return null; }
+    }
+
+    static (Snapshot Snapshot, JsonObject Root, byte[]? Original) Load(string folder)
+    {
+        var bytes = ReadBytes(Path.Combine(folder, HostSettings.FileName));
+        if (bytes is null) { return (new(AbsentRevision, false, false, null), [], null); }
         var text = Utf8.GetString(bytes);
         if (text.StartsWith('\uFEFF')) { text = text[1..]; }
         Validate(text);

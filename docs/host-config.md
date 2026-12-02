@@ -76,9 +76,11 @@ The dormant laneDelivery resource seam reads only plain UTF-8 config files
 and future schemas. Revisions hash exact bytes; absence has a distinct revision.
 Only the boolean leaf changes. Restoring an absent parent/file removes it only
 when empty, never discarding unrelated choices saved later. Unchanged leaf state
-does not reformat the file. Checked replace/remove reuses migration's flushed,
-displaced-file-verified commit primitive; a stale plan cannot overwrite a later
-save. No config contents are exposed through resource snapshot/plan serialization.
+does not reformat the file. Checked replace/remove uses a plain-file-only policy on
+migration's flushed, displaced-file-verified commit primitive, with bounded comparisons
+including restoration. Links and oversized racing saves refuse without following
+the link or discarding the save. No config contents are exposed through resource
+snapshot/plan serialization.
 This is not yet a receiver or a complete audited apply/undo transaction.
 
 ## What is read at start, and what is read again
