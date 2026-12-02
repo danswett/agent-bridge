@@ -18,7 +18,7 @@ static class SliceFormCheckCommand
     static readonly (string Name, string Pattern)[] Rules =
     [
         ("outcome", "(one )?outcome"),
-        ("size (400 lines or fewer)", @"size( estimate)?( \(.*\))?"),
+        ("size (400 lines or fewer)", @"size( estimate)?( \(.*?\))?"),
         ("acceptance criteria", "acceptance( criteria)?"),
         ("failing-first test", "failing[- ]first test( named)?"),
         ("files or area", "files( expected( to change)?)?|area"),

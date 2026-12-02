@@ -49,6 +49,16 @@ public sealed class SliceFormCheckCommandTests : IDisposable
     }
 
     [Theory]
+    [InlineData("Size estimate (whole lines): 100 (estimated):")]
+    [InlineData("**Size estimate (whole lines):** 100 (estimated):")]
+    public void Parenthesized_size_values_ending_in_colons_remain_inline_content(string sizeLine)
+    {
+        var result = Run(Body(1) + "\n" + sizeLine, "--size-lines", "100");
+        Assert.Equal(0, result.Exit);
+        Assert.Empty(Missing(result.Output));
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
