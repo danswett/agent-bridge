@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
@@ -111,12 +112,12 @@ internal sealed class LaneComposition : IDisposable
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, string? preview = null, DeliveryQueueItem? durable = null,
-        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null)
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null)
     {
         if (Resolve() is not { Status: LaneStatus.Ready, Scheduler: { } lane })
         { return new(DeliveryOfferState.Refused, $"Target {target}: lane delivery is not available."); }
         // The scheduler keeps this predicate for every later fence, so it must carry the switches too.
-        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, preview: preview, durable: durable, dispatch: dispatch);
+        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, preview: preview, durable: durable, dispatch: dispatch, verifiedPrincipal: verifiedPrincipal);
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
         return status;
     }

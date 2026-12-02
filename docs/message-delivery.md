@@ -63,6 +63,10 @@ never retries the batch or invents per-item delivery. Inline frames use spaces, 
 terminal control characters: attribution requires a verified exact-length predecessor
 and each member's own session-bound journal MAC. An agent-containing batch spends
 one target handoff slot; a full window never blocks an owner/system-only prefix.
+Verified-attributed Lite offers batch only with the same complete verified principal,
+framing every member's joined body once for host-only exact-prompt attribution.
+They never batch with recovered payloads lacking that verified principal; those
+retain their original journal-envelope presentation without promoted attribution.
 
 **Queue-before-rate (Nov 30, 2026 PT, Chief-approved policy):** a lane-eligible
 Copilot offer enters the host queue even after six other offers.

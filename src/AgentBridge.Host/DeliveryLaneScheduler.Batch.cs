@@ -20,6 +20,7 @@ internal sealed partial class DeliveryLaneScheduler
     Item[] BatchFor(string session, Item head)
     {
         if (!BatchDispatch) { return [head]; }
+        var principal = fences[(session, head.Header.Id)].Principal;
         List<Item> batch = [];
         var bytes = 0;
         foreach (var item in OrderedLane(session, head))
@@ -27,6 +28,7 @@ internal sealed partial class DeliveryLaneScheduler
             // Reserve room for the longest sequence stamp, not only today's counter.
             var size = Encoding.UTF8.GetByteCount(DeliveryEnvelope.Format(item.Header with { Seq = "q9223372036854775807" }, item.Body)) + (batch.Count == 0 ? 0 : 2);
             if (batch.Count > 0 && bytes + size > Limits.ReplyText || !ItemCurrent(session, item) ||
+                fences[(session, item.Header.Id)].Principal != principal ||
                 item.Sender == DeliveryClass.Agent && !TypingRate.Allows(session)) { break; }
             batch.Add(item); bytes += size;
         }

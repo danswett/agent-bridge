@@ -97,8 +97,8 @@ public sealed class LiteDeliver(
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
         DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable, dispatch: Dispatch) :
-                lane!.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable, dispatch: Dispatch);
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal) :
+                lane!.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal);
         Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
         try
         {

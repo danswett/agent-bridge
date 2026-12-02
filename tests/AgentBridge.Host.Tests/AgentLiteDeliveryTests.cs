@@ -431,6 +431,83 @@ public sealed class AgentLiteDeliveryTests
         Assert.DoesNotContain("@file", delivered);
     }
 
+    [Theory]
+    [InlineData("SENDER", "sess-9")]
+    [InlineData("OTHER", "sess-9")]
+    [InlineData("SENDER", "sess-10")]
+    public async Task Lane_batches_deliver_every_body_only_under_its_verified_principal(string machine, string session)
+    {
+        var f = new Fixture { Drivers = new SessionDrivers() }; f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var deliver = f.Build(composition: lane);
+        var second = Guid.NewGuid().ToString("D");
+        var same = machine == "SENDER" && session == "sess-9";
+        var driver = f.Drivers.For(Target);
+        driver.Observe(Shown(1, SessionStatus.Working, "before"), f.Clock.GetUtcNow(), f.Drivers.Arm);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("first body"), "first body", default)).Outcome);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("second body", second, sender: machine, session: session), "second body", default)).Outcome);
+        await lane.Screens.RefreshAsync(Target);
+        var scheduler = lane.Resolve().Scheduler!;
+        Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
+        var firstText = Assert.Single(f.Typed).Text!;
+        Assert.Contains("from an agent on SENDER", firstText);
+        Assert.Contains("session sess-9", firstText);
+        Assert.Contains("not typed by your user", firstText);
+        Assert.Contains("first body", firstText);
+        driver.Observe(Shown(2, SessionStatus.Working, firstText), f.Clock.GetUtcNow(), f.Drivers.Arm);
+        Assert.Equal((true, "sess-9 on SENDER"), driver.PromptSender);
+        if (same) { Assert.Contains("second body", firstText); }
+        else
+        {
+            Assert.DoesNotContain("second body", firstText);
+            Assert.Equal(DeliveryOfferState.Pending, lane.Status(Guid.Parse(second), Target, new($"{machine}/{session}"))!.State);
+            Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
+            var secondText = f.Typed[1].Text!;
+            Assert.Contains($"from an agent on {machine}", secondText);
+            Assert.Contains($"session {session}", secondText);
+            Assert.Contains("not typed by your user", secondText);
+            Assert.Contains("second body", secondText);
+            Assert.DoesNotContain("first body", secondText);
+            driver.Observe(Shown(3, SessionStatus.Working, secondText), f.Clock.GetUtcNow(), f.Drivers.Arm);
+            Assert.Equal((true, $"{session} on {machine}"), driver.PromptSender);
+        }
+        Assert.Equal(same ? 1 : 2, f.Typed.Count);
+        Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
+        Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(second), Target, new($"{machine}/{session}"))!.State);
+        Assert.False(lane.HasPending(Target));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Offers_without_a_verified_principal_never_share_a_verified_attribution(bool verifiedFirst)
+    {
+        var f = new Fixture { Drivers = new SessionDrivers() }; f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var raw = Guid.NewGuid();
+        void OfferRaw() => Assert.Equal(DeliveryOfferState.Pending,
+            lane.Offer(raw, Target, new("SENDER/sess-9"), "raw body", () => true).State);
+        if (!verifiedFirst) { OfferRaw(); }
+        Assert.Equal(LiteKind.Pending, (await f.Build(composition: lane).DeliverAsync(Envelope("verified body"), "verified body", default)).Outcome);
+        if (verifiedFirst) { OfferRaw(); }
+        await lane.Screens.RefreshAsync(Target);
+        var driver = f.Drivers.For(Target);
+        driver.Observe(Shown(1, SessionStatus.Working, "before"), f.Clock.GetUtcNow(), f.Drivers.Arm);
+        for (var i = 0; i < 2; i++)
+        {
+            Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+            var verified = (i == 0) == verifiedFirst;
+            var text = f.Typed[i].Text!;
+            Assert.Contains(verified ? "verified body" : "raw body", text);
+            Assert.DoesNotContain(verified ? "raw body" : "verified body", text);
+            driver.Observe(Shown(i + 2, SessionStatus.Working, text), f.Clock.GetUtcNow(), f.Drivers.Arm);
+            Assert.Equal(verified, driver.PromptSender.IsAgent);
+        }
+        Assert.Equal(2, f.Typed.Count);
+        Assert.Equal(DeliveryOfferState.Delivered, lane.Status(raw, Target, new("SENDER/sess-9"))!.State);
+        Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
+    }
+
     [Fact]
     public async Task With_the_lane_flag_off_a_Copilot_send_types_through_the_legacy_path()
     {

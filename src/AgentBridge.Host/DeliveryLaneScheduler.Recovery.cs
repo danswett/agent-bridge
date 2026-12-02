@@ -22,7 +22,7 @@ internal sealed partial class DeliveryLaneScheduler
                 { continue; }
                 var fence = authority(saved);
                 var revoked = false;
-                fences[(saved.Target, header.Id)] = new(saved.Sender, fence.Current, () => revoked |= fence.Revoked(), null);
+                fences[(saved.Target, header.Id)] = new(saved.Sender, fence.Current, () => revoked |= fence.Revoked(), null, null);
                 if (!sessions.TryGetValue(saved.Target, out var lanes)) { sessions[saved.Target] = lanes = new(); }
                 var sender = saved.Sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent;
                 (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender));
