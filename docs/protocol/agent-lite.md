@@ -68,7 +68,9 @@ The current `reply-session.ps1` maps either initial acknowledgement to
 **exit 6**, just as it maps `queued`: accepted, not yet delivered. Neither permits
 a resend or a Home Assistant fallback. The host waits for a positively idle
 session or the guarded background-only wait above, and an empty input box,
-then makes one fenced, journaled handoff.
+then makes one fenced, journaled batch handoff.
+Batching preserves each UUID/sender and checks every member's final authority;
+the UTF-8 burst budget limits a submission, never admission to the durable backlog.
 Native Ctrl+Q qualification/submission remains unwired and its capabilities Unknown;
 host `pending` does not mean the CLI's own queue accepted anything.
 The receiver and sender preserve `pending`, `queued` and `unconfirmed` separately.

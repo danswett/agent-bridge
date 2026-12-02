@@ -136,7 +136,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         using var admission = gate.TryEnterDelivery();
         var attempt = Guid.NewGuid();
-        Item item; SubmitKey submit; (DeliverySender Sender, Func<bool> Current, Func<bool> Revoked) authority;
+        Item item; Item[] batch; SubmitKey submit; (DeliverySender Sender, Func<bool> Current, Func<bool> Revoked) authority;
         List<LaneNotice> notices = [];
         try
         {
@@ -160,21 +160,21 @@ internal sealed partial class DeliveryLaneScheduler
                 var box = screen(session);
                 if (QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent") is not { } key)
                 { return LaneResult.Waiting; }
-                if (head.Sender == DeliveryClass.Agent && !TypingRate.Allows(session)) { return LaneResult.Waiting; }
+                batch = BatchFor(session, head);
+                if (batch.Length == 0) { return LaneResult.Waiting; }
                 item = head; submit = key; dispatching.Add(session);
             }
         }
         finally { foreach (var n in notices) { notice(n); } }
-        DeliveryHeader? handedOff = null;
+        List<(Item Item, DeliveryHeader Header)> handedOff = [];
         bool Current()
         {
             lock (sync)
             {
                 var box = screen(session);
-                return !uncertain && !cancellation.IsCancellationRequested && !authority.Revoked() && authority.Current() &&
-                    !GrantLapsed(session, item, authority.Sender) &&
-                    (handedOff is not null || ReferenceEquals(Head(session), item)) &&
-                    (handedOff is not null || item.Sender != DeliveryClass.Agent || TypingRate.Allows(session)) &&
+                return !uncertain && !cancellation.IsCancellationRequested && batch.All(member => ItemCurrent(session, member)) &&
+                    (handedOff.Count > 0 || PrefixCurrent(session, batch)) &&
+                    (handedOff.Count > 0 || !batch.Any(member => member.Sender == DeliveryClass.Agent) || TypingRate.Allows(session)) &&
                     QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit;
             }
         }
@@ -182,13 +182,19 @@ internal sealed partial class DeliveryLaneScheduler
         {
             lock (sync)
             {
-                if (handedOff is not null || !Current()) { throw new InvalidOperationException($"Target {session}: handoff is no longer current."); }
-                // Admission never spends this window; reserve only at the final fenced handoff.
-                if (item.Sender == DeliveryClass.Agent && !TypingRate.Allows(session, spend: true)) { throw new TargetRateHeldException(); }
-                try { handedOff = journal.ReserveHandoff(session, item.Header, item.Body, item.Header.Priority == "urgent" ? 'u' : 'q'); }
+                if (handedOff.Count > 0 || !Current()) { throw new InvalidOperationException($"Target {session}: handoff is no longer current."); }
+                if (batch.Any(member => member.Sender == DeliveryClass.Agent) && !TypingRate.Allows(session, spend: true))
+                { throw new TargetRateHeldException(); }
+                try
+                {
+                    foreach (var member in batch)
+                    {
+                        var header = journal.ReserveHandoff(session, member.Header, member.Body, member.Header.Priority == "urgent" ? 'u' : 'q');
+                        handedOff.Add((member, header)); RemoveItem(session, member.Header.Id);
+                    }
+                }
                 catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
-                RemoveItem(session, item.Header.Id);
-                return DeliveryEnvelope.Format(handedOff, item.Body);
+                return string.Join("  ", handedOff.Select(member => DeliveryEnvelope.Format(member.Header, member.Item.Body)));
             }
         }
         try
@@ -196,29 +202,44 @@ internal sealed partial class DeliveryLaneScheduler
             var result = await Dispatch!(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = item.Body, RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, AllowBackgroundWait = true, QueueSubmit = submit == SubmitKey.Queue,
                 StillCurrent = Current, HandoffText = Handoff }, cancellation);
-            if (handedOff is null) { return LaneResult.Waiting; }
-            DeliveryState written;
+            if (handedOff.Count == 0) { return LaneResult.Waiting; }
+            List<DeliveryHeader> unconfirmed = [];
             lock (sync)
             {
-                var state = result.Outcome == AnswerOutcome.Delivered ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
-                written = journal.Write(session, handedOff, item.Body, state, reason: result.Reason);
+                foreach (var member in handedOff)
+                {
+                    var state = result.Outcome == AnswerOutcome.Delivered && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
+                    if (journal.Write(session, member.Header, member.Item.Body, state, reason: result.Reason) != DeliveryState.Delivered)
+                    { unconfirmed.Add(member.Header); }
+                }
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
             }
-            if (written == DeliveryState.Delivered) { return LaneResult.HandedOff; }
-            Unconfirmed(handedOff);
+            if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
+            foreach (var header in unconfirmed) { Unconfirmed(header); }
             return LaneResult.Unconfirmed;
         }
-        catch (TargetRateHeldException) when (handedOff is null) { return LaneResult.Waiting; }
+        catch (TargetRateHeldException) when (handedOff.Count == 0) { return LaneResult.Waiting; }
         catch
         {
-            if (handedOff is not null)
+            if (handedOff.Count > 0)
             {
-                lock (sync) { uncertain = true; gate.MarkWorkerUncertain(null); journal.Write(session, handedOff, item.Body, DeliveryState.Unconfirmed); }
-                Unconfirmed(handedOff);
+                lock (sync)
+                {
+                    uncertain = true; gate.MarkWorkerUncertain(null);
+                    foreach (var member in handedOff) { journal.Write(session, member.Header, member.Item.Body, DeliveryState.Unconfirmed); }
+                }
+                foreach (var member in handedOff) { Unconfirmed(member.Header); }
             }
             throw;
         }
-        finally { lock (sync) { dispatching.Remove(session); if (handedOff is not null) fences.Remove((session, item.Header.Id)); } }
+        finally
+        {
+            lock (sync)
+            {
+                dispatching.Remove(session);
+                foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
+            }
+        }
 
         // Raised after this method has left the scheduler lock; the sink keeps it for a later re-offer (S5).
         void Unconfirmed(DeliveryHeader header) =>
