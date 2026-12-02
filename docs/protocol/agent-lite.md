@@ -40,6 +40,7 @@ It never issues credentials or retries. Its JSON preserves the host's outcome:
 exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments
 or an unconfirmed send (never automatically resend), and 1 is not sent/refused/off.
 An urgent reason is required, nonblank, at most 256 characters, with no controls.
+Use `--text=<text>` or `--reason=<reason>` for literal values (including leading `--`); everything after the first `=` is preserved.
 
 The local pipe and authenticated host-to-host request carry `priority` (`normal`
 by default, or `urgent`) and optional `reason` beside the signed envelope.

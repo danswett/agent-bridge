@@ -26,6 +26,12 @@ public static class SendCommands
             {
                 var flag = args[i];
                 if (flag == "--urgent" && !urgent) { urgent = true; continue; }
+                if (flag.StartsWith("--text=", StringComparison.Ordinal) || flag.StartsWith("--reason=", StringComparison.Ordinal))
+                {
+                    var equals = flag.IndexOf('=');
+                    if (!values.TryAdd(flag[..equals], flag[(equals + 1)..])) { throw new ArgumentException(); }
+                    continue;
+                }
                 if (flag is not ("--machine" or "--session" or "--text" or "--reason" or "--profile") ||
                     i + 1 == args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
                     !values.TryAdd(flag, args[++i])) { throw new ArgumentException(); }
