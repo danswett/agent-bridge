@@ -189,6 +189,26 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
 [Trait("Category", "Network")]
 public sealed partial class LaunchFlowTests : LaunchFlowFixture
 {
+    [Fact]
+    public async Task A_stalled_console_handshake_does_not_hold_discovery_or_existing_session_state()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
+        starter.BeforeStart = () =>
+        {
+            Assert.True(Task.Run(() =>
+            {
+                Assert.Empty(launcher.LaunchedProcesses());
+                Assert.Empty(launcher.PendingCopilotLaunches());
+                Assert.Empty(launcher.PendingCodexLaunches());
+                Assert.Null(launcher.HeldForReply("existing"));
+            }).Wait(Patience));
+        };
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
+        Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
+        Assert.Single(starter.Specs);
+    }
+
     [Theory]
     [InlineData("copilot")]
     [InlineData("agency")]

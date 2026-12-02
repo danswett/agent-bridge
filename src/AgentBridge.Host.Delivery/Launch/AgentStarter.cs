@@ -10,7 +10,6 @@ namespace AgentBridge.Host.Delivery.Launch;
 // what) the host's own environment the agent inherits. A null value removes a variable.
 public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null);
 
-// Each launch owns a conhost, never a window in the shared Windows Terminal process.
 internal static class ConsoleStartup
 {
     public const int UseShowWindow = 0x1;
@@ -21,7 +20,7 @@ internal static class ConsoleStartup
 
     public static Shape For(bool hidden) => new(UseShowWindow, hidden ? Hide : ShowNormal);
 
-    internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden);
+    internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden, int CpuPercent = 0, int MemoryMb = 0);
 
     public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem)
     {
@@ -50,6 +49,13 @@ public interface IAgentStarter
 
     Started Start(StartSpec spec);
 
+    Task<Started> StartAsync(StartSpec spec, Action<Started> register)
+    {
+        var started = Start(spec);
+        register(started);
+        return Task.FromResult(started);
+    }
+
     // Whether the process started is still the one running under its id.
     bool Running(Started started);
 
@@ -59,18 +65,13 @@ public interface IAgentStarter
     bool? Owns(Started started, int processId) => null;
 }
 
-// A dedicated conhost bypasses default-terminal delegation, which otherwise puts every window
-// in one Windows Terminal process (#5047). Its short-lived host bootstrap starts the real client
-// in that console, preserving cmd.exe's raw quoting and returning the client's PID, not conhost's.
-// The window stays visible and normally shown, so a person can take over at the keyboard.
-//
 // The agent inherits this process's token, desktop and environment, so this host must itself
 // run as the user, unelevated, on the interactive desktop. Started from Explorer, a shortcut
 // or a logon task it is; started elevated, as a service or over SSH it is not, and then it
 // starts nothing (Unavailable) rather than putting an administrator's agent, or one nobody
 // can see, on the machine.
 [SupportedOSPlatform("windows")]
-public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
+public sealed class WindowsAgentStarter(bool hidden = false, int cpuPercent = 0, int memoryMb = 0) : IAgentStarter
 {
     public string? Unavailable()
     {
@@ -85,12 +86,15 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         return null;
     }
 
-    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, SessionConsole.PreflightPipe, hidden, out problem)?.Console.CommandLine;
+    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "AgentBridge.SessionConsole.00000000000000000000000000000000", hidden, out problem)?.Console.CommandLine;
 
-    public Started Start(StartSpec spec)
+    public Started Start(StartSpec spec) => StartAsync(spec, _ => { }).GetAwaiter().GetResult();
+
+    public async Task<Started> StartAsync(StartSpec spec, Action<Started> register)
     {
         using var pipe = SessionConsole.Server(out var name);
-        var plan = ConsoleStartup.Command(spec, name, hidden, out var problem) ?? throw new InvalidOperationException(problem);
+        var plan = (ConsoleStartup.Command(spec, name, hidden, out var problem) ?? throw new InvalidOperationException(problem))
+            with { CpuPercent = cpuPercent, MemoryMb = memoryMb };
         var line = plan.Console;
         var shape = ConsoleStartup.For(hidden);
         var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
@@ -102,24 +106,52 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             }
-            try { return SessionConsole.Exchange(pipe, plan); }
+            using var exited = new CancellationTokenSource();
+            using var process = new ProcessWait(started.Process);
+            var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
+            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token); }
             catch { TerminateProcess(started.Process, 1); throw; }
-            finally { CloseHandle(started.Thread); CloseHandle(started.Process); }
+            finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }
         }
         finally { if (environment != 0) { Marshal.FreeHGlobal(environment); } }
     }
 
-    public static int RunConsoleClient(string pipe) => SessionConsole.Run(pipe, (application, commandLine, hidden) =>
+    public static int RunConsoleClient(string pipe)
     {
-        var shape = ConsoleStartup.For(hidden);
-        var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
-        // The client inherits this console, so its STARTUPINFO alone cannot set visibility.
-        ShowWindow(GetConsoleWindow(), shape.Show);
-        if (!SetConsoleTitleW(application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-        if (!CreateProcessW(application, new StringBuilder(commandLine), 0, 0, false, CreateUnicodeEnvironment, 0, null, ref info, out var started))
-        { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-        return Finish(started);
-    });
+        Console.CancelKeyPress += SessionConsole.KeepAlive;
+        ProcessInformation child = default;
+        SessionConsoleJob? job = null;
+        try
+        {
+            return SessionConsole.Run(pipe, client =>
+            {
+                job = new SessionConsoleJob(client.CpuPercent, client.MemoryMb);
+                var shape = ConsoleStartup.For(client.Hidden);
+                var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
+                ShowWindow(GetConsoleWindow(), shape.Show);
+                if (!SetConsoleTitleW(client.Application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                if (!CreateProcessW(client.Application, new StringBuilder(client.CommandLine), 0, 0, false, CreateUnicodeEnvironment | 4, 0, null, ref info, out child))
+                { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                job.Assign(child.Process);
+                return Finish(child, close: false);
+            }, () =>
+            {
+                if (ResumeThread(child.Thread) == uint.MaxValue) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                using var process = new ProcessWait(child.Process);
+                process.WaitOne();
+            });
+        }
+        finally
+        {
+            job?.Dispose();
+            if (child.Process != 0) { TerminateProcess(child.Process, 1); CloseHandle(child.Thread); CloseHandle(child.Process); }
+        }
+    }
+
+    sealed class ProcessWait : WaitHandle
+    {
+        public ProcessWait(nint process) => SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(process, false);
+    }
 
     // This process's environment with extra over it, as CreateProcess takes one: name=value
     // strings sorted by name, each ended by a NUL, then one more.
@@ -137,19 +169,16 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         return block.Append('\0').ToString();
     }
 
-    static Started Finish(ProcessInformation process)
+    static Started Finish(ProcessInformation process, bool close = true)
     {
         try
         {
-            var startedAt = GetProcessTimes(process.Process, out var created, out _, out _, out _)
-                ? DateTimeOffset.FromFileTime(created)
-                : DateTimeOffset.UtcNow;
-            return new Started(process.ProcessId, startedAt.ToUniversalTime());
+            if (!GetProcessTimes(process.Process, out var created, out _, out _, out _)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            return new Started(process.ProcessId, DateTimeOffset.FromFileTime(created).ToUniversalTime());
         }
         finally
         {
-            CloseHandle(process.Thread);
-            CloseHandle(process.Process);
+            if (close) { CloseHandle(process.Thread); CloseHandle(process.Process); }
         }
     }
 
@@ -283,6 +312,9 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool TerminateProcess(nint process, uint exitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint ResumeThread(nint thread);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool SetConsoleTitleW(string title);

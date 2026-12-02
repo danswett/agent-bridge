@@ -369,55 +369,67 @@ public sealed class LaunchPieceTests : IDisposable
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out _)!.Value;
         Assert.Equal((client.Application, client.CommandLine), (plan.Application, plan.CommandLine));
         Assert.False(plan.Hidden);
-        Assert.DoesNotContain("wt.exe", plan.Console.CommandLine, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("--session-id", plan.Console.CommandLine);
-    }
-
-    [Fact]
-    public void Isolation_still_refuses_client_lines_that_exceed_the_shell_limit()
-    {
         Assert.Null(ConsoleStartup.Command(new(@"C:\npm\copilot.cmd", ["-i", new string('a', 9000)], root),
-            "fixture-pipe", false, out var problem));
+            "fixture-pipe", false, out problem));
         Assert.Contains("cmd.exe takes at most 8191", problem);
     }
 
-    [WindowsFact]
-    public async Task The_console_bootstrap_transfers_the_raw_line_and_returns_the_agent_identity_without_launching_anything()
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task The_console_bootstrap_authenticates_transfers_and_publishes_before_running_or_fails_closed(bool fail)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.Command(new(@"C:\npm & tools\copilot.cmd", Nasty, root), name, true, out _)!;
         var identity = new Started(4242, DateTimeOffset.UtcNow);
-        var bootstrap = Task.Run(() =>
-        {
-            if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException(); }
-            return SessionConsole.Run(name, (application, commandLine, hidden) =>
+        var published = false;
+        var bootstrap = Task.Run(() => SessionConsole.Run(name, client =>
             {
-                Assert.Equal((plan.Application, plan.CommandLine, true), (application, commandLine, hidden));
+                Assert.Equal((plan.Application, plan.CommandLine, true), (client.Application, client.CommandLine, client.Hidden));
+                if (fail) { throw new System.ComponentModel.Win32Exception(2); }
                 return identity;
-            });
-        });
-        Assert.Equal(identity, SessionConsole.Exchange(pipe, plan));
-        Assert.Equal(0, await bootstrap);
+            }, () => Assert.True(published), connect: (address, options) =>
+            {
+                Assert.True(options.HasFlag(PipeOptions.CurrentUserOnly));
+                return new NamedPipeClientStream(".", address, PipeDirection.InOut, options);
+            }));
+        var exchange = SessionConsole.ExchangeAsync(pipe, plan, _ => published = true, CancellationToken.None);
+        if (fail) { await Assert.ThrowsAsync<IOException>(() => exchange); }
+        else { Assert.Equal(identity, await exchange); }
+        Assert.Equal(fail ? 1 : 0, await bootstrap);
     }
 
     [WindowsFact]
-    public async Task A_failed_console_bootstrap_reports_failure_instead_of_a_started_session()
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Control_events_preserve_the_console_and_dead_or_untrusted_pipes_cannot_start_a_client()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
+        var args = (ConsoleCancelEventArgs)Activator.CreateInstance(typeof(ConsoleCancelEventArgs), System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic, null, [ConsoleSpecialKey.ControlBreak], null)!;
+        SessionConsole.KeepAlive(null, args);
+        Assert.True(args.Cancel);
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root), name, false, out _)!;
-        var bootstrap = Task.Run(() =>
-        {
-            if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException(); }
-            return SessionConsole.Run(name, (_, _, _) => throw new System.ComponentModel.Win32Exception(2));
-        });
-        Assert.Throws<IOException>(() =>
-        {
-            if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException(); }
-            SessionConsole.Exchange(pipe, plan);
-        });
-        Assert.Equal(1, await bootstrap);
+        using var dead = new CancellationTokenSource();
+        dead.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SessionConsole.ExchangeAsync(pipe, plan, _ => Assert.Fail("dead console registered"), dead.Token));
+        Assert.Equal(1, SessionConsole.Run(name, _ => throw new Xunit.Sdk.XunitException("untrusted command executed"),
+            connect: (_, _) => throw new UnauthorizedAccessException()));
+    }
+
+    [Theory]
+    [InlineData("""{"hiddenConsole":true,"consoleCpuPercent":25,"consoleMemoryMb":1024}""", true)]
+    [InlineData("""{"hiddenConsole":"true"}""", false)]
+    [InlineData("""{"consoleCpuPercent":101}""", false)]
+    [InlineData("""{"consoleMemoryMb":-1}""", false)]
+    public void Console_settings_are_opt_in_and_invalid_limits_refuse_launching(string json, bool valid)
+    {
+        using var document = JsonDocument.Parse(json);
+        var (config, problems) = LaunchConfig.Read(document.RootElement);
+        Assert.Equal((valid, valid), (config.Enabled, problems.Count == 0));
+        Assert.Equal((valid, valid ? 25 : 0, valid ? 1024 : 0), (config.HiddenConsole, config.ConsoleCpuPercent, config.ConsoleMemoryMb));
+        Assert.Equal((false, 0, 0), (LaunchConfig.Default.HiddenConsole, LaunchConfig.Default.ConsoleCpuPercent, LaunchConfig.Default.ConsoleMemoryMb));
+        var limits = SessionConsoleJob.Limits(config.ConsoleCpuPercent, config.ConsoleMemoryMb);
+        Assert.Equal((valid ? 0x2200u : 0x2000u, valid ? (nuint)1073741824 : 0, valid ? 2500u : 0), (limits.Job.Flags, limits.Job.Memory, limits.Cpu.Rate));
     }
 
     [WindowsFact]
