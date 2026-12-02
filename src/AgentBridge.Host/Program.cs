@@ -1064,10 +1064,10 @@ async Task<int> ServeAsync(HostHandover handover)
         try { FleetAutoLaunch.Restore(placementRequests); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { placementRequests = null; }
         if (placementProblem is not null || placementRequests is null) { Log("fleet placement ledger could not be opened; auto placement is refused"); }
-        service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteKill, agentAudit, placementRequests, async query =>
+        service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteKill, agentAudit, placementRequests, async (query, ct) =>
         {
             var (current, problem) = HostSettings.Load(identity.Folder);
-            var offered = await launcher.OptionsAsync();
+            var offered = await launcher.NewLaunchOptionsAsync(ct);
             var inbound = current.Agents.InboundLocal.Launch;
             var eligible = problem is null && !current.SectionProblems.Any() && !current.ReadOnly
                 && current.Launch.Enabled && current.Agents.Enabled && current.Agents.LaunchEnabled

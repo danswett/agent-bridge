@@ -29,8 +29,13 @@ channels (`fleet.placement`), sharing only machine totals and eligibility, never
 prompts, paths or per-session data.
 An authenticated presence snapshot must remain current through recheck; absent,
 disconnected or changed rosters refuse `target-offline`, even for local selection.
-Existing sampler readings, discovery holds,
-launch options and current policy supply the evidence; disabled load sharing
+Existing sampler readings, discovery holds, new-launch capabilities and current
+policy supply the evidence. Unavailable launchers and pending trust or permission
+questions exclude a host before ranking. Probes include the requested profile
+and permissions; Agency profiles must intersect offered and inbound profiles,
+and `allowAll` requires inbound permission. Final grant admission is authoritative.
+Capability queries skip resumable-session discovery and honor the probe's
+30-second cancellation deadline, including for local observation. Disabled load sharing
 means unknown load. The adapter rechecks the chosen exact ID before dispatch
 with a 15-second freshness window. Peer sample age uses its own clock plus the
 full round trip on the source clock. Missing evidence refuses closed.
@@ -42,5 +47,6 @@ Repeating an auto request,
 including after an uncertain launch or restart, refuses `duplicate-id` rather
 than re-placing it. The source's audit ledger records the selected target and
 placement reason before dispatch; the launch result returns `target` and
-`placementReason`. Grant, cap, trust and dispatch checks remain unchanged. A
+`placementReason`. Refusal audits retain the actual refusal code separately from
+the selection explanation. Grant, cap, trust and dispatch checks remain unchanged. A
 refusal never triggers another candidate or HA fallback.

@@ -9,6 +9,37 @@ public sealed class LaunchRegistryOffersTests : LaunchFlowFixture
     private protected override bool UsesRelay => false;
 
     [Fact]
+    public async Task New_launch_options_keep_profiles_and_workspaces_without_discovering_resumable_sessions()
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.cmd";
+        agency.Profiles = "Profiles:\n  worker\n";
+        var scans = 0;
+        agency.OnSessions = () => Interlocked.Increment(ref scans);
+        var launcher = Launcher(Config(c => c with { Workspaces = [new("repo", app, true)] }));
+        var offered = await launcher.NewLaunchOptionsAsync();
+        Assert.Null(offered.ResumablePending);
+        Assert.Empty(offered.Resumable);
+        Assert.Equal(0, Volatile.Read(ref scans));
+        Assert.Contains("worker", offered.Agents.Single(a => a.Id == "agency").Profiles!);
+        Assert.True(Assert.Single(offered.Workspaces).Isolate);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task New_launch_options_stop_cancelled_discovery_before_any_further_lookup(bool duringLookup)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var calls = 0;
+        locator.Finding = () => { calls++; cancellation.Cancel(); };
+        if (!duringLookup) { cancellation.Cancel(); }
+        var launcher = Launcher(Config());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => launcher.NewLaunchOptionsAsync(cancellation.Token));
+        Assert.Equal(duringLookup ? 1 : 0, calls);
+    }
+
+    [Fact]
     public async Task Discovery_never_stalls_publication_and_pending_or_expired_offers_are_unavailable()
     {
         var time = new FakeTimeProvider();

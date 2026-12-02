@@ -7,6 +7,7 @@ using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed class FleetAutoLaunchTests
@@ -37,7 +38,7 @@ public sealed class FleetAutoLaunchTests
         var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto",
             LaunchProfile: "default", Permissions: "ask");
         var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
-            query => { Assert.Equal(input.LaunchProfile, query.LaunchProfile); Assert.Equal(input.Permissions, query.Permissions);
+            (query, _) => { Assert.Equal(input.LaunchProfile, query.LaunchProfile); Assert.Equal(input.Permissions, query.Permissions);
                 return Task.FromResult(Candidate(Self, chooseLocal ? 0 : 2)); }, (_, sent) =>
             {
                 sends++;
@@ -64,7 +65,7 @@ public sealed class FleetAutoLaunchTests
         var reopened = LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!;
         Assert.Contains(reopened.All(), r => r.Id.StartsWith("auto-") && r.Finished);
         var restarted = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), reopened,
-            _ => throw new Exception("must not observe again"), (_, _) => throw new Exception("must not redispatch"));
+            (_, _) => throw new Exception("must not observe again"), (_, _) => throw new Exception("must not redispatch"));
         Assert.Equal("duplicate-id", (await restarted.RunAsync(caller, input)).Reason);
         for (var i = 0; i < 4; i++) { Assert.Equal("duplicate-id", (await adapter.RunAsync(caller, input)).Reason); }
         Assert.Equal("policy", (await adapter.RunAsync(caller, input with { Request = Guid.NewGuid() })).Reason);
@@ -76,7 +77,7 @@ public sealed class FleetAutoLaunchTests
         FleetAutoLaunch.Restore(recovered);
         Assert.All(recovered.All(), r => Assert.True(r.Finished));
         var afterCrash = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), recovered,
-            _ => throw new Exception("must not re-place"), (_, _) => throw new Exception("must not redispatch"));
+            (_, _) => throw new Exception("must not re-place"), (_, _) => throw new Exception("must not redispatch"));
         Assert.Equal("duplicate-id", (await afterCrash.RunAsync(caller, interrupted)).Reason);
     }
 
@@ -127,7 +128,7 @@ public sealed class FleetAutoLaunchTests
         var link = new Link { Connected = duringRecheck };
         var observations = 0;
         var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root),
-            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!, _ =>
+            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!, (_, _) =>
             {
                 if (++observations == 2) { link.Connected = false; }
                 return Task.FromResult(Candidate(Self));
@@ -145,7 +146,7 @@ public sealed class FleetAutoLaunchTests
         using var f = new Fixture();
         using var key = P256KeyPair.Generate();
         var adapter = new FleetAutoLaunch(new Link(), new(f.Root, Self), new Mode(), new(f.Root), null,
-            _ => Task.FromResult(Candidate(Self)), (_, _) => throw new Exception("must not launch"));
+            (_, _) => Task.FromResult(Candidate(Self)), (_, _) => throw new Exception("must not launch"));
         var channel = new LiteChannel(Wire.DeviceId(key.Public), host ? "host" : "person", key.Public, Self, "fixture", true);
         var query = JsonSerializer.SerializeToElement(new FleetPlacementQuery("repo", "claude", null, null, null), ProtocolJson.Options);
         if (host) { Assert.Equal(Self, (await adapter.ProbeAsync(channel, query)).DeviceId); }
@@ -175,7 +176,7 @@ public sealed class FleetAutoLaunchTests
         if (failure == "audit") { File.WriteAllText(Path.Combine(f.Root, "audit"), "blocked"); }
         var adapter = new FleetAutoLaunch(link, credentials, mode, new(f.Root),
             LaunchRequestStore.Open(f.Root, TimeProvider.System).Store,
-            _ =>
+            (_, _) =>
             {
                 if (failure == "ledger") { Directory.CreateDirectory(Path.Combine(f.Root, LaunchRequestStore.FileName) + ".tmp"); }
                 return Task.FromResult(Candidate(Self) with { Load = null });
@@ -194,6 +195,48 @@ public sealed class FleetAutoLaunchTests
         var recovered = LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!;
         FleetAutoLaunch.Restore(recovered);
         Assert.All(recovered.All(), r => Assert.True(r.Finished));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Incoming_probes_cancel_local_discovery_on_caller_cancellation_or_deadline(bool callerCancels)
+    {
+        using var f = new Fixture();
+        using var key = P256KeyPair.Generate();
+        using var cancellation = new CancellationTokenSource();
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var adapter = new FleetAutoLaunch(new Link(), new(f.Root, Self), new Mode(), new(f.Root), null,
+            (_, ct) =>
+            {
+                if (callerCancels) { cancellation.Cancel(); } else { time.Advance(TimeSpan.FromSeconds(31)); }
+                ct.ThrowIfCancellationRequested();
+                return Task.FromResult(Candidate(Self));
+            }, (_, _) => throw new Exception("must not launch"), clock: time);
+        var channel = new LiteChannel(Wire.DeviceId(key.Public), "host", key.Public, Self, "fixture", true);
+        var query = JsonSerializer.SerializeToElement(new FleetPlacementQuery("repo", "claude", null, null, null), ProtocolJson.Options);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => adapter.ProbeAsync(channel, query, cancellation.Token));
+    }
+
+    [Fact]
+    public async Task Automatic_placement_cancels_local_observation_before_dispatch_at_its_deadline()
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var time = new FakeTimeProvider(now);
+        var adapter = new FleetAutoLaunch(new Link(), credentials, new Mode(), new(f.Root),
+            LaunchRequestStore.Open(f.Root, time).Store!, (_, ct) =>
+            {
+                time.Advance(TimeSpan.FromSeconds(31));
+                ct.ThrowIfCancellationRequested();
+                return Task.FromResult(Candidate(Self));
+            }, (_, _) => throw new Exception("must not dispatch"), clock: time);
+        var receipt = await adapter.RunAsync(caller, new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto"));
+        Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
+        Assert.Equal("unavailable", receipt.Reason);
     }
 
     sealed class Mode : ILiteMode
