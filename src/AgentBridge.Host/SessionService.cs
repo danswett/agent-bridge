@@ -220,6 +220,7 @@ public sealed class SessionService
     internal Func<SecureChannel, ClientIdentity?>? ClientOf { get; init; }
     public Lite.LiteReceiver? LiteReceiver { get; init; }
     public Lite.LiteKill? LiteKill { get; init; }
+    public Func<SessionProcess, Task<ShowWindowResult>>? ShowSessionWindow { get; init; }
     // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
     // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
     public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
@@ -292,6 +293,13 @@ public sealed class SessionService
                 return Attach(channel, op, data);
             case Ops.SessionStop:
                 return await StopAsync(channel, data, actionAudit);
+            case SessionWindows.Show:
+                if (data.ValueKind != JsonValueKind.Object
+                    || data.Deserialize<ShowWindowRequest>(ProtocolJson.Options) is not { Id: { Length: > 0 and <= 256 } } windowRequest)
+                { throw new ArgumentException("session.window.show needs a session id"); }
+                if (ShowSessionWindow is null) { return new ShowWindowResult(ShowWindowOutcome.Refused, "this host cannot show session windows"); }
+                return source.Get(windowRequest.Id) is not null && source.ProcessOf(windowRequest.Id) is { Id: > 0, StartedAt: not null } windowProcess
+                    ? await ShowSessionWindow(windowProcess) : new ShowWindowResult(ShowWindowOutcome.Refused, "the session has no current console process");
             case AgentSignIn.Start:
                 return SignInEntrypointApproved && SignIn is not null ? SignIn.Start(channel, data)
                     : new { outcome = "refused", reason = "agent sign-in is not enabled" };
@@ -742,6 +750,7 @@ public sealed class SessionService
         if (attachments is not null && replies?.TakesAttachments == true && channel is SecureChannel && attachments.BlobBytes > 0) { offered.Add(Capabilities.SessionsAttachBlob); }
         if (attachments is not null && replies?.TakesAttachments == true && Direct(channel)) { offered.Add(Capabilities.SessionsAttachDirect); }
         if (stops?.Available == true) { offered.Add(Capabilities.SessionsStop); }
+        if (ShowSessionWindow is not null) { offered.Add(SessionWindows.Capability); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
         if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); }
         if (usage is not null) { offered.Add(UsageProtocol.Capability); }

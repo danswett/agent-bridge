@@ -1,5 +1,16 @@
 # How the host launches sessions
 
+## Showing a session window
+
+`sessions.window.show` advertises `session.window.show { id }`. The local app or a
+remote device with a current person pin may show that session's console on the host
+machine; agents, scripts, host/service peers and unpinned relay devices cannot.
+Discovery supplies both PID and creation time, checked again by a disposable console
+helper. The serving host never attaches to the agent console; WorkerInjector is unchanged.
+Missing or changed processes are refused; failures are explicit. `shown` may include a
+reason when Windows refused foreground activation: select the visible window in the
+host machine's taskbar. No terminal output is streamed.
+
 ## Host CLI: read launch status
 
 `agent-bridge-host launches status --request <guid> [--json] [--profile <name>]` reads

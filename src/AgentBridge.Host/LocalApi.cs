@@ -72,6 +72,12 @@ public static class LocalApi
             { throw Refuse(op, caller, "only the local app may read or change workspace fleet workers", log); }
             return control.WorkspaceFleetWorkers(data);
         }
+        if (op == SessionWindows.Show)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (channel is not LocalChannel || caller.Kind != CallerKind.App || credentials?.Of(channel) is not null)
+            { throw Refuse(op, caller, "showing a session window is for the person in the app", log); }
+        }
         if (op == HostOps.WorkspaceAdd)
         {
             var caller = callers.Classify(channel, fresh: true);
