@@ -42,7 +42,7 @@ static class AppSelfTestTraceSummaryCommand
         catch (DirectoryNotFoundException) { reason = Directory.Exists(args[1]) ? "unreadable" : "missing"; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         { reason = "unreadable"; }
-        catch (JsonException) { reason = "malformed-json"; }
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { reason = "malformed-json"; }
         output.WriteLine(JsonSerializer.Serialize(new { summary, reason }));
         return 0;
     }
