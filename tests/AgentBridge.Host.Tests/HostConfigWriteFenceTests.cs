@@ -10,6 +10,37 @@ public sealed class HostConfigWriteFenceTests : IDisposable
     public void Dispose() => Directory.Delete(folder, true);
 
     [Theory]
+    [InlineData("absent"), InlineData("held"), InlineData("read-only")]
+    public void Reading_fleet_workers_needs_no_writer_lease(string lease)
+    {
+        if (lease == "read-only" && !OperatingSystem.IsWindows()) { return; }
+        var work = Directory.CreateDirectory(Path.Combine(folder, "work")).FullName;
+        var before = JsonSerializer.Serialize(new { version = 1,
+            launch = new { workspaces = new[] { new { path = work, fleetWorkers = true } } } });
+        File.WriteAllText(PathName, before);
+        var lockPath = PathName + ".lock";
+        using var held = lease == "held" ? HostConfigFile.Lock(folder) : null;
+        if (lease == "read-only")
+        {
+            File.WriteAllText(lockPath, "");
+            File.SetAttributes(lockPath, FileAttributes.ReadOnly);
+        }
+        var logged = new List<string>();
+        try
+        {
+            var result = FleetWorkerSettings.Handle(folder, JsonSerializer.SerializeToElement(new { workspace = work }), logged.Add);
+            Assert.True(JsonSerializer.SerializeToElement(result).GetProperty("value").GetBoolean());
+            Assert.Equal(before, File.ReadAllText(PathName));
+            Assert.Equal(lease != "absent", File.Exists(lockPath));
+            Assert.Empty(logged);
+        }
+        finally
+        {
+            if (lease == "read-only") { File.SetAttributes(lockPath, FileAttributes.Normal); }
+        }
+    }
+
+    [Theory]
     [InlineData("cli-set"), InlineData("cli-remove"), InlineData("app")]
     [InlineData("workspace-add"), InlineData("workspace-remove")]
     [InlineData("fleet-workers")]
