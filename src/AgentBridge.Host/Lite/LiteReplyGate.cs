@@ -61,7 +61,7 @@ public static class LiteComposition
         if (gate is not null)
         {
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System), folder, log,
-                recovery: RecoveryFence(source, targetFence, account));
+                recovery: RecoveryFence(source, targetFence, account)) { ReceivingAccount = account };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }

@@ -137,7 +137,7 @@ public sealed class AgentLiteDeliveryTests
     static LaneComposition Composition(Fixture f, bool flag = true, Func<DeliveryJournal>? open = null, Func<bool>? flagNow = null) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flagNow?.Invoke() ?? flag }, () => true,
         new DeliveryGate(), f, new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
-        "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)), open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)));
+        "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)), open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add))) { ReceivingAccount = () => f.Account };
 
     [Theory]
     [InlineData(false, false)]
@@ -170,12 +170,38 @@ public sealed class AgentLiteDeliveryTests
         Assert.Contains(records, b => Encoding.UTF8.GetString(b).Contains("\"reason\":\"issued\""));
     }
 
+    [Fact]
+    public async Task Urgent_issued_under_A_is_queued_not_steered_after_an_in_run_switch_to_B()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-urgent-account-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+            using var lane = DurableComposition(f, folder);
+            lane.ChangePriority("priority.issue",
+                System.Text.Json.JsonSerializer.SerializeToElement(new { principal = "SENDER/sess-9", hourly = 1, minutes = 60 }),
+                () => f.Account, new(new string('a', 32), "profile"), () => true);
+            f.Account = "other";
+            var urgent = Envelope("hi") with { Priority = "urgent", PriorityReason = "stop stale work" };
+            urgent = urgent with { Body = urgent.Body with { Account = f.Account, Target = urgent.Body.Target with { Account = f.Account } } };
+            Assert.Equal(LiteKind.Queued, (await f.Build(composition: lane).DeliverAsync(urgent, "hi", default)).Outcome);
+            await lane.Screens.RefreshAsync(Target);
+            Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+            Assert.Empty(f.Typed);
+            f.Status = SessionStatus.Idle; await lane.Screens.RefreshAsync(Target);
+            Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+            Assert.Contains("pri=normal", Assert.Single(f.Typed).Text);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     static LaneComposition DurableComposition(Fixture f, string folder, Func<DeliveryJournal>? open = null, Func<bool>? enabled = null) => new(
         () => new AgentMessagingSettings { LaneDelivery = enabled?.Invoke() ?? true }, () => true, new DeliveryGate(f.Clock), f,
         new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((f.Status == SessionStatus.Idle, true)), f.Clock),
         folder, f.Log.Add, f.Clock, open: open, recovery: LiteComposition.RecoveryFence(f,
             LiteComposition.TargetFence(f.Launches, () => new AgentMessagingSettings { Remote = f.Remote }, () => true),
-            () => f.Account));
+            () => f.Account)) { ReceivingAccount = () => f.Account };
 
     [Theory]
     [InlineData(false)]

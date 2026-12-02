@@ -65,6 +65,7 @@ internal sealed class LaneComposition : IDisposable
     }
 
     public TimeProvider Time { get; }
+    internal Func<string?>? ReceivingAccount { get; init; }
     internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.
@@ -95,6 +96,7 @@ internal sealed class LaneComposition : IDisposable
             {
                 journal = open();
                 priorityJournal = openPriority();
+                priorityJournal.ReceivingAccount = ReceivingAccount;
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)

@@ -37,7 +37,7 @@ public sealed class DeliveryLaneSchedulerTests
             {
                 if (FailWrite) { throw new IOException("full"); }
                 Disk.Add(b);
-            }, _ => { }, reservations, anchor);
+            }, _ => { }, reservations, anchor) { ReceivingAccount = () => Person.Id };
             Scheduler = new(Journal, Gate, _ => Screen, async (_, header, _) =>
             {
                 Assert.Equal(DeliveryState.Handoff, Journal.State("target", header.Id) ??
