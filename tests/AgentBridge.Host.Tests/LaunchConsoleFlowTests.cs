@@ -7,7 +7,18 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
     private protected override bool UsesRelay => false;
 
     [Fact]
-    public async Task Discovery_during_process_creation_waits_for_the_record_even_while_console_sizing_is_blocked()
+    public async Task An_unreadable_console_observed_after_start_is_not_reported_as_ready()
+    {
+        starter.AfterStart = started => screens.Unreadable = pid => pid == started.ProcessId;
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100), follow: TimeSpan.FromMilliseconds(200));
+        var result = await launcher.LaunchAsync(
+            new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture").WaitAsync(Patience);
+        Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
+        Assert.Empty(screens.Typed);
+    }
+
+    [Fact]
+    public async Task Discovery_during_console_connection_completes_before_startup_even_while_console_sizing_is_blocked()
     {
         using var requested = new ManualResetEventSlim();
         using var releaseStart = new ManualResetEventSlim();
@@ -17,11 +28,13 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
         var launcher = Launcher(Config());
         source.PendingCopilotLaunches = () => { requested.Set(); return launcher.PendingCopilotLaunches(); };
         starter.Registers = false;
-        starter.AfterStart = started =>
+        starter.Connecting = spec =>
         {
-            f.Processes.Run(AgentKind.Copilot, started.ProcessId, "copilot", started.StartedAt);
+            var args = spec.Arguments.ToList();
+            f.Processes.Run(AgentKind.Copilot, 4242, $"copilot --session-id {args[args.IndexOf("--session-id") + 1]}", DateTimeOffset.UtcNow);
             scanning.SetResult(Task.Run(() => source.RefreshAsync()));
             Assert.True(releaseStart.Wait(Patience));
+            f.Processes.Exit(AgentKind.Copilot, 4242);
         };
         screens.Size = () => { sizing.TrySetResult(); return sized.Task; };
         var launch = Task.Run(() => launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture"));
@@ -29,10 +42,11 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
         {
             var scan = await scanning.Task.WaitAsync(Patience);
             Assert.True(requested.Wait(Patience));
-            Assert.NotSame(scan, await Task.WhenAny(scan, Task.Delay(100)));
+            await scan.WaitAsync(Patience);
+            Assert.Null(source.Held);
+            Assert.Empty(source.Snapshot());
             releaseStart.Set();
             await sizing.Task.WaitAsync(Patience);
-            await scan.WaitAsync(Patience);
             Assert.Null(source.Held);
             Assert.Empty(source.Snapshot());
             starter.Exit(starter.Pids[0]);
