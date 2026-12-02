@@ -122,6 +122,7 @@ public sealed class FleetAutoLaunchTests
     [InlineData("recheck")]
     [InlineData("kill")]
     [InlineData("audit")]
+    [InlineData("ledger")]
     [InlineData("offline")]
     [InlineData("untrusted")]
     public async Task Unknown_unhealthy_changed_or_unauditable_placement_is_a_closed_refusal(string failure)
@@ -136,12 +137,25 @@ public sealed class FleetAutoLaunchTests
         if (failure == "audit") { File.WriteAllText(Path.Combine(f.Root, "audit"), "blocked"); }
         var adapter = new FleetAutoLaunch(link, credentials, mode, new(f.Root),
             LaunchRequestStore.Open(f.Root, TimeProvider.System).Store,
-            _ => Task.FromResult(Candidate(Self) with { Load = null }),
+            _ =>
+            {
+                if (failure == "ledger") { Directory.CreateDirectory(Path.Combine(f.Root, LaunchRequestStore.FileName) + ".tmp"); }
+                return Task.FromResult(Candidate(Self) with { Load = null });
+            },
             (_, _) => throw new Exception("must not dispatch"));
         var result = await adapter.RunAsync(caller, new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto"));
         Assert.Equal(LaunchOutcome.Refused, result.Result.Outcome);
         Assert.NotNull(result.Reason);
-        Assert.All(LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!.All(), r => Assert.True(r.Finished));
+        if (failure is "recheck" or "ledger")
+        {
+            using var row = JsonDocument.Parse(File.ReadLines(Assert.Single(Directory.GetFiles(Path.Combine(f.Root, "audit"), "launches-*.jsonl"))).Last());
+            Assert.Equal(failure == "ledger" ? "audit-unavailable" : "policy", row.RootElement.GetProperty("reason").GetString());
+            Assert.Contains("Recommendation", result.PlacementReason);
+        }
+        if (failure == "ledger") { Directory.Delete(Path.Combine(f.Root, LaunchRequestStore.FileName) + ".tmp"); }
+        var recovered = LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!;
+        FleetAutoLaunch.Restore(recovered);
+        Assert.All(recovered.All(), r => Assert.True(r.Finished));
     }
 
     sealed class Mode : ILiteMode

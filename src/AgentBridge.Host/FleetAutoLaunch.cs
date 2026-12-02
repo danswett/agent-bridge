@@ -49,7 +49,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { reason = "audit-unavailable"; }
             }
             try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch,
-                JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, placement ?? reason, refusals); }
+                JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
             catch (InvalidOperationException) { reason = "audit-unavailable"; }
             return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason)
                 with { Target = target, PlacementReason = placement };
