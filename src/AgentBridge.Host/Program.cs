@@ -1008,6 +1008,7 @@ async Task<int> ServeAsync(HostHandover handover)
             wake.Release();
         }),
         Stop = () => stop.Cancel(),
+        AbandonUsageProbes = () => usageMonitor?.AbandonProbesForUpdate(),
         PrepareStop = PrepareStop,
         Restart = RestartHost,
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true

@@ -369,9 +369,10 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   also covers the launcher, which no pipe reaches between crash restarts or while the host it
   restarted is still starting: Stop writes a marker (`host.stopped` in the profile's folder)
   that the launcher checks after every host exit and every wait before starting the host again.
-  It is written only once the host's usage probes are done, just before the host is asked to
-  stop (or when no host answers), so a host that crashes during that wait, or while the app
-  quits during it, is still started again; the Stop then says the host ended unexpectedly
+  It is written just before the host is asked to stop (or when no host answers). Ordinary
+  Stop and Restart first wait for the host's usage probes; local Restart to update skips that
+  app-side wait. A host that crashes during a probe wait, or while the app quits during it,
+  is still started again; the Stop then says the host ended unexpectedly
   rather than that nothing was stopped, but only when its process has gone and nothing answers
   on its pipe (a host whose process is still there but no longer answers is reported as not
   stopped). Stops run one at a
@@ -482,8 +483,8 @@ controls consume that same contract; this extraction does not disable or remove 
   config, logs), and Velopack deletes its install folder on uninstall.
 * `OnBeforeUpdateFastCallback` (the old version, before files are replaced) stops the host
   over the pipe and waits for its process to exit, so nothing in `current\` is locked. Every
-  update the app starts has stopped the host already, after waiting for its usage probes (below),
-  so the hook finds it stopped and begins nothing. One it finds running (an update the app did
+  update the app starts has stopped the host already, but local Restart to update can skip
+  the app-side usage-probe waits. The hook finds it stopped and begins nothing. One it finds running (an update the app did
   not start) is stopped only if its usage probes are done within 6 s. Velopack gives this hook
   15 s and kills it after that, carrying on with the update
   ([Velopack: App Hooks](https://docs.velopack.io/integrating/hooks)), so the hook waits at most
@@ -491,7 +492,7 @@ controls consume that same contract; this extraction does not disable or remove 
   host is not asked to stop at all, and Velopack ends it with the package, which can cut a Codex
   app-server it started mid-refresh (#238). The app turns off Velopack's own apply of a downloaded
   update when the app starts (`SetAutoApplyOnStartup(false)`), so an update is applied only by
-  the app's own install, which waits for the probes, or by a person: `Update.exe` run by hand,
+  the app's own install (with the probe-wait exception below), or by a person: `Update.exe` run by hand,
   a newer setup run over the app, or an uninstall. If one of those comes while a Codex usage probe
   is running (up to about 10 minutes for one that is slow to answer, usually under a minute) and
   Codex happens to be refreshing its sign-in, the person may have to sign in to Codex again.
@@ -741,9 +742,9 @@ controls consume that same contract; this extraction does not disable or remove 
     (ui.md §9.1 A6). Errors name the next step in one sentence: "The update didn't download.
     *Product* will try again at *time*.", or "The update didn't install because bridge
     profile 'work' host (pid 4242) runs from this installation." Profile blockers name the
-    profile and PID (or explicitly say the profile is unknown); other reasons stay a kind
-    (the installer's error, a newer download, the host not answering), never a path or an error's
-    own words. A failed install is a
+    profile and PID (or explicitly say the profile is unknown); other reasons keep their summary kind.
+    `Details:` adds the exact refusal when it differs, including paths or exception text. Each local
+    Restart to update logs its request and exact refusal/code. A failed install is a
     warning bar whose button reads **Try again**; while restarting, the button shows its progress
     ring, ignores presses, keeps focus and says "Restarting…" to a screen reader, never drawn at
     rest in accent (Creative on #719, 6675195544). There is one restart with one state, whichever
@@ -868,9 +869,9 @@ controls consume that same contract; this extraction does not disable or remove 
     wait and as the stop begins (cheap
     file checks invalidate it if the locked-file set changes); the last check before the host stops,
     after any confirmation or departure, always scans again, since an outside process can take an
-    image the app already holds without changing which files are locked. A last scan runs after the
-    stop's probe and other-profile waits, right before the handoff; a holder found then is named,
-    the host is started again and the install refused.
+    image the app already holds without changing which files are locked. A last scan runs after
+    the host stops and any applicable probe and other-profile waits, right before the handoff;
+    a holder found then is named, the host is started again and the install refused.
     The cheap check opens each file exclusively for an instant, so a lazy assembly load in that
     instant could see a sharing violation; a shared open would miss holders that allow writes.
     Each scan has its own two-minute deadline, independent of the two-minute release wait
@@ -891,17 +892,21 @@ controls consume that same contract; this extraction does not disable or remove 
     Waiting carries no Installing credit; timeout
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
     This path never stops a service or self-elevates; it does not replace the later slot design.
-  * **Usage probes hold the host's stop** (#238): before the host is stopped, for an install or
-    anything else (Settings' Stop, Restart and Restart to update), the app asks it to hold its
+  * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
+    the app asks the host to hold its
     usage probes (`host.probes.hold`) and waits until no Codex app-server it started to read
     Codex's allowance is still answering or in its grace: the app-server's input goes with the
     host, and cutting it mid-refresh can sign Codex out. A host that cannot say, or is still busy
-    after 11 minutes, is neither stopped nor ended; the stop fails and says why. An install going
+    after 11 minutes, is neither stopped nor ended; the stop fails and says why.
+    Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
+    skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
+    seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
+    The delivery/typing stop lease and package/file checks remain. An install going
     ahead by itself (a device's Install, or Install between turns at a gap or at the backstop)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,
     whether it still goes ahead, and the release, as of then), and the host starts no new probe
-    meanwhile. Before an update, every other profile's host running from the package is held and
+    meanwhile. Before a nonlocal update, every other profile's host running from the package is held and
     waited for the same way, since Velopack ends them too, each held again every round and once
     more just before the hand-over, with the package looked at again once they are done (a host
     started meanwhile is held too); one that cannot confirm, or a host of the package no pipe
