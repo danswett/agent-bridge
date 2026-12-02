@@ -21,6 +21,13 @@ to 3. One shard prints an empty line; invalid numbers or an empty multi-shard fi
 `HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
 to the existing quality-tool product tests, without a PowerShell process or workflow change.
 
+### Offline stale-PWA alarm
+
+`agent-bridge-quality stale-pwa --config-path config.js --newest-path newest.json [--max-age-hours 24]`
+preserves the alarm's workflow annotations, step-summary lines and 0/1 fresh/stale-or-unreadable
+exit codes. It reads files only; the scheduled workflow still owns both read-only GETs.
+The legacy scripts, their CI test step and catalog row remain for a separate deletion slice.
+
 ### Offline package release notes
 
 `agent-bridge-quality release-notes render --snapshot input.json --commit COMMIT --out notes.md [--most N]`
