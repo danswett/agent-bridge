@@ -1,0 +1,132 @@
+using System.Text.Json;
+using AgentBridge.Host.Core.Launch;
+using AgentBridge.Host.Core.Load;
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+
+namespace AgentBridge.Host;
+
+public sealed record FleetPlacementQuery(string Workspace, string Agent, string? Model, string? Effort, string? Context);
+
+public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials credentials, ILiteMode mode,
+    AgentAuditLog audit, LaunchRequestStore? requests, Func<FleetPlacementQuery, Task<FleetPlacementCandidate>> local,
+    Func<AgentCredential, FleetLaunchInput, Task<FleetLaunchReceipt>> dispatch, TimeProvider? clock = null, Action<string>? log = null)
+{
+    public const string Op = "fleet.placement";
+    readonly TimeProvider time = clock ?? TimeProvider.System;
+    readonly AgentLimits probes = new(), attempts = new(readsPerOriginPerMinute: 6);
+    readonly LocalApi.RefusalAudits refusals = new(clock ?? TimeProvider.System);
+    static readonly FleetLoadLimits Limits = new(100, 0, 1, 15, true);
+
+    internal static void Restore(LaunchRequestStore? requests)
+    {
+        foreach (var row in requests?.All().Where(r => !r.Finished) ?? []) { requests!.Fail(row.Id, "unconfirmed"); }
+    }
+
+    public Task<FleetPlacementCandidate> ProbeAsync(LiteChannel channel, JsonElement data)
+    {
+        if (!mode.On || channel.Untrusted is not null || !probes.CheckRead(channel.PeerId).Allowed)
+        { throw new InvalidOperationException("fleet placement probe refused"); }
+        var query = data.Deserialize<FleetPlacementQuery>(ProtocolJson.Options);
+        if (query is null || !FleetLaunchOffers.IsLabel(query.Workspace) || !LaunchProtocol.Agents.Contains(query.Agent))
+        { throw new ArgumentException("invalid placement query"); }
+        return local(query);
+    }
+
+    public async Task<FleetLaunchReceipt> RunAsync(AgentCredential caller, FleetLaunchInput input)
+    {
+        string? target = null, placement = null;
+        var sent = false;
+        var reserved = false;
+        var key = "auto-" + AgentPipeLaunch.Key(credentials.PrincipalOf(caller), input.Request.ToString("D"))[5..];
+        FleetLaunchReceipt Refuse(string reason)
+        {
+            if (reserved)
+            {
+                try { requests!.Refuse(key, reason); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { reason = "audit-unavailable"; }
+            }
+            try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch,
+                JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, placement ?? reason, refusals); }
+            catch (InvalidOperationException) { reason = "audit-unavailable"; }
+            return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason)
+                with { Target = target, PlacementReason = placement };
+        }
+        try
+        {
+            if (!mode.On) { return Refuse("kill-switch"); }
+            FleetGrantLaunch.Subject(credentials, link.Account, link.Self, caller);
+            if (!attempts.CheckRead(credentials.PrincipalOf(caller)).Allowed) { return Refuse("policy"); }
+            if (requests is null) { return Refuse("audit-unavailable"); }
+            // Fence the original auto request before observing targets; a repeat never chooses another host.
+            var held = requests.Enqueue(key, JsonSerializer.Serialize(input, ProtocolJson.Options));
+            if (held.Status != EnqueueStatus.Added)
+            { return Refuse(held.Status == EnqueueStatus.Full ? "duplicate-store-full" : "duplicate-id"); }
+            reserved = true;
+            var account = link.Account;
+            var self = link.Self;
+            if (string.IsNullOrWhiteSpace(account) || !Wire.IsDeviceId(self)) { return Refuse("target-offline"); }
+            var query = new FleetPlacementQuery(input.Workspace, input.Agent, input.Model, input.Effort, input.Context);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            async Task<FleetPlacementCandidate> Observe(string id)
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                var started = time.GetUtcNow();
+                var candidate = id == self ? await local(query) : (await link.RequestAsync(id, account, Op,
+                    JsonSerializer.SerializeToElement(query, ProtocolJson.Options), deadline.Token))
+                    .Deserialize<FleetPlacementCandidate>(ProtocolJson.Options) ?? throw new JsonException("missing placement evidence");
+                // Peer sample age uses one peer clock; include the full round trip on the source clock.
+                if (id != self && candidate is { Load: { } load, Eligibility: { } eligibility } && load.ObservedAt <= eligibility.ObservedAt)
+                { candidate = candidate with { Load = load with { ObservedAt = started - (eligibility.ObservedAt - load.ObservedAt) },
+                    Eligibility = eligibility with { ObservedAt = started } }; }
+                return candidate;
+            }
+            bool Current() => mode.On && credentials.IsLive(caller) && account == link.Account && self == link.Self;
+            var hosts = link.Presence.Where(p => p.Kind == "host").Select(p => p.Id).Append(self).Distinct(StringComparer.Ordinal).ToArray();
+            var candidates = new List<FleetPlacementCandidate>();
+            foreach (var id in hosts)
+            {
+                var candidate = await Observe(id);
+                if (candidate.DeviceId != id) { throw new JsonException("placement identity mismatch"); }
+                candidates.Add(candidate);
+            }
+            var choice = FleetPlacement.Recommend(candidates, Current(), Limits, time.GetUtcNow());
+            placement = choice.Reason;
+            target = choice.DeviceId;
+            if (target is null) { requests.Refuse(key, "target-offline"); return Refuse("target-offline"); }
+            var fresh = await Observe(target);
+            if (!Current() || fresh.DeviceId != target
+                || FleetPlacement.Recommend([fresh], true, Limits, time.GetUtcNow()).DeviceId != target)
+            { requests.Refuse(key, "policy"); return Refuse("policy"); }
+            if (!audit.Append(new("local", input.Request.ToString("D"), credentials.PrincipalOf(caller), caller.Chain,
+                Op, target, "selected", placement))) { return Refuse("audit-unavailable"); }
+            if (!requests.Begin(key)) { return Refuse("audit-unavailable"); }
+            sent = true;
+            var receipt = await dispatch(caller, input with { Target = target });
+            if (receipt.Registered && receipt.Result is { Outcome: LaunchOutcome.Started, Session: { } session })
+            { requests.Launched(key, session); }
+            else { requests.Fail(key, receipt.Reason ?? "unconfirmed"); }
+            return receipt with { Target = target, PlacementReason = placement };
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException
+            or ArgumentException or TimeoutException or OperationCanceledException or LitePeerOfflineException or LitePeerNotTrustedException
+            or System.Net.WebSockets.WebSocketException or KeyNotFoundException)
+        {
+            // Once dispatch begins, even a ledger-write failure is uncertain, never another placement.
+            if (sent) { return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Unconfirmed), input,
+                e is IOException or UnauthorizedAccessException ? "audit-unavailable" : "unavailable")
+                with { Target = target, PlacementReason = placement }; }
+            return Refuse(e is FleetLaunchDenied ? "policy" : e is LitePeerOfflineException ? "target-offline"
+                : e is LitePeerNotTrustedException ? "peer-not-trusted"
+                : e is IOException or UnauthorizedAccessException ? "audit-unavailable" : "unavailable");
+        }
+        finally
+        {
+            try { if (reserved && requests!.Get(key) is { Finished: false }) { requests.Fail(key, "unconfirmed"); } }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { log?.Invoke("fleet placement fence could not be settled; retained until restart"); }
+        }
+    }
+}

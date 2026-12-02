@@ -1,7 +1,7 @@
 # Pure fleet placement recommendation
 
-`FleetPlacement.Recommend` is an isolated, in-memory policy; it has no runtime
-caller, registry reads, launch wiring, reservation, grant or effect authority.
+`FleetPlacement.Recommend` is an isolated, in-memory policy with no grant or
+effect authority. `fleet launch --target auto` calls it through `FleetAutoLaunch`.
 Tracking: [placement](https://github.com/danswett/agent-bridge/issues/4911),
 part of [beta fleet exit](https://github.com/danswett/agent-bridge/issues/4859).
 
@@ -24,7 +24,20 @@ nonfinite required data excludes a candidate; null sessions never become zero.
 Other generic load limits are deliberately ignored, including `NullFails`;
 generic evaluators and final host admission are unchanged.
 
-A future effect adapter must recheck the selected ID's current eligibility,
-authority and load immediately before acting. An uncertain prior launch must
-never cause re-placement or another launch. This pure helper cannot establish
-those proofs and must not be used as permission to act.
+The host probes its account's present hosts and itself over authenticated host
+channels (`fleet.placement`), sharing only machine totals and eligibility, never
+prompts, paths or per-session data. Existing sampler readings, discovery holds,
+launch options and current policy supply the evidence; disabled load sharing
+means unknown load. The adapter rechecks the chosen exact ID before dispatch
+with a 15-second freshness window. Peer sample age uses its own clock plus the
+full round trip on the source clock. Missing evidence refuses closed.
+
+A separate placement request-store fence precedes observation, isolated from
+ordinary launch capacity. Live launch-subject checks and a six-per-minute
+per-caller observation budget precede allocation; refusal audits are throttled.
+Repeating an auto request,
+including after an uncertain launch or restart, refuses `duplicate-id` rather
+than re-placing it. The source's audit ledger records the selected target and
+placement reason before dispatch; the launch result returns `target` and
+`placementReason`. Grant, cap, trust and dispatch checks remain unchanged. A
+refusal never triggers another candidate or HA fallback.
