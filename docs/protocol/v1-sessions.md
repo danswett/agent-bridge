@@ -319,6 +319,7 @@ once whenever `machine.readOnly`, `machine.restore` or `capabilities` would diff
 | `sessions.attach.blob` | `attachment.start` takes a `blob`: files over 256 KiB, up to 100 MiB, through the relay's blob store ([Large files](#large-files-through-the-blob-store)). Offered with `sessions.attach` on a channel through a relay, while the host is connected to one that has a blob store. Without it a client keeps to 256 KiB |
 | `sessions.attach.direct` | `attachment.chunk` takes files up to 100 MiB, not only 256 KiB. Offered with `sessions.attach` on the local pipe only ([local-pipe.md](local-pipe.md)), where the bytes cost the relay nothing |
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
+| `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
 | `sessions.approveEscaped` | Approve on an approval with `escaped` may go from this device, as a two-step confirmation ([Escaped approvals](#escaped-approvals)). Offered with `sessions.answer` on a channel through the relay from a person's device (the PWA or the Windows app) that this machine approved, while its `permissions.escapedApproval` is `confirm`. Advisory: every answer is checked again. Without it, a client offers Deny only for such an approval and says why |
 | `sessions.replyClear` | A reply refused for a full Copilot input box may carry `clear`, the command this person's device signed to clear the box it was shown (#804). Offered on a channel through the relay from a person's device that this machine approved, while `replies.clearAndSend` is `confirm` (default `off`). Advisory: every reply is checked again. Nothing acts on a `clear` in this cut; the host takes it from slice 3b. |
@@ -1445,6 +1446,24 @@ From the moment it starts until the outcome, the session is upserted as `ending`
 holds it against answers and replies (`busy`), which share the per-session serialization.
 The terminal window or tab the agent ran in is left open: the person may have other work in
 it.
+
+### `session.window.show`
+
+Shows a session's existing Windows console for a person to take over at the keyboard.
+Request `data` is `{ "id": "<session id>" }` (`ShowWindowRequest`): a nonempty id of at
+most 256 characters. The host resolves its current observed process id and creation
+time; it never trusts a caller-supplied PID or attaches the serving host to a console.
+Only the unscoped local app on the actual local pipe, or a relay device with a current
+person pin, may call it. Disabling general remote pin enforcement does not allow it.
+Agents, scoped credentials, the host CLI and other local callers are refused.
+The same caller-specific capability shaping applies to `hello.changed` comparisons.
+
+Result is `{ "outcome": "shown", "reason": "<optional text>" }`
+(`ShowWindowResult`). `shown` means the console is visible; a `reason` may explain
+that Windows kept another window in front. `refused` means no verified current
+console can be shown or the host does not support it; `failed` means the attempt
+failed or its bounded helper did not answer. Both carry a reason. Unknown outcomes
+read as `failed`. This changes no keystroke delivery and launches no new session.
 
 ### `push.subscribe`
 
