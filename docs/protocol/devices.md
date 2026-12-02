@@ -226,7 +226,7 @@ When an enrollment is refused, the refusing side answers with a `refusal` member
 |---|---|
 | `wrong-code` | The code typed does not match (§4.2); three in a row end the attempt (§4.4) |
 | `expired` | The attempt is over its 5 minutes |
-| `already-approved` | The joining key is already active in the roster |
+| `already-approved` | The joining key is already active in the roster; a missing account-key pin uses the [post-enrollment first-pin exchange](account-key.md#21-post-enrollment-first-pin), not re-enrollment |
 | `removed` | A signed removal of this key is in the roster: "this device was removed; sign out and in again to make a new key" |
 | `unknown-kind` | The kind is not one of `host`, `app`, `pwa`, `phone` |
 | `roster-limit` | The roster already holds the most active devices it can (64) |
