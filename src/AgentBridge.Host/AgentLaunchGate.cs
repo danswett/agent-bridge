@@ -57,7 +57,7 @@ public sealed class AgentLaunchGate(string folder, Func<DateTimeOffset>? clock =
         if (problem is not null) { throw new InvalidOperationException("refused: agent launch options policy is unreadable"); }
         var grant = policy.Enabled ? policy.InboundLocal.Launch : null;
         var agents = offered.Agents.Where(a => grant?.Agents.Contains(a.Id, StringComparer.Ordinal) == true)
-                .Select(a => a with { Profiles = null, Attachments = null,
+                .Select(a => a with { Profiles = null, Attachments = null, OneShot = null,
                     Defaults = a.Defaults is { } defaults ? defaults with { Profile = null } : null }).ToArray();
         var workspaces = offered.Workspaces.Where(w => w.Isolate == true && grant is not null
                 && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal)))

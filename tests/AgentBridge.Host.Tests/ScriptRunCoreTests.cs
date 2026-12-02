@@ -31,15 +31,44 @@ public sealed class ScriptRunCoreTests
     [InlineData("dispatcher", "--", Pwsh, "-NoProfile", "-NonInteractive", "-File", "Cycle.ps1")]
     [InlineData("dispatcher", "--", Pwsh, "-NoProfile", "-NonInteractive", "-Unknown", "-File", Script)]
     [InlineData("dispatcher", "--", @"C:\Tools\cycle.exe", "--flag")]
+    [InlineData("dispatcher", "--", @"C:\Tools:s\cycle.exe")]
+    [InlineData("dispatcher", "--", @"C:\Tools\..\cycle.exe")]
     public void Anything_the_task_binding_could_not_pin_is_a_bad_command(params string[] args) => Assert.Null(CommandLine.Parse(args));
+
+    [Fact]
+    public void A_backslash_before_a_quote_reads_as_no_command_line_at_all() => Assert.Null(CommandLine.Tokens("dispatcher -- \"C:\\Tools\\\""));
+
+    // #4643 P2-1: run on its own (no -NoProfile, no -File) an interpreter loads a profile or AutoRun, and an alias name reaches one without saying so.
+    [Theory]
+    [InlineData("cmd.exe"), InlineData("CMD.EXE"), InlineData("wscript.exe"), InlineData("cscript.exe"), InlineData("mshta.exe"), InlineData("pwsh.exe")]
+    [InlineData("powershell.exe"), InlineData("powershell_ise.exe"), InlineData("rundll32.exe"), InlineData("regsvr32.exe"), InlineData("msiexec.exe")]
+    [InlineData("conhost.exe"), InlineData("wsl.exe"), InlineData("bash.exe"), InlineData("sh.exe"), InlineData("python.exe"), InlineData("pythonw.exe")]
+    [InlineData("py.exe"), InlineData("node.exe"), InlineData("perl.exe"), InlineData("ruby.exe"), InlineData("java.exe"), InlineData("javaw.exe"), InlineData("dotnet.exe")]
+    [InlineData("pwsh.exe."), InlineData("cmd.exe "), InlineData("pwsh"), InlineData("POWERS~1.EXE"), InlineData("cycle.cmd"), InlineData("cycle.com")]
+    public void A_bare_interpreter_or_an_alias_name_is_neither_parsed_by_the_launcher_nor_pinned(string file)
+    {
+        var program = @"C:\Tools\" + file;
+        Assert.Null(CommandLine.Parse(["dispatcher", "--", program]));
+        Assert.Null(ScriptTaskXml.ActionFiles(TaskXml(LauncherExe, $"dispatcher -- \"{program}\"")));
+        Assert.Null(ScriptTaskXml.ActionFiles(TaskXml(program, "")));
+    }
+
+    [Fact]
+    public void A_plain_exe_is_still_parsed_and_pinned_whatever_its_case()
+    {
+        const string Program = @"C:\Tools\CYCLE.EXE";
+        Assert.NotNull(CommandLine.Parse(["dispatcher", "--", Program]));
+        Assert.Equal([LauncherExe, Program], ScriptTaskXml.ActionFiles(TaskXml(LauncherExe, "dispatcher -- " + Program)));
+        Assert.Equal([Program], ScriptTaskXml.ActionFiles(TaskXml(Program, "")));
+    }
+
+    static string TaskXml(string command, string arguments) => "<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Principals><Principal id=\"A\"><LogonType>InteractiveToken</LogonType></Principal></Principals>"
+        + $"<Actions><Exec><Command>{command}</Command><Arguments>{System.Security.SecurityElement.Escape(arguments)}</Arguments></Exec></Actions></Task>";
 
     // The host pins the task's action with ScriptTaskXml; the launcher must refuse exactly what the pin refuses, or a command could run that nothing pinned.
     [Fact]
     public void The_launcher_and_the_task_pin_agree_on_every_command_shape()
     {
-        const string Launcher = @"C:\Program Files\Slipgates\script-run.exe";
-        string Xml(string arguments) => "<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Principals><Principal id=\"A\"><LogonType>InteractiveToken</LogonType></Principal></Principals>"
-            + $"<Actions><Exec><Command>{Launcher}</Command><Arguments>{System.Security.SecurityElement.Escape(arguments)}</Arguments></Exec></Actions></Task>";
         var shapes = new[]
         {
             "dispatcher -- \"" + Pwsh + "\" -NoProfile -NonInteractive -File \"" + Script + "\"",
@@ -53,7 +82,7 @@ public sealed class ScriptRunCoreTests
         foreach (var shape in shapes)
         {
             var tokens = CommandLine.Tokens(shape);
-            Assert.True((tokens is not null && CommandLine.Parse(tokens) is not null) == (ScriptTaskXml.ActionFiles(Xml(shape)) is not null), $"the launcher and the pin disagree on: {shape}");
+            Assert.True((tokens is not null && CommandLine.Parse(tokens) is not null) == (ScriptTaskXml.ActionFiles(TaskXml(LauncherExe, shape)) is not null), $"the launcher and the pin disagree on: {shape}");
         }
     }
 
@@ -63,10 +92,12 @@ public sealed class ScriptRunCoreTests
         public List<string> Calls { get; } = [];
         public Guid Id { get; } = Guid.NewGuid();
         public int? FinishedExit { get; private set; }
-        public bool FinishedFails { get; init; }
+        public Exception? AdmitThrows { get; init; }
+        public Exception? FinishedThrows { get; init; }
         public Task<Admission> AdmitAsync(string name, int version, CancellationToken ct)
         {
             Calls.Add($"admit {name} v{version}");
+            if (AdmitThrows is not null) { return Task.FromException<Admission>(AdmitThrows); }
             if (unavailable) { throw new HostUnavailableException(); }
             if (refuse) { throw new HostRefusedException(); }
             return Task.FromResult(new Admission(Id, "abc.key", Pinned));
@@ -75,28 +106,43 @@ public sealed class ScriptRunCoreTests
         {
             Calls.Add($"finished {exit}");
             FinishedExit = exit;
-            return FinishedFails ? throw new IOException("pipe gone") : Task.CompletedTask;
+            return FinishedThrows is null ? Task.CompletedTask : Task.FromException(FinishedThrows);
         }
     }
 
-    sealed class Tokens(List<string> calls, bool missing = false) : ITokenSource
+    sealed class Tokens(List<string> calls, bool missing = false, Exception? throws = null) : ITokenSource
     {
         public byte[]? LastToken { get; private set; }
-        public byte[]? Read(string file) { calls.Add($"read {file}"); return LastToken = missing ? null : "abat1_SECRETSECRETSECRET"u8.ToArray(); }
+        public byte[]? Read(string file)
+        {
+            calls.Add($"read {file}");
+            return throws is not null ? throw throws : LastToken = missing ? null : "abat1_SECRETSECRETSECRET"u8.ToArray();
+        }
     }
 
-    sealed class Starter(List<string> calls, int exit = 0, bool fails = false) : IChildStarter
+    sealed class Starter(List<string> calls, Tokens tokens, int exit = 0, bool fails = false) : IChildStarter, IChildProcess
     {
         public char[]? Block { get; private set; }
         public string? Program { get; private set; }
         public IReadOnlyList<string>? Arguments { get; private set; }
         public string? BlockText { get; private set; }
-        public Task<int> RunAsync(string program, IReadOnlyList<string> arguments, char[] environment, CancellationToken ct)
+        public int GenerationAtStart { get; private set; }
+        public bool SecretsZeroAtWait { get; private set; }
+        public Exception? WaitThrows { get; init; }
+        public bool Disposed { get; private set; }
+        public IChildProcess Start(string program, IReadOnlyList<string> arguments, char[] environment)
         {
             calls.Add("start");
-            (Program, Arguments, Block, BlockText) = (program, arguments, environment, new string(environment));
-            return fails ? throw new IOException("cannot start") : Task.FromResult(exit);
+            (Program, Arguments, Block, BlockText, GenerationAtStart) = (program, arguments, environment, new string(environment), GC.GetGeneration(environment));
+            return fails ? throw new IOException("cannot start") : this;
         }
+        public Task<int> WaitAsync(CancellationToken ct)
+        {
+            calls.Add("wait");
+            SecretsZeroAtWait = Block!.All(c => c == '\0') && tokens.LastToken!.All(b => b == 0);
+            return WaitThrows is null ? Task.FromResult(exit) : Task.FromException<int>(WaitThrows);
+        }
+        public void Dispose() => Disposed = true;
     }
 
     static readonly Dictionary<string, string> Env = new(StringComparer.OrdinalIgnoreCase)
@@ -104,11 +150,12 @@ public sealed class ScriptRunCoreTests
         ["SystemRoot"] = @"C:\Windows", ["PATH"] = @"C:\Windows\System32", ["AGENT_BRIDGE_TOKEN"] = "stale", ["agent_bridge_pipe"] = "evil", ["ComSpec"] = @"C:\Windows\System32\cmd.exe",
     };
 
-    static async Task<(int Exit, string Err, Host Host, Tokens Tokens, Starter Starter)> Run(string[] args, Host? host = null, bool tokenMissing = false, int childExit = 0, bool startFails = false)
+    static async Task<(int Exit, string Err, Host Host, Tokens Tokens, Starter Starter)> Run(string[] args, Host? host = null, bool tokenMissing = false, int childExit = 0, bool startFails = false,
+        Exception? tokenThrows = null, Exception? waitThrows = null)
     {
         host ??= new Host();
-        var tokens = new Tokens(host.Calls, tokenMissing);
-        var starter = new Starter(host.Calls, childExit, startFails);
+        var tokens = new Tokens(host.Calls, tokenMissing, tokenThrows);
+        var starter = new Starter(host.Calls, tokens, childExit, startFails) { WaitThrows = waitThrows };
         var err = new StringWriter();
         var exit = await new Launcher(host, tokens, starter, err).RunAsync(args, Env, CancellationToken.None);
         return (exit, err.ToString(), host, tokens, starter);
@@ -119,7 +166,8 @@ public sealed class ScriptRunCoreTests
     {
         var run = await Run(Good, childExit: 3);
         Assert.Equal(3, run.Exit);
-        Assert.Equal(["admit dispatcher v1", "read abc.key", "start", "finished 3"], run.Host.Calls);
+        Assert.Equal(["admit dispatcher v1", "read abc.key", "start", "wait", "finished 3"], run.Host.Calls);
+        Assert.True(run.Starter.Disposed);
         Assert.Equal(Pwsh, run.Starter.Program);
         Assert.Equal(["-NoProfile", "-NonInteractive", "-File", Script], run.Starter.Arguments);
         Assert.Equal("", run.Err);
@@ -135,6 +183,24 @@ public sealed class ScriptRunCoreTests
         Assert.DoesNotContain("stale", run.Starter.BlockText);
         Assert.All(run.Starter.Block!, c => Assert.Equal('\0', c)); // zeroed once the child has started
         Assert.All(run.Tokens.LastToken!, b => Assert.Equal(0, b));
+    }
+
+    // Design section 5: the token's window is the start of the child, not the whole run.
+    [Fact]
+    public async Task The_token_and_the_block_are_already_zeroed_when_the_wait_for_the_child_begins_and_the_block_never_moves()
+    {
+        var run = await Run(Good);
+        Assert.True(run.Starter.SecretsZeroAtWait);
+        Assert.Equal(GC.MaxGeneration, run.Starter.GenerationAtStart); // a pinned allocation, so the collector leaves no copy behind
+    }
+
+    [Fact]
+    public async Task A_wait_that_fails_exits_1_without_a_refusal_code_and_tells_the_host_nothing()
+    {
+        var run = await Run(Good, waitThrows: new InvalidOperationException("lost the child"));
+        Assert.Equal((1, ""), (run.Exit, run.Err));
+        Assert.Null(run.Host.FinishedExit);
+        Assert.True(run.Starter.Disposed);
     }
 
     [Theory]
@@ -197,14 +263,60 @@ public sealed class ScriptRunCoreTests
         var run = await Run(["dispatcher", "--", @"C:\Tools\cycle.exe"], new Host { Pinned = [LauncherExe, @"C:\Tools\cycle.exe"] });
         Assert.Equal(0, run.Exit);
         Assert.Contains("start", run.Host.Calls);
-        var extra = await Run(["dispatcher", "--", @"C:\Tools\cycle.exe"], new Host { Pinned = [LauncherExe, @"C:\Tools\cycle.exe", Script] });
-        Assert.Equal(125, extra.Exit);
+    }
+
+    // #4643 P2-2: the host's list is the action's files THEN the person's --file extras, so only the leading entries are compared.
+    [Fact]
+    public async Task Extra_files_the_person_pinned_after_the_actions_own_files_do_not_refuse_the_task()
+    {
+        var script = await Run(Good, new Host { Pinned = [LauncherExe, Pwsh, Script, @"C:\Locked\Rules.psm1", @"C:\Locked\caps.json"] });
+        Assert.Equal((0, ""), (script.Exit, script.Err));
+        var plain = await Run(["dispatcher", "--", @"C:\Tools\cycle.exe"], new Host { Pinned = [LauncherExe, @"C:\Tools\cycle.exe", Script] });
+        Assert.Equal((0, ""), (plain.Exit, plain.Err));
+        var extraFirst = await Run(Good, new Host { Pinned = [LauncherExe, Pwsh, @"C:\Locked\Rules.psm1", Script] });
+        Assert.Equal((125, "refused" + Environment.NewLine), (extraFirst.Exit, extraFirst.Err));
+        var none = await Run(Good, new Host { Pinned = [] });
+        Assert.Equal(125, none.Exit);
+    }
+
+    // #4643 P2-3: every way out is a closed code and 125, or the child's own exit code.
+    [Theory]
+    [InlineData(typeof(IOException), "host-unavailable")]
+    [InlineData(typeof(TimeoutException), "host-unavailable")]
+    [InlineData(typeof(OperationCanceledException), "host-unavailable")]
+    [InlineData(typeof(TaskCanceledException), "host-unavailable")]
+    [InlineData(typeof(InvalidOperationException), "refused")]
+    [InlineData(typeof(FormatException), "refused")]
+    public async Task Whatever_admission_throws_is_one_closed_code_and_the_token_is_never_read(Type thrown, string code)
+    {
+        var run = await Run(Good, new Host { AdmitThrows = (Exception)Activator.CreateInstance(thrown)! });
+        Assert.Equal((125, code + Environment.NewLine), (run.Exit, run.Err));
+        Assert.Equal(["admit dispatcher v1"], run.Host.Calls);
+    }
+
+    [Fact]
+    public async Task A_token_source_that_throws_is_a_refusal_that_says_nothing_about_why()
+    {
+        var run = await Run(Good, tokenThrows: new UnauthorizedAccessException("SECRET path"));
+        Assert.Equal((125, "refused" + Environment.NewLine), (run.Exit, run.Err));
+        Assert.DoesNotContain("start", run.Host.Calls);
+    }
+
+    [Theory]
+    [InlineData(typeof(IOException))]
+    [InlineData(typeof(TimeoutException))]
+    [InlineData(typeof(InvalidOperationException))]
+    [InlineData(typeof(OperationCanceledException))]
+    public async Task Whatever_telling_the_host_throws_the_childs_exit_code_is_kept(Type thrown)
+    {
+        var run = await Run(Good, new Host { FinishedThrows = (Exception)Activator.CreateInstance(thrown)! }, childExit: 7);
+        Assert.Equal((7, ""), (run.Exit, run.Err));
     }
 
     [Fact]
     public async Task A_child_that_exits_125_is_mapped_to_1_and_a_lost_finished_message_changes_nothing()
     {
-        var run = await Run(Good, new Host { FinishedFails = true }, childExit: 125);
+        var run = await Run(Good, new Host { FinishedThrows = new IOException("pipe gone") }, childExit: 125);
         Assert.Equal(1, run.Exit);
         Assert.Equal(125, run.Host.FinishedExit); // the host hears what the child really returned
         Assert.Equal("", run.Err);
