@@ -906,7 +906,8 @@ launch lineage may come later, on top of this, once hosts report it.
   **CHANGE C6 (canonical reconciliation):** sort choice does not roam, as #759's
   canonical record design already specifies.
 - **A resumed session keeps its group by its resume lineage.** A session's membership outlives
-  its ending: it is kept for 30 days after the session was last listed, so a resume finds it.
+  its ending: it is kept for 30 days after the session was last listed, so a resume finds it;
+  expiry waits for its machine's complete list.
   - Resumed on its own machine, by anyone (a client's `session.launch` with `resume`, or at the
     machine), it keeps its id (v1-launch.md), so its key is unchanged: it goes back to its
     group, at the top, whether or not this client saw the launch.

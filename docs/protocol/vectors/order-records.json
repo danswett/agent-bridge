@@ -58,5 +58,41 @@
    {"name":"501 memberships","rows":1,"memberships":501,"groups":1,"tombstones":0,"code":"limit"},
    {"name":"33 groups","rows":1,"memberships":0,"groups":33,"tombstones":0,"code":"limit"}
   ]
+ },
+ "sealed": {
+  "about": "K2 section 2. Hex encodes bytes; counters are decimal uint64 strings. Refusals copy sealedHex, resize (zero-pad), then XOR byte with 1 or replace context/key as specified. Test keys/nonces only. chainFields uses the authenticated per-record writer floors.",
+  "keyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "context": {"account":"12345","kind":"order","id":"yours"},
+  "fields": {"epochId":"00112233445566778899aabbccddeeff","writer":"0123456789abcdef0123456789abcdef","counter":"9007199254740993","predecessor":"0000000000000000000000000000000000000000000000000000000000000000"},
+  "nonceHex": "000102030405060708090a0b",
+  "plaintextHex": "7b2264223a5b223031323334353637383961626364656630313233343536373839616263646566222c226666666666666666666666666666666666666666666666666666666666666666225d2c2267223a7b2231313131313131312d313131312d343131312d383131312d313131313131313131313131223a5b352c302c22576f726b225d7d2c2268223a5b226161616161616161616161616161616161616161616161616161616161616161222c2264656d6f225d2c226d223a7b22305c6e7331223a5b362c302c2231313131313131312d313131312d343131312d383131312d313131313131313131313131225d2c22315c6e7339223a5b382c312c6e756c6c5d7d2c2272223a7b22305c6e7331223a5b332c302c226130222c315d2c22305c6e7332223a5b342c312c226230222c305d2c22315c6e7339223a5b322c312c226d222c305d7d2c2276223a312c2278223a7b2267223a7b7d2c226d223a7b7d2c2272223a7b22305c6e7333223a5b372c312c32303430305d7d7d7d",
+  "headerHex": "41425352010000112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef00200000000000010000000000000000000000000000000000000000000000000000000000000000",
+  "aadHex": "61627231003132333435006f7264657200796f7572730041425352010000112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef00200000000000010000000000000000000000000000000000000000000000000000000000000000",
+  "sealedHex": "41425352010000112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef00200000000000010000000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b3c20b239ffbee02bbc73a4bf84df4f55bab7e557941e394c0955d6b1285f378a3871cc9fcba474ba5886198beee14e5e883f06eb3cb0c5bc59f14c7f7e859388965aa01cb5b740077a328833c3ad69ca02f1eb5347526259ccccafe149c188bce6cc68d7956cf02baf2d13837944104e8b56539ad2f414b877a462e1b2ca4c59d4206be4e9aae77160c372fa1fbb2da3579582545470f22bed3e89169bb3888ff2f6ff74889ead1fc602bc9bbea2aa99f9aba74da9f65f9e08fdfabc53f5eb9d607da8c056ebfaf91b74e2d78b70e8b5d04fd5470c318bdc45a0abf66c70becb720ee59ed71132146376893984205e0c84b18829f343b0872d305f5fbab02cf478bdafedb1f83a1c4da45037eb43493bf88e91feacbbad8d101f4f7d3ba99669315fb03b88e7f44ca6100b7628f790f1b4fa06726ba59379eb083f2ccc0f69d8e5b71208a75025948fc20d0267e23140eb38edffbe73a73232de5444e09372842403dbaba76e09e910f3ca50a4975873b3d12e55dcc134f1afb849a1a1d3321e76d9007e21bcb3bda9dcdb1d9c",
+  "sha256Hex": "9f0296baa9c730fd38586e1cb1eb66239f624e8233acc4fe2128067e85b5f5fb",
+  "refused": [
+   {"name":"another account","context":{"account":"12346"},"code":"bad-tag"},
+   {"name":"another record","context":{"id":"o-0123456789abcdef"},"code":"bad-tag"},
+   {"name":"another kind","context":{"kind":"marker"},"code":"bad-tag"},
+   {"name":"epoch","xorByte":6,"code":"bad-tag"},
+   {"name":"writer","xorByte":22,"code":"bad-tag"},
+   {"name":"counter","xorByte":38,"code":"bad-tag"},
+   {"name":"predecessor","xorByte":46,"code":"bad-tag"},
+   {"name":"nonce","xorByte":78,"code":"bad-tag"},
+   {"name":"ciphertext","xorByte":90,"code":"bad-tag"},
+   {"name":"tag","xorByte":486,"code":"bad-tag"},
+   {"name":"another key","xorKeyByte":0,"code":"bad-tag"},
+   {"name":"over 65536","length":65537,"code":"too-large"},
+   {"name":"under 106","length":105,"code":"too-short"},
+   {"name":"wrong magic","xorByte":0,"code":"bad-format"},
+   {"name":"another format","xorByte":4,"code":"bad-format"},
+   {"name":"nonzero reserved byte","xorByte":5,"code":"bad-format"}
+  ],
+  "counters": [
+   {"name":"backward for this writer","seen":"9007199254740993","counter":"9007199254740992","code":"backward-counter"},
+   {"name":"same counter on reread","seen":"9007199254740993","counter":"9007199254740993"},
+   {"name":"forward","seen":"9007199254740993","counter":"9007199254740994"},
+   {"name":"another writer has its own floor","seenWriter":"ffffffffffffffffffffffffffffffff","seen":"9007199254740993","counter":"0"}
+  ]
  }
 }
