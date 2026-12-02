@@ -65,7 +65,10 @@ internal static class SessionReaperStopIntents
     {
         long remaining = 256 * 1024;
         var count = 0;
-        foreach (var file in new DirectoryInfo(folder).EnumerateFiles())
+        // Rotation verification hashes retired streams as well as the active files.
+        var retired = new DirectoryInfo(Path.Combine(folder, "retired"));
+        foreach (var file in new DirectoryInfo(folder).EnumerateFiles()
+            .Concat(retired.Exists ? retired.EnumerateFiles() : []))
         {
             if (++count > 64 || (remaining -= file.Length) < 0) { return false; }
         }

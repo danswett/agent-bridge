@@ -155,9 +155,11 @@ public sealed class SessionReaperStopIntentsTests
     }
 
     [Theory]
-    [InlineData("agents-2026-11-18.jsonl")]
-    [InlineData("launches-2026-11-18.jsonl")]
-    public void Oversize_audit_is_unavailable_without_acquiring_the_writer_lock(string name)
+    [InlineData("agents-2026-11-18.jsonl", false)]
+    [InlineData("launches-2026-11-18.jsonl", false)]
+    [InlineData("agents", true)]
+    [InlineData("launches", true)]
+    public void Oversize_audit_is_unavailable_without_acquiring_the_writer_lock(string name, bool retired)
     {
         var folder = Path.Combine(Path.GetTempPath(), "ab-stop-budget-" + Guid.NewGuid().ToString("N"), "default");
         using var key = P256KeyPair.Generate();
@@ -166,7 +168,15 @@ public sealed class SessionReaperStopIntentsTests
         {
             Assert.True(audit.Append(new("local", "fixture", "person:local", [], "push", Target, "sent")));
             var directory = Path.Combine(folder, AgentAuditLog.FolderName);
-            using (var file = File.OpenWrite(Path.Combine(directory, name))) { file.SetLength(256 * 1024 + 1); }
+            var path = Path.Combine(directory, name);
+            if (retired)
+            {
+                Assert.True(audit.Append(new("local", "fixture", "person:local", [], "session.launch", Target, "started")));
+                Assert.Null(audit.RotateForFirstGrant(key, Guid.NewGuid()));
+                Assert.True(Directory.GetFiles(directory).Sum(file => new FileInfo(file).Length) < 256 * 1024);
+                path = Assert.Single(Directory.GetFiles(Path.Combine(directory, "retired"), name + "-*.jsonl"));
+            }
+            using (var file = File.OpenWrite(path)) { file.SetLength(256 * 1024 + 1); }
             using var writer = AgentAuditLog.Lock(directory);
             Assert.Null(SessionReaperStopIntents.Read(audit, log.Add));
             Assert.Single(log);
