@@ -74,6 +74,7 @@ global_triggers:
   # The selector and its tests: a change to them could change its own selection (#487). CI's plan
   # job also runs the whole ring for these, and the paths above, without asking the selector.
   - tools/AgentBridge.Quality/**
+  - src/AgentBridge.Transport/ProfileFolders.cs # linked selector source; cannot select its own tests
   - tests/AgentBridge.Quality.Tests/**
 
 no_test_paths:
@@ -338,9 +339,21 @@ suites:
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests
-    triggers: [tools/measure-ci-waste.ps1, tests/fixtures/ci-waste/runs.json]
+    triggers: [tools/measure-ci-waste.ps1, tests/fixtures/ci-waste/runs.json, ops/queries/relay.kql, infra/modules/monitoring.bicep, infra/main.bicep, ops/alerts.md]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release
     where: ci.yml product
+    status: exists
+
+  - id: quality-tool-delivery
+    validation_plan: native
+    kind: packaging
+    ring: 2
+    select: affected
+    platforms: [win-x64]
+    runner: hosted
+    triggers: [.github/workflows/quality-tool.yml, .github/actions/quality-tool/**, build/app-signing.ps1]
+    command: see quality-tool.yml (main only; signed tool build, delivery and no-build smoke)
+    where: quality-tool.yml build, sign, no-build
     status: exists
 
   # The no-new-HA-call-sites guard (Part of #1396; slipgates-fleet #726's design). It scans every tracked text file outside the top-level
@@ -368,7 +381,7 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [.github/workflows/ci.yml, quality/run.ps1, quality/dotnet-test-command.ps1, quality/test-product-crash.ps1]
+    triggers: [.github/workflows/ci.yml, quality/run.ps1, tools/AgentBridge.Quality/DotnetTestCommand.cs, tests/AgentBridge.Quality.Tests/DotnetTestCommandTests.cs, quality/test-product-crash.ps1]
     command: pwsh -NoProfile -File quality/test-product-crash.ps1
     where: ci.yml light
     status: exists
@@ -380,7 +393,7 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [.github/workflows/ci.yml, quality/product-test-retry.ps1, quality/test-product-retry.ps1, quality/product-test-shards.ps1, quality/test-product-shards.ps1, quality/watchdog.ps1, quality/fixtures/watchdog-logs.ps1, build/test-report.ps1]
+    triggers: [.github/workflows/ci.yml, quality/product-test-retry.ps1, quality/test-product-retry.ps1, quality/product-test-shards.ps1, quality/test-product-shards.ps1, quality/watchdog.ps1, quality/fixtures/watchdog-logs.ps1]
     command: pwsh -NoProfile -File quality/test-product-retry.ps1
     where: ci.yml light
     status: exists
@@ -395,11 +408,11 @@ suites:
     # agrees: gated jobs, the plan's JOBS, quality-gate's needs, the suite ids steps test for),
     # then the selection that gates every other ci.yml job. quality-gate is the one check that
     # sums them up. It runs on every pull request, docs-only ones too, since nothing else would
-    # run without it.
+    # run without it. runner-pool only picks which Windows product shards may self-host (#5034).
     platforms: [linux-x64]
     runner: hosted
     command: dotnet run --project tools/AgentBridge.Quality -c Release -- check
-    where: ci.yml plan, quality-gate, product-complete
+    where: ci.yml plan, quality-gate, product-complete, runner-pool
     status: exists
 
   - id: silent-revert-guard
@@ -603,18 +616,6 @@ suites:
     where: ci.yml light
     status: exists
 
-  - id: wake-watch-script
-    validation_plan: native
-    kind: unit
-    ring: 0
-    select: affected
-    platforms: [win-x64, linux-x64]
-    runner: local
-    triggers: [tools/agents/wake-watch.ps1, tools/agents/wake-watch.Tests.ps1, tools/agents/test-wake-watch.ps1]
-    command: pwsh -NoProfile -File tools/agents/test-wake-watch.ps1
-    where: ci.yml light
-    status: exists
-
   - id: reply-session-script
     validation_plan: native
     kind: unit
@@ -668,12 +669,12 @@ suites:
     # self-test, tests, installer) red jobs apart, on a stub gh. Nothing reaches GitHub.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/full-red.ps1, quality/test-full-red.ps1]
-    command: pwsh -NoProfile -File quality/test-full-red.ps1
+    triggers: [quality/full-red.ps1, quality/test-full-red.ps1, tools/AgentBridge.Quality/FullRedCommand.cs, tests/AgentBridge.Quality.Tests/FullRedCommandTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~FullRedCommandTests"
     where: ci.yml light, full-red.yml report
     status: exists
 
-  - id: stale-pwa-script
+  - id: stale-pwa
     validation_plan: native
     kind: unit
     ring: 0
@@ -682,26 +683,13 @@ suites:
     # commit; more than 24 h behind fails loudly, and anything unreadable fails closed. On files, offline: no request, no token.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/stale-pwa.ps1, quality/test-stale-pwa.ps1]
-    command: pwsh -NoProfile -File quality/test-stale-pwa.ps1
-    where: ci.yml light, stale-pwa.yml check
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/StalePwaCommand.cs, tests/AgentBridge.Quality.Tests/StalePwaCommandTests.cs, tests/AgentBridge.Quality.Tests/StalePwaWorkflowTests.cs, .github/workflows/stale-pwa.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~StalePwa"
+    where: ci.yml product, stale-pwa.yml check
     status: exists
 
-  - id: arm64-waiver-script
-    validation_plan: native
-    kind: unit
-    ring: 0
-    select: affected
-    # quality-gate's win-arm64 waiver (#2564, permanent since Nov 22): which failed jobs it waives, every
-    # refusal, and that the switch and date are ignored, on fixed needs and jobs JSON. Nothing reaches GitHub.
-    platforms: [win-x64, linux-x64]
-    runner: local
-    triggers: [quality/arm64-waiver.ps1, quality/test-arm64-waiver.ps1]
-    command: pwsh -NoProfile -File quality/test-arm64-waiver.ps1
-    where: ci.yml light
-    status: exists
-
-  - id: host-shards-script
+  - id: host-shards
     validation_plan: native
     kind: unit
     ring: 0
@@ -710,9 +698,10 @@ suites:
     # lost or run twice, the same split every time, balanced by the committed per-class seconds. Offline.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/host-shards.ps1, quality/test-host-shards.ps1, quality/baselines/host-test-class-seconds.json]
-    command: pwsh -NoProfile -File quality/test-host-shards.ps1
-    where: ci.yml light
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/HostShards.cs, tests/AgentBridge.Quality.Tests/HostShardsTests.cs, quality/baselines/host-test-class-seconds.json]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~HostShardsTests"
+    where: ci.yml product
     status: exists
 
   - id: rerun-known-flakes
@@ -823,8 +812,8 @@ suites:
     # projects pack-app.ps1 publishes, and the packaging inputs are. app-package-host adds the
     # host's own closure.
     triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/release-notes.ps1, build/notices/**, LICENSE, design/**]
-    command: see ci.yml app and app-installer jobs
-    where: ci.yml app, app-installer
+    command: see ci.yml app and app-installer jobs; app-full.yml is an uncalled additive definition
+    where: ci.yml app, app-installer; app-full.yml verify, app
     # Arm64 packaging and both installers run after merge (#3208); app (win-x64) blocks.
     tier: post-merge
     tier_jobs: [app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
@@ -1143,8 +1132,8 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
-    triggers: [infra/**, ops/alerts.md, ops/queries/**, ops/tools/test-logcap-alerts.ps1]
-    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-appinsights-wiring.sh; pwsh ops/tools/test-logcap-alerts.ps1
+    triggers: [infra/**, ops/alerts.md, ops/queries/**, tools/AgentBridge.Quality/LogcapAlerts.cs]
+    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-appinsights-wiring.sh; dotnet run --project tools/AgentBridge.Quality -c Release -- logcap-alerts
     where: relay.yml infra
     status: exists
 
@@ -1621,11 +1610,11 @@ suites:
     # version's process start and window, through Velopack's silent apply on a throwaway portable
     # install, five runs, medians in the run's summary. Arm64 only here (Daily has no Arm64
     # machine), by hand (workflow_dispatch), never on a pull request; x64 is measured locally with
-    # the same script. Records, does not gate, as perf.yml: the owner's budget is 8 s.
+    # the same command. Records, does not gate, as perf.yml: the owner's budget is 8 s.
     platforms: [win-arm64]
     runner: hosted
-    triggers: [build/measure-update-gap.ps1, .github/workflows/update-gap.yml]
-    command: see update-gap.yml arm64 (pwsh build/pack-app.ps1 -Runtime win-arm64 -NoPack; pwsh build/measure-update-gap.ps1 -Runtime win-arm64 -RealHooks)
+    triggers: [tools/AgentBridge.Quality/UpdateGap.cs, .github/workflows/update-gap.yml]
+    command: see update-gap.yml arm64 (pwsh build/pack-app.ps1 -Runtime win-arm64 -NoPack; dotnet run --project tools/AgentBridge.Quality -c Release -- measure-update-gap --publish out/app-arm64/publish --work <scratch directory> --runtime win-arm64 --real-hooks)
     where: update-gap.yml arm64
     status: exists
 

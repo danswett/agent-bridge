@@ -15,15 +15,18 @@ namespace AgentBridge.Quality;
 /// closed (R8b, Quality B221/B222 on #3831): a value is hosted only when it resolves to a known hosted label, a matrix
 /// only when every value (include: too) does, or it is the one named key, ci.yml product's product-os, whose values
 /// CiRunnerResolutionTests pins to <see cref="ProductRunners"/>. The self-hosted value is literal, or the pinned
-/// event-only choice between the two literal <see cref="ProductPools"/>.
+/// choice among the literal <see cref="ProductPools"/>.
 /// </summary>
 static partial class RunnerRouting
 {
     // The whole guard, as quality/README.md gives it. The repository variable lets one setting flip the pool off.
     internal const string Guard = "vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)";
-    internal const string ProductPools = "github.event_name == 'push' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'";
-    internal const string ProductCapacity = "contains(fromJSON(needs.plan.outputs.ab-ci-shards || '[]'), matrix.shard)";
-    internal const string ProductHybrid = "${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || matrix.shard == '3' || matrix.shard == '4') && "
+    // Main has ab-ci to itself; same-repo PR shards 3-4 join it only while AB_CI_PR_SHARDS is 'true' (owner's switch back).
+    // With AB_CI_RUNNER_POOLS 'true' (#5034), each takes its disjoint pool only for a shard runner-pool saw idle.
+    internal const string ProductPools = "vars.AB_CI_RUNNER_POOLS != 'true' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]'"
+        + " || github.event_name == 'push' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'";
+    internal const string ProductCapacity = "(vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))";
+    internal const string ProductHybrid = "${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && "
         + Guard + " && " + ProductCapacity + ") && fromJSON(" + ProductPools + ") || matrix.os }}";
     static readonly string[] Privileged = ["pull_request_target", "workflow_run"];
     // What plan.ps1 may put in ci.yml product's matrix (CiPlan pins the binding; the test pins plan.ps1 and CiPlan).
@@ -82,7 +85,7 @@ static partial class RunnerRouting
             if (file == "ci.yml" && name == "product" && jobs.ContainsKey("product-complete")
                 && (runsOn is not YamlScalarNode { Value: { } route }
                     || Regex.Replace(route, @"\s+", " ").Trim() != ProductHybrid))
-                problems.Add("ci.yml product must preserve hybrid routing: disjoint main/PR pools, idle-capacity check and hosted overflow; forks and master-off hosted");
+                problems.Add("ci.yml product must preserve hybrid routing: main on ab-ci, PR shards 1-2 hosted and 3-4 on guarded ab-ci only with AB_CI_PR_SHARDS, forks and master-off hosted; with AB_CI_RUNNER_POOLS, disjoint pools, idle shards only, the rest hosted");
             // A merge key (<<) can bring in runs-on, a matrix or a row this check never sees: fail closed (R8b P2).
             if (HasMergeKey(job)) { whys.Add("it uses a YAML merge key (<<), which this check doesn't follow"); }
             if (!booleanDispatch && routes.Any(r => Text(r).Contains("inputs.use_ab_ci", StringComparison.Ordinal)))
@@ -148,7 +151,7 @@ static partial class RunnerRouting
 
     static IEnumerable<Expr> Conjuncts(Expr expr) => expr is Expr.And and ? and.Arms.SelectMany(Conjuncts) : [expr];
 
-    // Literal labels only, including the pinned event-only choice of disjoint product pools.
+    // The self-hosted value: a literal label, fromJSON of a literal list naming one, or the pinned choice among ProductPools' literals.
     static bool PoolLiteral(Expr value) => value is Expr.Literal { Value: string s } && Label().IsMatch(s)
         || value is Expr.Call { Name: var n, Args: [var arg] } && n.Equals("fromJSON", StringComparison.OrdinalIgnoreCase)
             && (arg is Expr.Literal { Value: string json } && Label().IsMatch(json) || arg.ToString() == Expr.Parse(ProductPools).ToString());

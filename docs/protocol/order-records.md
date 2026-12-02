@@ -1,9 +1,12 @@
 # Sealed order and marker records (#759, slice S2)
 
-Status: **proposal**, for review before any code. What the person sees, and what roams, is
+Status: **owner-approved relay direction** (Dec 2, 2026, 09:21 PT): one sealed relay record per
+order; version compare-and-swap writes, client rebase via the existing merge function on conflict,
+offline cache and pending-edit queue; collapse stays per device. Sync stays off pending roster
+enforcement and the [account key](account-key.md) activation prerequisites. What roams is in
 [session-order-roaming.md](../design/session-order-roaming.md) §§2-5 and §9; this file is the byte
 level. The relay's store for these records is slice S3 (#3044), the epoch key and its wrap are K1
-([devices.md](devices.md)), and sealing and opening them in code is K2. **This slice holds no relay
+([account-key.md](account-key.md)), and sealing and opening them in code is K2. **This slice holds no relay
 code and no key code.** The worked examples are [vectors/order-records.json](vectors/order-records.json).
 
 The relay sees ciphertext, a size, a version and a time, nothing else. Hosts never hold the key.

@@ -15,6 +15,7 @@ public interface IFleetLaunchLink
     string Self { get; }
     string Account { get; }
     IReadOnlyList<PresenceEntry> Presence { get; }
+    PresenceSnapshot? AuthenticatedPresence => null;
     Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement request, CancellationToken ct);
 }
 
@@ -97,8 +98,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         try
         {
             var reply = await link.RequestAsync(device, account, FleetRemoteLaunch.Op, request, flight.Token);
-            var receipt = reply.ValueKind == JsonValueKind.Object && reply.TryGetProperty("result", out _)
-                ? reply.Deserialize<FleetLaunchReceipt>(ProtocolJson.Options) : null;
+            var receipt = FleetLaunchCommands.ReadReceipt(reply);
             // The peer's receipt is rebuilt from fixed fields only (outcome, canonical session id, permissions, counters, a fixed reason code): no free-text
             // reason, no peer cwd or trust question is passed through. Anything that does not fit is not a result this host can show.
             return Normalize(receipt, input) ?? Unconfirmed();

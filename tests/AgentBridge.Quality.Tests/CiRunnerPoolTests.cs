@@ -7,15 +7,16 @@ namespace AgentBridge.Quality.Tests;
 [Trait("Category", "Process")]
 public class CiRunnerPoolTests
 {
-    static YamlMappingNode Plan()
+    static YamlMappingNode Jobs()
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(
             ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
-        return (YamlMappingNode)((YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"])["plan"];
+        return (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
     }
 
-    static List<YamlMappingNode> Steps() => ((YamlSequenceNode)Plan()["steps"]).Children.Cast<YamlMappingNode>().ToList();
+    static YamlMappingNode Pool() => (YamlMappingNode)Jobs()["runner-pool"];
+    static List<YamlMappingNode> Steps() => ((YamlSequenceNode)Pool()["steps"]).Children.Cast<YamlMappingNode>().ToList();
     static string Text(YamlMappingNode node, string key) => node.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : "";
     static YamlMappingNode Step(string id) => Steps().Single(s => Text(s, "id") == id);
     static object Runner(string pool, string status = "online", bool busy = false, bool rotated = false)
@@ -24,12 +25,12 @@ public class CiRunnerPoolTests
     [Fact]
     public void Missing_credentials_and_failed_or_skipped_pool_steps_keep_every_shard_hosted()
     {
-        Assert.Equal("${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}",
-            Text((YamlMappingNode)Plan()["outputs"], "ab-ci-shards"));
+        var outputs = (YamlMappingNode)Pool()["outputs"];
+        Assert.Equal("${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}", Text(outputs, "shards"));
         var credentials = Step("pool-credentials");
+        Assert.StartsWith("vars.AB_CI_RUNNER_POOLS == 'true' && vars.AB_CI_SELF_HOSTED == 'true' && ", Text(credentials, "if"), StringComparison.Ordinal);
         Assert.Equal("${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}", Text((YamlMappingNode)credentials["env"], "HAS_POOL_KEY"));
         Assert.Equal("steps.pool-credentials.outputs.available == 'true'", Text(Step("pool-token"), "if"));
-        Assert.Equal("6005029", Text((YamlMappingNode)Step("pool-token")["with"], "app-id"));
         Assert.Equal("read", Text((YamlMappingNode)Step("pool-token")["with"], "permission-administration"));
         Assert.Equal("steps.pool-token.outcome == 'success'", Text(Step("runner-pool"), "if"));
         foreach (var id in new[] { "pool-token", "runner-pool" })
@@ -37,7 +38,25 @@ public class CiRunnerPoolTests
             Assert.Equal("true", Text(Step(id), "continue-on-error"));
             Assert.Equal("1", Text(Step(id), "timeout-minutes"));
         }
-        Assert.True(Steps().FindIndex(s => Text(s, "id") == "runner-pool") < Steps().FindIndex(s => Text(s, "uses").StartsWith("actions/checkout@", StringComparison.Ordinal)));
+        Assert.Contains("runner-pool", ((YamlSequenceNode)((YamlMappingNode)Jobs()["product"])["needs"]).Children.Select(n => n.ToString()));
+    }
+
+    // #5038 review: the token action keeps the App token in its job for the post-job revoke, so the key and token stay
+    // in a job that runs no repository code, holds no GITHUB_TOKEN permissions and hands on only the shard list.
+    [Fact]
+    public void The_pool_token_never_shares_a_job_with_repository_code()
+    {
+        Assert.Empty((YamlMappingNode)Pool()["permissions"]);
+        Assert.Equal(["shards"], ((YamlMappingNode)Pool()["outputs"]).Children.Keys.Select(k => k.ToString()));
+        Assert.All(Steps(), s => Assert.Matches(@"^(actions/create-github-app-token@[0-9a-f]{40})?$", Text(s, "uses")));
+        Assert.All(Steps(), s => Assert.DoesNotMatch(@"\./|tools[/\\]|\.ps1|dotnet", Text(s, "run")));
+        foreach (var job in Jobs().Children.Where(p => p.Key.ToString() != "runner-pool"))
+        {
+            var yaml = new StringWriter();
+            new YamlStream(new YamlDocument(job.Value)).Save(yaml, assignAnchors: false);
+            Assert.DoesNotContain("AB_CI_AUTOMATION_APP_PRIVATE_KEY", yaml.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain("create-github-app-token", yaml.ToString(), StringComparison.Ordinal);
+        }
     }
 
     [Theory]

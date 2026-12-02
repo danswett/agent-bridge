@@ -46,6 +46,16 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
 
     public JsonDocument Rest(string path) => JsonDocument.Parse(Run(["api", path], body: true));
 
+    internal string RestHeaders(string path, string? etag, TimeSpan? timeout = null)
+    {
+        string[] args = etag is null ? ["api", "-i", path] : ["api", "-i", path, "-H", $"If-None-Match: {etag}"];
+        var (exit, stdout, stderr) = exec is null && timeout is not null ? RunProcess(args, null, timeout) : run(args, null);
+        // The watcher judges HTTP status itself, including gh versions that exit nonzero for 304.
+        if (exit != 0 && !Regex.IsMatch(stdout, @"\AHTTP/\S+\s+\d{3}\b", RegexOptions.CultureInvariant))
+            throw new InvalidOperationException($"gh api {path} failed ({exit}): {stderr.Trim()}");
+        return stdout;
+    }
+
     // A job's log holds the runner's colour codes, which newer gh versions refuse to print without
     // this flag; older ones don't know it, and print them anyway.
     public string RestText(string path)
@@ -96,8 +106,12 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
         }
     }
 
-    static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token)
+    internal static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token)
+        => RunProcess(args, token, null);
+
+    static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token, TimeSpan? timeout)
     {
+        var elapsed = Stopwatch.StartNew();
         var start = new ProcessStartInfo("gh") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         if (token is not null)
             start.Environment["GH_TOKEN"] = token;
@@ -105,9 +119,13 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
             start.ArgumentList.Add(arg);
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Couldn't start gh.");
         var stderr = process.StandardError.ReadToEndAsync();
-        var stdout = process.StandardOutput.ReadToEnd();
-        process.WaitForExit();
-        return (process.ExitCode, stdout, stderr.Result);
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        if (!Task.WhenAll(stdout, stderr, process.WaitForExitAsync()).Wait(timeout is null ? Timeout.Infinite : (int)Math.Clamp(timeout.Value.TotalMilliseconds - elapsed.Elapsed.TotalMilliseconds, 0, int.MaxValue)))
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            throw new TimeoutException("GitHub read exceeded wake-watch deadline.");
+        }
+        return (process.ExitCode, stdout.Result, stderr.Result);
     }
 }
 
@@ -293,9 +311,12 @@ static class MergeRuleCommand
         {
             baseCommit = null;
         }
-        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality").Trim().Length > 0;
+        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality", "src/AgentBridge.Transport/ProfileFolders.cs").Trim().Length > 0;
         return new(head, baseCommit, dirty, otherRules);
     }
+
+    [QualityCommand("merge-rule", Usage, 7)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, GhCli.Instance);
 
     public static int Run(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout = null,
         Func<DateTimeOffset>? utcNow = null, Func<string, string?>? variable = null,
