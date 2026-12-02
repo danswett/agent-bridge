@@ -120,7 +120,8 @@ internal sealed class LaneComposition : IDisposable
         if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
         {
             var reason = resolved.Status == LaneStatus.Stopped ? "the lane pump is stopped" : "lane delivery is not available";
-            return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.");
+            return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.",
+                resolved.Status == LaneStatus.Stopped ? LiteCodes.LaneStopped : null);
         }
         var stopped = false;
         bool Admit()
@@ -132,7 +133,7 @@ internal sealed class LaneComposition : IDisposable
         var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked,
             preview: preview, durable: durable, admitting: Admit);
         if (stopped && status.State == DeliveryOfferState.Refused)
-        { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted."); }
+        { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted.", LiteCodes.LaneStopped); }
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
         return status;
     }

@@ -440,6 +440,7 @@ public sealed class AgentLiteDeliveryTests
         var result = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
         Assert.False(result.Typed);
         Assert.True(result.Outcome is null or LiteKind.Refused);
+        Assert.Equal("laneStopped", result.Code);
         Assert.Equal(before, writes);
         Assert.Equal(built ? 1 : 0, opens);
         Assert.Empty(f.Typed);
