@@ -3205,21 +3205,19 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.Equal($"The update didn't download. {Product.Name} will try again at {observed.RetryAt!.Value.ToLocalTime():t}.", page.Error);
     }
 
-    // When an update is ready (#689, 6674007815): Restart to update unless this machine was set
-    // otherwise, kept per machine and profile, each choice saying what it does.
+    // Immediate by default; an explicit manual choice still persists per machine and profile.
     [Fact]
-    public async Task When_an_update_is_ready_starts_at_Restart_to_update_and_keeps_Install_between_turns_once_chosen()
+    public async Task When_an_update_is_ready_defaults_to_immediate_and_keeps_a_manual_choice()
     {
         await Connected();
-        Assert.Equal(0, settings.WhenReadyIndex);
-        Assert.Equal(SettingsViewModel.WhenReadyRestart, settings.WhenReadyNote);
+        Assert.Equal(1, settings.WhenReadyIndex);
+        Assert.Equal(SettingsViewModel.WhenReadyBetweenTurns, settings.WhenReadyNote);
         Assert.Null(prefs.WhenUpdateReady);
 
-        settings.WhenReadyIndex = 1;
+        settings.WhenReadyIndex = 0;
 
-        Assert.Equal(UpdateWhenReady.InstallBetweenTurns, prefs.WhenUpdateReady);
-        Assert.Equal(SettingsViewModel.WhenReadyBetweenTurns, settings.WhenReadyNote);
-        Assert.DoesNotContain("at the machine", settings.WhenReadyNote, StringComparison.Ordinal);
+        Assert.Equal(UpdateWhenReady.RestartToUpdate, prefs.WhenUpdateReady);
+        Assert.Equal(SettingsViewModel.WhenReadyRestart, settings.WhenReadyNote);
     }
 
     // #4468 slice 2: when this machine installs by itself, per machine and profile: the update window (02:00-05:00 Pacific

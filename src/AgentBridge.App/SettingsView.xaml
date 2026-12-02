@@ -455,10 +455,10 @@
                                 <TextBlock Style="{StaticResource AbSecondaryText}" Text="For a machine you use" />
                             </StackPanel>
                         </RadioButton>
-                        <RadioButton AutomationProperties.AutomationId="InstallBetweenTurnsMode" AutomationProperties.Name="Install between turns" AutomationProperties.HelpText="For a machine agents use">
+                        <RadioButton AutomationProperties.AutomationId="InstallBetweenTurnsMode" AutomationProperties.Name="Install immediately" AutomationProperties.HelpText="The default">
                             <StackPanel>
-                                <TextBlock Text="Install between turns" />
-                                <TextBlock Style="{StaticResource AbSecondaryText}" Text="For a machine agents use" />
+                                <TextBlock Text="Install immediately" />
+                                <TextBlock Style="{StaticResource AbSecondaryText}" Text="The default" />
                             </StackPanel>
                         </RadioButton>
                     </RadioButtons>
