@@ -38,6 +38,7 @@ public sealed class HostControlOptions
     // Keeps a finished sign-in (the profile's account and relay) and starts using it.
     public required Action<SignInResult, Uri> SignedIn { get; init; }
     public required Action Stop { get; init; }
+    public Action? AbandonUsageProbes { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
     public required Action Restart { get; init; }
     // host.probes.hold: holds the usage probes whose process goes with the host, and says why the
@@ -284,6 +285,7 @@ public sealed class HostControl
                 return RelayAccount();
             case HostOps.Stop:
                 log("stopping: asked by the app");
+                var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
                 var prepared = options.PrepareStop is { } prepare ? await prepare() : null;
                 if (options.PrepareStop is not null && prepared is null)
                 {
@@ -291,7 +293,11 @@ public sealed class HostControl
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.
-                return new ChannelReply(new { stopping = true }, _ => { options.Stop(); return Task.CompletedTask; }, RunsIfUnsent: true);
+                return new ChannelReply(new { stopping = true }, _ =>
+                {
+                    if (abandonProbes) { options.AbandonUsageProbes?.Invoke(); }
+                    options.Stop(); return Task.CompletedTask;
+                }, RunsIfUnsent: true);
             case HostOps.Restart:
                 log("restarting: asked by the app");
                 return new ChannelReply(new { restarting = true }, _ => { options.Restart(); return Task.CompletedTask; }, RunsIfUnsent: true);
