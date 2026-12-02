@@ -9,6 +9,18 @@ This is not a native Ctrl+Q submission or durable `queued` acceptance: all nativ
 A restart drops never-handed-off pending payloads; a possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
 
+## Native pending-queue read (part of https://github.com/danswett/agent-bridge/issues/4891)
+A person's `session.get { id, include: "queue" }` can observe a bounded snapshot of
+the current host lane: sender display, queued time/age, priority, normalized body
+size and first-line preview. See [the read contract](protocol/v1-sessions.md#sessionget).
+This is observation only: no dispatch, admission, journal write or authority changes.
+The existing lane must already be built and enabled; otherwise availability is false.
+Payloads and previews remain memory-only and disappear on restart. The journal
+still contains metadata, not recoverable queued text; replay is not a pending queue.
+Restart survival and fleet-wide registry propagation remain deferred to
+https://github.com/danswett/agent-bridge/issues/4880 and
+https://github.com/danswett/agent-bridge/issues/4882. No UI or queue actions are added.
+
 ## Never-full lanes (https://github.com/danswett/agent-bridge/issues/4877)
 The lane no longer has a per-target item-count ceiling: normal, fyi, owner and system
 offers are not refused or dropped because 50 queueable or 10 urgent items are waiting.
@@ -42,6 +54,22 @@ a closed cause, never message text. `State`, `Question`, `Journal`, `ReplayFull`
 `TargetCap` (legacy admission) and `Rate` distinguish previously flattened busy
 causes. A receiver `Delivery` row is the callback boundary; LiteDeliver logs its
 specific guard separately. Pending is still memory only, not delivered/durable.
+## Relay custody foundation (unwired)
+For [relay store-and-forward](https://github.com/danswett/agent-bridge/issues/5062),
+`RelayMessageQueue` supplies conditional shared-storage acceptance, per-session
+heads, request-binding deduplication and sender-scoped receipts. Its inert
+reconnect coordinator advances a session only after a durable host confirmation.
+Each confirmation wait expires after five seconds, retaining an unconfirmed head
+while allowing other sessions to be offered. Admission reserves each queued entry's
+possible retirement growth, so an acknowledgement fits even for tiny capsules.
+Explicit host acknowledgement commits ciphertext retirement; a socket send never does.
+No runtime caller, backend registration or capability advertisement uses it.
+Its document ceiling and retained receipts are foundation bounds, not approved
+production retention or the complete never-full solution. Capsule/profile,
+relay wire/reconnect and durable host-lane integration remain separate slices.
+Receipts are never purged: document bytes impose a permanent mailbox lifetime
+ceiling, often below 1024 entries. Production admission also requires receipt GC.
+
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."
