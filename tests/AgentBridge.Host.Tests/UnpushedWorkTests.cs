@@ -112,6 +112,35 @@ public sealed class UnpushedWorkTests : IDisposable
     }
 
     [Fact]
+    [Trait("Category", "Process")]
+    public async Task The_git_deadline_does_not_wait_for_a_busy_thread_pool()
+    {
+        File.WriteAllText(Path.Combine(Work, ".gitattributes"), "a.txt filter=slow" + Environment.NewLine);
+        Git(Work, "config", "filter.slow.clean", "sleep 40; cat");
+        File.WriteAllText(Path.Combine(Work, "a.txt"), "b");
+        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+        };
+        start.ArgumentList.Add(typeof(AgentBridge.Host.Tests.Program).Assembly.Location);
+        start.ArgumentList.Add("unpushed-work-deadline-child");
+        start.ArgumentList.Add(Work);
+        using var child = Process.Start(start)!;
+        try
+        {
+            var error = child.StandardError.ReadToEndAsync();
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.True(child.ExitCode == 0, await error);
+        }
+        finally
+        {
+            if (!child.HasExited) { child.Kill(entireProcessTree: true); }
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
     public void A_dirty_submodule_counts_even_when_the_repository_says_to_ignore_submodules()
     {
         var sub = Path.Combine(root, "sub");

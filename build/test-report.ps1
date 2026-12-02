@@ -40,6 +40,20 @@ function Escape-Cell([string] $text) { $text.Replace('|', '\|').Replace("`r", ' 
 
 "## $Title"
 ''
+# First, because it changes how the rest reads: a hung test the watchdog killed looks like a crash. Stderr too,
+# since stdout is the summary: the line then also shows, as an annotation, on a leg that has no retry step.
+. (Join-Path $root 'quality/watchdog.ps1')
+$kill = @(Get-WatchdogKill $TestResults)
+if ($kill.Count) {
+    '### Killed by the inactivity watchdog'
+    ''
+    foreach ($line in $kill) {
+        '- <code>' + [Net.WebUtility]::HtmlEncode($line) + '</code>'
+        [Console]::Error.WriteLine("::error title=Inactivity watchdog::$($line.Replace('%', '%25'))")
+    }
+    ''
+}
+
 '### Coverage'
 ''
 $summary = $null

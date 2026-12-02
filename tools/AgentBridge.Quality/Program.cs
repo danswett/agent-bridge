@@ -45,7 +45,7 @@ static class Program
               all, or the dotnet test --filter to use. Shard N of N is the remainder: it runs what
               no other shard lists. --check only reads the plan, and fails if it is malformed,
               ambiguous (a class in two shards) or over the filter size budget.
-        """ + "\n" + MergeRuleCommand.Usage + "\n" + ReportCommand.Usage + "\n" + AbCiCapacity.Usage;
+        """ + "\n" + MergeRuleCommand.Usage + "\n" + ReportCommand.Usage + "\n" + AbCiCapacity.Usage + "\n" + TrivyDb.Usage;
 
     static readonly JsonSerializerOptions Json = new() { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -75,6 +75,8 @@ static class Program
         if (args[0] == "report")
             return ReportCommand.Run(args[1..], output, GhCli.Instance);
         var options = ParseOptions(args.Skip(1));
+        if (args[0] == "trivy-db")
+            return TrivyDb.Run(options, output);
         // The flake hunt's reporter reads test results, not the catalog, so it runs anywhere.
         if (args[0] == "flakes")
             return Flakes(options, output);
@@ -149,7 +151,8 @@ static class Program
 
     static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "explain", "dry-run", "check" };
     static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "ring", "base", "head", "files", "suite", "platform", "repo", "results", "issues", "run-url", "commit", "plan", "summary", "owner",
-        "runners", "jobs", "max-queued", "max-wait", "min-online", "now", "project", "shard", "shards", "out", "whole-under", "pr", "max-seconds", "max-lines", "dll", "of" };
+        "runners", "jobs", "max-queued", "max-wait", "min-online", "now", "project", "shard", "shards", "out", "whole-under", "pr", "max-seconds", "max-lines", "dll", "of",
+        "cache-dir", "fallback-dir", "trivy", "output" };
 
     /// <summary>
     /// The flake hunt's reporter (quality/README.md §5): classifies every test in the hunt's TRX
