@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Text.Json;
 using AgentBridge.Quality;
 
@@ -27,6 +28,10 @@ public sealed class RelayProbeTests
     }
     static RelayProbeHttp Response(int status, string body = "", long ms = 10, string? error = null) =>
         new(status, body, new Dictionary<string, string>(), ms, error);
+    sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request, cancellationToken);
+    }
     static (int Code, RelayProbeCommand.Result[] Rows, string Text) Run(Fake fake, params string[] args)
     {
         using var output = new StringWriter(CultureInfo.InvariantCulture);
@@ -34,6 +39,64 @@ public sealed class RelayProbeTests
         using var json = JsonDocument.Parse(output.ToString());
         Assert.Equal("2026-12-01 22:00 PT", json.RootElement.GetProperty("at").GetString());
         return (code, JsonSerializer.Deserialize<RelayProbeCommand.Result[]>(json.RootElement.GetProperty("results"))!, output.ToString());
+    }
+
+    [Theory]
+    [InlineData("192.0.2.1", false)]
+    [InlineData("192.0.2.1", true)]
+    [InlineData("[2001:db8::1]", false)]
+    [InlineData("[2001:db8::1]", true)]
+    public void Custom_address_hosts_are_redacted_in_json_and_table(string host, bool json)
+    {
+        using var output = new StringWriter();
+        Assert.Equal(0, RelayProbeCommand.Execute(RelayProbeCommand.Parse(json ? ["--url", $"https://{host}", "--json"] : ["--url", $"https://{host}"]), output, new Fake(), () => Now));
+        Assert.DoesNotContain(host, output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("<address>", output.ToString(), StringComparison.Ordinal);
+        if (json)
+        {
+            using var document = JsonDocument.Parse(output.ToString());
+            Assert.All(document.RootElement.GetProperty("results").EnumerateArray(), row => Assert.Equal("<address>", row.GetProperty("Host").GetString()));
+        }
+    }
+
+    [Fact]
+    public void Unsupported_response_charset_fails_the_check_without_stopping_the_probe()
+    {
+        var requests = 0;
+        using var transport = new RelayProbeTransport(new Handler((_, _) =>
+        {
+            requests++;
+            var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") };
+            response.Content.Headers.ContentType!.CharSet = "unknown-encoding";
+            return Task.FromResult(response);
+        }));
+        using var output = new StringWriter();
+        Assert.Equal(1, RelayProbeCommand.Execute(RelayProbeCommand.Parse(["--target", "all", "--json"]), output, transport, () => Now));
+        using var document = JsonDocument.Parse(output.ToString());
+        Assert.Equal(20, requests);
+        Assert.All(document.RootElement.GetProperty("results").EnumerateArray(), row => Assert.Equal("FAIL", row.GetProperty("Status").GetString()));
+    }
+
+    [Fact]
+    public void Native_http_disables_redirects_and_cookies_and_sends_anonymous_requests_with_response_decoding()
+    {
+        using var handler = RelayProbeTransport.Handler(false);
+        Assert.False(handler.AllowAutoRedirect);
+        Assert.False(handler.UseCookies);
+        Assert.False(handler.UseDefaultCredentials);
+        Assert.Null(handler.Credentials);
+        using var transport = new RelayProbeTransport(new Handler((request, cancel) =>
+        {
+            Assert.True(cancel.CanBeCanceled);
+            Assert.Equal("agent-bridge-ops-probe", request.Headers.UserAgent.ToString());
+            Assert.Null(request.Headers.Authorization);
+            Assert.False(request.Headers.Contains("Cookie"));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("\u00e9", System.Text.Encoding.Latin1) });
+        }));
+        var response = transport.Request(new("https://example.test/healthz"), 1);
+        Assert.Equal(200, response.Status);
+        Assert.Equal("\u00e9", response.Body);
+        Assert.Equal("text/plain; charset=iso-8859-1", response.Header("Content-Type"));
     }
 
     [Fact]
