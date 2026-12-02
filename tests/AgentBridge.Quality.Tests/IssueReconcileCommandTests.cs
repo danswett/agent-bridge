@@ -118,6 +118,7 @@ public sealed class IssueReconcileCommandTests
     [InlineData("- [ ] https://github.com/danswett/agent-bridge/issues/2", true)]
     [InlineData("- [ ] https://github.com/other/repo/issues/2", false)]
     [InlineData("- [ ] [#2](https://github.com/other/repo/issues/2)", false)]
+    [InlineData("-  [ ] child #2", true)] [InlineData("1. [ ] child #2", true)]
     [InlineData("- [ ] `child #2`", false)] [InlineData("```\n- [ ] child #2\n```", false)]
     [InlineData("    - [ ] child #2", false)] [InlineData("- [ ] child #20", false)]
     public void Checklist_references_ignore_code_other_repositories_and_number_prefixes(string body, bool tick) =>
@@ -133,6 +134,11 @@ public sealed class IssueReconcileCommandTests
             { Comments = [new("id", "custom[bot]", Assert.Single(plan.Operations).Value!)] }] };
         Assert.Empty(Fixture(s).Operations);
     }
+
+    [Theory]
+    [InlineData("-  [ ] unfinished")] [InlineData("1. [ ] unfinished")] [InlineData("- [ ]")]
+    public void Every_task_shape_blocks_premature_close(string row) =>
+        Assert.False(Has(Fixture(Input("Part of #10", Target(AutoClose + "\n" + row))), "close-parent"));
 
     [Fact]
     public void Malformed_trusted_marker_reports_without_losing_other_parent_operations()

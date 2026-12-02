@@ -92,7 +92,7 @@ static class IssueReconcileCommand
             var lines = p.Body.Split('\n');
             var visible = Prose(p.Body);
             var acceptance = Prose(p.Body, includeIndented: true);
-            var boxes = lines.Select((line, i) => (Match: Regex.Match(line, @"^(\s*[-*+] \[)([ xX])(\] )(.+?)\r?$"), Index: i))
+            var boxes = lines.Select((line, i) => (Match: Regex.Match(line, @"^(\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\][ \t]?)(.*?)\r?$"), Index: i))
                 .Where(row => row.Match.Success && acceptance[row.Index].Length > 0).ToArray();
             var selected = new HashSet<int>();
             foreach (var row in boxes.Where(row => row.Match.Groups[2].Value == " "))
