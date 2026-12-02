@@ -1477,7 +1477,8 @@ the existing Fleet dispatcher/feedback caller. Part of [the native form cut](htt
     crash; the hunt keeps no sequence log, so it does not name the test.
     No more than 10 new issues are opened in one night;
     more than that is something systemic, read once in the summary. Only the `report` job may
-    write issues: it runs on `main` only and executes `quality/publish-flakes.ps1` from `main` on
+    write issues: it runs on `main` only and executes `agent-bridge-quality publish-flakes`
+    (`--plan FILE --repository OWNER/REPO`, or `--dry-run` to print writes) from `main` on
     the plan, read as data. The summary also gives the runner minutes the night cost.
   - **To confirm a fix** on every OS, run it by hand, narrowed and longer, from a branch, where it
     only says what it would file:
