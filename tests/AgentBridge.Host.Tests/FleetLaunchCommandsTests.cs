@@ -221,6 +221,30 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Fact]
+    public async Task Auto_target_returns_the_chosen_machine_and_placement_reason()
+    {
+        var target = new string('a', 32);
+        var launches = 0;
+        var result = await Run([.. Flags, "--target", "auto"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch)
+            {
+                launches++;
+                Assert.Equal("auto", Assert.IsType<FleetLaunchInput>(data).Target);
+            }
+            var receipt = JsonSerializer.SerializeToNode(Receipt(true), ProtocolJson.Options)!.AsObject();
+            receipt["target"] = target;
+            receipt["placementReason"] = "Recommendation only; eligibility and load must be rechecked before an effect.";
+            return Task.FromResult(op == LaunchProtocol.Launch
+                ? JsonSerializer.SerializeToElement(receipt) : JsonSerializer.SerializeToElement(new { }));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(1, launches);
+        Assert.Equal(target, result.Json.GetProperty("target").GetString());
+        Assert.Contains("Recommendation", result.Json.GetProperty("placementReason").GetString());
+    }
+
+    [Fact]
     public async Task Host_and_launch_profiles_stay_distinct_and_prompt_is_sent_whole()
     {
         const string prompt = "first line\nsecond line";
