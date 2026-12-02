@@ -16,10 +16,10 @@ public sealed partial class FleetList
     static readonly TimeSpan PageLifetime = TimeSpan.FromSeconds(15);
     readonly ConditionalWeakTable<IProtocolChannel, HeldPages> held = new();
 
-    sealed record PageInfo(string Snapshot, int Index, int Count, int Rows,
+    internal sealed record PageInfo(string Snapshot, int Index, int Count, int Rows,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Next);
 
-    sealed record Page(IReadOnlyList<FleetListSession> Sessions, IReadOnlyList<FleetListMachine> Machines, [property: JsonPropertyName("page")] PageInfo Info);
+    internal sealed record Page(IReadOnlyList<FleetListSession> Sessions, IReadOnlyList<FleetListMachine> Machines, [property: JsonPropertyName("page")] PageInfo Info);
 
     sealed record HeldPages(string Id, string Credential, long Taken, FleetRosterSnapshot Snapshot, IReadOnlyList<Page> Pages);
 
@@ -31,10 +31,11 @@ public sealed partial class FleetList
         {
             var snapshot = await ReadAsync(ct);
             var id = RandomNumberGenerator.GetHexString(16, lowercase: true);
+            var pages = Pack(id, snapshot.Machines, withNames, clock.GetUtcNow());
             HeldPages? taken = null;
             var first = snapshot.CompleteRead(() =>
             {
-                taken = new(id, caller.Id, clock.GetTimestamp(), snapshot, Pack(id, snapshot.Machines, withNames, clock.GetUtcNow()));
+                taken = new(id, caller.Id, clock.GetTimestamp(), snapshot, pages);
                 return Complete(caller, taken.Pages[0]);
             });
             held.AddOrUpdate(channel, taken!);
@@ -54,17 +55,20 @@ public sealed partial class FleetList
     static string Cursor(string id, int index) => $"{id}.{index}";
 
     // Whole machines in the unpaged order. A machine too big to share a page gets one to itself.
-    static IReadOnlyList<Page> Pack(string id, IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now)
+    internal static IReadOnlyList<Page> Pack(string id, IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now)
     {
         var (sessions, machines) = Project(roster, withNames, now);
         // Sized with the widest numbers and cursor, so filling them in later cannot grow a page.
         var widest = new PageInfo(id, int.MaxValue, int.MaxValue, int.MaxValue, Cursor(id, int.MaxValue));
-        bool Fits(List<FleetListSession> rows) =>
-            ProtocolJson.ByteCount(new { re = long.MinValue, ok = true, result = (object)new Page(rows, machines, widest) }) <= PageBytes;
+        var budget = PageBytes - ProtocolJson.ByteCount(new { re = long.MinValue, ok = true, result = (object)new Page([], machines, widest) });
         var cut = new List<List<FleetListSession>> { new() };
+        var used = 0;
         foreach (var machine in sessions.GroupBy(s => s.Machine, StringComparer.Ordinal))
         {
-            if (cut[^1].Count > 0 && !Fits([.. cut[^1], .. machine])) { cut.Add([]); }
+            // JSON array contents concatenate with one comma; serialize each machine only once.
+            var bytes = ProtocolJson.ByteCount(machine.ToList()) - 2;
+            if (cut[^1].Count > 0 && (long)used + 1 + bytes > budget) { cut.Add([]); used = 0; }
+            used += bytes + (cut[^1].Count > 0 ? 1 : 0);
             cut[^1].AddRange(machine);
         }
         return cut.Select((rows, i) => new Page(rows, machines, new(id, i, cut.Count, sessions.Count, i + 1 < cut.Count ? Cursor(id, i + 1) : null))).ToList();

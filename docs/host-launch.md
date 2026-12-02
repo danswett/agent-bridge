@@ -197,10 +197,10 @@ a lapsed raise a new 4 hours.
 
 | Limit | Default | Bounds | What to watch |
 |---|---|---|---|
-| `launchesPerOriginPerHour`, `launchesPerMachinePerHour` | 3, 10 | 1 up to the default (lower only) | `rate-limited` refusals and their retry delay in the launch audit |
-| `launchAttemptsPerOriginPerHour` | 20 | 1 up to the default (lower only) | the same `rate-limited` refusals: every distinct request spends an attempt |
-| `liveAgentLaunched` | 6 | 1 up to the default (lower only) | `live-limit` refusals |
-| `agentLaunchedIdleHours` | 2 | 1 up to the default (lower only) | nothing yet: the idle end is not wired, so no session is ended for idling |
+| `launchesPerOriginPerHour`, `launchesPerMachinePerHour` | 3, 10 | 1 to 60 each | `rate-limited` refusals and their retry delay in the launch audit |
+| `launchAttemptsPerOriginPerHour` | 20 | 1 to 120 | the same `rate-limited` refusals: every distinct request spends an attempt |
+| `liveAgentLaunched` | 6 | 1 to 60 | `live-limit` refusals |
+| `agentLaunchedIdleHours` | 2 | 1 to 24 | nothing yet: the idle end is not wired, so no session is ended for idling |
 | `fleetPerHour`, `liveFleetWorkers` | 8, 6 | 1 to 60 (the owner can raise them) | the cap refusal ("fleet launch limit: ... limits in force: ...") and its `fleet.launch.cap` audit row; how many workers run |
 
 The same key also holds the message limits (`maxDepth` 3, `conversationMessages` 20, `conversationMinutes` 60, `perPairPerMinute` 6, `perTargetPerMinute` 12; each can only
@@ -216,10 +216,14 @@ other; removing the block and writing the same values again does not. A raise ab
 are each an audit row (`fleet.limit.raise`, best effort; the lapse is written at the first read after the expiry, if the block is still there), and a cap refusal while
 it lasts names it ("limits in force: 20 an hour, 12 live; temporary raise until 14:00 UTC"). Once the host has recorded the lapse, setting the clock back does not bring
 the raise back; setting it back before then can make the raise last longer. If the stamp cannot be read or written, the raise is ignored; a damaged `limit-raise.json`
-is left for the person to delete. The agent-launch limits above have no raise: their default is also their ceiling.
+is left for the person to delete. The agent-launch limits above have no temporary raise block.
 
-The hourly defaults and ceilings are 3 launches per agent, 10 per machine and 20
-attempts per agent; they may be lowered, never made unlimited. The gate reads changes
+The defaults remain 3 launches per agent, 10 per machine and 20 attempts per agent.
+A person can configure higher values within the table's finite ceilings; invalid values
+refuse agent launch, never clamp or become unlimited. Raise the attempt budget too when
+more than 20 launches per origin per hour are intended. Existing grants keep their own
+person-approved caps: raising host policy never widens them. These are authorization bounds,
+not launch targets or a new automatic machine-health admission gate. The gate reads changes
 on its next check and records `rate-limited` refusals with the retry delay and caps in
 force. Watch refusal counts and retry delays in the launch audit before and after a
 change. Refusal audit records share the pipe's per-principal windowing: 60 per hour,

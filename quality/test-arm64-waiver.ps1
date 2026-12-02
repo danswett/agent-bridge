@@ -25,6 +25,12 @@ $arm64Red = Pages @((Leg 'app (win-x64)' 'success'), (Leg 'app (win-arm64)' 'fai
 try {
     Check 'a failed app (win-arm64) is waived' ((Waived $appFailed $arm64Red) -eq 'app')
     Check 'a failed product (windows-11-arm) is waived' ((Waived @{ product = @{ result = 'failure' } } (Pages @((Leg 'product (ubuntu-latest)' 'success'), (Leg 'product (windows-11-arm)' 'failure')))) -eq 'product')
+    $productShards = @(foreach ($os in 'ubuntu-latest', 'windows-latest') { foreach ($shard in 1..4) { Leg "product ($os, $shard/4)" 'success' } }) + @(Leg 'product (windows-11-arm)' 'failure')
+    Check 'only the exact Arm64 failure is waived beside eight successful shards' ((Waived @{ product = @{ result = 'failure' } } (Pages $productShards)) -eq 'product')
+    foreach ($conclusion in 'failure', 'skipped', 'cancelled', 'timed_out') {
+        $productShards[0].conclusion = $conclusion
+        Check "a $conclusion shard beside Arm64 failure prevents the waiver" ((Waived @{ product = @{ result = 'failure' } } (Pages $productShards)) -eq '')
+    }
     $all = Pages @((Leg 'app (win-arm64)' 'failure'), (Leg 'app-installer (win-arm64)' 'failure'), (Leg 'app-installer (win-x64)' 'success'))
     Check 'app-installer (win-arm64) is waived and only the job that failed' ((Waived ([ordered]@{ app = @{ result = 'failure' }; 'app-installer' = @{ result = 'failure' } }) $all) -eq 'app,app-installer')
     Check 'a job id is not matched by another job whose name starts with it' ((Waived @{ app = @{ result = 'failure' } } (Pages @((Leg 'app-installer (win-arm64)' 'failure')))) -eq '')

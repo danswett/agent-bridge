@@ -37,7 +37,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 - `lastSeen` is the existing relay metadata timestamp, serialized like session `since`. Missing or null metadata omits the field; no current-time or other default is invented. Invalid timestamps fail the read explicitly. No new relay disclosure or persistence is added.
 - A machine that is offline or has not reported lately has no fresh record. Its last accepted rows are kept in memory and listed with `machineOnline: false` and `stale: true` (#2643), for at most 24 hours. A refused out-of-order record also leaves them stale. They drop at once when the machine leaves the relay's `registry` and `known` lists, the signed device roster, or this host's relay connection. Once the host holds a pinned, verified device roster, only its serving hosts are read; without a pin, rows pass unverified as before. A pin that is unreadable, another account's or not yet verified refuses the read instead (#3262). `fleet.find` verification, matching and result precedence are unchanged; stale rows are never live, and a known-only machine has no session to match.
 - Each accepted call invokes the `AuditFleetList` hook with the agent's principal. It records nothing until the audit log (#1401) is assigned to it.
-- Reads the relay registry including its terminal `known` metadata (see [roster.md](roster.md)); needs a relay connection. The transport's default registry read remains records-only; the fleet reader explicitly includes `known`.
+- Reads the connection-local registry/presence view, including known-only machines, without query-triggered network I/O; see [host-local fleet reads](../design/local-fleet-registry.md) for `fresh: true` and relay-first deployment requirements. A relay without `registryStreamV1` refuses `unsupported`, not a per-query fetch fallback.
 
 ### Paging
 
@@ -52,7 +52,7 @@ Each reply is `sessions`, the full `machines` list, and `"page": { "snapshot", "
 
 - `page: {}` takes one roster read and cuts it into pages of whole machines, in the unpaged order. A page is at most 60,000 bytes as a response; a machine too big for that gets a page to itself.
 - `index` runs from 0 to `count - 1`. `rows` is the session total across all pages. `next` is the cursor for the following page, `null` on the last. An empty fleet is one page.
-- The host holds that snapshot for the connection for 15 seconds from the first page, so a change between pages is not seen. A cursor call reads only `page`; `include` and `fresh` are those of the first page. A page may be asked for again while the snapshot is held.
+- The host holds that snapshot for the connection for 15 seconds from the first page, so later pages retain the first page's rows and `include` projection. Each cursor request uses its own `fresh` flag (omitted means false), not the first page's: `fresh: true` refuses if the held view no longer matches the latest local registry/presence snapshots; it never fetches a new page snapshot. A page may be asked for again while the snapshot is held.
 - A cursor that is unknown, malformed, expired, from another connection or credential, or replaced by a newer `page: {}` is refused with `refused: fleet.list page ...`. So is a `page` that is not an object. A later page also fails the first read's account and messaging-mode checks, which discards the snapshot.
 - Each page call is authorized, audited and counted as a call.
 - A host that predates paging ignores `page` and answers unpaged: a reply with no `page` member is the whole list.
@@ -72,13 +72,14 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 
 | `result` | Meaning | Body |
 | --- | --- | --- |
-| `incomplete` | A live machine in scope published a truncated list, so a duplicate could be hidden | `machines`: ids |
+| `incomplete` | No live ID match was observed and a live machine in scope published a truncated list, so absence is unknown | `machines`: ids |
 | `unverified` | A live unverified match without own-account messaging trust exists, even beside a verified match | `machines`: `{ machine, online }`, no node |
 | `ambiguous` | Two or more verified or own-account messaging live matches, including on one machine | `candidates`: `{ id, node, machine, state, since, online, model?, trust?, sessionRole?, sessionRoleTrust? }` |
 | refusal | Unknown, stale or offline ID; nothing routable | Readable `refused:` reason naming the requested ID |
 | `found` | One verified live match or one own-account messaging live match, with or without a `machine` filter | `session`: `{ id, node, machine, state, since, online, model?, sessionId?, trust?, sessionRole?, sessionRoleTrust? }` |
 
 - Every machine object, session and candidate above also carries optional `machineName` under the same rules as `fleet.list`; `incomplete` remains an array of IDs. A display name is never a machine pin.
+- Truncation does not suppress observed matches: `unverified` and `ambiguous` still refuse routing, while one trusted exact-ID match returns `found`. This establishes positive membership, not uniqueness against omitted rows; the send still checks the target machine/channel. V1 publication remains bounded; [roster scale](../design/roster-scale.md) specifies the follow-on page scheme.
 - Sessions, `found.session` and candidates may carry `sessionRole` (`one-shot` or `lead`) with `sessionRoleTrust` (`verified` or `untrusted`; none is verified until #1776, so today it reads `untrusted`), both only from a live row whose host published a known word ([roster.md](roster.md)). Absent means unknown, never a default, and a reader must refuse unknown. A reader must use the role only to refuse: it grants nothing, and own-account trust still never authorizes a stop.
 - Every result carries `fleetScope`, the authenticated relay account ID captured with the roster. Request `account`/`fleetScope` fields are ignored; missing authenticated scope refuses explicitly. Reconnect during the read refuses rather than mixing scopes.
 - ID-only lookup supersedes #2151/#2574's name lookup ([#3607](https://github.com/danswett/agent-bridge/issues/3607)); offline matches do not create a live duplicate. `model` is carried only when the authenticated roster supplies a string, never inferred from caller data or names. Missing model is omitted, so model-dependent callers fail closed.
