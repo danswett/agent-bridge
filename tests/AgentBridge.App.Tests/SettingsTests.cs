@@ -2434,6 +2434,22 @@ public sealed class SettingsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Verified_person_defaults_are_explained_and_Off_is_sent_explicitly()
+    {
+        var link = new FleetTests.FakeFleetLink();
+        var main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel(), settings);
+        await using var fleet = new Fleet(link, main, ui, h => throw new InvalidOperationException("no machines"));
+        Saves(_ => new HostSettingsView(true));
+        await ConnectedWith(FakeHost.StatusOf() with { Settings = JsonSerializer.Deserialize<HostSettingsView>("""{"remoteApproval":true,"remoteFolderTrust":true,"defaultPersonTrust":true}""", ProtocolJson.Options)! });
+        Assert.True(settings.RemoteFolderTrust);
+        Assert.False(settings.ShowTrustDevices);
+        Assert.Contains("independently pinned person devices", settings.FolderTrustText);
+        settings.RemoteFolderTrust = false;
+        await Wait.UntilAsync(() => host.Sent(HostOps.Settings).Count == 1, "explicit Off");
+        Assert.False(Assert.Single(host.Sent(HostOps.Settings)).GetProperty("remoteFolderTrust").GetBoolean());
+    }
+
+    [Fact]
     public async Task Answering_folder_trust_from_devices_is_turned_on_here_with_this_app_approved_and_each_device_is_approved_here()
     {
         const string phone = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", gone = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";

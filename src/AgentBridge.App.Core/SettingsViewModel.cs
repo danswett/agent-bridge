@@ -474,7 +474,11 @@ public sealed partial class SettingsViewModel : Observable
     // (the PWA on a phone or browser, this app on another machine), and any approved that are not
     // connected now. Each with whether it is approved, which a person changes here.
     public IReadOnlyList<TrustDevice> TrustDevices { get; private set; } = [];
-    public bool ShowTrustDevices => RemoteFolderTrust && TrustDevices.Count > 0;
+    public bool ShowTrustDevices => RemoteFolderTrust && trust.Settings?.DefaultPersonTrust != true && TrustDevices.Count > 0;
+    public string FolderTrustText => (trust.Settings?.DefaultPersonTrust == true
+        ? "On by default: independently pinned person devices (verified account-roster people past probation, or current trusted-peer people) may answer Trust or Quit."
+        : "On: only the devices approved below may answer Trust or Quit.")
+        + " Trusting a folder lets the agent run what is in it. Off: answer only at this machine. Applies at once. Agents can never answer.";
 
     // Who may approve an approval with hidden characters from a device (#803), and why, shown either
     // way: devices listed in config.json are otherwise invisible here, and ones inherited from
@@ -486,6 +490,8 @@ public sealed partial class SettingsViewModel : Observable
             ? listed.Count == 0
                 ? "Approvals with hidden characters: no device may approve them (permissions.escapedApprovalDevices is empty in config.json), so Approve only at this machine. Deny goes from anywhere."
                 : $"Approvals with hidden characters: approved after a second confirmation from {listed.Count} device(s) listed in config.json (permissions.escapedApprovalDevices): {string.Join(", ", listed.Select(id => id[..Math.Min(8, id.Length)]))}. Remove one there."
+        : trust.Settings?.DefaultPersonTrust == true
+            ? "Approvals with hidden characters: Approve only at this machine; the verified-person folder-trust default does not authorize these approvals. Deny goes from anywhere."
         : RemoteFolderTrust
             ? "Approvals with hidden characters: approved after a second confirmation from the devices approved above for folder-trust questions."
             : "Approvals with hidden characters: Approve only at this machine while folder-trust questions are answered only here. Deny goes from anywhere.";
@@ -530,6 +536,7 @@ public sealed partial class SettingsViewModel : Observable
             Raise(nameof(TrustDevices));
         }
         Raise(nameof(ShowTrustDevices));
+        Raise(nameof(FolderTrustText));
         Raise(nameof(EscapedApprovalText));
     }
 

@@ -368,7 +368,7 @@
                     IsOn="{x:Bind ViewModel.RemoteFolderTrust, Mode=TwoWay}" />
                 <TextBlock
                     Style="{StaticResource AbSecondaryText}"
-                    Text="When an agent launched from a device asks whether to trust its folder, Trust or Quit can be answered from the devices approved below. Trusting a folder lets the agent run what is in it. Off: it is answered only at this machine. Applies at once." />
+                    Text="{x:Bind ViewModel.FolderTrustText, Mode=OneWay}" />
                 <ItemsControl
                     AutomationProperties.AutomationId="TrustDevices"
                     ItemsSource="{x:Bind ViewModel.TrustDevices, Mode=OneWay}"

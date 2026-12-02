@@ -506,6 +506,32 @@ public sealed class TrustTests : IAsyncLifetime
         Assert.Empty(link.Trusted);
     }
 
+    [Theory]
+    [InlineData(true, "started")]
+    [InlineData(false, "waiting")]
+    public async Task An_older_hosts_loopback_requires_a_signed_answer(bool signing, string outcome)
+    {
+        link.TrustSigning = signing;
+        localHost.Capabilities.Remove(TrustProtocol.Capability);
+        await localHost.SendAsync(Events.HelloChanged, new { });
+        await Wait.UntilAsync(() => !local.Can(TrustProtocol.Capability), "the older pipe capabilities");
+        localTrust = [Question() with { Workspace = "here" }];
+        link.Endpoints["host-id"] = remoteHost.Endpoint;
+        link.Set(FleetState.Connected, ("host-id", "Test PC"));
+        var page = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => page.TrustQuestions is [{ CanAnswer: true }], "the loopback question");
+        var card = Assert.Single(page.TrustQuestions);
+        ui.Post(card.Trust);
+        await Wait.UntilAsync(() => card.State == outcome, "the answer outcome");
+        Assert.Empty(localHost.Sent(TrustProtocol.Answer));
+        if (signing)
+        {
+            Assert.True(Assert.Single(remoteHost.Sent(TrustProtocol.Answer)).TryGetProperty("command", out _));
+            Assert.Equal(("host-id", "q-1", "trust"), (link.Trusted[0].Machine, link.Trusted[0].Question, link.Trusted[0].Choice));
+        }
+        else { Assert.Empty(remoteHost.Sent(TrustProtocol.Answer)); Assert.Contains("connection", card.StatusText); }
+    }
+
     [Fact]
     public async Task A_launch_waiting_at_a_question_names_the_machine_and_when_it_was_asking_and_offers_nothing_to_press()
     {
