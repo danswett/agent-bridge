@@ -39,7 +39,11 @@ static class PublishFlakesCommand
                 if (dryRun && !read) { output.WriteLine($"would run: gh {string.Join(' ', arguments)}"); return ""; }
                 var result = runner(arguments);
                 if (result.Exit != 0)
-                    throw new InvalidOperationException($"gh {arguments[0]} {arguments[1]} failed" + (read ? "" : $" ({result.Exit})"));
+                {
+                    var diagnostic = FailureDiagnostic(result.Err);
+                    throw new InvalidOperationException($"gh {arguments[0]} {arguments[1]} failed" + (read ? "" : $" ({result.Exit})")
+                        + (diagnostic.Length == 0 ? "" : $": {diagnostic}"));
+                }
                 return result.Out.TrimEnd('\r', '\n');
             }
             using var plan = JsonDocument.Parse(File.ReadAllText(Need("--plan")));
@@ -105,5 +109,20 @@ static class PublishFlakesCommand
             return 2;
         }
         finally { if (work is not null) Directory.Delete(work, recursive: true); }
+    }
+
+    static string FailureDiagnostic(string stderr)
+    {
+        foreach (var token in new[] { "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN" }
+            .Select(Environment.GetEnvironmentVariable).OfType<string>().Where(t => t.Length > 0).OrderByDescending(t => t.Length))
+            stderr = stderr.Replace(token, "[redacted]", StringComparison.Ordinal);
+        stderr = Regex.Replace(stderr,
+            @"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+|(?i:\bauthorization\s*[:=][^\r\n]*|\bbearer\s+[^\s""']+)",
+            "[redacted]", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+        stderr = new string(stderr.Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim();
+        // Redact before cutting so the diagnostic cannot retain the start of a credential.
+        const int limit = 2048;
+        const string truncated = "... [truncated]";
+        return stderr.Length > limit ? stderr[..(limit - truncated.Length)] + truncated : stderr;
     }
 }

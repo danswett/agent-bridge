@@ -2,6 +2,10 @@ using System.Text.Json;
 
 namespace AgentBridge.Quality.Tests;
 
+[CollectionDefinition("Publish flakes environment", DisableParallelization = true)]
+public sealed class PublishFlakesEnvironmentCollection;
+
+[Collection("Publish flakes environment")]
 public sealed class PublishFlakesTests : IDisposable
 {
     const string Marker = "<!-- flake-hunt: flaky P T -->";
@@ -19,12 +23,13 @@ public sealed class PublishFlakesTests : IDisposable
         public bool LabelExists = true;
         public string Issues = "[]";
         public int FailAt;
+        public string Failure = "failure";
         public (int Exit, string Out, string Err) Run(IReadOnlyList<string> args)
         {
             Calls.Add([.. args]);
             var file = args.ToList().IndexOf("--body-file");
             if (file >= 0) Bodies.Add((args[file + 1], File.ReadAllText(args[file + 1])));
-            if (Calls.Count == FailAt) return (9, "", "failure");
+            if (Calls.Count == FailAt) return (9, "", Failure);
             return (0, (args[0], args[1]) switch
             {
                 ("label", "list") => LabelExists ? """[{"name":"flaky"}]""" : "[]",
@@ -111,20 +116,90 @@ public sealed class PublishFlakesTests : IDisposable
         Assert.Equal(2, fake.Calls.Count);
     }
     [Theory]
-    [InlineData("create", 1)]
-    [InlineData("create", 2)]
-    [InlineData("create", 3)]
-    [InlineData("create", 4)]
-    [InlineData("comment", 4)]
-    [InlineData("comment", 5)]
-    public void Every_gh_failure_stops_without_retrying_or_attempting_later_items(string action, int failAt)
+    [InlineData("create", 1, "HTTP 403: Resource not accessible by integration")]
+    [InlineData("create", 2, "HTTP 403: API rate limit exceeded")]
+    [InlineData("create", 3, "GraphQL: API rate limit exceeded")]
+    [InlineData("create", 4, "could not add label: 'area:testing' not found")]
+    [InlineData("comment", 4, "HTTP 403: Resource not accessible by integration")]
+    [InlineData("comment", 5, "could not add label: 'bug' not found")]
+    public void Every_gh_failure_stops_without_retrying_or_attempting_later_items(string action, int failAt, string diagnostic)
     {
-        var fake = new Fake { LabelExists = false, FailAt = failAt };
+        var fake = new Fake { LabelExists = false, FailAt = failAt, Failure = diagnostic };
         var result = Run([Action(action), Action()], fake);
         Assert.Equal(2, result.Code);
         Assert.Equal(failAt, fake.Calls.Count);
         Assert.Contains("failed", result.Output);
+        Assert.Contains(diagnostic, result.Output);
         Assert.All(fake.Bodies, body => Assert.False(File.Exists(body.Path)));
+    }
+    [Theory]
+    [InlineData("")]
+    [InlineData(" \r\n\t")]
+    public void Empty_stderr_keeps_the_operation_failure(string diagnostic)
+    {
+        var result = Run([Action()], new Fake { FailAt = 3, Failure = diagnostic });
+        Assert.Equal(2, result.Code);
+        Assert.Equal($"publish-flakes: gh issue create failed (9){Environment.NewLine}", result.Output);
+    }
+    [Theory]
+    [InlineData("ghp_")]
+    [InlineData("gho_")]
+    [InlineData("ghu_")]
+    [InlineData("ghs_")]
+    [InlineData("ghr_")]
+    [InlineData("github_pat_")]
+    public void GitHub_tokens_are_redacted_without_discarding_the_diagnostic(string prefix)
+    {
+        var token = prefix + new string('a', 40);
+        var result = Run([Action()], new Fake { FailAt = 1, Failure = $"HTTP 403: permission denied; credential {token}" });
+        Assert.Equal(2, result.Code);
+        Assert.Contains("HTTP 403: permission denied", result.Output);
+        Assert.Contains("[redacted]", result.Output);
+        Assert.DoesNotContain(token, result.Output);
+    }
+    [Theory]
+    [InlineData("GH_TOKEN")]
+    [InlineData("GITHUB_TOKEN")]
+    [InlineData("GH_ENTERPRISE_TOKEN")]
+    [InlineData("GITHUB_ENTERPRISE_TOKEN")]
+    public void Active_token_values_are_redacted_even_without_a_known_prefix(string name)
+    {
+        var previous = Environment.GetEnvironmentVariable(name);
+        var token = "canned-opaque-credential";
+        try
+        {
+            Environment.SetEnvironmentVariable(name, token);
+            var result = Run([Action()], new Fake { FailAt = 1, Failure = $"HTTP 403: permission denied; credential {token}" });
+            Assert.Equal(2, result.Code);
+            Assert.Contains("HTTP 403: permission denied", result.Output);
+            Assert.Contains("[redacted]", result.Output);
+            Assert.DoesNotContain(token, result.Output);
+        }
+        finally { Environment.SetEnvironmentVariable(name, previous); }
+    }
+    [Theory]
+    [InlineData("Authorization: Bearer")]
+    [InlineData("authorization: token")]
+    [InlineData("Bearer")]
+    public void Authorization_credentials_are_redacted(string header)
+    {
+        var result = Run([Action()], new Fake { FailAt = 1, Failure = $"HTTP 403: permission denied\n{header} canned-opaque-credential" });
+        Assert.Equal(2, result.Code);
+        Assert.Contains("HTTP 403: permission denied", result.Output);
+        Assert.Contains("[redacted]", result.Output);
+        Assert.DoesNotContain("canned-opaque-credential", result.Output);
+    }
+    [Fact]
+    public void Long_stderr_is_bounded_after_redaction_so_a_cutoff_cannot_leak_a_token_prefix()
+    {
+        var fake = new Fake { FailAt = 1, Failure = "permission denied " + new string('.', 2010) + "ghp_" + new string('a', 40) + " " + new string('x', 4096) };
+        var result = Run([Action()], fake);
+        Assert.Equal(2, result.Code);
+        Assert.StartsWith("publish-flakes: gh label list failed: permission denied ", result.Output);
+        Assert.DoesNotContain("ghp_", result.Output);
+        Assert.EndsWith("... [truncated]" + Environment.NewLine, result.Output);
+        Assert.True(result.Output.Length <= "publish-flakes: gh label list failed: ".Length + 2048 + Environment.NewLine.Length);
+        Assert.Single(fake.Calls);
     }
     [Fact]
     public void Maximum_title_and_numeric_string_issue_are_accepted()
