@@ -887,6 +887,16 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      assessment readiness, writer consumption, action completion and readiness-to-action delay.
      Actions distinguish posted, unchanged, dry-run, not judged, moved heads and failed posts; compare each
      eligible head's correct-status latency, not merely total job time. No new saving is measured yet.
+     Before posting head verdicts, a writer posts an App-authenticated `merge-rule-generation`
+     pending (dirty) checkpoint on origin/main's commit, including under `--allow-non-main`.
+     Failed invalidation withholds head successes but still permits failure/error revocations.
+     The generation hashes MainFact and sorted named-gate/plan conclusions, selected-run identities,
+     held results, reliance and alerts, not logs, non-gating progress or irrelevant attempt counters.
+     A fresh main probe immediately precedes each success post and finishes every full drain;
+     changed evidence restarts the drain. Only a complete, error-free full drain marks the generation
+     successful; scoped, interrupted or moved-head drains leave it dirty. Probe reads count in `API`.
+     Checkpoints do not suppress duplicate sweeps or change admission, widening or head ordering.
+     The workflow ignores both checkpoint states to avoid self-triggering.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
