@@ -346,10 +346,93 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Fact]
-    public void A_launched_console_is_shown_normally_so_Windows_Terminal_takes_it_and_a_hidden_one_stays_hidden()
+    public void A_launched_console_is_shown_normally_and_a_hidden_one_stays_hidden()
     {
         Assert.Equal(new ConsoleStartup.Shape(ConsoleStartup.UseShowWindow, ConsoleStartup.ShowNormal), ConsoleStartup.For(hidden: false));
         Assert.Equal(ConsoleStartup.Hide, ConsoleStartup.For(hidden: true).Show);
+    }
+
+    [Theory]
+    [InlineData(@"C:\bin\copilot.exe")]
+    [InlineData(@"C:\npm & tools\copilot.cmd")]
+    public void Agent_consoles_use_a_dedicated_conhost_and_preserve_the_exact_client_command(string executable)
+    {
+        var spec = new StartSpec(executable, ["--session-id", "S", .. Nasty], root);
+        var plan = ConsoleStartup.Command(spec, "fixture-pipe", hidden: false, out var problem);
+        Assert.Null(problem);
+        Assert.NotNull(plan);
+        var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        Assert.Equal(Path.Combine(system, "conhost.exe"), plan.Console.Application);
+        Assert.Equal(WindowsCommandLine.For(Path.Combine(system, "conhost.exe"),
+            ["-ForceNoHandoff", "--", Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe"), "--session-console", "fixture-pipe"], out _)!.Value.CommandLine,
+            plan.Console.CommandLine);
+        var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out _)!.Value;
+        Assert.Equal((client.Application, client.CommandLine), (plan.Application, plan.CommandLine));
+        Assert.False(plan.Hidden);
+        Assert.Null(ConsoleStartup.Command(new(@"C:\npm\copilot.cmd", ["-i", new string('a', 9000)], root),
+            "fixture-pipe", false, out problem));
+        Assert.Contains("cmd.exe takes at most 8191", problem);
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task The_console_bootstrap_authenticates_transfers_and_publishes_before_running_or_fails_closed(bool fail)
+    {
+        using var pipe = SessionConsole.Server(out var name);
+        var plan = ConsoleStartup.Command(new(@"C:\npm & tools\copilot.cmd", Nasty, root), name, true, out _)!;
+        var identity = new Started(4242, DateTimeOffset.UtcNow);
+        var published = false;
+        using var creation = new SemaphoreSlim(1, 1);
+        var exchange = SessionConsole.ExchangeAsync(pipe, plan, _ => published = true, CancellationToken.None, creation);
+        Assert.True(creation.Wait(0));
+        creation.Release();
+        var bootstrap = Task.Run(() => SessionConsole.Run(name, client =>
+            {
+                Assert.False(creation.Wait(0));
+                Assert.Equal((plan.Application, plan.CommandLine, true), (client.Application, client.CommandLine, client.Hidden));
+                if (fail) { throw new System.ComponentModel.Win32Exception(2); }
+                return identity;
+            }, () => Assert.True(published), connect: (address, options) =>
+            {
+                Assert.True(options.HasFlag(PipeOptions.CurrentUserOnly));
+                return new NamedPipeClientStream(".", address, PipeDirection.InOut, options);
+            }));
+        if (fail) { await Assert.ThrowsAsync<IOException>(() => exchange); }
+        else { Assert.Equal(identity, await exchange); }
+        Assert.Equal(fail ? 1 : 0, await bootstrap);
+        Assert.True(creation.Wait(0));
+        creation.Release();
+    }
+
+    [WindowsFact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Control_events_preserve_the_console_and_dead_or_untrusted_pipes_cannot_start_a_client()
+    {
+        var args = (ConsoleCancelEventArgs)Activator.CreateInstance(typeof(ConsoleCancelEventArgs), System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic, null, [ConsoleSpecialKey.ControlBreak], null)!;
+        SessionConsole.KeepAlive(null, args);
+        Assert.True(args.Cancel);
+        using var pipe = SessionConsole.Server(out var name);
+        var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root), name, false, out _)!;
+        using var dead = new CancellationTokenSource();
+        dead.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SessionConsole.ExchangeAsync(pipe, plan, _ => Assert.Fail("dead console registered"), dead.Token));
+        Assert.Equal(1, SessionConsole.Run(name, _ => throw new Xunit.Sdk.XunitException("untrusted command executed"),
+            connect: (_, _) => throw new UnauthorizedAccessException()));
+    }
+
+    [Theory]
+    [InlineData("""{}""", true, true)]
+    [InlineData("""{"hiddenConsole":true}""", true, true)]
+    [InlineData("""{"hiddenConsole":false}""", true, false)]
+    [InlineData("""{"hiddenConsole":"true"}""", false, true)]
+    public void Console_settings_default_to_hidden_allow_explicit_visibility_and_refuse_invalid_values(string json, bool valid, bool hidden)
+    {
+        using var document = JsonDocument.Parse(json);
+        var (config, problems) = LaunchConfig.Read(document.RootElement);
+        Assert.Equal((valid, valid), (config.Enabled, problems.Count == 0));
+        Assert.Equal(hidden, config.HiddenConsole);
     }
 
     [WindowsFact]
