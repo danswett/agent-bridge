@@ -159,17 +159,29 @@ public sealed class SessionsFindCommandTests
         Assert.Contains("usage:", error.ToString());
     }
 
-    [Fact]
-    public async Task An_unreachable_pipe_reports_connect_and_the_underlying_reason()
+    [Theory]
+    [InlineData(false, "--name", "--json")]
+    [InlineData(true, "--name", "--json", "--json")]
+    [InlineData(false, "--session-id", Node, "--profile", "--json")]
+    [InlineData(true, "--session-id", Node, "--profile", "--json", "--json")]
+    [InlineData(true, "--session-id", Node, "--json")]
+    public async Task An_unreachable_pipe_uses_the_parsed_output_mode_and_reports_the_underlying_reason(bool json, params string[] options)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        var code = await SessionsFindCommands.RunAsync(["sessions", "find", "--session-id", Node, "--json"],
+        var code = await SessionsFindCommands.RunAsync(["sessions", "find", .. options],
             Path.GetTempPath(), output, error, _ => throw new HostNotRunningException("host unavailable", new TimeoutException("pipe deadline")));
         Assert.Equal(6, code);
         Assert.Contains("connect", error.ToString());
         Assert.Contains("pipe deadline", error.ToString());
-        Assert.Equal("error", Json(output.ToString()).GetProperty("result").GetString());
+        if (json)
+        {
+            var result = Json(output.ToString());
+            Assert.Equal("error", result.GetProperty("result").GetString());
+            Assert.Equal("connect", result.GetProperty("stage").GetString());
+            Assert.Contains("pipe deadline", result.GetProperty("reason").GetString());
+        }
+        else { Assert.Equal("", output.ToString()); }
     }
 
     [Theory, InlineData("Old name", null), InlineData("12345678", null), InlineData(" Copilot: 1234567890abcdef Status ", null), InlineData(Node, "VM-A")]

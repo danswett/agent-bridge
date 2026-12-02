@@ -27,7 +27,7 @@ public static class SessionsFindCommands
         if (profile is null || !Identity.IsValidProfile(profile))
         { error.WriteLine("usage: " + Usage); return 2; }
         if (p >= 0) { rest.RemoveRange(p, 2); }
-        if (Parse(rest) is null) { return InvalidSelector(rest, error); }
+        if (Parse(rest) is not { } parsed) { return InvalidSelector(rest, error); }
         try
         {
             var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
@@ -37,7 +37,7 @@ public static class SessionsFindCommands
                     : await channel.CallAsync(op, data));
         }
         catch (Exception e) when (Failure(e))
-        { return Report("connect", e, args.Contains("--json"), output, error); }
+        { return Report("connect", e, parsed.Json, output, error); }
     }
 
     internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,
