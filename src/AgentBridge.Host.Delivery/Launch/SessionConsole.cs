@@ -11,7 +11,7 @@ namespace AgentBridge.Host.Delivery.Launch;
 internal static class SessionConsole
 {
     public const string PreflightPipe = "AgentBridge.SessionConsole.00000000000000000000000000000000";
-    sealed record Client(string Application, string CommandLine, bool Hidden);
+    sealed record Client(string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps);
 
     public static NamedPipeServerStream Server(out string name)
     {
@@ -27,13 +27,13 @@ internal static class SessionConsole
         await pipe.WaitForConnectionAsync(deadline.Token);
         using var reader = new StreamReader(pipe, leaveOpen: true);
         using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
-        await writer.WriteLineAsync(JsonSerializer.Serialize(new Client(plan.Application, plan.CommandLine, plan.Hidden)).AsMemory(), deadline.Token);
+        await writer.WriteLineAsync(JsonSerializer.Serialize(new Client(plan.Application, plan.CommandLine, plan.Hidden, plan.Caps)).AsMemory(), deadline.Token);
         var reply = await reader.ReadLineAsync(deadline.Token) ?? throw new IOException("The session console ended before reporting its client.");
         var started = JsonSerializer.Deserialize<Started>(reply);
         return started is { ProcessId: > 0 } && started.StartedAt != default ? started : throw new IOException("The session console returned no client identity.");
     }
 
-    public static int Run(string name, Func<string, string, bool, Started> start)
+    public static int Run(string name, Func<string, string, bool, SessionJobCaps?, Started> start)
     {
         try { return RunAsync(name, start).GetAwaiter().GetResult(); }
         catch (Exception e) when (e is IOException or OperationCanceledException or JsonException or Win32Exception)
@@ -43,7 +43,7 @@ internal static class SessionConsole
         }
     }
 
-    static async Task<int> RunAsync(string name, Func<string, string, bool, Started> start)
+    static async Task<int> RunAsync(string name, Func<string, string, bool, SessionJobCaps?, Started> start)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
@@ -52,7 +52,7 @@ internal static class SessionConsole
         using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
         var request = await reader.ReadLineAsync(deadline.Token) ?? throw new IOException("The session console received no client command.");
         var client = JsonSerializer.Deserialize<Client>(request) ?? throw new IOException("The session console received an invalid client command.");
-        var started = start(client.Application, client.CommandLine, client.Hidden);
+        var started = start(client.Application, client.CommandLine, client.Hidden, client.Caps);
         await writer.WriteLineAsync(JsonSerializer.Serialize(started).AsMemory(), deadline.Token);
         return 0;
     }

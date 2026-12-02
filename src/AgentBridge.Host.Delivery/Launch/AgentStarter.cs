@@ -21,16 +21,16 @@ internal static class ConsoleStartup
 
     public static Shape For(bool hidden) => new(UseShowWindow, hidden ? Hide : ShowNormal);
 
-    internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden);
+    internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps);
 
-    public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem)
+    public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem, SessionJobCaps? caps = null)
     {
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem);
         if (client is null) { return null; }
         var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
         var helper = Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe");
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
-        return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden) : null;
+        return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }
 }
 
@@ -60,9 +60,9 @@ public interface IAgentStarter
 }
 
 // A dedicated conhost bypasses default-terminal delegation, which otherwise puts every window
-// in one Windows Terminal process (#5047). Its short-lived host bootstrap starts the real client
+// in one Windows Terminal process (#5047). Its console bootstrap starts the real client
 // in that console, preserving cmd.exe's raw quoting and returning the client's PID, not conhost's.
-// The window stays visible and normally shown, so a person can take over at the keyboard.
+// The session launcher hides the window; sign-in windows remain visible.
 //
 // The agent inherits this process's token, desktop and environment, so this host must itself
 // run as the user, unelevated, on the interactive desktop. Started from Explorer, a shortcut
@@ -70,7 +70,7 @@ public interface IAgentStarter
 // starts nothing (Unavailable) rather than putting an administrator's agent, or one nobody
 // can see, on the machine.
 [SupportedOSPlatform("windows")]
-public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
+public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? caps = null) : IAgentStarter
 {
     public string? Unavailable()
     {
@@ -85,12 +85,12 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         return null;
     }
 
-    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, SessionConsole.PreflightPipe, hidden, out problem)?.Console.CommandLine;
+    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, SessionConsole.PreflightPipe, hidden, out problem, caps)?.Console.CommandLine;
 
     public Started Start(StartSpec spec)
     {
         using var pipe = SessionConsole.Server(out var name);
-        var plan = ConsoleStartup.Command(spec, name, hidden, out var problem) ?? throw new InvalidOperationException(problem);
+        var plan = ConsoleStartup.Command(spec, name, hidden, out var problem, caps) ?? throw new InvalidOperationException(problem);
         var line = plan.Console;
         var shape = ConsoleStartup.For(hidden);
         var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
@@ -109,17 +109,34 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         finally { if (environment != 0) { Marshal.FreeHGlobal(environment); } }
     }
 
-    public static int RunConsoleClient(string pipe) => SessionConsole.Run(pipe, (application, commandLine, hidden) =>
+    public static int RunConsoleClient(string pipe)
     {
-        var shape = ConsoleStartup.For(hidden);
-        var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
-        // The client inherits this console, so its STARTUPINFO alone cannot set visibility.
-        ShowWindow(GetConsoleWindow(), shape.Show);
-        if (!SetConsoleTitleW(application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-        if (!CreateProcessW(application, new StringBuilder(commandLine), 0, 0, false, CreateUnicodeEnvironment, 0, null, ref info, out var started))
-        { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-        return Finish(started);
-    });
+        SessionJob? job = null;
+        ProcessInformation client = default;
+        try
+        {
+            var result = SessionConsole.Run(pipe, (application, commandLine, hidden, limits) =>
+            {
+                var shape = ConsoleStartup.For(hidden);
+                var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
+                ShowWindow(GetConsoleWindow(), shape.Show);
+                if (!SetConsoleTitleW(application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                if (limits is not null) { job = new SessionJob(limits); }
+                var extended = new StartupInfoEx { Startup = info, Attributes = job?.Attributes ?? 0 };
+                extended.Startup.Size = Marshal.SizeOf<StartupInfoEx>();
+                var command = new StringBuilder(commandLine);
+                var created = job is null
+                    ? CreateProcessW(application, command, 0, 0, false, CreateUnicodeEnvironment, 0, null, ref info, out client)
+                    : CreateProcessW(application, command, 0, 0, false, CreateUnicodeEnvironment | 0x80000, 0, null, ref extended, out client);
+                if (!created) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                return Finish(client);
+            });
+            if (result == 0 && WaitForSingleObject(client.Process, uint.MaxValue) != 0)
+            { Console.Error.WriteLine("session console could not wait for its client"); return 1; }
+            return result;
+        }
+        finally { if (client.Thread != 0) { CloseHandle(client.Thread); CloseHandle(client.Process); } job?.Dispose(); }
+    }
 
     // This process's environment with extra over it, as CreateProcess takes one: name=value
     // strings sorted by name, each ended by a NUL, then one more.
@@ -139,18 +156,10 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
 
     static Started Finish(ProcessInformation process)
     {
-        try
-        {
-            var startedAt = GetProcessTimes(process.Process, out var created, out _, out _, out _)
-                ? DateTimeOffset.FromFileTime(created)
-                : DateTimeOffset.UtcNow;
-            return new Started(process.ProcessId, startedAt.ToUniversalTime());
-        }
-        finally
-        {
-            CloseHandle(process.Thread);
-            CloseHandle(process.Process);
-        }
+        var startedAt = GetProcessTimes(process.Process, out var created, out _, out _, out _)
+            ? DateTimeOffset.FromFileTime(created)
+            : DateTimeOffset.UtcNow;
+        return new Started(process.ProcessId, startedAt.ToUniversalTime());
     }
 
     public bool Running(Started started)
@@ -270,6 +279,16 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
         public nint Process, Thread;
         public int ProcessId, ThreadId;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct StartupInfoEx { public StartupInfo Startup; public nint Attributes; }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcessW(string? application, StringBuilder commandLine, nint processAttributes, nint threadAttributes, bool inheritHandles,
+        uint flags, nint environment, string? currentDirectory, ref StartupInfoEx startupInfo, out ProcessInformation processInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(nint handle, uint milliseconds);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateProcessW(string? application, StringBuilder commandLine, nint processAttributes, nint threadAttributes, bool inheritHandles,
