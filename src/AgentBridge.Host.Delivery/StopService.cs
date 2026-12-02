@@ -24,6 +24,10 @@ public sealed record HeldOpen(IHeldProcess? Process, bool Gone, string? Refusal)
     public static HeldOpen Refused(string reason) => new(null, false, reason);
 }
 
+// Complete means every tree member was safely held before termination was attempted;
+// a diagnostic from an already-exiting member does not outweigh a proven whole-tree exit.
+public sealed record ProcessTreeTermination(bool Complete, string? Diagnostic);
+
 // A session's process, held so that its id cannot pass to another process while it is.
 public interface IHeldProcess : IDisposable
 {
@@ -34,6 +38,7 @@ public interface IHeldProcess : IDisposable
 
     // Null once termination is asked for; otherwise a host-log diagnostic, not client text.
     string? Terminate();
+    ProcessTreeTermination TerminateTree(Func<bool> authorized) => new(false, "process-tree termination is unavailable");
 }
 
 // Opens the process with this id only if it is still the one that started at startedAt, runs
@@ -76,7 +81,8 @@ public sealed class StopOptions
 //     session.stop. An otherwise idle session ends on one press.
 //   * Graceful first: /exit typed into the agent's console, as a reply would be, so the CLI
 //     writes its transcript and releases its lock, and the session stays resumable. If it is
-//     still running after Grace, the process alone is terminated, never its tree.
+//     still running after Grace, the process alone is terminated. Fleet recovery, authorized
+//     by a person-issued grant and launch provenance, ends an errored or hung process's tree.
 //   * Never the wrong process: the process discovery bound the session to, by id and start
 //     time, must be the one running under that id now, both when arming and when
 //     confirming, and is held open by handle from then until it has gone, so its id cannot
@@ -138,11 +144,12 @@ public sealed class StopService : ISessionStopper
 
     public Task<StopResult> StopAuditedAsync(StopRequest request, Func<int, DateTimeOffset, bool>? beforeDispatch,
         CancellationToken cancellationToken = default, string? principal = null, Action? onConflict = null,
-        Action? onReplay = null, bool personConfirmation = true)
+        Action? onReplay = null, bool personConfirmation = true, bool fleetRecovery = false)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
         if (!personConfirmation && request.Confirm is not null) { return Task.FromResult(Refused("person-required")); }
-        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation), result =>
+        if (fleetRecovery && (personConfirmation || beforeDispatch is null)) { return Task.FromResult(Refused("person-required")); }
+        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery), result =>
             log($"end {key.ToString()[..8]} for {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Forced == true ? " (terminated)" : "")}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
             owner: (principal, request.Id), foreign: () =>
             {
@@ -151,7 +158,7 @@ public sealed class StopService : ISessionStopper
             }, repeated: onReplay is null ? null : result => { onReplay(); return result; });
     }
 
-    async Task<StopResult> EndAsync(StopRequest request, Guid key, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation)
+    async Task<StopResult> EndAsync(StopRequest request, Guid key, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery)
     {
         Session session;
         int processId;
@@ -187,7 +194,8 @@ public sealed class StopService : ISessionStopper
             // Another press is ending it already.
             if (session.Status == SessionStatus.Ending) { return Busy(); }
 
-            if (ConfirmationHint(session, unaged: !personConfirmation) is { } doing)
+            if (fleetRecovery && !Recoverable(session)) { return new(StopOutcome.Confirm, "person-required"); }
+            if (ConfirmationHint(session, unaged: !personConfirmation, recovery: fleetRecovery) is { } doing)
             {
                 if (!personConfirmation) { return new(StopOutcome.Confirm, "person-required"); }
                 if (!Confirms(session.Id, request.Confirm, processId, startedAt, out var why))
@@ -209,7 +217,7 @@ public sealed class StopService : ISessionStopper
         StopResult result;
         try
         {
-            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation); }
+            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery); }
             catch (Exception e)
             {
                 log($"end of {Short(session.Id)} (pid {processId}) failed part way: {e.Message}");
@@ -246,15 +254,16 @@ public sealed class StopService : ISessionStopper
     // that was idle when it arrived is checked again once the typing turn is taken, which can
     // be a while if another session is being typed into: a session that has started working
     // or asking meanwhile needs a second press like any other.
-    async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation)
+    async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery)
     {
         StopResult? CheckAgent()
         {
             if (beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
             if (probe.Active() is { } changed) { return Refused(changed); }
-            if (source.Held is not null || source.GetForStop(session.Id) is not { Status: SessionStatus.Idle } current)
+            if (source.Held is not null || source.GetForStop(session.Id) is not { } current
+                || (fleetRecovery ? !Recoverable(current) : current.Status != SessionStatus.Idle))
             { return new(StopOutcome.Confirm, "person-required"); }
-            if (ConfirmationHint(current, unaged: true) is not null) { return new(StopOutcome.Confirm, "person-required"); }
+            if (ConfirmationHint(current, unaged: true, recovery: fleetRecovery) is not null) { return new(StopOutcome.Confirm, "person-required"); }
             if (source.ProcessOf(session.Id) is not { StartedAt: { } bound } instance || instance.Id != pid || !Same(bound, startedAt)
                 || processes.GetAgentProcesses(current.Agent).FirstOrDefault(p => p.Id == pid) is not { StartedAt: { } live } || !Same(live, startedAt))
             { return Stale("the session's process has changed"); }
@@ -291,7 +300,7 @@ public sealed class StopService : ISessionStopper
                 // asking anything, or whose launch here has not seen its window ready, is
                 // terminated without them.
                 var asking = MayBeAsking(now, out var notReady);
-                if (!confirmed && ConfirmationHint(now, asking, unaged: !personConfirmation) is { } doing)
+                if (!confirmed && ConfirmationHint(now, asking, unaged: !personConfirmation, recovery: fleetRecovery) is { } doing)
                 {
                     if (!personConfirmation) { return new(StopOutcome.Confirm, "person-required"); }
                     if (beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
@@ -331,7 +340,7 @@ public sealed class StopService : ISessionStopper
             finally { if (ownsTyping && pendingWorker is null) { gate.DoneTyping(); } }
 
             var remaining = options.Grace - options.Time.GetElapsedTime(began);
-            if (typed && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero))
+            if ((typed || fleetRecovery) && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero))
             {
                 log($"ended {Short(session.Id)}: exited cleanly (pid {pid})");
                 return Ended(false);
@@ -350,9 +359,13 @@ public sealed class StopService : ISessionStopper
                 log($"end of {Short(session.Id)} (pid {pid}) not terminated: an injector worker is not proven gone");
                 return Failed("a typing attempt may still be running, so the host kept the session's process held and did not end it; check at the machine");
             }
-            var refused = held.Terminate();
+            StopResult? treeRefusal = null;
+            bool Authorized() { treeRefusal = CheckAgent(); return treeRefusal is null; }
+            var tree = fleetRecovery ? held.TerminateTree(Authorized) : null;
+            var refused = fleetRecovery ? tree!.Diagnostic : held.Terminate();
+            if (treeRefusal is not null) { return treeRefusal; }
             if (refused is not null) { log($"end of {Short(session.Id)} (pid {pid}) could not terminate: {refused}"); }
-            if (await held.WaitForExitAsync(options.TerminateWait))
+            if (await held.WaitForExitAsync(options.TerminateWait) && (!fleetRecovery || tree!.Complete))
             {
                 log($"ended {Short(session.Id)}: {(typed ? $"did not exit within {options.Grace.TotalSeconds:0} s; " : "")}terminated pid {pid}");
                 return Ended(true);
@@ -407,8 +420,11 @@ public sealed class StopService : ISessionStopper
         return session.Question is not null || notReady is not null || CopilotAsking(session);
     }
 
-    string? ConfirmationHint(Session session, bool? asking = null, bool unaged = false) =>
-        Doing(session, unaged) ?? ((asking ?? MayBeAsking(session, out _)) ? "this session may be asking a question" : null);
+    internal static bool Recoverable(Session session) => session.Status is SessionStatus.Idle or SessionStatus.Working
+        && session.Attention?.Kind is AttentionKind.Error or AttentionKind.NotResponding;
+
+    string? ConfirmationHint(Session session, bool? asking = null, bool unaged = false, bool recovery = false) =>
+        Doing(session, unaged, recovery && Recoverable(session)) ?? ((asking ?? MayBeAsking(session, out _)) ? "this session may be asking a question" : null);
 
     async Task SetEndingAsync(string id, bool ending)
     {
@@ -419,9 +435,9 @@ public sealed class StopService : ISessionStopper
     // What a second press would interrupt, as agent-ha-bridge's Get-DaemonStopConfirmHint
     // says it; null for an idle session, which ends on one press.
     // unaged: an agent's End asks what the host still holds, not what the shown background dropped after Limits.BackgroundShellStale (#1396).
-    static string? Doing(Session s, bool unaged = false) => s.Status switch
+    static string? Doing(Session s, bool unaged = false, bool recovery = false) => s.Status switch
     {
-        SessionStatus.Working => "this session is still working",
+        SessionStatus.Working when !recovery => "this session is still working",
         SessionStatus.Waiting => "this session is waiting on you",
         _ when (unaged ? s.BackgroundUnaged ?? s.Activity.Background : s.Activity.Background) is { Agents: > 0 } => "this session is waiting for background agents it started",
         _ when (unaged ? s.BackgroundUnaged ?? s.Activity.Background : s.Activity.Background) is not null => "this session is waiting for background commands it started",

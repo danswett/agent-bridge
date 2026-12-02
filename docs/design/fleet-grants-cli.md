@@ -42,6 +42,15 @@ They do not replace the person `stop <session> [--confirm <token>]` verb, which 
 unchanged. They supersede the `launch --grant` and `stop --grant` forms in
 fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
+For an Error or Not responding session, recovery requires both a person-issued
+grant and the host's launch-record proof that an agent started this exact process.
+The host asks it to exit, waits at most 12 seconds, then ends its process tree and
+waits at most 5 seconds for every held member to exit. Unproven exit is audited
+`unconfirmed` (`still-running`, exit 7); capacity stays reserved. Grant, provenance,
+process identity, exclusions and question/trust protections are rechecked before
+termination. Healthy working sessions still require a person; this adds no confirm
+token and never recovers a person-started session.
+
 ## Request ids
 
 - `--request` is a UUID the **caller generates fresh for each new operation**.

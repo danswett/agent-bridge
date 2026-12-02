@@ -307,11 +307,12 @@ public sealed class FleetStopTests : IDisposable
         }
         control.ExitOnTyping = false;
         var request = Guid.NewGuid();
-        var first = await End(request: request);
+        var first = await End(agentError ? Provenance((_, _) => true) : null, request);
         Assert.Equal(("ended", null), (first.Outcome, first.Reason));
         Assert.Equal("ended", (await End(request: request)).Outcome);
         Assert.Equal(1, injector.Calls);
         Assert.Equal(1, control.Terminations);
+        Assert.Equal(agentError ? 1 : 0, control.Trees);
         Assert.Equal(new GrantUsage(1, 1, 0), counters.Read(grant.Id, 1).Usage);
         Assert.Single(GateAuditProjection.Load(Folder).Rows,
             row => row.Action == Ops.SessionStop && row.Gate?.Phase == "terminal" && row.Outcome == "ended");
@@ -893,7 +894,9 @@ public sealed class FleetStopTests : IDisposable
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     int pendingReads;
     FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false) => new(Folder, key, () => "123", Device, credentials,
-        new(source, new(Device, "fixture", "windows", "1"), stops: stops, launcher: new Worker(fleetWorker)), source, stops, unpushed: _ => { pendingReads++; return pending; });
+        new(source, new(Device, "fixture", "windows", "1"), stops: stops, launcher: new Worker(fleetWorker)), source, stops,
+        inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
+        unpushed: _ => { pendingReads++; return pending; });
     Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null) => handler.HandleAsync(caller,
         JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id), ProtocolJson.Options));
     [Fact]
@@ -910,6 +913,96 @@ public sealed class FleetStopTests : IDisposable
         Assert.Equal("scope", (await EndByRecord(Provenance((_, _) => false))).Reason);
         Assert.Equal("scope", (await EndByRecord(Provenance((_, _) => throw new InvalidOperationException("refused: launch provenance is unavailable")))).Reason);
         Assert.Equal(0, injector.Calls);
+    }
+    void Hung(AttentionKind kind = AttentionKind.NotResponding) => source.Sessions[0] = source.Sessions[0] with
+    { Status = SessionStatus.Working, Attention = new Attention { Kind = kind, Since = started, Agent = AgentKind.Copilot } };
+    [Theory]
+    [InlineData(AttentionKind.Error, true)]
+    [InlineData(AttentionKind.NotResponding, true)]
+    [InlineData(AttentionKind.NotResponding, false)]
+    public async Task Granted_recovery_asks_first_then_ends_only_the_agent_started_tree_when_needed(AttentionKind kind, bool ignoresExit)
+    {
+        Own(); Hung(kind);
+        control.ExitOnTyping = !ignoresExit;
+        var handler = Provenance((_, process) => process is { Id: 700 });
+        var request = Guid.NewGuid();
+        Assert.Equal("ended", (await End(handler, request)).Outcome);
+        Assert.Equal("ended", (await End(handler, request)).Outcome);
+        Assert.Equal((1, ignoresExit ? 1 : 0, ignoresExit ? 1 : 0), (injector.Calls, control.Terminations, control.Trees));
+        Assert.Equal(new GrantUsage(1, 1, 0), counters.Read(grant.Id, 1).Usage);
+        Assert.Contains(GateAuditProjection.Load(Folder).Rows, row => row.Gate?.Phase == "terminal" && row.Outcome == "ended");
+    }
+    [Theory]
+    [InlineData("no-grant", "grant-missing")]
+    [InlineData("person", "scope")]
+    [InlineData("unreadable", "scope")]
+    [InlineData("healthy", "person-required")]
+    [InlineData("question", "person-required")]
+    [InlineData("trust", "person-required")]
+    public async Task Recovery_never_unlocks_missing_authority_healthy_work_or_questions(string state, string reason)
+    {
+        Own(); Hung();
+        var handler = Provenance((_, _) => state == "unreadable" ? throw new InvalidOperationException("unavailable") : state != "person");
+        if (state == "healthy") { source.Sessions[0] = source.Sessions[0] with { Attention = null }; }
+        if (state == "question") { Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"), Copilot.ToolStart("q9", "ask_user", new { message = "Which?" }, 5)); }
+        if (state == "trust") { stops.LaunchHeld = _ => "folder trust"; }
+        var receipt = state == "no-grant" ? await EndByRecord(handler) : await End(handler);
+        Assert.Equal(("refused", reason, 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
+    }
+    [Theory]
+    [InlineData("recovered")]
+    [InlineData("provenance")]
+    [InlineData("revoked")]
+    [InlineData("pid")]
+    [InlineData("trust")]
+    [InlineData("background")]
+    [InlineData("tree-check")]
+    public async Task Recovery_rechecks_safety_after_the_graceful_wait_and_after_opening_the_tree(string change)
+    {
+        Own(); Hung();
+        var proven = true;
+        control.ExitOnTyping = false;
+        var handler = Provenance((_, _) => proven);
+        void Change()
+        {
+            if (change == "recovered") { source.Sessions[0] = source.Sessions[0] with { Attention = null }; }
+            if (change == "provenance") { proven = false; }
+            if (change is "revoked" or "tree-check") { Assert.True(store.Revoke(grant.Id, 1).Usable); }
+            if (change == "pid") { source.Binding = _ => new(700, started.AddSeconds(1)); }
+            if (change == "trust") { stops.LaunchHeld = _ => "folder trust"; }
+            if (change == "background") { source.Sessions[0] = source.Sessions[0] with { BackgroundUnaged = new Background { Shells = 1 } }; }
+        }
+        if (change == "tree-check") { control.BeforeTree = Change; } else { control.BeforeWait = Change; }
+        Assert.Equal("refused", (await End(handler)).Outcome);
+        Assert.Equal((1, 0), (injector.Calls, control.Terminations));
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Unproven_tree_exit_or_tree_failure_is_audited_unconfirmed_and_keeps_capacity(bool failure)
+    {
+        Own(); Hung();
+        control.ExitOnTyping = false;
+        control.TreeExited = false;
+        control.TerminationFailure = failure ? "fixture tree failure" : null;
+        var handler = Provenance((_, _) => true);
+        var receipt = await End(handler);
+        Assert.Equal(("unconfirmed", "still-running", 1), (receipt.Outcome, receipt.Reason, control.Trees));
+        Assert.Equal(new GrantUsage(1, 1, 1), counters.Read(grant.Id, 1).Usage);
+        Assert.Contains(GateAuditProjection.Load(Folder).Rows, row => row.Gate?.Phase == "terminal" && row.Outcome == "unconfirmed");
+    }
+    [Theory]
+    [InlineData(true, "ended")]
+    [InlineData(false, "unconfirmed")]
+    public async Task Proven_tree_exit_overrides_a_termination_diagnostic_only_when_the_whole_tree_was_bound(bool complete, string outcome)
+    {
+        Own(); Hung();
+        control.ExitOnTyping = false;
+        control.TreeComplete = complete;
+        control.BeforeTree = () => control.Exited = true;
+        control.TerminationFailure = "a member exited before its terminate call";
+        Assert.Equal(outcome, (await End(Provenance((_, _) => true))).Outcome);
+        Assert.Equal(new GrantUsage(1, 1, complete ? 0 : 1), counters.Read(grant.Id, 1).Usage);
     }
     // #4745: A forgeable (same-user-writable) field can only BLOCK, never UNLOCK.
     [Theory]
@@ -1000,8 +1093,9 @@ public sealed class FleetStopTests : IDisposable
     sealed class Control : IProcessControl
     {
         public bool Exited, GoneOnSecond, ExitOnTyping = true, ExitOnTermination = true;
-        public int Terminations, Opens;
-        public Action? Before, BeforeWait;
+        public int Terminations, Trees, Opens;
+        public bool TreeExited = true, TreeComplete = true;
+        public Action? Before, BeforeWait, BeforeTree;
         public string? TerminationFailure;
         public HeldOpen Open(int pid, DateTimeOffset at)
         {
@@ -1013,7 +1107,14 @@ public sealed class FleetStopTests : IDisposable
         {
             public int Id => pid;
             public Task<bool> WaitForExitAsync(TimeSpan timeout)
-            { owner.BeforeWait?.Invoke(); return Task.FromResult(owner.Exited); }
+            { owner.BeforeWait?.Invoke(); return Task.FromResult(owner.Exited && (owner.Trees == 0 || owner.TreeExited)); }
+            public ProcessTreeTermination TerminateTree(Func<bool> authorized)
+            {
+                owner.BeforeTree?.Invoke();
+                if (!authorized()) { return new(false, "fixture authorization refused"); }
+                owner.Trees++;
+                return new(owner.TreeComplete, Terminate());
+            }
             public string? Terminate()
             {
                 owner.Terminations++;

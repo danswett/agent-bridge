@@ -57,6 +57,7 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
         WorkspaceConfig? workspace = null;
         string principal = caller.Principal;
         AgentAuditEntry? intent = null;
+        var recovery = false;
         FleetStopReceipt Receipt(string outcome, string? reason) =>
             new(input?.Request ?? Guid.Empty, input?.Grant ?? Guid.Empty, grant?.Generation ?? 0, outcome, reason, target?.Session);
         AgentAuditEntry Entry(string phase, string outcome, string reason) =>
@@ -189,6 +190,11 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
                 if (Machine() is { } machine) { return machine; }
                 var (denied, agent, approved) = Placed(target.Session);
                 if (denied is not null) { return denied; }
+                if (recovery)
+                {
+                    try { if (!sessions.IsFleetWorker(target.Session)) { return "scope"; } }
+                    catch (InvalidOperationException) { return "scope"; }
+                }
                 // Stop checks machine/workspace/agent; launch-only selections are inert.
                 var scope = new GrantScope([device], [approved!.Label], [agent!],
                     ["default"], ["default"], ["medium"], ["default"], ["ask"]);
@@ -203,6 +209,8 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
             var prepared = byRecord ? new GrantStoreResult(GrantStoreProblem.None) : store.Transaction(state => { denial = Check(state); return (null, new(GrantStoreProblem.None)); }, allowNew: false);
             if (byRecord) { denial = ByRecord(); }
             if (!prepared.Usable || denial is not null) { return Refused(denial ?? FleetGrantLaunch.StoreReason(prepared.Problem)); }
+            recovery = source.GetForStop(target!.Session) is { } observed && StopService.Recoverable(observed);
+            if (recovery && byRecord) { return Refused("grant-missing"); }
             bool Dispatch(int pid, DateTimeOffset at)
             {
                 (GrantStore.State? Next, GrantStoreResult Result) Bind(GrantStore.State? state)
@@ -222,7 +230,7 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
             }
             var replayed = false;
             var result = await stops.StopAuditedAsync(new() { Id = target!.Session, Request = input.Request.ToString() },
-                Dispatch, principal: principal, onReplay: () => replayed = true, personConfirmation: false);
+                Dispatch, principal: principal, onReplay: () => replayed = true, personConfirmation: false, fleetRecovery: recovery);
             var reason = denial ?? (result.Outcome == StopOutcome.Confirm ? "person-required"
                 : result.Outcome == StopOutcome.Ended ? "none" : result.Reason == "still-running" ? "still-running" : "policy");
             var outcome = result.Outcome == StopOutcome.Ended ? "ended" : result.Outcome == StopOutcome.Failed ? "unconfirmed" : "refused";
