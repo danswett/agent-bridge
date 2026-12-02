@@ -414,6 +414,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    still looks quoted or holds a control character counts as touched: one-per-line output quotes
    such a path, and `tools/AgentBridge.Quality/a"b.cs` once left the whole ring off.
    `.github/CODEOWNERS` asks the owner to review changes to every path on that list.
+   The linked `src/AgentBridge.Transport/ProfileFolders.cs` is also covered by the fixed list, global triggers and CODEOWNERS.
 
    **What this doesn't close.** On `pull_request` GitHub runs the pull request's own ci.yml, so a
    change to `.github/**` can edit this list, the whole-ring step or quality-gate's checks along

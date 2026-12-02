@@ -90,7 +90,7 @@ It stays on HOLD until trusted own-lane enforcement exists.
    launch) refuses every resume (`policy`), since the caller's role cannot be read either.
 2. **Refused:** an unknown id; a session only a person launched; any session another person's host record names (nothing
    crosses people: this host's record is one person's); a derived (16-hex) id; a session already running (`running`; no
-   force, no kill-and-restart, stop it first); the caller's own session; a kill switch, read-only host, excluded caller, session, fleet name or workspace (the lists fleet.end honours), or a workspace not approved.
+   force, no kill-and-restart, stop it first); the caller's own session; a kill switch, read-only host, excluded caller or session (selected by its id) or excluded workspace (the lists fleet.end honours), or a workspace not approved.
 3. **The caller widens nothing; a resume can still be wider than the original (see Known limits).** The resume uses the settings the host recorded when the session was launched
    (agent, profile, model, effort, context, and permissions as launched), plus the machine's current `extraArgs` (Known
    limits), never anything the caller supplies. A setting the machine no longer offers falls back to its default, and settings that cannot be read refuse the

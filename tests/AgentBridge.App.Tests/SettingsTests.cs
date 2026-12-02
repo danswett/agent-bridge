@@ -2790,7 +2790,7 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.Equal(1, asked);
         // No banner shows it here, so this line does, once, as a status (Creative, 6677102646).
         Assert.Null(settings.Error);
-        Assert.Equal("The update didn't install because another bridge profile is running from this installation.", settings.UpdateStatus);
+        Assert.Equal(AppUpdateViewModel.DidNotInstall(why, again: true), settings.UpdateStatus);
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
     }
@@ -2890,7 +2890,8 @@ public sealed class SettingsTests : IAsyncLifetime
 
         Assert.False(settings.UpdateAvailable);
         // Why the restart didn't install, never dropped (6677216492), then what Settings learned since.
-        Assert.Equal($"The update didn't install because a newer update was downloaded meanwhile; {Product.Name} offers it again once it is downloaded. Version 0.2.0 is no longer the newest; check for updates again.", settings.UpdateStatus);
+        Assert.Equal(AppUpdateViewModel.DidNotInstall("the update downloaded has changed since (0.2.0 is no longer the newest for this machine): the newest is being downloaded now, so try again in a moment", again: false)
+            + " Version 0.2.0 is no longer the newest; check for updates again.", settings.UpdateStatus);
         // And an event after Settings went idle changes nothing.
         settings.UpdatesChanged();
         Assert.False(settings.UpdateAvailable);
@@ -3144,7 +3145,7 @@ public sealed class SettingsTests : IAsyncLifetime
         await settings.CheckForUpdatesAsync();
         await settings.InstallUpdateAsync();
 
-        Assert.Equal("The update didn't install because nothing has been downloaded yet.", settings.Error);
+        Assert.Equal(AppUpdateViewModel.DidNotInstall(updater.ApplyFails.Message, again: true), settings.Error);
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Single(tasks.Ran);
         // Still downloaded, so still offered, for the person to try again (as the banner does).
@@ -3405,7 +3406,7 @@ public sealed class SettingsTests : IAsyncLifetime
 
         await page.InstallUpdateAsync(_ => Task.FromResult(true));
 
-        const string refused = "The update didn't install because another bridge profile is running from this installation.";
+        const string refused = "The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation";
         Assert.Equal((true, true, "Try again", refused), (banner.Shown, banner.Failed, banner.ActionLabel, banner.Message));
         // The banner above Settings says it; Settings doesn't repeat it (Creative, 6677102646),
         // and its Restart to update stays.
