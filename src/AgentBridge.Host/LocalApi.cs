@@ -67,7 +67,7 @@ public static class LocalApi
         if (op == SessionQueueRead.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
-            if (channel is not LocalChannel || caller.Kind != CallerKind.App || credentials?.Of(channel) is not null)
+            if (channel is not LocalChannel || caller.Kind != CallerKind.App || credentials?.IsCredentialed(channel) == true)
             { throw Refuse(op, caller, "only the local app may read queued message bodies", log); }
             return await SessionQueueRead.HandleAsync(queueJournal, data, CancellationToken.None);
         }

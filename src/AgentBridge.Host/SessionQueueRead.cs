@@ -31,7 +31,7 @@ internal static class SessionQueueRead
             || data.EnumerateObject().Any(p => p.Name is not ("id" or "cursor"))
             || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)
             || !data.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String
-            || !Guid.TryParseExact(id.GetString(), "D", out var session))
+            || id.GetString() is not { } target || !Guid.TryParseExact(target, "D", out _))
         { throw new InvalidOperationException("refused: session.queue needs a session UUID and optional cursor"); }
         string? cursor = null;
         if (data.TryGetProperty("cursor", out var next))
@@ -41,11 +41,11 @@ internal static class SessionQueueRead
             cursor = value;
         }
         if (journal is null) { throw new InvalidOperationException("refused: durable queue journal is unavailable"); }
-        var target = session.ToString("D");
         var page = await journal.ReadAsync(target, cursor, ct);
         if (page.Session != target || page.TotalCount < page.Messages.Count
             || page.Messages.Count > 50 || page.NextCursor is { Length: 0 or > 256 }
-            || page.Messages.Count == 0 && page.NextCursor is not null)
+            || page.Messages.Count == 0 && page.NextCursor is not null
+            || cursor is null && page.TotalCount > page.Messages.Count && page.NextCursor is null)
         { throw new InvalidOperationException("refused: invalid durable queue page"); }
         // Keep framing headroom; refuse rather than truncate a message or silently lose the next page.
         if (ProtocolJson.ByteCount(page) > ProtocolJson.MaxMessageBytes)

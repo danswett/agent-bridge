@@ -94,11 +94,13 @@ the connection closes:
 ## Queued-message read contract (partial #4891)
 
 `session.queue` is a pipe-only read for the freshly classified local app, with no
-agent/script credential. Other callers and non-local channels are refused before
+agent/script credential at any point on that connection, even after expiry or
+revocation. Other callers and non-local channels are refused before
 the journal is read. It does not extend `fleet.list` or expose message bodies to
 agents. Data is exactly `{ "id": "<session UUID>", "cursor": "<optional opaque cursor>" }`.
 Unknown/duplicate keys, malformed UUIDs and empty/non-string cursors are refused.
-Cursors are at most 256 characters.
+Cursors are at most 256 characters. Session IDs retain their exact validated
+spelling, including case, for ordinal journal lookups and page binding.
 
 The result has `session`, `totalCount`, `messages`, and optional `nextCursor`.
 Each message has `id`, `sender` (`kind`: `person` or `session`, optional `name`
@@ -106,7 +108,8 @@ and `node`), `queuedAt` (UTC), `priority` (`normal`, `fyi`, `urgent`), `text`,
 `preview` (first line), and `sizeBytes` (UTF-8 text bytes). Clients calculate age
 from `queuedAt`; render text as text, never markup. There are at most 50 messages
 per page and at most 48 KiB of serialized result; oversize pages are refused,
-never silently truncated. Follow `nextCursor` for the rest.
+never silently truncated. Follow `nextCursor` for the rest. An initial page whose
+total exceeds its message count must supply a continuation cursor or be refused.
 
 This slice supplies `IQueuedMessageJournal` and the native handler, not a durable
 storage implementation. The #4880/#4882 adapter must be injected into

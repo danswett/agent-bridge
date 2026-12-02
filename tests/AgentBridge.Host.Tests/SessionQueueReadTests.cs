@@ -3,6 +3,7 @@ using AgentBridge.Host;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -60,6 +61,43 @@ public sealed class SessionQueueReadTests
         Assert.Null(journal.Last);
     }
 
+    [Theory]
+    [InlineData(false, "live")]
+    [InlineData(false, "expired")]
+    [InlineData(false, "revoked")]
+    [InlineData(true, "live")]
+    [InlineData(true, "expired")]
+    [InlineData(true, "revoked")]
+    public async Task Credentialed_app_channels_never_read_the_journal(bool script, string state)
+    {
+        var journal = new Journal();
+        var clock = new FakeTimeProvider(QueuedAt);
+        await ThroughPipe(async channel =>
+        {
+            var error = await Assert.ThrowsAsync<HostErrorException>(() => channel.CallAsync("session.queue", new { id = Session }));
+            Assert.Contains("refused", error.Message);
+        }, journal, credentialSetup: (credentials, channel) =>
+        {
+            AgentCredential credential;
+            if (script) { credential = credentials.MintScript("queue", TimeSpan.FromHours(1)).Credential; }
+            else
+            {
+                var token = credentials.Mint(Session, "launch", 100, QueuedAt, AgentProtocol.ScopeRead, lifetime: TimeSpan.FromHours(1));
+                credential = Assert.IsType<AgentCredential>(credentials.Check(token,
+                    new ProcessAncestry([new PeerProcess(100, QueuedAt, "agent.exe")], true)).Accepted);
+            }
+            credentials.Accept(channel, credential);
+            Assert.NotNull(credentials.Of(channel));
+            if (state == "expired") { clock.Advance(TimeSpan.FromHours(2)); }
+            if (state == "revoked")
+            {
+                Assert.True(script ? credentials.RevokeScript("queue") : credentials.Revoke(Session, "fixture revocation"));
+            }
+            Assert.Equal(state == "live", credentials.Of(channel) is not null);
+        }, time: clock);
+        Assert.Null(journal.Last);
+    }
+
     [Fact]
     public async Task An_unwired_journal_is_unavailable_not_an_empty_queue()
     {
@@ -88,6 +126,43 @@ public sealed class SessionQueueReadTests
             Assert.Equal(0, result.TotalCount);
             Assert.Null(result.NextCursor);
         }, new Journal { Page = new(Session, 0, []) });
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task An_initial_page_cannot_hide_pending_messages_without_a_cursor(int returned)
+    {
+        var journal = new Journal();
+        await ThroughPipe(async channel =>
+        {
+            var error = await Assert.ThrowsAsync<HostErrorException>(() => channel.CallAsync("session.queue", new { id = Session }));
+            Assert.Contains("invalid durable queue page", error.Message);
+        }, new Journal { Page = new(Session, returned + 1, journal.Page.Messages.Take(returned).ToArray()) });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Session_keys_preserve_case_and_reject_a_different_case_page(bool wrongCase)
+    {
+        const string upper = "ABCDEFAB-1234-4567-89AB-ABCDEFABCDEF";
+        var journal = new Journal { Page = new(upper, 0, []) };
+        if (wrongCase) { journal = new Journal { Page = journal.Page with { Session = upper.ToLowerInvariant() } }; }
+        await ThroughPipe(async channel =>
+        {
+            if (wrongCase)
+            {
+                var error = await Assert.ThrowsAsync<HostErrorException>(() => channel.CallAsync("session.queue", new { id = upper }));
+                Assert.Contains("invalid durable queue page", error.Message);
+            }
+            else
+            {
+                var result = await channel.CallAsync<SessionQueuePage>("session.queue", new { id = upper });
+                Assert.Equal(upper, result.Session);
+            }
+        }, journal);
+        Assert.Equal(upper, journal.Last?.Session);
     }
 
     [Theory]
@@ -121,14 +196,20 @@ public sealed class SessionQueueReadTests
             journal);
     }
 
-    static async Task ThroughPipe(Func<LocalChannel, Task> action, IQueuedMessageJournal? journal, CallerKind kind = CallerKind.App)
+    static async Task ThroughPipe(Func<LocalChannel, Task> action, IQueuedMessageJournal? journal, CallerKind kind = CallerKind.App,
+        Action<AgentCredentials, IProtocolChannel>? credentialSetup = null, TimeProvider? time = null)
     {
         var folder = Path.Combine(Path.GetTempPath(), "abq-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(folder);
         try
         {
-            await using var server = LocalServer.Start(LocalEndpoint.For(folder),
-                LocalApi.Handler(null!, null!, new Callers(kind), queueJournal: journal));
+            var credentials = credentialSetup is null ? null : new AgentCredentials(folder, "fixture", time);
+            var handler = LocalApi.Handler(null!, null!, new Callers(kind), credentials: credentials, queueJournal: journal);
+            await using var server = LocalServer.Start(LocalEndpoint.For(folder), (channel, op, data) =>
+            {
+                credentialSetup?.Invoke(credentials!, channel);
+                return handler(channel, op, data);
+            });
             await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
             await action(channel);
         }
