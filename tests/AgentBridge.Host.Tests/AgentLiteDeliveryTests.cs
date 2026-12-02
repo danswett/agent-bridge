@@ -19,6 +19,7 @@ public sealed class AgentLiteDeliveryTests
     sealed class Fixture : ISessionSource, ISessionReplier, IConsoleInjector
     {
         public SessionStatus Status = SessionStatus.Idle;
+        public Background? Background;
         public bool Exists = true, FlipAfterFirstGet, AllowAllTargets, BusyQueue, BusyQueueThrows, Asking;
         public bool FenceCurrent = true, ProcessKnown = true;
         public bool ForbidDiscovery;
@@ -96,7 +97,7 @@ public sealed class AgentLiteDeliveryTests
             OnSnapshot?.Invoke();
             return listed;
         }
-        Session Live(string id, int pid) => new() { Id = id, Agent = Agent, Status = Status, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, ProcessId = pid, Activity = new Activity(), Question = Asking ? new Question { Id = "q", Kind = QuestionKind.Approval, Message = "Run it?", AskedAt = DateTimeOffset.UnixEpoch } : null };
+        Session Live(string id, int pid) => new() { Id = id, Agent = Agent, Status = Status, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, ProcessId = pid, Activity = new Activity { Background = Background }, Question = Asking ? new Question { Id = "q", Kind = QuestionKind.Approval, Message = "Run it?", AskedAt = DateTimeOffset.UnixEpoch } : null };
         public SessionSubscription Subscribe() => throw new NotSupportedException();
         public Task RefreshAsync(CancellationToken ct = default) => Task.CompletedTask; public Task StartAsync(CancellationToken ct = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask; public bool Available => true;
@@ -134,9 +135,9 @@ public sealed class AgentLiteDeliveryTests
     }
 
     static Task<LiteDelivery> Send(Fixture f, string text = "hi") => f.Build().DeliverAsync(Envelope(text), text, default);
-    static LaneComposition Composition(Fixture f, bool flag = true, Func<DeliveryJournal>? open = null, Func<bool>? flagNow = null) => new(
+    static LaneComposition Composition(Fixture f, bool flag = true, Func<DeliveryJournal>? open = null, Func<bool>? flagNow = null, bool realScreens = false) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flagNow?.Invoke() ?? flag }, () => true,
-        new DeliveryGate(), f, new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
+        new DeliveryGate(), f, realScreens ? LaneScreens.Create(f, f, f.Clock) : new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
         "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)), open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add))) { ReceivingAccount = () => f.Account };
 
     [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true)]
@@ -208,6 +209,44 @@ public sealed class AgentLiteDeliveryTests
         Assert.False(f.LastReply!.StillCurrent!()); Assert.Empty(f.Typed);
         Assert.True(lane.JournalUncertain); Assert.True(lane.Uncertain);
         Assert.True(lane.HasPending(Target));
+    }
+
+    static string[] BackgroundScreen(string footer) => [new('\u2500', 96), "\u276F ", new('\u2500', 96), footer];
+
+    [Theory]
+    [InlineData(1, 0, "Waiting for background agents")]
+    [InlineData(0, 1, "Waiting for background commands")]
+    public async Task A_pending_background_wait_hands_off_once_but_generating_with_the_same_background_work_does_not(int agents, int shells, string label)
+    {
+        var f = new Fixture { Status = SessionStatus.Working, Background = Background.Of(agents, shells),
+            Rows = BackgroundScreen("Working ctrl+c interrupt") };
+        f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f, realScreens: true);
+        var deliver = f.Build(composition: lane);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        var scheduler = lane.Resolve().Scheduler!;
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
+        Assert.Empty(f.Typed);
+        f.Rows = BackgroundScreen(label + " ctrl+c stop agents");
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
+        Assert.True((await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Typed);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
+        Assert.Single(f.Typed);
+    }
+
+    [Fact]
+    public async Task A_background_wait_with_the_lane_off_uses_the_same_narrow_readiness_test()
+    {
+        var f = new Fixture { Status = SessionStatus.Working, Background = Background.Of(1, 0),
+            Rows = BackgroundScreen("Waiting for background agents ctrl+c stop agents") };
+        f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f, flag: false);
+        Assert.True((await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Typed);
+        f.Rows = BackgroundScreen("Working ctrl+c interrupt");
+        Assert.Equal(LiteCodes.Busy, (await f.Build(composition: lane).DeliverAsync(Envelope("next"), "next", default)).Code);
+        Assert.True(Assert.Single(f.Typed).AllowBackgroundWait);
     }
 
     static LaneComposition DurableComposition(Fixture f, string folder, Func<DeliveryJournal>? open = null, Func<bool>? enabled = null) => new(
