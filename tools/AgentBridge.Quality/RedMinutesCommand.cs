@@ -14,6 +14,9 @@ static class RedMinutesCommand
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     sealed record Spell(DateTimeOffset From, DateTimeOffset To, string? Sha, string? Url);
 
+    [QualityCommand("red-minutes", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args.ToArray(), output);
+
     internal static int Run(string[] args, TextWriter output)
     {
         try
