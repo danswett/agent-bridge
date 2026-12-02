@@ -62,6 +62,27 @@ public sealed class WakeWatchTests
         public void Later() => Clock = Clock.AddMinutes(5);
     }
 
+    [Theory]
+    [InlineData("--comment-seconds", "2147483648")]
+    [InlineData("--ci-seconds", "2147483648")]
+    [InlineData("--max-minutes", "2147483648")]
+    [InlineData("--prs", "2147483648")]
+    [InlineData("--ignore-ids", "9223372036854775808")]
+    public void Oversized_numeric_arguments_exit_two_without_starting_or_writing_state(string option, string value)
+    {
+        var f = new Fixture();
+        string[] args = ["--team", "watch-test", option, value];
+        using var output = new StringWriter();
+        Assert.Throws<ArgumentException>(() => WakeWatchCommand.Run(args, output, f));
+        Assert.Equal("", output.ToString());
+        Assert.Empty(f.Calls);
+        Assert.Empty(f.Sleeps);
+        Assert.Equal(0, f.ReadCalls);
+        Assert.Equal(0, f.SaveCalls);
+        Assert.Empty(f.Files);
+        Assert.Equal(2, Program.Main(["wake-watch", .. args]));
+    }
+
     [Fact]
     public void Wakes_for_a_comment_arriving_between_runs_without_since_or_ignore_ids()
     {

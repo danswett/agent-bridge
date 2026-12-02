@@ -45,6 +45,10 @@ static class WakeWatchCommand
     sealed record State(int version, string repo, string team, string since, Dictionary<string, string> handled);
     sealed record Pr(string Sha, string Status);
     sealed record Ci(bool Pending, string[] Failed);
+    static int ParseInt(string value) => int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
+        ? number : throw new ArgumentException($"Invalid 32-bit integer '{value}'.");
+    static long ParseLong(string value) => long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
+        ? number : throw new ArgumentException($"Invalid 64-bit integer '{value}'.");
     static DateTimeOffset Time(string value) => DateTimeOffset.Parse(value, CultureInfo.InvariantCulture).ToUniversalTime();
     static string Stamp(string value) => Stamp(Time(value));
     static string Stamp(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
@@ -74,9 +78,9 @@ static class WakeWatchCommand
         }
         if (!options.TryGetValue("team", out var team) || string.IsNullOrWhiteSpace(team))
             throw new ArgumentException("wake-watch needs --team.");
-        int Count(string key, int fallback) => options.TryGetValue(key, out var value) ? int.Parse(value, CultureInfo.InvariantCulture) : fallback;
-        var prs = (options.GetValueOrDefault("prs") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(v => int.Parse(v, CultureInfo.InvariantCulture)).ToArray();
-        var ignore = (options.GetValueOrDefault("ignore-ids") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(v => long.Parse(v, CultureInfo.InvariantCulture)).ToHashSet();
+        int Count(string key, int fallback) => options.TryGetValue(key, out var value) ? ParseInt(value) : fallback;
+        var prs = (options.GetValueOrDefault("prs") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(ParseInt).ToArray();
+        var ignore = (options.GetValueOrDefault("ignore-ids") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(ParseLong).ToHashSet();
         return new Watch(environment ?? new(), output, team.ToLowerInvariant(), prs, ignore,
             options, Count("comment-seconds", 60), Count("ci-seconds", 180), Count("max-minutes", 120), async).Run();
     }
