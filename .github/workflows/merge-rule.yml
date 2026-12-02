@@ -69,9 +69,8 @@ permissions: {}
 # Skipped events must never displace either;
 # the event-table test keeps this eligibility condition identical to evaluate's if below.
 # PR actions share a slot: --pr reads current labels, draft, base and head, not event snapshots.
-# Only the newest run per pull request or head survives (#4104: up to 30 runs queued on one head): a
-# newer run of the same key cancels an older one, waiting or judging, and judges that key itself.
-# The evaluator posts only verdicts, so a cancelled run leaves the last verdict until the newer one posts.
+# Keep one admitted run plus the newest waiting run per key. A scoped writer may promote itself
+# to recovery, so admission must not cancel it; replaced pending events are the dirty wakeup.
 # A sweep (cron, dispatch, main's CI finishing) never cancels: one runs and the newest waits, as before;
 # the shared writer lock below never cancels either.
 concurrency:
@@ -80,7 +79,7 @@ concurrency:
       ((github.event_name != 'workflow_run' || github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository
       || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' && github.event.action == 'completed'))
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main')
-      && (github.event_name != 'status' || github.event.context != 'merge-rule' && (github.event.state != 'success' || github.event.context == 'independent-review'
+      && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
       || github.event.context == 'independent-review-2' || startsWith(github.event.context, 'copilot') || startsWith(github.event.context, 'codeql'))))
       && (github.event_name == 'schedule' && 'backstop'
       || github.event_name == 'workflow_dispatch' && 'dispatch'
@@ -90,10 +89,7 @@ concurrency:
       || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
       || github.event.workflow_run.head_branch != 'main' && github.event.workflow_run.head_sha
       || 'sweep') || github.run_id }}
-  cancel-in-progress: >-
-    ${{ vars.FLEET_MERGERULE != 'off' && (github.event_name == 'pull_request_target' || github.event_name == 'status' && github.event.sha != ''
-    || github.event_name == 'check_suite' && github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha != ''
-    || github.event_name == 'workflow_run' && github.event.workflow_run.head_branch != 'main' && github.event.workflow_run.head_sha != '') }}
+  cancel-in-progress: false
 
 jobs:
   backstop:
@@ -141,7 +137,7 @@ jobs:
       && (github.event_name != 'workflow_run' || github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository
       || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' && github.event.action == 'completed'))
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main')
-      && (github.event_name != 'status' || github.event.context != 'merge-rule' && (github.event.state != 'success' || github.event.context == 'independent-review'
+      && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
       || github.event.context == 'independent-review-2' || startsWith(github.event.context, 'copilot') || startsWith(github.event.context, 'codeql')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -227,7 +223,10 @@ jobs:
           # reads every open pull request on the head, so a shared head is still judged whole);
           # everything else sweeps. A kill-switched run always sweeps, as before.
           scope=(--all)
+          coalescing=()
           if [ "$FAST" = true ]; then
+            # Timer/manual sweeps remain unconditional lost-wakeup backstops.
+            if [ "$EVENT" != schedule ] && [ "$EVENT" != workflow_dispatch ]; then coalescing=(--coalesce); fi
             case "$EVENT" in
               pull_request_target) [ -n "$PR_NUMBER" ] && scope=(--pr "$PR_NUMBER") ;;
               status) [ -n "$STATUS_SHA" ] && scope=(--sha "$STATUS_SHA") ;;
@@ -237,4 +236,4 @@ jobs:
           fi
           echo "Judging: ${scope[*]}"
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule "${scope[@]}" \
-            --slug "$GITHUB_REPOSITORY" --post --target-url "$TARGET_URL" --summary "$GITHUB_STEP_SUMMARY"
+            "${coalescing[@]}" --slug "$GITHUB_REPOSITORY" --post --target-url "$TARGET_URL" --summary "$GITHUB_STEP_SUMMARY"

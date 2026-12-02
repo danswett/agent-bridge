@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -120,7 +121,7 @@ static class MergeRuleCommand
 {
     internal const string Usage = """
           merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]
-                     [--post] [--target-url URL] [--summary FILE] [--allow-non-main]
+                     [--post] [--coalesce] [--target-url URL] [--summary FILE] [--allow-non-main]
               Judges open pull requests into main against quality/merge-rule.yml: those on the
               numbered one's head, those whose head is SHA, or all of them. Main's CI comes
               first: while the newest product evidence isn't green, or a newer finished run without it
@@ -304,6 +305,17 @@ static class MergeRuleCommand
         Func<DateTimeOffset>? utcNow = null, Func<string, string?>? variable = null,
         Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead = null)
     {
+        int result;
+        bool dirty;
+        do { result = RunPass(args, output, github, checkout, utcNow, variable, startRead, out dirty); } while (dirty);
+        return result;
+    }
+
+    static int RunPass(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout,
+        Func<DateTimeOffset>? utcNow, Func<string, string?>? variable,
+        Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead, out bool dirty)
+    {
+        dirty = false;
         var clock = Stopwatch.StartNew();
         var options = ParseOptions(args);
         var modes = new[] { "pr", "sha", "all" }.Count(options.ContainsKey);
@@ -329,6 +341,9 @@ static class MergeRuleCommand
         }
         var slug = options.GetValueOrDefault("slug") ?? Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") ?? "danswett/agent-bridge";
         var post = options.ContainsKey("post");
+        var coalesce = options.ContainsKey("coalesce");
+        if (coalesce && (!post || origin.Dirty || origin.OtherRules || origin.BaseCommit is null || !SameSha(origin.Head, origin.BaseCommit)))
+            throw new ArgumentException("--coalesce requires --post with main's unmodified evaluator and rules.");
         var now = (utcNow ?? (() => DateTimeOffset.UtcNow))();
         var session = new Session(github, config, slug, config.Arm64Waiver?.Active() == true)
         {
@@ -345,16 +360,43 @@ static class MergeRuleCommand
         if (session.Main.State == "error")
             problems++;
 
+        string Generation(string log) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(log)));
+        var generation = Generation(mainLog);
+        var sweep = coalesce && !GenerationCompleted(session, origin.Head, generation, output);
+        if (coalesce && options.ContainsKey("all") && !sweep)
+        {
+            output.WriteLine("Main evidence generation already drained; duplicate sweep coalesced.");
+            return problems == 0 ? 0 : 1;
+        }
+        void Checkpoint(string state)
+        {
+            try { github.PostStatus(slug, origin.Head, state, GenerationContext, generation, options.GetValueOrDefault("target-url")); }
+            catch (InvalidOperationException e)
+            {
+                problems++;
+                output.WriteLine($"::warning::merge-rule: generation checkpoint not posted ({e.Message}); heads are still judged.");
+            }
+        }
+        if (sweep) Checkpoint("pending");
+        var probedAt = session.Now();
+        bool EvidenceChanged()
+        {
+            // A fresh session must not reuse settled REST answers from the generation being drained.
+            var fresh = new Session(github, config, slug, session.Arm64Waiver)
+                { Now = session.Now, StartRead = session.StartRead, PostMerge = session.PostMerge };
+            ReadMain(fresh, out var latest);
+            probedAt = session.Now();
+            return Generation(latest) != generation;
+        }
+
         // The status belongs to a commit, not a pull request, and two open pull requests can share
         // a head: so every mode judges all open pull requests on the head it's about, and posts the
         // worst of their verdicts. A held or unreviewed one then can't ride on another's success.
-        // A scoped run that finds main not green judges every open pull request, as --all does: a
-        // run for another pull request or head may have been displaced (GitHub keeps one waiting
-        // run per concurrency group), and its success, posted while main was green, mustn't stand
-        // while main is red. Posts that wouldn't change a verdict are skipped, so this is cheap.
-        var widened = (options.ContainsKey("pr") || options.ContainsKey("sha")) && session.Main.State != "success";
+        // Legacy red-main runs always sweep. Coalesced runs sweep once per generation, red or
+        // recovered: the next lock holder does recovery rather than waiting behind duplicate work.
+        var widened = (options.ContainsKey("pr") || options.ContainsKey("sha")) && (coalesce ? sweep : session.Main.State != "success");
         if (widened)
-            output.WriteLine($"Main isn't green ({session.Main.State}): judging every open pull request, not only the one asked for.");
+            output.WriteLine($"Main evidence needs a sweep ({session.Main.State}): judging every open pull request, not only the one asked for.");
         List<PullRequestFacts> prs;
         string? listCut = null;
         if (!widened && options.TryGetValue("pr", out var number))
@@ -392,7 +434,19 @@ static class MergeRuleCommand
 
         var rows = new List<string>();
         var heads = prs.GroupBy(p => p.HeadSha.ToLowerInvariant()).ToList();
-        foreach (var answer in AssessCompleted(session, heads, clock, output))
+        var scoped = sweep ? heads.FindIndex(h => options.TryGetValue("sha", out var sha) && SameSha(h.Key, sha)
+            || options.TryGetValue("pr", out var pr) && h.Any(p => p.Number.ToString(CultureInfo.InvariantCulture) == pr)) : -1;
+        if (scoped >= 0)
+        {
+            var first = heads[scoped];
+            heads.RemoveAt(scoped);
+            heads.Insert(0, first);
+        }
+        // Every generation gives its scoped head a turn, then drains recovery before the queued duplicates.
+        var assessments = scoped < 0 ? AssessCompleted(session, heads, clock, output)
+            : AssessCompleted(session, heads.Take(1).ToList(), clock, output)
+                .Concat(AssessCompleted(session, heads.Skip(1).ToList(), clock, output));
+        foreach (var answer in assessments)
         {
             var sha = answer.Sha;
             var consumedAt = clock.ElapsedMilliseconds;
@@ -401,9 +455,11 @@ static class MergeRuleCommand
                 var doneAt = clock.ElapsedMilliseconds;
                 output.WriteLine($"Timing head={sha} assessment_ready_ms={answer.ReadyMs} consume_ms={consumedAt} action_done_ms={doneAt} ready_to_action_ms={doneAt - answer.ReadyMs} state={state} action={action}");
             }
+            dirty |= sweep && answer.Facts.Any(f => f.Verdict is null || !SameSha(f.Pr.HeadSha, sha));
             var judged = Judged(answer.Facts, sha);
             if (judged.Count == 0)
             {
+                dirty |= sweep;
                 Timing("not judged");
                 continue;
             }
@@ -414,9 +470,12 @@ static class MergeRuleCommand
                 // have landed since. So read each pull request again just before posting, rather
                 // than overwrite a newer verdict with a stale one. One that has moved to another
                 // head is that head's business: its push starts a run of its own.
-                judged = Judged(judged.Select(j => Reread(session, j.Pr)), sha);
+                var reread = judged.Select(j => Reread(session, j.Pr)).ToList();
+                dirty |= sweep && reread.Any(f => f.Verdict is null || !SameSha(f.Pr.HeadSha, sha));
+                judged = Judged(reread, sha);
                 if (judged.Count == 0)
                 {
+                    dirty |= sweep;
                     Timing("head moved or no longer judged");
                     continue;
                 }
@@ -449,7 +508,22 @@ static class MergeRuleCommand
             }
             if (judged.Count > 1)
                 output.WriteLine($"    {judged.Count} pull requests share {MergeRule.Short(sha)}; its status is the worst verdict, {combined.State}: {combined.Description}");
+            if (sweep && session.Now() - probedAt >= TimeSpan.FromSeconds(20) && EvidenceChanged())
+            {
+                dirty = true;
+                break;
+            }
         }
+        if (sweep && problems == 0)
+        {
+            dirty |= EvidenceChanged();
+            if (!dirty)
+                Checkpoint("success");
+            else
+                output.WriteLine("Main evidence or heads changed during the sweep; dirty generation drains again before releasing the writer.");
+        }
+        // Unreadable evidence stays pending for the next event/backstop, never a busy retry loop.
+        if (problems != 0) dirty = false;
         if (prs.Count == 0 && !(options.ContainsKey("pr") && !widened))
             output.WriteLine(options.TryGetValue("sha", out var s) ? $"No open pull request into {config.Base} has head {s}." : $"No open pull requests into {config.Base}.");
         output.WriteLine($"API: {session.Cost}.");
@@ -474,6 +548,35 @@ static class MergeRuleCommand
             File.AppendAllText(summary, md.ToString());
         }
         return problems == 0 ? 0 : 1;
+    }
+
+    const string GenerationContext = "merge-rule-generation";
+
+    static bool GenerationCompleted(Session session, string head, string generation, TextWriter output)
+    {
+        var (owner, name) = Split(session.Slug);
+        try
+        {
+            using var doc = session.GraphQL("""
+                query($owner: String!, $name: String!, $generationHead: GitObjectID!) {
+                  rateLimit { cost remaining }
+                  repository(owner: $owner, name: $name) {
+                    object(oid: $generationHead) { ... on Commit {
+                      status { contexts { context state description creator { login } } }
+                    } }
+                  }
+                }
+                """, new() { ["owner"] = owner, ["name"] = name, ["generationHead"] = head });
+            var status = doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("object").GetProperty("status");
+            return status.ValueKind == JsonValueKind.Object && status.GetProperty("contexts").EnumerateArray().Any(s =>
+                s.GetProperty("context").GetString() == GenerationContext && s.GetProperty("state").GetString() == "SUCCESS"
+                && s.GetProperty("description").GetString() == generation && Login(s.GetProperty("creator")) == session.Config.StatusPoster);
+        }
+        catch (Exception e) when (IsReadFailure(e))
+        {
+            output.WriteLine($"::warning::merge-rule: generation checkpoint unreadable ({e.Message}); sweeping conservatively.");
+            return false;
+        }
     }
 
     /// <summary>
@@ -1655,7 +1758,7 @@ static class MergeRuleCommand
         return (parts[0], parts[1]);
     }
 
-    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main" };
+    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce" };
     static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary" };
 
     static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)

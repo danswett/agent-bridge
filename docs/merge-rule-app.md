@@ -26,6 +26,24 @@ request's workflow can reach the key.
 - Reading pull requests, checks, workflow runs and labels stays with the workflow's own
   read-only `GITHUB_TOKEN`; the App's token is used only to post (`MERGE_RULE_POST_TOKEN`).
 
+### Generation-coalesced recovery
+
+Fast event evaluations use `--coalesce` inside the existing, non-cancelling single writer.
+The next writer promotes changed main evidence into a sweep, ahead of queued duplicate
+scoped work; its own shared head gets one turn first. Main's CI-completion trigger is unchanged.
+An App-authenticated `merge-rule-generation` status on the evaluator's main commit stores
+the evidence-log fingerprint: pending is the durable dirty bit, success means the sweep
+finished without read/post errors. A cancelled writer leaves pending for its successor.
+Only a matching success from the configured status App suppresses a duplicate sweep;
+scoped heads are always revalidated, including while main remains red.
+
+Long sweeps probe fresh main evidence between heads at 20-second intervals and at completion;
+changed evidence or a moved head drains again before releasing the writer. This targets
+sub-minute recovery verdicts without parallel writers; runner/API delays are not a hosted
+latency guarantee. The state lives on GitHub, not a particular runner. Timer/manual sweeps
+remain unconditional, and `FLEET_MERGERULE=off` retains the earlier full-sweep path.
+Cancelled main, receipt, hold, shared-head and per-head pre-post checks are unchanged.
+
 ## Owner's steps (about 10 minutes, all in the browser)
 
 Create the App:
