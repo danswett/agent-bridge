@@ -50,7 +50,7 @@ not zero, false, finished, permission or proof of absence.
 | Messaging: resolve a unique current target and choose deliver/queue/refuse | `state`, `attention`, `openAsks`, `screenIdle`, `mainInputReady`, `unsentLength`, `unsentHash`, `provenance`, `senderVerified`, `delivery`, `permissionMode`; `M.connectivity`, `M.messaging`. Queueable needs `screenIdle:true`; authorized urgent needs known idle, not necessarily true; both require `mainInputReady:true`. Unknown blocks admission. |
 | Messaging: prove one message outcome, suppress duplicate/retry, escalate backlog | `delivery`, `lastReplyAt`, `R.messageId`, `R.targetActivationId`, `R.outcome`, `R.at`, `R.reason`, `R.senderVerified`; correlate exact ID, never reply text or latest receipt alone. Unconfirmed is not delivered and never licenses blind resend. |
 | Role routing: resolve name/seat ID to the current holder across successors | `name`, `nameSource`, `displayRole`, `roleId`, `roleBinding`, `predecessor`, `successor`, `ended`, `S.roleId`, `S.roleClass`, `S.state`, `S.roleBinding`; seat index validates canonical binding, epoch, expiry and scope; duplicate/unknown/quiescing holders HOLD per seat, not per class. Route to the bound execution, not a guessed title or copied GUID. |
-| Role routing: resolve a class and subject to its owning seat, else the least-loaded seat | `S.roleClass`, `S.roleId`, `S.state`, `S.roleBinding`, `S.load`, `C.roleClass`, `C.subject`, `C.roleId`, `C.revision`, `C.expiresAt`; complete class/custody/load coverage and the routing rules below are required. No custody match must be proven, not inferred from a missing/gated record. |
+| Role routing: resolve a class and subject to its owning seat, else the least-loaded seat | `S.roleClass`, `S.roleId`, `S.state`, `S.roleBinding`, `S.load`, `C.roleClass`, `C.subject`, `C.roleId`, `C.state`, `C.revision`, `C.expiresAt`, and candidate session `roleId`, `roleBinding`, `ended`, `machineOnline`, `stale` plus the common execution fence; complete class/custody/load coverage and the routing rules below are required. No custody match must be proven, not inferred from a missing/gated record. |
 | Chief/watcher: count role/model capacity; detect missing, waiting, idle or unhealthy owners | `displayRole`, `model`, `state`, `since`, `lastActivityAt`, `lastReplyAt`, `attention`, `openAsks`, `wait`, `error`, `compactions`, `transcriptBytes`, `contextUse`, `launch`, `roleBinding`, `ended`, `S.roleClass`, `S.roleId`, `S.state`, `S.roleBinding`, `S.load`; counts distinguish classes, seats and live holders using complete scoped aggregates, never name regex. |
 | Chief/watcher: route work, delivery evidence and blockers to the right owner | `owner`, `assignment`, `completion`, `statusRef`, `launch`, `roleId`, `roleBinding`, `custody`, `git`, `delivery`, plus the class/subject routing inputs above; repo-qualified issue/PR and exact head are required, not just integer `pr.number`. PR/CI provider adapters publish bounded evidence before it affects a session decision. |
 | Dashboards/PWA: show/sort/filter session cards, role groups, age, health, queue and end state | `name`, `nameSource`, `displayRole`, `roleId`, `roleBinding`, `agentKind`, `model`, `effort`, `contextTier`, `contextUse`, `state`, `since`, `lastActivityAt`, `lastReplyAt`, `attention`, `openAsks`, `error`, `wait`, `compactions`, `transcriptBytes`, `delivery`, `ended`; unknown/stale is visible, never hidden as an empty fleet. |
@@ -176,9 +176,18 @@ They use V fences and per-field observations; a missing holder is not a missing 
 |---|---|---|---|
 | `S.roleId`, `S.roleClass`, `S.state` | `uuid` v4; `id`; open/closing/closed | R from committed seat registry / V / C | G [seat-decision]; many seats per class, stable across successors, one class per seat. No seat creation/scaling authority is supplied here. |
 | `S.roleBinding` | same closed object as session `roleBinding`, with matching `roleId` | R canonical adoption/continuation projection / V / C | G [role][seat-decision]; one live holder per seat, not per class. Session and seat projections must agree at the binding revision. |
-| `S.load` | `{assignedSubjects:n32,queuedMessages:n32}` | R complete custody index plus H current-holder delivery summary / E / P plus D | G [seat-decision]; count distinct current C subject keys and current-holder queued messages at the view revision; incomplete/gated/stale counts are unknown, never zero. Counts do not declassify contributing records. |
+| `S.load` | `{assignedSubjects:n32,queuedMessages:n32}` | R complete custody index plus H current-holder delivery summary / E / P plus D | G [seat-decision]; count distinct known assigned C subject keys and current-holder queued messages at the view revision; incomplete/gated/stale counts are unknown, never zero. Counts do not declassify contributing records. |
 | `C.roleClass`, `C.subject` | `id`; `{kind:pr/issue,provider:github/ado/other,repository:id,number:n32>0}` or `{kind:lane,namespace:id,key:id}` | R committed subject-custody registry / V / P | G [seat-decision]; exact class-qualified subject key, not title regex, bare PR number or session-local owner map. Lane namespaces are scope-qualified. |
-| `C.roleId`, `C.revision`, `C.expiresAt` | `uuid` v4; `n64`; `time` | R committed custody projection / V / P | G [seat-decision]; maps the subject to one seat of C.roleClass; verified expiry/revision and same-scope seat membership required. Expired/conflicting custody is unknown, not unowned. |
+| `C.roleId`, `C.state`, `C.revision`, `C.expiresAt` | `uuid` v4; assigned/released; `n64`; `time` | R committed custody projection / V / P | G [seat-decision]; assigned maps the subject to one seat of C.roleClass; released retains its former seat ID. Verified expiry/revision and same-scope seat membership required. Expired/conflicting custody is unknown, not unowned. |
+
+Only a committed authorized release/reassignment retires custody; a terminal
+issue/PR alone does not. A verified released record proves no current assignment
+at that revision and is excluded from `assignedSubjects`. Expiry without confirmed
+release is unknown and invalidates affected custody/load proofs until refreshed.
+Retain release revisions through outstanding snapshot/cursor horizons so an old
+assignment cannot be resurrected by deletion. Class addressing adds no P/D rights:
+the resolver needs existing project and per-candidate delivery-summary read scopes
+for every load comparison; missing scope HOLDS, never authorizes wider disclosure.
 
 A class-addressed message carries the exact typed subject when applicable. Resolve
 that class/subject custody key first, then its seat's current verified active holder.
@@ -186,11 +195,13 @@ Only a complete, authorized no-match permits fallback (or a class message with n
 subject): choose an open seat with a verified active live holder by the smallest
 lexicographic `(S.load.assignedSubjects,S.load.queuedMessages,S.roleId)` tuple.
 This contract's load order and stable ID tie-break make fallback deterministic.
-All candidates and their eligibility/load must be known, fresh and complete at
-one view revision; unknowns HOLD rather than bias selection toward another seat.
-A known closing/closed or vacant seat is ineligible for fallback. Custody pointing
-to an unavailable/closing seat, unknown holder or conflicting binding HOLDS, never
-falls through to another seat. Direct seat routing needs its exact-key proof,
+All candidates' eligibility and eligible seats' load must be known, fresh and
+complete at one view revision; unknowns HOLD rather than bias selection toward
+another seat. A known closing/closed seat, quiescing/revoked/noHolder binding or
+binding with verified elapsed expiry is ineligible for fallback; an expired
+observation is still unknown, not a known-ineligible seat. Custody pointing
+to any ineligible/unavailable seat, unknown holder or conflicting binding HOLDS,
+never falls through to another seat. Direct seat routing needs its exact-key proof,
 not unrelated seats' load/custody. Recheck custody revision and seat binding
 epoch/revocation/activation before send; a changed selection requires fresh resolution.
 Successor rebinding keeps seat custody but cannot transfer grants or confer rights;
@@ -346,10 +357,10 @@ parallel engine or claim the rest of the epic is delivered by this document.
 | 18 | Git safety producer (16-17) | git summary exact activation/head, dirty/unpublished/unknown HOLD, no consumer git reads. |
 | 19 | Completion/verdict adapter (16-17) | completion from correlated Quality/provider evidence; no PR-body heuristic. |
 | 20 | Launch/display-role/lineage and request-status projection (7,11,17) | launch/displayRole/sessionRole/sessionRoleTrust/predecessor/successor plus Q, with caller-scoped exact-request/alias index independent of sessions; prove sessionless outcomes, late registration, restart uncertainty and 15-minute retention. Canonical continuation prerequisite for lineage, no autonomous succession. |
-| 21 | Adopted seat/class/custody binding verification (6,17,20; canonical adoption/custody prerequisites) | S.roleId/roleClass/state/roleBinding, C subject-to-seat mapping/revision/expiry and session roleId/roleBinding agreement; per-seat uniqueness/expiry/revocation/epoch/conflict/old-stop proofs, several seats per class; anchor R9, no new authority. |
+| 21 | Adopted seat/class/custody binding verification (6,17,20; canonical adoption/custody prerequisites) | S.roleId/roleClass/state/roleBinding, C subject-to-seat mapping/state/revision/expiry and session roleId/roleBinding agreement; per-seat uniqueness/expiry/revocation/epoch/conflict/old-stop and authorized release/retention proofs, several seats per class; anchor R9, no new authority. |
 | 22 | Screen/composer/sender proof producer (1,5,14-15) | screenIdle/mainInputReady and unsentLength/unsentHash/provenance/senderVerified, original observation time and S expiry; pin LaneScreens parity for working, shell/vim-normal, draft, narrow/ambiguous/missing box and unknown. |
 | 23 | Lane/receipt summary producer (7,22) | delivery and M.messaging, queue/oldest/last outcome/certainty/retry summary; anchor R5. |
-| 24 | Indexed class/subject/seat routing and successor fence (8-9,21,23) | Produce S.load from complete custody/delivery inputs; exact seat, class membership, subject custody and ordered-load indices. Prove custody-first, authorized no-match fallback, load tie-breaks, unknown/stale/partial/conflicting HOLD, vacancy and successor seat continuity; no holder-authority/grant expansion. |
+| 24 | Indexed class/subject/seat routing and successor fence (8-9,21,23) | Produce S.load from complete authorized custody/delivery inputs; exact seat, class membership, subject custody and ordered-load indices. Prove custody-first, released/no-match fallback, load tie-breaks, unknown/stale/gated/partial/conflicting HOLD, known-ineligible exclusion, release/count parity and successor seat continuity; no holder-authority/grant expansion. |
 | 25 | Exact-ID receipt index (9,23) | All R fields, activation-bound retention; latest receipt cannot prove another delivery. |
 | 26 | Machine identity/protection/eligibility (1,5) | M.name/hostVersion/role/protection/eligibility/connectivity/clockSkewMs/complete/discoveryHeld; anchor R6. |
 | 27 | Machine sampled load/capacity producer (26) | M.load/capacity incl disk and sampling time; unknown never headroom. |
