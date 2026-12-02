@@ -13,6 +13,8 @@ public sealed class LaunchRegistryOffersTests : LaunchFlowFixture
     {
         var time = new FakeTimeProvider();
         var launcher = Launcher(Config(), time: time);
+        var committed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        launcher.RegistryMetadataCommitted += () => committed.TrySetResult();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         var calls = 0;
@@ -30,6 +32,7 @@ public sealed class LaunchRegistryOffersTests : LaunchFlowFixture
             Assert.Equal(1, Volatile.Read(ref calls));
         }
         finally { release.Set(); await publish.WaitAsync(Patience); }
+        await committed.Task.WaitAsync(Patience);
         await WaitAsync(() => Task.FromResult(launcher.RegistryLaunchOffers().Agents.Count > 0));
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.False(launcher.RegistryLaunchOffers().LaunchRequest);

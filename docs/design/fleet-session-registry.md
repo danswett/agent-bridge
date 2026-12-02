@@ -274,16 +274,12 @@ The relay's `registry-subscribe` and `registry-changed` (slice 2b) exist. `Fleet
 applies the 60 s `at` rule, `registry-changed` frames and `removed` purges the same way; it is not yet
 wired to `fleet.list`. Signature checks are still to come (#1776).
 
-* Each authenticated connection subscribes before forcing its first snapshot, subject to retained
-  failed-put backoff. Source changes, removals, discovery clear and name/role commits wake one serialized
-  publisher through a bounded signal and fixed 75 ms window; later changes never extend it. The observer
-  drains independently of put I/O; changes during a put trigger a newest-view recheck. Both discovery-held checks remain.
-  Unchanged content gets a heartbeat every 20 s, with a new `seq` and current `at`; failed puts
-  retain exponential backoff across reconnects and retry at its deadline even without source events.
-  Timing starts at a source-observed change, not filesystem discovery; deterministic publication
-  timing does not prove live network end-to-end sub-second deltas. The relay pushes accepted changes
-  at once. Publisher state is host-process memory, observers are connection-owned and disposed on
-  disconnect/cancellation, and a node leaving retains the existing peer liveness/offline semantics.
+* Connections subscribe before forcing a snapshot, subject to retained failed-put backoff. Source/removal,
+  discovery-clear and committed name/role/launch-offer changes wake a serialized publisher through a bounded,
+  fixed 75 ms window that never slides. Observers drain during put I/O; in-flight changes recheck the newest
+  view with both discovery-held guards. Unchanged content heartbeats every 20 s; backoff survives reconnects
+  and retries quiet sources. State is host-process memory; observers dispose on disconnect/cancel, with existing
+  node-offline semantics. Timing starts at source observation, not filesystem discovery or live network latency.
 * The relay marks a machine's held session record offline when its host socket closes, and sets `online: false`
   after at most 60 s without a heartbeat for half-open sockets. The row then shows offline within
   1 minute.

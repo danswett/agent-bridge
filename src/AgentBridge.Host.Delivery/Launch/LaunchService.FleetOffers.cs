@@ -26,6 +26,7 @@ public sealed partial class LaunchService
                     log($"fleet launch offers: discovery failed: {scan.Exception?.GetBaseException().GetType().Name ?? "canceled"}");
                     return (UnknownRegistryOffers, failedAt);
                 }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                _ = registryOffers.ContinueWith(_ => RegistryMetadataCommitted?.Invoke(), TaskScheduler.Default);
             }
             return UnknownRegistryOffers;
         }
