@@ -143,14 +143,43 @@ public sealed class AppSelfTestJoinCommandTests : IDisposable
         Assert.Contains("result 2 cannot be read", text);
     }
 
-    [Fact]
-    public void Invalid_utf8_is_not_replaced_with_a_passing_stage_name()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Invalid_utf8_is_not_replaced_with_a_passing_stage_name(bool bom)
     {
         var path = Write(Result().ToJsonString());
         var bytes = File.ReadAllBytes(path);
         for (var i = 0; i < bytes.Length; i++)
             if (bytes[i] == (byte)'l' && i + 1 < bytes.Length && bytes[i + 1] == (byte)'a') bytes[i] = 0xff;
-        File.WriteAllBytes(path, bytes);
+        File.WriteAllBytes(path, bom ? [.. System.Text.Encoding.UTF8.Preamble, .. bytes] : bytes);
+        var (code, text) = Run(1, path);
+        Assert.Equal(1, code);
+        Assert.Contains("result 1 cannot be read", text);
+    }
+
+    [Fact]
+    public void Valid_utf8_with_a_bom_preserves_success_counts()
+    {
+        var path = Write(Result().ToJsonString());
+        File.WriteAllBytes(path, [.. System.Text.Encoding.UTF8.Preamble, .. File.ReadAllBytes(path)]);
+        var (code, text) = Run(1, path);
+        Assert.Equal(0, code);
+        Assert.Equal($"self-test shards: 1 of 1 joined, 1 stages, 2 checks passed{Environment.NewLine}", text);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void Non_utf8_boms_cannot_select_another_decoder(bool bigEndian, bool utf32)
+    {
+        System.Text.Encoding encoding = utf32
+            ? new System.Text.UTF32Encoding(bigEndian, true, true)
+            : new System.Text.UnicodeEncoding(bigEndian, true, true);
+        var path = Write(Result().ToJsonString());
+        File.WriteAllBytes(path, [.. encoding.Preamble, .. encoding.GetBytes(Result().ToJsonString())]);
         var (code, text) = Run(1, path);
         Assert.Equal(1, code);
         Assert.Contains("result 1 cannot be read", text);

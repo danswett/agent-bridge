@@ -47,7 +47,9 @@ static class AppSelfTestJoinCommand
             var source = $"result {file + 1}";
             try
             {
-                using var document = JsonDocument.Parse(File.ReadAllText(paths[file], new System.Text.UTF8Encoding(false, true)));
+                var bytes = File.ReadAllBytes(paths[file]);
+                var offset = bytes.AsSpan().StartsWith(System.Text.Encoding.UTF8.Preamble) ? System.Text.Encoding.UTF8.Preamble.Length : 0;
+                using var document = JsonDocument.Parse(new System.Text.UTF8Encoding(false, true).GetString(bytes.AsSpan(offset)));
                 var result = document.RootElement;
                 if (result.ValueKind != JsonValueKind.Object ||
                     !result.TryGetProperty("shard", out var shard) || shard.ValueKind != JsonValueKind.String)
