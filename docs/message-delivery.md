@@ -67,8 +67,14 @@ No runtime caller, backend registration or capability advertisement uses it.
 Its document ceiling and retained receipts are foundation bounds, not approved
 production retention or the complete never-full solution. Durable admission,
 relay wire/reconnect and durable host-lane integration remain separate slices.
-Receipts are never purged: document bytes impose a permanent mailbox lifetime
-ceiling, often below 1024 entries. Production admission also requires receipt GC.
+An optional `messageTtl` (unset by default) expires queued entries on queue operations,
+committing sender-scoped `failed:expired` receipts before returning or forwarding.
+Expiry means no host acknowledgement committed before the TTL transition, not proof
+that the host never wrote the message: an acknowledgement may be late or lost.
+Retries must keep the original request id; never resend an expired message under a new id.
+Receipts are never purged: document bytes still impose a permanent mailbox lifetime
+ceiling. Configurable admission quotas, sender fairness, account ceilings and timed
+receipt retention remain deferred; no production limit or retention policy is activated.
 
 `DurableMessageCapsule` is an unwired, independently decryptable encryption-only
 foundation using existing P-256 device agreement, HKDF-SHA256 and AES-256-GCM.

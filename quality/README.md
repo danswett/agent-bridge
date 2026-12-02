@@ -91,7 +91,8 @@ The base is strong. CI already tests what ships, not just the code:
 - **Design:** generated files are checked against `design/`, and every theme is checked for
   contrast.
 - **Relay:** smoke-tested on staging with a throwaway account, two Noise devices, push and
-  blobs. Production is gated on approval.
+  blobs. Production follows staging smoke automatically on `main`, with production smoke and
+  same-job digest recovery on failure; see [relay deployment](../docs/relay-deploy.md).
 - **Live:** the migrate-and-rollback rehearsal on Azure VMs ([parity-checklist.md](../docs/parity-checklist.md),
   automated in part by `agent-bridge-rehearsal`), and the shadow soak on a disposable Azure VM driving real
   Copilot, Claude and Codex sessions.
@@ -132,7 +133,7 @@ Each ring runs everything in the rings below it, plus its own suites. The rule i
 | **1 PR gate** | Every push to a PR that isn't a draft, and marking one ready for review | < 15 min wall | Selected suites on every OS they declare, plus the sentinels (`protocol`, CodeQL, dependency review). Shipped-binary checks (AOT, container, package) when reached. axe for PWA changes. Diff coverage | GitHub-hosted runners | Merge (one required check: `quality-gate`) |
 | **2 Main** | A merge to `main` that changes what decides selection, or whose base can't be proven, before publish; any other merge to `main` runs ring 1 for everything since that base (§4.7) | < 30 min | **Everything** hosted, on every platform: upgrade by delta, WinUI and Apple UI tests, a11y scans, benchmarks recorded, SBOM and attestation, container scan, relay staging smoke | Hosted runners and staging | Publishing to the `dev` channel |
 | **3 Nightly / candidate** | Nightly on `main`'s head, and on demand for a candidate | < 3 h | Lab VMs: install the dev build on clean Windows x64 and Arm64, Linux and macOS. End to end with simulated agents, then real agents. Agent drift. Perf on quiet machines against baselines. Relay load and DAST on staging. Fuzzing | Lab (§6), staging | Promotion to `beta` |
-| **4 Release** | Before promotion to `stable`, or relay production | Hours to days | Migrate and roll back from the S0 snapshot. Shadow soak gate. Relay production smoke. iPhone PWA and screen-reader checklists. A release-readiness report | Lab, real devices, the owner | Promotion to `stable`; relay production approval |
+| **4 Release** | Before promotion to `stable` | Hours to days | Migrate and roll back from the S0 snapshot. Shadow soak gate. iPhone PWA and screen-reader checklists. A release-readiness report | Lab, real devices, the owner | Promotion to `stable` |
 
 **Drafts run the fast ring** (#459). Runners are what every session waits for, and a work in
 progress pushes often. So a push to a draft PR runs, in CI:
@@ -414,6 +415,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    still looks quoted or holds a control character counts as touched: one-per-line output quotes
    such a path, and `tools/AgentBridge.Quality/a"b.cs` once left the whole ring off.
    `.github/CODEOWNERS` asks the owner to review changes to every path on that list.
+   The linked `src/AgentBridge.Transport/ProfileFolders.cs` is also covered by the fixed list, global triggers and CODEOWNERS.
 
    **What this doesn't close.** On `pull_request` GitHub runs the pull request's own ci.yml, so a
    change to `.github/**` can edit this list, the whole-ring step or quality-gate's checks along
@@ -818,7 +820,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      model-verified exact-head receipts. A failed
      receipt from a poster blocks. The `copilot-waived` label is still accepted and changes
      nothing. Bot-only threads, which would still block the ruleset's 0-unresolved-threads
-     requirement, are resolved with `quality/resolve-bot-threads.ps1`.
+     requirement, are resolved with `dotnet run --project tools/AgentBridge.Quality -c Release -- resolve-bot-threads --pr <n>`.
    - A pull request can't loosen its own gate (#487, Finding 1): every trigger
      (`pull_request_target`, `status`, `workflow_run` of every other workflow, `check_suite`, a
      30-minute `schedule`, `workflow_dispatch`) runs main's copy of the workflow, which checks out
@@ -1561,6 +1563,10 @@ the existing Fleet dispatcher/feedback caller. Part of [the native form cut](htt
   either exists for that culprit or `main-red` issue, later runs do nothing. It refuses to revert from a shallow history. It never arms or merges: Quality gates the revert like
   any PR. It runs in a GitHub Actions job, so no machine owns it; its state is the branch, PR and issue on GitHub.
   Offline test: `quality/test-revert-culprit.ps1`.
+  The internal native `RevertCulprit` evaluator has focused offline tests in
+  `RevertCulpritTests`; missing evidence requests the next read, preserving green-main
+  short-circuiting. It shares pure spell calculation with `RedMinutesCommand`.
+  This is not a registered command or caller migration; scripts and workflows stay active.
 - **Red minutes on main** (owner target, 2026-11-09): `pwsh quality/red-minutes.ps1` prints how long
   main's CI was red over the last 24 h, the same way the main guardian counts it (a spell runs from a
   failed push run of `ci.yml` to the next success; cancelled and running runs say nothing). Target:
@@ -1761,8 +1767,9 @@ not a hardcoded fleet list.
 Velopack channels already exist per architecture (`build/app-channels.ps1`). Promotion
 re-publishes the same bytes into the next channel's feed, with the same digest; it never
 rebuilds. A bad build is stopped by not promoting it, and rolled back by promoting the
-previous one. The relay already works this way (staging, then production on approval). This
-section only brings the app into line with it.
+previous one. The relay promotes the staging-tested digest automatically, with production smoke
+and same-job recovery on failure ([runbook](../docs/relay-deploy.md)); no per-deploy person approval.
+The app-channel promotions proposed in this section remain separate.
 
 ## 8. The plan, in phases
 

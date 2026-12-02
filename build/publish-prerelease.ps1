@@ -14,7 +14,7 @@
 #
 # Releases are spaced (owner decision, release-spacing.ps1): a run publishes only once the newest
 # published release is 15 minutes old. A run inside that, or one that can't read the releases'
-# times, publishes nothing and says deferred=true; never dropped, publish-pending.ps1 re-runs it
+# times, publishes nothing and says deferred=true; never dropped, the native publish-pending command re-runs it
 # once the window opens. -SkipSpacing -SkipSpacingReason <why> is the critical-fix override, CI's
 # critical-release dispatch, used only by Quality on an owner or Chief call; every other check holds.
 #
@@ -259,9 +259,9 @@ if ($publishing -and -not $DryRun) {
         Write-Plan -Warn "publishing $tag as a critical fix: $why (-SkipSpacing$by`: $SkipSpacingReason)"
         $spacingNote = "Published as a critical fix inside the 15-minute release spacing (manual override$by): $SkipSpacingReason"
     } elseif ($why) {
-        # Never dropped: publish-pending.ps1 re-runs this publish once the newest release is 15
+        # Never dropped: the native publish-pending command re-runs this publish once the newest release is 15
         # minutes old, unless a later run of main's has published first.
-        Write-Plan -Warn "$tag waits: $why; publish-pending.ps1 re-runs this publish once it may go out"
+        Write-Plan -Warn "$tag waits: $why; the native publish-pending command re-runs this publish once it may go out"
         $publishing = $false
         if ($env:GITHUB_OUTPUT) { Add-Content -Path $env:GITHUB_OUTPUT -Value 'deferred=true' }
     }

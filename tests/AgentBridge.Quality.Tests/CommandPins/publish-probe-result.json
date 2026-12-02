@@ -1,0 +1,6 @@
+{"Order":100,"Args":[],"Code":1,"Text":"Missing --repository","Usage":[
+  "  publish-probe-result --result-file FILE --repository OWNER/REPO --run-url URL [--dry-run]",
+  "      Open, comment on or close the daily ops probe issue; dry runs only read GitHub.",
+  "      Uses gh's inherited GH_TOKEN/login. Invalid input or a failed gh operation exits 1.",
+  ""
+]}

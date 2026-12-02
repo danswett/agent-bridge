@@ -363,18 +363,20 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Grant_scope_and_excluded_launch_names_are_checked_on_the_receiver(bool excluded)
+    [InlineData("workspace", "scope")]
+    [InlineData("caller", "scope")]
+    [InlineData("name", "policy")]
+    public async Task Grant_scope_and_excluded_sessions_are_checked_on_the_receiver(string why, string reason)
     {
         using var key = P256KeyPair.Generate();
         var (pipe, grant, _) = Granted(key);
-        if (excluded)
+        if (why != "workspace")
         {
             var path = Path.Combine(folder, HostSettings.FileName);
-            File.WriteAllText(path, File.ReadAllText(path).Replace("\"inbound\":{", "\"inbound\":{\"exclude\":{\"sessions\":[\"SG Builder 266\"]},"));
+            var entry = why == "caller" ? grant.Subjects[0].Session : "SG Builder 266";
+            File.WriteAllText(path, File.ReadAllText(path).Replace("\"inbound\":{", "\"inbound\":{\"exclude\":{\"sessions\":[\"" + entry + "\"]},"));
         }
-        Assert.Equal("scope", (await GrantedLaunch(pipe, GrantBody(grant, excluded ? "App" : "Private"))).Reason);
+        Assert.Equal(reason, (await GrantedLaunch(pipe, GrantBody(grant, why == "workspace" ? "Private" : "App"))).Reason);
         Assert.Equal(0, launcher.Launches);
     }
 

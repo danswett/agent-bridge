@@ -143,7 +143,9 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
             // The host's own view of where the session runs: an approved workspace and a launch agent, neither excluded.
             (string? Denied, string? Agent, WorkspaceConfig? Place) Placed(string session)
             {
-                var (settings, _) = HostSettings.Load(folder);
+                // This read has the exclusion lists, so a problem in it refuses too, whatever the kill-switch read saw.
+                var (settings, problem) = HostSettings.Load(folder);
+                if (problem is not null || settings.SectionProblems.Any()) { return ("policy", null, null); }
                 var observed = source.GetForStop(session);
                 var agent = observed?.Agent.ToString().ToLowerInvariant();
                 var approved = observed?.Cwd is { } cwd && Path.IsPathFullyQualified(cwd)
@@ -151,9 +153,7 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
                 if (approved is null || agent is null || !LaunchProtocol.Agents.Contains(agent) || workspace is not null && workspace != approved
                     || settings.Agents.ExcludedWorkspaces.Contains(approved.Label)) { return ("scope", null, null); }
                 workspace = approved;
-                if (settings.Agents.ExcludedSessions.Contains(subject.Session) || settings.Agents.ExcludedSessions.Contains(session)
-                    || settings.Agents.ExcludedSessions.Contains(sessions.FleetNames?.Get(session) ?? ""))
-                { return ("scope", null, null); }
+                if (settings.Agents.Excludes(subject.Session) || settings.Agents.Excludes(session)) { return ("scope", null, null); }
                 return (null, agent, approved);
             }
             // One git read per request: prepare and dispatch share it.
