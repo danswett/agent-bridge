@@ -56,6 +56,25 @@ public sealed class HostRosterGateTests
     }
 
     [Fact]
+    public void Default_folder_trust_refuses_a_person_after_an_accepted_sibling_add_shares_its_key()
+    {
+        var verifier = new RosterVerifier(w.AccountId, w.GenerationId, () => w.Now) { AcceptHostSign = true };
+        Assert.All(w.Feed(verifier, "G", "B"), result => Assert.Equal(Verdict.Accepted, result.Verdict));
+        var gate = new HostRosterGate(() => verifier);
+        w.Now += RosterVerifier.Probation + TimeSpan.FromHours(1);
+        Assert.True(gate.IsPerson(w.Id("B")));
+
+        w.AddHostV2("H", "G", "H", "G", hostSignOf: "B");
+        Assert.Equal(Verdict.Accepted, Assert.Single(w.Feed(verifier, "H")).Verdict);
+        Assert.True(verifier.State.Active.ContainsKey(w.Id("B")));
+        Assert.True(verifier.State.Active.ContainsKey(w.Id("H")));
+        Assert.DoesNotContain(w.Id("B"), verifier.Held);
+        Assert.False(gate.IsPerson(w.Id("B")));
+        Assert.True(gate.IsPerson(w.Id("G")));
+        Assert.True(gate.Allows(w.Id("B"), "sessions.list"));
+    }
+
+    [Fact]
     public async Task An_authorization_waits_for_a_roster_refresh_and_observes_its_removal()
     {
         var verifier = w.Verifier();
