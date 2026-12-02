@@ -51,6 +51,9 @@ static class WakeWatchCommand
     static bool ReadError(Exception e) => e is IOException or UnauthorizedAccessException or JsonException or
         ArgumentException or InvalidOperationException or FormatException or KeyNotFoundException or System.ComponentModel.Win32Exception;
 
+    [QualityCommand("wake-watch", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
+
     public static int Run(IReadOnlyList<string> args, TextWriter output, WakeWatchEnvironment? environment = null)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);

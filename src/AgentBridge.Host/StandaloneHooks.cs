@@ -22,6 +22,7 @@ public sealed class StandaloneHooks(
     string HookFolder => Path.Combine(profile, "hooks");
     // Set by Preflight, which every install and removal runs first.
     MigrationRecord.HookRecord? adopted;
+    internal bool UsesMigratedHook => adopted is not null;
     string Hook => adopted?.Path ?? Path.Combine(HookFolder, "agent-bridge-host-hook.exe");
     string Runtime => Path.Combine(profile, "runtime");
     string CodexMarketplace => Path.Combine(HookFolder, "codex");
