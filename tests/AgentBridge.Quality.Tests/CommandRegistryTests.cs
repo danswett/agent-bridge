@@ -86,6 +86,8 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               file, never an argument. Requires an owned, new output file; applies no settings.
               Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
               host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
+          app-ci-sbom --publish DIR --version VERSION --runtime RID --out DIR
+              Scan the publish folder with Trivy and enrich its CycloneDX SBOM with verified distribution licences.
         """;
 
     [Theory]
@@ -115,6 +117,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [InlineData("trivy-db", null, "trivy-db needs --cache-dir or TRIVY_CACHE_DIR.")]
     [InlineData("release-spacing", 2, "spacing undetermined")]
     [InlineData("nuget-mirror-config", 2, "nuget-mirror-config: invalid options/source or unreadable input/unwritable new output.")]
+    [InlineData("app-ci-sbom", null, "app-ci-sbom --publish")]
     public void Every_existing_verb_dispatches_to_its_original_handler(string verb, int? expectedCode, string expectedText)
     {
         Directory.CreateDirectory(Path.Combine(Repo, "quality"));

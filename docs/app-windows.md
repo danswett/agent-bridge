@@ -1747,7 +1747,9 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   CI checks the actual portable and full-package entries, and the silently installed copy,
   byte-for-byte against the notice inventory. `app-self-test-<runtime>` includes
   `installed/distribution-evidence.json`: the installer and archive SHA-256 values, exact archive
-  file lists, installed file hashes and source identity. The SBOM step adds package-declared
+  file lists, installed file hashes and source identity. The native Quality tool's `app-ci-sbom`
+  command scans the existing publish folder with Trivy (no PowerShell child), validates its
+  notice manifest, paths and SHA-256 inventory, then adds package-declared
   SPDX expressions or verbatim declared licence-file text where present, and the project's
   verbatim AGPL text for its published project entries; it retains existing fields and warns
   rather than inventing a licence for an unmatched component.
