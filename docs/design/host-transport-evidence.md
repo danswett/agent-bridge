@@ -3,9 +3,19 @@
 Part of #3237 and the Home Assistant (HA) retirement (#1396). Design-first, docs only. This is the
 evidence that must exist before the Fleet `launch-remote.ps1` default changes from the `HA`
 transport to the `Host` transport. Dispatcher `FleetLaunch.psm1` uses native `session.launch`, not this grant-backed
-`fleet.launch` path: its qualification, cutover and rollback are OUT OF SCOPE here. Wrapper cutover is described in
+`fleet.launch` path: no HA launch calls remain to migrate or restore. Separate dispatcher qualification
+is still to be defined and met (inventory A7), OUT OF SCOPE for this wrapper evidence and rollback.
+Wrapper cutover is described in
 [fleet-grants.md](fleet-grants.md); the remote launch is described there and in [fleet-grants-cli.md](fleet-grants-cli.md)
 ("Remote authority", "Refusal codes", "Uncertain outcomes: never auto-retry").
+
+**Current authority:** the Nov 30 [HA-twin waiver](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-30-ha-twin-waiver),
+[real-fleet canary](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-30-host-canary) and later
+[twenty-clean amendment](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-30-host-canary-20),
+also recorded in [the pipeline register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md),
+supersede the earlier proportionate bar and Nov 23 run-specific waiver where they differ. The
+[runbook](host-transport-evidence-runbook.md#canary) fixes the current plan; the old 50-launch threshold,
+HA-pair floor and open planned-run question are no longer requirements.
 
 ## What this gate is, and is not
 
