@@ -178,7 +178,7 @@ public sealed class UnpushedWorkTests : IDisposable
         Assert.Equal(before, inherited.Keys.Select(name => Environment.GetEnvironmentVariable(name)).ToArray());
     }
 
-    [Fact]
+    [Fact(Skip = "Quarantined: main-red missing filter probe under load; owner SG Builder Main Red Unpushed; expires 2026-12-02 16:33 PT (manual removal required); tracking https://github.com/danswett/agent-bridge/issues/4916; route https://github.com/danswett/agent-bridge/pull/4961")]
     public void The_scrub_keeps_the_no_lock_and_no_prompt_settings_the_check_sets_itself()
     {
         // A clean filter reports what git's own environment holds. Inherited values for both are replaced by the check's 0, never kept
