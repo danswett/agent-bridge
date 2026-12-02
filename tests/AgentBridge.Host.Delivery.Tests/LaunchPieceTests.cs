@@ -458,7 +458,10 @@ public sealed class LaunchPieceTests : IDisposable
         File.WriteAllText(Path.Combine(abandoned, ".copying"), "");
         Directory.SetLastWriteTimeUtc(abandoned, DateTime.UtcNow.AddHours(-2));
         var unrelated = Directory.CreateDirectory(Path.Combine(cache, "unrelated")).FullName;
-        SessionConsoleImage.Prune(current);
+        var sameVersion = Directory.CreateDirectory(current.Folder + "." + Guid.NewGuid().ToString("N")).FullName;
+        Directory.SetLastWriteTimeUtc(sameVersion, DateTime.UtcNow.AddHours(-2));
+        using var prepared = SessionConsoleImage.Prepare(current);
+        Assert.False(Directory.Exists(sameVersion));
         Assert.False(Directory.Exists(old));
         Assert.False(Directory.Exists(abandoned));
         Assert.True(Directory.Exists(unrelated));

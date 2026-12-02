@@ -65,6 +65,7 @@ internal static class SessionConsoleImage
     internal static FileStream Prepare(Snapshot image)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(image.Folder)!);
+        Prune(image);
         var held = File.Open(image.Folder + ".lease", FileMode.OpenOrCreate, FileAccess.Read, FileShare.Read | FileShare.Delete);
         var staging = image.Folder + "." + Guid.NewGuid().ToString("N");
         try
@@ -81,7 +82,6 @@ internal static class SessionConsoleImage
                 try { Directory.Move(staging, image.Folder); }
                 catch (IOException) when (Directory.Exists(image.Folder)) { }
             }
-            Prune(image);
             return held;
         }
         catch { held.Dispose(); throw; }

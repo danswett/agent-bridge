@@ -10,6 +10,8 @@ namespace AgentBridge.Host.Delivery.Launch;
 // what) the host's own environment the agent inherits. A null value removes a variable.
 public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null);
 
+internal sealed class SessionConsoleUnavailableException(Exception inner) : IOException($"session console runtime is unavailable ({inner.GetType().Name})", inner);
+
 internal static class ConsoleStartup
 {
     public const int UseShowWindow = 0x1;
@@ -22,15 +24,15 @@ internal static class ConsoleStartup
 
     internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps);
 
-    public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem, SessionJobCaps? caps = null)
+    public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem, SessionJobCaps? caps = null, Func<string>? runtime = null)
     {
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem);
         if (client is null) { return null; }
         var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
         string helper;
-        try { helper = caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : SessionConsoleImage.Executable; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
-        { problem = $"session console runtime is unavailable ({e.GetType().Name})"; return null; }
+        try { helper = caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : (runtime ?? (() => SessionConsoleImage.Executable))(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException or ArgumentException)
+        { throw new SessionConsoleUnavailableException(e); }
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
         return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }

@@ -50,6 +50,23 @@ public sealed partial class LaunchFlowTests
 
     string LoggedAbout(string what) => Assert.Single(logged, line => line.Contains(what));
 
+    [Theory]
+    [InlineData(null, nameof(FileNotFoundException))]
+    [InlineData("{", "JsonReaderException")]
+    [InlineData("{}", nameof(KeyNotFoundException))]
+    [InlineData("""{"runtimeTarget":1}""", nameof(InvalidOperationException))]
+    public async Task An_unavailable_console_runtime_reports_installation_repair_not_a_shorter_prompt(string? manifest, string error)
+    {
+        var package = Directory.CreateDirectory(Path.Combine(f.Root, "package")).FullName;
+        if (manifest is not null) { File.WriteAllText(Path.Combine(package, "agent-bridge-host.deps.json"), manifest); }
+        starter.ConsoleRuntime = () => SessionConsoleImage.Describe(package, Path.Combine(f.Root, "cache")).Executable;
+        var result = await Launcher(Config()).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
+        Assert.Equal((LaunchOutcome.Refused, "the session console runtime is unavailable; repair the host installation before retrying"), (result.Outcome, result.Reason));
+        Assert.Contains(error, LoggedAbout(": session console runtime is unavailable"));
+        Assert.DoesNotContain(package, string.Join('\n', logged));
+        Assert.Empty(starter.Specs);
+    }
+
     [Fact]
     public async Task A_launch_that_fails_in_a_way_nobody_expected_says_the_machine_could_not_start_it_and_logs_the_exception()
     {

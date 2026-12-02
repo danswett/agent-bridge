@@ -64,6 +64,9 @@ closes only its own console, never falls back to Windows Terminal
 Show-window controls and hidden-console injection qualification remain separate work.
 Daemons keep the job/console alive after the agent exits. Until whole-job stop/Show window ships,
 a person must close the console or end its bootstrap at the machine; hidden leftovers require the latter.
+Fixtures cover caps validation, bootstrap publication and simulated handoff, not native job membership,
+limit enforcement or descendant teardown; those still need bounded Windows qualification.
+An unavailable console runtime refuses launch with host-installation repair guidance, not prompt-shortening advice.
 
 ## Fleet launch provenance
 

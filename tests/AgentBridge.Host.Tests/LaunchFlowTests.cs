@@ -1792,6 +1792,7 @@ public abstract partial class LaunchFlowFixture
     {
         public readonly List<StartSpec> Specs = [];
         public string? Unavailable_;
+        public Func<string>? ConsoleRuntime;
         public volatile bool Registers = true;
         public bool ExitsAtOnce;
         // Starting the agent fails with this.
@@ -1808,7 +1809,7 @@ public abstract partial class LaunchFlowFixture
 
         public string? Unavailable() => Unavailable_;
 
-        public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "fixture-pipe", false, out problem)?.Console.CommandLine;
+        public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "fixture-pipe", false, out problem, ConsoleRuntime is null ? null : new SessionJobCaps(), ConsoleRuntime)?.Console.CommandLine;
 
         public Started Start(StartSpec spec)
         {
