@@ -195,17 +195,19 @@ static partial class SelfTest
                 var (frames, shortOf, gapMost, upMost, releases, last, landed) = (0, 0, 0.0, 0.0, view.PinReleases, scroll.VerticalOffset, 0);
                 for (var step = 0; step < 12; step++)
                 {
-                    var response = card.Response + $"\n\nStreamed line {step} of the reply at the end.";
+                    var line = $"Streamed line {step} of the reply at the end{(wheel ? ", wheel turned" : "")}.";
+                    var response = card.Response + $"\n\n{line}";
+                    bool Landed() => card.Response?.TrimEnd().EndsWith(line, StringComparison.Ordinal) == true;
                     await demo.PutAsync(fixture with { Activity = fixture.Activity with { Response = response } });
                     if (wheel) { RealNotches(1); }
-                    for (var n = 0; n < 180 && (n < 8 || card.Response != response); n++)
+                    for (var n = 0; n < 180 && (n < 8 || !Landed()); n++)
                     {
                         var seen = await Frame();
                         var gap = scroll.ScrollableHeight - seen;
                         (frames, shortOf) = (frames + 1, shortOf + (gap > 0.5 ? 1 : 0));
                         (gapMost, upMost, last) = (Math.Max(gapMost, gap), Math.Max(upMost, last - seen), seen);
                     }
-                    landed += card.Response == response ? 1 : 0;
+                    landed += Landed() ? 1 : 0;
                 }
                 for (var n = 0; n < 30; n++) { await Frame(); }
                 check(true, $"streaming reply at the end, pointer over, {(wheel ? "wheel down at the end" : "no wheel")} (report-only; {landed} of 12 lines landed, start pin {startPin}): rests {scroll.ScrollableHeight - scroll.VerticalOffset:0.#} from the end; "

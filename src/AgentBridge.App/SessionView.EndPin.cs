@@ -46,6 +46,8 @@ public sealed partial class SessionView
 
     internal void HoldConversationPointer(uint pointer) { follow.PointerOver(pointer); SyncConversationAnchoring(); }
     internal void ReleaseConversationPointer(uint pointer) => follow.PointerLeft(pointer);
+    internal void HoldConversationPress(uint pointer) { follow.Pressed(pointer); SyncConversationAnchoring(); }
+    internal void ReleaseConversationPress(uint pointer) => follow.Released(pointer);
 
     // Our own ScrollIntoView (a restore) raises the same bring request as question navigation;
     // it must not take the person's navigation custody, or nothing clears it after our anchor.
