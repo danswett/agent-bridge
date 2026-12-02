@@ -256,6 +256,8 @@ or an enabled trusted-peer person pin. Self-declared relay kind alone never suff
 Default person answers retain the roster observer's refresh and same-PC pin readback even with
 `security.roster` off, using an isolated reader; fleet signing/membership, that setting
 and its channel enforcement gate are not changed.
+Roster removals take effect when the host verifies its next snapshot (the existing
+roughly five-minute refresh, with failure backoff); this does not add instant revocation.
 An explicit `remoteFolderTrust` or `remoteFolderTrustDevices` field retains the legacy policy below.
 No CLI trusted-folder entry is created and no trust is accepted automatically.
 
