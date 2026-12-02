@@ -514,6 +514,8 @@ const NOT_REPLAYED = {
   AgentCredentialResult: 'agent.adopt is local pipe only; no PWA or relay channel serves it (#721)',
   SamePcPinRequest: 'host.roster.pin is same-PC app/local pipe only; no PWA or relay channel serves it (#3450)',
   SamePcPinResult: 'host.roster.pin is same-PC app/local pipe only; no PWA or relay channel serves it (#3450)',
+  ShowWindowRequest: 'the PWA does not send session.window.show yet (#5058)',
+  ShowWindowResult: 'the PWA does not read session.window.show results yet (#5058)',
 
   JournalEntry: 'read by readEntry into what Review shows, not as sent; test/unit/diagnostics.test.mjs replays it',
   JournalStage: 'part of JournalEntry, read by readEntry',
