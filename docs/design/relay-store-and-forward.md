@@ -43,6 +43,12 @@ Offline key discovery and rotation need an authenticated durable key record.
 Missing or changed keys must be visible, never silently resealed or retargeted.
 The capsule/profile and key-discovery cut must precede production admission.
 
+The inert `DurableMessageCapsule` encryption sub-slice is implemented separately
+from Noise: P-256 ephemeral agreement, HKDF-SHA256 and AES-256-GCM, with target
+incarnation additionally bound in AAD. It neither verifies the sender nor admits
+a message. The durable admission profile and authenticated key records remain
+unimplemented; no production caller uses the capsule.
+
 Existing lite envelopes expire after 120 seconds and require a present sender.
 Do not extend or bypass that validator to drain an old queue. Define and review
 a separate durable-message admission profile: verify authority at acceptance,
