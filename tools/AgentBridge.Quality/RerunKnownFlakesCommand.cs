@@ -13,6 +13,8 @@ static class RerunKnownFlakesCommand
         """;
     internal sealed record Match(string Job, string Test, int Issue);
     internal sealed record Decision(bool Rerun, string? Reason, IReadOnlyList<Match> Matched);
+    static bool Same(string? left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+    static bool Red(string conclusion) => Same(conclusion, "failure") || Same(conclusion, "timed_out");
 
     internal static string Pacific(DateTime utc, string zone = "America/Los_Angeles")
     {
@@ -89,37 +91,37 @@ static class RerunKnownFlakesCommand
             Decision Leave(string reason) => new(false, reason, []);
             Decision Evaluate()
             {
-                if (Text(run, "path") != ".github/workflows/ci.yml" || Text(run, "event") != "push" ||
-                    Text(run, "head_branch") != "main" || Text(run.GetProperty("head_repository"), "full_name") != repository)
+                if (!Same(Text(run, "path"), ".github/workflows/ci.yml") || !Same(Text(run, "event"), "push") ||
+                    !Same(Text(run, "head_branch"), "main") || !Same(Text(run.GetProperty("head_repository"), "full_name"), repository))
                     return Leave("not a push run of ci.yml on main");
-                if (Text(run, "conclusion") is not ("failure" or "timed_out")) return Leave("not failure or timed_out");
+                if (!Red(Text(run, "conclusion"))) return Leave("not failure or timed_out");
                 if (run.GetProperty("run_attempt").GetInt32() != 1) return Leave("a run is re-run once");
                 var newer = Read("api", $"{prefix}/actions/runs?branch=main&event=push&per_page=10").GetProperty("workflow_runs");
-                if (newer.EnumerateArray().Any(r => Text(r, "path") == ".github/workflows/ci.yml" &&
+                if (newer.EnumerateArray().Any(r => Same(Text(r, "path"), ".github/workflows/ci.yml") &&
                     r.GetProperty("id").GetInt64() != runId && r.GetProperty("created_at").GetDateTimeOffset() >
                     run.GetProperty("created_at").GetDateTimeOffset())) return Leave("a newer push run of ci.yml exists on main");
                 var jobs = Read("api", $"{prefix}/actions/runs/{runId}/jobs?per_page=100").GetProperty("jobs").EnumerateArray().ToArray();
-                if (jobs.Any(j => Text(j, "conclusion") == "cancelled")) return Leave("a job was cancelled");
-                var timeouts = jobs.Where(j => Text(j, "conclusion") == "timed_out").ToArray();
-                if (timeouts.Any(j => !j.GetProperty("labels").EnumerateArray().Any(l => l.GetString() is "windows-latest" or "windows-11-arm")))
+                if (jobs.Any(j => Same(Text(j, "conclusion"), "cancelled"))) return Leave("a job was cancelled");
+                var timeouts = jobs.Where(j => Same(Text(j, "conclusion"), "timed_out")).ToArray();
+                if (timeouts.Any(j => !j.GetProperty("labels").EnumerateArray().Any(l => Same(l.GetString(), "windows-latest") || Same(l.GetString(), "windows-11-arm"))))
                     return Leave("a non-Windows job timed out");
-                var gates = new HashSet<string> { "quality-gate" };
-                if (jobs.Any(j => Regex.IsMatch(Text(j, "name"), @"^product(?: \(|$)") &&
-                    Text(j, "conclusion") is "failure" or "timed_out")) gates.Add("product-complete");
-                var failed = new Dictionary<string, string[]>();
-                foreach (var job in jobs.Where(j => Text(j, "conclusion") == "failure" && !gates.Contains(Text(j, "name"))))
-                    failed.Add(Text(job, "name"), FailedTests(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"])));
+                var gates = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "quality-gate" };
+                if (jobs.Any(j => Regex.IsMatch(Text(j, "name"), @"^product(?: \(|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) &&
+                    Red(Text(j, "conclusion")))) gates.Add("product-complete");
+                var failed = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+                foreach (var job in jobs.Where(j => Same(Text(j, "conclusion"), "failure") && !gates.Contains(Text(j, "name"))))
+                    failed[Text(job, "name")] = FailedTests(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]));
                 var issues = OpenIssue.Parse(gh(["issue", "list", "--repo", repository, "--label", FlakeReport.FlakyLabel,
                     "--state", "open", "--limit", "200", "--json", "number,title,body,author"]));
                 var decision = timeouts.Length > 0 && failed.Count == 0 ? new(true, null, Array.Empty<Match>()) : Decide(failed, issues);
                 if (!decision.Rerun || dryRun) return decision;
                 gh(["run", "rerun", runId.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--failed"]);
                 var evidence = new List<string> { $"Re-ran failed jobs of run {runId} once from attempt=1; GitHub records the next attempt. A repeated failure stays red." };
-                foreach (var job in jobs.Where(j => Text(j, "conclusion") is "failure" or "timed_out" && !gates.Contains(Text(j, "name"))))
+                foreach (var job in jobs.Where(j => Red(Text(j, "conclusion")) && !gates.Contains(Text(j, "name"))))
                 {
                     var name = Text(job, "name");
-                    var reason = Text(job, "conclusion") == "timed_out" ? "Windows timeout" :
-                        "known flake: " + string.Join("; ", decision.Matched.Where(m => m.Job == name).Select(m => $"{m.Test} (issue #{m.Issue})"));
+                    var reason = Same(Text(job, "conclusion"), "timed_out") ? "Windows timeout" :
+                        "known flake: " + string.Join("; ", decision.Matched.Where(m => Same(m.Job, name)).Select(m => $"{m.Test} (issue #{m.Issue})"));
                     evidence.Add($"job={job.GetProperty("id")} name={name} attempt=1 reason={reason}");
                 }
                 Emit(string.Join("\n", evidence), true);

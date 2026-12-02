@@ -29,10 +29,12 @@ public sealed class RerunKnownFlakesTests
         Assert.Equal(["AgentBridge.Core.Tests.Thing.Other", "AgentBridge.Transport.Tests.ChannelTests.Revalidation_waits", "history.spec.mjs:43"],
             RerunKnownFlakesCommand.FailedTests(log + "\n" + log));
         Assert.Empty(RerunKnownFlakesCommand.FailedTests("Build FAILED. error CS1002"));
+        Assert.Empty(RerunKnownFlakesCommand.FailedTests("  failed A.B.C.Method [1 s]"));
+        Assert.Equal(["A.B.C", "a.b.c"], RerunKnownFlakesCommand.FailedTests("  Failed A.B.C [1 s]\n  Failed a.b.c [1 s]"));
     }
 
     [Theory]
-    [InlineData("A.B.C.Method", 1)] [InlineData("A.B.C", null)] [InlineData("A.B.C.Method.More", null)]
+    [InlineData("A.B.C.Method", 1)] [InlineData("a.b.c.method", 1)] [InlineData("A.B.C", null)] [InlineData("A.B.C.Method.More", null)]
     [InlineData("file.spec.mjs:43", null)] [InlineData("motion.spec.mjs:20", null)] [InlineData("deep.spec.mjs:7", null)]
     [InlineData("reduced-motion.spec.mjs:20", 4)] [InlineData("file.spec.mjs:430", 2)] [InlineData("X.Y.Z", null)]
     public void Only_standalone_names_in_trusted_issues_count(string test, int? issue) =>
@@ -54,6 +56,29 @@ public sealed class RerunKnownFlakesTests
         if (scenario == 3) failed["w"] = ["A.B.C.Method", "New.Real.Failure"];
         if (scenario == 4) failed["b"] = [];
         Assert.Equal(rerun, RerunKnownFlakesCommand.Decide(failed, Issues).Rerun);
+    }
+
+    [Theory]
+    [InlineData("known", "owner/repo", true)] [InlineData("known", ".github/workflows/ci.yml", true)]
+    [InlineData("known", "push", true)] [InlineData("known", "main", true)]
+    [InlineData("known", "failure", true)] [InlineData("timeout-run", "timed_out", true)]
+    [InlineData("newer", ".github/workflows/ci.yml", false)] [InlineData("cancelled-job", "cancelled", false)]
+    [InlineData("windows-timeout", "timed_out", true)] [InlineData("windows-timeout", "windows-latest", true)]
+    [InlineData("arm-timeout", "windows-11-arm", true)] [InlineData("complete-failure", "product (", true)]
+    [InlineData("complete-failure", "failure", true)] [InlineData("complete-timeout", "timed_out", true)]
+    [InlineData("gate", "quality-gate", true)] [InlineData("complete-failure", "product-complete", true)]
+    [InlineData("case-duplicate", "", true)]
+    public void Legacy_comparisons_ignore_case_without_losing_rerun_evidence(string scenario, string upper, bool eligible)
+    {
+        var fake = new Fake(scenario);
+        using var output = new StringWriter();
+        Assert.Equal(0, RerunKnownFlakesCommand.Run(["--run-id", "100", "--repository", "owner/repo"], output, args =>
+        { var text = fake.Gh(args); return upper.Length == 0 ? text : text.Replace(upper, upper.ToUpperInvariant(), StringComparison.Ordinal); }));
+        Assert.Contains(eligible ? "Covered failures:" : "Left as it is:", output.ToString(), StringComparison.Ordinal);
+        Assert.Equal(eligible, fake.Calls.Any(c => c[0] == "run"));
+        if (scenario == "newer") Assert.Contains("a newer push run", output.ToString(), StringComparison.Ordinal);
+        if (eligible) Assert.Contains(fake.Timeout ? "reason=Windows timeout" : "reason=known flake: A.B.C.Method (issue #1)", output.ToString(), StringComparison.Ordinal);
+        if (scenario == "case-duplicate") Assert.Contains("job=9 name=PRODUCT (WINDOWS-LATEST) attempt=1 reason=known flake: A.B.C.Method (issue #1)", output.ToString(), StringComparison.Ordinal);
     }
 
     [Theory]
@@ -157,6 +182,7 @@ public sealed class RerunKnownFlakesTests
                 case "arm-timeout": job["labels"] = new JsonArray("windows-11-arm"); break;
                 case "linux-timeout": case "linux-flake": job["labels"] = new JsonArray("ubuntu-latest"); break;
                 case "no-jobs": jobs.Clear(); break;
+                case "case-duplicate": jobs.Add(Job(9, "PRODUCT (WINDOWS-LATEST)", "failure")); logs["9"] = logs["7"]; logs["7"] = "  Failed New.Real.Failure [1 s]"; break;
             }
             if (scenario.StartsWith("gate", StringComparison.Ordinal) || scenario.StartsWith("complete", StringComparison.Ordinal)) jobs.Add(Job(8, "quality-gate", "failure"));
             if (scenario.StartsWith("complete", StringComparison.Ordinal))
