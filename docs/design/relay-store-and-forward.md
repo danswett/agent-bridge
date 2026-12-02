@@ -50,6 +50,11 @@ a message. Inert authenticated key records now use conditional shared storage an
 the current trusted roster's hostSign; record versions advance monotonically and
 stale sender versions fail visibly. ECDH replacement changes host identity and
 remains deferred, as do the durable admission profile and production wiring.
+An inert `RelayMessageComposer` now resolves that store before sealing a fresh
+message, retaining the exact key version and composition time. Key-resolution
+refusals surface as `key-unavailable`; a caller-supplied original composition is
+reused only for the unchanged binding/body, never resealed on retry. It adds no
+admission, durable sender retention or runtime caller.
 
 Existing lite envelopes expire after 120 seconds and require a present sender.
 Do not extend or bypass that validator to drain an old queue. Define and review
