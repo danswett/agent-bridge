@@ -12,6 +12,15 @@ it costs. It also holds the plan for growing the tests into a harness we can rep
 developer's inner loop to a release. [catalog.yml](catalog.yml) lists every suite, existing and
 planned, and is the source of truth the tooling below reads.
 
+The native quality CLI retains the host-class weights splitter:
+`dotnet run --project tools/AgentBridge.Quality -- host-shards --shard 1 --of 3`.
+It prints the same inclusion filter for shards 1..N-1 and exclusion filter for the last
+shard; unlisted classes always reach the last shard and suffix collisions stay together.
+`--weights FILE` overrides `quality/baselines/host-test-class-seconds.json`; `--of` defaults
+to 3. One shard prints an empty line; invalid numbers or an empty multi-shard filter fail.
+`HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
+to the existing quality-tool product tests, without a PowerShell process or workflow change.
+
 | Read | For |
 |---|---|
 | [catalog.yml](catalog.yml) | Every suite: kind, ring, platforms, runner, triggers, command, baseline, status |
@@ -34,7 +43,15 @@ The registry discovers handlers once at startup and supplies arguments without t
 Parse new options in that file; do not edit `Program.cs` or its legacy shared option lists.
 Help order is the attribute's optional numeric order (default 100), then verb ordinally;
 existing commands keep their historical order. Duplicate verbs or invalid signatures fail startup.
-Add focused dispatch tests and update the full help snapshot in `CommandRegistryTests`.
+Add focused command tests and a NEW `tests/AgentBridge.Quality.Tests/CommandPins/<verb>.json`;
+do not edit a shared help snapshot, dispatch list or argument switch.
+Each pin has `Order` (the command's numeric order, pinned against accidental reordering),
+`Args` (use `$REPO` for the throwaway repository), `Code` (null means
+`ArgumentException`), `Text` (an ordinal expected substring), and `Usage` (exact help
+lines, including indentation; a final empty string pins a trailing source newline).
+The registry tests discover every pin, reject missing/orphan pins, dispatch with
+`MemberData`, and compare the complete help exactly in registry order. Only source
+checkout line endings are adapted; LF block separators and the final newline stay pinned.
 
 ## 1. Where we are (2026-11-02)
 
@@ -943,6 +960,16 @@ reads the mirror. Overriding only the package sources (`--source`) isn't enough:
 tries nuget.org from `nuget.config`, and its NU1900 warning is an error here. Unset, nothing
 changes, and the committed `nuget.config`, which CI uses, keeps nuget.org.
 
+**Additive offline native generator:** `agent-bridge-quality nuget-mirror-config --out FILE
+[--mode generic|ab-ci] [--source-file FILE]` reads source text verbatim from stdin or a
+fixture file, never a source-valued argument. It writes only a new, explicitly supplied
+owned output, refusing overwrite; it does not apply settings or restore packages.
+Generic mode preserves the raw absolute URI/folder as the sole package and audit source.
+`ab-ci` permits only HTTPS `packagefeedproxy.microsoft.io` without userinfo, any explicit
+port (including `:443`), query or fragment; it writes the normalized URI, requires the
+three committed nuget.org SHA256 certificates and clears fallback folders. Errors/status
+never echo input. Existing PowerShell builders, tests, callers and CI wiring remain active.
+
 ### CI: speed, runners and what gates main
 
 Owner decisions of Nov 22 and 23, 2026 (recorded on #2454 by the Chief; Part of #2454 and #2225). The target is a pull
@@ -1203,6 +1230,19 @@ FAST's job graph, packing, uploads and failure policy stay unchanged. Build-only
 activation is A3; FULL/release/Pages migration and merge-rule wiring remain A3/B.
 No CI-minutes saving is claimed by this extraction. The offline fixtures use stand-ins,
 never a real app or scanner; `CiAppJobTests` runs them in the Quality test suite.
+
+**A3a: additive FULL graph, not complete.** `app-full.yml` is a callable-only,
+currently uncalled x64 build/pack, strict self-test and SBOM definition using the
+A2 helpers. It revalidates the successful main-push FAST run's exact SHA and
+version counter before checkout; its artifacts have separate `full-` names.
+It snapshots the published bytes before running the app and grants no signing
+or release writes. Its caller must grant `actions: read` and `contents: read`.
+Both preparatory jobs are cataloged alongside the existing FAST app entries;
+FAST, `full-gate`, release and Pages contracts are unchanged.
+Installer/signing/provenance (A3b), publication and
+attestation (A3c), and activation/FAST removal/gate migration (B) remain pending;
+the existing three-stage self-test/join activation is not implemented by A3a.
+`pwsh build/test-app-full.ps1` exercises only its guard with fake metadata.
 
 ### Independent review depth
 

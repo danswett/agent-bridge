@@ -119,8 +119,8 @@ public sealed record AgentPolicy
                             if (!Object(i.Value, "agents.inbound.exclude", problems, out var exclude)) { return Denied(problems); }
                             foreach (var e in exclude.EnumerateObject())
                             {
-                                if (e.Name == "sessions") { policy = policy with { ExcludedSessions = Strings(e.Value, "agents.inbound.exclude.sessions", problems) ?? [] }; }
-                                else if (e.Name == "workspaces") { policy = policy with { ExcludedWorkspaces = Strings(e.Value, "agents.inbound.exclude.workspaces", problems) ?? [] }; }
+                                if (e.Name == "sessions") { policy = policy with { ExcludedSessions = Strings(e.Value, "agents.inbound.exclude.sessions", problems, keep: int.MaxValue) ?? [] }; }
+                                else if (e.Name == "workspaces") { policy = policy with { ExcludedWorkspaces = Strings(e.Value, "agents.inbound.exclude.workspaces", problems, keep: int.MaxValue) ?? [] }; }
                                 else { Unknown($"agents.inbound.exclude.{e.Name}", problems); }
                             }
                         }
@@ -273,11 +273,13 @@ public sealed record AgentPolicy
         return fallback;
     }
 
-    static List<string>? Strings(JsonElement v, string path, List<string> problems)
+    // keep bounds a list that grants: a name past it grants nothing. An exclude list denies, so it is never cut:
+    // a dropped name there would be reachable, with nothing said.
+    static List<string>? Strings(JsonElement v, string path, List<string> problems, int keep = 64)
     {
         if (v.ValueKind == JsonValueKind.Array && v.EnumerateArray().All(e => e.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(e.GetString())))
         {
-            return v.EnumerateArray().Select(e => e.GetString()!).Distinct().Take(64).ToList();
+            return v.EnumerateArray().Select(e => e.GetString()!).Distinct().Take(keep).ToList();
         }
         problems.Add($"{path} is not a list of names, so it is empty");
         return null;

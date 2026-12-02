@@ -701,7 +701,7 @@ suites:
     where: ci.yml light
     status: exists
 
-  - id: host-shards-script
+  - id: host-shards
     validation_plan: native
     kind: unit
     ring: 0
@@ -710,9 +710,10 @@ suites:
     # lost or run twice, the same split every time, balanced by the committed per-class seconds. Offline.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/host-shards.ps1, quality/test-host-shards.ps1, quality/baselines/host-test-class-seconds.json]
-    command: pwsh -NoProfile -File quality/test-host-shards.ps1
-    where: ci.yml light
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/HostShards.cs, tests/AgentBridge.Quality.Tests/HostShardsTests.cs, quality/baselines/host-test-class-seconds.json]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~HostShardsTests"
+    where: ci.yml product
     status: exists
 
   - id: rerun-known-flakes
@@ -823,8 +824,8 @@ suites:
     # projects pack-app.ps1 publishes, and the packaging inputs are. app-package-host adds the
     # host's own closure.
     triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/release-notes.ps1, build/notices/**, LICENSE, design/**]
-    command: see ci.yml app and app-installer jobs
-    where: ci.yml app, app-installer
+    command: see ci.yml app and app-installer jobs; app-full.yml is an uncalled additive definition
+    where: ci.yml app, app-installer; app-full.yml verify, app
     # Arm64 packaging and both installers run after merge (#3208); app (win-x64) blocks.
     tier: post-merge
     tier_jobs: [app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
