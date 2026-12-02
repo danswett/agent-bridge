@@ -103,8 +103,8 @@ Read again while the host runs:
 uses this machine's local host pipe and the session's `AGENT_BRIDGE_TOKEN`, with
 the same own-account lite identity, off and kill gates as `fleet.find`; no HA fallback.
 IDs are exact live `agent_bridge_` nodes, bare 16 lowercase hex digits, or full canonical
-UUIDs explicitly published and bound to the node by the roster. Names are display only;
-`--name`, names, fragments and normalization are refused, never retried or retargeted.
+UUIDs explicitly published and bound to the node by the roster. ID selectors still refuse
+names, fragments and normalization, and are never retried or retargeted.
 Only idle, working, waiting, agents and shell sessions on online machines qualify.
 `--machine` pins an exact device ID (32 hex digits), never a displayed machine name.
 The CLI validates every returned candidate against the requested ID and pin.
@@ -113,6 +113,19 @@ Unknown, stale or offline IDs are loud refusals naming the ID, including legacy 
 Exits: 0 one live match; 2 invalid selector/usage; 4 ambiguous (all candidate machines shown);
 5 refused with reason; 6 unreachable/invalid host response with stage and reason.
 Fleet scripts will call this command in S5; this change does not update those scripts.
+
+`agent-bridge-host fleet list [--json] [--profile <name>]` reads the existing
+paged `fleet.list` snapshot, including native fleet names, offline machines and
+machines without sessions. JSONL has one `{machine, sessions}` object per machine;
+plain output lists each machine followed by its sessions. Nothing is changed.
+
+`sessions find --name <exact> [--machine <device-ID>] [--json] [--profile <name>]`
+discovers exact, case-sensitive native roster names, not session titles or HA names.
+It reads every page before producing output and refuses incomplete online registries.
+Only live, non-stale matches qualify. JSONL has one roster session per candidate,
+including the exact machine ID. Exit 3 means no match; exit 4 refuses ambiguity and
+lists every candidate. A device-ID pin can disambiguate. This is discovery only:
+names do not route actions, and `fleet.find` remains exact-ID-only.
 
 ## Host enrollment descriptor (dormant)
 
