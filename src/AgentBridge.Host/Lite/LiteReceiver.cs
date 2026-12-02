@@ -102,7 +102,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         }
         var query = deliver as ILiteReplayQuery;
         var replay = false;
-        switch (Replays.Add(key, body.Principal.SenderId))
+        switch (Replays.Add(key, out var generation, body.Principal.SenderId))
         {
             case ReplayStore.Result.Seen:
                 if (query is null) { return Refuse(Replay, body.Request); }
@@ -110,21 +110,21 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             case ReplayStore.Result.Full: return Refuse(Busy, body.Request, LiteRefusalCause.ReplayFull);
         }
         long rateToken = 0;
-        if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { return Done(key, Refuse(Rate, body.Request)); }
+        if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { return Done(key, generation, Refuse(Rate, body.Request)); }
         LiteDelivery result; try { result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct); }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, "unconfirmed", DeliveryFailed); } throw; }
-        catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, "unconfirmed", DeliveryFailed); } return Refuse(DeliveryFailed, body.Request); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
+        catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Refuse(DeliveryFailed, body.Request); }
         // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
         // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
         if (!replay && !result.Typed && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
         if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
-        { return Done(key, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch)); }
+        { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch)); }
         var ack = result.Typed && result.Outcome is null or LiteKind.Delivered
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch)
             : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery);
         // A refused reoffer says nothing about the first attempt; only a lane outcome can advance its receipt.
-        return replay && ack.Status == "refused" ? ack : Done(key, ack);
+        return replay && ack.Status == "refused" ? ack : Done(key, generation, ack);
 
         LiteAck Refuse(string code, string request = "", LiteRefusalCause? cause = null)
         {
@@ -134,7 +134,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     }
 
     // What this id's first attempt became, for a later receipt lookup.
-    LiteAck Done(string key, LiteAck ack) { Replays.Record(key, ack.Status, ack.Code); return ack; }
+    LiteAck Done(string key, long generation, LiteAck ack) { Replays.Record(key, generation, ack.Status, ack.Code); return ack; }
 }
 
 // Verified request ids, in memory (a restart forgets them; the 120 s envelope lifetime bounds that; durable store is R6).
@@ -148,30 +148,33 @@ public sealed class ReplayStore(TimeProvider time)
     // What the first attempt became (docs/protocol/agent-lite.md "Receipt lookup", #3875): a state and nothing else, never the text.
     public readonly record struct Outcome(string State, string? Code);
     // The signed principal of the original request (a session, or a script's identity) keeps one sender from reading another's outcome on the same host.
-    readonly record struct Entry(DateTimeOffset Until, Outcome Outcome, string Principal);
+    readonly record struct Entry(DateTimeOffset Until, Outcome Outcome, string Principal, long Generation);
     readonly Dictionary<string, Entry> ids = new(StringComparer.Ordinal);
     readonly object gate = new();
+    long nextGeneration;
     public int Count { get { lock (gate) { return ids.Count; } } }
-    public Result Add(string key, string principal = "")
+    public Result Add(string key, out long generation, string principal = "")
     {
+        generation = 0;
         lock (gate)
         {
             var now = time.GetUtcNow();
-            if (ids.TryGetValue(key, out var seen) && seen.Until > now) { return Result.Seen; }
+            if (ids.TryGetValue(key, out var seen) && seen.Until > now) { generation = seen.Generation; return Result.Seen; }
             if (ids.Count >= Max)
             {
                 foreach (var k in ids.Where(p => p.Value.Until <= now).Select(p => p.Key).ToList()) { ids.Remove(k); }
                 if (ids.Count >= Max) { return Result.Full; }
             }
-            ids[key] = new(now + Lifetime, new Outcome("in-flight", null), principal);
+            generation = ++nextGeneration;
+            ids[key] = new(now + Lifetime, new Outcome("in-flight", null), principal, generation);
             return Result.Added;
         }
     }
 
-    // Delivered is terminal: an older overlapping delivery or replay can finish after its confirmation.
-    public void Record(string key, string state, string? code)
+    // Fence expired attempts from a replacement entry; delivered stays terminal within its own generation.
+    public void Record(string key, long generation, string state, string? code)
     {
-        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = new(state, code) }; } }
+        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Generation == generation && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = new(state, code) }; } }
     }
 
     // Looks an id up without adding it: null when it is unknown, expired, or was made by another principal.

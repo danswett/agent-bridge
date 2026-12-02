@@ -231,7 +231,7 @@ public class LiteReceiverTests
     public async Task The_replay_table_is_bounded_and_a_full_one_refuses_as_busy()
     {
         using var r = new Rig();
-        for (var i = 0; i < ReplayStore.Max; i++) { Assert.Equal(ReplayStore.Result.Added, r.Receiver.Replays.Add("x/" + i)); }
+        for (var i = 0; i < ReplayStore.Max; i++) { Assert.Equal(ReplayStore.Result.Added, r.Receiver.Replays.Add("x/" + i, out _)); }
         Refused(await r.Send(r.Request()), LiteReceiver.Busy);
         Assert.Contains(r.Log, l => l.EndsWith("cause=ReplayFull", StringComparison.Ordinal) && l.Contains(Id("1")));
         r.Time.Advance(TimeSpan.FromSeconds(151));
@@ -485,6 +485,55 @@ public class LiteReceiverTests
         finally { older.SetResult(new LiteDelivery(false, null) { Outcome = stale }); await pending; }
         Assert.Equal(stale.ToString().ToLowerInvariant(), (await pending).Status);
         Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
+    }
+
+    sealed class ReusedReceipt(Task<LiteDelivery> older, Task<LiteDelivery> replacement, bool replay) : ILiteDeliver, ILiteReplayQuery
+    {
+        int offers;
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
+            ++offers == 1 ? replay ? Task.FromResult(new LiteDelivery(false, null) { Outcome = LiteKind.Pending }) : older : replacement;
+        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => older;
+    }
+
+    [Theory]
+    [InlineData(false, "delivered", "agent-a1")]
+    [InlineData(true, "delivered", "agent-a1")]
+    [InlineData(false, "delivered", "agent-c3")]
+    [InlineData(true, "pending", "agent-a1")]
+    [InlineData(false, "failed", "agent-a1")]
+    [InlineData(false, "cancelled", "agent-a1")]
+    public async Task An_expired_delivery_or_replay_cannot_record_an_outcome_for_a_reused_request_id(bool replay, string outcome, string session)
+    {
+        var older = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replacement = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var r = new Rig(custom: new ReusedReceipt(older.Task, replacement.Task, replay));
+        using var cancel = new CancellationTokenSource();
+        var request = r.Request();
+        if (replay) { Assert.Equal("pending", (await r.Send(request)).Status); }
+        var pending = r.Receiver.ReceiveAsync(r.Channel, request, cancel.Token);
+        r.Time.Advance(ReplayStore.Lifetime + TimeSpan.FromSeconds(1));
+        var current = r.Send(r.Request(text: "replacement", session: session));
+        try
+        {
+            Assert.False(pending.IsCompleted);
+            Assert.False(current.IsCompleted);
+            Receipt(await r.Send(r.Probe(session: session)), "in-flight", Id("1"));
+            if (outcome == "cancelled") { cancel.Cancel(); older.SetCanceled(cancel.Token); }
+            else if (outcome == "failed") { older.SetException(new InvalidOperationException("boom")); }
+            else { older.SetResult(outcome == "delivered" ? new LiteDelivery(true, null) : new LiteDelivery(false, null) { Outcome = LiteKind.Pending }); }
+            if (outcome == "cancelled") { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending); }
+            else { await pending; }
+            Receipt(await r.Send(r.Probe(session: session)), "in-flight", Id("1"));
+            if (session != "agent-a1") { Assert.Equal("unknown", (await r.Send(r.Probe())).Status); }
+        }
+        finally
+        {
+            older.TrySetResult(new LiteDelivery(true, null));
+            replacement.SetResult(new LiteDelivery(false, "busy"));
+            await current;
+        }
+        Refused(await current, "busy");
+        Receipt(await r.Send(r.Probe(session: session)), "refused:busy", Id("1"));
     }
 
     [Theory]
