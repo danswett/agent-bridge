@@ -73,7 +73,7 @@ public sealed class FleetLaunchNamesTests : IDisposable
     [InlineData("")]
     [InlineData("bad/name")]
     [InlineData("bad:name")]
-    [InlineData("                                                                  ")]
+    [InlineData("   ")]
     [InlineData("12345678901234567890123456789012345678901234567890123456789012345")]
     [InlineData(" SG Quality Lead")]
     [InlineData("SG Quality Lead\n")]

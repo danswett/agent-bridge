@@ -177,7 +177,9 @@ All members are required unless noted.
   `since` today; the planned contract adds optional `startedAt`, omitted when unobservable.
   Today's relay refuses that field (`RosterFields.cs:26,68`); deploy the reviewed new
   allow-list before its publisher. Optional `sessionRole` (`one-shot` or `lead`, #4745, [roster.md](../protocol/roster.md))
-  is allowed too, only toward a relay that advertises `rosterSessionRole`. No other field becomes allowed. No `cwd`,
+  is allowed too, only toward a relay that advertises `rosterSessionRole`. Optional `displayRole`
+  (`lead`, `builder`, `reviewer`, `helper`) is separately negotiated with `rosterDisplayRole`;
+  see [roster.md](../protocol/roster.md). These additions do not allow arbitrary fields. No `cwd`,
   `repository`, `branch`, `model`, `question`, `title`, summaries, counts of tokens, or anything
   from a prompt or a folder.
 * **name** (optional). Present only when the session has a name that came from an allowed source
@@ -393,7 +395,7 @@ A session name is **display text from an untrusted source**. This section says w
 from, who can set one, and how it is marked.
 
 * **Where a name comes from.** Only an explicit host-owned **fleet name that a person set**
-  (or the fixed launch rule), for Copilot, Claude and Codex alike. Without enrollment a
+  (or the bounded generic launch rule below), for Copilot, Claude and Codex alike. Without enrollment a
   session is listed unnamed. #2359 found missing enrollment, not a duplicate/scope failure.
   Transcript/title/summary, first prompt, workspace and HA/folder labels are never sources.
   `user_named` is ignored and has no traceable person setter in the host; never infer consent.
@@ -405,10 +407,13 @@ from, who can set one, and how it is marked.
   acting ops (local-pipe.md:101, 104). S-N1 owns the Windows app enrollment entry
   point and disclosure/warning on the existing CLI `rename` path; legacy slice 7 consumes it,
   not a second rename implementation. The Mac and iOS apps and the PWA are not app callers
-  (local-pipe.md:102) and cannot rename sessions. The owner-approved launch exception accepts
-  explicit `fleetName` only for a new host-created session: `SG ` plus one of `Chief of Staff`,
-  `Engineering Lead`, `Quality Lead`, `Product Lead`, `Creative Lead`, `Migration Lead`, `SRE Lead`,
-  `Reviewer [A-Z]`, or `(Builder|Worker) [0-9]{1,4}` (exact, ASCII). Live local/readable account matches
+  (local-pipe.md:102) and cannot rename sessions. The launch rule accepts explicit `fleetName`
+  only for a new host-created session: 1 to 64 ASCII characters from `A-Za-z0-9 _.+()-`,
+  with no surrounding whitespace (`FleetNames.IsValidName` plus the untrimmed-name check).
+  Generic names follow the accepted [roster-anchor R3a design row](roster-anchor.md#6-implementation-slices-dependency-order),
+  not a new owner approval of names. The [18:40/18:42/18:46 PT owner decisions](../owner-decisions.md#dec-1-2026)
+  record display-role admission, the routing/binding clarification and the real-time roster target;
+  names and display roles confer no routing or authorization evidence. Live local/readable account matches
   are refused; in-flight names stay reserved through late registration. The host logs only name,
   new session id and caller. Agent rename/self-launch refusals remain. Fresh `fleetNames.launchRule`
   in config defaults on when absent; off/invalid/unreadable refuses (App setter: #1832). Names are stored
@@ -477,7 +482,7 @@ resolved machine/node, never a node ID typed by a person.
 -> { "result": "notFound",   "fleetScope": "<account id>" }
 ```
 
-**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves only from live roster rows; full UUIDs require the published node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. Unknown, stale or offline IDs now produce a loud `refused:` reason naming the ID, not the legacy `notFound`/`offline` responses above. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the current protocol](../protocol/agent-operations.md#fleetfind). Names are display only; role-ID code/claims remain paused.
+**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves only from live roster rows; full UUIDs require the published node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. Unknown, stale or offline IDs now produce a loud `refused:` reason naming the ID, not the legacy `notFound`/`offline` responses above. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the current protocol](../protocol/agent-operations.md#fleetfind). Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
 
 Every `session` and candidate holds typed fields only; **the session name is never echoed back**.
 Where a reply includes a machine object, session or candidate, it may also carry `machineName`
@@ -692,7 +697,7 @@ first draft of this note.
 | 2a | #1400 part one, relay: allow-list, host-only put, in-memory registry, `registry-get` paged one machine per frame, size and rate refusals | L* | 1 | Allow-list pin (seeded prompt, path and token never appear); other account never sees it; not in blob, log or metrics; unknown member refused; over 16 KiB refused with the socket open; a 64-machine-equivalent get never builds a frame over 24 KiB; stale `seq` and old epoch refused |
 | 2b | #1400 part two, relay: `registry-subscribe` and `registry-changed`, same-account fan-out, offline within 60 s, forgotten machines dropped | M* | 2a | Offline within 60 s with the clock faked; fan-out stays in the account; count equals the host's; forgotten machine's record gone |
 | 3a | Host publisher: debounce, heartbeat, epoch and seq, truncation with `total`, per-machine off switch | L* | 1 | Debounce and heartbeat timing with a fake clock; restart gives a new epoch that readers accept; 65 sessions give 64 and `truncated`; off switch sends an empty list |
-| 3b | Existing host-owned setting/CLI and fixed SG launch rule (`FleetNames.cs:11-54`, `Program.cs:162-181`, `FleetLaunchNames.cs:36-76`); new enrollment UX is S-N1, not another rename op | L* historical | 3a | Retain source/filter/caller refusals; S-N1 adds disclosure, warning and squat cases; signing remains #1776 |
+| 3b | Existing host-owned setting/CLI and bounded generic new-session launch rule (1-64 ASCII `A-Za-z0-9 _.+()-`, no surrounding whitespace; `FleetNames.IsValidName`, `FleetLaunchNames.RunAsync`); new enrollment UX is S-N1, not another rename op | L* historical | 3a | Retain source/filter/caller refusals; S-N1 adds disclosure, warning and squat cases; signing remains #1776 |
 | RC | **Reader core** in the host (C#) and the shared test vectors: host as a registry client (`registry-get`, `registry-subscribe`, `removed` handling), 60 s liveness, epoch/seq/at order, 24 h cache and revocation purge, signature and roster-key check once `hostSign` exists | M* | 1, 2b | Fake clock for liveness; old epoch and replayed `seq` refused; restart accepted; a forgotten machine that reconnects with its old epoch and a higher `seq` accepted after `removed`; cache purged on `removed` and on a get that omits the machine; unsigned record never `verified`; shared vectors replay the same in every client; PWA and Apple readers are in slices 6 and 8 |
 | 4 | Existing agent-only `fleet.list` (`FleetList.cs:140-154,215-227`); RC cache remains future | L historical | RC, 3a, #1401 | No-hello/read-scope refusals; account isolation; names only as explicit content; audit before read |
 | 5 | Existing name-only `fleet.find` (`FleetList.cs:161-204`); #2360 changes only verified duplicate selection after external RC | M* historical | 4, RC | Production live names unverified; current verified fixtures ambiguous; future provably newest found, equal/close/unprovable ambiguous; scope and incomplete/unverified precedence unchanged |
@@ -778,7 +783,8 @@ Hosted failing-first red proof/output; no live changes; wrapper #605 separate. Q
    as online with no sessions, not as missing.
 3. **Names are untrusted display text** (Engineering, Trust). #2360 confirms: a name is published only
    if a person set it on the host on purpose (`session.rename`, app and host CLI only), or a launch-time
-   `fleetName` matches the fixed SG list for a new host-created session (agents still cannot self-launch).
+   `fleetName` follows the accepted roster-anchor R3a generic rule for a new host-created session:
+   1-64 ASCII `A-Za-z0-9 _.+()-`, no surrounding whitespace (agents still cannot self-launch).
    Stored in host state, never read from a transcript (Claude `aiTitle` is
    model-written), `workspace.yaml` (Copilot may fill it from the first prompt), prompt or folder;
    ASCII filter; agents get typed fields from `fleet.find` and `fleet.list`, and names only on
