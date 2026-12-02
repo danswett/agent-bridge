@@ -89,5 +89,6 @@ public sealed partial class SessionDetails : UserControl
     }
 
     void OnEnd(object sender, RoutedEventArgs e) => Card?.End?.Press();
+    async void OnShowWindow(object sender, RoutedEventArgs e) { if (Card?.Window is { } window) { await window.PressAsync(); } }
     void OnResendEnd(object sender, RoutedEventArgs e) => Card?.End?.Resend();
 }

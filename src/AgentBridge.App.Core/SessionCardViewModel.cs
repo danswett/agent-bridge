@@ -60,6 +60,7 @@ public sealed partial class SessionCardViewModel : Observable
     QuestionViewModel? question;
     ReplyViewModel? reply;
     EndSessionViewModel? end;
+    SessionWindowViewModel? window;
     string? orphanText;
     string? orphanNote;
     string? receiptKey;
@@ -297,6 +298,7 @@ public sealed partial class SessionCardViewModel : Observable
     public QuestionViewModel? Question { get => question; private set => Set(ref question, value); }
     public ReplyViewModel? Reply { get => reply; private set => Set(ref reply, value); }
     public EndSessionViewModel? End { get => end; private set => Set(ref end, value); }
+    public SessionWindowViewModel? Window { get => window; private set => Set(ref window, value); }
 
     // An answer typed for a question that changed or went before it was sent: kept, not lost.
     public string? OrphanText { get => orphanText; private set { if (Set(ref orphanText, value)) { Raise(nameof(HasOrphan)); } } }
@@ -424,6 +426,7 @@ public sealed partial class SessionCardViewModel : Observable
         question?.Refresh();
         reply?.Refresh();
         end?.Refresh();
+        window?.Refresh();
         RaiseAll();
     }
 
@@ -510,6 +513,15 @@ public sealed partial class SessionCardViewModel : Observable
         if (stops && end is null) { End = new EndSessionViewModel(session, ctx.Deliveries, name, ctx.Current); }
         else if (!stops && end is not null) { end.Dispose(); End = null; }
         end?.Update(session);
+        var windows = caps.Contains(SessionWindowViewModel.Capability);
+        if (windows && window is null)
+        {
+            Window = new(() => ctx.Host is { } host ? host.CallAsync(SessionWindowViewModel.Op, new { id = session.Id }, TimeSpan.FromSeconds(15))
+                : Task.FromException<System.Text.Json.JsonElement>(new IOException("the machine is not connected")),
+                () => ctx.Current() && ctx.Host?.State == LinkState.Connected, () => Title, ctx.MachineName);
+        }
+        else if (!windows && window is not null) { window.Dispose(); Window = null; }
+        window?.Refresh();
     }
 
     void UpdateReceipt()
@@ -652,6 +664,7 @@ public sealed partial class SessionCardViewModel : Observable
         question?.Detach();
         reply?.Detach();
         end?.Dispose();
+        window?.Dispose();
         receipt?.Dispose();
         EndClosed();
     }
