@@ -13,6 +13,7 @@ public sealed record LaunchConfig
 
     // false turns launching off on this machine: hello leaves sessions.launch out.
     public bool Enabled { get; init; } = true;
+    public bool HiddenConsole { get; init; } = true;
     public IReadOnlyList<WorkspaceConfig> Workspaces { get; init; } = [];
     public string? DefaultWorkspace { get; init; }
     // "auto" (the first installed, in Launchers.All's order) or a launcher id.
@@ -59,6 +60,7 @@ public sealed record LaunchConfig
         {
             var config = Default;
             if (Get(l, "enabled") is { } enabled) { config = config with { Enabled = Bool(enabled, "launch.enabled") }; }
+            if (Get(l, "hiddenConsole") is { } hidden) { config = config with { HiddenConsole = Bool(hidden, "launch.hiddenConsole") }; }
             if (Get(l, "workspaces") is { } workspaces) { config = config with { Workspaces = ReadWorkspaces(workspaces, problems) }; }
             if (Get(l, "defaultWorkspace") is { } dw) { config = config with { DefaultWorkspace = Text(dw, "launch.defaultWorkspace") }; }
             if (Get(l, "defaultAgent") is { } da)

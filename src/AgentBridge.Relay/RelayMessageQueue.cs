@@ -16,7 +16,7 @@ public sealed class RelayQueueException(string code) : Exception("Relay message 
 // No socket handler, background worker, default backend or DI registration activates this queue.
 // Retained receipts make the byte ceiling a permanent mailbox lifetime bound until GC is added.
 public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQueue> log,
-    TimeProvider? time = null, TimeSpan? messageTtl = null)
+    TimeProvider? time = null, TimeSpan? messageTtl = null, RelayMessageBounds? bounds = null)
 {
     public const int MaxDocumentBytes = 192 * 1024, MaxMessages = 1024, MaxCapsuleBytes = 16 * 1024;
     public const string Queued = "queued", DeliveredToHost = "delivered-to-host";
@@ -47,6 +47,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
                 return (ReceiptFor(prior), false);
             }
             if (entries.Count >= MaxMessages) { throw new RelayQueueException("queue-bound"); }
+            CheckAdmissionBounds(entries, offer);
             entries.Add(new(offer.Request, offer.SenderHost, offer.Principal, offer.Session,
                 digest, capsule, clock.GetUtcNow(), Queued));
             return (new Receipt(offer.Request, Queued), true);

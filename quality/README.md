@@ -59,6 +59,18 @@ platform trailing newline. This additive command does not read GitHub or change
 
 ### Adding a native Quality command
 
+`GitPush.Push` is internal child-process support for the future native revert-culprit
+command, not a registered command or a caller cutover. It requires the caller's token,
+appends a reset and authorization header to inherited numbered `GIT_CONFIG_*` entries only in
+the push child's environment, disables tracing, and masks credentials on failures.
+An empty inherited `GIT_CONFIG_COUNT` is treated as unset. Any nonempty inherited
+`GIT_CONFIG_PARAMETERS` is refused before git starts, with a fixed error that never
+echoes its contents: Git applies it after numbered entries, and refusing the entire
+mechanism avoids duplicating Git's quoting parser. Callers must use numbered
+entries for inherited configuration; empty or unset parameters remain supported.
+`GitPushTests` uses the native `AgentBridge.FakeGit` executable offline; it makes no
+network requests. The existing PowerShell command and workflow remain unchanged.
+
 In the command's own file, annotate a static `int` handler taking
 `IReadOnlyList<string> args, TextWriter output` with
 `[QualityCommand("verb", Usage)]`, where `Usage` is its constant help text.
@@ -468,7 +480,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      every one of those steps runs;
    - `product`'s test projects, tested through a solution filter, still under
      `dotnet-coverage` with TRX, `--blame-crash` and the existing `--blame-hang` watchdog.
-     The shared quality command builder also adds crash blame locally. Public crash diagnostics
+     The native Quality `dotnet-test-command COMMAND` builder also adds crash blame locally.
+     It returns a JSON string so callers preserve quoting and whitespace, appends the option
+     only to a leading `dotnet test` without an existing standalone `--blame-crash`
+     (case-insensitive), and never executes the command. Build `tools/AgentBridge.Quality`
+     in Release before invoking the product retry or shard scripts directly. Transformer
+     regressions live in `DotnetTestCommandTests`; the retained
+     `quality/test-product-crash.ps1` checks caller integration and public sequence uploads.
+     Public crash diagnostics
      are meant to be execution-sequence XML only; private crash-dump upload is deferred. Today
      none is uploaded: ci.yml's staging step looks for `*_Sequence.xml`, and VSTest writes
      `Sequence_<guid>.xml` (a workflow fix, Quality's to push).
@@ -1076,7 +1095,9 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   The trigger also exports `ci-run-id` and `ci-run-number` from that completed successful FAST push, for app artifacts and `0.1.<FAST run number>` versions.
   A by-hand run refuses to start its work without a successful FAST push to `main` for its exact commit; it never substitutes a different commit or FULL's own run number.
 * **A red FULL lane opens an issue** (`full-red.yml`: **one open issue per red job**, label `full-red`, a comment on it for each later red commit) and
-  **never holds a merge**: merges continue. It is built (piece 7, `quality/full-red.ps1`, `quality/test-full-red.ps1`, and the workflow `full-red.yml`). It acts only on a Full run **of this repository, on main, started by `workflow_run` or by hand**: a fork's run, a
+  **never holds a merge**: merges continue. `agent-bridge-quality full-red --run-id N --repository OWNER/REPO` implements the alert in `full-red.yml`, using the same workflow token and permissions.
+  Native offline fixtures live in `FullRedCommandTests`; deletion of `quality/full-red.ps1`, `quality/test-full-red.ps1` and their remaining catalog triggers is the follow-up to keep this cut within 400 WHOLE lines.
+  It acts only on a Full run **of this repository, on main, started by `workflow_run` or by hand**: a fork's run, a
   pull request's, and a fork's branch named `main` are passed over, in the script and again in the workflow's `if:`. It finds a job's open issue by the hidden marker
   `<!-- full-red-job:<name> -->` in its body, never by label (Quality may change labels), so a persistently red job is one issue with a comment per commit, not a
   flood; a re-run of a recorded commit adds nothing, and when the job passes again it comments once that it is green and leaves the closing to a person. It lists
@@ -1532,7 +1553,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
     crash; the hunt keeps no sequence log, so it does not name the test.
     No more than 10 new issues are opened in one night;
     more than that is something systemic, read once in the summary. Only the `report` job may
-    write issues: it runs on `main` only and executes `quality/publish-flakes.ps1` from `main` on
+    write issues: it runs on `main` only and executes `agent-bridge-quality publish-flakes`
+    (`--plan FILE --repository OWNER/REPO`, or `--dry-run` to print writes) from `main` on
     the plan, read as data. The summary also gives the runner minutes the night cost.
   - **To confirm a fix** on every OS, run it by hand, narrowed and longer, from a branch, where it
     only says what it would file:
