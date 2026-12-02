@@ -21,6 +21,15 @@ Protected durable payload recovery, batched safe-point draining, per-sender abus
 coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
+The next core foundation supplies an **unwired** `DeliveryQueueStore`: one atomically
+renamed, flushed DPAPI CurrentUser blob per UUID in the private `delivery-queue`
+directory, binding body, authenticated sender/account and exact target process.
+The metadata journal can authenticate a recovered body only for an unambiguous
+never-handed-off enqueue/demotion. Orphans, changed bodies/targets, proven drops and
+any historical handoff cannot become new submissions. No production caller opens
+this store yet, so this foundation does not change `pending` into durable `queued`.
+Startup rebinding, draining and per-sender retention/coalescing remain dependent work.
+
 **Queue-before-rate (Nov 30, 2026 PT, Chief-approved policy):** a lane-eligible
 Copilot offer enters the host queue even after six other offers.
 The aggregate six-per-target/minute window limits agent **handoffs**, not
