@@ -74,6 +74,7 @@ global_triggers:
   # The selector and its tests: a change to them could change its own selection (#487). CI's plan
   # job also runs the whole ring for these, and the paths above, without asking the selector.
   - tools/AgentBridge.Quality/**
+  - src/AgentBridge.Transport/ProfileFolders.cs # linked selector source; cannot select its own tests
   - tests/AgentBridge.Quality.Tests/**
 
 no_test_paths:
