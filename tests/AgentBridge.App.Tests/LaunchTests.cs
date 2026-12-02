@@ -601,11 +601,13 @@ public sealed class LaunchTests : IAsyncLifetime
         main.OpenRequested += c => opened.Add(c.Id);
         var question = Asking(clock.GetUtcNow());
         outcome = _ => AskingResult(question);
-        options = options with { Busy = Waiting, Trust = [question] };
+        options = options with { Busy = Waiting, Trust = [question], AgentLaunch = true };
+        await launch.RefreshAsync();
         ui.Post(() => { launch.Prompt = Long; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "unconfirmed" && launch.Busy != "", "not confirmed, with the machine busy");
         Assert.StartsWith("Not confirmed whether the session started", launch.StatusText);
         Assert.Equal(Long, launch.Prompt);
+        ui.Post(() => launch.MayStartAgents = true);
 
         options = options with { Busy = null, Trust = null };
         await host.SendAsync(Events.SessionUpsert, Make.Session("new-1", updated: Make.T0.AddMinutes(10)) with { Agent = AgentKind.Claude });
@@ -616,6 +618,10 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("", launch.Prompt);
         await Wait.UntilAsync(() => opened.Contains("new-1") && launch.Busy == "", "its card to open, and the busy to go");
         Assert.Single(Sent());
+        Assert.True(launch.MayStartAgents);
+        ui.Post(() => { launch.Prompt = "next"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Length == 2, "the next launch");
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, Sent()[1].GetProperty("agentScope").GetString());
     }
 
     // Engineering's review of #891: a start seen minutes later, with the page left, says so on
