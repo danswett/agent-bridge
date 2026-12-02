@@ -21,6 +21,72 @@ public sealed class GroupMenuTests
     }
 
     static SessionCardViewModel Card(MainViewModel main, string id) => main.AllCards.Single(c => c.Id == id);
+    static GroupHeader Header(MainViewModel main, string id) => main.Sessions.SelectMany(c => c.GroupHeaders).Concat(main.TrailingGroupHeaders).Single(h => h.Id == id);
+
+    [Fact]
+    public async Task A_row_moved_or_unpinned_into_a_collapsed_group_sends_focus_to_its_header_which_names_the_group()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b", "c");
+        var work = main.CreateGroup("Work");
+        main.SetGroupCollapsed(work, true);
+        var a = Card(main, "a");
+        a.WantsRowFocus = true;
+        a.Row!.MoveToGroup(work);
+        Assert.False(a.WantsRowFocus);
+        Assert.Equal("Moved to Work", Header(main, work).Focus);
+        Header(main, work).Actions!.TookFocus();
+        main.SetPinned(Card(main, "b"), true);  // anything that draws the list again: the request is gone
+        Assert.Null(Header(main, work).Focus);
+        main.MoveToGroup(Card(main, "b"), work);  // pinned, so still shown
+        var b = Card(main, "b");
+        b.WantsRowFocus = true;
+        b.Row!.TogglePin();
+        Assert.False(b.WantsRowFocus);
+        Assert.Equal("Unpinned into Work", Header(main, work).Focus);
+    }
+
+    [Fact]
+    public async Task Rename_from_the_header_uses_the_new_group_rules_and_allows_its_own_name()
+    {
+        await using var local = Host();
+        var main = Show(local, "a");
+        var work = main.CreateGroup("Work");
+        main.CreateGroup("Home");
+        var actions = Header(main, work).Actions!;
+        Assert.NotNull(actions.RenameProblem("home"));
+        Assert.NotNull(actions.RenameProblem("  "));
+        Assert.Null(actions.RenameProblem("WORK"));
+        actions.Rename(" Team ");
+        Assert.Equal("Team · 0", Header(main, work).Text);
+    }
+
+    [Fact]
+    public async Task Delete_from_the_header_moves_its_rows_to_Sessions_keeps_pins_and_gives_focus_to_the_first_moved_row()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b", "c", "d");
+        var work = main.CreateGroup("Work");
+        foreach (var id in new[] { "c", "b", "a" }) { main.MoveToGroup(Card(main, id), work); }
+        main.SetPinned(Card(main, "c"), true);
+        Assert.Equal("Work deleted. 2 sessions moved to Sessions", Header(main, work).Actions!.Delete());
+        Assert.Empty(main.Groups);
+        Assert.Equal(["c", "a", "b", "d"], main.Sessions.Select(c => c.Id));
+        Assert.True(Card(main, "c").Pinned);
+        Assert.True(Card(main, "a").WantsRowFocus);
+        Assert.Equal(4, main.AllCards.Count());  // no session ends
+    }
+
+    [Fact]
+    public async Task Deleting_an_empty_group_gives_focus_to_the_next_header()
+    {
+        await using var local = Host();
+        var main = Show(local, "a");
+        var empty = main.CreateGroup("Empty");
+        var next = main.CreateGroup("Next");
+        Assert.Equal("Empty deleted.", Header(main, empty).Actions!.Delete());
+        Assert.NotNull(Header(main, next).Focus);
+    }
 
     [Fact]
     public async Task Move_to_group_lists_every_group_with_its_count_and_the_current_one_marked_and_moves_the_row()
