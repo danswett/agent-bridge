@@ -251,5 +251,36 @@ public sealed class LabNightlyGateCommandTests : IDisposable
         Assert.False(File.Exists(outputFile), "The held gate must leave both workflow outputs unset.");
     }
 
+    [Fact]
+    public void The_gate_restores_the_hosted_product_cache_into_the_builds_package_directory()
+    {
+        var repo = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        YamlMappingNode[] Steps(string workflow, string job)
+        {
+            var yaml = new YamlStream();
+            yaml.Load(new StringReader(File.ReadAllText(Path.Combine(repo, ".github", "workflows", workflow))));
+            return ((YamlSequenceNode)yaml.Documents[0].RootNode["jobs"][job]["steps"])
+                .Children.Cast<YamlMappingNode>().ToArray();
+        }
+        var product = Steps("ci.yml", "product");
+        var source = Assert.Single(product, s => s.Children.TryGetValue("id", out var id) && id.ToString() == "nuget");
+        var save = Assert.Single(product, s => s.Children.TryGetValue("uses", out var uses) &&
+            uses.ToString().StartsWith("actions/cache/save@", StringComparison.Ordinal));
+        var gate = Steps("lab-nightly.yml", "gate");
+        var restore = Assert.Single(gate, s => s.Children.TryGetValue("uses", out var uses) &&
+            uses.ToString().StartsWith("actions/cache/restore@", StringComparison.Ordinal));
+        var build = Assert.Single(gate, s => s.Children.TryGetValue("name", out var name) && name.ToString() == "Build the native gate");
+        var hostedKey = source["with"]["key"].ToString()
+            .Replace("${{ github.job }}", "product", StringComparison.Ordinal)
+            .Replace("${{ runner.environment == 'self-hosted' && 'ab-ci-' || '' }}", "", StringComparison.Ordinal);
+        Assert.Equal(hostedKey, restore["with"]["key"].ToString());
+        Assert.Equal("${{ steps.nuget.outputs.cache-primary-key }}", save["with"]["key"].ToString());
+        Assert.Equal(save["with"]["path"].ToString(), restore["with"]["path"].ToString());
+        Assert.Equal(restore["with"]["path"].ToString(), build["env"]["NUGET_PACKAGES"].ToString());
+        Assert.False(((YamlMappingNode)restore["with"]).Children.ContainsKey("restore-keys"));
+        Assert.DoesNotContain(gate, s => s.Children.TryGetValue("uses", out var uses) &&
+            uses.ToString().StartsWith("actions/cache/save@", StringComparison.Ordinal));
+    }
+
     public void Dispose() => Directory.Delete(root, recursive: true);
 }

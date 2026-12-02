@@ -107,9 +107,11 @@ jobs:
       - name: NuGet packages from main's cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.nuget/packages
-          key: nuget-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
+          path: ${{ runner.temp }}/nuget-packages
+          key: nuget-product-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
       - name: Build the native gate
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
         run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Refuse the run unless the lab may run
         id: gate

@@ -1854,8 +1854,10 @@ They plan only and refuse execution; neither produces scenario evidence or `resu
   --repository danswett/agent-bridge --github-run-id <id> --run-attempt 1 [--cut v0.1.N]`
   observes dependency presence and refuses every run with exit 1; all ten prerequisites
   remain unmet in `LabNightlyGateCommand.cs`. The workflow builds the native Quality tool
-  before calling it, with read-only package-cache restore and unchanged contents-only
-  permissions. It writes neither `cleared` nor `run-id`, matching the held refusal path;
+  before calling it, restoring only the exact hosted `product` package cache saved by main
+  into `${{ runner.temp }}/nuget-packages`, also the build's `NUGET_PACKAGES` directory.
+  Contents-only permissions are unchanged. It writes neither `cleared` nor `run-id`,
+  matching the held refusal path;
   activation and a success/RunId contract require a separate reviewed change. Native guard
   and workflow-output tests are `LabNightlyGateCommandTests` in `quality-tool`;
   `lab-nightly` retains the offline verdict and downstream workflow-fence checks.
