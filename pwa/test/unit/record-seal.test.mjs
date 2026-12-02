@@ -61,7 +61,9 @@ test('the committed sealed vectors match an independent oracle; rewriting is opt
     const prefix = (marker < 0 ? source.trimEnd().slice(0, -1) : source.slice(0, marker)).trimEnd().replace(/,$/, '');
     const formatted = Object.entries(generated).map(([k, value]) => `  ${JSON.stringify(k)}: ${Array.isArray(value)
       ? `[\n${value.map((c) => `   ${JSON.stringify(c)}`).join(',\n')}\n  ]` : JSON.stringify(value)}`).join(',\n');
-    writeFileSync(path, `${prefix},\n "sealed": {\n${formatted}\n }\n}\n`);
+    const markerStart = source.indexOf('\n "marker": ');
+    const suffix = markerStart < 0 ? '\n}\n' : source.slice(markerStart);
+    writeFileSync(path, `${prefix},\n "sealed": {\n${formatted}\n }${markerStart < 0 ? '' : ','}${suffix}`);
     vectors.sealed = generated;
   }
   assert.deepEqual(vectors.sealed, generated);
