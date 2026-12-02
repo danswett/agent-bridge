@@ -38,24 +38,19 @@ providing this URL does not itself establish that an HA agent credential is avai
 
 ## Terminal process isolation
 
-On Windows, every host launch owns a hidden `conhost.exe -ForceNoHandoff` process,
+On Windows, every host launch owns a separate `conhost.exe -ForceNoHandoff` process,
 not a window in the shared Windows Terminal process. This applies equally to new
 sessions, reboot restore and `fleet.resume`; their existing admission checks are
-unchanged. An `agent-bridge-host --session-console` bootstrap receives
+unchanged. A short-lived `agent-bridge-host --session-console` bootstrap receives
 the already-validated client command over a random, same-user-only pipe, starts it
 in that console with the selected working directory and environment, and reports
 the actual client PID and creation time. No prompt or credential is written to a
 temporary script. Batch quoting and command-length limits are unchanged. The console
-keeps the original executable's initial title; the agent can update its title as before.
-The bootstrap holds an unnamed, non-inheritable kill-on-close job until its root client
-exits; closing the console or ending that client also kills detached descendants.
-Membership is atomic at process creation, with no breakaway. Per-machine
-`launch.sessionCaps` accepts `cpuPercent` (0-100) and `memoryMiB` (0-2147483647);
-0/omitted means no cap, the default until measured. CPU is a job-wide hard cap and
-memory is the job's total committed-memory limit. Invalid settings turn launching off.
-Settings apply at host startup; no setting is changed automatically. A failed bootstrap
-closes only its own console, never falls back to Windows Terminal
-([owner scope](https://github.com/danswett/agent-bridge/issues/5047#issuecomment-7335203941)).
+opens normally (or hidden for an explicitly hidden starter), with the original
+executable's initial title; the agent can update its title as before. A failed
+bootstrap closes only its own console and fails the launch, never falls back to
+Windows Terminal. This deliberately trades Terminal's tabs for per-session crash
+isolation ([scope](https://github.com/danswett/agent-bridge/issues/5047), items 1-3).
 
 ## Fleet launch provenance
 
@@ -253,9 +248,9 @@ From `hooks/daemon-launch.ps1` (`Use-DaemonLaunchRequest`, `Resolve-DaemonReques
   daemon runs unelevated in the user's logon session (a logon task, hidden through a `.vbs`),
   so the agent's console is a normal window on the person's desktop. No window title is set
   on Windows.
-* **Width.** Host launches (Windows) start hidden in dedicated conhost consoles,
-  independent of the default terminal. When shown, they are ordinary keyboard-accessible
-  windows. #1160 made the host start every launch minimized and widen its console to
+* **Width.** The host's launches (Windows) open the agent's dedicated console in a normal
+  conhost window, independent of the default terminal. The person can type into it at
+  the machine; the width is whatever that window gives. #1160 made the host start every launch minimized and widen its console to
   250 columns, so a long Copilot form's tab bar would show every title; the console host then
   kept the console, and the session opened as a bare console window instead of in Windows
   Terminal, without tabs, with a cut-off footer and a stale title, and the owner could not type

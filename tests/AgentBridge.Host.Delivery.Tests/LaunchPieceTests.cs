@@ -373,24 +373,6 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.DoesNotContain("--session-id", plan.Console.CommandLine);
     }
 
-    [Theory]
-    [InlineData(0, 0, true)]
-    [InlineData(25, 512, true)]
-    [InlineData(101, 512, false)]
-    [InlineData(-1, 0, false)]
-    [InlineData(0, -1, false)]
-    public void Session_caps_are_opt_in_and_invalid_caps_refuse_launching(int cpuPercent, int memoryMiB, bool valid)
-    {
-        var (config, problems) = LaunchConfig.Read(JsonSerializer.SerializeToElement(new { sessionCaps = new { cpuPercent, memoryMiB } }));
-        Assert.Equal(valid, config.Enabled);
-        if (!valid) { Assert.NotEmpty(problems); return; }
-        Assert.Equal(new SessionJobCaps(cpuPercent, memoryMiB), config.SessionCaps);
-        if (!OperatingSystem.IsWindows()) { return; }
-        var limits = SessionJob.LimitsFor(config.SessionCaps);
-        Assert.Equal(0x2000u | (memoryMiB > 0 ? 0x200u : 0u), limits.Basic.Flags);
-        Assert.Equal((nuint)(memoryMiB * 1024L * 1024), limits.JobMemory);
-    }
-
     [Fact]
     public void Isolation_still_refuses_client_lines_that_exceed_the_shell_limit()
     {
@@ -404,16 +386,14 @@ public sealed class LaunchPieceTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var pipe = SessionConsole.Server(out var name);
-        var caps = new SessionJobCaps(25, 512);
-        var plan = ConsoleStartup.Command(new(@"C:\npm & tools\copilot.cmd", Nasty, root), name, true, out _, caps)!;
+        var plan = ConsoleStartup.Command(new(@"C:\npm & tools\copilot.cmd", Nasty, root), name, true, out _)!;
         var identity = new Started(4242, DateTimeOffset.UtcNow);
         var bootstrap = Task.Run(() =>
         {
             if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException(); }
-            return SessionConsole.Run(name, (application, commandLine, hidden, limits) =>
+            return SessionConsole.Run(name, (application, commandLine, hidden) =>
             {
                 Assert.Equal((plan.Application, plan.CommandLine, true), (application, commandLine, hidden));
-                Assert.Equal(caps, limits);
                 return identity;
             });
         });
@@ -430,7 +410,7 @@ public sealed class LaunchPieceTests : IDisposable
         var bootstrap = Task.Run(() =>
         {
             if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException(); }
-            return SessionConsole.Run(name, (_, _, _, _) => throw new System.ComponentModel.Win32Exception(2));
+            return SessionConsole.Run(name, (_, _, _) => throw new System.ComponentModel.Win32Exception(2));
         });
         Assert.Throws<IOException>(() =>
         {
