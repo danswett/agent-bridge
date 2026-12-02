@@ -349,7 +349,7 @@ public sealed class AgentLiteKillTests : IDisposable
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(program, @"new AgentBridge\.Host\.Lite\.LiteKill\("));
         Assert.Contains("new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);", program);
-        Assert.Contains("LiteReceiver(liteKill, liteDeliver)", program);
+        Assert.Contains("LiteReceiver(liteKill, liteDeliver, log: Log)", program);
         Assert.Contains("LiteKill = liteKill,", program);
         Assert.Contains("AgentLiteSender.ForHost(identity.Folder, liteKill, liteLink,", program);
         Assert.Contains("await liteKill.PushAsync(relay, hub, current.Token);", program);

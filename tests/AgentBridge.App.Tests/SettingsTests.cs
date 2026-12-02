@@ -928,17 +928,17 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal(("Done", "Next", "Yours to check", "Done"), (Mark(setUp, "hooks"), Mark(setUp, "session"), Mark(setUp, "cli-signin"), Mark(setUp, "account")));
 
         var working = SetupGuide.Steps(true, [Row(Agent("claude", "Claude Code", ReadinessState.Working, hooksDetail: "owned setup record"))], false);
-        Assert.Equal("Done", Mark(working, "session"));
+        Assert.Equal("Next", Mark(working, "session"));
 
         var heard = SetupGuide.Steps(true, [Row(Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record") with { LastHookHandledAt = DateTimeOffset.UtcNow })], false);
-        Assert.Equal("Done", Mark(heard, "session"));
-        Assert.All(heard, s => Assert.True(s.Settled));
+        Assert.Equal("Next", Mark(heard, "session"));
+        Assert.Contains(heard, s => !s.Settled);
         Assert.Contains(installed, s => !s.Settled);
 
         var one = SetupGuide.Steps(true, [
             Row(Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record")),
             Row(Agent("codex", "Codex", ReadinessState.NeedsAction))], false);
-        Assert.Equal(("Done", "Next"), (Mark(one, "hooks"), Mark(one, "session")));
+        Assert.Equal(("Next", "Later"), (Mark(one, "hooks"), Mark(one, "session")));
     }
 
     [Fact]
@@ -960,11 +960,132 @@ public sealed partial class SettingsTests : IAsyncLifetime
         var rows = new[] { new AgentReadinessRow(Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record")) };
         string Session(params AgentVerificationReport[] v) => SetupGuide.Steps(true, rows, false, v).Single(x => x.Id == "session").Mark;
 
-        var claude = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude" };
+        var good = new ReadinessCheck(ReadinessState.Working, "Correlated test proof.");
+        var claude = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude",
+            Launch = good, Discovery = good, Provider = good, Hooks = good };
+        claude = claude with { DiscoveredAt = claude.StartedAt, ProviderObservedAt = claude.StartedAt, HookReceivedAt = claude.StartedAt };
         Assert.Equal("Next", Session());
         Assert.Equal("Next", Session(claude with { State = VerificationState.Running }));
         Assert.Equal("Next", Session(claude with { Agent = "codex" }));
         Assert.Equal("Done", Session(claude));
+    }
+
+    [Fact]
+    public async Task Settings_reduces_the_selected_configuration_and_keeps_remote_paths_incomplete()
+    {
+        await WithAgents([Agent("claude", "Claude", ReadinessState.Working, setup: HookSetupState.Completed),
+            Agent("codex", "Codex", ReadinessState.Working, setup: HookSetupState.Completed)]);
+        var good = new ReadinessCheck(ReadinessState.Working, "Correlated test proof.");
+        var report = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude",
+            Launch = good, Discovery = good, Provider = good, Hooks = good };
+        report = report with { DiscoveredAt = report.StartedAt, ProviderObservedAt = report.StartedAt, HookReceivedAt = report.StartedAt };
+        host.Status = host.Status with { AgentVerifications = [report] };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => settings.Verifications.Count == 1, "verification report");
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        settings.SetupChoices = new(["claude"]);
+        Assert.True(settings.CanFinishSetup);
+        Assert.False(settings.ShowSetupSteps);
+        settings.SetupChoices = new(["claude"], Phone: true);
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        Assert.Contains("Phone round trip not verified", settings.SetupSteps.Single(s => s.Id == "account").Detail);
+        Assert.Equal(SetupStepState.Next, settings.SetupSteps.Single(s => s.Id == "account").State);
+    }
+
+    async Task<AgentVerificationReport> VerifiedSetup()
+    {
+        await WithAgents([Agent("claude", "Claude", ReadinessState.Working, setup: HookSetupState.Completed)]);
+        var good = new ReadinessCheck(ReadinessState.Working, "Correlated test proof.");
+        var report = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude",
+            Launch = good, Discovery = good, Provider = good, Hooks = good };
+        report = report with { DiscoveredAt = report.StartedAt, ProviderObservedAt = report.StartedAt, HookReceivedAt = report.StartedAt };
+        host.Status = host.Status with { AgentVerifications = [report] };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => settings.CanFinishSetup && connection.Sessions.Complete, "verified setup");
+        return report;
+    }
+
+    [Theory]
+    [InlineData("The verified session exited.")]
+    [InlineData("Discovery is held.")]
+    public async Task Setup_reopens_when_polling_invalidates_verification(string reason)
+    {
+        var report = await VerifiedSetup();
+        host.Status = host.Status with { AgentVerifications = [report with { State = VerificationState.NeedsAction, Detail = reason }] };
+        ui.Hold();
+        try
+        {
+            await host.SendAsync(Events.HelloChanged, new { });
+            await Wait.UntilAsync(() => ui.QueuedCount > 0, "polled status queued");
+        }
+        finally { ui.Release(); }
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        Assert.Equal(reason, Assert.Single(settings.Verifications).Detail);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Setup_ignores_a_polled_verification_overtaken_by_an_event_or_disconnect(bool disconnect)
+    {
+        var report = await VerifiedSetup();
+        var shown = new List<bool>();
+        settings.PropertyChanged += (_, _) => shown.Add(settings.SetupReadiness.Checks.Any(c => c.State == SetupCheckState.Failed));
+        host.Status = host.Status with { AgentVerifications = [report with { State = VerificationState.Failed }] };
+        ui.Hold();
+        try
+        {
+            await host.SendAsync(Events.HelloChanged, new { });
+            await Wait.UntilAsync(() => ui.QueuedCount == 1, "polled status queued");
+            if (disconnect) { await host.StopAsync(); await Wait.UntilAsync(() => connection.HostInstance is null, "connection closed"); }
+            else
+            {
+                await host.SendAsync(HostOps.StatusEvent, host.Status with { AgentVerifications = [report] });
+                await Wait.UntilAsync(() => ui.QueuedCount == 2, "newer status queued");
+            }
+        }
+        finally { ui.Release(); }
+        Assert.DoesNotContain(true, shown);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Setup_expiry_notifies_bindings_on_the_UI_unless_detached(bool detach)
+    {
+        await VerifiedSetup();
+        settings.Detach();
+        var time = new FakeTimeProvider(connection.Status!.AgentVerifications!.Single().CheckedAt);
+        settings = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p,
+            "0.1.0", "https://relay.default", time: time);
+        var changed = new List<string?>();
+        settings.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        time.Advance(TimeSpan.FromMinutes(5));
+        host.Status = host.Status with { AgentVerifications = [host.Status.AgentVerifications!.Single() with { CheckedAt = time.GetUtcNow() }] };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => connection.Status!.AgentVerifications!.Single().CheckedAt == time.GetUtcNow(), "renewed verification");
+        changed.Clear();
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.True(settings.CanFinishSetup);
+        Assert.Empty(changed);
+        time.Advance(TimeSpan.FromMinutes(5) - TimeSpan.FromTicks(1));
+        Assert.True(settings.CanFinishSetup);
+        Assert.Empty(changed);
+        ui.Hold();
+        time.Advance(TimeSpan.FromTicks(1));
+        Assert.Empty(changed);
+        if (detach) { settings.Detach(); }
+        ui.Release();
+        if (detach) { Assert.Empty(changed); return; }
+        foreach (var name in new[] { nameof(settings.SetupReadiness), nameof(settings.CanFinishSetup), nameof(settings.SetupSteps), nameof(settings.ShowSetupSteps) })
+        { Assert.Contains(name, changed); }
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        Assert.Equal(SetupCheckState.Stale, settings.SetupReadiness.Checks.Single(c => c.Id == "agent:claude").State);
+        settings.Detach();
     }
 
     [Fact]
@@ -1499,6 +1620,10 @@ public sealed partial class SettingsTests : IAsyncLifetime
         asked.Refresh();
         await Wait.UntilAsync(() => asked.SetupSteps.Single(s => s.Id == "hooks").Mark == "Done", "hooks connected");
 
+        Assert.Equal(0, wanted);
+        await HostNowSays(
+            Agent("claude", "Claude Code", ReadinessState.Unknown, hooksDetail: "owned setup record") with { Version = "1.3.0" },
+            NeverSetUp("codex", "Codex"));
         Assert.Equal(0, wanted);
         background.Detach();
         asked.Detach();
@@ -2791,7 +2916,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal(1, asked);
         // No banner shows it here, so this line does, once, as a status (Creative, 6677102646).
         Assert.Null(settings.Error);
-        Assert.Equal("The update didn't install because another bridge profile is running from this installation.", settings.UpdateStatus);
+        Assert.Equal(AppUpdateViewModel.DidNotInstall(why, again: true), settings.UpdateStatus);
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
     }
@@ -2891,7 +3016,8 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         Assert.False(settings.UpdateAvailable);
         // Why the restart didn't install, never dropped (6677216492), then what Settings learned since.
-        Assert.Equal($"The update didn't install because a newer update was downloaded meanwhile; {Product.Name} offers it again once it is downloaded. Version 0.2.0 is no longer the newest; check for updates again.", settings.UpdateStatus);
+        Assert.Equal(AppUpdateViewModel.DidNotInstall("the update downloaded has changed since (0.2.0 is no longer the newest for this machine): the newest is being downloaded now, so try again in a moment", again: false)
+            + " Version 0.2.0 is no longer the newest; check for updates again.", settings.UpdateStatus);
         // And an event after Settings went idle changes nothing.
         settings.UpdatesChanged();
         Assert.False(settings.UpdateAvailable);
@@ -3145,7 +3271,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         await settings.CheckForUpdatesAsync();
         await settings.InstallUpdateAsync();
 
-        Assert.Equal("The update didn't install because nothing has been downloaded yet.", settings.Error);
+        Assert.Equal(AppUpdateViewModel.DidNotInstall(updater.ApplyFails.Message, again: true), settings.Error);
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Single(tasks.Ran);
         // Still downloaded, so still offered, for the person to try again (as the banner does).
@@ -3406,7 +3532,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         await page.InstallUpdateAsync(_ => Task.FromResult(true));
 
-        const string refused = "The update didn't install because another bridge profile is running from this installation.";
+        const string refused = "The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation";
         Assert.Equal((true, true, "Try again", refused), (banner.Shown, banner.Failed, banner.ActionLabel, banner.Message));
         // The banner above Settings says it; Settings doesn't repeat it (Creative, 6677102646),
         // and its Restart to update stays.

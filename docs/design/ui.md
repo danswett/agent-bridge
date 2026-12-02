@@ -2876,7 +2876,10 @@ above the agent rows (§6.9). It reads the same readiness as the rows, names the
 adds no host operation. "Sign in to the CLI itself" is always **Yours to check**, because the host
 cannot verify it yet (#691). The list hides once every step is Done, Yours to check or Optional. Each
 step is read to a screen reader with its state and position first, for example "Next, step 3 of 6,
-Connect its hooks". The *Start a new session* step is also Done once the host's own new-session test of an installed agent has passed (slice 3, #715). The stepper below replaces it.
+Connect its hooks". The *Verify selected agents* step is Done only when at least one agent is selected
+and every selected agent is installed, has completed hook setup with eligible current hook status,
+and has fresh, complete, correlated verification of its latest new-session test on the connected
+current host (less than ten minutes old; slice 3, #715). The stepper below replaces it.
 
 Settings with a guide. Six steps, in a stepper that **replaces Settings' own pane** while setup
 runs; the app rail stays, with Settings selected, so Sessions and Fleet are one click away
@@ -3803,7 +3806,13 @@ they are un-parked.
   and a centred search box. System caption buttons.
 - **Search:** finds sessions on every machine by the words of their title, repository, branch,
   agent or machine, titles starting with them first, then the most recently updated, whatever
-  machine the list shows, and opens the one chosen as a notification does.
+  machine the list shows, and opens the one chosen as a notification does. It finds a session by its
+  **id** too (owner request 09:33 PT Nov 24): the full GUID, or any prefix of 4 or more hex
+  characters (`0287fdf0`, `0287-fdf0`), in any case, with or without dashes. An id match shows the
+  session even when no word of its title matches, and lists it first, so newer title matches never
+  push it past the box's cap; fewer than 4 hex characters match names only. The phone app's
+  sessions-list search matches ids by the same rule (`pwa/js/session-id-search.js`), in the list's
+  own order.
 - **Navigation:** a compact `NavigationView` rail (Sessions, Fleet, Launch, Usage;
   Settings at the foot) with a selection pill. Settings opens its one page (§6.9). **Not built
   yet (#384 slice 5):** Settings' own pane of sections beside the rail, which first-run

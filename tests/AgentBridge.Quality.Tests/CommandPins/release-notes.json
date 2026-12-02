@@ -1,0 +1,8 @@
+{"Order":100,"Args":[],"Code":2,"Text":"Expected release-notes render; use --help.","Usage":[
+  "  release-notes render --snapshot FILE --commit COMMIT --out FILE [--most N]",
+  "      Offline package Markdown, newest first; --most defaults to 15.",
+  "      JSON: required latestTag (string/null), compareSubjects (string array/null,",
+  "      oldest first); optional commitSubject (string/null). Null means unavailable.",
+  "      Fallbacks are reported as degraded; malformed input and I/O errors exit 2.",
+  ""
+]}

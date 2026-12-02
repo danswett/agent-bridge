@@ -22,6 +22,11 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
         try { snapshot = await captured.ReadAsync(ct); }
         finally { CheckOn(); CheckAccount(captured); }
         var hosts = captured.Presence.Where(p => p.Kind == "host").Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
+        var machines = snapshot.Machines.Select(m => m with
+        {
+            Online = m.Online && hosts.Contains(m.Id), Verified = false,
+            MessagingTrust = m.Online && hosts.Contains(m.Id) ? Trust : null,
+        }).ToList();
         // Sign-in and reload share this gate. Never hold it across the relay read.
         lock (accountGate)
         {
@@ -33,13 +38,8 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
             }
             return snapshot with
             {
-                Completion = build => { lock (accountGate) { CheckOn(); CheckAccount(captured, final: true); var result = build(); CheckOn(); CheckAccount(captured, final: true); return result; } },
-                Machines = snapshot.Machines.Select(m => m with
-                {
-                    Online = m.Online && hosts.Contains(m.Id),
-                    Verified = false,
-                    MessagingTrust = m.Online && hosts.Contains(m.Id) ? Trust : null,
-                }).ToList(),
+                Completion = build => snapshot.CompleteRead(() => { lock (accountGate) { CheckOn(); CheckAccount(captured, final: true); var result = build(); CheckOn(); CheckAccount(captured, final: true); return result; } }),
+                Machines = machines,
             };
         }
     }

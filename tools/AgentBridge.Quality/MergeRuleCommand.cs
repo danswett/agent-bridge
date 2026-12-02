@@ -96,7 +96,7 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
         }
     }
 
-    static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token)
+    internal static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token)
     {
         var start = new ProcessStartInfo("gh") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         if (token is not null)
@@ -293,14 +293,18 @@ static class MergeRuleCommand
         {
             baseCommit = null;
         }
-        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality").Trim().Length > 0;
+        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality", "src/AgentBridge.Transport/ProfileFolders.cs").Trim().Length > 0;
         return new(head, baseCommit, dirty, otherRules);
     }
+
+    [QualityCommand("merge-rule", Usage, 7)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, GhCli.Instance);
 
     public static int Run(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout = null,
         Func<DateTimeOffset>? utcNow = null, Func<string, string?>? variable = null,
         Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead = null)
     {
+        var clock = Stopwatch.StartNew();
         var options = ParseOptions(args);
         var modes = new[] { "pr", "sha", "all" }.Count(options.ContainsKey);
         if (modes != 1)
@@ -337,6 +341,7 @@ static class MergeRuleCommand
 
         session.Main = ReadMain(session, out var mainLog);
         output.WriteLine(mainLog);
+        output.WriteLine($"Timing main-ready elapsed_ms={clock.ElapsedMilliseconds} state={session.Main.State}");
         if (session.Main.State == "error")
             problems++;
 
@@ -376,6 +381,7 @@ static class MergeRuleCommand
                 (prs, listCut) = FetchOpen(session);
             problems += Report(output, listCut);
         }
+        output.WriteLine($"Timing open-list elapsed_ms={clock.ElapsedMilliseconds} complete={listCut is null} prs={prs.Count}");
 
         // With the open list cut short, a held pull request on any head may be among the unread,
         // so no pull request gets success from this run, in what's posted or what's shown.
@@ -386,12 +392,21 @@ static class MergeRuleCommand
 
         var rows = new List<string>();
         var heads = prs.GroupBy(p => p.HeadSha.ToLowerInvariant()).ToList();
-        var assessed = AssessTogether(session, heads);
-        foreach (var head in heads)
+        foreach (var answer in AssessCompleted(session, heads, clock, output))
         {
-            var judged = Judged(assessed[head.Key], head.Key);
+            var sha = answer.Sha;
+            var consumedAt = clock.ElapsedMilliseconds;
+            void Timing(string action, string state = "none")
+            {
+                var doneAt = clock.ElapsedMilliseconds;
+                output.WriteLine($"Timing head={sha} assessment_ready_ms={answer.ReadyMs} consume_ms={consumedAt} action_done_ms={doneAt} ready_to_action_ms={doneAt - answer.ReadyMs} state={state} action={action}");
+            }
+            var judged = Judged(answer.Facts, sha);
             if (judged.Count == 0)
+            {
+                Timing("not judged");
                 continue;
+            }
             var combined = MergeRule.Combine(judged);
             if (post && !Unchanged(config, judged[0].Pr, combined))
             {
@@ -399,9 +414,12 @@ static class MergeRuleCommand
                 // have landed since. So read each pull request again just before posting, rather
                 // than overwrite a newer verdict with a stale one. One that has moved to another
                 // head is that head's business: its push starts a run of its own.
-                judged = Judged(judged.Select(j => Reread(session, j.Pr)), head.Key);
+                judged = Judged(judged.Select(j => Reread(session, j.Pr)), sha);
                 if (judged.Count == 0)
+                {
+                    Timing("head moved or no longer judged");
                     continue;
+                }
                 combined = MergeRule.Combine(judged);
             }
             if (judged.Any(j => j.Verdict.State == "error"))
@@ -421,6 +439,7 @@ static class MergeRuleCommand
                     action = "NOT posted: " + e.Message;
                 }
             }
+            Timing(action, combined.State);
             foreach (var (pr, verdict) in judged)
             {
                 output.WriteLine($"#{pr.Number} {MergeRule.Short(pr.HeadSha)} {verdict.State}: {verdict.Description} ({action})");
@@ -429,7 +448,7 @@ static class MergeRuleCommand
                 rows.Add($"| #{pr.Number} | `{MergeRule.Short(pr.HeadSha)}` | {verdict.State} | {MergeRule.Cell(verdict.Description)} | {MergeRule.Cell(action)} |");
             }
             if (judged.Count > 1)
-                output.WriteLine($"    {judged.Count} pull requests share {MergeRule.Short(head.Key)}; its status is the worst verdict, {combined.State}: {combined.Description}");
+                output.WriteLine($"    {judged.Count} pull requests share {MergeRule.Short(sha)}; its status is the worst verdict, {combined.State}: {combined.Description}");
         }
         if (prs.Count == 0 && !(options.ContainsKey("pr") && !widened))
             output.WriteLine(options.TryGetValue("sha", out var s) ? $"No open pull request into {config.Base} has head {s}." : $"No open pull requests into {config.Base}.");
@@ -463,25 +482,45 @@ static class MergeRuleCommand
     /// </summary>
     internal const int HeadsAtOnce = 4;
 
+    sealed record HeadAssessment(string Sha, List<(PullRequestFacts Pr, MergeVerdict? Verdict)> Facts, long ReadyMs);
+
     /// <summary>
-    /// Every head's pull requests assessed, the heads together (a few at once, the pull requests of one
-    /// head one after another) and the answers in the heads' own order, so what is printed and posted
-    /// reads as it did when they were read one after another. A read that is not a read failure (those
-    /// become the head's verdict) ends the run as it did, with its own exception.
+    /// Assess complete shared-head groups, yielding whichever bounded read finishes first.
+    /// Refill only after the caller's fresh reread/post, reserving that finished read's slot
+    /// for the single writer so assessment plus revalidation never exceeds HeadsAtOnce.
     /// </summary>
-    static Dictionary<string, List<(PullRequestFacts Pr, MergeVerdict? Verdict)>> AssessTogether(Session session, List<IGrouping<string, PullRequestFacts>> heads)
+    static IEnumerable<HeadAssessment> AssessCompleted(Session session, List<IGrouping<string, PullRequestFacts>> heads, Stopwatch clock, TextWriter output)
     {
-        var answers = new List<(PullRequestFacts Pr, MergeVerdict? Verdict)>[heads.Count];
+        var pending = new List<Task<HeadAssessment>>();
+        var next = 0;
         try
         {
-            Parallel.For(0, heads.Count, new ParallelOptions { MaxDegreeOfParallelism = HeadsAtOnce },
-                i => answers[i] = heads[i].Select(p => Assess(session, p)).ToList());
+            while (next < heads.Count || pending.Count > 0)
+            {
+                while (next < heads.Count && pending.Count < HeadsAtOnce)
+                {
+                    var head = heads[next++];
+                    pending.Add(Task.Run(() =>
+                    {
+                        var facts = head.Select(p => Assess(session, p)).ToList();
+                        return new HeadAssessment(head.Key, facts, clock.ElapsedMilliseconds);
+                    }));
+                }
+                var done = Task.WhenAny(pending).GetAwaiter().GetResult();
+                var answer = done.GetAwaiter().GetResult();
+                pending.Remove(done);
+                yield return answer;
+            }
         }
-        catch (AggregateException e)
+        finally
         {
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e.Flatten().InnerExceptions[0]).Throw();
+            // No reads or counter writes may outlive Run, even if a reader or the writer throws.
+            // Report drain failures without replacing the reader/writer exception already propagating.
+            Task drain = Task.WhenAll(pending);
+            drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+            if (drain.Exception is { } error)
+                output.WriteLine($"Read failures while draining merge-rule assessments: {error.Flatten()}");
         }
-        return heads.Select((head, i) => (head.Key, answers[i])).ToDictionary(x => x.Key, x => x.Item2);
     }
 
     static int Report(TextWriter output, string? error)
@@ -997,6 +1036,19 @@ static class MergeRuleCommand
         }
     }
 
+    static readonly Regex ProductLegName = new(@"\Aproduct \((?:(?:ubuntu-latest|windows-latest)(?:, [1-4]/4)?|windows-11-arm)\)\z", RegexOptions.CultureInvariant);
+    const string LegacyProductName = "${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}";
+
+    static string MainJobName(JsonElement job)
+    {
+        var name = job.GetProperty("name").GetString()!;
+        if (name != LegacyProductName) return name;
+        // GitHub retained this exact unevaluated name when skipping the old conditional matrix.
+        if (!Incomplete(job) && job.GetProperty("conclusion").GetString() != "skipped")
+            throw new InvalidOperationException("CI product placeholder was not skipped");
+        return "product";
+    }
+
     static IEnumerable<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> CompletedMainCore(Session session, List<long>? skipped, List<Task> started)
     {
         var config = session.Config;
@@ -1033,7 +1085,7 @@ static class MergeRuleCommand
                     || string.IsNullOrWhiteSpace(name.GetString())))
                     throw new InvalidOperationException("CI job has missing or invalid name");
                 // Failed-jobs-only reruns retain earlier successful instances.
-                var latest = jobs.GroupBy(j => j.GetProperty("name").GetString() ?? "", StringComparer.Ordinal)
+                var latest = jobs.GroupBy(MainJobName, StringComparer.Ordinal)
                     .ToDictionary(g => g.Key, g => g.OrderByDescending(RunAttempt).ThenByDescending(j => j.GetProperty("id").GetInt64()).First(), StringComparer.Ordinal);
                 // A failed plan's unexpanded skipped family is replaced when a retry expands it.
                 foreach (var placeholder in latest.Where(j => j.Value.GetProperty("conclusion").GetString() == "skipped"
@@ -1051,6 +1103,10 @@ static class MergeRuleCommand
                 var usable = !planPending && planConclusion == "success";
                 static bool Product(string? name) => name == "product" || name?.StartsWith("product (", StringComparison.Ordinal) == true;
                 var product = latest.Where(j => Product(j.Key)).ToList();
+                if (product.Any(j => j.Key != "product" && !ProductLegName.IsMatch(j.Key)
+                    && !((j.Key == CiPlan.ProductShardName || j.Key == "product (${{ matrix.os }})")
+                        && (Incomplete(j.Value) || j.Value.GetProperty("conclusion").GetString() == "skipped"))))
+                    throw new InvalidOperationException("CI job list has an unknown product leg");
                 if (usable && product.Count == 0)
                     throw new InvalidOperationException("CI job list has no product family");
                 // A classification-skipped family passes over; a retry skipped after any instance ran
