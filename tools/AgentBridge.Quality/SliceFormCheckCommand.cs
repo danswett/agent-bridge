@@ -35,6 +35,9 @@ static class SliceFormCheckCommand
     static readonly Regex Placeholder = new(@"^(_?No response_?|```.*)$", Options);
     static readonly Regex Sensitivity = new(@"^(yes|no|true|false)\b", Options);
 
+    [QualityCommand("slice-form-check", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
+
     public static int Run(IReadOnlyList<string> args, TextWriter output)
     {
         if (args.Count == 1 && args[0] is "-h" or "--help")

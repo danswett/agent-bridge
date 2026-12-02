@@ -580,7 +580,10 @@ Never retry an uncertain launch/stop with a fresh operation id automatically.
 
 Stop is allowed only for a subject's own grant-launched process, unless the person
 explicitly named that existing process in `stopTargets`. Grant action `stop` does
-not grant force termination or release protected/held/working-session constraints.
+not release protected/held/working-session constraints. An otherwise idle target that
+ignores graceful exit may have its held process terminated through the native stopper,
+only after fresh grant/policy/audit, protected-state and process-identity checks, with
+G5 and injector-quiescence proof intact. Unknown exit never releases live capacity.
 If the existing stopper requires person confirmation, return `personRequired`;
 no agent may obtain or consume `--confirm` to bypass that requirement.
 No ask/answer/reply/trust op, key/sign-in/config/update, grant issuance, delegated
@@ -646,7 +649,7 @@ exception. Assignments and rollout need separate briefs and review; this contrac
 | G3 | Durable reservations, rolling counters and launch/process reconciliation; after G2 | Hour/day/live boundaries, competing requests, pending crash, pid reuse, backwards time; no refund on uncertain outcome |
 | G4 | Person-only local issue/revoke CLI and receiver receipts; after G2/G3 | Agent/script/unknown ancestry denied before mutation; exact person digest and revoke acknowledgment |
 | G5 | Local grant launch pipe/CLI adapter through existing queue, name gate and audit; after G3/G4 and AP1 launch authentication; includes receiver Allow-all policy (Nov 21, 12:47 PT) | Scope, exclusions, duplicate payload binding, execution-time revoke and failed audit; explicit Allow-all requires grant flag AND receiver policy, default false |
-| G6 | Local grant stop adapter; after G5. G6a: receiver adapter and non-confirming, non-terminating agent stopper; G6b: durable stop replay, audit metadata and CLI contract reconciliation, stacked on G6a. CLI/queue/launch wiring stays with G5b2. | Own launches only, exact persisted exception, canonical approved workspace (including managed isolation provenance) and exclusions at preparation/dispatch; after the Ending await and at the injector slot, grant/current policy and intent audit finish before the final protected-state and process-identity check before keys; graceful timeout stays running and never calls Terminate; person stop unchanged |
+| G6 | Local grant stop adapter; after G5. G6a: receiver adapter and non-confirming agent stopper; G6b: durable stop replay, audit metadata and CLI contract reconciliation, stacked on G6a. CLI/queue/launch wiring stays with G5b2. | Own launches only, exact persisted exception, canonical approved workspace (including managed isolation provenance) and exclusions at preparation/dispatch; after the Ending await, at the injector slot and before timeout termination, grant/current policy and intent audit finish before the final protected-state and process-identity check; timeout termination requires an idle, unprotected target and proven worker quiescence; person stop unchanged |
 | G7 | Windows app issuance summary/person confirmation; after G4 | Explicit subjects/caps, effective policy, signed receiver receipt; no unattended issue |
 | G8 | Windows app list/counters/revoke and pending/offline state; after G7 | Receiver counters, tombstone receipt, in-flight visibility and stale-state labeling |
 | G9 | Remote grant launch via signed FleetActionEnvelope v1; after G5 and existing own-peer messaging trust, no separate roster gate (Nov 21, 12:50 PT) | Wrong account/audience, envelope replay, stolen id, offline target and kill switch; receiver-side grant and same caps as local |
