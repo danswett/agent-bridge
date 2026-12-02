@@ -200,6 +200,10 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   A session never sets its own. The launch record is writable by any process of the same user and an unverified row is
   unsigned: untrusted information. A forgeable (same-user-writable) field can only BLOCK, never UNLOCK. A reader must use it only to refuse
   ([design](../design/session-role.md)).
+  Optional `displayRole` is the separate, untrusted launcher claim `lead`, `builder`, `reviewer` or `helper`.
+  Unknown words, nonstrings and duplicate members refuse the record. Hosts send it only when this connection's
+  `ready` advertises `rosterDisplayRole`; older peers omit it. It follows existing whole-record stream replacement,
+  sharing, byte/session caps and publish cadence; it grants no authority. `name` remains content-gated at read time.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
   observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished`, with the bounded types and
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).

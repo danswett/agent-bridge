@@ -75,7 +75,7 @@ static class RelayProbeCommand
         {
             var uri = new Uri(target.Url);
             void Add(string check, string status, string detail) =>
-                results.Add(new(target.Name, uri.Host, check, status, Redact(detail)));
+                results.Add(new(target.Name, Redact(uri.Host), check, status, Redact(detail)));
             var h = transport.Request(new(target.Url + "/healthz"), target.Timeout);
             if (h.Status != 200) Add("healthz", "FAIL", h.Error ?? $"HTTP {h.Status} in {h.Ms} ms");
             else

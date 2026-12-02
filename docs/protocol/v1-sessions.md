@@ -83,6 +83,7 @@ with the wrong type):
 | `HelloResult` | `protocol` | |
 | `MachineInfo` | `id` | |
 | `Session` | `id`, `machine` | |
+| `PendingMessage` | `request` | `sender` |
 | `SessionLoad` ([v1-machine-load.md](v1-machine-load.md)) | `session` | |
 | `Subagent` | `id` | |
 | `ToolCall` | `id` | |
@@ -319,6 +320,7 @@ once whenever `machine.readOnly`, `machine.restore` or `capabilities` would diff
 | `sessions.attach.blob` | `attachment.start` takes a `blob`: files over 256 KiB, up to 100 MiB, through the relay's blob store ([Large files](#large-files-through-the-blob-store)). Offered with `sessions.attach` on a channel through a relay, while the host is connected to one that has a blob store. Without it a client keeps to 256 KiB |
 | `sessions.attach.direct` | `attachment.chunk` takes files up to 100 MiB, not only 256 KiB. Offered with `sessions.attach` on the local pipe only ([local-pipe.md](local-pipe.md)), where the bytes cost the relay nothing |
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
+| `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
 | `sessions.approveEscaped` | Approve on an approval with `escaped` may go from this device, as a two-step confirmation ([Escaped approvals](#escaped-approvals)). Offered with `sessions.answer` on a channel through the relay from a person's device (the PWA or the Windows app) that this machine approved, while its `permissions.escapedApproval` is `confirm`. Advisory: every answer is checked again. Without it, a client offers Deny only for such an approval and says why |
 | `sessions.replyClear` | A reply refused for a full Copilot input box may carry `clear`, the command this person's device signed to clear the box it was shown (#804). Offered on a channel through the relay from a person's device that this machine approved, while `replies.clearAndSend` is `confirm` (default `off`). Advisory: every reply is checked again. Nothing acts on a `clear` in this cut; the host takes it from slice 3b. |
@@ -351,6 +353,29 @@ consistent list uses `sessions.subscribe`.
 
 Request `data`: `{ "id": "<session id>" }`. Result: the full `Session`, or
 `{ "missing": true }` once the session has ended and been dropped.
+
+With `"include": "queue"`, a person's read also returns `queue` on the `Session`.
+It describes only the host's current in-memory pending lane, not the agent terminal's
+own queue. Agent callers on the local pipe are refused this content-bearing read.
+With trusted-peer enforcement enabled, only a relay peer pinned as `person` may
+request it; `service` (including the HA connector) and `host` roles are refused.
+With enforcement off (legacy mode), every relay peer can request it.
+Without this opt-in, lists, subscriptions and ordinary gets are unchanged.
+`queue` has `available`, `durable: false`, `count`, `messages` and `truncated`.
+Unavailable means the lane is disabled or not yet built; its zero count is not
+proof that no messages exist elsewhere. Reading never opens a journal or enables a lane.
+Messages carry `request`, `sender` (the envelope's display provenance, not verified
+identity), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
+`sizeBytes` (the normalized delivery body's UTF-8 bytes), and `preview` (normalized
+first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
+at 192 UTF-8 bytes. Urgent entries use delivery precedence, then queueable FIFO.
+At most 20 messages and 8 KiB of queue JSON are returned; `count` is the complete
+pending count, and `truncated` says entries were omitted. The host reserves space
+for this snapshot before fitting the other session fields to 40 KiB. A handoff
+removes the entry before typing; it is no longer pending, not proof of delivery.
+No full text, actions, push updates or restart survival are offered in this slice.
+An older host ignores `include`; absent `queue` means unsupported, not empty.
+The `agent` sub-agent read takes precedence and does not include `queue`.
 
 With `"agent": "<sub-agent id>"` as well, the result is that one entry of the session's
 `subagents` in full: the [Subagent](#subagent) with its own `response` (at most 16 KiB, the end
@@ -1445,6 +1470,24 @@ From the moment it starts until the outcome, the session is upserted as `ending`
 holds it against answers and replies (`busy`), which share the per-session serialization.
 The terminal window or tab the agent ran in is left open: the person may have other work in
 it.
+
+### `session.window.show`
+
+Shows a session's existing Windows console for a person to take over at the keyboard.
+Request `data` is `{ "id": "<session id>" }` (`ShowWindowRequest`): a nonempty id of at
+most 256 characters. The host resolves its current observed process id and creation
+time; it never trusts a caller-supplied PID or attaches the serving host to a console.
+Only the unscoped local app on the actual local pipe, or a relay device with a current
+person pin, may call it. Disabling general remote pin enforcement does not allow it.
+Agents, scoped credentials, the host CLI and other local callers are refused.
+The same caller-specific capability shaping applies to `hello.changed` comparisons.
+
+Result is `{ "outcome": "shown", "reason": "<optional text>" }`
+(`ShowWindowResult`). `shown` means the console is visible; a `reason` may explain
+that Windows kept another window in front. `refused` means no verified current
+console can be shown or the host does not support it; `failed` means the attempt
+failed or its bounded helper did not answer. Both carry a reason. Unknown outcomes
+read as `failed`. This changes no keystroke delivery and launches no new session.
 
 ### `push.subscribe`
 

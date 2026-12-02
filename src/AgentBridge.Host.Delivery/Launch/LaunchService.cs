@@ -140,6 +140,9 @@ public sealed class LaunchServiceOptions
     // Test-only: runs when a pass ends, however it ends.
     internal Action? PassEnded { get; init; }
 
+    // Test-only: observes the whole follower task, including its cleanup.
+    internal Action<Task>? FollowingStarted { get; init; }
+
     // Folders no session is launched in (Folders.IsSystemDirectory). Temp is one, which is
     // where tests keep their workspaces, so they replace it.
     public Func<string, bool> IsSystemDirectory { get; init; } = Folders.IsSystemDirectory;
@@ -390,6 +393,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 Defaults = defaults with { Profile = profile },
                 Attachments = l.TakesAttachments && attachments is not null ? true : null,
                 NeedsPrompt = l.NeedsPrompt ? true : null,
+                OneShot = l.Id == "copilot" && Config.Agent(l.Id).ExtraArgs.Count == 0 ? true : null,
             });
         }
 
@@ -811,6 +815,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
     public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);
+    public string? DisplayRoleOf(string session, SessionProcess? process) => provenance.DisplayRoleOf(session, process);
     public LaunchConfig FleetConfig => Config;
 
     public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
@@ -903,7 +908,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
-        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null);
+        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null);
 
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
@@ -1137,7 +1142,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var allowAll = (r.Permissions ?? Config.Permissions) == LaunchProtocol.AllowAll;
 
         return (new Plan(launcher, resolved.Executables[launcher.Id], directory, workspace?.Label, workspace?.Isolate == true ? workspace : null, resume, where,
-            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole), null);
+            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole), null);
     }
 
     // No account checker is a refusal, not a pass: production always wires one, and a launch must
@@ -1208,6 +1213,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // arguments carrying a prompt would submit one with nobody pressing Continue (Copilot on
             // #837), so it is refused before anything is made, and stays offered.
             var extras = Config.Agent(plan.Launcher.Id).ExtraArgs;
+            if (plan.OneShot && extras.Count > 0)
+            { return Refused("oneShot does not accept configured extraArgs, which could override non-interactive mode"); }
             if (restoring && Launchers.PromptFlag(plan.Launcher) is var flag && extras.Contains(flag, StringComparer.Ordinal))
             {
                 return Refused($"{plan.Launcher.Label}'s extraArgs in the host's config carry {flag}, which would start the restored session with a prompt; resume it from Launch");
@@ -1305,7 +1312,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var newId = fetched is not null ? Guid.NewGuid().ToString() : null;
             var sessionId = newId ?? plan.Resume?.Id ?? (plan.Launcher.ChoosesOwnSessionId ? "" : Guid.NewGuid().ToString());
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
-                extras, plan.Profile, prompt);
+                extras, plan.Profile, prompt, plan.OneShot);
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,
                 options.CodexHome, options.ClaudeConfigDirExplicit, locator.ChildPath(),
                 options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
@@ -1342,6 +1349,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             launched = new LaunchedWith
             {
                 Agent = plan.Launcher.Id,
+                OneShot = plan.OneShot ? true : null,
                 Workspace = plan.Workspace,
                 Resume = plan.Resume?.Id,
                 Cwd = directory,
@@ -1371,6 +1379,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             // A resume here keeps what the session's own records say, whoever asks; only a new session's launch says anything new.
             var sessionRole = plan.Resume is not null ? provenance.SessionRoleKept(sessionId) : plan.SessionRole;
+            var displayRole = plan.Resume is not null ? provenance.DisplayRoleKept(sessionId) : plan.DisplayRole;
             // Depth 0 only for a person's new session, or a resume of one the record shows is a person's: an agent's or the fleet's
             // launch is 1 (agent-launch-scope.md §4). Read before this launch writes its own row.
             var depth = agentPrincipal is not null ? 1 : plan.Resume is null ? 0 : provenance.DepthKept(sessionId);
@@ -1379,13 +1388,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 // Atomic and durable: counted and reserved in the launch record's own lock (#2770).
                 if (options.FleetAdmission?.Invoke() is not { } fleetLimits) { return Refused("the fleet launch limits could not be read"); }
-                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id), sessionRole) is { } full)
+                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id), sessionRole, displayRole) is { } full)
                 { return Refused(full); }
             }
             else
             {
                 provenance.Preparing(key, sessionId, fleet ? "fleet" : null,
-                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, depth: depth, sessionRole: sessionRole);
+                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole);
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;
@@ -1443,7 +1452,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             starting.Release();
         }
 
-        _ = Task.Run(() => FollowAsync(follow));
+        var following = Task.Run(() => FollowAsync(follow));
+        options.FollowingStarted?.Invoke(following);
         var waited = await Task.WhenAny(follow.Decided.Task, Task.Delay(options.RegistrationWait, options.Time));
         if (waited == follow.Decided.Task) { return await follow.Decided.Task; }
         // A session that registered but whose window is not yet seen ready (Copilot) did appear;
@@ -1476,6 +1486,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     try { await source.RefreshAsync(); } catch (Exception) { }
                 }
                 var now = options.Time.GetUtcNow();
+                if (OneShotStarted(p)) { return; }
                 var registered = Registered(p);
                 if (registered is { } id)
                 {
@@ -1505,6 +1516,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     // session is given a moment to show before the launch counts as failed.
                     await Task.Delay(options.ExitGrace, options.Time);
                     try { await source.RefreshAsync(); } catch (Exception) { }
+                    if (OneShotStarted(p)) { return; }
                     if (Registered(p) is not { } late)
                     {
                         log(p.Declined is { } by
@@ -1553,7 +1565,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     var question = StartupQuestions.Read(screen.Rows);
                     // A window that can't be read has not shown that its question went away.
                     if (screen.Rows is not null) { (p.LastRead, p.LastReadAt) = (question, now); }
-                    p.Ready = p.Launcher.RegistersBeforeReady && StartupQuestions.CopilotReady(screen.Rows);
+                    p.Ready = p.Launched.OneShot != true && p.Launcher.RegistersBeforeReady && StartupQuestions.CopilotReady(screen.Rows);
                     // Read again on every look while it waits: what is shown to a person is what
                     // the window shows now.
                     if (question == StartupQuestion.Trust)
@@ -1667,6 +1679,26 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed, $"{label} in {p.Where} was not seen to start; check its window") { Launched = p.Launched });
         }
+    }
+
+    // -p has no interactive composer and can finish between discovery passes.
+    // This new session's own activity proves launch, not verdict delivery.
+    bool OneShotStarted(Pending p)
+    {
+        if (p.Launched.OneShot != true || (p.StartedDecided == 0
+            && ((p.Question != StartupQuestion.None && starter.Running(p.Started))
+                || p.Transcript?.Read().StartedSince(p.Started.StartedAt) != true))) { return false; }
+        // Launch proof is latched, but discovery must still account for an unregistered process.
+        if (source.Get(p.SessionId) is not null) { p.RegisteredAt ??= options.Time.GetUtcNow(); }
+        p.LiveId = p.SessionId;
+        var process = source.ProcessOf(p.SessionId);
+        // The transcript proves this assigned id ran. Keep the known launch identity even if
+        // discovery never lists it; follow a running launcher until discovery can refine it.
+        provenance.Bound(p.Key, p.SessionId, process is { StartedAt: not null } ? process : new SessionProcess(p.Started.ProcessId, p.Started.StartedAt));
+        p.Ready = process is { StartedAt: not null };
+        if (p.StartedDecided == 0) { log($"launch {Short(p.Key)}: {p.Launcher.Label} one-shot turn started as session {Short(p.SessionId)}"); }
+        Decide(p, new LaunchResult(LaunchOutcome.Started) { Session = p.SessionId, Launched = p.Launched });
+        return p.Ready || !starter.Running(p.Started);
     }
 
     // The session a launch produced, once it is live: by the id it was given, or for Codex, which
