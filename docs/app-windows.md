@@ -1784,9 +1784,14 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   A pack-only signing operation verifies this bundle without regenerating it or requiring
   restored packages on the credential-bearing signer.
   CI checks the actual portable and full-package entries, and the silently installed copy,
-  byte-for-byte against the notice inventory. `app-self-test-<runtime>` includes
-  `installed/distribution-evidence.json`: the installer and archive SHA-256 values, exact archive
-  file lists, installed file hashes and source identity. The native Quality tool's `app-ci-sbom`
+  byte-for-byte against the notice inventory. Distribution evidence is validated locally
+  in the job by `build/app-notices.ps1`; a mismatch still fails the job. The local
+  `installed/distribution-evidence.json` records the installer and archive SHA-256 values,
+  exact archive file lists, installed file hashes and source identity, but is no longer published.
+  The hosted `app-installer-self-test-<runtime>` artifact contains only `attempt-1.json`,
+  reconstructed by `quality/stage-ci-diagnostics.ps1` with typed `failed`, `exitCode`,
+  `failedCheckCount` and `resultPresent` fields, not the raw self-test or distribution evidence.
+  The native Quality tool's `app-ci-sbom`
   command scans the existing publish folder with Trivy (no PowerShell child), validates its
   notice manifest, paths and SHA-256 inventory, then adds package-declared
   SPDX expressions or verbatim declared licence-file text where present, and the project's
