@@ -86,9 +86,9 @@ internal sealed class LaneComposition : IDisposable
         lock (sync)
         {
             if (disposed) { return new(LaneStatus.Refused, null, "lane delivery is disposed"); }
-            if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
             if (scheduler is not null) { return new(LaneStatus.Ready, scheduler); }
             if (!Accepting) { return new(LaneStatus.Stopped, null, "the lane pump is stopped"); }
+            if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
             try
             {
                 journal = open();
