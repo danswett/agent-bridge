@@ -21,6 +21,8 @@ internal sealed partial class DeliveryLaneScheduler
             string.IsNullOrWhiteSpace(sender.Id) || string.IsNullOrWhiteSpace(body))
         { return new(DeliveryOfferState.Refused, $"Target {target}: invalid offer."); }
         var id = request.ToString("D");
+        if (Invisible.First(DeliveryEnvelope.NormalizeBody(body)) is '/' or '!')
+        { return new(DeliveryOfferState.Refused, $"Target {target}: a reply cannot start with / or !; type commands at the machine."); }
         lock (sync)
         {
             if (journal.Find(request) is { } prior)
@@ -118,16 +120,16 @@ internal sealed partial class DeliveryLaneScheduler
         lanes.Queueable.RemoveAll(i => i.Header.Id == id);
     }
 
-    Item[] Batch(string session, Item head)
+    Item[] Batch(string session, IEnumerable<Item> candidates, Item head, int limit = 16 * 1024)
     {
         if (head.Sender != DeliveryClass.Agent || head.Header.Priority == "urgent") { return [head]; }
         List<Item> batch = [];
         var bytes = 0;
-        foreach (var item in sessions[session].Queueable.Take(20))
+        foreach (var item in candidates.Take(20))
         {
             var size = System.Text.Encoding.UTF8.GetByteCount(DeliveryEnvelope.Format(
                 item.Header with { Seq = "q9223372036854775807" }, item.Body)) + 1;
-            if (batch.Count > 0 && (item.Sender != DeliveryClass.Agent || bytes + size > 16 * 1024 ||
+            if (batch.Count > 0 && (item.Sender != DeliveryClass.Agent || bytes + size > limit ||
                 !fences.TryGetValue((session, item.Header.Id), out var authority) || authority.Revoked() || !authority.Current()))
             { break; }
             batch.Add(item); bytes += size;
@@ -165,9 +167,9 @@ internal sealed partial class DeliveryLaneScheduler
                 if (QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent") is not { } key)
                 { return LaneResult.Waiting; }
                 if (head.Sender == DeliveryClass.Agent && !TypingRate.Allows(session)) { return LaneResult.Waiting; }
-                item = head; batch = Batch(session, head); submit = key; dispatching.Add(session);
+                item = head; batch = Batch(session, sessions[session].Queueable, head); submit = key; dispatching.Add(session);
                 var captured = batch.Select(i => (Item: i, Authority: fences[(session, i.Header.Id)])).ToArray();
-                batchCurrent = () => captured.All(p => !p.Authority.Revoked() && p.Authority.Current() &&
+                batchCurrent = () => captured.Take(batch.Length).All(p => !p.Authority.Revoked() && p.Authority.Current() &&
                     !GrantLapsed(session, p.Item, p.Authority.Sender));
             }
         }
@@ -198,10 +200,15 @@ internal sealed partial class DeliveryLaneScheduler
                     {
                         var header = journal.ReserveHandoff(session, member.Header, member.Body, member.Header.Priority == "urgent" ? 'u' : 'q');
                         handedOff.Add((member, header));
-                        RemoveItem(session, member.Header.Id);
                     }
                 }
                 catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
+                finally
+                {
+                    if (item.Header.Priority == "urgent")
+                    { if (handedOff.Count > 0) { RemoveItem(session, item.Header.Id); } }
+                    else { sessions[session].Queueable.RemoveRange(0, handedOff.Count); }
+                }
                 return string.Join(" ", handedOff.Select(h => DeliveryEnvelope.Format(h.Header, h.Item.Body)));
             }
         }
@@ -209,7 +216,8 @@ internal sealed partial class DeliveryLaneScheduler
         {
             var result = await Dispatch!(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = string.Join(" ", batch.Select(i => i.Body)), RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, QueueSubmit = submit == SubmitKey.Queue,
-                StillCurrent = Current, HandoffText = Handoff }, cancellation);
+                StillCurrent = Current, HandoffText = Handoff,
+                LimitHandoff = columns => { lock (sync) { batch = Batch(session, batch, item, columns); } } }, cancellation);
             if (handedOff.Count == 0) { return LaneResult.Waiting; }
             var delivered = true;
             lock (sync)

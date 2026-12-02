@@ -26,6 +26,7 @@ public sealed class DeliveryLaneSchedulerTests
         public Func<Task> Sending = () => Task.CompletedTask;
         public Action? Noticing;
         public bool FailWrite;
+        public Action? Writing;
         public int FailWriteAt = -1;
         public bool Active = true;
         public DeliverySender? LastSender;
@@ -36,6 +37,7 @@ public sealed class DeliveryLaneSchedulerTests
             Gate = new(Clock);
             Journal = new(new byte[32], b =>
             {
+                Writing?.Invoke();
                 if (FailWrite || Disk.Count == FailWriteAt) { throw new IOException("full"); }
                 Disk.Add(b);
             }, _ => { }, reservations);
@@ -169,6 +171,23 @@ public sealed class DeliveryLaneSchedulerTests
         Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(last, "target", sender).State);
     }
 
+    [Theory]
+    [InlineData(" /command")]
+    [InlineData("!command")]
+    [InlineData("\uFF01command")]
+    [InlineData("\u200D/command")]
+    public async Task Prohibited_bodies_are_refused_before_entering_any_FIFO_position(string body)
+    {
+        using var f = new Fake(dispatch: true);
+        var sender = new DeliverySender("agent");
+        f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "first", () => true);
+        Assert.Equal(DeliveryOfferState.Refused, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, body, () => true).State);
+        Assert.Single(f.Records);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.False(f.Scheduler.HasPending("target"));
+        Assert.Equal(DeliveryOfferState.Refused, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, body, () => true).State);
+    }
+
     [Fact]
     public async Task A_batch_rechecks_every_sender_after_waiting_for_the_typing_slot()
     {
@@ -216,8 +235,16 @@ public sealed class DeliveryLaneSchedulerTests
         var first = Guid.NewGuid(); var second = Guid.NewGuid();
         f.Scheduler.Offer(first, "target", sender, "first", () => true);
         f.Scheduler.Offer(second, "target", sender, "second", () => true);
+        var lanes = (System.Collections.IDictionary)typeof(DeliveryLaneScheduler).GetField("sessions",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(f.Scheduler)!;
+        var target = lanes["target"]!;
+        var queue = (System.Collections.ICollection)target.GetType().GetField("Queueable")!.GetValue(target)!;
+        List<int> depths = [];
+        f.Writing = () => depths.Add(queue.Count);
         f.FailWriteAt = 3;
         await Assert.ThrowsAsync<IOException>(() => f.Next());
+        Assert.Equal(new[] { 2, 2 }, depths.Take(2));
+        Assert.Single(queue.Cast<object>());
         Assert.Empty(f.Sent); Assert.Empty(f.Frames);
         Assert.True(f.Scheduler.Uncertain);
         Assert.Equal(DeliveryOfferState.Unconfirmed, f.Scheduler.Query(first, "target", sender).State);

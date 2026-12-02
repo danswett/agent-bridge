@@ -81,8 +81,15 @@ public static class DeliveryEnvelope
                 // A batch is one terminal-safe line. Only a verified body's exact end may
                 // introduce its next frame; never scan console text or an unverified body.
                 while (end < turn.Length && turn[end] == ' ' &&
-                    TryHeader(turn, end + 1, out var next, out var nextStart) && next.N <= turn.Length - nextStart)
+                    TryHeader(turn, end + 1, out var next, out var nextStart))
                 {
+                    var nextBoundary = turn.IndexOf("\n\n", nextStart, StringComparison.Ordinal);
+                    var nextAvailable = (nextBoundary < 0 ? turn.Length : nextBoundary) - nextStart;
+                    if (next.N > nextAvailable)
+                    {
+                        entries.Add(new(turn[end..(nextStart + nextAvailable)], LengthMismatch: true));
+                        end = nextStart + nextAvailable; break;
+                    }
                     var nextBody = turn.Substring(nextStart, next.N);
                     if (verifyHandoff(session, next, nextBody) != true) { break; }
                     entries.Add(new(nextBody, next));

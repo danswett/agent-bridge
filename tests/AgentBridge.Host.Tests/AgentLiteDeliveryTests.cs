@@ -1310,6 +1310,39 @@ public sealed class AgentLiteDeliveryTests
     sealed class NoBridge : IAgentHaBridgeProbe { public string? Active() => null; }
     sealed class NoGuard : ITargetGuard { public string? Refuse(int processId) => null; }
 
+    [Theory]
+    [InlineData(400, false)]
+    [InlineData(1000, false)]
+    [InlineData(1000, true)]
+    public async Task Real_lane_handoffs_fit_the_composer_and_require_unchanged_recorded_frame_boundaries(int width, bool altered)
+    {
+        using var home = new global::Fixture();
+        var events = home.CopilotSession(Target, 42);
+        global::Fixture.Append(events, Copilot.User("go", 1));
+        var f = new Fixture { ProcessAt = global::Fixture.T0, Rows = [EmptyBox[0], "",
+            "\u257B" + new string('\u2584', width - 1), "\u2503",
+            "\u2579" + new string('\u2580', width - 1), EmptyBox[^1]] };
+        home.Processes.Run(AgentKind.Copilot, 42, startedAt: f.ProcessAt);
+        f.OnInject = plan => global::Fixture.Append(events,
+            Copilot.User(altered ? plan.Sends[0].Text.Replace(" [ab:", "  [ab:") : plan.Sends[0].Text, 2));
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, f, home.Processes, new NoBridge(), new NoGuard(), f,
+            new ReplyOptions { CopilotHome = home.CopilotHome, PlatformSupported = true, PreRead = false,
+                ConfirmTimeout = TimeSpan.Zero });
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, f.Log.Add);
+        var lane = new DeliveryLaneScheduler(journal, gate, _ => (true, true), (_, _, _) => Task.CompletedTask,
+            _ => { }, f.Clock) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
+        var sender = new DeliverySender("agent");
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        foreach (var id in ids) { lane.Offer(id, Target, sender, new string('x', 100), () => true); }
+        Assert.Equal(altered ? LaneResult.Unconfirmed : LaneResult.HandedOff, await lane.DeliverNextAsync(Target));
+        var words = Assert.Single(f.Plans).Sends[0].Text;
+        Assert.True(Encoding.UTF8.GetByteCount(words) <= width - 4);
+        Assert.Equal(width == 400 ? DeliveryOfferState.Pending : altered ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered,
+            lane.Query(ids[1], Target, sender).State);
+        Assert.Equal(altered ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered, lane.Query(ids[0], Target, sender).State);
+    }
+
     [Fact]
     public async Task Text_the_envelope_does_not_bind_and_text_over_the_cap_are_refused()
     {

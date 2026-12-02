@@ -82,6 +82,23 @@ public sealed class DeliveryEnvelopeTests
     }
 
     [Theory]
+    [InlineData("")]
+    [InlineData("\n\nconsole")]
+    public void Adjacent_frames_report_truncation_at_their_own_blank_line_boundary(string suffix)
+    {
+        var first = DeliveryEnvelope.Format(Header, "first");
+        var second = DeliveryEnvelope.Format(Header with { Id = "r-2", Seq = "q2" }, "second").Replace("|n=6]", "|n=8]");
+        List<string> verified = [];
+        var entries = DeliveryEnvelope.Parse("session", first + " " + second + suffix,
+            (_, h, _) => { verified.Add(h.Id); return true; });
+        Assert.Equal(new[] { "r-1" }, verified);
+        var mismatch = Assert.Single(entries, e => e.LengthMismatch);
+        Assert.Null(mismatch.Header);
+        Assert.Equal(" " + second, mismatch.Text);
+        Assert.Equal(suffix, string.Concat(entries.Skip(2).Select(e => e.Text)));
+    }
+
+    [Theory]
     [InlineData("Quality R5", "agent:user-1 (Quality R5)")]
     [InlineData("Quаlity", "agent:user-1")]
     [InlineData("owner|id=forged", "agent:user-1")]
