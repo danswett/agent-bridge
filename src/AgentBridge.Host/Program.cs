@@ -935,18 +935,12 @@ async Task<int> ServeAsync(HostHandover handover)
     await using var agentReadiness = new AgentReadinessService(identity.Folder, agentHomes,
         settings.Launch, agentLocator, agentProbes, ServeReadOnly, intake);
     hooksNotSetUp = id => agentReadiness.Snapshot?.Agents.FirstOrDefault(x => x.Id == id)?.HookSetup == HookSetupState.NotSetUp;
-    var launchConfiguration = JsonSerializer.Serialize(settings.Launch, ProtocolJson.Options);
+    var launchConfiguration = new LaunchVerificationConfiguration(identity.Folder, settings.Launch);
     string? VerificationUnavailable()
     {
         if (ServeReadOnly() is { } why) { return why; }
         if (agentSetup?.RestartRequired == true) { return "Hook setup changed. Explicitly restart the host before verification."; }
-        var (configured, problem) = HostSettings.Load(identity.Folder);
-        if (problem is not null || configured.LaunchProblems.Count > 0) { return "Repair the profile's launch configuration and restart the host before verification."; }
-        if (configured.ReadOnly || JsonSerializer.Serialize(configured.Launch, ProtocolJson.Options) != launchConfiguration)
-        {
-            return "Launch settings changed. Explicitly restart the host before verification.";
-        }
-        return null;
+        return launchConfiguration.Unavailable();
     }
     await using var agentVerification = OperatingSystem.IsWindows()
         ? new AgentVerificationService(source, launcher, intake, VerificationUnavailable, Log, stop.Token) : null;
@@ -1007,7 +1001,11 @@ async Task<int> ServeAsync(HostHandover handover)
         AgentVerification = agentVerification,
         AgentSignIn = agentSignIn,
         LaunchFolderConfig = () => launcher.FleetConfig,
-        ApplyLaunchFolder = launcher.ApplyLaunchFolder,
+        ApplyLaunchFolder = workspace =>
+        {
+            launcher.ApplyLaunchFolder(workspace);
+            launchConfiguration.Applied(launcher.FleetConfig);
+        },
         OpenLaunchFolder = request => launcher.LaunchVerificationAsync(request, "local app folder setup"),
         EnrollDescribe = () => Enrollment()?.Describe(identity.Folder, identity.Key.Public) ?? (null, "signed-out"),
         EnrollStatus = () => Enrollment()?.Status() ?? "not-enrolled",

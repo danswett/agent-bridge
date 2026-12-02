@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -82,6 +83,40 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
         Assert.Equal(saved.Launch.DefaultWorkspace, saved.Launch.Workspaces[0].Label);
         Assert.Equal("allowAll", saved.Launch.Permissions);
         Assert.True(Directory.Exists(root));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Verification_accepts_applied_folder_setup_but_never_an_unrelated_disk_edit(bool editBeforeApply)
+    {
+        var root = Path.Combine(dirs, "launch");
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new { version = 1, launch = new { worktrees = new { root } } }));
+        var running = HostSettings.Load(folder).Settings.Launch;
+        var verification = new LaunchVerificationConfiguration(folder, running);
+        Assert.Null(verification.Unavailable());
+        var preview = LaunchFolderSetup.Describe(folder, running, _ => false);
+        var workspace = LaunchFolderSetup.Approve(folder, preview, running, _ => false);
+        var applied = running with { Workspaces = [workspace], DefaultWorkspace = workspace.Label };
+        Assert.NotNull(verification.Unavailable());
+        void Edit()
+        {
+            var config = JsonNode.Parse(File.ReadAllText(ConfigPath))!;
+            config["launch"]!["permissions"] = "allowAll";
+            File.WriteAllText(ConfigPath, config.ToJsonString());
+        }
+        if (editBeforeApply)
+        {
+            Edit();
+            Assert.Throws<InvalidOperationException>(() => verification.Applied(applied));
+        }
+        else
+        {
+            verification.Applied(applied);
+            Assert.Null(verification.Unavailable());
+            Edit();
+        }
+        Assert.NotNull(verification.Unavailable());
     }
 
     [Theory]

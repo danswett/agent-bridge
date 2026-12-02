@@ -107,7 +107,7 @@ public sealed class SettingsTests : IAsyncLifetime
     {
         host.Capabilities.Add(HostOps.LaunchFolder);
         host.On(HostOps.LaunchFolder, data => data.TryGetProperty("confirmed", out _)
-            ? JsonSerializer.SerializeToElement(new LaunchResult(LaunchOutcome.Unconfirmed, "Trust question waiting"), ProtocolJson.Options)
+            ? JsonSerializer.SerializeToElement(new LaunchResult(LaunchOutcome.Started), ProtocolJson.Options)
             : JsonSerializer.SerializeToElement(new { path = @"C:\launch", baseline = "snapshot" }));
         await Connected();
         await Wait.UntilAsync(() => settings.CanSetUpLaunchFolder, "folder setup");
@@ -127,6 +127,30 @@ public sealed class SettingsTests : IAsyncLifetime
             Assert.Equal(consent.Path, sent.GetProperty("path").GetString());
             Assert.Equal(consent.Baseline, sent.GetProperty("baseline").GetString());
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_unconfirmed_fixed_folder_launch_opens_Launch_only_for_a_trust_question(bool awaitingTrust)
+    {
+        const string reason = "Registration timed out. Check the window before launching again.";
+        var question = awaitingTrust ? new TrustQuestion
+        {
+            Id = "q-1", Agent = "copilot", Kind = AgentKind.Copilot, Label = "Copilot", Folder = @"C:\launch",
+            AskedAt = Make.T0, Answerable = true,
+        } : null;
+        host.Capabilities.Add(HostOps.LaunchFolder);
+        host.On(HostOps.LaunchFolder, _ => new LaunchResult(LaunchOutcome.Unconfirmed, reason) { Trust = question });
+        await Connected();
+        var opened = false;
+        settings.LaunchFolderOpened += () => opened = true;
+
+        await settings.OpenLaunchFolderAsync(new LaunchFolderConsent(connection.HostInstance!, @"C:\launch", "snapshot"));
+
+        Assert.Equal(awaitingTrust, opened);
+        if (awaitingTrust) { Assert.Null(settings.Error); }
+        else { Assert.Contains(reason, settings.Error, StringComparison.Ordinal); }
     }
 
     [Fact]
