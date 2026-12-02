@@ -43,7 +43,15 @@ The registry discovers handlers once at startup and supplies arguments without t
 Parse new options in that file; do not edit `Program.cs` or its legacy shared option lists.
 Help order is the attribute's optional numeric order (default 100), then verb ordinally;
 existing commands keep their historical order. Duplicate verbs or invalid signatures fail startup.
-Add focused dispatch tests and update the full help snapshot in `CommandRegistryTests`.
+Add focused command tests and a NEW `tests/AgentBridge.Quality.Tests/CommandPins/<verb>.json`;
+do not edit a shared help snapshot, dispatch list or argument switch.
+Each pin has `Order` (the command's numeric order, pinned against accidental reordering),
+`Args` (use `$REPO` for the throwaway repository), `Code` (null means
+`ArgumentException`), `Text` (an ordinal expected substring), and `Usage` (exact help
+lines, including indentation; a final empty string pins a trailing source newline).
+The registry tests discover every pin, reject missing/orphan pins, dispatch with
+`MemberData`, and compare the complete help exactly in registry order. Only source
+checkout line endings are adapted; LF block separators and the final newline stay pinned.
 
 ## 1. Where we are (2026-11-02)
 
@@ -1222,6 +1230,19 @@ FAST's job graph, packing, uploads and failure policy stay unchanged. Build-only
 activation is A3; FULL/release/Pages migration and merge-rule wiring remain A3/B.
 No CI-minutes saving is claimed by this extraction. The offline fixtures use stand-ins,
 never a real app or scanner; `CiAppJobTests` runs them in the Quality test suite.
+
+**A3a: additive FULL graph, not complete.** `app-full.yml` is a callable-only,
+currently uncalled x64 build/pack, strict self-test and SBOM definition using the
+A2 helpers. It revalidates the successful main-push FAST run's exact SHA and
+version counter before checkout; its artifacts have separate `full-` names.
+It snapshots the published bytes before running the app and grants no signing
+or release writes. Its caller must grant `actions: read` and `contents: read`.
+Both preparatory jobs are cataloged alongside the existing FAST app entries;
+FAST, `full-gate`, release and Pages contracts are unchanged.
+Installer/signing/provenance (A3b), publication and
+attestation (A3c), and activation/FAST removal/gate migration (B) remain pending;
+the existing three-stage self-test/join activation is not implemented by A3a.
+`pwsh build/test-app-full.ps1` exercises only its guard with fake metadata.
 
 ### Independent review depth
 
