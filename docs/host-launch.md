@@ -50,7 +50,8 @@ descendants. The existing guarded `session.stop` still targets the agent process
 The session-long bootstrap runs from a content-addressed runtime copy under the user's
 local `Slipgates/session-console` cache, outside the installed package. The app updater
 neither holds nor ends this copy; existing package-process guards are not bypassed.
-Runtime copies contain no launch prompts or credentials and are retained across updates.
+Runtime copies contain no launch prompts or credentials. Preparing a new copy prunes idle versions;
+loaded images and startup leases protect live versions, and abandoned staging ages out after an hour.
 The job and its accounting live only in that machine's bootstrap: a host restart leaves
 it running; losing the machine ends it. No machine is a fleet-wide state owner.
 Membership is atomic at process creation, with no breakaway. Per-machine
@@ -61,6 +62,9 @@ Settings apply at host startup; no setting is changed automatically. A failed bo
 closes only its own console, never falls back to Windows Terminal
 ([owner scope](https://github.com/danswett/agent-bridge/issues/5047#issuecomment-7335203941)).
 Show-window controls and hidden-console injection qualification remain separate work.
+Long-lived tools/daemons keep the job and console alive after the agent exits. Until whole-job
+stop/Show window ships, a person must close that console or end its bootstrap at the machine;
+with `hiddenConsole`, ending the bootstrap is the only supported way to close those leftovers.
 
 ## Fleet launch provenance
 

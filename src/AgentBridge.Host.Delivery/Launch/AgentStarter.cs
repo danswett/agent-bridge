@@ -27,7 +27,10 @@ internal static class ConsoleStartup
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem);
         if (client is null) { return null; }
         var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-        var helper = caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : SessionConsoleImage.Executable;
+        string helper;
+        try { helper = caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : SessionConsoleImage.Executable; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        { problem = $"session console runtime is unavailable ({e.GetType().Name})"; return null; }
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
         return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }
@@ -92,7 +95,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register)
     {
-        if (caps is not null) { SessionConsoleImage.Prepare(); }
+        using var image = caps is null ? null : SessionConsoleImage.Prepare();
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.Command(spec, name, hidden, out var problem, caps) ?? throw new InvalidOperationException(problem);
         var line = plan.Console;

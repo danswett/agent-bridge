@@ -8,15 +8,20 @@ namespace AgentBridge.Host.Delivery.Launch;
 internal static class SessionConsoleImage
 {
     const string Host = "agent-bridge-host";
-    static readonly Lazy<Snapshot> Current = new(() => Describe(AppContext.BaseDirectory,
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Slipgates", "session-console")));
+    static readonly object Gate = new();
+    static Snapshot? current;
+    static Snapshot Current
+    {
+        get { lock (Gate) { return current ??= Describe(AppContext.BaseDirectory,
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Slipgates", "session-console")); } }
+    }
     internal sealed record Snapshot(string Source, string Folder, string[] Files)
     {
         public string Executable => Path.Combine(Folder, Host + ".exe");
     }
 
-    public static string Executable => Current.Value.Executable;
-    public static void Prepare() => Prepare(Current.Value);
+    public static string Executable => Current.Executable;
+    public static FileStream Prepare() => Prepare(Current);
 
     internal static Snapshot Describe(string source, string cache)
     {
@@ -41,6 +46,8 @@ internal static class SessionConsoleImage
                     var full = Path.GetFullPath(Path.Combine(source, relative));
                     if (!full.StartsWith(Path.TrimEndingDirectorySeparator(source) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                     { throw new IOException("Session runtime asset escapes the package."); }
+                    // Windows runtime manifests can list the omitted, optional crash dumper.
+                    if (kind == "native" && leaf == "createdump.exe" && !File.Exists(full)) { continue; }
                     files.Add(relative);
                 }
             }
@@ -55,22 +62,54 @@ internal static class SessionConsoleImage
         return new(source, Path.Combine(cache, Convert.ToHexString(hash.GetHashAndReset())), [.. files]);
     }
 
-    internal static void Prepare(Snapshot image)
+    internal static FileStream Prepare(Snapshot image)
     {
-        if (Directory.Exists(image.Folder)) { return; }
+        Directory.CreateDirectory(Path.GetDirectoryName(image.Folder)!);
+        var held = File.Open(image.Folder + ".lease", FileMode.OpenOrCreate, FileAccess.Read, FileShare.Read | FileShare.Delete);
         var staging = image.Folder + "." + Guid.NewGuid().ToString("N");
-        Directory.CreateDirectory(staging);
         try
         {
-            foreach (var file in image.Files)
+            if (!Directory.Exists(image.Folder))
             {
-                var destination = Path.Combine(staging, file);
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                File.Copy(Path.Combine(image.Source, file), destination);
+                Directory.CreateDirectory(staging);
+                foreach (var file in image.Files)
+                {
+                    var destination = Path.Combine(staging, file);
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    File.Copy(Path.Combine(image.Source, file), destination);
+                }
+                try { Directory.Move(staging, image.Folder); }
+                catch (IOException) when (Directory.Exists(image.Folder)) { }
             }
-            try { Directory.Move(staging, image.Folder); }
-            catch (IOException) when (Directory.Exists(image.Folder)) { }
+            Prune(image);
+            return held;
         }
+        catch { held.Dispose(); throw; }
         finally { if (Directory.Exists(staging)) { Directory.Delete(staging, recursive: true); } }
+    }
+
+    internal static void Prune(Snapshot image)
+    {
+        foreach (var folder in Directory.EnumerateDirectories(Path.GetDirectoryName(image.Folder)!))
+        {
+            var name = Path.GetFileName(folder);
+            var version = name.Split('.')[0];
+            if (folder == image.Folder || version.Length != 64 || !version.All(char.IsAsciiHexDigit)) { continue; }
+            var staging = name != version;
+            if (staging && (name.Length != 97 || !Guid.TryParseExact(name[65..], "N", out _)
+                || Directory.GetLastWriteTimeUtc(folder) > DateTime.UtcNow.AddHours(-1))) { continue; }
+            try
+            {
+                if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) { continue; }
+                // A loaded Windows image cannot be opened for writing. The parent holds a
+                // read lease until it starts, closing the publication/startup pruning race.
+                using var lease = new FileStream(Path.Combine(Path.GetDirectoryName(folder)!, version + ".lease"),
+                    FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Delete, 4096, FileOptions.DeleteOnClose);
+                using var idle = staging ? null : File.Open(Path.Combine(folder, Host + ".exe"), FileMode.Open, FileAccess.ReadWrite, FileShare.Delete);
+                Directory.Delete(folder, recursive: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { Console.Error.WriteLine("session runtime retained: in use or unreadable"); }
+        }
     }
 }

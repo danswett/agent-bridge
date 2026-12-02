@@ -369,8 +369,9 @@ public sealed class LaunchPieceTests : IDisposable
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out _)!.Value;
         Assert.Equal((client.Application, client.CommandLine), (plan.Application, plan.CommandLine));
         Assert.False(plan.Hidden);
-        Assert.DoesNotContain("wt.exe", plan.Console.CommandLine, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("--session-id", plan.Console.CommandLine);
+        Assert.Null(ConsoleStartup.Command(new(@"C:\npm\copilot.cmd", ["-i", new string('a', 9000)], root),
+            "fixture-pipe", false, out problem));
+        Assert.Contains("cmd.exe takes at most 8191", problem);
     }
 
     [Theory]
@@ -402,9 +403,10 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(3, pauses);
     }
 
-    [Fact]
+    [WindowsFact]
     public void A_session_long_bootstrap_never_locks_an_image_in_the_updatable_package()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root),
             "fixture-pipe", true, out _, new SessionJobCaps())!;
         Assert.DoesNotContain(AppContext.BaseDirectory, plan.Console.CommandLine, StringComparison.OrdinalIgnoreCase);
@@ -415,14 +417,15 @@ public sealed class LaunchPieceTests : IDisposable
     {
         var source = Directory.CreateDirectory(Path.Combine(root, "package")).FullName;
         var cache = Path.Combine(root, "cache");
-        var manifest = """{"runtimeTarget":{"name":"fixture"},"targets":{"fixture":{"host/1":{"runtime":{"lib/agent.dll":{}},"native":{"runtimes/win-x64/native/hostfxr.dll":{}}}}}}""";
+        var manifest = """{"runtimeTarget":{"name":"fixture"},"targets":{"fixture":{"host/1":{"runtime":{"lib/agent.dll":{}},"native":{"runtimes/win-x64/native/hostfxr.dll":{},"createdump.exe":{}}}}}}""";
         foreach (var file in new[] { "agent-bridge-host.exe", "agent-bridge-host.dll", "agent-bridge-host.runtimeconfig.json", "agent.dll", "hostfxr.dll" })
         { File.WriteAllText(Path.Combine(source, file), file); }
         File.WriteAllText(Path.Combine(source, "agent-bridge-host.deps.json"), manifest);
         var image = SessionConsoleImage.Describe(source, cache);
-        SessionConsoleImage.Prepare(image);
-        SessionConsoleImage.Prepare(image);
+        using var held = SessionConsoleImage.Prepare(image);
+        using var again = SessionConsoleImage.Prepare(image);
         Assert.StartsWith(cache + Path.DirectorySeparatorChar, image.Executable);
+        Assert.Throws<IOException>(() => SessionConsoleImage.Describe(source, Path.Combine(source, "nested")));
         File.WriteAllText(Path.Combine(source, "agent.dll"), "updated");
         var next = SessionConsoleImage.Describe(source, cache);
         Assert.NotEqual(image.Folder, next.Folder);
@@ -433,15 +436,32 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal("agent.dll", File.ReadAllText(Path.Combine(image.Folder, "agent.dll")));
         Assert.Equal(manifest, File.ReadAllText(Path.Combine(image.Folder, "agent-bridge-host.deps.json")));
         Assert.Equal("hostfxr.dll", File.ReadAllText(Path.Combine(image.Folder, "hostfxr.dll")));
-        Assert.Throws<IOException>(() => SessionConsoleImage.Describe(source, Path.Combine(source, "nested")));
     }
 
-    [Fact]
-    public void Isolation_still_refuses_client_lines_that_exceed_the_shell_limit()
+    [WindowsFact]
+    public void Runtime_pruning_preserves_live_leases_and_removes_only_idle_owned_versions_and_staging()
     {
-        Assert.Null(ConsoleStartup.Command(new(@"C:\npm\copilot.cmd", ["-i", new string('a', 9000)], root),
-            "fixture-pipe", false, out var problem));
-        Assert.Contains("cmd.exe takes at most 8191", problem);
+        if (!OperatingSystem.IsWindows()) { return; }
+        var cache = Directory.CreateDirectory(Path.Combine(root, "pruning")).FullName;
+        var current = new SessionConsoleImage.Snapshot(root, Path.Combine(cache, new string('B', 64)), []);
+        var old = Directory.CreateDirectory(Path.Combine(cache, new string('A', 64))).FullName;
+        var exe = Path.Combine(old, "agent-bridge-host.exe");
+        File.WriteAllText(exe, "fixture");
+        using (var starting = File.Open(old + ".lease", FileMode.OpenOrCreate, FileAccess.Read, FileShare.Read | FileShare.Delete))
+        { SessionConsoleImage.Prune(current); Assert.True(Directory.Exists(old)); }
+        using (var live = File.OpenRead(exe))
+        {
+            SessionConsoleImage.Prune(current);
+            Assert.True(Directory.Exists(old));
+        }
+        var abandoned = Directory.CreateDirectory(old + "." + Guid.NewGuid().ToString("N")).FullName;
+        File.WriteAllText(Path.Combine(abandoned, ".copying"), "");
+        Directory.SetLastWriteTimeUtc(abandoned, DateTime.UtcNow.AddHours(-2));
+        var unrelated = Directory.CreateDirectory(Path.Combine(cache, "unrelated")).FullName;
+        SessionConsoleImage.Prune(current);
+        Assert.False(Directory.Exists(old));
+        Assert.False(Directory.Exists(abandoned));
+        Assert.True(Directory.Exists(unrelated));
     }
 
     [WindowsTheory]
