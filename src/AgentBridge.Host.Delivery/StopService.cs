@@ -24,20 +24,21 @@ public sealed record HeldOpen(IHeldProcess? Process, bool Gone, string? Refusal)
     public static HeldOpen Refused(string reason) => new(null, false, reason);
 }
 
-// Complete means every tree member was safely held before termination was attempted;
-// a diagnostic from an already-exiting member does not outweigh a proven whole-tree exit.
+// Complete describes the held snapshot; exit additionally requires a successful rescan.
 public sealed record ProcessTreeTermination(bool Complete, string? Diagnostic);
 
 // A session's process, held so that its id cannot pass to another process while it is.
 public interface IHeldProcess : IDisposable
 {
     int Id { get; }
+    DateTimeOffset StartedAt => default;
 
     // True once the process has exited; false if it is still running after timeout.
     Task<bool> WaitForExitAsync(TimeSpan timeout);
 
     // Null once termination is asked for; otherwise a host-log diagnostic, not client text.
     string? Terminate();
+    ProcessTreeTermination CaptureTree() => new(false, "process-tree capture is unavailable");
     ProcessTreeTermination TerminateTree(Func<bool> authorized) => new(false, "process-tree termination is unavailable");
 }
 
@@ -275,6 +276,7 @@ public sealed class StopService : ISessionStopper
         if (opened.Process is not { } held)
         {
             if (!personConfirmation && beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
+            if (fleetRecovery) { return Failed("still-running"); }
             return Ended(false);
         }
         Task? pendingWorker = null;
@@ -309,6 +311,8 @@ public sealed class StopService : ISessionStopper
                 if (personConfirmation && beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
                 await SetEndingAsync(session.Id, true);
                 if (!personConfirmation && CheckAgent() is { } agentRefusal) { return agentRefusal; }
+                if (fleetRecovery && held.CaptureTree() is { Complete: false } capture)
+                { log($"end of {Short(session.Id)} could not bind its tree: {capture.Diagnostic}"); return Failed("still-running"); }
                 if (ownsTyping && !asking)
                 {
                     InjectionResult typing;
@@ -350,7 +354,8 @@ public sealed class StopService : ISessionStopper
                 return Failed($"{started}, so the host stopped short of terminating the session; check at the machine");
             }
             // An agent cannot confirm interrupting work that began during the graceful wait.
-            if (!personConfirmation && CheckAgent() is { } terminationRefusal) { return terminationRefusal; }
+            if (!personConfirmation && CheckAgent() is { } terminationRefusal)
+            { return fleetRecovery && terminationRefusal.Outcome == StopOutcome.Stale ? Failed("still-running") : terminationRefusal; }
             // A failed injector worker, this stop's or an earlier delivery's, may still be typing:
             // terminating would let the id pass to another process it could type into.
             if (pendingWorker is not null || gate.WorkerProof() is not null)

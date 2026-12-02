@@ -7,7 +7,7 @@ public enum GrantProcessStatus { Unknown, Live, Exited }
 public sealed record GrantUsage(int Hourly, int Daily, int Live);
 public sealed record GrantReservation(Guid Request, Guid Grant, long Generation, GrantSubject Subject, string Binding,
     DateTimeOffset AdmittedAt, GrantReservationState State, StopTarget? Target = null, string? Reason = null,
-    DateTimeOffset? FinishedAt = null, string? Permissions = null, GrantCaps? Caps = null)
+    DateTimeOffset? FinishedAt = null, string? Permissions = null, GrantCaps? Caps = null, bool RecoveryPending = false)
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public GrantLaunchOutcome Outcome => State switch
@@ -117,7 +117,7 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
             var reservations = new List<GrantReservation>();
             foreach (var reservation in state.Reservations)
             {
-                if (reservation.Grant != grant || reservation.State is GrantReservationState.NotLaunched or GrantReservationState.Exited
+                if (reservation.RecoveryPending || reservation.Grant != grant || reservation.State is GrantReservationState.NotLaunched or GrantReservationState.Exited
                     or GrantReservationState.Refused or GrantReservationState.Failed)
                 { reservations.Add(reservation); continue; }
                 var evidence = reservation.Target is null ? lookup(reservation) : new(reservation.Target);
@@ -145,6 +145,10 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
             return (state with { Reservations = reservations.ToArray() }, new(GrantCounterProblem.None));
         }, auditGrant: grant);
 
+    internal static GrantStore.State HoldTree(GrantStore.State state, StopTarget target, bool pending) => state with
+    { Counters = state.Counters is not { } counters ? null : counters with
+        { Reservations = counters.Reservations.Select(r => r.Target == target ? r with { RecoveryPending = pending } : r).ToArray() } };
+
     GrantCounterResult Run(Guid grant, long generation, bool admission,
         Func<GrantCounterState, GrantDocument?, DateTimeOffset, (GrantCounterState State, GrantCounterResult Result)> change,
         Guid auditGrant = default, Guid duplicateRequest = default)
@@ -155,7 +159,7 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
             var now = clock.GetUtcNow();
             var counters = state.Counters ?? new GrantCounterState(now, []);
             if (now < counters.ObservedAt) { result = new(GrantCounterProblem.Clock); return (null, new(GrantStoreProblem.None)); }
-            var retained = counters.Reservations.Where(r => now - (r.FinishedAt ?? r.AdmittedAt) < Retention
+            var retained = counters.Reservations.Where(r => r.RecoveryPending || now - (r.FinishedAt ?? r.AdmittedAt) < Retention
                 || r.State is GrantReservationState.Pending or GrantReservationState.Committed or GrantReservationState.Abandoned).ToArray();
             if (retained.Length != counters.Reservations.Length) { counters = counters with { Reservations = retained }; }
             // A repeat reads its authenticated binding even after the issuing grant expires or is revoked; it never acts.
@@ -183,7 +187,7 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
         var spent = state.Reservations.Where(r => r.Grant == grant && r.State != GrantReservationState.NotLaunched).ToArray();
         return new(spent.Count(r => now - r.AdmittedAt < TimeSpan.FromHours(1)),
             spent.Count(r => now - r.AdmittedAt < TimeSpan.FromDays(1)),
-            spent.Count(r => r.State is GrantReservationState.Pending or GrantReservationState.Committed or GrantReservationState.Abandoned));
+            spent.Count(r => r.RecoveryPending || r.State is GrantReservationState.Pending or GrantReservationState.Committed or GrantReservationState.Abandoned));
     }
     internal static bool Valid(GrantCounterState? state) => state is null || state.ObservedAt != default
         && state.Reservations is { Length: <= MaxRequests } reservations

@@ -43,10 +43,17 @@ unchanged. They supersede the `launch --grant` and `stop --grant` forms in
 fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
 For an Error or Not responding session, recovery requires both a person-issued
-grant and the host's launch-record proof that an agent started this exact process.
-The host asks it to exit, waits at most 12 seconds, then ends its process tree and
-waits at most 5 seconds for every held member to exit. Unproven exit is audited
-`unconfirmed` (`still-running`, exit 7); capacity stays reserved. Grant, provenance,
+grant and the host's exact-process launch record (fleet origin or agent depth above zero).
+The host holds the discovered tree before asking it to exit, waits at most 12 seconds,
+then terminates its safely bound members and waits at most 5 seconds. Exit also requires
+a successful rescan with no newly discovered descendants or possible orphans. Without
+launch-time containment, any other process with a new or unreadable creation time
+prevents proof, even if unrelated; busy Windows hosts may rarely reach `ended`.
+Unproven exit is audited
+`unconfirmed` (`still-running`, exit 7); both live caps retain a durable recovery hold
+across reconciliation and host restarts, released only after proven tree exit in that
+operation. Root-only exit never clears a hold; unresolved holds can persist indefinitely.
+Grant, provenance,
 process identity, exclusions and question/trust protections are rechecked before
 termination. Healthy working sessions still require a person; this adds no confirm
 token and never recovers a person-started session.

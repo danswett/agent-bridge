@@ -21,7 +21,7 @@ internal sealed class LaunchProvenance
     readonly HashSet<Guid> superseding = [];
     bool unavailable;
     // Role: the launch's own role name (a coordinator's role, #4318), kept so a later caller is judged by what was recorded, never by a name.
-    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null);
+    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, bool RecoveryPending = false);
 
     // How long a fleet reservation that never got a process counts against the caps: the longest follow window (a folder-trust question waits up to 30 minutes)
     // plus 10 minutes. After it the row stays (so an unregistered process that is still running is never adoptable) but no longer counts, which is also how a restart
@@ -62,10 +62,11 @@ internal sealed class LaunchProvenance
         lock (gate)
         {
             Check();
+            if (origins.GetValueOrDefault(request)?.RecoveryPending == true) { throw new InvalidOperationException("refused: the earlier process tree is unresolved"); }
             if (supersedes)
             {
                 var earlier = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
-                if (earlier.Length == 0 || grant != "fleet" || earlier.Any(o => o.Grant != "fleet" || o.Process is null))
+                if (earlier.Length == 0 || grant != "fleet" || earlier.Any(o => o.Grant != "fleet" || o.Process is null || o.RecoveryPending))
                 { throw new InvalidOperationException("refused: only a fleet launch's own session is resumed in place"); }
                 superseding.Add(request);
             }
@@ -88,7 +89,7 @@ internal sealed class LaunchProvenance
             var windowStart = now - TimeSpan.FromHours(1);
             if (fleet.Count(o => o.Process?.StartedAt is not { } at || at > windowStart) >= limits.PerHour)
             { return $"fleet launch limit: {limits.PerHour} an hour on this machine; the next slot opens when the oldest of them is an hour old (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
-            if (fleet.Count(o => o.Process is null || o.Session.Length > 0 && processOf(o.Session) == o.Process) >= limits.Live)
+            if (fleet.Count(o => o.RecoveryPending || o.Process is null || o.Session.Length > 0 && processOf(o.Session) == o.Process) >= limits.Live)
             { return $"fleet launch limit: {limits.Live} live fleet workers on this machine; one must end first (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
             origins[request] = new(session, null, "fleet", role, now, Depth: 1, SessionRole: sessionRole, DisplayRole: displayRole);
             Save();
@@ -121,7 +122,7 @@ internal sealed class LaunchProvenance
         {
             Check();
             var earlier = origins.GetValueOrDefault(request);
-            var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole);
+            var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole, RecoveryPending: earlier?.RecoveryPending ?? false);
             if (origins.GetValueOrDefault(request) == origin) { return; }
             origins[request] = origin;
             if (superseding.Remove(request))
@@ -150,6 +151,24 @@ internal sealed class LaunchProvenance
             return Contains(session, process) && origins.Values
                 .Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase))
                 .All(o => o.Grant == "fleet" && o.Process == process);
+        }
+    }
+
+    public bool IsAgentLaunched(string session, SessionProcess? process)
+    {
+        lock (gate) { return Contains(session, process) && origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase))
+            .All(o => (o.Grant == "fleet" || o.Depth > 0) && o.Process == process); }
+    }
+
+    public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending)
+    {
+        lock (gate)
+        {
+            if (!IsAgentLaunched(session, process)) { return false; }
+            foreach (var id in origins.Where(e => string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase) && e.Value.Process == process).Select(e => e.Key).ToArray())
+            { origins[id] = origins[id] with { RecoveryPending = pending }; }
+            Save();
+            return true;
         }
     }
 

@@ -18,7 +18,18 @@ namespace AgentBridge.Host.Delivery.Windows;
 public sealed class WindowsProcessControl : IProcessControl
 {
     public HeldOpen Open(int processId, DateTimeOffset startedAt)
-        => OpenCore(processId, startedAt);
+    {
+        var opened = OpenCore(processId, startedAt);
+        return opened.Process is { } process
+            ? HeldOpen.Of(new ProcessTree(process, Parents, id => OpenCore(id, null), AgentBridge.Hooks.Ancestry.ParentOf, ReadStart)) : opened;
+    }
+
+    static DateTimeOffset? ReadStart(int processId)
+    {
+        using var handle = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+        return !handle.IsInvalid && GetProcessTimes(handle, out var created, out _, out _, out _)
+            ? DateTimeOffset.FromFileTime(created) : null;
+    }
 
     static HeldOpen OpenCore(int processId, DateTimeOffset? startedAt)
     {
@@ -88,8 +99,7 @@ public sealed class WindowsProcessControl : IProcessControl
 
     sealed class Held(SafeProcessHandle handle, int id, DateTimeOffset created) : IHeldProcess
     {
-        readonly List<Held> children = [];
-        DateTimeOffset Created => created;
+        public DateTimeOffset StartedAt => created;
         public int Id => id;
 
         public async Task<bool> WaitForExitAsync(TimeSpan timeout)
@@ -97,8 +107,7 @@ public sealed class WindowsProcessControl : IProcessControl
             var started = Environment.TickCount64;
             while (true)
             {
-                if (WaitForSingleObject(handle, 0) == WaitObject0
-                    && children.All(child => WaitForSingleObject(child.Handle, 0) == WaitObject0)) { return true; }
+                if (WaitForSingleObject(handle, 0) == WaitObject0) { return true; }
                 if (Environment.TickCount64 - started >= timeout.TotalMilliseconds) { return false; }
                 await Task.Delay(100);
             }
@@ -113,43 +122,7 @@ public sealed class WindowsProcessControl : IProcessControl
             return $"the host could not terminate the session's process ({new Win32Exception(error).Message})";
         }
 
-        SafeProcessHandle Handle => handle;
-        public ProcessTreeTermination TerminateTree(Func<bool> authorized)
-        {
-            try
-            {
-                var parents = Parents();
-                var tree = new List<Held> { this };
-                for (var index = 0; index < tree.Count; index++)
-                {
-                    var parent = tree[index];
-                    foreach (var childId in parents.Where(p => p.Value == parent.Id).Select(p => p.Key))
-                    {
-                        if (tree.Count >= 1024 || tree.Any(p => p.Id == childId)) { return new(false, "the process tree exceeds its safe bound"); }
-                        var opened = OpenCore(childId, null);
-                        if (opened.Refusal is { } refusal) { return new(false, refusal); }
-                        if (opened.Process is not Held child)
-                        {
-                            if (parents.ContainsValue(childId)) { return new(false, "a process exited before its descendants could be bound"); }
-                            continue;
-                        }
-                        // Snapshot parent ids can outlive their processes; never reach a recycled id.
-                        if (child.Created < parent.Created) { child.Dispose(); continue; }
-                        children.Add(child);
-                        if (AgentBridge.Hooks.Ancestry.ParentOf(childId) != parent.Id) { return new(false, "the process tree changed while opening it"); }
-                        tree.Add(child);
-                    }
-                }
-                // Every member is held and has passed the root's owner/elevation checks before any act.
-                if (!authorized()) { return new(false, "process-tree termination is no longer authorized"); }
-                string? failure = null;
-                foreach (var process in tree) { failure = process.Terminate() ?? failure; }
-                return new(true, failure);
-            }
-            catch (Win32Exception) { return new(false, "the host could not read the process tree"); }
-        }
-
-        public void Dispose() { foreach (var child in children) { child.Dispose(); } handle.Dispose(); }
+        public void Dispose() => handle.Dispose();
     }
 
     static Dictionary<int, int> Parents()

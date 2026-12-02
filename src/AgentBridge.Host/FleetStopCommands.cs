@@ -192,7 +192,7 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
                 if (denied is not null) { return denied; }
                 if (recovery)
                 {
-                    try { if (!sessions.IsFleetWorker(target.Session)) { return "scope"; } }
+                    try { if (!sessions.IsAgentLaunched(target.Session)) { return "scope"; } }
                     catch (InvalidOperationException) { return "scope"; }
                 }
                 // Stop checks machine/workspace/agent; launch-only selections are inert.
@@ -219,8 +219,11 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
                     if (denial is not null || target!.ProcessInstance != new ProcessInstance(pid, at)) { denial ??= "scope"; return (null, new(GrantStoreProblem.None)); }
                     if (intent is null)
                     {
+                        if (recovery && !sessions.HoldRecoveryTree(target!, true)) { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); }
                         intent = Entry("intent", "attempted", "none");
                         if (!audit.Append(intent)) { intent = null; denial = "audit-unavailable"; }
+                        if (intent is not null && recovery)
+                        { return (GrantStore.Next(GrantCounters.HoldTree(state!, target!, true), input.Grant, "grant.update"), new(GrantStoreProblem.None)); }
                     }
                     return (null, new(GrantStoreProblem.None));
                 }
@@ -241,6 +244,10 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
                     ? Receipt(outcome, reason == "none" ? null : reason) : Receipt("unconfirmed", "audit-unavailable");
             }
             if (intent is null) { return Refused(reason); }
+            if (recovery && outcome == "ended" && (!sessions.HoldRecoveryTree(target!, false)
+                || !store.Transaction(state => (GrantStore.Next(GrantCounters.HoldTree(state, target!, false), input.Grant, "grant.update"),
+                    new(GrantStoreProblem.None)), allowNew: false).Usable))
+            { return Receipt("unconfirmed", "audit-unavailable"); }
             if (!audit.Append(intent with { Outcome = outcome, Gate = intent.Gate! with
                 { Phase = "terminal", ReasonCode = reason == "none" ? "none" : outcome == "unconfirmed" ? "unconfirmed" : "refused" } }))
             { return Receipt("unconfirmed", "audit-unavailable"); }
@@ -259,7 +266,7 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
             if (!usage.Accepted) { return Receipt("unconfirmed", "audit-unavailable"); }
             return Receipt(outcome, reason == "none" ? null : reason) with { Usage = usage.Usage, Caps = grant.Caps };
         }
-        catch (Exception e) when (e is JsonException or FleetLaunchDenied or IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is JsonException or InvalidOperationException or IOException or UnauthorizedAccessException)
         { return intent is null ? Refused(e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "audit-unavailable")
             : Receipt("unconfirmed", "audit-unavailable"); }
         finally { serial.Release(); }
