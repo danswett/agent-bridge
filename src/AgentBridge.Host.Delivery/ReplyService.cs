@@ -794,7 +794,8 @@ public sealed partial class ReplyService : ISessionReplier
             // box is typed into whatever it shows: words someone left there would go with the
             // reply, and Claude's record of them would leave the reply unconfirmed.
             // claudeBusyQueue (#3828, slice C): Claude's suggestion cannot be told from typed words, so the box must be positively empty or show exactly the known hint.
-            if (agent == AgentKind.Claude && requireEmptyBox && !box.Empty) { return Done(Refused($"something is already typed in {name}'s input box at the machine, or it shows words that cannot be told from a draft; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
+            // #4791: a box under a labeled rule was refused outright before, so words in one are never typed after.
+            if (agent == AgentKind.Claude && (requireEmptyBox || box.Labeled) && !box.Empty) { return Done(Refused($"something is already typed in {name}'s input box at the machine, or it shows words that cannot be told from a draft; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             if (agent == AgentKind.Codex && !box.Empty) { return Done(Refused($"something is already typed in {name}'s input box at the machine; send or clear it there first")); }
             // A box whose words start with / or ! holds a command waiting for Enter, and a reply
             // typed after it would send it, with whatever the reply adds. Claude Code drops

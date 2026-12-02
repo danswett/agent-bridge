@@ -23,7 +23,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     readonly Updater updater = new();
     readonly FakeTasks tasks = new();
     readonly FakeProcesses processes = new();
-    readonly FakeTimeProvider time = new(Make.T0);
+    readonly InstallationReleaseClock time = new(Make.T0);
     // The host manager's start and stop timeouts, on a clock that never moves: they wait for the
     // fake host however slow the runner, as HostManagerTests' held stop does (#425). On the wall
     // clock a stall like #909's 7.4 s ran a 2 s stop or 5 s start out with the host on its way.
@@ -2274,7 +2274,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         };
 
         var update = auto.RestartToUpdateAsync();
-        await InstallReleaseWaitTests.FinishAsync(update, () => Volatile.Read(ref probes) < 2, held, time);
+        await time.FinishAsync(update, () => Volatile.Read(ref probes) < 2);
 
         Assert.Equal(0, premature);
         Assert.Null(await update);
@@ -2300,7 +2300,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await Wait.UntilAsync(() => !auto.Idle, "the turn that started while files were held");
         released = true;
 
-        await InstallReleaseWaitTests.FinishAsync(update, () => !updater.Applied, held, time);
+        await time.FinishAsync(update, () => !updater.Applied);
 
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
@@ -2354,7 +2354,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         };
         var press = auto.Ask(UpdateAskKind.Install, Press, time.GetUtcNow());
 
-        await InstallReleaseWaitTests.FinishAsync(press, () => !updater.Applied, held, time);
+        await time.FinishAsync(press, () => !updater.Applied);
 
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
@@ -2372,7 +2372,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         preflight = () => ++scans == 1 ? "a fixture holding runtime.dll" : null;
         var update = auto.RestartToUpdateAsync(_ => { time.Advance(TimeSpan.FromMinutes(3)); return Task.FromResult(true); });
 
-        await InstallReleaseWaitTests.FinishAsync(update, () => scans < 2, held, time);
+        await time.FinishAsync(update, () => scans < 2);
 
         Assert.Null(await update);
         Assert.True(updater.Applied);
@@ -4664,7 +4664,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Departs(Committed);
 
         var press = NowAsync();
-        await InstallReleaseWaitTests.FinishAsync(press, () => true, time);
+        await time.FinishAsync(press);
 
         var last = auto.State.Last!;
         Assert.Equal((UpdateOutcome.Refused, ManageReason.Unavailable), (last.Outcome, last.Code));

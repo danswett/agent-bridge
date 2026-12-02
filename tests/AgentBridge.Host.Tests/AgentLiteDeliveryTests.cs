@@ -980,6 +980,19 @@ public sealed class AgentLiteDeliveryTests
         Assert.True((await Send(f)).Typed);
         Assert.False(Assert.Single(f.Typed).RequireEmptyBox);
     }
+    // #4791: with the flag off too, words under a labeled rule are refused. This is also the check that the real profile's config files are untouched.
+    [Fact]
+    public async Task A_claude_box_under_a_labeled_rule_is_typed_only_while_empty_and_the_real_profile_is_left_alone()
+    {
+        var real = HostProcessIsolation.RealConfigSnapshot();
+        string[] Under(string row) => ["─────── fix the login bug ─", row, .. ClaudeBox.Skip(2)];
+        var empty = new Fixture { Agent = AgentKind.Claude, Rows = Under("> ") }; empty.Launch(LaunchProtocol.Ask);
+        Assert.True((await Send(empty)).Typed);
+        var draft = new Fixture { Agent = AgentKind.Claude, Rows = Under("> half a thought") }; draft.Launch(LaunchProtocol.Ask);
+        Assert.Equal(new LiteDelivery(false, "composerNotEmpty"), await Send(draft));
+        Assert.Empty(draft.Typed);
+        Assert.Equal(real, HostProcessIsolation.RealConfigSnapshot());
+    }
     // D2a (#3828, #3856): an Unconfirmed replier result is not Delivered. Keys went but nothing was recorded, so the sender must be told unconfirmed.
     [Theory]
     [InlineData(AgentKind.Copilot)]
