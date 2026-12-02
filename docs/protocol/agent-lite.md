@@ -156,10 +156,10 @@ first attempt became, and the sender keeps nothing about what it sent.
    machine and the credential in memory until the original signed `issuedAt + 120 s`, not 120 s after the acknowledgement wait.
    There are at most 64 entries per credential and 256 total per sender; either cap drops the oldest remembered entry in its scope.
    Every record insertion and lookup prunes expired entries across all credentials; restart forgets them all.
-   The host serves these records to a new agent pipe op, `agent.receipt { request }`. Caller rules are
-   `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
-   refused; an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
-   unknown and sent nowhere. Rows for the op go in `agent-operations.md` and `local-pipe.md` when it lands.
+   The host serves these records to the agent pipe op, `agent.receipt { request }`. It requires an agent connection with its session
+   credential and its own earlier unconfirmed send, with no additional scope check; script connections are
+   refused. The op writes an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
+   unknown and sent nowhere. See `agent-operations.md` and `local-pipe.md` for the op's contract.
 5. **Fleet tool.** After `unconfirmed`, `reply-session` asks `agent.receipt` up to three times, 5 s apart (about 40 s with each ask up to
    10 s, while it holds its send lock; the whole lookup is capped at 45 s), and prints: delivered (confirmed by receipt); accepted when
    the receipt is `queued` (exit 6, #3828); not delivered, with the code, only for a receipt `refused:<code>` (a); and for everything else
