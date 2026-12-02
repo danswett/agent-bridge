@@ -34,9 +34,11 @@ public sealed class FleetAutoLaunchTests
         var link = new Link();
         var requests = LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!;
         var sends = 0;
-        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto",
+            LaunchProfile: "default", Permissions: "ask");
         var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
-            _ => Task.FromResult(Candidate(Self, chooseLocal ? 0 : 2)), (_, sent) =>
+            query => { Assert.Equal(input.LaunchProfile, query.LaunchProfile); Assert.Equal(input.Permissions, query.Permissions);
+                return Task.FromResult(Candidate(Self, chooseLocal ? 0 : 2)); }, (_, sent) =>
             {
                 sends++;
                 Assert.Equal(chooseLocal ? Self : Peer, sent.Target);
@@ -46,6 +48,8 @@ public sealed class FleetAutoLaunchTests
                     new(refusal is null ? LaunchOutcome.Unconfirmed : LaunchOutcome.Refused), null, false, null, null, refusal));
             });
         var receipt = await adapter.RunAsync(caller, input);
+        Assert.Equal(input.LaunchProfile, link.Query?.LaunchProfile);
+        Assert.Equal(input.Permissions, link.Query?.Permissions);
         Assert.Equal(chooseLocal ? Self : Peer, receipt.Target);
         Assert.Equal(refusal switch { "lost" => "audit-unavailable", "disk" => "audit-unavailable", _ => refusal }, receipt.Reason);
         if (refusal == "disk") { Assert.Equal(LaunchOutcome.Unconfirmed, receipt.Result.Outcome);
@@ -85,7 +89,29 @@ public sealed class FleetAutoLaunchTests
     {
         var offered = new LaunchOptions { Defaults = new() { Permissions = "ask" }, Busy = busy,
             Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }] };
-        Assert.Equal(eligible, FleetAutoLaunch.Offers(new("repo", "claude", null, null, null), offered, available));
+        Assert.Equal(eligible, FleetAutoLaunch.Offers(new("repo", "claude", null, null, null), offered, available, new([], ["claude"], [])));
+    }
+
+    [Theory]
+    [InlineData("agency", "worker", "ask", true, true, true)]
+    [InlineData("agency", "worker", "ask", false, true, false)]
+    [InlineData("agency", "worker", "ask", true, false, false)]
+    [InlineData("agency", null, null, true, false, false)]
+    [InlineData("agency", null, null, true, true, true)]
+    [InlineData("agency", "worker", "allowAll", true, true, false)]
+    [InlineData("claude", "worker", "ask", true, true, false)]
+    [InlineData("claude", "default", "ask", true, false, true)]
+    [InlineData("claude", null, "allowAll", true, false, false)]
+    [InlineData("claude", null, null, false, false, true)]
+    public void Choices_must_fit_the_agent_and_inbound_policy_before_ranking(string agent, string? profile,
+        string? permissions, bool offeredProfile, bool allowedProfile, bool eligible)
+    {
+        var offered = new LaunchOptions { Defaults = new() { Permissions = "allowAll" },
+            Agents = [new() { Id = agent, Label = agent, Kind = AgentKind.Claude, Profiles = offeredProfile ? ["worker"] : [] }] };
+        Assert.Equal(eligible, FleetAutoLaunch.Offers(new("repo", agent, null, null, null, profile, permissions),
+            offered, true, new([], [agent], allowedProfile ? ["worker"] : [])));
+        Assert.True(FleetAutoLaunch.Offers(new("repo", agent, null, null, null, null, "allowAll"),
+            offered with { Agents = [offered.Agents[0] with { Profiles = ["worker"] }] }, true, new([], [agent], ["worker"], true)));
     }
 
     [Theory]
@@ -186,11 +212,13 @@ public sealed class FleetAutoLaunchTests
         public PresenceSnapshot? AuthenticatedPresence => Connected ? snapshot : null;
         public IReadOnlyList<PresenceEntry> Presence => [new(Peer, "fixture", "host", DateTimeOffset.UtcNow)];
         public string? Failure { get; init; }
+        public FleetPlacementQuery? Query { get; private set; }
         int reads;
         public Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement query, CancellationToken ct)
         {
             Assert.Equal(FleetAutoLaunch.Op, op);
             Assert.False(query.TryGetProperty("prompt", out _));
+            Query = query.Deserialize<FleetPlacementQuery>(ProtocolJson.Options);
             if (Failure == "offline") { throw new LitePeerOfflineException("fixture"); }
             if (Failure == "untrusted") { throw new LitePeerNotTrustedException("fixture"); }
             var candidate = Candidate(Peer);

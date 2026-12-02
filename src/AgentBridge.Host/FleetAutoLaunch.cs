@@ -8,7 +8,8 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
-public sealed record FleetPlacementQuery(string Workspace, string Agent, string? Model, string? Effort, string? Context);
+public sealed record FleetPlacementQuery(string Workspace, string Agent, string? Model, string? Effort, string? Context,
+    string? LaunchProfile = null, string? Permissions = null);
 
 public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials credentials, ILiteMode mode,
     AgentAuditLog audit, LaunchRequestStore? requests, Func<FleetPlacementQuery, Task<FleetPlacementCandidate>> local,
@@ -20,10 +21,14 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
     readonly LocalApi.RefusalAudits refusals = new(clock ?? TimeProvider.System);
     static readonly FleetLoadLimits Limits = new(100, 0, 1, 15, true);
 
-    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available)
+    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentLaunchGrant inbound)
     {
         var agent = offered.Agents.SingleOrDefault(a => a.Id == query.Agent);
         return available && offered.Busy is null && agent is not null
+            && (query.Permissions is null or "ask" || query.Permissions == "allowAll" && inbound.AllowAllLaunch)
+            && (query.Agent == "agency"
+                ? (agent.Profiles ?? []).Any(p => inbound.Profiles.Contains(p) && (query.LaunchProfile is null || query.LaunchProfile == p))
+                : query.LaunchProfile is null or "default")
             && (query.Model is null || agent.Models.Contains(query.Model))
             && (query.Effort is null || agent.Efforts.Contains(query.Effort))
             && (query.Context is null || agent.Contexts.Contains(query.Context));
@@ -79,7 +84,8 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             var roster = link.AuthenticatedPresence;
             if (string.IsNullOrWhiteSpace(account) || !Wire.IsDeviceId(self) || roster is null)
             { return Refuse("target-offline"); }
-            var query = new FleetPlacementQuery(input.Workspace, input.Agent, input.Model, input.Effort, input.Context);
+            var query = new FleetPlacementQuery(input.Workspace, input.Agent, input.Model, input.Effort, input.Context,
+                input.LaunchProfile, input.Permissions);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             async Task<FleetPlacementCandidate> Observe(string id)
             {
