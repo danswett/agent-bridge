@@ -729,8 +729,9 @@ static class MergeRuleCommand
                 .Where(j => j.GetProperty("name").GetString() == name && (j.GetProperty("conclusion").GetString() == "success"
                     || (j.GetProperty("conclusion").GetString() is not (null or "skipped" or "neutral") && !Infra(j))))
                 .OrderBy(RunAttempt).ThenBy(j => j.GetProperty("id").GetInt64()).Cast<JsonElement?>().LastOrDefault();
-            bool Waived(string name, string? conclusion) => session.Arm64Waiver && config.Arm64Waiver?.Allows(name, conclusion) == true;
-            // A real result holds unless it passed or is a waived arm64 failure, wherever it was found.
+            bool Waived(string name, string? conclusion) => (session.Arm64Waiver && config.Arm64Waiver?.Allows(name, conclusion) == true)
+                || config.NativeWaiver?.Allows(name, conclusion, session.Now()) == true;
+            // A real result holds unless it passed or is an explicitly waived failure, wherever it was found.
             bool Holds(string name, JsonElement? real) => real is { } r && r.GetProperty("conclusion").GetString() is var c && c != "success" && !Waived(name, c);
             bool Unresolved(JsonElement job) => Holds(job.GetProperty("name").GetString()!, LastReal(job.GetProperty("name").GetString()!, all));
             bool Exempt(JsonElement job) => Infra(job) && !Unresolved(job);
@@ -802,6 +803,9 @@ static class MergeRuleCommand
                 .OrderBy(j => !RerunUsed(j.Value)).ThenBy(j => j.Key, StringComparer.Ordinal)
                 .Select(j => RerunUsed(j.Value) ? $"INFRA-PERSISTENT {j.Key}: rerun used, open an issue" : $"ALERT infra-only {j.Key}: rerun needed (once)")
                 .ToList();
+            alerts.AddRange(latest.Where(j => Required(j.Key)
+                && config.NativeWaiver?.Allows(j.Key, j.Value.GetProperty("conclusion").GetString(), session.Now()) == true)
+                .Select(j => $"native unverified: waived {j.Key} in run {id}"));
             // A job with no real result in this run (only infra-only or skipped after a retry) proved
             // nothing about this commit: the newest older run with a real result decides, so a failure
             // holds until a success, and a success stops the lookup.
@@ -1273,7 +1277,7 @@ static class MergeRuleCommand
         if (node.ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException($"{session.Slug} has no pull request #{number}.");
         light = ParseFacts(node, session.Config);
-        var facts = ParseFacts(node, session.Config, session.Arm64Waiver, session.PostMerge) with { CodexWaiverOn = session.CodexWaiver };
+        var facts = ParseFacts(node, session.Config, session.Arm64Waiver, session.PostMerge, session.Now()) with { CodexWaiverOn = session.CodexWaiver };
         return history ? WithReceiptHistory(session, facts) : facts;
     }
 
@@ -1461,7 +1465,7 @@ static class MergeRuleCommand
     /// One pull request's facts from the GraphQL fragment above. Its files come from FetchFull;
     /// read without checks, it's marked not fully read, which can fail it but never pass it.
     /// </summary>
-    internal static PullRequestFacts ParseFacts(JsonElement pr, MergeRuleConfig config, bool arm64Waiver = false, IReadOnlySet<string>? postMerge = null)
+    internal static PullRequestFacts ParseFacts(JsonElement pr, MergeRuleConfig config, bool arm64Waiver = false, IReadOnlySet<string>? postMerge = null, DateTimeOffset? now = null)
     {
         var head = pr.GetProperty("headRefOid").GetString()!;
         var reviews = pr.GetProperty("reviews").GetProperty("nodes").EnumerateArray()
@@ -1494,7 +1498,7 @@ static class MergeRuleCommand
                     .ToList();
             checksRead = commit.TryGetProperty("checkSuites", out var suites);
             if (checksRead)
-                (run, codeScanning, checks) = ReadChecks(suites, config, arm64Waiver, postMerge);
+                (run, codeScanning, checks) = ReadChecks(suites, config, arm64Waiver, postMerge, now ?? DateTimeOffset.UtcNow);
             // Every other status counts like a check; merge-rule is this verdict, and the receipts
             // are judged on their own terms above.
             var receiptContexts = ReceiptContexts(config);
@@ -1532,7 +1536,7 @@ static class MergeRuleCommand
     /// rule's own workflows are left out (they're running while it judges), and CodeQL's workflow
     /// and code scanning's check are read apart, for their own messages.
     /// </summary>
-    static (RunFact? CodeQlRun, RunFact? CodeQlCheck, List<CheckFact> Checks) ReadChecks(JsonElement connection, MergeRuleConfig config, bool arm64Waiver, IReadOnlySet<string>? postMerge)
+    static (RunFact? CodeQlRun, RunFact? CodeQlCheck, List<CheckFact> Checks) ReadChecks(JsonElement connection, MergeRuleConfig config, bool arm64Waiver, IReadOnlySet<string>? postMerge, DateTimeOffset now)
     {
         var suites = connection.GetProperty("nodes");
         RunFact? codeqlRun = null, codeqlCheck = null;
@@ -1607,6 +1611,11 @@ static class MergeRuleCommand
                     && source.GetProperty("slug").GetString() == "github-actions"
                     && c.State == "failure" && config.Arm64Waiver?.Allows(c.Name, c.Detail) == true
                         ? c with { State = "success", WaivedRunId = id } : c)
+                .Select(c => id > 0 && workflow == "Apple clients"
+                    && suite.GetProperty("app") is { ValueKind: JsonValueKind.Object } source
+                    && source.GetProperty("slug").GetString() == "github-actions"
+                    && c.State == "failure" && config.NativeWaiver?.Allows(c.Name, c.Detail, now) == true
+                        ? c with { State = "success", NativeUnverified = true } : c)
                 // A post-merge CI job (the catalog's tier) is shown, not counted: after the waiver,
                 // so a waived job still needs its receipt.
                 .Select(c => c.State != "success" && workflow == "CI" && postMerge?.Contains(c.Name) == true
@@ -1618,13 +1627,16 @@ static class MergeRuleCommand
                 && jobs.All(c => c.State == "success")
                 && jobs.Any(c => c.Name == "quality-gate" && c.Detail == "success")
                 && !Truncated(suite.GetProperty("checkRuns"), runs.Count);
+            var nativeFailure = conclusion == "FAILURE" && jobs.Any(c => c.NativeUnverified)
+                && jobs.All(c => c.State == "success")
+                && !Truncated(suite.GetProperty("checkRuns"), runs.Count);
             // The run's own result counts too, jobs or none: one cancelled between jobs, or failed
             // expanding a later matrix, ends red with every job it made green; one that ended
             // before any job (a workflow file that doesn't parse) is startup_failure. GitHub
             // updates it when failed jobs are rerun, so a green retry clears it. Not
             // action_required: a run waiting for approval, as the review relay's do when Copilot's
             // review starts them.
-            if (status == "COMPLETED" && conclusion is ("STARTUP_FAILURE" or "FAILURE" or "TIMED_OUT" or "CANCELLED") && !waivedFailure)
+            if (status == "COMPLETED" && conclusion is ("STARTUP_FAILURE" or "FAILURE" or "TIMED_OUT" or "CANCELLED") && !waivedFailure && !nativeFailure)
                 checks.Add(new CheckFact(workflow, "failure", conclusion.ToLowerInvariant()));
         }
         checks.AddRange(otherApps.Values.Select(v => v.Check));
