@@ -1400,6 +1400,27 @@ This is non-authoritative local lint, not placement, a grant, label authority or
 future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
 the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
 
+### Native wake watcher (additive retirement stage)
+
+`agent-bridge-quality wake-watch --team TEAM [--prs 1,2] [--since ISO-TIMESTAMP]
+[--ignore-ids 1,2] [--comment-seconds 60] [--ci-seconds 180] [--max-minutes 120]
+[--async] [--state-path FILE]` is the native repo-side port of the wake watcher.
+It reads through `gh`, never a PowerShell child process. Without `--async` polling
+is capped at one minute, including startup retries, sleeps and gh reads; each uses
+the remaining deadline budget. A tagged comment, PR close/merge/head move,
+running CI finishing, or timeout exits 0; invalid arguments exit 2. Read failures
+are logged and retried, not mistaken for changes. Each comment page retains its
+ETag and the run's fixed inclusive `since` URL. Restart state uses the existing
+version-1 per-team file under `~/.copilot/wake-watch`; an explicit `--since`
+replays history. Unreadable state is left untouched, and failed saves warn once
+and continue in memory. Wakes are announced before progress is saved.
+
+This stage adds the command and native tests only: the PowerShell scripts,
+workflow/catalog callers and PR-event-relay design references remain unchanged
+until the removal stage. No installed watcher or registration is changed.
+This is not permission to start a watcher or bypass the no-polling rule.
+An event-driven replacement is follow-up design, not behavior retired by this port.
+
 ## 5. Coverage, timing, flakes and reports
 
 `agent-bridge-quality test-report --results DIR [--coverage-summary FILE] [--title TEXT] [--slowest N]` renders the coverage/timing Markdown and watchdog stderr annotations natively, using the Quality DLL already built by `product`. Missing or malformed result files are reported without failing the report; invalid coverage JSON shapes do not hide readable TRX counts, timings or slowest tests. Native `TestReportTests` cover the retired script's report assertions.
