@@ -43,7 +43,7 @@ public sealed partial class MainViewModel
     }
 
     // The header's Delete group (G6): its rows return to Sessions, pins kept, and the first of them takes focus; with none, the
-    // next group's header, else the first row, else the header before. Says what happened.
+    // next group's header, else the first row, else the header before, else New. Says what happened.
     public string DeleteGroupAndFocus(string id)
     {
         var groups = Groups.ToList();
@@ -55,11 +55,15 @@ public sealed partial class MainViewModel
         else if (at + 1 < groups.Count) { FocusHeader(groups[at + 1].Id, ""); }
         else if (Sessions.FirstOrDefault() is { } first) { FocusRow(first); }
         else if (at > 0) { FocusHeader(groups[at - 1].Id, ""); }
+        else { WantsNewFocus = true; }
         var name = groups[at].Name;
         return members.Count == 0 ? $"{name} deleted" : $"{name} deleted. {members.Count} {(members.Count == 1 ? "session" : "sessions")} moved to Sessions";
     }
 
     SessionCardViewModel? rowFocus;
+    bool wantsNewFocus;
+    public bool WantsNewFocus { get => wantsNewFocus; private set => Set(ref wantsNewFocus, value); }
+    public void NewTookFocus() => WantsNewFocus = false;
     // Unlike a row-level flag alone, the page can realize this target even when it was folded away.
     public SessionCardViewModel? RowFocusRow => rowFocus;
 
@@ -255,7 +259,7 @@ public sealed partial class MainViewModel
     // updates move rows). chosen: the person moved, pinned, grouped or sorted, which moves rows anyway.
     void Rearrange(bool chosen = false)
     {
-        if (chosen) { ClearRowFocus(); }
+        if (chosen) { ClearRowFocus(); WantsNewFocus = false; }
         if (chosen && !focusing) { headerFocus = null; }
         var sort = Order.Sort;
         // In Most recent the batches decide what moves while someone types: a row that arrives still does.
@@ -263,6 +267,7 @@ public sealed partial class MainViewModel
         var a = recent.Arrange(Arranged(), sort, Held, fresh: chosen);
         recentDue = recent.Wait is { } wait ? Time.GetUtcNow() + wait : null;
         var (want, waiting) = Sectioned(a);
+        if (want.Count > 0 || Groups.Count > 0) { WantsNewFocus = false; }
         if (rowFocus is { } target && !want.Contains(target)) { ClearRowFocus(); }
         var hold = !chosen && sort != SessionSort.Recent && Sessions.Any(c => c.Editing);
         foreach (var gone in Sessions.Except(want).ToList()) { Sessions.Remove(gone); }

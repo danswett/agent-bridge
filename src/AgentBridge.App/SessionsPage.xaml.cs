@@ -141,6 +141,13 @@ public sealed partial class SessionsPage : UserControl
         // A header to take focus sits on a row: one far off is drawn, and its header takes focus as it loads (G6).
         if (e.PropertyName == nameof(MainViewModel.HeaderFocusRow) && viewModel?.HeaderFocusRow is { } row && List.ContainerFromItem(row) is null) { List.ScrollIntoView(row); }
         if (e.PropertyName == nameof(MainViewModel.RowFocusRow) && viewModel?.RowFocusRow is { } target) { List.ScrollIntoView(target); }
+        if (e.PropertyName == nameof(MainViewModel.WantsNewFocus) && viewModel is { WantsNewFocus: true } main)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (ReferenceEquals(viewModel, main) && main.WantsNewFocus && NewSessionButton.Focus(FocusState.Keyboard)) { main.NewTookFocus(); }
+            });
+        }
     }
 
     // The list shows MainViewModel.Selected, whoever chose it: a row, search, a toast or Back.

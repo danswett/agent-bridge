@@ -148,6 +148,30 @@ public sealed class GroupMenuTests
     }
 
     [Fact]
+    public async Task Deleting_the_last_empty_group_requests_New_and_a_new_group_invalidates_that_request()
+    {
+        await using var local = Host();
+        var main = Show(local);
+        var empty = main.CreateGroup("Empty");
+        var last = main.CreateGroup("Last");
+        Assert.Equal("Empty deleted", Header(main, empty).Actions!.Delete());
+        Assert.False(main.WantsNewFocus);
+        var requested = false;
+        main.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(main.WantsNewFocus)) { requested = main.WantsNewFocus; } };
+        Assert.Equal("Last deleted", Header(main, last).Actions!.Delete());
+        Assert.True(requested);
+        Assert.True(main.WantsNewFocus);
+        Assert.Null(main.RowFocusRow);
+        Assert.Null(main.HeaderFocusRow);
+        var replacement = main.CreateGroup("Replacement");
+        Assert.False(main.WantsNewFocus);
+        Header(main, replacement).Actions!.Delete();
+        Assert.True(main.WantsNewFocus);
+        main.NewTookFocus();
+        Assert.False(main.WantsNewFocus);
+    }
+
+    [Fact]
     public async Task Deleting_an_empty_group_gives_focus_to_the_next_header()
     {
         await using var local = Host();
