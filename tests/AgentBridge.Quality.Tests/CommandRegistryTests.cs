@@ -77,6 +77,10 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               Exits 0 when spacing is clear (or no published release exists), 1 for an age
               under 15 minutes, 2 for invalid/unreadable input. This spacing-only query
               never grants publish permission and never fetches or publishes anything.
+          relay-probe [--target production|production-slipgates|production-names|staging|old|all | --url URL]
+                      [--expect-version SHA] [--json]
+              Anonymous relay health, readiness, version, push key, CORS, TLS and public DNS.
+              Exits 0 for pass, 1 for failures, 2 for warnings only.
         """;
 
     [Theory]
