@@ -57,9 +57,8 @@ There's nothing to fix on our side. The job is to avoid adding load, and to reco
    keeping the newest run of each: `gh run list --repo danswett/agent-bridge --branch <b>
    --workflow <w>`, then `gh run cancel <id>` for the older ones. Never cancel by branch alone:
    that would cancel the newest run of every other workflow (CodeQL, merge-rule, a deploy).
-   Leave main's `relay.yml` runs and `ci.yml`'s release alone. A superseded run waiting at the
-   production gate does block newer ones (AGENTS.md "Relay deploys"), but cancelling it is
-   **Owner**.
+   Leave main's `relay.yml` runs and `ci.yml`'s release alone: active production deploy/recovery
+   must finish under its lock, without a person approval gate.
 2. Re-run what failed because of the outage, rather than pushing again:
    `gh run rerun <id> --failed`.
 3. A CodeQL run that ended `skipped` fails `merge-rule` closed. Close and reopen the PR to run it
