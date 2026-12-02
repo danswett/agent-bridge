@@ -38,9 +38,10 @@ public class EfficiencyBaselineTests(ITestOutputHelper output)
         if (scenario == "ambiguous")
         {
             targets["desktop"] = EfficiencyBaseline.Resolve(0, "AgentBridge", _ => [1, 2]);
-            Assert.Contains("-DesktopProcessId", targets["desktop"].Unavailable);
-            Assert.Contains("-HostProcessId", EfficiencyBaseline.Resolve(0, "agent-bridge-host", _ => [1, 2]).Unavailable);
-            Assert.Contains("-DesktopProcessId", EfficiencyBaseline.Resolve(0, "AgentBridge", _ => throw new Win32Exception(5)).Unavailable);
+            Assert.Contains("--desktop-process-id", targets["desktop"].Unavailable);
+            Assert.Contains("--host-process-id", EfficiencyBaseline.Resolve(0, "agent-bridge-host", _ => [1, 2]).Unavailable);
+            Assert.Contains("--desktop-process-id", EfficiencyBaseline.Resolve(0, "AgentBridge", _ => throw new Win32Exception(5)).Unavailable);
+            Assert.Contains("--host-process-id", EfficiencyBaseline.Resolve(0, "agent-bridge-host", _ => []).Unavailable);
         }
         var result = EfficiencyBaseline.Collect(10, 3, targets, _ =>
         {
@@ -162,6 +163,18 @@ public class EfficiencyBaselineTests(ITestOutputHelper output)
     {
         var error = Assert.Throws<ArgumentException>(() => Program.Run(["efficiency-baseline", hint, "42"], TextWriter.Null));
         Assert.Equal("--output-path is required.", error.Message);
+    }
+
+    [Theory]
+    [InlineData("-OutputPath", "-HostProcessId")]
+    [InlineData("-OutputPath", "-desktopprocessid")]
+    [InlineData("--output-path", "-HostProcessId")]
+    [InlineData("-OutputPath", "--host-process-id")]
+    [InlineData("-HostProcessId", "-OutputPath")]
+    public void Adjacent_options_never_consume_an_alias_as_a_value(string option, string next)
+    {
+        var error = Assert.Throws<ArgumentException>(() => Program.Run(["efficiency-baseline", option, next], TextWriter.Null));
+        Assert.Equal(option is "-HostProcessId" ? "--host-process-id needs a value." : "--output-path needs a value.", error.Message);
     }
 
     [Fact]

@@ -11,7 +11,8 @@ The host (`agent-bridge-host`) and desktop (`AgentBridge`) are discovered by pro
 name. Override with `--host-process-id` / `--desktop-process-id`; ambiguous, missing or
 inaccessible targets report `unavailable.process` with an explicit-ID hint, while
 other targets continue. The original single-dash parameter names remain accepted
-as case-insensitive aliases, including the preserved ID hints. `out/` is already
+as case-insensitive aliases; recovery hints use the native double-dash options.
+A following option is rejected as a missing value, never used as an output filename. `out/` is already
 ignored. Results can contain machine
 names and executable versions: review before publishing; do not commit captures.
 

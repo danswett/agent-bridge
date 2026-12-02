@@ -2884,6 +2884,24 @@ public class MergeRuleTests
     }
 
     [Theory]
+    [InlineData("success", "success")]
+    [InlineData("failure", "failure")]
+    public void A_replaced_pending_push_with_no_jobs_preserves_the_newest_finished_main_verdict(string finished, string expected)
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head),
+            mainRuns: MainRuns((7, "queued", null, 1), (6, "completed", "cancelled", 1), (5, "completed", finished, 1)),
+            jobsByRun: new Dictionary<long, string> { [7] = """{"total_count":0,"jobs":[]}""", [6] = """{"total_count":0,"jobs":[]}""" });
+        var config = WriteConfig();
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+            Assert.Contains($" {expected} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Contains(github.RestPaths, p => p.Contains("/actions/runs/5/jobs?", StringComparison.Ordinal));
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Theory]
     [InlineData("success", "failure")]
     [InlineData("failure", "failure")]
     public void Cancelled_jobs_without_step_evidence_hold_even_after_an_older_green_run(string conclusion, string state)
@@ -3015,13 +3033,89 @@ public class MergeRuleTests
     static Dictionary<string, string?> ProductRun() => new[] { "plan", "product (ubuntu-latest)", "product (windows-latest)", "product-complete", "ha-integration",
         "light", "app (win-x64)", "app (win-arm64)", "app-installer (win-x64)" }.ToDictionary(n => n, _ => (string?)"success");
 
+    [Theory]
+    [InlineData("green", "success")]
+    [InlineData("failed", "failure")]
+    [InlineData("unknown", "error")]
+    [InlineData("renamed", "error")]
+    [InlineData("missing", "error")]
+    [InlineData("arm-renamed", "error")]
+    public void Expanded_product_shards_keep_strict_family_names_and_the_exact_Arm64_waiver(string scenario, string state)
+    {
+        var jobs = ProductRun();
+        jobs.Remove("product (ubuntu-latest)");
+        jobs.Remove("product (windows-latest)");
+        foreach (var os in new[] { "ubuntu-latest", "windows-latest" })
+            foreach (var shard in Enumerable.Range(1, 4))
+                jobs[$"product ({os}, {shard}/4)"] = "success";
+        jobs["product (windows-11-arm)"] = "failure";
+        if (scenario == "failed") jobs["product (windows-latest, 3/4)"] = "failure";
+        if (scenario == "unknown") jobs["product (unknown, 1/4)"] = "success";
+        if (scenario == "arm-renamed")
+        {
+            jobs.Remove("product (windows-11-arm)");
+            jobs["product (windows-11-arm, 1/4)"] = "failure";
+        }
+        if (scenario is "renamed" or "missing")
+            foreach (var name in jobs.Keys.Where(n => n.StartsWith("product (", StringComparison.Ordinal)).ToArray())
+            {
+                if (scenario == "renamed") jobs[name.Replace("product (", "renamed (", StringComparison.Ordinal)] = jobs[name];
+                jobs.Remove(name);
+            }
+
+        Assert.Contains($" {state} merge-rule ", JudgeRealMain(new() { [6] = jobs, [5] = ProductRun() }).Posted, StringComparison.Ordinal);
+    }
+
     const string NoApp = "app (${{ matrix.runtime }})";
+    const string HeldProductName = "${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}";
 
     // A docs or ordinary-test change's main push: the plan leaves product, ha-integration and the app out.
     static Dictionary<string, string?> NoProductRun() => new()
     {
         ["plan"] = "success", ["product"] = "skipped", ["product-complete"] = "success", ["ha-integration"] = "skipped", ["light"] = "success", [NoApp] = "skipped",
     };
+
+    [Theory]
+    [InlineData("skipped", "success", "success")]
+    [InlineData("skipped", "failure", "failure")]
+    [InlineData("skipped", "absent", "failure")]
+    [InlineData("failure", "success", "error")]
+    [InlineData("success", "success", "error")]
+    [InlineData("running", "success", "failure")]
+    [InlineData("renamed", "success", "error")]
+    [InlineData("plan-failed", "success", "failure")]
+    [InlineData("aggregate-failed", "success", "failure")]
+    public void The_held_conditional_product_placeholder_is_only_a_skipped_family_not_new_product_evidence(string scenario, string older, string state)
+    {
+        // Name/conclusion projection of run 46748826154's held skipped job 143006441228.
+        var newest = NoProductRun();
+        newest.Remove("product");
+        newest[scenario == "renamed" ? HeldProductName.Replace("product (", "renamed (", StringComparison.Ordinal) : HeldProductName] =
+            scenario is "failure" or "success" or "running" ? scenario : "skipped";
+        if (scenario == "plan-failed") newest["plan"] = "failure";
+        if (scenario == "aggregate-failed") newest["product-complete"] = "failure";
+        var runs = new Dictionary<long, Dictionary<string, string?>> { [6] = newest };
+        if (older != "absent") runs[5] = With(ProductRun(), "light", older);
+
+        var (posted, output) = JudgeRealMain(runs);
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+        if (state == "success") Assert.Contains("Main: ci.yml run 5 ", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(HeldProductName)]
+    [InlineData(CiPlan.ProductShardName)]
+    [InlineData("product (${{ matrix.os }})")]
+    public void A_pending_product_placeholder_waits_for_its_plan_without_replacing_older_evidence(string name)
+    {
+        var newest = NoProductRun();
+        newest.Remove("product");
+        newest["plan"] = "running";
+        newest[name] = "running";
+        var (posted, output) = JudgeRealMain(new() { [6] = newest, [5] = ProductRun() }, going: 6);
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains("Main: ci.yml run 5 ", output, StringComparison.Ordinal);
+    }
 
     static Dictionary<string, string?> With(Dictionary<string, string?> jobs, string name, string? conclusion)
     {

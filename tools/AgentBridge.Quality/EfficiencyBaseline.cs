@@ -15,7 +15,7 @@ static class EfficiencyBaseline
               Read-only process baseline; writes only FILE. See quality/efficiency-baseline.md.
         """;
     static readonly string[] Names = ["host", "desktop", "pwa"];
-    internal static readonly Dictionary<string, string> Aliases = new(StringComparer.OrdinalIgnoreCase)
+    static readonly Dictionary<string, string> Aliases = new(StringComparer.OrdinalIgnoreCase)
     {
         ["-DurationSeconds"] = "duration-seconds", ["-SampleIntervalSeconds"] = "sample-interval-seconds",
         ["-OutputPath"] = "output-path", ["-HostProcessId"] = "host-process-id", ["-DesktopProcessId"] = "desktop-process-id"
@@ -35,6 +35,37 @@ static class EfficiencyBaseline
     }
     internal record Sample(double ElapsedSeconds, Snapshot Data);
     static bool CounterFailure(Exception e) => e is Win32Exception or InvalidOperationException or NotSupportedException;
+
+    [QualityCommand("efficiency-baseline", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        string? pending = null;
+        foreach (var arg in args)
+        {
+            var isAlias = Aliases.TryGetValue(arg, out var alias);
+            if (pending is not null)
+            {
+                if (arg.StartsWith("--", StringComparison.Ordinal) || isAlias)
+                    throw new ArgumentException($"--{pending} needs a value.");
+                options[pending] = options.TryGetValue(pending, out var existing) && existing.Length > 0 ? existing + "," + arg : arg;
+                pending = null;
+            }
+            else if (isAlias)
+                pending = alias;
+            else if (arg.StartsWith("--", StringComparison.Ordinal) && Aliases.Values.Contains(arg[2..], StringComparer.Ordinal))
+                pending = arg[2..];
+            else
+                throw new ArgumentException($"Unexpected argument '{arg}'.");
+        }
+        if (pending is not null) throw new ArgumentException($"--{pending} needs a value.");
+        try { return Run(options); }
+        catch (UnauthorizedAccessException e)
+        {
+            Console.Error.WriteLine($"agent-bridge-quality: {e.Message}");
+            return 2;
+        }
+    }
 
     internal static Snapshot ReadSnapshot(int id)
     {
@@ -72,7 +103,7 @@ static class EfficiencyBaseline
     internal static Target Resolve(int id, string name, Func<string, int[]>? find = null)
     {
         if (id != 0) return new(id);
-        var hint = name == "agent-bridge-host" ? "-HostProcessId" : "-DesktopProcessId";
+        var hint = name == "agent-bridge-host" ? "--host-process-id" : "--desktop-process-id";
         try
         {
             var found = (find ?? Find)(name);
