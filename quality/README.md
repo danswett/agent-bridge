@@ -34,7 +34,15 @@ The registry discovers handlers once at startup and supplies arguments without t
 Parse new options in that file; do not edit `Program.cs` or its legacy shared option lists.
 Help order is the attribute's optional numeric order (default 100), then verb ordinally;
 existing commands keep their historical order. Duplicate verbs or invalid signatures fail startup.
-Add focused dispatch tests and update the full help snapshot in `CommandRegistryTests`.
+Add focused command tests and a NEW `tests/AgentBridge.Quality.Tests/CommandPins/<verb>.json`;
+do not edit a shared help snapshot, dispatch list or argument switch.
+Each pin has `Order` (the command's numeric order, pinned against accidental reordering),
+`Args` (use `$REPO` for the throwaway repository), `Code` (null means
+`ArgumentException`), `Text` (an ordinal expected substring), and `Usage` (exact help
+lines, including indentation; a final empty string pins a trailing source newline).
+The registry tests discover every pin, reject missing/orphan pins, dispatch with
+`MemberData`, and compare the complete help exactly in registry order. Only source
+checkout line endings are adapted; LF block separators and the final newline stay pinned.
 
 ## 1. Where we are (2026-11-02)
 
