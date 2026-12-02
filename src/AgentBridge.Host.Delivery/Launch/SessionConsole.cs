@@ -17,18 +17,25 @@ internal static class SessionConsole
         return new(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
     }
 
-    public static async Task<Started> ExchangeAsync(NamedPipeServerStream pipe, ConsoleStartup.Plan plan, Action<Started> register, CancellationToken exited)
+    public static async Task<Started> ExchangeAsync(NamedPipeServerStream pipe, ConsoleStartup.Plan plan, Action<Started> register, CancellationToken exited, SemaphoreSlim? creation = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(exited);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
         await pipe.WaitForConnectionAsync(deadline.Token);
         using var reader = new StreamReader(pipe, leaveOpen: true);
         using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
-        await writer.WriteLineAsync(JsonSerializer.Serialize(new Client(plan.Application, plan.CommandLine, plan.Hidden)).AsMemory(), deadline.Token);
-        var reply = await reader.ReadLineAsync(deadline.Token) ?? throw new IOException("The session console ended before reporting its client.");
-        var started = JsonSerializer.Deserialize<Started>(reply);
-        if (started is not { ProcessId: > 0 } || started.StartedAt == default) { throw new IOException("The session console returned no client identity."); }
-        register(started);
+        // Connection waits do not block discovery; only client creation through publication does.
+        if (creation is not null) { await creation.WaitAsync(deadline.Token); }
+        Started started;
+        try
+        {
+            await writer.WriteLineAsync(JsonSerializer.Serialize(new Client(plan.Application, plan.CommandLine, plan.Hidden)).AsMemory(), deadline.Token);
+            var reply = await reader.ReadLineAsync(deadline.Token) ?? throw new IOException("The session console ended before reporting its client.");
+            started = JsonSerializer.Deserialize<Started>(reply) ?? throw new IOException("The session console returned no client identity.");
+            if (started.ProcessId <= 0 || started.StartedAt == default) { throw new IOException("The session console returned no client identity."); }
+            register(started);
+        }
+        finally { creation?.Release(); }
         await writer.WriteLineAsync("registered".AsMemory(), deadline.Token);
         return started;
     }

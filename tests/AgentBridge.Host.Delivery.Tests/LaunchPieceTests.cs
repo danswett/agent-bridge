@@ -384,8 +384,13 @@ public sealed class LaunchPieceTests : IDisposable
         var plan = ConsoleStartup.Command(new(@"C:\npm & tools\copilot.cmd", Nasty, root), name, true, out _)!;
         var identity = new Started(4242, DateTimeOffset.UtcNow);
         var published = false;
+        using var creation = new SemaphoreSlim(1, 1);
+        var exchange = SessionConsole.ExchangeAsync(pipe, plan, _ => published = true, CancellationToken.None, creation);
+        Assert.True(creation.Wait(0));
+        creation.Release();
         var bootstrap = Task.Run(() => SessionConsole.Run(name, client =>
             {
+                Assert.False(creation.Wait(0));
                 Assert.Equal((plan.Application, plan.CommandLine, true), (client.Application, client.CommandLine, client.Hidden));
                 if (fail) { throw new System.ComponentModel.Win32Exception(2); }
                 return identity;
@@ -394,10 +399,11 @@ public sealed class LaunchPieceTests : IDisposable
                 Assert.True(options.HasFlag(PipeOptions.CurrentUserOnly));
                 return new NamedPipeClientStream(".", address, PipeDirection.InOut, options);
             }));
-        var exchange = SessionConsole.ExchangeAsync(pipe, plan, _ => published = true, CancellationToken.None);
         if (fail) { await Assert.ThrowsAsync<IOException>(() => exchange); }
         else { Assert.Equal(identity, await exchange); }
         Assert.Equal(fail ? 1 : 0, await bootstrap);
+        Assert.True(creation.Wait(0));
+        creation.Release();
     }
 
     [WindowsFact]
