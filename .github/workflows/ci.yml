@@ -1324,7 +1324,7 @@ jobs:
           $json = gh api "repos/$env:REPOSITORY/releases/tags/$env:MANIFEST_TAG"
           if ($LASTEXITCODE) { throw "couldn't read the published Beta metadata ($LASTEXITCODE)" }
           $json | Set-Content out/beta-release-input.json -Encoding utf8NoBOM
-          ./build/release-manifest.ps1 -ReleaseJson out/beta-release-input.json -Repository $env:REPOSITORY -Out out/beta-release.json -Publish
+          dotnet main-head/tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-manifest --release-json out/beta-release-input.json --repository $env:REPOSITORY --out out/beta-release.json --publish
 
   attest:
     # Build provenance and an SBOM attestation for each package publish uploaded (quality/README.md
