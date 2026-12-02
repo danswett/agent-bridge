@@ -29,7 +29,8 @@ public static class ConfigCommands
     [
         "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "push.enabled", "delivery.readOnly",
         "sessions.restoreOnStart", "fleet.share", "load.enabled",
-        "launch.enabled", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
+        "agents.fleetRoleLaunch",
+        "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",
         "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
         "homeAssistant.baseUrl", "homeAssistant.dashboardUrlPath", "homeAssistant.detailedActivity",

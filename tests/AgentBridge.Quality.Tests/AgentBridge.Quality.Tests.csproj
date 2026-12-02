@@ -20,6 +20,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\AgentBridge.FakeGit\AgentBridge.FakeGit.csproj" />
     <ProjectReference Include="..\..\tools\AgentBridge.Quality\AgentBridge.Quality.csproj" />
   </ItemGroup>
 
