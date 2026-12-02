@@ -47,6 +47,27 @@ public sealed class FullRedCommandTests
     }
 
     [Fact]
+    public void A_green_full_run_without_an_open_issue_writes_nothing()
+    {
+        var f = new Fixture { Jobs = [Job("trigger", "success"), Job("spikes", "success"), Job("full-gate", "success")] };
+        f.Run["conclusion"] = "success"; f.Execute();
+        Assert.Empty(f.Writes);
+        Assert.Equal("No red job in run 101." + Environment.NewLine, f.Output);
+    }
+
+    [Fact]
+    public void Failed_and_timed_out_jobs_each_open_an_issue_with_one_shared_label_creation()
+    {
+        var f = new Fixture { Jobs = [Job("trigger", "success"), Job("spikes", "failure"), Job("pwa-e2e", "timed_out"), Job("full-gate", "failure")] };
+        f.Execute();
+        Assert.Equal(3, f.Writes.Length);
+        Assert.Equal("repos/o/r/labels", f.Writes[0][3]);
+        Assert.Equal("title=FULL lane red: spikes", f.Writes[1][5]);
+        Assert.Equal("title=FULL lane red: pwa-e2e", f.Writes[2][5]);
+        Assert.Contains("is red: [timed_out]", f.Writes[2][7]);
+    }
+
+    [Fact]
     public void Red_jobs_have_exact_bodies_titles_and_summary_bytes_and_use_latest_attempt_pages()
     {
         var f = new Fixture(); var summary = Path.GetTempFileName();
@@ -139,6 +160,9 @@ public sealed class FullRedCommandTests
         var safe = "?org ?b??x?(url) --?" + new string('a', 60);
         Assert.Equal(safe + ": opened an issue." + Environment.NewLine + "other: opened an issue." + Environment.NewLine, hostile.Output);
         Assert.Equal(3, hostile.Writes.Length);
+        Assert.Equal("title=FULL lane red: " + safe, hostile.Writes[1][5]);
+        Assert.Contains($"<!-- full-red-job:{safe} -->", hostile.Writes[1][7]);
+        Assert.Contains($"FULL lane job **{safe}** is red:", hostile.Writes[1][7]);
     }
 
     [Fact]

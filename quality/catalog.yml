@@ -669,7 +669,7 @@ suites:
     # self-test, tests, installer) red jobs apart, on a stub gh. Nothing reaches GitHub.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/full-red.ps1, quality/test-full-red.ps1, tools/AgentBridge.Quality/FullRedCommand.cs, tests/AgentBridge.Quality.Tests/FullRedCommandTests.cs]
+    triggers: [tools/AgentBridge.Quality/FullRedCommand.cs, tests/AgentBridge.Quality.Tests/FullRedCommandTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~FullRedCommandTests"
     where: ci.yml light, full-red.yml report
     status: exists
