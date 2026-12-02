@@ -2,6 +2,7 @@ using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
+using System.Threading.Channels;
 using Xunit;
 
 public sealed class InstallReleaseWaitTests : IAsyncLifetime
@@ -52,14 +53,14 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     [InlineData("Connected User Experiences and Telemetry (DiagTrack, pid 4242)")]
     public async Task A_holder_that_never_releases_is_waited_for_two_minutes_without_recording_or_stopping_the_install(string holder)
     {
-        var clock = new FakeTimeProvider(Make.T0);
+        var clock = new ReleaseClock();
         var begun = false;
         var applied = false;
         var probes = 0;
         var update = Manager(clock).StopAndApplyAsync(() => begun = true, () => applied = true,
             _ => { Interlocked.Increment(ref probes); return holder; });
 
-        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => FinishAsync(update, () => true, clock));
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => clock.FinishAsync(update));
 
         Assert.True(clock.GetUtcNow() - Make.T0 >= TimeSpan.FromMinutes(2));
         Assert.True(probes > 1);
@@ -74,12 +75,12 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     [Fact]
     public async Task An_unreadable_holder_probe_is_never_treated_as_clear_or_as_permission_to_stop_the_host()
     {
-        var clock = new FakeTimeProvider(Make.T0);
+        var clock = new ReleaseClock();
         var begun = false;
         var update = Manager(clock).StopAndApplyAsync(() => begun = true, () => begun = true,
             _ => throw new UnauthorizedAccessException("private-path must stay out of recovery text"));
 
-        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => FinishAsync(update, () => true, clock));
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => clock.FinishAsync(update));
 
         Assert.True(clock.GetUtcNow() - Make.T0 >= TimeSpan.FromMinutes(2));
         Assert.DoesNotContain("private-path", failed.Message, StringComparison.Ordinal);
@@ -98,6 +99,76 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
 
         Assert.Contains("could not be checked", failed.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("private-path", failed.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Fake_release_time_does_not_expire_a_probe_that_has_not_finished()
+    {
+        var clock = new ReleaseClock();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var exited = new ManualResetEventSlim();
+        var update = Manager(clock).StopAndApplyAsync(
+            () => Assert.Fail("blocked install began"), () => Assert.Fail("blocked install applied"), _ =>
+            {
+                entered.Set();
+                try
+                {
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(30)), "fixture probe was not released");
+                    return "acknowledged holder";
+                }
+                finally { exited.Set(); }
+            });
+        var finish = clock.FinishAsync(update);
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(30)), "fixture probe did not start");
+            Assert.False(finish.IsCompleted);
+            Assert.Equal(Make.T0, clock.GetUtcNow());
+            release.Set();
+            var failure = await Assert.ThrowsAsync<UpdateBlockedException>(() => finish);
+            Assert.Contains("acknowledged holder", failure.Message, StringComparison.Ordinal);
+            Assert.Empty(host.Sent(HostOps.Stop));
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(exited.Wait(TimeSpan.FromSeconds(30)), "fixture probe did not exit");
+            try { await finish; }
+            catch (UpdateBlockedException) { }
+        }
+    }
+
+    // Only the release-loop delay acknowledges a completed scan. Advancing its independent
+    // scan watchdog while Task.Run is still queued fabricates a Restart Manager timeout.
+    sealed class ReleaseClock() : FakeTimeProvider(Make.T0)
+    {
+        readonly Channel<DateTimeOffset> delays = Channel.CreateUnbounded<DateTimeOffset>();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime > TimeSpan.Zero && dueTime < InstallationFiles.ReleaseWait)
+                Assert.True(delays.Writer.TryWrite(GetUtcNow() + dueTime));
+            return timer;
+        }
+
+        public async Task FinishAsync(Task work)
+        {
+            using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            try
+            {
+                while (!work.IsCompleted)
+                {
+                    var next = delays.Reader.ReadAsync(patience.Token).AsTask();
+                    if (await Task.WhenAny(work, next) == work) { break; }
+                    var due = await next;
+                    Advance(due - GetUtcNow());
+                }
+                await work;
+            }
+            finally { await patience.CancelAsync(); }
+        }
     }
 
     [Theory]
