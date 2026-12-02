@@ -57,7 +57,11 @@ public sealed class AgentLiteDeliveryTests
         public SessionFiles? Files(string id) => Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
         BusyQueueStore? busyStore;
         public BusyQueueStore Store => busyStore ??= new(Clock);
-        public Fixture() => Launches = new(id => id == Target && Exists ? new SessionProcess(ProcessId, ProcessAt) : null);
+        public Fixture(string? folder = null, AgentBridge.Transport.P256KeyPair? key = null, bool processKnown = true)
+        {
+            ProcessKnown = processKnown; Launches = new(ProcessOf, folder, key);
+            Changed += (_, _) => Launches.Prune();
+        }
         public LiteDeliver Build(DeliveryLaneScheduler? lane = null, LaneComposition? composition = null, LaneNoticeSink? notices = null) => new([
             new ForcedAskGate(Launches),
             new AllowlistedAllTargetsGate(Launches, () => new AgentMessagingSettings
@@ -74,7 +78,8 @@ public sealed class AgentLiteDeliveryTests
             account: lane is null && composition is null ? null : () => Account) { Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
         public long Revision => 0; public SessionList List(string? cursor = null) => new([], 0);
-        public event EventHandler<SessionChange>? Changed { add { } remove { } }
+        public event EventHandler<SessionChange>? Changed;
+        public void DiscoveryChanged() => Changed?.Invoke(this, new(SessionChangeKind.Upserted, Target, Get(Target), Revision));
         public Session? Get(string id)
         {
             if (ForbidDiscovery) { throw new InvalidOperationException("history must not resolve live discovery"); }
@@ -140,6 +145,42 @@ public sealed class AgentLiteDeliveryTests
         folder, f.Log.Add, f.Clock, open: open, recovery: LiteComposition.RecoveryFence(f,
             LiteComposition.TargetFence(f.Launches, () => new AgentMessagingSettings { Remote = f.Remote }, () => true),
             () => f.Account));
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Persisted_launch_evidence_stays_inert_while_unknown_then_drains_FIFO_without_sender_retry(bool restart)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-launch-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var key = AgentBridge.Transport.P256KeyPair.Generate();
+            var f = new Fixture(folder, key) { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+            Guid[] ids = [Guid.Parse(Req), Guid.NewGuid()];
+            using (var first = DurableComposition(f, folder))
+            {
+                foreach (var id in ids)
+                { Assert.Equal(LiteKind.Queued, (await f.Build(composition: first).DeliverAsync(Envelope("hi", id.ToString()), "hi", default)).Outcome); }
+                Assert.Empty(f.Typed);
+            }
+            var path = Path.Combine(folder, LiteLaunchLog.FileName); var evidence = File.ReadAllBytes(path);
+            if (restart) { f = new Fixture(folder, key, processKnown: false); }
+            f.ProcessKnown = false; f.Status = SessionStatus.Idle;
+            using var reopened = DurableComposition(f, folder);
+            await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
+            f.DiscoveryChanged(); await pump.WhenIdleAsync();
+            Assert.Null(f.Launches.Capture(Target));
+            Assert.Equal(evidence, File.ReadAllBytes(path));
+            Assert.Empty(f.Typed);
+            Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Queued, reopened.Status(id, Target, new("SENDER/sess-9"))!.State));
+            f.ProcessKnown = true; f.DiscoveryChanged(); await pump.WhenIdleAsync();
+            f.Clock.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync();
+            Assert.Equal(ids.Select(id => id.ToString()), f.Typed.Select(r => r.Text!.Split("|id=")[1].Split('|')[0]));
+            Assert.False(reopened.HasPending(Target));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
 
     [Theory]
     [InlineData(false, false)]

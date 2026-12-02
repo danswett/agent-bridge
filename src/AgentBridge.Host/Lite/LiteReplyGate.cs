@@ -50,7 +50,7 @@ public static class LiteComposition
 {
     public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null)
     {
-        var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log);
+        var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
         source.Changed += (_, _) => launches.Prune();
         IReplyTargetGate[] gates = [new ForcedAskGate(launches), new AllowlistedAllTargetsGate(launches, currentSettings)];
@@ -91,6 +91,17 @@ public static class LiteComposition
             return () => modeOn() && settings().RemoteEnabled && admitted is not null && launches.Capture(id) == admitted
                 && (admitted.Permissions == LaunchProtocol.Ask || all.Allows(id));
         };
+    }
+
+    internal static bool ProcessEnded(SessionProcess bound)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(bound.Id);
+            return process.HasExited || new DateTimeOffset(process.StartTime.ToUniversalTime()) != bound.StartedAt;
+        }
+        catch (ArgumentException) { return true; }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }
     }
 
     static SessionProcess? LiveProcess(ISessionSource source, string id)
