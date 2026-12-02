@@ -71,11 +71,14 @@ internal static class HostBuildIdentityCommand
             if (constructor.Parent.Kind != HandleKind.TypeReference) continue;
             var type = md.GetTypeReference((TypeReferenceHandle)constructor.Parent);
             // Match the script's case-insensitive metadata marker, not a signature or publisher.
-            if (!md.GetString(type.Name).Equals("AssemblyMetadataAttribute", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!md.GetString(type.Name).Equals("AssemblyMetadataAttribute", StringComparison.OrdinalIgnoreCase) ||
+                !md.StringComparer.Equals(type.Namespace, "System.Reflection")) continue;
             var blob = md.GetBlobReader(attribute.Value);
             if (blob.ReadUInt16() != 1) throw new BadImageFormatException();
             var key = blob.ReadSerializedString();
             var value = blob.ReadSerializedString();
+            // AssemblyMetadataAttribute has no settable named arguments.
+            if (blob.ReadUInt16() != 0 || blob.RemainingBytes != 0) throw new BadImageFormatException();
             if (string.Equals(key, "AgentBridgeRelease", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(value, "true", StringComparison.OrdinalIgnoreCase))
                 return "release";

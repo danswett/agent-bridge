@@ -77,6 +77,53 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
     }
 
     [Theory]
+    [InlineData("after-key")]
+    [InlineData("after-value")]
+    [InlineData("partial-count")]
+    [InlineData("nonzero-count")]
+    [InlineData("trailing-data")]
+    public void Incomplete_or_invalid_metadata_tails_report_an_error_in_DLLs_and_packages(string corruption)
+    {
+        var image = Assembly("AgentBridgeRelease", "true", writeMetadata: blob =>
+        {
+            blob.WriteUInt16(1);
+            blob.WriteSerializedString("AgentBridgeRelease");
+            if (corruption == "after-key") return;
+            blob.WriteSerializedString("true");
+            if (corruption == "after-value") return;
+            if (corruption == "partial-count")
+            {
+                blob.WriteByte(0);
+                return;
+            }
+            blob.WriteUInt16(corruption == "nonzero-count" ? (ushort)1 : (ushort)0);
+            if (corruption == "trailing-data") blob.WriteByte(0);
+        });
+        File.WriteAllBytes("malformed.dll", image);
+        using (var zip = ZipFile.Open("malformed.nupkg", ZipArchiveMode.Create))
+        using (var entry = zip.CreateEntry("lib/app/agent-bridge-host.dll").Open())
+            entry.Write(image);
+        foreach (var path in new[] { "malformed.dll", "malformed.nupkg" })
+        {
+            using var output = new StringWriter();
+            Assert.Equal(2, Program.Run(["host-build-identity", "--path", path], output));
+            Assert.Equal("host-build-identity: error: invalid managed assembly metadata." + Environment.NewLine,
+                output.ToString());
+        }
+    }
+
+    [Theory]
+    [InlineData("Other")]
+    [InlineData("")]
+    public void Same_named_attributes_outside_System_Reflection_do_not_mark_a_release(string attributeNamespace)
+    {
+        File.WriteAllBytes("other.dll", Assembly("AgentBridgeRelease", "true", attributeNamespace: attributeNamespace));
+        using var output = new StringWriter();
+        Assert.Equal(0, Program.Run(["host-build-identity", "--path", "other.dll"], output));
+        Assert.Equal("dev" + Environment.NewLine, output.ToString());
+    }
+
+    [Theory]
     [InlineData()]
     [InlineData("--path")]
     [InlineData("--path", "")]
@@ -105,7 +152,8 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
         Assert.Contains("host-build-identity --path FILE", global.ToString());
     }
 
-    static byte[] Assembly(string? key, string? value, bool malformed = false)
+    static byte[] Assembly(string? key, string? value, bool malformed = false,
+        Action<BlobBuilder>? writeMetadata = null, string attributeNamespace = "System.Reflection")
     {
         var md = new MetadataBuilder();
         md.AddModule(0, md.GetOrAddString("fixture.dll"), md.GetOrAddGuid(Guid.NewGuid()), default, default);
@@ -118,13 +166,18 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
             r => r.Void(), p => { p.AddParameter().Type().String(); p.AddParameter().Type().String(); });
         void Attribute(string name, string? first, string? second)
         {
-            var type = md.AddTypeReference(runtime, md.GetOrAddString("System.Reflection"), md.GetOrAddString(name));
+            var type = md.AddTypeReference(runtime, md.GetOrAddString(attributeNamespace), md.GetOrAddString(name));
             var ctor = md.AddMemberReference(type, md.GetOrAddString(".ctor"), md.GetOrAddBlob(signature));
             var blob = new BlobBuilder();
-            blob.WriteUInt16(malformed ? (ushort)0 : (ushort)1);
-            blob.WriteSerializedString(first);
-            blob.WriteSerializedString(second);
-            blob.WriteUInt16(0);
+            if (name == "AssemblyMetadataAttribute" && writeMetadata is not null)
+                writeMetadata(blob);
+            else
+            {
+                blob.WriteUInt16(malformed ? (ushort)0 : (ushort)1);
+                blob.WriteSerializedString(first);
+                blob.WriteSerializedString(second);
+                blob.WriteUInt16(0);
+            }
             md.AddCustomAttribute(assembly, ctor, md.GetOrAddBlob(blob));
         }
         Attribute("UnrelatedAttribute", "AgentBridgeRelease", "true");
