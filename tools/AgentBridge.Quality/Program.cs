@@ -5,25 +5,30 @@ namespace AgentBridge.Quality;
 
 static class Program
 {
-    const string Usage = """
+    static readonly CommandRegistry Commands = new(typeof(Program).Assembly.GetTypes());
+    static string Usage => """
         agent-bridge-quality: test selection from quality/catalog.yml (quality/README.md §4).
 
+
+        """ + Commands.Usage;
+
+    const string SelectUsage = """
           select [--ring N] [--base REF] [--head REF] [--files a,b] [--suite a,b]
                  [--platform this|any|<platform>] [--explain] [--repo DIR]
               The suites a change reaches, as JSON, or as a table with --explain. Without
               --files, the change is the diff from the merge base with --base (origin/main),
               plus uncommitted and untracked files unless --head is given.
+
+        """;
+    const string CheckUsage = """
           check [--repo DIR]
               Fails when a test project, workflow job or pwa test folder is missing from the
               catalog, a catalog project doesn't exist, a tracked file is claimed by no rule, or
               ci.yml's wiring to the plan (gated jobs, the plan's JOBS, quality-gate's and
               publish-gate's needs, the suite ids steps test for) has drifted.
-          silent-revert --base REF [--head REF] [--pr N] [--repo DIR] [--summary FILE] [--max-seconds N] [--max-lines N]
-              The silent-revert guard (#4465): for every line this change deletes against its merge base,
-              names the merged pull request that last changed it (git blame, the "(#N)" of the squash
-              subject) and the deleted test methods. A warning only: it exits 0 once its arguments parse (what it could not do is a note; a bad option exits 2). --pr leaves out its own.
-              Bounded: a hard time box (--max-seconds, 90) and line budget (--max-lines, 20000), and lines older
-              than a shallow clone are reported as not checked, not blamed on its boundary commit.
+
+        """;
+    const string FlakesUsage = """
           flakes --results DIR [--issues FILE] [--owner LOGIN] [--run-url URL] [--commit SHA]
                  [--plan FILE] [--summary FILE] [--dry-run]
               The flake hunt's reporter: classifies each test in DIR/<os>/run-<i>/*.trx (a TRX
@@ -32,20 +37,21 @@ static class Program
               issue list --json number,title,body,labels,author); only the hunt's own and
               --owner's count. Exits 1 when a test failed every run on some OS, or a run broke
               outside any test.
+
+        """;
+    const string ShardPlanUsage = """
           shard-plan --results DIR --shards N --out FILE [--whole-under SECONDS]
               Generates a shard plan (quality/test-shards.json) offline from CI's TRX files (the
               coverage-<os> artifact): per-class seconds, balanced; the last shard is the remainder.
-          shard-verify --plan FILE --dll TESTS.dll [--dll ...] [--max-seconds N]
-              The verify-only CI gate for the shards: reads each built test assembly's methods from
-              metadata alone (no test code runs) and fails unless every one runs in exactly one shard
-              under VSTest's containment rule; also fails on an unreadable plan or assembly, an assembly
-              with no tests, or none given. Names the offending methods.
+
+        """;
+    const string ShardFilterUsage = """
           shard-filter --plan FILE [--of M] (--check | --project NAME --shard N)
               What test shard N of a plan (quality/test-shards.json) runs of a project: prints none,
               all, or the dotnet test --filter to use. Shard N of N is the remainder: it runs what
               no other shard lists. --check only reads the plan, and fails if it is malformed,
               ambiguous (a class in two shards) or over the filter size budget.
-        """ + "\n" + MergeRuleCommand.Usage + "\n" + ReportCommand.Usage + "\n" + AbCiCapacity.Usage + "\n" + TrivyDb.Usage;
+        """;
 
     static readonly JsonSerializerOptions Json = new() { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -69,37 +75,24 @@ static class Program
             output.WriteLine(Usage);
             return args.Length == 0 ? 2 : 0;
         }
-        // Reads GitHub, not the catalog or the project graph, so it loads neither.
-        if (args[0] == "merge-rule")
-            return MergeRuleCommand.Run(args[1..], output, GhCli.Instance);
-        if (args[0] == "report")
-            return ReportCommand.Run(args[1..], output, GhCli.Instance);
-        var options = ParseOptions(args.Skip(1));
-        if (args[0] == "trivy-db")
-            return TrivyDb.Run(options, output);
-        // The flake hunt's reporter reads test results, not the catalog, so it runs anywhere.
-        if (args[0] == "flakes")
-            return Flakes(options, output);
-        // The silent-revert guard reads git, nothing else (#4465).
-        if (args[0] == "silent-revert")
-            return SilentRevert.Run(options, output);
-        // The ab-ci pool's capacity check reads fetched runner and job JSON, so it runs anywhere too.
-        if (args[0] == "ab-ci-capacity")
-            return AbCiCapacity.Run(options, output);
-        // So does the shard plan, a file (S4, #4104).
-        if (args[0] == "shard-filter")
-            return ShardFilter(options, output);
-        if (args[0] == "shard-plan")
-            return ShardPlan(options, output);
-        if (args[0] == "shard-verify")
-            return ShardVerify.Run(options.GetValueOrDefault("plan") ?? throw new ArgumentException("shard-verify needs --plan."),
-                (options.GetValueOrDefault("dll") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries), output,
-                TimeSpan.FromSeconds(int.Parse(options.GetValueOrDefault("max-seconds") ?? "120", System.Globalization.CultureInfo.InvariantCulture)));
+        return Commands.TryGet(args[0], out var handler)
+            ? handler(args[1..], output)
+            : RunCatalog(args[0], ParseOptions(args.Skip(1)), output);
+    }
+
+    [QualityCommand("select", SelectUsage, 0)]
+    static int Select(IReadOnlyList<string> args, TextWriter output) => RunCatalog("select", ParseOptions(args), output);
+
+    [QualityCommand("check", CheckUsage, 1)]
+    static int Check(IReadOnlyList<string> args, TextWriter output) => RunCatalog("check", ParseOptions(args), output);
+
+    static int RunCatalog(string command, Dictionary<string, string> options, TextWriter output)
+    {
         var root = options.GetValueOrDefault("repo") ?? ChangedFiles.RepoRoot(Directory.GetCurrentDirectory());
         var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
         var graph = ProjectGraph.Load(root);
 
-        switch (args[0])
+        switch (command)
         {
             case "select":
                 {
@@ -145,7 +138,7 @@ static class Program
                     return problems.Count == 0 ? 0 : 1;
                 }
             default:
-                throw new ArgumentException($"Unknown command '{args[0]}'.\n{Usage}");
+                throw new ArgumentException($"Unknown command '{command}'.\n{Usage}");
         }
     }
 
@@ -164,6 +157,9 @@ static class Program
     /// What one test shard runs of one project (quality/test-shards.json): prints <c>none</c>, <c>all</c> or the <c>dotnet test --filter</c> to use. <c>--check</c>
     /// only reads the plan and fails if it is malformed, ambiguous or over the filter budget.
     /// </summary>
+    [QualityCommand("shard-filter", ShardFilterUsage, 6)]
+    static int ShardFilterCommand(IReadOnlyList<string> args, TextWriter output) => ShardFilter(ParseOptions(args), output);
+
     static int ShardFilter(Dictionary<string, string> options, TextWriter output)
     {
         string Need(string name) => options.GetValueOrDefault(name) ?? throw new ArgumentException($"shard-filter needs --{name}.");
@@ -182,6 +178,9 @@ static class Program
     }
 
     /// <summary>Generates quality/test-shards.json from CI's TRX files (offline; S4, #4104).</summary>
+    [QualityCommand("shard-plan", ShardPlanUsage, 4)]
+    static int ShardPlanCommand(IReadOnlyList<string> args, TextWriter output) => ShardPlan(ParseOptions(args), output);
+
     static int ShardPlan(Dictionary<string, string> options, TextWriter output)
     {
         string Need(string name) => options.GetValueOrDefault(name) ?? throw new ArgumentException($"shard-plan needs --{name}.");
@@ -192,6 +191,9 @@ static class Program
         output.WriteLine($"wrote {Need("out")}");
         return 0;
     }
+
+    [QualityCommand("flakes", FlakesUsage, 3)]
+    static int FlakesCommand(IReadOnlyList<string> args, TextWriter output) => Flakes(ParseOptions(args), output);
 
     static int Flakes(Dictionary<string, string> options, TextWriter output)
     {
@@ -267,6 +269,7 @@ static class Program
             Source = source,
             selection.Mode,
             selection.NonProductOnly,
+            selection.DocumentationOnly,
             // The dotnet test filter for the ring as a whole, so CI's product job (a draft's fast
             // ring) leaves out what ring 0 does without a second copy of the categories.
             TestFilter = selection.Ring == 0 ? string.Join('&', RingCommand.Ring0Exclusions) : null,

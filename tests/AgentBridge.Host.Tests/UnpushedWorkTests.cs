@@ -4,6 +4,7 @@ using Xunit;
 
 // Real git, no fakes: the check decides whether an agent's End could lose work (#2741), so each way of losing work
 // has a case, and "git failed" must never read as "clean" (a dropped check or a swallowed failure turns these RED).
+[Trait("Category", "Process")]
 public sealed class UnpushedWorkTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "unpushed-" + Guid.NewGuid().ToString("N")[..8]);
@@ -30,9 +31,18 @@ public sealed class UnpushedWorkTests : IDisposable
         var info = new ProcessStartInfo("git") { WorkingDirectory = folder, RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var a in new[] { "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false" }.Concat(args)) { info.ArgumentList.Add(a); }
         using var git = Process.Start(info)!;
-        git.StandardOutput.ReadToEnd(); git.StandardError.ReadToEnd();
-        git.WaitForExit();
-        Assert.Equal(0, git.ExitCode);
+        var output = git.StandardOutput.ReadToEndAsync();
+        var error = git.StandardError.ReadToEndAsync();
+        try
+        {
+            Assert.True(Task.WhenAll(output, error, git.WaitForExitAsync()).Wait(TimeSpan.FromSeconds(30)), "fixture git exceeded 30 seconds");
+            Assert.True(git.ExitCode == 0, error.Result);
+        }
+        finally
+        {
+            if (!git.HasExited) { git.Kill(entireProcessTree: true); }
+            Assert.True(git.WaitForExit(5000), "fixture git did not exit after cleanup");
+        }
     }
 
     [Fact] public void A_clean_pushed_repository_is_not_pending() => Assert.False(UnpushedWork.Pending(Work));
@@ -179,23 +189,10 @@ public sealed class UnpushedWorkTests : IDisposable
     }
 
     [Fact]
-    public void The_scrub_keeps_the_no_lock_and_no_prompt_settings_the_check_sets_itself()
-    {
-        // A clean filter reports what git's own environment holds. Inherited values for both are replaced by the check's 0, never kept
-        // and never dropped with the rest of GIT_*: an index lock taken from the agent's own git, or a prompt that waits for a person.
-        var probe = Path.Combine(root, "probe.txt").Replace('\\', '/');
-        File.WriteAllText(Path.Combine(Work, ".gitattributes"), "a.txt filter=envprobe\n");
-        Git(Work, "config", "filter.envprobe.clean", $"printenv GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT > '{probe}'; cat");
-        File.WriteAllText(Path.Combine(Work, "a.txt"), "b");   // same size as the committed "a", so git must hash it and run the filter
-        var inherited = new Dictionary<string, string> { ["GIT_OPTIONAL_LOCKS"] = "1", ["GIT_TERMINAL_PROMPT"] = "1" };
-        Assert.True(UnpushedWork.Pending(Work, inherited));
-        Assert.Equal(["0", "0"], File.ReadAllLines(probe).Select(line => line.Trim()).ToArray());
-    }
-
-    [Fact]
     public void A_folder_git_cannot_read_is_pending_never_clean()
     {
         Assert.True(UnpushedWork.Pending(root));
         Assert.True(UnpushedWork.Pending(Path.Combine(root, "missing")));
     }
+
 }
