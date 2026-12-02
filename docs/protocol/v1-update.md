@@ -365,7 +365,7 @@ Update now interrupts what Install would wait for.
 | A signature that doesn't verify, is older than 2 minutes or from the future, or names another machine or action | `bad-signature`, `expired`, `future` | #801's bound on a disruptive press: whoever pressed did so in the last two minutes, on that device |
 | Another profile's app or host running from the same installation | `other-profile` (the app's, in `last`) | Velopack stops every process in the package, busy or not, and restarts only the profile that installed. The app refuses at once, before anything is downloaded, and again just before the host stops |
 | The app not running, a build folder rather than an installed copy, or an app too old for Update now | `unavailable`, `old-app` | Nothing would carry it out. An old app is told apart, since Install still works there |
-| A Codex usage check still running after the 11 minutes every install waits for it (#238) | `usage-check` (the app's, in `last`) | Stopping the host cuts the app-server's input and can sign Codex out; Product kept the wait for now (settled Q5) |
+| A Codex usage check still running after the 11 minutes signed Update now still waits for it (#238) | `usage-check` (the app's, in `last`) | This signed path retains its probe check (settled Q5). Local Restart to update, automatic and due legacy device installs skip the app-side wait; their remaining shutdown-drain limitation is documented in [app-windows.md](../app-windows.md) |
 | An agent sign-in (#800) running now, not merely the entrypoint switched on (#1454) | `sign-in` | A restart cancels a running sign-in, as for `manage.restart` (Connection, Q-C8) |
 | More than 3 presses of Update now from one device in 10 minutes; 8 presses waiting already; another Update now downloading or leaving on the machine | `rate-limited`, `busy` | As today. Update now is its own kind for the per-device limit, so Install stays usable. An Update now **waiting for a quiet moment**, or in its usage-check hold, is not "under way": a new press replaces it, keeping its download (decision 3) |
 | Update now's **own allowance** (1 committed restart per machine in 6 hours) **and** the **shared cap** (2 committed restarts in 6 hours, counted together with `manage.restart`; 6 an hour once #55's roster is enforced) both used | `restart-cap` at departure | At the press, an otherwise eligible signed Update becomes one ordinary Install (Update when idle), with `now` absent from the app's ask and no slot spent. The signed release, device, lifetime, busy/queue guards and replay checks still apply; a carried waiting press is replaced by the app's ordinary Install path, keeping its download. A slot lost later, at departure, still refuses `restart-cap`. The counters and settled Q7's own-first rule are unchanged |
@@ -564,8 +564,9 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    (`HostStatus.UpdateAsks`), marked `now` with its `release` and `accept`.
 2. The app takes it, refuses at once what it refuses today (another profile, a build folder),
    then downloads and checks the package **outside the lease** (`DownloadMark`, and #984's
-   per-profile copy). Once the download is checked it holds the usage probes (#238) as every
-   install does: the press is in phase `waiting` with `waitingCode` `usage-check`, a hold of
+   per-profile copy). Once the download is checked this signed path still holds the usage probes
+   (#238), unlike local Restart to update, automatic and due legacy device installs.
+   The press is in phase `waiting` with `waitingCode` `usage-check`, a hold of
    its own before any quiet check, not "the next quiet moment". It waits up to 11 minutes for a
    Codex usage check to end (settled Q5); waiting spends no restart slot (slots are spent only at
    the commit, step 3) and touches no lease. When the check ends, what is busy is compared again

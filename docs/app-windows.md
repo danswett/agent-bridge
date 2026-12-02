@@ -363,9 +363,10 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   also covers the launcher, which no pipe reaches between crash restarts or while the host it
   restarted is still starting: Stop writes a marker (`host.stopped` in the profile's folder)
   that the launcher checks after every host exit and every wait before starting the host again.
-  It is written only once the host's usage probes are done, just before the host is asked to
-  stop (or when no host answers), so a host that crashes during that wait, or while the app
-  quits during it, is still started again; the Stop then says the host ended unexpectedly
+  It is written just before the host is asked to stop (or when no host answers). Ordinary
+  Stop and Restart first wait for the host's usage probes; the install paths below skip that
+  app-side wait. A host that crashes during a probe wait, or while the app quits during it,
+  is still started again; the Stop then says the host ended unexpectedly
   rather than that nothing was stopped, but only when its process has gone and nothing answers
   on its pipe (a host whose process is still there but no longer answers is reported as not
   stopped). Stops run one at a
@@ -476,8 +477,8 @@ controls consume that same contract; this extraction does not disable or remove 
   config, logs), and Velopack deletes its install folder on uninstall.
 * `OnBeforeUpdateFastCallback` (the old version, before files are replaced) stops the host
   over the pipe and waits for its process to exit, so nothing in `current\` is locked. Every
-  update the app starts has stopped the host already, after waiting for its usage probes (below),
-  so the hook finds it stopped and begins nothing. One it finds running (an update the app did
+  update the app starts has stopped the host already, but the install paths below can skip
+  the app-side usage-probe waits. The hook finds it stopped and begins nothing. One it finds running (an update the app did
   not start) is stopped only if its usage probes are done within 6 s. Velopack gives this hook
   15 s and kills it after that, carrying on with the update
   ([Velopack: App Hooks](https://docs.velopack.io/integrating/hooks)), so the hook waits at most
@@ -485,7 +486,7 @@ controls consume that same contract; this extraction does not disable or remove 
   host is not asked to stop at all, and Velopack ends it with the package, which can cut a Codex
   app-server it started mid-refresh (#238). The app turns off Velopack's own apply of a downloaded
   update when the app starts (`SetAutoApplyOnStartup(false)`), so an update is applied only by
-  the app's own install, which waits for the probes, or by a person: `Update.exe` run by hand,
+  the app's own install (with the probe-wait exceptions below), or by a person: `Update.exe` run by hand,
   a newer setup run over the app, or an uninstall. If one of those comes while a Codex usage probe
   is running (up to about 10 minutes for one that is slow to answer, usually under a minute) and
   Codex happens to be refreshing its sign-in, the person may have to sign in to Codex again.
@@ -650,8 +651,9 @@ controls consume that same contract; this extraction does not disable or remove 
   A local Restart to update press is always logged, including refusals before installation
   begins, with a reason code and the exact reason. The banner and Settings retain the
   full refusal beside the summary, so a failed press cannot silently do nothing (#2869).
-  Local presses, automatic installs and due device Installs abandon in-flight usage probes. Ordinary host
-  Stop still waits; package identity, file-lock and host delivery refusals remain enforced.
+  Local presses, automatic installs and due device Installs skip app-side usage-probe waits,
+  not the host's shutdown drain (below). Ordinary host Stop still waits; package identity,
+  file-lock and host delivery refusals remain enforced.
   * **Restart to update** (*For a machine you use*), the default for a new install and any
     machine not set: it waits, for as long as it takes, for the person's Restart to update:
     **nothing installs because the host is idle, or because it has waited long enough**. Before
@@ -867,9 +869,9 @@ controls consume that same contract; this extraction does not disable or remove 
     wait and as the stop begins (cheap
     file checks invalidate it if the locked-file set changes); the last check before the host stops,
     after any confirmation or departure, always scans again, since an outside process can take an
-    image the app already holds without changing which files are locked. A last scan runs after the
-    stop's probe and other-profile waits, right before the handoff; a holder found then is named,
-    the host is started again and the install refused.
+    image the app already holds without changing which files are locked. A last scan runs after
+    the host stops and any applicable probe and other-profile waits, right before the handoff;
+    a holder found then is named, the host is started again and the install refused.
     The cheap check opens each file exclusively for an instant, so a lazy assembly load in that
     instant could see a sharing violation; a shared open would miss holders that allow writes.
     Each scan has its own two-minute deadline, independent of the two-minute release wait
@@ -890,28 +892,33 @@ controls consume that same contract; this extraction does not disable or remove 
     Waiting carries no Installing credit; timeout
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
     This path never stops a service or self-elevates; it does not replace the later slot design.
-  * **Usage probes hold the host's stop** (#238): before the host is stopped, for an install or
-    anything else (Settings' Stop, Restart and Restart to update), the app asks it to hold its
-    usage probes (`host.probes.hold`) and waits until no Codex app-server it started to read
-    Codex's allowance is still answering or in its grace: the app-server's input goes with the
-    host, and cutting it mid-refresh can sign Codex out. A host that cannot say, or is still busy
-    after 11 minutes, is neither stopped nor ended; the stop fails and says why. An install going
-    ahead by itself (a device's Install, or Install between turns at a gap or at the backstop)
-    waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
-    done", and is checked again once the host has answered (the press, the machine's refusals,
-    whether it still goes ahead, and the release, as of then), and the host starts no new probe
-    meanwhile. Before an update, every other profile's host running from the package is held and
-    waited for the same way, since Velopack ends them too, each held again every round and once
-    more just before the hand-over, with the package looked at again once they are done (a host
-    started meanwhile is held too); one that cannot confirm, or a host of the package no pipe
-    reaches, stops the update before anything is stopped. A host of the package that starts during
-    the last file scan, after those holds, or one not confirmed as held by its start time, refuses
-    the update and this host is started again. Each held host's start time is read when it is
-    first held, through its own pipe, and checked once the holds are done: a host that took the pid
-    of one that ended while another was waited for is held in turn (another profile's) or refuses
-    the update (this profile's, already stopped) rather than being taken for the held one.
-    Quitting gives up those waits, never a
-    probe, so a host already stopped for the update is started again within Quit's 25 s.
+  * **Installs skip app-side usage-probe waits** ([#2869](https://github.com/danswett/agent-bridge/issues/2869)): once a local Restart to update,
+    automatic install or legacy device Install is due under the scheduling rules above, it
+    proceeds immediately without asking `host.probes.hold`, even if a probe is busy or cannot
+    answer. These installs also skip other profiles' probe holds; this is not permission to
+    update over another profile's running app or host. The [owner ruled](https://github.com/danswett/agent-bridge/issues/2869#issuecomment-7335642178)
+    that a usage probe must not veto an install; the scheduling/default changes are separate
+    from this probe-wait change.
+    Package/source identity, fresh host status, device authorization and read-only checks,
+    confirmation where required, installation-file checks and the host's delivery/typing stop
+    lease still apply. An unreachable package host or unreadable process identity refuses the
+    update. Hosts are still checked by PID and creation time before and after the stop.
+    An unaccounted-for or replaced package host found after the last file scan refuses the
+    update, and recovery attempts to bring this profile's host back.
+    **Remaining shutdown limitation:** app-side abandonment does not yet reach host shutdown.
+    The app still sends ordinary `host.stop`; `UsageMonitor.DisposeAsync` drains a standalone
+    Codex probe for up to `CodexReportTimeout + CodexGrace` (60 + 30 seconds by default).
+    If the host remains alive beyond `HostManager.StopTimeout` (10 seconds by default), the
+    install can fail before apply and retry under the existing backoff. The host is not forcibly
+    ended because a delivery may still be active. This affects local, automatic and due device
+    installs; it is not an immediate-install completion guarantee.
+  * **Ordinary Stop still waits for usage probes** (#238): Settings' Stop and Restart ask
+    `host.probes.hold` and wait for a standalone Codex app-server's answers and input grace,
+    because cutting its input mid-refresh can sign Codex out. A host that cannot answer, or is
+    still busy after 11 minutes, is not stopped or forcibly ended; the refusal says why.
+    Signed **Update now** retains its separate probe check and departure path, including the
+    other-profile probe holds on its install path. Quitting gives up app-side waits, never the
+    probe itself; recovery of a host stopped for an update is attempted within Quit's 25 seconds.
   * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
     package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for
