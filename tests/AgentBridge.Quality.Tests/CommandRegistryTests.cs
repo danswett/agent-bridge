@@ -86,6 +86,12 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               file, never an argument. Requires an owned, new output file; applies no settings.
               Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
               host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
+          release-notes render --snapshot FILE --commit COMMIT --out FILE [--most N]
+              Offline package Markdown, newest first; --most defaults to 15.
+              JSON: required latestTag (string/null), compareSubjects (string array/null,
+              oldest first); optional commitSubject (string/null). Null means unavailable.
+              Fallbacks are reported as degraded; malformed input and I/O errors exit 2.
+
         """;
 
     [Theory]
@@ -115,6 +121,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [InlineData("trivy-db", null, "trivy-db needs --cache-dir or TRIVY_CACHE_DIR.")]
     [InlineData("release-spacing", 2, "spacing undetermined")]
     [InlineData("nuget-mirror-config", 2, "nuget-mirror-config: invalid options/source or unreadable input/unwritable new output.")]
+    [InlineData("release-notes", 2, "Expected release-notes render; use --help.")]
     public void Every_existing_verb_dispatches_to_its_original_handler(string verb, int? expectedCode, string expectedText)
     {
         Directory.CreateDirectory(Path.Combine(Repo, "quality"));

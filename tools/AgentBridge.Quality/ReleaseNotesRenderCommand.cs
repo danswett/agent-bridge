@@ -12,7 +12,11 @@ static class ReleaseNotesRenderCommand
               JSON: required latestTag (string/null), compareSubjects (string array/null,
               oldest first); optional commitSubject (string/null). Null means unavailable.
               Fallbacks are reported as degraded; malformed input and I/O errors exit 2.
+
         """;
+
+    [QualityCommand("release-notes", Usage)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run([.. args], output);
 
     public static int Run(string[] args, TextWriter output)
     {
