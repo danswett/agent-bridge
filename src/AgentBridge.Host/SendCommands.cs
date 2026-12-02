@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Lite;
+using AgentBridge.Host.Mcp;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -32,22 +33,48 @@ public static class SendCommands
 
     public static async Task<int> RunAsync(string[] args, string root, TextWriter output, TextWriter error)
     {
-        var sent = false;
+        var token = Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN");
         try
         {
             var (profile, input) = Parse(args);
-            var token = Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN");
             if (string.IsNullOrWhiteSpace(token)) { error.WriteLine("refused: an agent session credential is required"); return 4; }
             await using var local = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
-            await local.HelloAsync();
-            await local.CallAsync(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+            return await ExecuteAsync(input, token, output, error,
+                async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await local.HelloAsync())
+                    : await local.CallAsync(op, data));
+        }
+        catch (Exception e) when (Failure(e)) { return Report(e, false, token, error); }
+    }
+
+    internal static async Task<int> ExecuteAsync(LiteSendInput input, string token, TextWriter output, TextWriter error,
+        Func<string, object?, Task<JsonElement>> request)
+    {
+        var sent = false;
+        try
+        {
+            await request(Ops.Hello, null);
+            await request(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
             sent = true;
-            var reply = await local.CallAsync<LiteSendReply>(LiteAgentSend.Op, input);
+            var reply = (await request(LiteAgentSend.Op, input)).Deserialize<LiteSendReply>(ProtocolJson.Options)
+                ?? throw new HostErrorException($"{LiteAgentSend.Op} returned nothing");
             output.WriteLine(JsonSerializer.Serialize(reply, ProtocolJson.Options));
             return reply.Outcome switch { "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" => 7, _ => 1 };
         }
-        catch (Exception e) when (e is ArgumentException or IOException or HostErrorException or TimeoutException or JsonException)
-        { error.WriteLine($"send: {(e is ArgumentException ? e.Message : e.GetType().Name)}; {(sent ? "delivery may have occurred; do not resend" : "nothing sent")}"); return sent ? 7 : 2; }
+        catch (Exception e) when (Failure(e)) { return Report(e, sent, token, error); }
+    }
+
+    static bool Failure(Exception e) => e is ArgumentException or IOException or HostErrorException or TimeoutException or JsonException;
+
+    static int Report(Exception e, bool sent, string? token, TextWriter error)
+    {
+        var reason = e switch
+        {
+            HostErrorException => McpHost.Scrub(e.Message, token),
+            ArgumentException => e.Message,
+            _ => e.GetType().Name
+        };
+        error.WriteLine($"send: {reason}; {(sent ? "delivery may have occurred; do not resend" : "nothing sent")}");
+        return sent ? 7 : 2;
     }
 
     internal static async Task<int> PriorityAsync(string[] args, string folder, Func<bool> refused, TextWriter output, TextWriter error)
