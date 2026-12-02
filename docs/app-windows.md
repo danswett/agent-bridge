@@ -1296,7 +1296,10 @@ cumulative plan. Since #4104 `ci.yml`'s `publish` no longer stands aside for a l
 so a green run publishes its own commit without waiting for the train.
 
 * **Which commit** (`build/select-release-commit.ps1`, fixtures in
-  `build/test-select-release-commit.ps1`). `main`'s push runs, newest first, each as its latest
+  `build/test-select-release-commit.ps1`; the shared FULL-run lookup/selection boundary is native
+  `release-full-run` in `tools/AgentBridge.Quality`, tested by `ReleaseFullRunCommandTests`).
+  Build that tool in Release before using the selector's GitHub gathering.
+  `main`'s push runs, newest first, each as its latest
   attempt (a successful re-run counts). The first that has all of these:
   - **FAST:** `quality-gate` and the x64 `app` job succeeded; a cancelled or superseded run counts only if those
     both did. **And FULL**, once `full.yml` exists (S2, #4104; not built yet, see quality/README.md; the selector already requires it): the
