@@ -812,12 +812,16 @@ async Task<int> ServeAsync(HostHandover handover)
     // Default person answers need a refreshed pinned roster, without enabling the enforcement gate.
     string RosterReadMode() => launcher.DefaultPersonTrust && settings.Security.Roster == SecuritySettings.Off ? SecuritySettings.Observe : settings.Security.Roster;
     var hostRoster = new HostRosterReader(HostRosterPinWriter.PinPath(identity.Folder), HostRoster.Now);
+    // Keep this authorization read isolated from fleet signing/membership while roster enforcement is off.
+    var personTrustRoster = settings.Security.Roster == SecuritySettings.Off
+        ? new HostRosterReader(HostRosterPinWriter.PinPath(identity.Folder), HostRoster.Now) : hostRoster;
     RelayClient? pinRelay = null;
     var samePcPin = new SamePcPinHandoff(identity.Folder, () => identity.Account?.AccountId,
-        ct => Volatile.Read(ref pinRelay) is { } r ? r.GetRosterAsync(ct) : throw new InvalidOperationException("not connected"), hostRoster, HostRoster.Now, mode: RosterReadMode);
+        ct => Volatile.Read(ref pinRelay) is { } r ? r.GetRosterAsync(ct) : throw new InvalidOperationException("not connected"), personTrustRoster, HostRoster.Now, mode: RosterReadMode);
     var rosterGate = HostRosterGate.For(hostRoster, () => identity.Account?.AccountId);
-    var trustAnswers = new FolderTrustAnswers(identity.Key, launcher, Log) { Trust = trustedPeers, RosterPerson = rosterGate.IsPerson };
-    var rosterObserve = new HostRosterObserve(hostRoster, RosterReadMode, HostRoster.Now, Log);
+    var trustAnswers = new FolderTrustAnswers(identity.Key, launcher, Log) { Trust = trustedPeers,
+        RosterPerson = HostRosterGate.For(personTrustRoster, () => identity.Account?.AccountId).IsPerson };
+    var rosterObserve = new HostRosterObserve(personTrustRoster, RosterReadMode, HostRoster.Now, Log);
     var fleetTrust = new AgentBridge.Host.Fleet.FleetTrust(hostRoster, identity.Folder, () => identity.Account?.AccountId);
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
         name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf);
