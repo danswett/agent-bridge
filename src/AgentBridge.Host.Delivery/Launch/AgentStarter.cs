@@ -10,7 +10,6 @@ namespace AgentBridge.Host.Delivery.Launch;
 // what) the host's own environment the agent inherits. A null value removes a variable.
 public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null);
 
-// Each launch owns a conhost, never a window in the shared Windows Terminal process.
 internal static class ConsoleStartup
 {
     public const int UseShowWindow = 0x1;
@@ -50,6 +49,13 @@ public interface IAgentStarter
 
     Started Start(StartSpec spec);
 
+    Task<Started> StartAsync(StartSpec spec, Action<Started> register)
+    {
+        var started = Start(spec);
+        register(started);
+        return Task.FromResult(started);
+    }
+
     // Whether the process started is still the one running under its id.
     bool Running(Started started);
 
@@ -59,11 +65,6 @@ public interface IAgentStarter
     bool? Owns(Started started, int processId) => null;
 }
 
-// A dedicated conhost bypasses default-terminal delegation, which otherwise puts every window
-// in one Windows Terminal process (#5047). Its console bootstrap starts the real client
-// in that console, preserving cmd.exe's raw quoting and returning the client's PID, not conhost's.
-// The session launcher hides the window; sign-in windows remain visible.
-//
 // The agent inherits this process's token, desktop and environment, so this host must itself
 // run as the user, unelevated, on the interactive desktop. Started from Explorer, a shortcut
 // or a logon task it is; started elevated, as a service or over SSH it is not, and then it
@@ -85,9 +86,11 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
         return null;
     }
 
-    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, SessionConsole.PreflightPipe, hidden, out problem, caps)?.Console.CommandLine;
+    public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "AgentBridge.SessionConsole.00000000000000000000000000000000", hidden, out problem, caps)?.Console.CommandLine;
 
-    public Started Start(StartSpec spec)
+    public Started Start(StartSpec spec) => StartAsync(spec, _ => { }).GetAwaiter().GetResult();
+
+    public async Task<Started> StartAsync(StartSpec spec, Action<Started> register)
     {
         if (caps is not null) { SessionConsoleImage.Prepare(); }
         using var pipe = SessionConsole.Server(out var name);
@@ -103,36 +106,43 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             }
-            try { return SessionConsole.Exchange(pipe, plan); }
+            using var exited = new CancellationTokenSource();
+            using var process = new ProcessWait(started.Process);
+            var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
+            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token); }
             catch { TerminateProcess(started.Process, 1); throw; }
-            finally { CloseHandle(started.Thread); CloseHandle(started.Process); }
+            finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }
         }
         finally { if (environment != 0) { Marshal.FreeHGlobal(environment); } }
     }
 
     public static int RunConsoleClient(string pipe)
     {
+        Console.CancelKeyPress += SessionConsole.KeepAlive;
         SessionJob? job = null;
-        ProcessInformation client = default;
-        ConsoleCancelEventHandler keepAlive = (_, e) => e.Cancel = true;
-        Console.CancelKeyPress += keepAlive;
+        ProcessInformation child = default;
+        var resumed = false;
         try
         {
-            var result = SessionConsole.Run(pipe, (application, commandLine, hidden, limits) =>
+            var result = SessionConsole.Run(pipe, client =>
             {
-                var shape = ConsoleStartup.For(hidden);
+                var shape = ConsoleStartup.For(client.Hidden);
                 var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
                 ShowWindow(GetConsoleWindow(), shape.Show);
-                if (!SetConsoleTitleW(application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                if (limits is not null) { job = new SessionJob(limits); }
+                if (!SetConsoleTitleW(client.Application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                if (client.Caps is not null) { job = new SessionJob(client.Caps); }
                 var extended = new StartupInfoEx { Startup = info, Attributes = job?.Attributes ?? 0 };
                 extended.Startup.Size = Marshal.SizeOf<StartupInfoEx>();
-                var command = new StringBuilder(commandLine);
+                var command = new StringBuilder(client.CommandLine);
                 var created = job is null
-                    ? CreateProcessW(application, command, 0, 0, false, CreateUnicodeEnvironment, 0, null, ref info, out client)
-                    : CreateProcessW(application, command, 0, 0, false, CreateUnicodeEnvironment | 0x80000, 0, null, ref extended, out client);
+                    ? CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4, 0, null, ref info, out child)
+                    : CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4 | 0x80000, 0, null, ref extended, out child);
                 if (!created) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                return Finish(client);
+                return Finish(child);
+            }, () =>
+            {
+                if (ResumeThread(child.Thread) == uint.MaxValue) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                resumed = true;
             });
             if (result == 0 && job is not null) { SessionConsole.WaitForSession(job.ActiveProcesses, () => Thread.Sleep(250)); }
             return result;
@@ -140,10 +150,19 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
         catch (Win32Exception) { Console.Error.WriteLine("session console could not wait for its job"); return 1; }
         finally
         {
-            if (client.Thread != 0) { CloseHandle(client.Thread); CloseHandle(client.Process); }
+            if (child.Process != 0)
+            {
+                if (!resumed) { TerminateProcess(child.Process, 1); }
+                CloseHandle(child.Thread); CloseHandle(child.Process);
+            }
             job?.Dispose();
-            Console.CancelKeyPress -= keepAlive;
+            Console.CancelKeyPress -= SessionConsole.KeepAlive;
         }
+    }
+
+    sealed class ProcessWait : WaitHandle
+    {
+        public ProcessWait(nint process) => SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(process, false);
     }
 
     // This process's environment with extra over it, as CreateProcess takes one: name=value
@@ -164,10 +183,8 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     static Started Finish(ProcessInformation process)
     {
-        var startedAt = GetProcessTimes(process.Process, out var created, out _, out _, out _)
-            ? DateTimeOffset.FromFileTime(created)
-            : DateTimeOffset.UtcNow;
-        return new Started(process.ProcessId, startedAt.ToUniversalTime());
+        if (!GetProcessTimes(process.Process, out var created, out _, out _, out _)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        return new Started(process.ProcessId, DateTimeOffset.FromFileTime(created).ToUniversalTime());
     }
 
     public bool Running(Started started)
@@ -307,6 +324,9 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool TerminateProcess(nint process, uint exitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint ResumeThread(nint thread);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool SetConsoleTitleW(string title);

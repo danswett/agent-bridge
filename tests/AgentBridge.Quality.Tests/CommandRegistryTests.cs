@@ -31,6 +31,10 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               issue list --json number,title,body,labels,author); only the hunt's own and
               --owner's count. Exits 1 when a test failed every run on some OS, or a run broke
               outside any test.
+          host-shards --shard N [--of M] [--weights FILE] [--repo DIR]
+              The legacy host-class weights split (M defaults to 3): one filter line, empty
+              for M=1. Unlisted classes run in the last shard; suffix collisions stay together.
+              FILE defaults to quality/baselines/host-test-class-seconds.json in the repository.
           shard-plan --results DIR --shards N --out FILE [--whole-under SECONDS]
               Generates a shard plan (quality/test-shards.json) offline from CI's TRX files (the
               coverage-<os> artifact): per-class seconds, balanced; the last shard is the remainder.
@@ -101,6 +105,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [InlineData("logcap-alerts", 1, "FAIL: ")]
     [InlineData("silent-revert", 0, "silent-revert needs --base.")]
     [InlineData("flakes", null, "flakes needs --results DIR.")]
+    [InlineData("host-shards", null, "host-shards needs --shard.")]
     [InlineData("shard-plan", null, "shard-plan needs --results.")]
     [InlineData("shard-verify", null, "shard-verify needs --plan.")]
     [InlineData("shard-filter", null, "shard-filter needs --plan.")]

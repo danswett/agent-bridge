@@ -38,15 +38,11 @@ providing this URL does not itself establish that an HA agent credential is avai
 
 ## Terminal process isolation
 
-On Windows, every host launch owns a hidden `conhost.exe -ForceNoHandoff` process,
-not a window in the shared Windows Terminal process. This applies equally to new
-sessions, reboot restore and `fleet.resume`; their existing admission checks are
-unchanged. An `agent-bridge-host --session-console` bootstrap receives
-the already-validated client command over a random, same-user-only pipe, starts it
-in that console with the selected working directory and environment, and reports
-the actual client PID and creation time. No prompt or credential is written to a
-temporary script. Batch quoting and command-length limits are unchanged. The console
-keeps the original executable's initial title; the agent can update its title as before.
+Windows launches, restore and `fleet.resume` use `conhost.exe -ForceNoHandoff`, never shared Terminal.
+The bootstrap authenticates both pipe ends, preserves commands/cwd/environment/titles, and suspends the client until its startup record is published.
+Handshakes never lock discovery; console exit cancels them, with no fallback.
+Machine setting: `launch.hiddenConsole` (default false). CLI sign-in stays visible.
+
 The bootstrap holds an unnamed, non-inheritable kill-on-close job until its entire job
 empties, not merely until its launcher exits: Agency/Copilot may hand off to a child.
 Closing the console or terminating its bootstrap kills all members, including detached
@@ -64,6 +60,7 @@ memory is the job's total committed-memory limit. Invalid settings turn launchin
 Settings apply at host startup; no setting is changed automatically. A failed bootstrap
 closes only its own console, never falls back to Windows Terminal
 ([owner scope](https://github.com/danswett/agent-bridge/issues/5047#issuecomment-7335203941)).
+Show-window controls and hidden-console injection qualification remain separate work.
 
 ## Fleet launch provenance
 
@@ -261,9 +258,11 @@ From `hooks/daemon-launch.ps1` (`Use-DaemonLaunchRequest`, `Resolve-DaemonReques
   daemon runs unelevated in the user's logon session (a logon task, hidden through a `.vbs`),
   so the agent's console is a normal window on the person's desktop. No window title is set
   on Windows.
-* **Width.** Host launches (Windows) start hidden in dedicated conhost consoles,
-  independent of the default terminal. When shown, they are ordinary keyboard-accessible
-  windows. #1160 made the host start every launch minimized and widen its console to
+* **Width (historical, before dedicated conhost above).** The host's launches (Windows) opened the agent's console in a normal window, shown
+  as any program started from the desktop is. When Windows Terminal is the
+  default terminal it takes the console over (tabs, scrollbars, a live title), and the person
+  can type into it at the machine; otherwise the console host shows it. The width is whatever
+  that window gives. #1160 made the host start every launch minimized and widen its console to
   250 columns, so a long Copilot form's tab bar would show every title; the console host then
   kept the console, and the session opened as a bare console window instead of in Windows
   Terminal, without tabs, with a cut-off footer and a stale title, and the owner could not type

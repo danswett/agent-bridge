@@ -4,14 +4,13 @@ using System.Runtime.Versioning;
 using System.Text.Json;
 
 namespace AgentBridge.Host.Delivery.Launch;
-
 // Only the bootstrap's fixed arguments go through conhost's argument parser. The existing,
 // shell-escaped client line travels unchanged over a same-user pipe, never a temporary script.
 [SupportedOSPlatform("windows")]
 internal static class SessionConsole
 {
-    public const string PreflightPipe = "AgentBridge.SessionConsole.00000000000000000000000000000000";
-    sealed record Client(string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps);
+    internal sealed record Client(string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps);
+    internal static readonly ConsoleCancelEventHandler KeepAlive = (_, e) => e.Cancel = true;
 
     internal static void WaitForSession(Func<uint> activeProcesses, Action pause)
     {
@@ -24,41 +23,45 @@ internal static class SessionConsole
         return new(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
     }
 
-    public static Started Exchange(NamedPipeServerStream pipe, ConsoleStartup.Plan plan) => ExchangeAsync(pipe, plan).GetAwaiter().GetResult();
-
-    static async Task<Started> ExchangeAsync(NamedPipeServerStream pipe, ConsoleStartup.Plan plan)
+    public static async Task<Started> ExchangeAsync(NamedPipeServerStream pipe, ConsoleStartup.Plan plan, Action<Started> register, CancellationToken exited)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(exited);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
         await pipe.WaitForConnectionAsync(deadline.Token);
         using var reader = new StreamReader(pipe, leaveOpen: true);
         using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
         await writer.WriteLineAsync(JsonSerializer.Serialize(new Client(plan.Application, plan.CommandLine, plan.Hidden, plan.Caps)).AsMemory(), deadline.Token);
         var reply = await reader.ReadLineAsync(deadline.Token) ?? throw new IOException("The session console ended before reporting its client.");
         var started = JsonSerializer.Deserialize<Started>(reply);
-        return started is { ProcessId: > 0 } && started.StartedAt != default ? started : throw new IOException("The session console returned no client identity.");
+        if (started is not { ProcessId: > 0 } || started.StartedAt == default) { throw new IOException("The session console returned no client identity."); }
+        register(started);
+        await writer.WriteLineAsync("registered".AsMemory(), deadline.Token);
+        return started;
     }
 
-    public static int Run(string name, Func<string, string, bool, SessionJobCaps?, Started> start)
+    public static int Run(string name, Func<Client, Started> start, Action? registered = null, Func<string, PipeOptions, NamedPipeClientStream>? connect = null)
     {
-        try { return RunAsync(name, start).GetAwaiter().GetResult(); }
-        catch (Exception e) when (e is IOException or OperationCanceledException or JsonException or Win32Exception)
+        try { RunAsync(name, start, registered, connect).GetAwaiter().GetResult(); return 0; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or OperationCanceledException or JsonException or Win32Exception)
         {
             Console.Error.WriteLine($"session console startup failed: {e.GetType().Name}");
             return 1;
         }
     }
 
-    static async Task<int> RunAsync(string name, Func<string, string, bool, SessionJobCaps?, Started> start)
+    static async Task RunAsync(string name, Func<Client, Started> start, Action? registered, Func<string, PipeOptions, NamedPipeClientStream>? connect)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        var options = PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly;
+        using var pipe = connect is null ? new NamedPipeClientStream(".", name, PipeDirection.InOut, options) : connect(name, options);
         await pipe.ConnectAsync(deadline.Token);
         using var reader = new StreamReader(pipe, leaveOpen: true);
         using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
         var request = await reader.ReadLineAsync(deadline.Token) ?? throw new IOException("The session console received no client command.");
         var client = JsonSerializer.Deserialize<Client>(request) ?? throw new IOException("The session console received an invalid client command.");
-        var started = start(client.Application, client.CommandLine, client.Hidden, client.Caps);
+        var started = start(client);
         await writer.WriteLineAsync(JsonSerializer.Serialize(started).AsMemory(), deadline.Token);
-        return 0;
+        if (await reader.ReadLineAsync(deadline.Token) != "registered") { throw new IOException("The session console was not registered."); }
+        registered?.Invoke();
     }
 }

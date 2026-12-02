@@ -12,6 +12,15 @@ it costs. It also holds the plan for growing the tests into a harness we can rep
 developer's inner loop to a release. [catalog.yml](catalog.yml) lists every suite, existing and
 planned, and is the source of truth the tooling below reads.
 
+The native quality CLI retains the host-class weights splitter:
+`dotnet run --project tools/AgentBridge.Quality -- host-shards --shard 1 --of 3`.
+It prints the same inclusion filter for shards 1..N-1 and exclusion filter for the last
+shard; unlisted classes always reach the last shard and suffix collisions stay together.
+`--weights FILE` overrides `quality/baselines/host-test-class-seconds.json`; `--of` defaults
+to 3. One shard prints an empty line; invalid numbers or an empty multi-shard filter fail.
+`HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
+to the existing quality-tool product tests, without a PowerShell process or workflow change.
+
 | Read | For |
 |---|---|
 | [catalog.yml](catalog.yml) | Every suite: kind, ring, platforms, runner, triggers, command, baseline, status |

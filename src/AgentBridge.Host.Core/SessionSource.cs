@@ -621,15 +621,18 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
         {
             var observed = _processes.Observe(AgentKind.Copilot);
+            // Read after observing: an identity-less reservation hides a suspended startup.
+            var starting = PendingCopilotLaunches?.Invoke() ?? [];
+            var preparing = observed.Processes.Where(p => starting.Any(l => l.ProcessId == 0 && l.SessionId == CommandLine.CopilotSessionId(p.CommandLine)
+                && p.StartedAt >= l.StartedAt && _time.GetUtcNow() < l.Until)).Select(p => p.Id).ToHashSet();
             var holds = new List<string>();
-            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes, holds, observed.Unidentified);
+            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList(), holds, observed.Unidentified);
             var accounted = sessions.Where(s => s.ProcessId is not null).Select(s => s.ProcessId!.Value).ToHashSet();
+            accounted.UnionWith(preparing);
             // Scout's embedded `copilot --headless` is nobody's session and never will be.
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsEmbedded(p.CommandLine)).Select(p => p.Id));
             // Nor is one that only prints information or runs a management command (#3933 option c).
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsNonSessionInvocation(AgentKind.Copilot, p.CommandLine)).Select(p => p.Id));
-            // Read AFTER observing processes: creation and publication share the launcher's snapshot lock.
-            var starting = PendingCopilotLaunches?.Invoke() ?? [];
             foreach (var process in observed.Processes)
             {
                 var root = observed.CopilotLauncherOf.GetValueOrDefault(process.Id) ?? process;
