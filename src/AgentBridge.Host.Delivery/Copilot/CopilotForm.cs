@@ -197,7 +197,7 @@ public sealed record CopilotForm(IReadOnlyList<CopilotField> Fields, string? Mes
     // mean the keys would be planned for a different prompt, so nothing is typed.
     public bool Matches(Question question)
     {
-        if ((Message ?? "") != question.Message) { return false; }
+        if (Limits.KeepStart(Message ?? "", Limits.QuestionMessage) != question.Message) { return false; }
         if (question.Fields.Count != Fields.Count) { return false; }
         for (var i = 0; i < Fields.Count; i++)
         {

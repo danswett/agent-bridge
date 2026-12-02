@@ -473,16 +473,9 @@ public static partial class CopilotFormScreen
         if (!Drawn(rows, ref at, heading, width)) { return found.Fail(FormCheck.FieldHeading, at, off); }
         // A space hidden at a wrap can make different middle titles read alike in both the
         // bar and heading. Their hints are identical too; a repaint is not proof of moving on.
-        if (index > 0 && index < form.Fields.Count - 1)
+        if (Ambiguous(rows, form, index, headingFrom, at, width))
         {
-            for (var other = 1; other < form.Fields.Count - 1; other++)
-            {
-                var again = headingFrom;
-                if (other != index && Drawn(rows, ref again, Headed(form.Fields[other]), width) && again == at)
-                {
-                    return found.Fail(FormCheck.FieldHeading, headingFrom, "the field heading on the session's screen could name more than one field; answer it at the machine");
-                }
-            }
+            return found.Fail(FormCheck.FieldHeading, headingFrom, "the field heading on the session's screen could name more than one field; answer it at the machine");
         }
         if (Hints(rows, at, index, form.Fields.Count, form.Fields[index].Kind is CopilotFieldKind.Text or CopilotFieldKind.Number) is not var (start, end, cancels))
         {
@@ -498,6 +491,14 @@ public static partial class CopilotFormScreen
         // own.
         return CopilotPermissionScreen.Ends(frame, headed[0] - 1) || rows.Skip(end + 1).Any(Permission) ? found.Fail(FormCheck.Prompted, end + 1, Prompted) : null;
     }
+
+    static bool Ambiguous(IReadOnlyList<string> rows, CopilotForm form, int index, int from, int end, int width) =>
+        index > 0 && index < form.Fields.Count - 1 && Enumerable.Range(1, form.Fields.Count - 2).Any(other =>
+        {
+            var at = from;
+            return other != index && form.Fields[other].Label is not null
+                && Drawn(rows, ref at, Headed(form.Fields[other]), width) && at == end;
+        });
 
     // The question's identity comes from its still-pending main-agent call, not from text
     // above the window. Here the screen only checks the keyboard model's focused field.
@@ -522,11 +523,29 @@ public static partial class CopilotFormScreen
         {
             return found.Fail(FormCheck.Under, end + 1, frame.Skip(end + 1).Any(Permission) ? Prompted : Under);
         }
+        var width = rule.Trim(' ').Length - 2;
+        var inputTop = Enumerable.Range(0, Math.Max(0, start - 1)).FirstOrDefault(r =>
+            (IsRule(frame[r]) || IsEdge(frame[r], '\u2584')) && CaretRow().IsMatch(frame[r + 1]), -1);
+        var inputEnd = start - 1;
+        while (inputEnd >= 0 && frame[inputEnd].Trim(' ').Length == 0) { inputEnd--; }
+        if (!typed && (inputTop >= 0 || inputEnd >= 0 && (IsRule(frame[inputEnd]) || IsEdge(frame[inputEnd], '\u2580'))))
+        {
+            return found.Fail(FormCheck.FieldHeading, inputEnd, NotForm);
+        }
         var headings = new List<int>();
         for (var r = 0; r < start; r++)
         {
+            if (!typed && Indent(frame[r]) == Indent(rule) + 1 && form.Fields.Any(other =>
+            {
+                var after = r;
+                return other.Kind is (CopilotFieldKind.Text or CopilotFieldKind.Number) && other.Label is not null
+                    && Drawn(frame, ref after, Headed(other), width) && after <= start;
+            })) { return found.Fail(FormCheck.FieldHeading, r, NotForm); }
             var at = r;
-            if (Drawn(frame, ref at, Headed(field), rule.Trim(' ').Length - 2) && at <= start) { headings.Add(at - 1); }
+            if (!Drawn(frame, ref at, Headed(field), width) || at > start) { continue; }
+            if (Ambiguous(frame, form, index, r, at, width)) { return found.Fail(FormCheck.FieldHeading, r, NotForm); }
+            // A question line is not the heading of a box farther down the screen.
+            if (!typed || at == inputTop) { headings.Add(at - 1); }
         }
         if (headings.Count > 1) { return found.Fail(FormCheck.FieldHeading, headings[1], NotForm); }
         // A list may itself be taller than the window. Its heading then disappears too;

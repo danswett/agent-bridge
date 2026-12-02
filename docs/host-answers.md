@@ -466,9 +466,13 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     how #467 happened. What remains: keys reach the CLI in the order they were written, so a
     count taken too early can only send the words' Enter early, behind the words, which is
     reported `typed`, not `delivered`; rows are compared whole, so an animated form would be
-    refused rather than typed into; a form drawn taller than the console's window, its
-    heading or hints scrolled out of sight, is stopped rather than typed into, and so is a
-    form whose tab bar is too wide to name every field (answered since #1554).
+    refused rather than typed into. An event-verified form may have its outer question
+    heading offscreen, but its focused text/number field still needs its own heading
+    immediately above a readable input box. Visible conflicting or ambiguous field
+    headings refuse; a clipped list with no heading relies on the verified keyboard field
+    and navigation hints. Missing usable hints or an unverified clipped form still stops
+    delivery. A windowed tab bar is supported (#1554); a bar the host cannot identify
+    still refuses.
   * An optional text field left
     out is skipped with Enter; an option list cannot be left out, since Enter commits
     whatever its caret is on.

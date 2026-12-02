@@ -97,6 +97,102 @@ public sealed class CopilotTallFormTests
         Assert.NotNull(CopilotFormScreen.Showing(rows, form, 1));
     }
 
+    const string MiddleHints = " enter accept \u00B7 tab next \u00B7 shift+tab prev \u00B7 ctrl+d decline \u00B7 esc cancel";
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    public void A_clipped_middle_heading_must_identify_one_field_under_the_actual_wrap_matching(int index, bool wrapped)
+    {
+        var prefix = new string('A', 69) + "-";
+        var suffix = new string('B', 20);
+        string[] labels = ["First", prefix + suffix, prefix + " " + suffix, "Last"];
+        var form = Verified(JsonSerializer.SerializeToElement(new { message = "Four decisions.", requestedSchema = new
+            { properties = labels.Select((title, i) => (title, i)).ToDictionary(x => $"f{x.i}", x => new { type = "boolean", x.title }) } }));
+        List<string> rows = [.. (wrapped ? new[] { prefix, suffix + ":" } : [labels[index] + ":"]).Select(r => " " + r),
+            " \u276F Yes", "   No", "", MiddleHints, new string('\u2500', wrapped ? 78 : 118)];
+
+        if (wrapped) { Assert.NotNull(CopilotFormScreen.Showing(rows, form, index)); }
+        else { Assert.Null(CopilotFormScreen.Showing(rows, form, index)); }
+    }
+
+    static List<string> ClippedBox(string heading, bool framed) =>
+        [heading, " " + new string(framed ? '\u2584' : '\u2500', 116), framed ? "  \u276F" : " \u276F",
+            " " + new string(framed ? '\u2580' : '\u2500', 116), MiddleHints, new string('\u2500', 120)];
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_clipped_headingless_list_must_not_accept_a_text_box(bool framed)
+    {
+        var form = Verified(Arguments());
+        var rows = ClippedBox(" Notes", framed);
+        Assert.NotNull(CopilotFormScreen.Showing(rows, form, 1));
+        Assert.False(CopilotFormScreen.Untouched(rows, form, 1));
+        Assert.NotNull(CopilotFormScreen.Showing(rows.Skip(2).ToList(), form, 1));
+        rows.RemoveAt(3);
+        rows.RemoveAt(1);
+        Assert.NotNull(CopilotFormScreen.Showing(rows, form, 1));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_clipped_typed_heading_must_be_immediately_above_its_input(bool framed)
+    {
+        var form = Verified(Arguments());
+        var rows = ClippedBox(" Notes", framed);
+        rows[^2] = rows[^2].Replace(" \u00B7 tab next", "");
+        Assert.Null(CopilotFormScreen.Showing(rows, form, 2));
+        Assert.True(CopilotFormScreen.Untouched(rows, form, 2));
+        rows.Insert(1, " Password");
+        Assert.NotNull(CopilotFormScreen.Showing(rows, form, 2));
+        Assert.False(CopilotFormScreen.Untouched(rows, form, 2));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_question_separator_above_the_focused_field_is_not_an_input_box(bool typed)
+    {
+        var form = Verified(Arguments());
+        List<string> rows = typed ? ClippedBox(" Notes", false)
+            : [" Proceed now:", " \u276F Yes", "   No", MiddleHints, new string('\u2500', 120)];
+        if (typed) { rows[^2] = rows[^2].Replace(" \u00B7 tab next", ""); }
+        rows = [" Question remainder", new string('\u2500', 40), "", .. rows];
+        Assert.Null(CopilotFormScreen.Showing(rows, form, typed ? 2 : 1));
+        Assert.True(CopilotFormScreen.Untouched(rows, form, typed ? 2 : 1));
+    }
+
+    [Fact]
+    public void A_clipped_option_named_like_a_text_field_is_not_a_box_heading()
+    {
+        var form = Verified(JsonSerializer.SerializeToElement(new { message = "Three fields.", requestedSchema = new { properties = new
+        {
+            first = new { type = "boolean" }, pick = new { type = "string", @enum = new[] { "Notes", "Other" } },
+            notes = new { type = "string", title = "Notes" },
+        } } }));
+        List<string> rows = [" pick:", "   Notes", " \u276F Other", MiddleHints, new string('\u2500', 120)];
+        Assert.Null(CopilotFormScreen.Showing(rows, form, 1));
+        Assert.True(CopilotFormScreen.Untouched(rows, form, 1));
+    }
+
+    [Theory]
+    [InlineData("x")]
+    [InlineData("\u00E9")]
+    public void Event_message_verification_compares_the_same_eight_KiB_the_client_was_shown(string letter)
+    {
+        var args = JsonSerializer.SerializeToElement(new { message = new string('x', Limits.QuestionMessage - 1) + letter + "tail",
+            requestedSchema = Arguments().GetProperty("requestedSchema") });
+        var question = QuestionMapper.FromCopilotAskUser("q1", args, Fixture.T0);
+        var form = CopilotForm.Read(args).Form!;
+        Assert.True(question.Truncated);
+        Assert.NotNull(form.VerifiedFor(question));
+        Assert.Null(form.VerifiedFor(question with { Message = "different" + question.Message[9..] }));
+    }
+
     sealed class Replay(string events) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
     {
         public readonly List<KeySend> Sends = [];
