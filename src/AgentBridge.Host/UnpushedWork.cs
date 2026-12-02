@@ -44,15 +44,7 @@ internal static class UnpushedWork
     static string? Run(string folder, Stopwatch deadline, IReadOnlyDictionary<string, string>? inherited, params string[] args)
     {
         if (deadline.Elapsed >= Bound) { return null; }
-        var info = new ProcessStartInfo("git") { WorkingDirectory = folder, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
-        foreach (var (added, value) in inherited ?? new Dictionary<string, string>()) { info.Environment[added] = value; }
-        // The folder is the agent's own, and so is its environment: nothing GIT_* is inherited (a GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE
-        // would point git at another repository), the folder is named with -C, and no config-run programs, index lock or prompt.
-        foreach (var name in info.Environment.Keys.Where(k => k.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToList()) { info.Environment.Remove(name); }
-        info.Environment["GIT_OPTIONAL_LOCKS"] = "0";
-        info.Environment["GIT_TERMINAL_PROMPT"] = "0";
-        foreach (var a in new[] { "-C", folder, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL" }) { info.ArgumentList.Add(a); }
-        foreach (var a in args) { info.ArgumentList.Add(a); }
+        var info = StartInfo(folder, inherited, args);
         using var git = Process.Start(info) ?? throw new InvalidOperationException("git did not start");
         LastPid = git.Id;
         // git's exit and both pipes under the one deadline: a descendant that outlives git holding a pipe (a clean filter that
@@ -70,5 +62,19 @@ internal static class UnpushedWork
         catch (AggregateException) { /* A failed pipe or exit wait is pending work, never clean. */ }
         try { git.Kill(true); } catch (InvalidOperationException) { /* already gone */ }
         return null;
+    }
+
+    internal static ProcessStartInfo StartInfo(string folder, IReadOnlyDictionary<string, string>? inherited, params string[] args)
+    {
+        var info = new ProcessStartInfo("git") { WorkingDirectory = folder, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+        foreach (var (added, value) in inherited ?? new Dictionary<string, string>()) { info.Environment[added] = value; }
+        // The folder is the agent's own, and so is its environment: nothing GIT_* is inherited (a GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE
+        // would point git at another repository), the folder is named with -C, and no config-run programs, index lock or prompt.
+        foreach (var name in info.Environment.Keys.Where(k => k.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToList()) { info.Environment.Remove(name); }
+        info.Environment["GIT_OPTIONAL_LOCKS"] = "0";
+        info.Environment["GIT_TERMINAL_PROMPT"] = "0";
+        foreach (var a in new[] { "-C", folder, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL" }) { info.ArgumentList.Add(a); }
+        foreach (var a in args) { info.ArgumentList.Add(a); }
+        return info;
     }
 }

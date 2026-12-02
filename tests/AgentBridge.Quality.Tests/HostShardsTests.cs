@@ -60,6 +60,13 @@ public sealed class HostShardsTests
         Assert.Equal($"Shard must be 1..{of}.",
             Assert.Throws<ArgumentException>(() => Filter(shard, of)).Message);
 
+    [Theory]
+    [InlineData("--weights", "--weights needs a value.")]
+    [InlineData("--other", "Unexpected argument '--other'.")]
+    public void Command_options_are_validated_before_reading_weights(string option, string expected) =>
+        Assert.Equal(expected, Assert.Throws<ArgumentException>(() =>
+            Program.Run(["host-shards", "--shard", "1", option], TextWriter.Null)).Message);
+
     [Fact]
     public void Rest_load_ties_and_sorted_filter_lines_match_the_original_contract()
     {

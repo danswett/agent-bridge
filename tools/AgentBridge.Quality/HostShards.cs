@@ -5,6 +5,32 @@ namespace AgentBridge.Quality;
 
 static class HostShards
 {
+    const string Usage = """
+          host-shards --shard N [--of M] [--weights FILE] [--repo DIR]
+              The legacy host-class weights split (M defaults to 3): one filter line, empty
+              for M=1. Unlisted classes run in the last shard; suffix collisions stay together.
+              FILE defaults to quality/baselines/host-test-class-seconds.json in the repository.
+
+        """;
+
+    [QualityCommand("host-shards", Usage, 3)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Count; i++)
+        {
+            var name = args[i];
+            if (name is not ("--shard" or "--of" or "--weights" or "--repo"))
+                throw new ArgumentException($"Unexpected argument '{name}'.");
+            if (i + 1 >= args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                throw new ArgumentException($"{name} needs a value.");
+            var value = args[++i];
+            var key = name[2..];
+            options[key] = options.TryGetValue(key, out var existing) && existing.Length > 0 ? existing + "," + value : value;
+        }
+        return Run(options, output);
+    }
+
     public static int Run(Dictionary<string, string> options, TextWriter output)
     {
         var shard = int.Parse(options.GetValueOrDefault("shard") ??
