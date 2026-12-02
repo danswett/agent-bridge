@@ -2596,8 +2596,8 @@ public class MergeRuleTests
 
     /// <summary>
     /// Just enough of GitHub's expression language for a job's <c>if</c>: (), !, ==, !=, &amp;&amp;
-    /// and ||, over string literals and context values, compared without regard to case as
-    /// GitHub does. A value the context doesn't hold is null, which equals no string.
+    /// and ||, over string and nonnegative integer literals and context values. Strings are
+    /// compared without regard to case as GitHub does. Missing context values are null.
     /// </summary>
     internal static class IfExpression
     {
@@ -2611,7 +2611,7 @@ public class MergeRuleTests
 
         public static object? Value(string condition, IReadOnlyDictionary<string, string?> context)
         {
-            var tokens = System.Text.RegularExpressions.Regex.Matches(condition, @"\s*(\(|\)|,|&&|\|\||==|!=|!|'(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.\-]*)\s*")
+            var tokens = System.Text.RegularExpressions.Regex.Matches(condition, @"\s*(\(|\)|,|&&|\|\||==|!=|!|'(?:[^']|'')*'|[0-9]+|[A-Za-z_][A-Za-z0-9_.\-]*)\s*")
                 .Select(m => m.Groups[1].Value).ToList();
             Assert.Equal(System.Text.RegularExpressions.Regex.Replace(condition, @"\s", ""), string.Concat(tokens).Replace(" ", "", StringComparison.Ordinal));
             var position = 0;
@@ -2671,6 +2671,8 @@ public class MergeRuleTests
                     return !Truthy(Primary());
                 if (token is "true" or "false")
                     return token == "true";
+                if (int.TryParse(token, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var number))
+                    return number;
                 if (token == "format")
                 {
                     Assert.Equal("(", tokens[position++]);
@@ -2703,7 +2705,7 @@ public class MergeRuleTests
 
         }
 
-        static bool Truthy(object? value) => value switch { bool b => b, string s => s.Length > 0, _ => false };
+        static bool Truthy(object? value) => value switch { bool b => b, int n => n != 0, string s => s.Length > 0, _ => false };
     }
 
     // The merge-rule GitHub App (docs/merge-rule-app.md).

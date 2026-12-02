@@ -5,10 +5,10 @@ namespace AgentBridge.Quality.Tests;
 public sealed class ProductShardWorkflowTests
 {
     [Theory]
-    [InlineData("pull_request", "4")]
-    [InlineData("push", "9")]
-    [InlineData("workflow_dispatch", "9")]
-    public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, string expected)
+    [InlineData("pull_request", 4)]
+    [InlineData("push", 9)]
+    [InlineData("workflow_dispatch", 9)]
+    public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, int expected)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var yaml = new YamlStream();
@@ -16,7 +16,7 @@ public sealed class ProductShardWorkflowTests
         var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"];
         var strategy = (YamlMappingNode)((YamlMappingNode)jobs["product"])["strategy"];
         var expression = strategy["max-parallel"].ToString().Replace("${{", "", StringComparison.Ordinal).Replace("}}", "", StringComparison.Ordinal);
-        Assert.Equal(expected, MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?> { ["github.event_name"] = eventName }));
+        Assert.Equal(expected, Assert.IsType<int>(MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?> { ["github.event_name"] = eventName })));
         Assert.Equal("false", strategy["fail-fast"].ToString());
     }
 
