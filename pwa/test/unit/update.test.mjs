@@ -258,8 +258,8 @@ test("an Update now waiting, downloading or restarting is worded from its state,
   assert.equal(updateLine({ ...ready, phase: 'installing', requestNow: true }, NOW), RESTARTING);
 });
 
-test("an Update now's outcome is worded from its code, never the machine's reason", () => {
-  const last = (l) => lastLine({ ...ready, updateNowAt: null, last: { at: '2026-11-02T17:00:00.000Z', reason: 'host words nobody sees', ...l } }, NOW);
+test("an Update now without an exact reason keeps its code summary", () => {
+  const last = (l) => lastLine({ ...ready, updateNowAt: null, last: { at: '2026-11-02T17:00:00.000Z', ...l } }, NOW);
   assert.equal(last({ outcome: 'refused', code: 'expired' }), 'Not updated: not done within 15 minutes. Press Update now again.');
   assert.equal(last({ outcome: 'refused', code: 'usage-check' }), 'Not updated: a Codex usage check was still running');
   assert.equal(last({ outcome: 'refused', code: 'release-changed' }), 'Not updated: the update changed. Check for updates again.');
@@ -270,6 +270,18 @@ test("an Update now's outcome is worded from its code, never the machine's reaso
   // One this device pressed reads as Update now's even without a code.
   assert.equal(lastLine({ last: { outcome: 'updated', from: '0.4.0', to: '0.5.0', request: 'r1' } }, NOW, { updateNow: true }), 'Updated to 0.5.0.');
   assert.equal(notUpdated('not-person'), "Not updated: this device can't update that machine.");
+});
+
+test('signed update outcomes keep the exact refusal beside known, unknown and failed summaries', () => {
+  const reason = "profile 'work' host (pid 4242) runs from this installation\n<img src=x onerror=alert(1)>";
+  for (const [outcome, code, summary] of [
+    ['refused', 'other-profile', 'Not updated: another bridge profile is running there.'],
+    ['refused', 'new-code', 'Not updated: the machine refused it.'],
+    ['refused', null, 'Not updated: the machine refused it.'],
+    ['failed', null, "Not updated: the update didn't take."],
+  ]) {
+    assert.equal(lastLine({ last: { outcome, code, reason } }, NOW, { updateNow: true }), `${summary} Details: ${reason}`);
+  }
 });
 
 test('the confirmation lists each busy session by name and state, says how many it left out and warns of a waiting approval', () => {
@@ -320,14 +332,14 @@ for (const kind of ['ordinary', 'signed']) {
   };
   test(`retryAt on ${kind} update refusals uses the viewer clock`, async () => {
     const retryAt = '2026-11-02T20:12:00.000Z';
-    const answer = { outcome: 'refused', code: 'rate-limited', retryAt, reason: 'host words nobody sees' };
+    const answer = { outcome: 'refused', code: 'rate-limited', retryAt, reason: 'three presses already taken from this device' };
     const time = new Date(retryAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-    assert.equal(await press(answer), `Not updated yet. Try again after ${time}.`);
+    assert.equal(await press(answer), `Not updated yet. Try again after ${time}. Details: ${answer.reason}`);
   });
   test(`retryAt missing or invalid on ${kind} update refusals gets a plain fallback`, async () => {
     for (const retryAt of [undefined, null, 'not a time', 123]) {
-      const answer = { outcome: 'refused', code: 'rate-limited', retryAt, reason: 'host words nobody sees' };
-      assert.equal(await press(answer), 'Not updated yet. Try again in a few minutes.');
+      const answer = { outcome: 'refused', code: 'rate-limited', retryAt, reason: 'three presses already taken from this device' };
+      assert.equal(await press(answer), `Not updated yet. Try again in a few minutes. Details: ${answer.reason}`);
     }
   });
 }
@@ -356,12 +368,12 @@ test('Cancel on a busy machine sends nothing, and Update now sends what the conf
   assert.deepEqual(signs[0].accept, { working: 1, waiting: 1, sessions: [{ id: 's-ask', state: 'approval' }, { id: 's-turn', state: 'working' }] });
 });
 
-test('a confirm outcome shows the confirmation again with what is busy now, and a refusal is worded from its code', async () => {
+test('a confirm outcome shows the confirmation again with what is busy now, and a refusal keeps its exact reason', async () => {
   signs.length = 0;
   const now = { working: 1, waiting: 2, sessions: [{ id: 'q', state: 'question' }, { id: 'p', state: 'approval' }, { id: 't', state: 'working' }] };
   const fleet = nowFleet(ready, [
     { outcome: 'confirm', reason: 'busier', state: { ...ready, busy: now } },
-    { outcome: 'refused', reason: 'host words nobody sees', code: 'rate-limited' },
+    { outcome: 'refused', reason: 'the rate limit refused this press', code: 'rate-limited' },
   ]);
   const sheets = [];
   let n = 0;
@@ -371,7 +383,7 @@ test('a confirm outcome shows the confirmation again with what is busy now, and 
   assert.equal(sheets.length, 1);
   assert.deepEqual(sheets[0].sessions.map((s) => [s.id, s.state]), [['p', 'Approval waiting'], ['q', 'Question waiting'], ['t', 'Mid-turn']]);
   assert.deepEqual(signs.map((s) => [s.request, s.accept?.waiting ?? null]), [['r1', null], ['r2', 2]]);
-  assert.equal(control.stateOf('a').note, 'Not updated yet. Try again in a few minutes.');
+  assert.equal(control.stateOf('a').note, 'Not updated yet. Try again in a few minutes. Details: the rate limit refused this press');
 });
 
 test('a single Update now refused for unchecked bad-release protection asks once with the warning, and only Update now there signs unchecked', async () => {
@@ -389,17 +401,18 @@ test('a single Update now refused for unchecked bad-release protection asks once
 
 test('Cancel on the bad-release warning sends nothing more, and a refusal after the warning or a halt is worded, not asked again', async () => {
   signs.length = 0;
-  const unreadable = { outcome: 'refused', code: 'policy-unreadable', reason: 'host words nobody sees' };
+  const unreadable = { outcome: 'refused', code: 'policy-unreadable', reason: 'the cached halt policy is stale' };
   const fleet = nowFleet(ready, [unreadable]);
   const control = new UpdateControl({ fleet, newRequest: () => 'r1', sign: fakeSign });
   await control.pressNow('a', { machine: 'Laptop', confirm: async () => false });
   assert.equal(fleet.calls.length, 1);
+  assert.equal(control.stateOf('a').note, "Not updated: bad-release protection couldn't be checked there. Details: the cached halt policy is stale");
   assert.ok(signs.every((s) => s.unchecked !== true));
   let asked = 0;
   const again = new UpdateControl({ fleet: nowFleet(ready, [unreadable, unreadable]), newRequest: () => 'r2', sign: fakeSign });
   await again.pressNow('a', { machine: 'Laptop', confirm: async () => { asked += 1; return true; } });
   assert.equal(asked, 1);
-  assert.equal(again.stateOf('a').note, "Not updated: bad-release protection couldn't be checked there.");
+  assert.equal(again.stateOf('a').note, "Not updated: bad-release protection couldn't be checked there. Details: the cached halt policy is stale");
   const halted = new UpdateControl({ fleet: nowFleet(ready, [{ outcome: 'refused', code: 'halted' }]), newRequest: () => 'r3', sign: fakeSign });
   await halted.pressNow('a', { machine: 'Laptop', confirm: async () => { asked += 1; return true; } });
   assert.equal(asked, 1);
