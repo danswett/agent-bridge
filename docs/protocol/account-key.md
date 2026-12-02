@@ -154,6 +154,6 @@ cover context substitution, label separation, corruption, sizes and commitment.
 The successor example retains the key/id but changes frontier/hash and refreshes the
 wrap; the old wrap fails under the successor. Presence challenge and a `presence=key`
 wrapper are included; WebAuthn assertion verification remains the roster suite's job.
-Only `UPDATE_PROTOCOL_VECTORS=1` rewrites it (ECDSA signatures are nondeterministic).
+The read-only primitive replay uses [pwa/js/account-key.js](../../pwa/js/account-key.js); the committed vectors stay unchanged.
 Roster policy, transactional cutover, storage protection and nonce budgets are NOT
 proved by these primitive vectors; each needs implementation tests before activation.
