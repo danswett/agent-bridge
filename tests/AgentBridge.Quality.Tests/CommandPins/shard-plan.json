@@ -1,0 +1,6 @@
+{"Order":4,"Args":[],"Code":null,"Text":"shard-plan needs --results.","Usage":[
+  "  shard-plan --results DIR --shards N --out FILE [--whole-under SECONDS]",
+  "      Generates a shard plan (quality/test-shards.json) offline from CI's TRX files (the",
+  "      coverage-<os> artifact): per-class seconds, balanced; the last shard is the remainder.",
+  ""
+]}

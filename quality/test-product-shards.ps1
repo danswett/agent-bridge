@@ -13,7 +13,18 @@ $state = $global:AbProductShardChecks = @{ Failures = 0 }
 function Check([bool]$Ok, [string]$Name) {
     if ($Ok) { Write-Host "PASS $Name" } else { Write-Host "FAIL $Name"; $global:AbProductShardChecks.Failures++ }
 }
+# Linux PATH entries can expose multiple native dotnet applications.
+function Get-Command([string]$Name, [string]$CommandType) {
+    $applications = @(Microsoft.PowerShell.Core\Get-Command $Name -CommandType $CommandType)
+    $applications
+    $applications[0]
+}
 function dotnet {
+    if ($args -contains 'dotnet-test-command') {
+        if ($global:AbProductShardChecks.scenario -eq 'command-error') { $global:LASTEXITCODE = 2; return }
+        & (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source @args
+        return
+    }
     $state = $global:AbProductShardChecks
     $global:LASTEXITCODE = 0
     if ($args -contains 'shard-filter') {
@@ -44,9 +55,16 @@ function dotnet {
     if ($state.scenario -ne 'no-coverage') { Set-Content -LiteralPath (Join-Path $directory 'coverage.cobertura.xml') '<coverage />' }
     if ($state.scenario -ne 'no-trx') {
         $assembly = if ($state.scenario -eq 'wrong-assembly') { 'Foreign.Tests' } else { $state.worker.Assembly }
+        if ($state.scenario -in 'empty-intersection', 'bad-empty', 'bad-empty-count') {
+            $counters = if ($state.scenario -eq 'bad-empty') { '' } else { '<Counters total="0" executed="0" passed="0" failed="0" error="0" aborted="0" timeout="0" />' }
+            if ($state.scenario -eq 'bad-empty-count') { $counters = $counters.Replace('total="0"', 'notRunnable="1" total="0"') }
+            "<TestRun><ResultSummary outcome='Completed'>$counters</ResultSummary></TestRun>" |
+                Set-Content -LiteralPath (Join-Path $directory 'tests.trx')
+            return
+        }
         @"
 <TestRun><Results><UnitTestResult testId="one" testName="Example.Tests.Cases.Works" outcome="Passed" /></Results>
-<TestDefinitions><UnitTest id="one" storage="$assembly.dll"><TestMethod className="Example.Tests.Cases" name="Works" /></UnitTest></TestDefinitions>
+<TestDefinitions><UnitTest id="one" storage="$($assembly.ToLowerInvariant()).dll"><TestMethod className="Example.Tests.Cases" name="Works" /></UnitTest></TestDefinitions>
 <ResultSummary outcome="Completed"><Counters total="1" executed="1" passed="1" failed="0" error="0" aborted="0" timeout="0" /></ResultSummary></TestRun>
 "@ | Set-Content -LiteralPath (Join-Path $directory 'tests.trx')
     }
@@ -64,7 +82,7 @@ function Start-Process {
     $selection = (Get-Content -LiteralPath $state.worker.Target -Raw | ConvertFrom-Json).solution
     Check ([IO.Path]::IsPathRooted($selection.path) -and @($selection.projects).Count -eq 1) 'each child uses one selected project and the original absolute solution'
     # Exercise each platform-specific worker path independently of the fixture host.
-    if ($state.scenario -in 'linux', 'summary') {
+    if ($state.scenario -in 'linux', 'summary', 'command-error') {
         $state.worker.Windows = $state.scenario -eq 'summary'
         $state.worker | ConvertTo-Json | Set-Content -LiteralPath $file
     }
@@ -81,17 +99,15 @@ function Start-Process {
     $process = [pscustomobject]@{ HasExited = $false; ExitCode = $code; Id = (123456 + $state.processes.Count); Handle = 0 }
     $process | Add-Member ScriptMethod WaitForExit { param([int]$Timeout) $this.HasExited = $true; if ($Timeout) { return $true } }
     $process | Add-Member ScriptMethod Dispose {}
+    $process | Add-Member ScriptMethod Kill {
+        param([bool]$EntireProcessTree)
+        if (-not $EntireProcessTree) { throw 'Worker descendants were not stopped.' }
+        $this.HasExited = $true
+        $global:AbProductShardChecks.stopped++
+    }
     $state.processes.Add($process)
     $state.maxRunning = [math]::Max($state.maxRunning, @($state.processes | Where-Object { -not $_.HasExited }).Count)
     return $process
-}
-function Stop-Process {
-    param([int]$Id, [switch]$Force)
-    $state = $global:AbProductShardChecks
-    $process = @($state.processes | Where-Object Id -EQ $Id)
-    if ($process.Count -ne 1) { throw 'Cleanup targeted an unowned process.' }
-    $process[0].HasExited = $true
-    $state.stopped++
 }
 function Run-Case([string]$Name, [string]$Target = 'selected.slnf', [int]$Of = 4) {
     $state = $global:AbProductShardChecks
@@ -138,9 +154,13 @@ try {
     $env:AB_TEST_THREADS = $null
     $r = Run-Case 'linux'
     Check (-not $r.Message -and $state.commands.Count -eq 3) 'Linux keeps its one coverage attempt per selected project'
+    $r = Run-Case 'command-error'
+    Check ([bool]$r.Message -and -not $state.commands.Count) 'a failed native command builder never starts shard coverage or tests'
     $r = Run-Case 'summary'
     Check (-not $r.Message -and @($state.specs | Where-Object { -not $_.Windows }).Count -eq 0 -and
         @(Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY).Count -eq 3) 'the parent serially retains every Windows worker summary on either fixture host'
+    $r = Run-Case 'empty-intersection'
+    Check (-not $r.Message -and $state.specs.Count -eq 3) 'complete zero-result TRX validates an empty ring/shard intersection'
     $r = Run-Case 'empty'
     $manifest = Get-Content -LiteralPath (Join-Path $r.Results 'shard.json') -Raw | ConvertFrom-Json
     Check (-not $r.Message -and -not $state.specs.Count -and -not $state.merges.Count -and $manifest.runningProjects -eq 0) 'an explicitly empty shard records no work without an unfiltered test run'
@@ -150,12 +170,12 @@ try {
     }
     $r = Run-Case 'wrong-count' 'selected.slnf' 3
     Check ([bool]$r.Message -and -not $state.specs.Count) 'a mismatched matrix cannot silently lose the remainder'
-    foreach ($name in 'child-error', 'no-trx', 'wrong-assembly', 'no-coverage', 'merge-error', 'no-merged-coverage') {
+    foreach ($name in 'child-error', 'no-trx', 'bad-empty', 'bad-empty-count', 'wrong-assembly', 'no-coverage', 'merge-error', 'no-merged-coverage') {
         $r = Run-Case $name
         Check ([bool]$r.Message -and $state.specs.Count -eq 3) "$name stays failed while the other selected projects finish"
     }
     $r = Run-Case 'start-error'
-    Check ([bool]$r.Message -and $state.stopped -eq 1) 'a failed child start cleans up only the worker this shard already owns'
+    Check ([bool]$r.Message -and $state.stopped -eq 1) 'a failed child start kills the complete owned worker tree'
     $r = Run-Case 'selected'
     Check ($r.Message -like '*fresh results directory*' -and -not $state.specs.Count) 'previous results cannot satisfy a new shard run'
 }
@@ -167,3 +187,4 @@ finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
 if ($state.Failures) { throw "$($state.Failures) product shard checks failed." }
+& (Join-Path $PSScriptRoot 'test-product-shard-gate.ps1')

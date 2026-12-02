@@ -166,6 +166,15 @@ public sealed class CiCachePolicyTests
     public void The_build_server_shutdown_is_the_last_step()
         => Assert.NotEmpty(Check(Ci("product", PerJob + "\n" + Shutdown + "\n      - run: echo after\n", Guarded)));
 
+    [Fact]
+    public void Only_artifact_uploads_may_follow_build_server_shutdown()
+    {
+        var upload = "\n      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n";
+        Assert.Empty(Check(Ci("product", PerJob + "\n" + Shutdown + upload, Guarded)));
+        Assert.NotEmpty(Check(Ci("product", PerJob + upload, Guarded)));
+        Assert.NotEmpty(Check(Ci("product", PerJob + "\n" + Shutdown + "\n      - uses: actions/setup-dotnet@v5\n" + upload, Guarded)));
+    }
+
     // B221 P1-2: a runner that doesn't resolve to hosted labels may be ab-ci, so the per-job rules apply.
     [Fact]
     public void A_runner_read_from_an_unresolved_matrix_gets_the_ab_ci_rules()

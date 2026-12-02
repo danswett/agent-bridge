@@ -1,0 +1,83 @@
+using YamlDotNet.RepresentationModel;
+
+namespace AgentBridge.Quality.Tests;
+
+public sealed class ProductShardWorkflowTests
+{
+    [Theory]
+    [InlineData("pull_request", 4)]
+    [InlineData("push", 9)]
+    [InlineData("workflow_dispatch", 9)]
+    public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, int expected)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"];
+        var strategy = (YamlMappingNode)((YamlMappingNode)jobs["product"])["strategy"];
+        var expression = strategy["max-parallel"].ToString().Replace("${{", "", StringComparison.Ordinal).Replace("}}", "", StringComparison.Ordinal);
+        Assert.Equal(expected, Assert.IsType<int>(MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?> { ["github.event_name"] = eventName })));
+        Assert.Equal("false", strategy["fail-fast"].ToString());
+    }
+
+    [Theory]
+    [InlineData("ubuntu-latest", "1", "product (ubuntu-latest, 1/4)")]
+    [InlineData("ubuntu-latest", "4", "product (ubuntu-latest, 4/4)")]
+    [InlineData("windows-latest", "3", "product (windows-latest, 3/4)")]
+    [InlineData("windows-11-arm", "1", "product (windows-11-arm)")]
+    public void Product_names_preserve_the_skipped_family_prefix_and_exact_expanded_waiver(string os, string shard, string expected)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        var name = yaml.Documents[0].RootNode["jobs"]["product"]["name"].ToString();
+        Assert.StartsWith("product (${{ matrix.", name, StringComparison.Ordinal);
+        var expression = name["product (${{".Length..^3];
+        var value = MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?>
+        {
+            ["matrix.os"] = os, ["matrix.shard"] = shard,
+        });
+        Assert.Equal(expected, $"product ({value})");
+    }
+
+    [Theory]
+    [InlineData("shard: [1, 2, 3, 4]", "shard: [1, 2, 3]")]
+    [InlineData("- { os: windows-11-arm, shard: 4 }", "- { os: windows-11-arm, shard: 1 }")]
+    [InlineData("needs: [plan, product]", "needs: [product]")]
+    [InlineData("product-complete:\n    needs: [plan, product]\n    if: always()", "product-complete:\n    needs: [plan, product]\n    if: success()")]
+    [InlineData("run: ./quality/product-shard-gate.ps1 -Results \"$env:RUNNER_TEMP/product-results\"", "run: echo skipped")]
+    [InlineData("PRODUCT_OS: ${{ needs.plan.outputs.product-os }}", "PRODUCT_OS: '[\"ubuntu-latest\"]'")]
+    public void Runtime_partition_and_complete_gate_cannot_silently_drop_selected_work(string from, string to)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
+        var yaml = File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml")).Replace("\r\n", "\n", StringComparison.Ordinal);
+        Assert.Empty(CiPlan.Check(catalog, yaml));
+        Assert.Contains(from, yaml, StringComparison.Ordinal);
+        Assert.NotEmpty(CiPlan.Check(catalog, yaml.Replace(from, to, StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void Main_green_cannot_ignore_the_product_completeness_proof()
+    {
+        var catalog = Fixture.Catalog();
+        var graph = Fixture.Graph();
+        var input = new Completeness.Inputs([], new Dictionary<string, IReadOnlyList<string>> { ["ci.yml"] = ["product-complete"] }, [], MainGreenJobs: []);
+        Assert.Contains(Completeness.Check(catalog, graph, input), p => p.Kind == "main-green" && p.Message.Contains("product-complete", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Product_evidence_includes_build_server_cleanup_failures()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"];
+        var steps = ((YamlSequenceNode)((YamlMappingNode)jobs["product"])["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        var record = Assert.Single(steps, s => s.Children.TryGetValue("name", out var name) && name.ToString() == "Stop build servers and record this product leg");
+        Assert.Equal("always()", record["if"].ToString());
+        Assert.Equal("${{ job.status }}", ((YamlMappingNode)record["env"])["PRODUCT_STATUS"].ToString());
+        Assert.StartsWith("dotnet build-server shutdown", record["run"].ToString(), StringComparison.Ordinal);
+        Assert.EndsWith("exit $shutdown\n", record["run"].ToString().Replace("\r\n", "\n", StringComparison.Ordinal), StringComparison.Ordinal);
+    }
+}

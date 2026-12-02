@@ -132,9 +132,10 @@ public sealed partial class FleetListTests
     {
         if (!OperatingSystem.IsWindows()) { return; }
         roster.Machines = BigFleet();
+        var time = new StepTime();
         var open = true;
-        roster.Completion = build => open ? build() : throw new InvalidOperationException("refused: notSameAccount: changed");
-        var op = PagingOp(); var chan = Hello(AgentProtocol.ScopeRead);
+        roster.Completion = build => { Assert.True(time.Reads > 0); return open ? build() : throw new InvalidOperationException("refused: notSameAccount: changed"); };
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
         var next = (await List(op, chan, First)).GetProperty("page").GetProperty("next").GetString()!;
         open = false;
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(chan, Body(Next(next))));
@@ -157,6 +158,8 @@ public sealed partial class FleetListTests
     sealed class StepTime : TimeProvider
     {
         public TimeSpan Elapsed { get; set; }
+        public int Reads { get; private set; }
+        public override DateTimeOffset GetUtcNow() { Reads++; return Started; }
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => Elapsed.Ticks;
     }
