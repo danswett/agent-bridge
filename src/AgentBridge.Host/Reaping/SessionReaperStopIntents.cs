@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace AgentBridge.Host.Reaping;
 
 internal sealed record SessionReaperStopHistory(IReadOnlyList<AuditCommands.Row> Rows, bool Complete,
@@ -43,11 +45,21 @@ internal static class SessionReaperStopIntents
         var agents = audit.Verify(readOnly: true);
         var launches = audit.Verify(launch: true, readOnly: true);
         var verified = agents.Intact && !agents.LegacyPrefix && launches.Intact && !launches.LegacyPrefix
-            && audit.DeviceKey is { } key && AgentAuditLog.Rotation(audit.Profile, key) is null;
+            && audit.DeviceKey is { } key && AgentAuditLog.Rotation(audit.Profile, key) is null
+            && StartsAtGenesis(folder);
         long? retained = null;
         var adopted = true;
         var (rows, complete) = GateAuditProjection.Load(audit.Profile, alreadyLocked: true,
             boundary: (floor, unproven) => { retained = floor; adopted = unproven; });
         return new(rows, complete && verified, retained, adopted);
+    }
+
+    static bool StartsAtGenesis(string folder)
+    {
+        var first = Directory.EnumerateFiles(folder, "agents-*.jsonl").Order(StringComparer.Ordinal).FirstOrDefault();
+        if (first is null) { return false; }
+        using var header = JsonDocument.Parse(File.ReadLines(first).First());
+        // The gate sequence floor stays zero when retention removes only ungated records.
+        return header.RootElement.GetProperty("previousSha256").GetString() == new string('0', 64);
     }
 }

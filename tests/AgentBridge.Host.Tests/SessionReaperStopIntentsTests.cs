@@ -92,6 +92,69 @@ public sealed class SessionReaperStopIntentsTests
     }
 
     [Fact]
+    public void An_unaudited_stop_remains_unavailable_while_its_failure_marker_is_being_flushed()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-stop-flush-" + Guid.NewGuid().ToString("N"), "default");
+        using var key = P256KeyPair.Generate();
+        var clock = new FlushClock();
+        var audit = new AgentAuditLog(folder, clock, log.Add) { DeviceKey = key };
+        var push = new AgentAuditEntry("local", "fixture", "person:local", [], "push", Target, "sent");
+        try
+        {
+            Assert.True(audit.Append(push));
+            audit.RecordUnauditedHa("stop", Target);
+            IReadOnlyList<string>? observed = [];
+            var reads = 0;
+            clock.BeforeRead = () =>
+            {
+                if (++reads == 2) { observed = SessionReaperStopIntents.Read(audit, log.Add); }
+            };
+            Assert.True(audit.Append(push));
+            Assert.Equal(2, reads);
+            Assert.Equal(0, audit.PendingUnauditedHa);
+            Assert.Contains(GateAuditProjection.Load(folder).Rows, row => row.Action == "audit_write_failed");
+            Assert.Null(observed);
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(folder)!, true); }
+    }
+
+    sealed class FlushClock : TimeProvider
+    {
+        internal Action? BeforeRead;
+        public override DateTimeOffset GetUtcNow() { BeforeRead?.Invoke(); return Now; }
+    }
+
+    [Theory]
+    [InlineData("audit_write_failed")]
+    [InlineData("session.stop")]
+    public void Retiring_ungated_history_makes_native_observations_unavailable_even_with_a_zero_gate_floor(string action)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-stop-retention-" + Guid.NewGuid().ToString("N"), "default");
+        using var key = P256KeyPair.Generate();
+        var clock = new FakeTimeProvider(Now);
+        var audit = new AgentAuditLog(folder, clock, log.Add) { DeviceKey = key };
+        var push = new AgentAuditEntry("local", "fixture", "person:local", [], "push", Target, "sent");
+        try
+        {
+            Assert.True(audit.Append(push));
+            Assert.True(audit.Append(push with { Action = action, Outcome = "refused" }));
+            Assert.Null(SessionReaperStopIntents.Read(audit, log.Add));
+            var directory = Path.Combine(folder, AgentAuditLog.FolderName);
+            var retired = Assert.Single(Directory.GetFiles(directory, "agents-*.jsonl"));
+            var quota = new FileInfo(retired).Length;
+            clock.Advance(TimeSpan.FromDays(1));
+            audit = new AgentAuditLog(folder, clock, log.Add, maxBytes: quota) { DeviceKey = key };
+            Assert.True(audit.Append(push));
+            Assert.False(File.Exists(retired));
+            Assert.Equal(0, AgentAuditLog.RetainedThrough(directory));
+            Assert.False(AgentAuditLog.Adopted(directory));
+            Assert.True(audit.Verify(readOnly: true).Intact);
+            Assert.Null(SessionReaperStopIntents.Read(audit, log.Add));
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(folder)!, true); }
+    }
+
+    [Fact]
     public void Unrelated_actions_are_not_stop_intents()
     {
         var row = Stop() with { Action = "session.launch" };

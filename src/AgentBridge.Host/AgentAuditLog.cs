@@ -97,13 +97,17 @@ public sealed partial class AgentAuditLog
     }
 
     // text is only measured and hashed, never kept. Returns whether the line was written. A successful write also flushes any pending
-    // unaudited-HA count, once (the count is taken before it is written and put back if that write fails).
+    // unaudited-HA count, once. Keep it visible to evidence readers until the failure marker is durable.
     public bool Append(AgentAuditEntry entry, string? text = null)
     {
         var written = AppendCore(entry, text);
-        if (written && Interlocked.Exchange(ref unauditedHa, 0) is var count and > 0
-            && !AppendCore(new AgentAuditEntry("local", Guid.NewGuid().ToString(), "ha:connector", [], "audit_write_failed", count.ToString(CultureInfo.InvariantCulture), "recorded")))
-        { Interlocked.Add(ref unauditedHa, count); }
+        lock (gate)
+        {
+            var count = Volatile.Read(ref unauditedHa);
+            if (written && count > 0
+                && AppendCore(new AgentAuditEntry("local", Guid.NewGuid().ToString(), "ha:connector", [], "audit_write_failed", count.ToString(CultureInfo.InvariantCulture), "recorded")))
+            { Interlocked.Add(ref unauditedHa, -count); }
+        }
         return written;
     }
 
