@@ -4146,7 +4146,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_quiet_press_that_finds_a_turn_running_after_the_download_keeps_the_download_installs_nothing_and_waits_with_turn_running()
+    public async Task A_quiet_press_that_finds_a_turn_running_after_the_download_logs_and_reports_the_exact_refusal()
     {
         await StartAsync(null, Make.Session("s1"));
         // The turn starts while the release downloads: the host, comparing at the lease, sends it back.
@@ -4159,9 +4159,12 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.Equal(1, updater.Downloads);
         var state = auto.State;
-        Assert.Equal((UpdatePhase.Waiting, UpdateWaitingCode.TurnRunning, true, Press), (state.Phase, state.WaitingCode, state.RequestNow, state.Request));
+        Assert.Equal((UpdateOutcome.Refused, UpdateWaitingCode.TurnRunning, Press), (state.Last!.Outcome, state.Last.Code, state.Last.Request));
+        var refusal = Assert.IsType<string>(state.Last.Reason);
+        Assert.Equal("the host did not leave for the update: turn-running; choose Update now again to confirm the current sessions", refusal);
+        Assert.Contains(log, l => l.Contains(refusal, StringComparison.Ordinal) && l.Contains("reason=turn-running", StringComparison.Ordinal));
         Assert.Equal("0.2.0", auto.Ready);
-        Assert.Null(state.Last);
+        Assert.Null(state.Request);
         // Still busy: nothing more is asked of the host however long it stays so.
         await Wait.UntilAsync(() => connection.Sessions.Get("s1")?.Status == SessionStatus.Working, "the turn seen");
         await TwoIdleTicksAsync();
@@ -4170,30 +4173,30 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_waiting_Update_now_installs_at_the_next_quiet_moment()
+    public async Task A_refused_Update_now_does_not_install_later_without_a_fresh_press()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         Departs(WaitingWith(UpdateWaitingCode.TurnRunning), Committed);
         await NowAsync();
-        Assert.Equal(UpdateWaitingCode.TurnRunning, auto.State.WaitingCode);
+        Assert.Equal(UpdateWaitingCode.TurnRunning, auto.State.Last!.Code);
 
         await GoIdleAsync("s1");
-        // Install between turns' settled gap, never IdleFor.
         time.Advance(AutoUpdater.SettleFor);
+        await auto.TickAsync();
 
-        await Wait.UntilAsync(() => updater.Applied, "the install at the quiet moment", TimeSpan.FromSeconds(5));
-        Assert.Equal([Press, Press], Departed());
-        Assert.Equal(Press, prefs.UpdateRequest);
+        Assert.False(updater.Applied);
+        Assert.Equal([Press], Departed());
+        Assert.Null(prefs.UpdateRequest);
     }
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_Update_now_pressed_again_while_one_waits_replaces_it_without_downloading_again()
+    public async Task An_Update_now_pressed_again_after_a_refusal_installs_without_downloading_again()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         Departs(WaitingWith(UpdateWaitingCode.TurnRunning), Committed);
         await NowAsync();
-        Assert.Equal(UpdatePhase.Waiting, auto.State.Phase);
+        Assert.Equal(UpdateOutcome.Refused, auto.State.Last!.Outcome);
 
         // The person saw the confirmation again, and pressed: it goes at once, still busy.
         await NowAsync(Again, OneTurn);
@@ -4206,7 +4209,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_waiting_Update_now_15_minutes_past_its_signature_is_dropped_expired_and_keeps_the_download_offered()
+    public async Task A_refused_Update_now_stays_refused_after_its_signature_expires()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         Departs(WaitingWith(UpdateWaitingCode.TurnRunning));
@@ -4216,8 +4219,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
 
         var state = auto.State;
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press), (state.Last!.Outcome, state.Last.Code, state.Last.Request));
-        Assert.Equal(AutoUpdater.Expired, state.Last.Reason);
+        Assert.Equal((UpdateOutcome.Refused, UpdateWaitingCode.TurnRunning, Press), (state.Last!.Outcome, state.Last.Code, state.Last.Request));
         Assert.Equal(("0.2.0", (string?)null, false, (string?)null), (auto.Ready, state.Request, state.RequestNow, state.WaitingCode));
         Assert.Equal(1, updater.Downloads);
         // Gone quiet afterwards, nothing goes: a fresh press is needed.
@@ -4228,146 +4230,67 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal([Press], Departed());
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     [Trait("Category", "Network")]
-    public async Task An_Update_now_waits_in_usage_check_while_a_Codex_usage_check_runs_spending_no_restart_slot()
+    public async Task Update_now_abandons_busy_or_unanswering_usage_probes_after_a_signed_departure(bool answers)
     {
-        await StartAsync();
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.ProbeHold, _ =>
+        {
+            held.Advance(manager.ProbeWait + TimeSpan.FromSeconds(1));
+            return answers ? new ProbeHoldResult(true, "a probe never finishes") : throw new IOException("the probe cannot answer");
+        });
         Departs(Committed);
 
-        await NowAsync();
-        time.Advance(TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
+        await NowAsync(accept: OneTurn);
 
-        var state = auto.State;
-        Assert.Equal((UpdatePhase.Waiting, UpdateWaitingCode.UsageCheck, true, Press), (state.Phase, state.WaitingCode, state.RequestNow, state.Request));
-        // Restart slots are spent only at the host's commit, which nothing asked for.
-        Assert.Empty(Departed());
+        Assert.True(updater.Applied);
+        Assert.Equal([Press], Departed());
+        Assert.Empty(host.Sent(HostOps.ProbeHold));
+        Assert.Single(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Abandoning_usage_probes_still_requires_the_hosts_departure_confirmation()
+    {
+        await StartAsync();
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "a probe never finishes"));
+        Departs(WaitingWith(UpdateWaitingCode.TurnRunning));
+
+        await NowAsync();
+
+        Assert.Equal([Press], Departed());
+        Assert.Equal(UpdateWaitingCode.TurnRunning, auto.State.Last!.Code);
+        Assert.Empty(host.Sent(HostOps.ProbeHold));
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.False(updater.Applied);
-    }
-
-    [Fact]
-    [Trait("Category", "Network")]
-    public async Task When_the_usage_check_ends_busy_is_compared_with_the_confirmation_again_before_the_lease()
-    {
-        await StartAsync();
-        var finishing = true;
-        var departedWhileHeld = false;
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(finishing, finishing ? "Codex's app-server is still finishing" : null));
-        // The host compares what is busy then with the confirmation (none: the machine was quiet)
-        // before it takes the lease: a turn started during the hold sends it back to wait.
-        host.On(HostOps.UpdateDepart, _ =>
-        {
-            departedWhileHeld |= finishing;
-            return WaitingWith(UpdateWaitingCode.TurnRunning);
-        });
-
-        await NowAsync();
-        Assert.Equal(UpdateWaitingCode.UsageCheck, auto.State.WaitingCode);
-        finishing = false;
-        time.Advance(TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
-
-        Assert.False(departedWhileHeld);
-        Assert.Equal([Press], Departed());
-        Assert.Equal((UpdatePhase.Waiting, UpdateWaitingCode.TurnRunning), (auto.State.Phase, auto.State.WaitingCode));
-        Assert.False(updater.Applied);
-    }
-
-    [Fact]
-    [Trait("Category", "Network")]
-    public async Task An_Update_now_still_held_by_a_usage_check_after_11_minutes_ends_refused_usage_check()
-    {
-        await StartAsync();
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
-        Departs(Committed);
-
-        await NowAsync();
-        time.Advance(auto.UsageCheckAtMost - TimeSpan.FromSeconds(1));
-        await auto.TickAsync();
-        Assert.Equal(UpdateWaitingCode.UsageCheck, auto.State.WaitingCode);
-        time.Advance(TimeSpan.FromSeconds(1));
-        await auto.TickAsync();
-
-        var state = auto.State;
-        Assert.Equal((UpdateOutcome.Refused, UpdateCode.UsageCheck, Press), (state.Last!.Outcome, state.Last.Code, state.Last.Request));
-        Assert.Equal(("0.2.0", (string?)null), (auto.Ready, state.Request));
-        Assert.Empty(Departed());
-        Assert.False(updater.Applied);
-    }
-
-    [Fact]
-    [Trait("Category", "Network")]
-    public async Task An_Update_now_whose_15_minutes_run_out_during_the_usage_check_wait_ends_expired_not_usage_check()
-    {
-        await StartAsync();
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
-        Departs(Committed);
-
-        // Signed 5 minutes before the app had it downloaded: 10 minutes left, under the hold's 11.
-        await NowAsync(life: UpdateProtocol.NowLife - TimeSpan.FromMinutes(5));
-        time.Advance(UpdateProtocol.NowLife - TimeSpan.FromMinutes(5));
-        await auto.TickAsync();
-
-        var last = auto.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press), (last.Outcome, last.Code, last.Request));
-        Assert.Empty(Departed());
-        Assert.Equal("0.2.0", auto.Ready);
-    }
-
-    [Fact]
-    [Trait("Category", "Network")]
-    public async Task A_new_press_during_the_usage_check_hold_replaces_the_first_without_restarting_the_11_minutes()
-    {
-        await StartAsync();
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
-        Departs(Committed);
-
-        await NowAsync();
-        time.Advance(TimeSpan.FromMinutes(6));
-        await auto.TickAsync();
-        await NowAsync(Again);
-        Assert.Equal((Again, UpdateWaitingCode.UsageCheck), (auto.State.Request, auto.State.WaitingCode));
-        // 11 minutes from the first press's hold, though the second has 10 of its own left.
-        time.Advance(auto.UsageCheckAtMost - TimeSpan.FromMinutes(6));
-        await auto.TickAsync();
-
-        var last = auto.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, UpdateCode.UsageCheck, Again), (last.Outcome, last.Code, last.Request));
-        Assert.Equal(1, updater.Downloads);
-        Assert.Empty(Departed());
     }
 
     const string Third = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Presses_that_replace_one_another_during_the_usage_check_hold_before_it_is_looked_at_again_keep_its_11_minutes()
+    public async Task New_signed_presses_during_a_check_keep_only_the_latest_without_a_usage_probe_hold()
     {
         await StartAsync();
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "a probe never finishes"));
         Departs(Committed);
-        await NowAsync();
-        time.Advance(TimeSpan.FromMinutes(6));
-        await auto.TickAsync();
-
-        // The second press's tick is held in its check; a third replaces it before the probe is
-        // asked about again.
         updater.CheckGate = new TaskCompletionSource();
-        var second = NowAsync(Again);
-        await Wait.UntilAsync(() => updater.Checks == 2, "the second press's check");
+        var first = NowAsync();
+        await Wait.UntilAsync(() => updater.Checks == 1, "the first press's check");
+        await NowAsync(Again);
         await NowAsync(Third);
         updater.CheckGate.SetResult();
-        await second;
-        Assert.Equal((Third, UpdateWaitingCode.UsageCheck), (auto.State.Request, auto.State.WaitingCode));
-        time.Advance(auto.UsageCheckAtMost - TimeSpan.FromMinutes(6));
-        await auto.TickAsync();
+        await first;
 
-        var last = auto.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, UpdateCode.UsageCheck, Third), (last.Outcome, last.Code, last.Request));
-        Assert.Empty(Departed());
+        Assert.True(updater.Applied);
+        Assert.Equal(Third, prefs.UpdateRequest);
+        Assert.Equal([Third], Departed());
+        Assert.Equal(1, updater.Downloads);
+        Assert.Empty(host.Sent(HostOps.ProbeHold));
     }
 
     [Fact]
@@ -4395,40 +4318,37 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_Update_now_sent_back_to_wait_while_this_machine_already_looks_quiet_goes_again_once_that_has_settled_not_at_the_next_minute()
+    public async Task An_Update_now_the_host_cannot_confirm_ends_refused_instead_of_waiting_for_a_quiet_tick()
     {
         await StartAsync();
         Departs(WaitingWith(UpdateWaitingCode.Unknown), Committed);
 
         await NowAsync();
-        Assert.Equal(UpdateWaitingCode.Unknown, auto.State.WaitingCode);
+        Assert.Equal(UpdateWaitingCode.Unknown, auto.State.Last!.Code);
         time.Advance(AutoUpdater.SettleFor);
+        await auto.TickAsync();
 
-        await Wait.UntilAsync(() => updater.Applied, "the install once the quiet moment settled", TimeSpan.FromSeconds(5));
-        Assert.Equal([Press, Press], Departed());
+        Assert.False(updater.Applied);
+        Assert.Equal([Press], Departed());
     }
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_waiting_Update_now_held_by_a_usage_check_at_its_quiet_moment_says_it_waits_for_the_turn_again_once_a_turn_starts()
+    public async Task A_fresh_Update_now_after_a_refusal_abandons_usage_probes()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        var finishing = false;
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(finishing, finishing ? "Codex's app-server is still finishing" : null));
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "a probe never finishes"));
         Departs(WaitingWith(UpdateWaitingCode.TurnRunning), Committed);
         await NowAsync();
-        Assert.Equal(UpdateWaitingCode.TurnRunning, auto.State.WaitingCode);
+        Assert.Equal(UpdateWaitingCode.TurnRunning, auto.State.Last!.Code);
 
-        finishing = true;
         await GoIdleAsync("s1");
         time.Advance(AutoUpdater.SettleFor);
-        await Wait.UntilAsync(() => auto.State.WaitingCode == UpdateWaitingCode.UsageCheck, "the hold at the quiet moment", TimeSpan.FromSeconds(5));
-        await host.SendAsync(Events.SessionUpsert, Make.Session("s1", SessionStatus.Working));
-        await Wait.UntilAsync(() => connection.Sessions.Get("s1")?.Status == SessionStatus.Working, "the turn seen");
-        await auto.TickAsync();
+        await NowAsync(Again);
 
-        Assert.Equal((UpdatePhase.Waiting, UpdateWaitingCode.TurnRunning), (auto.State.Phase, auto.State.WaitingCode));
-        Assert.Equal([Press], Departed());
+        Assert.True(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.ProbeHold));
+        Assert.Equal([Press, Again], Departed());
     }
 
     [Fact]
@@ -4560,39 +4480,6 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press), (last.Outcome, last.Code, last.Request));
         Assert.Equal("0.2.0", auto.Ready);
         Assert.False(updater.Applied);
-    }
-
-    [Fact]
-    [Trait("Category", "Network")]
-    public async Task A_waiting_Update_now_that_finds_a_turn_started_while_it_was_looked_at_again_says_it_waits_for_the_turn_not_the_usage_check()
-    {
-        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        var finishing = false;
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(finishing, finishing ? "Codex's app-server is still finishing" : null));
-        Departs(WaitingWith(UpdateWaitingCode.TurnRunning), Committed);
-        await NowAsync();
-        finishing = true;
-        await GoIdleAsync("s1");
-        time.Advance(AutoUpdater.SettleFor);
-        await Wait.UntilAsync(() => auto.State.WaitingCode == UpdateWaitingCode.UsageCheck, "the hold at the quiet moment", TimeSpan.FromSeconds(5));
-
-        // The next look finds it quiet, then a turn starts while the machine is asked about.
-        var turned = false;
-        othersProbe = () =>
-        {
-            if (!turned)
-            {
-                turned = true;
-                host.SendAsync(Events.SessionUpsert, Make.Session("s1", SessionStatus.Working)).GetAwaiter().GetResult();
-                SpinWait.SpinUntil(() => connection.Sessions.Get("s1")?.Status == SessionStatus.Working, TimeSpan.FromSeconds(5));
-            }
-            return null;
-        };
-        await auto.TickAsync();
-
-        Assert.True(turned);
-        Assert.Equal((UpdatePhase.Waiting, UpdateWaitingCode.TurnRunning), (auto.State.Phase, auto.State.WaitingCode));
-        Assert.Equal([Press], Departed());
     }
 
     [Fact]

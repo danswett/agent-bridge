@@ -707,17 +707,16 @@ controls consume that same contract; this extraction does not disable or remove 
     person's phone, or this app on another machine, asks for the release ready here to go now,
     accepting about a minute of downtime. The app then skips its two-minute wait, the backstop
     and its own "Restart to update now?" dialog (the phone's confirmation stands in), but nothing
-    else: another profile running, a build folder, the probes' hold and the checked package copy
+    else: another profile running, a build folder and the checked package copy
     all apply, and it leaves only through the host's #805 quiet lease, so it never stops the host
     while an answer or reply is being typed. If the machine is busier than the person confirmed
-    when it is ready (a turn started during the download), it keeps the download and installs at
-    the next quiet moment, using the settled gap, or when the person confirms again (Product, on
-    #1161), within the press's 15 minutes from its signature; after that the press is dropped and
+    when it is ready (a turn started during the download), it keeps the download and ends the
+    press refused with the host's exact reason and code; a fresh confirmation may try again.
+    The press lives 15 minutes from its signature; after that it is dropped and
     the release stays ready. A press signed on that device within two minutes, `permissions.remoteManage` on, and
     one restart in six hours of its own, then the two in six hours it shares with a remote restart
-    (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a turn running, a
-    question waiting, the sessions unknown, or a Codex usage check, held at most 11 minutes), and
-    how it ended as one too (`last.code`), which they word themselves; the app's log names the
+    (owner, #1161). Usage probes never delay an install. Devices see
+    how it ended and its reason code (`last.code`), which they word themselves; the app's log names the
     device that pressed it and what it went over.
     On this app's Machines page, another machine reporting `installing` with `requestNow`
     reads "Restarting to update…" while connected and for 90 seconds after it leaves, then
@@ -886,29 +885,19 @@ controls consume that same contract; this extraction does not disable or remove 
     Waiting carries no Installing credit; timeout
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
     This path never stops a service or self-elevates; it does not replace the later slot design.
-  * **Usage probes hold ordinary Stop and Restart** (#238): before Settings' Stop or Restart,
-    the app asks the host to hold its
+  * **Usage probes do not veto updates** (#2869, owner Dec 1): installs abandon in-flight probes.
+    Ordinary Settings Stop and Restart still ask the host to hold its
     usage probes (`host.probes.hold`) and waits until no Codex app-server it started to read
     Codex's allowance is still answering or in its grace: the app-server's input goes with the
     host, and cutting it mid-refresh can sign Codex out. A host that cannot say, or is still busy
-    after 11 minutes, is neither stopped nor ended; the stop fails and says why.
-    Local Restart to update, automatic and due legacy device Installs skip these app-side waits
-    and other profiles' holds; new hosts also skip their shutdown probe drain for these installs.
+    after 11 minutes, is neither stopped nor ended by an ordinary Stop; that stop fails and says why.
+    Updates still verify each package host through its own pipe and PID/start time, rescan
+    installation files, and respect host delivery/typing refusals. An unreachable or replaced
+    package host refuses the update; skipping a usage hold skips none of these checks.
+    New hosts skip their shutdown probe drain for every install, including signed Update now.
     Older hosts can still drain for 60 + 30 seconds and exceed the 10-second host-exit timeout,
-    failing before apply and retrying. The delivery/typing stop lease and package/file checks remain.
-    Signed Update now retains its probe check and departure path. For that install only,
-    every other profile's host running from the package is held and
-    waited for the same way, since Velopack ends them too, each held again every round and once
-    more just before the hand-over, with the package looked at again once they are done (a host
-    started meanwhile is held too); one that cannot confirm, or a host of the package no pipe
-    reaches, stops the update before anything is stopped. A host of the package that starts during
-    the last file scan, after those holds, or one not confirmed as held by its start time, refuses
-    the update and this host is started again. Each held host's start time is read when it is
-    first held, through its own pipe, and checked once the holds are done: a host that took the pid
-    of one that ended while another was waited for is held in turn (another profile's) or refuses
-    the update (this profile's, already stopped) rather than being taken for the held one.
-    Quitting gives up those waits, never a
-    probe, so a host already stopped for the update is started again within Quit's 25 s.
+    failing before apply and retrying.
+    A host already stopped for an update is still started again if the install fails or the app quits.
   * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
     package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for

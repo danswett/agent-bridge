@@ -1,5 +1,10 @@
 # Protocol v1: updates (`update.*`)
 
+**Current Update now policy (owner, Dec 1, 2026; #2869):** installs abandon usage probes.
+A host that cannot commit ends the press refused with its exact reason/code; only a fresh
+confirmation retries. This supersedes older usage-check/quiet-requeue descriptions and worked
+examples below for updated apps. Older apps may still emit those waiting states; readers retain compatibility.
+
 Another of the person's devices sees a machine's updates and asks for one: the PWA and the
 Windows app list, under each machine that offers them, the release it runs, a newer one once a
 check has found it, what its app is doing about it, and how the last update ended, with
@@ -114,7 +119,7 @@ review, Low). A client sends it only to a machine whose state says `canUpdateNow
 | `checkSource` | string? | `cdn` or `github` for that successful check, including a shared cached list; unknown/older hosts omit it. A failed check does not replace it |
 | `gitHubRemaining` | int? | Last directly observed GitHub API remaining quota, including 0 on a refusal; absent when unknown, never inferred from a relay |
 | `gitHubQuotaAt` | time? | When that quota header was observed directly. Relay/shared-cache reads and replies without a usable quota header never renew it. Quota is historical, not a promise of current network allowance; old readers ignore these optional fields |
-| `phase` | `idle` `checking` `downloading` `waiting` `installing` | `waiting`: a release is downloaded and will install, because a device asked, once the host is idle; for an Update now (`requestNow`), at the next quiet moment within its 15 minutes, after any usage-check hold (`waitingCode` `usage-check`, which ends `refused` with code `usage-check` after 11 minutes), else `last` says `refused` with code `expired` ([The confirmation](#the-confirmation)). One downloaded and waiting for the person at the machine is `idle`, with `available` set |
+| `phase` | `idle` `checking` `downloading` `waiting` `installing` | `waiting`: a release is downloaded and will install because a legacy Install asked, once the host is idle, or files are still held. Updated apps never queue Update now for usage probes or a quiet moment: it installs or ends refused. One downloaded and waiting for the person at the machine is `idle`, with `available` set |
 | `progress` | int? | 0–100 while downloading |
 | `waiting` | string? | While waiting: for what (a session busy, another profile running). Also, in any phase, once a release has waited more than six hours (held by the machine, or downloaded and not restarted into): "Needs you: the update to X has waited since T because Y" (#800, a reminder; nothing installs because of it) |
 | `request` | string? | The press being carried out now, if one is |
@@ -125,7 +130,7 @@ review, Low). A client sends it only to a machine whose state says `canUpdateNow
 | `updateNowAt` | time? | **#1159, the host's.** With `updateNowWhy` `restart-cap`: when the first slot frees, of its own allowance or the shared cap |
 | `busy` | `UpdateBusy`? | **#1159, the host's.** Only with `canUpdateNow`: what Update now would go over, from the host's own session snapshot ([What the phone sees](#what-the-phone-sees-before-the-press)); sent again when a session changes, at most every 2 s |
 | `requestNow` | bool | **#1159, the app's.** The press in `request` is an Update now |
-| `waitingCode` | string? | **#1159, the app's.** With phase `waiting`: why, as a code a client words itself (`turn-running`, `question-waiting`, `unknown`, `usage-check`), never showing `waiting`'s text ([The confirmation](#the-confirmation)) |
+| `waitingCode` | string? | Legacy apps' waiting reason (`turn-running`, `question-waiting`, `unknown`, `usage-check`); retained for compatibility. Updated apps report a refused departure through `last.code` instead |
 | `bytes`, `total` | long? | Optional real download byte counts, each non-negative; absent means unknown. Never infer bytes from elapsed time |
 | `downloaded` | bool? | `true` only after the package checksum passed; absence is unknown, not false |
 | `installing` | time? | When installation started, reported by the updater |
@@ -196,7 +201,7 @@ or prove self-repair.
 | `outcome` | `accepted` `refused` `confirm` | `confirm` (#1159): an Update now that would go over more than the person accepted; nothing was asked, and `state.busy` says what is busy now. An unknown outcome reads as `refused`. `accepted`: the machine's app has been asked, and how it goes is in the state (`request`, then `last` with this request), or a Check past its guard was answered from the app's last reported state without asking it again. A Check that finds a newer release ends instead with `request` gone and `available` and `checkedAt` set (`last` stays how the last update, or a check finding nothing, ended). `refused`: nothing was asked |
 | `reason` | string? | Why it was refused |
 | `state` | `UpdateState`? | The state as the press found it |
-| `code` | string? | Why a press was refused or needs confirming: `rate-limited` also accompanies an ordinary Install past its guard; other codes are for a press with `now`: `manage.*`'s reason codes (`ManageReason`) and Update now's own (`release-changed`, `other-profile`, `old-app`, `restart-cap`, `sign-in`, `usage-check`, `policy-unreadable`). `policy-unreadable` refuses stale or unreadable halt protection for a batch, or a single press without `unchecked`; the PWA and the Windows app then bring the confirmation back once with "Bad-release protection could not be checked on this machine." and sign `unchecked` only on Update now there (#3307). `halted` refuses a known-halted release, `unchecked` or not. Clients word it themselves ([What the person sees](#what-the-person-sees)); `reason` stays for the log and older clients. An unknown code reads as a refusal |
+| `code` | string? | Why a press was refused or needs confirming: `rate-limited` also accompanies an ordinary Install past its guard; other codes are for a press with `now`: `manage.*`'s reason codes (`ManageReason`) and Update now's own (`release-changed`, `other-profile`, `old-app`, `restart-cap`, `sign-in`, `policy-unreadable`; legacy apps also use `usage-check`). Updated apps may report `turn-running`, `question-waiting` or `unknown` in `last.code`. `policy-unreadable` refuses stale or unreadable halt protection for a batch, or a single press without `unchecked`; the PWA and the Windows app then bring the confirmation back once with "Bad-release protection could not be checked on this machine." and sign `unchecked` only on Update now there (#3307). `halted` refuses a known-halted release, `unchecked` or not. Clients word it themselves ([What the person sees](#what-the-person-sees)); `reason` stays for the log and older clients. An unknown code reads as a refusal |
 | `retryAt` | time? | Optional UTC retry instant with `code: rate-limited`; render in the viewer's time. Older hosts omit it, so clients retain their generic retry wording. It grants no retry or cap exemption |
 
 The host refuses a device that is not connected to the relay now, one that is not a person's,
@@ -365,9 +370,9 @@ Update now interrupts what Install would wait for.
 | A signature that doesn't verify, is older than 2 minutes or from the future, or names another machine or action | `bad-signature`, `expired`, `future` | #801's bound on a disruptive press: whoever pressed did so in the last two minutes, on that device |
 | Another profile's app or host running from the same installation | `other-profile` (the app's, in `last`) | Velopack stops every process in the package, busy or not, and restarts only the profile that installed. The app refuses at once, before anything is downloaded, and again just before the host stops |
 | The app not running, a build folder rather than an installed copy, or an app too old for Update now | `unavailable`, `old-app` | Nothing would carry it out. An old app is told apart, since Install still works there |
-| A Codex usage check still running after the 11 minutes signed Update now still waits for it (#238) | `usage-check` (the app's, in `last`) | This signed path retains its probe check (settled Q5). Local Restart to update, automatic and due legacy device installs skip the app-side wait; older hosts' shutdown-drain limitation is documented in [app-windows.md](../app-windows.md) |
+| The host cannot commit a quiet press because sessions changed | `turn-running`, `question-waiting`, `unknown` (the app's, in `last`) | The exact departure refusal is logged and reported; a fresh confirmation retries. Usage probes no longer refuse an install |
 | An agent sign-in (#800) running now, not merely the entrypoint switched on (#1454) | `sign-in` | A restart cancels a running sign-in, as for `manage.restart` (Connection, Q-C8) |
-| More than 3 presses of Update now from one device in 10 minutes; 8 presses waiting already; another Update now downloading or leaving on the machine | `rate-limited`, `busy` | As today. Update now is its own kind for the per-device limit, so Install stays usable. An Update now **waiting for a quiet moment**, or in its usage-check hold, is not "under way": a new press replaces it, keeping its download (decision 3) |
+| More than 3 presses of Update now from one device in 10 minutes; 8 presses waiting already; another Update now downloading or leaving on the machine | `rate-limited`, `busy` | Update now is its own kind for the per-device limit, so Install stays usable. Legacy quiet/usage-check waiting states are not "under way"; updated apps end a departure that cannot commit refused, keeping the download for a fresh press |
 | Update now's **own allowance** (1 committed restart per machine in 6 hours) **and** the **shared cap** (2 committed restarts in 6 hours, counted together with `manage.restart`; 6 an hour once #55's roster is enforced) both used | `restart-cap` at departure | At the press, an otherwise eligible signed Update becomes one ordinary Install (Update when idle), with `now` absent from the app's ask and no slot spent. The signed release, device, lifetime, busy/queue guards and replay checks still apply; a carried waiting press is replaced by the app's ordinary Install path, keeping its download. A slot lost later, at departure, still refuses `restart-cap`. The counters and settled Q7's own-first rule are unchanged |
 | The same press sent again | (none) | The same-press rule: one request is one press. The host's durable record of verified `request`s, kept 15 minutes from `issuedAt` plus `Skew` across its own restart ([The press](#the-press)), decides it; the app's record of its last 32 is a second line |
 | The release offered is no longer `args.release` | `release-changed` | The person confirmed one version |
@@ -446,22 +451,18 @@ waiting. A quiet machine updates on one press.
   2026-11-30, superseding Product's settled decision 3 for confirmed presses). The snapshot
   may change during download: new turns, questions, approvals and unknown discovery are
   all covered. Only a quiet-machine press **without** `accept` can then find unconfirmed
-  busyness. In that case the app **keeps the download and
-  does not install**: the phase is `waiting` with `waitingCode` `turn-running`,
-  `question-waiting` or `unknown`, and the release installs at the **next quiet moment** (no
-  turn running, no question waiting, its sessions known, settled for five seconds: Install
-  between turns' gap, never the two-minute wait or a backstop), through the same lease. Or the
-  person presses Update now again, sees the confirmation again with what is busy now, and that
-  press replaces the waiting one, with no second download. Nothing is downloaded twice.
+  busyness. The app **keeps the download and ends refused**, with `last.code` `turn-running`,
+  `question-waiting` or `unknown` and the exact reason in `last.reason` and the log. It never
+  silently retries at a quiet moment: the person confirms a fresh Update now, without a second download.
 * **A press lives 15 minutes from its `issuedAt`** (security review, Medium 1), whatever it is
-  doing then: downloading, held for a usage check, waiting for a quiet moment, or trying the lease. A press that hasn't
+  doing then: downloading, waiting for files, or trying the lease. A press that hasn't
   committed by then is dropped: `last` says `refused` with code `expired`, nothing restarts, it
   spends no restart slot (its own or a shared one) and cancels no pending agent sign-in, and a fresh press with
   a fresh confirmation is needed. The download is never discarded for it: the release stays
   ready, offered as before (Install, Update now, or Restart to update at the machine). So a
   forgotten press can't restart the bridge hours later, unwatched.
 
-`UpdateState` gains, for this, **`waitingCode`** (#1159, built in slice 2): with phase `waiting`, why,
+Legacy apps' `UpdateState` uses **`waitingCode`** (#1159, slice 2): with phase `waiting`, why,
 as a code a client words itself: `turn-running`, `question-waiting`, `unknown` or `usage-check`. The host's
 `waiting` text stays for the log and older clients, and is never shown by a client that knows
 the code.
@@ -564,20 +565,10 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    (`HostStatus.UpdateAsks`), marked `now` with its `release` and `accept`.
 2. The app takes it, refuses at once what it refuses today (another profile, a build folder),
    then downloads and checks the package **outside the lease** (`DownloadMark`, and #984's
-   per-profile copy). Once the download is checked this signed path still holds the usage probes
-   (#238), unlike local Restart to update, automatic and due legacy device installs.
-   The press is in phase `waiting` with `waitingCode` `usage-check`, a hold of
-   its own before any quiet check, not "the next quiet moment". It waits up to 11 minutes for a
-   Codex usage check to end (settled Q5); waiting spends no restart slot (slots are spent only at
-   the commit, step 3) and touches no lease. When the check ends, what is busy is compared again
-   with the press, as below; Update anyway covers every session state. If the 11 minutes run out
-   first, the press ends `refused` with code `usage-check`; if its own 15-minute life runs out
-   first (the 11 minutes plus a slow download can pass it), it ends `expired`, as below. A new
-   press during the hold replaces this one like one waiting for a quiet moment (it keeps the
-   download and the hold, whose 11 minutes don't start again, and has its own 15-minute life). It does not wait
-   for a quiet machine after Update anyway. Only a quiet-machine press without `accept`
-   can wait for newly busy sessions ([After the press](#the-confirmation)). Throughout,
-   the press lives at most **15 minutes from `issuedAt`**; at that moment, wherever it is, it is
+   per-profile copy). Checked, it abandons usage probes and goes straight to the signed
+   departure below. Update anyway covers every session state. A quiet press without `accept`
+   that finds new busyness ends refused, keeping the download for a fresh confirmation.
+   The press lives at most **15 minutes from `issuedAt`**; at that moment, wherever it is, it is
    dropped with `last` code `expired`, before any lease, cap slot or sign-in is touched.
 3. The app asks the host to leave: one app-only pipe op (`host.update.depart`,
    `{ "request" }`), the step #870 owns, which #819's installs move to later ([settled decision 1](#settled-decisions)). The
@@ -617,12 +608,12 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    the step (`HostControl`, `UpdateService.DepartForAppAsync`): `{ "request" }` in, `{ "outcome":
    committed | waiting | refused, "code"?, "transition"? }` out (an unknown outcome reads as
    refused), the app alone (`LocalApi`), a request that isn't a UUID an error. The app
-   (`AutoUpdater`) asks it once its download is checked and the probe hold is over, and only after
+   (`AutoUpdater`) asks it once its download is checked, without a probe hold, and only after
    checking that the release ready is still `args.release` (else `release-changed`) and that
    nothing holds the installation's files (#1092's preflight, else `unavailable`), so a departure
    is never spent on an update that can't finish. Committed, it logs the line naming the device
    and the counts, stops the host (`host.stop`) and installs, as every install does. Waiting, it
-   keeps the download and goes again at the next quiet moment. Refused, it ends `refused` with
+   keeps the download and ends refused with the exact code, requiring a fresh press. Refused, it ends `refused` with
    the host's code (`expired` if the press's life ended while the host was asked), the release
    still offered. A host that can't be asked, or doesn't answer within 3 minutes, ends it
    `refused` `unavailable` with nothing installed; one that committed unseen meanwhile is
