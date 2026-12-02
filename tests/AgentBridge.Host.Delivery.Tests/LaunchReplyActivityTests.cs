@@ -4,10 +4,22 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Copilot;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
+using System.Threading.Channels;
 using Xunit;
 
 public sealed partial class LaunchReplyActivityTests
 {
+    [Fact]
+    public async Task A_launch_with_an_unreadable_first_screen_is_observed_without_an_extra_screen_read()
+    {
+        await using var r = new Rig { Rows = null };
+        await r.BeginAsync(followed: false);
+
+        Assert.NotNull(r.Launcher.HeldForReply(Rig.Id));
+        Assert.Empty(r.Typed);
+    }
+
     [Theory]
     [InlineData(false, "tool")]
     [InlineData(true, "tool")]
@@ -255,11 +267,10 @@ public sealed partial class LaunchReplyActivityTests
         public readonly System.Collections.Concurrent.ConcurrentQueue<string> Logged = new();
         readonly Fixture f = new();
         readonly SessionSource source;
-        readonly TaskCompletionSource firstRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        readonly TaskCompletionSource followDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly FollowClock clock;
+        Task following = Task.CompletedTask;
         readonly CancellationTokenSource stopping = new();
         readonly string workspace;
-        int reads;
         public readonly LaunchService Launcher;
         public readonly ReplyService Replier;
         public readonly List<KeyPlan> Typed = [];
@@ -276,10 +287,12 @@ public sealed partial class LaunchReplyActivityTests
             Events = f.CopilotSession(Id, null);
             File.WriteAllText(Path.Combine(Path.GetDirectoryName(Events)!, "workspace.yaml"), $"id: {Id}\ncwd: '{workspace}'\nsummary: Launch activity\n");
             source = f.Source();
+            clock = new(f.Time);
             var gate = new DeliveryGate();
             Launcher = new(gate, source, this, this, this, this, new AgencyCatalog(this), new LaunchServiceOptions
             {
-                Time = f.Time,
+                Time = clock,
+                FollowingStarted = task => following = task,
                 MachineName = "Test box",
                 MostLeftListed = mostListed,
                 Config = LaunchConfig.Default with { Workspaces = [new("App", workspace, false)], RemoteFolderTrust = remote, RemoteFolderTrustDevices = remote ? ["phone"] : [] },
@@ -297,7 +310,7 @@ public sealed partial class LaunchReplyActivityTests
                 FollowFor = TimeSpan.FromMinutes(1),
                 ExitGrace = TimeSpan.Zero,
                 ProvenanceFile = Path.Combine(f.Root, "provenance.json"),
-            }, log: line => { Logged.Enqueue(line); if (line.Contains("replies to session", StringComparison.Ordinal) || line.Contains("registered as session", StringComparison.Ordinal) && !line.Contains("but its window", StringComparison.Ordinal)) { followDone.TrySetResult(); } }, account: this);
+            }, log: Logged.Enqueue, account: this);
             Replier = new(gate, source, f.Processes, this, this, this, new ReplyOptions
             {
                 CopilotHome = f.CopilotHome,
@@ -311,9 +324,9 @@ public sealed partial class LaunchReplyActivityTests
 
         public async Task BeginAsync(bool followed, string? prompt = null)
         {
-            var result = await Launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Resume = Id, Prompt = prompt }, "fixture").WaitAsync(TimeSpan.FromSeconds(10));
+            var result = await Launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Resume = Id, Prompt = prompt }, "fixture");
             Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
-            await firstRead.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await clock.Polls.Reader.ReadAsync();
             if (followed) { await FinishFollowingAsync(); }
         }
 
@@ -321,20 +334,15 @@ public sealed partial class LaunchReplyActivityTests
 
         public async Task BeginCodexAsync()
         {
-            var result = await Launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "codex", Workspace = "App", Prompt = "go" }, "fixture").WaitAsync(TimeSpan.FromSeconds(10));
+            var result = await Launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "codex", Workspace = "App", Prompt = "go" }, "fixture");
             Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
+            await clock.Polls.Reader.ReadAsync();
         }
 
-        // A Codex launch has no session id to hold replies for, so its following ends with no line of its own after.
         public async Task EndCodexFollowingAsync(Func<bool>? until = null)
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            while (!(until?.Invoke() ?? Launcher.TrustQuestions().Any(q => q.WasAskingAt is not null)))
-            {
-                f.Time.Advance(TimeSpan.FromMinutes(1));
-                await Task.Delay(5, timeout.Token);
-            }
-            followDone.TrySetResult();
+            await FinishFollowingAsync();
+            Assert.True(until?.Invoke() ?? true);
         }
 
         public void Advance(TimeSpan by) => f.Time.Advance(by);
@@ -367,17 +375,16 @@ public sealed partial class LaunchReplyActivityTests
 
         async Task FinishFollowingAsync()
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            while (!followDone.Task.IsCompleted)
+            while (!following.IsCompleted)
             {
                 f.Time.Advance(TimeSpan.FromMinutes(1));
-                await Task.WhenAny(followDone.Task, Task.Delay(1, timeout.Token)).WaitAsync(timeout.Token);
-                // A WhenAny already done is not cancelled by WaitAsync: without this the clock ran on until it overflowed.
-                timeout.Token.ThrowIfCancellationRequested();
+                if (await Task.WhenAny(following, clock.Polls.Reader.WaitToReadAsync().AsTask()) == following) { break; }
+                Assert.True(clock.Polls.Reader.TryRead(out _));
             }
+            await following;
         }
 
-        public Task<ReplyResult> ReplyAsync() => Replier.ReplyAsync(new ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "continue" }).WaitAsync(TimeSpan.FromSeconds(10));
+        public Task<ReplyResult> ReplyAsync() => Replier.ReplyAsync(new ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "continue" });
         public string? Unavailable() => null;
         public string? Active() => null;
         public string? Refuse(int pid) => null;
@@ -401,7 +408,6 @@ public sealed partial class LaunchReplyActivityTests
         public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default)
         {
             var rows = ReadRows is { } read ? read() : Rows;
-            if (Interlocked.Increment(ref reads) == 2) { firstRead.TrySetResult(); }
             return Task.FromResult(new ConsoleScreen(rows, rows is null ? "unreadable" : null));
         }
         public Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken ct = default)
@@ -418,6 +424,21 @@ public sealed partial class LaunchReplyActivityTests
             await source.DisposeAsync();
             stopping.Dispose();
             f.Dispose();
+        }
+    }
+
+    sealed class FollowClock(FakeTimeProvider time) : TimeProvider
+    {
+        public Channel<bool> Polls { get; } = Channel.CreateUnbounded<bool>();
+        public override DateTimeOffset GetUtcNow() => time.GetUtcNow();
+        public override long GetTimestamp() => time.GetTimestamp();
+        public override long TimestampFrequency => time.TimestampFrequency;
+        public override TimeZoneInfo LocalTimeZone => time.LocalTimeZone;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = time.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == TimeSpan.FromSeconds(1)) { Assert.True(Polls.Writer.TryWrite(true)); }
+            return timer;
         }
     }
 }

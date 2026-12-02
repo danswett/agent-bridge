@@ -140,6 +140,9 @@ public sealed class LaunchServiceOptions
     // Test-only: runs when a pass ends, however it ends.
     internal Action? PassEnded { get; init; }
 
+    // Test-only: observes the whole follower task, including its cleanup.
+    internal Action<Task>? FollowingStarted { get; init; }
+
     // Folders no session is launched in (Folders.IsSystemDirectory). Temp is one, which is
     // where tests keep their workspaces, so they replace it.
     public Func<string, bool> IsSystemDirectory { get; init; } = Folders.IsSystemDirectory;
@@ -1443,7 +1446,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             starting.Release();
         }
 
-        _ = Task.Run(() => FollowAsync(follow));
+        var following = Task.Run(() => FollowAsync(follow));
+        options.FollowingStarted?.Invoke(following);
         var waited = await Task.WhenAny(follow.Decided.Task, Task.Delay(options.RegistrationWait, options.Time));
         if (waited == follow.Decided.Task) { return await follow.Decided.Task; }
         // A session that registered but whose window is not yet seen ready (Copilot) did appear;
