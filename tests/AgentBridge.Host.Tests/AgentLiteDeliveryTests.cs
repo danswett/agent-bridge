@@ -547,6 +547,42 @@ public sealed class AgentLiteDeliveryTests
         Assert.Empty(f.Typed);
     }
 
+    sealed class DeferredGate : IReplyTargetGate
+    {
+        public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<GateDecision> Decision = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<GateDecision> CheckAsync(VerifiedEnvelope envelope, string target)
+        {
+            Entered.TrySetResult();
+            return Decision.Task;
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_stop_during_authorization_refuses_as_laneStopped_before_gate_or_question_refusals(bool allowed, bool asking)
+    {
+        var f = new Fixture { Asking = asking }; f.Launch(LaunchProtocol.Ask);
+        var writes = 0;
+        using var lane = Composition(f, open: () => new DeliveryJournal(new byte[32], _ => writes++, f.Log.Add));
+        await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
+        var gate = new DeferredGate();
+        var deliver = new LiteDeliver([gate], f, f, f, f.Log.Add, f.Clock, _ => () => true) { Composition = lane };
+        var delivery = deliver.DeliverAsync(Envelope("hi"), "hi", default);
+        await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        pump.BeginStop();
+        gate.Decision.SetResult(allowed ? GateDecision.Allow() : GateDecision.Refuse("revoked"));
+        var refused = await delivery.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(refused.Typed);
+        Assert.Equal(LiteCodes.LaneStopped, refused.Code);
+        Assert.Equal(0, writes);
+        Assert.False(lane.HasPending(Target));
+        Assert.Empty(f.Typed);
+        Assert.Contains(f.Log, line => line.Contains("cause=Lane"));
+    }
+
     [Fact]
     public async Task With_the_lane_flag_on_a_Claude_send_stays_on_the_legacy_path_and_never_touches_the_lane()
     {
