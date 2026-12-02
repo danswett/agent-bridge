@@ -1216,7 +1216,14 @@ connector's Install button on a machine the dashboard drives.
   * The shadow ledger records `hostDev` false (`ha shadow` reports it), and `ha status` no
     longer gives the G6 refusal.
 
-  Nothing else reads it: not updates, delivery, migration or the relay.
+  No other runtime behavior reads it: not updates, delivery, migration or the relay.
+
+  The additive offline `agent-bridge-quality host-build-identity --path FILE` command
+  prints `release` or `dev` from PE metadata in a supplied DLL or the exact
+  `lib/app/agent-bridge-host.dll` entry of a nupkg, without loading or executing it.
+  Missing/unreadable inputs and malformed archives/metadata fail visibly with exit 2.
+  This is a build-flavor marker, not signing or publisher verification; existing
+  packaging/publishing callers still use `build/host-identity.ps1`.
 * A pre-release is unsigned until the owner turns signing on (Signing, below), but attested: once `publish` has uploaded it (not on a
   re-run that finds it already out, whose rebuilt SBOMs would not be of it), CI's `attest` job downloads
   the release's packages back (the full and delta packages, `Setup.exe` and `Portable.zip` of

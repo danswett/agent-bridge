@@ -81,6 +81,10 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               Exits 0 when spacing is clear (or no published release exists), 1 for an age
               under 15 minutes, 2 for invalid/unreadable input. This spacing-only query
               never grants publish permission and never fetches or publishes anything.
+          host-build-identity --path FILE
+              Prints release or dev from assembly metadata in a DLL or the exact
+              lib/app/agent-bridge-host.dll entry of a nupkg. Never loads or executes
+              the assembly; does not verify signing or publisher identity.
           nuget-mirror-config --out FILE [--mode generic|ab-ci] [--source-file FILE]
               Offline XML generation only: source text comes verbatim from stdin or a fixture
               file, never an argument. Requires an owned, new output file; applies no settings.
@@ -120,6 +124,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [InlineData("ab-ci-capacity", null, "ab-ci-capacity needs --runners FILE.")]
     [InlineData("trivy-db", null, "trivy-db needs --cache-dir or TRIVY_CACHE_DIR.")]
     [InlineData("release-spacing", 2, "spacing undetermined")]
+    [InlineData("host-build-identity", 2, "host-build-identity: error:")]
     [InlineData("nuget-mirror-config", 2, "nuget-mirror-config: invalid options/source or unreadable input/unwritable new output.")]
     [InlineData("pages-rollback", 2, "rollback-history-unavailable")]
     public void Every_existing_verb_dispatches_to_its_original_handler(string verb, int? expectedCode, string expectedText)
