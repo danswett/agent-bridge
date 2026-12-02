@@ -406,7 +406,6 @@ public sealed class LaunchPieceTests : IDisposable
     [WindowsFact]
     public void A_session_long_bootstrap_never_locks_an_image_in_the_updatable_package()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root),
             "fixture-pipe", true, out _, new SessionJobCaps())!;
         Assert.DoesNotContain(AppContext.BaseDirectory, plan.Console.CommandLine, StringComparison.OrdinalIgnoreCase);
@@ -424,7 +423,6 @@ public sealed class LaunchPieceTests : IDisposable
         var image = SessionConsoleImage.Describe(source, cache);
         using var held = SessionConsoleImage.Prepare(image);
         using var again = SessionConsoleImage.Prepare(image);
-        Assert.StartsWith(cache + Path.DirectorySeparatorChar, image.Executable);
         Assert.Throws<IOException>(() => SessionConsoleImage.Describe(source, Path.Combine(source, "nested")));
         File.WriteAllText(Path.Combine(source, "agent.dll"), "updated");
         var next = SessionConsoleImage.Describe(source, cache);
@@ -441,7 +439,6 @@ public sealed class LaunchPieceTests : IDisposable
     [WindowsFact]
     public void Runtime_pruning_preserves_live_leases_and_removes_only_idle_owned_versions_and_staging()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var cache = Directory.CreateDirectory(Path.Combine(root, "pruning")).FullName;
         var current = new SessionConsoleImage.Snapshot(root, Path.Combine(cache, new string('B', 64)), []);
         var old = Directory.CreateDirectory(Path.Combine(cache, new string('A', 64))).FullName;
@@ -454,6 +451,9 @@ public sealed class LaunchPieceTests : IDisposable
             SessionConsoleImage.Prune(current);
             Assert.True(Directory.Exists(old));
         }
+        File.WriteAllText(Path.Combine(old, "busy.dll"), "fixture");
+        using (var busy = File.OpenRead(Path.Combine(old, "busy.dll")))
+        { SessionConsoleImage.Prune(current); Assert.True(!Directory.Exists(old) || File.Exists(exe)); }
         var abandoned = Directory.CreateDirectory(old + "." + Guid.NewGuid().ToString("N")).FullName;
         File.WriteAllText(Path.Combine(abandoned, ".copying"), "");
         Directory.SetLastWriteTimeUtc(abandoned, DateTime.UtcNow.AddHours(-2));

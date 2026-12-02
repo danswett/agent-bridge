@@ -62,9 +62,8 @@ Settings apply at host startup; no setting is changed automatically. A failed bo
 closes only its own console, never falls back to Windows Terminal
 ([owner scope](https://github.com/danswett/agent-bridge/issues/5047#issuecomment-7335203941)).
 Show-window controls and hidden-console injection qualification remain separate work.
-Long-lived tools/daemons keep the job and console alive after the agent exits. Until whole-job
-stop/Show window ships, a person must close that console or end its bootstrap at the machine;
-with `hiddenConsole`, ending the bootstrap is the only supported way to close those leftovers.
+Daemons keep the job/console alive after the agent exits. Until whole-job stop/Show window ships,
+a person must close the console or end its bootstrap at the machine; hidden leftovers require the latter.
 
 ## Fleet launch provenance
 

@@ -101,12 +101,13 @@ internal static class SessionConsoleImage
             try
             {
                 if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) { continue; }
-                // A loaded Windows image cannot be opened for writing. The parent holds a
-                // read lease until it starts, closing the publication/startup pruning race.
+                // Loaded images exclude writers; the startup lease protects the subsequent rename.
                 using var lease = new FileStream(Path.Combine(Path.GetDirectoryName(folder)!, version + ".lease"),
                     FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Delete, 4096, FileOptions.DeleteOnClose);
-                using var idle = staging ? null : File.Open(Path.Combine(folder, Host + ".exe"), FileMode.Open, FileAccess.ReadWrite, FileShare.Delete);
-                Directory.Delete(folder, recursive: true);
+                using (staging ? null : File.Open(Path.Combine(folder, Host + ".exe"), FileMode.Open, FileAccess.ReadWrite, FileShare.Delete)) { }
+                var retired = Path.Combine(Path.GetDirectoryName(folder)!, version + "." + Guid.NewGuid().ToString("N"));
+                Directory.Move(folder, retired);
+                Directory.Delete(retired, recursive: true);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             { Console.Error.WriteLine("session runtime retained: in use or unreadable"); }
