@@ -22,11 +22,13 @@ internal sealed partial class DeliveryLaneScheduler
         if (!BatchDispatch) { return [head]; }
         var principal = fences[(session, head.Header.Id)].Principal;
         List<Item> batch = [];
-        var bytes = 0;
+        var bytes = principal is null ? 0 : Lite.LiteDeliver.FramedBytes(principal, head.Header.Id, "");
         foreach (var item in OrderedLane(session, head))
         {
             // Reserve room for the longest sequence stamp, not only today's counter.
-            var size = Encoding.UTF8.GetByteCount(DeliveryEnvelope.Format(item.Header with { Seq = "q9223372036854775807" }, item.Body)) + (batch.Count == 0 ? 0 : 2);
+            var size = Encoding.UTF8.GetByteCount(principal is null
+                ? DeliveryEnvelope.Format(item.Header with { Seq = "q9223372036854775807" }, item.Body)
+                : item.Body) + (batch.Count == 0 ? 0 : 2);
             if (batch.Count > 0 && bytes + size > Limits.ReplyText || !ItemCurrent(session, item) ||
                 fences[(session, item.Header.Id)].Principal != principal ||
                 item.Sender == DeliveryClass.Agent && !TypingRate.Allows(session)) { break; }

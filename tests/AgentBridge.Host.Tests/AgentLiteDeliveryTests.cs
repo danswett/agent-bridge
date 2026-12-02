@@ -432,6 +432,31 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Framed_UTF8_limits_refuse_expanding_offers_and_bound_batches_without_blocking_followers(bool oversize)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var deliver = f.Build(composition: lane);
+        string[] bodies = oversize ? [new string('\uFDFA', 490) + new string('x', 150), "hi"]
+            : [new string('\u4E00', 2685), new string('\u4E00', 2685), new string('x', 41)];
+        for (var i = 0; i < bodies.Length; i++)
+        {
+            var result = await deliver.DeliverAsync(Envelope(bodies[i], Guid.NewGuid().ToString("D")), bodies[i], default);
+            if (oversize && i == 0) { Assert.Equal(LiteCodes.NotReplyTarget, result.Code); }
+            else { Assert.Equal(LiteKind.Pending, result.Outcome); }
+        }
+        Assert.Equal(oversize ? 1 : 3, lane.ReadQueue(Target).Messages.Count);
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.EndsWith(oversize ? "hi" : bodies[0] + "  " + bodies[1], Assert.Single(f.Typed).Text!);
+        Assert.Null(Replies.Check(f.Typed[0]));
+        if (!oversize) { Assert.Single(lane.ReadQueue(Target).Messages); Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target)); }
+        Assert.False(lane.HasPending(Target));
+    }
+
+    [Theory]
     [InlineData("SENDER", "sess-9")]
     [InlineData("OTHER", "sess-9")]
     [InlineData("SENDER", "sess-10")]

@@ -150,6 +150,8 @@ public sealed class LiteDeliver(
         if (lane is not null && session.Agent == AgentKind.Claude) { safe = Escape(text); }
         if (lane is not null && session.Agent == AgentKind.Copilot)
         {
+            if (FramedBytes(body.Principal, body.Request, laneBody) > Limits.ReplyText)
+            { return Refused(LiteCodes.NotReplyTarget); }
             if (stillAllowed is null) { return Refused(LiteCodes.NotReplyTarget); }
             if (session.Question is not null || session.Status is not (SessionStatus.Idle or SessionStatus.Working))
             { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
@@ -426,6 +428,10 @@ public sealed class LiteDeliver(
     }
 
     static readonly TimeZoneInfo Pacific = TimeZoneInfo.FindSystemTimeZoneById("America/Los_Angeles");
+
+    // Admission and batching reserve both optional markers, even if the send only becomes stale while queued.
+    internal static int FramedBytes(AgentPrincipal from, string request, string escaped) =>
+        Encoding.UTF8.GetByteCount(Frame(from, request, escaped, staleSent: 0, sendTimeIgnored: true));
 
     // The provenance line: who sent it, from where, and that the user did not type it. A stale one also says when it was sent.
     static string Frame(AgentPrincipal from, string request, string escaped, long? staleSent = null, bool sendTimeIgnored = false)
