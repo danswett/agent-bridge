@@ -209,10 +209,21 @@ public sealed class AbCiCapacityTests
     }
 
     [Theory]
-    [InlineData("actions/runners?per_page=100", "{\"total_count\":101,\"runners\":[]}", "more than 100 runners")]
-    [InlineData("actions/runs/7/jobs?filter=latest&per_page=100", "{\"total_count\":101,\"jobs\":[]}", "more than 100 jobs in run 7")]
+    [InlineData("actions/runners?per_page=100", "{\"total_count\":101,\"runners\":[]}", "couldn't list the runners: the token needs administration read (more than 100 runners")]
+    [InlineData("actions/runs/7/jobs?filter=latest&per_page=100", "{\"total_count\":101,\"jobs\":[]}", "couldn't read run 7's jobs (more than 100 jobs in run 7")]
     [InlineData("actions/runners?per_page=100", "not json", "couldn't list the runners")]
-    [InlineData("actions/runs?status=queued&per_page=30", "{}", "ab-ci-capacity:")]
+    [InlineData("actions/runners?per_page=100", "{}", "couldn't list the runners")]
+    [InlineData("actions/runners?per_page=100", "{\"total_count\":1,\"runners\":[{\"labels\":[{\"name\":\"ab-ci\"}],\"status\":\"online\",\"busy\":\"bad\"}]}", "couldn't list the runners")]
+    [InlineData("actions/runners?per_page=100", "{\"total_count\":0}", "couldn't list the runners")]
+    [InlineData("actions/runs?status=queued&per_page=30", "{}", "couldn't list queued runs")]
+    [InlineData("actions/runs?status=in_progress&per_page=30", "{}", "couldn't list in_progress runs")]
+    [InlineData("actions/runs?status=queued&per_page=30", "{\"workflow_runs\":[{}]}", "couldn't list queued runs")]
+    [InlineData("actions/runs?status=in_progress&per_page=30", "{\"workflow_runs\":[{\"id\":\"bad\"}]}", "couldn't list in_progress runs")]
+    [InlineData("actions/runs?status=queued&per_page=30", "{\"workflow_runs\":[{\"id\":9223372036854775808}]}", "couldn't list queued runs")]
+    [InlineData("actions/runs/7/jobs?filter=latest&per_page=100", "{}", "couldn't read run 7's jobs")]
+    [InlineData("actions/runs/7/jobs?filter=latest&per_page=100", "{\"total_count\":0}", "couldn't read run 7's jobs")]
+    [InlineData("actions/runs/7/jobs?filter=latest&per_page=100", "{\"total_count\":1,\"jobs\":[{\"status\":\"queued\",\"labels\":[\"ab-ci\"],\"created_at\":\"bad\"}]}", "couldn't read run 7's jobs")]
+    [InlineData("actions/runs/8/jobs?filter=latest&per_page=100", "{\"total_count\":1,\"jobs\":[{}]}", "couldn't read run 8's jobs")]
     public void Incomplete_or_malformed_reads_are_never_a_pass(string path, string response, string diagnostic)
     {
         var api = new Api(); api.Answers[path] = response;

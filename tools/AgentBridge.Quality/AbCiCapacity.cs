@@ -30,31 +30,38 @@ static class AbCiCapacity
     public static Result Evaluate(string runnersJson, IEnumerable<string> jobsJson, DateTimeOffset now, int maxQueued, TimeSpan maxWait, int minOnline)
     {
         using var runnersDoc = JsonDocument.Parse(runnersJson);
-        if (!runnersDoc.RootElement.TryGetProperty("runners", out var runners) || runners.ValueKind != JsonValueKind.Array)
-        {
-            throw new FormatException("the runners file has no runners array (GET /repos/{repo}/actions/runners)");
-        }
-        var pool = runners.EnumerateArray().Where(r => Labels(r, "labels", l => l.GetProperty("name").GetString())).ToList();
-        var online = pool.Where(r => r.GetProperty("status").GetString() == "online").ToList();
-        var busy = online.Count(r => r.GetProperty("busy").GetBoolean());
+        var (pool, online, busy) = RunnerCounts(runnersDoc.RootElement);
         var waits = new List<TimeSpan>();
         foreach (var text in jobsJson)
         {
             using var doc = JsonDocument.Parse(text);
-            if (!doc.RootElement.TryGetProperty("jobs", out var jobs) || jobs.ValueKind != JsonValueKind.Array) { throw new FormatException("a jobs file has no jobs array"); }
-            foreach (var job in jobs.EnumerateArray().Where(j => j.GetProperty("status").GetString() == "queued" && Labels(j, "labels", l => l.GetString())))
-            {
-                waits.Add(now - DateTimeOffset.Parse(job.GetProperty("created_at").GetString()!, CultureInfo.InvariantCulture));
-            }
+            waits.AddRange(QueuedWaits(doc.RootElement, now));
         }
         var oldest = waits.Count == 0 ? TimeSpan.Zero : waits.Max();
-        var lines = new List<string> { $"ab-ci pool: {online.Count} online ({busy} busy, {online.Count - busy} idle), {pool.Count - online.Count} offline; {waits.Count} ab-ci job(s) queued, oldest {(int)oldest.TotalSeconds} s" };
-        if (online.Count < minOnline) { lines.Add($"FAIL: {online.Count} ab-ci runner(s) online, fewer than {minOnline}"); }
+        var lines = new List<string> { $"ab-ci pool: {online} online ({busy} busy, {online - busy} idle), {pool - online} offline; {waits.Count} ab-ci job(s) queued, oldest {(int)oldest.TotalSeconds} s" };
+        if (online < minOnline) { lines.Add($"FAIL: {online} ab-ci runner(s) online, fewer than {minOnline}"); }
         if (waits.Count > maxQueued) { lines.Add($"FAIL: {waits.Count} ab-ci job(s) queued, more than {maxQueued}: add runners or set AB_CI_SELF_HOSTED back"); }
         if (oldest > maxWait) { lines.Add($"FAIL: an ab-ci job has waited {(int)oldest.TotalSeconds} s, longer than {(int)maxWait.TotalSeconds} s"); }
         var ok = lines.Count == 1;
         lines.Add(ok ? "OK: the pool keeps up" : "Not OK: leave AB_CI_SELF_HOSTED unset, or set it back");
-        return new Result(ok, online.Count, busy, online.Count - busy, waits.Count, oldest, lines);
+        return new Result(ok, online, busy, online - busy, waits.Count, oldest, lines);
+    }
+
+    static (int Pool, int Online, int Busy) RunnerCounts(JsonElement root)
+    {
+        if (!root.TryGetProperty("runners", out var runners) || runners.ValueKind != JsonValueKind.Array)
+            throw new FormatException("the runners file has no runners array (GET /repos/{repo}/actions/runners)");
+        var pool = runners.EnumerateArray().Where(r => Labels(r, "labels", l => l.GetProperty("name").GetString())).ToList();
+        var online = pool.Where(r => r.GetProperty("status").GetString() == "online").ToList();
+        return (pool.Count, online.Count, online.Count(r => r.GetProperty("busy").GetBoolean()));
+    }
+
+    static IEnumerable<TimeSpan> QueuedWaits(JsonElement root, DateTimeOffset now)
+    {
+        if (!root.TryGetProperty("jobs", out var jobs) || jobs.ValueKind != JsonValueKind.Array)
+            throw new FormatException("a jobs file has no jobs array");
+        foreach (var job in jobs.EnumerateArray().Where(j => j.GetProperty("status").GetString() == "queued" && Labels(j, "labels", l => l.GetString())))
+            yield return now - DateTimeOffset.Parse(job.GetProperty("created_at").GetString()!, CultureInfo.InvariantCulture);
     }
 
     static bool Labels(JsonElement item, string property, Func<JsonElement, string?> name)
@@ -96,29 +103,40 @@ static class AbCiCapacity
                 var minOnline = Number(options, "min-online", 1);
                 DateTimeOffset? now = options.ContainsKey("now") ? Now(options) : null;
                 read ??= GhCli.Instance.Rest;
-                using var runnersDoc = Read($"repos/{repository}/actions/runners?per_page=100", "list the runners: the token needs administration read");
-                if (runnersDoc.RootElement.GetProperty("total_count").GetInt32() > 100)
-                    throw new InvalidOperationException("more than 100 runners: page through them before trusting this check");
+                var runnersJson = Read($"repos/{repository}/actions/runners?per_page=100", "list the runners: the token needs administration read", root =>
+                {
+                    if (root.GetProperty("total_count").GetInt32() > 100)
+                        throw new InvalidOperationException("more than 100 runners: page through them before trusting this check");
+                    _ = RunnerCounts(root);
+                    return root.GetRawText();
+                });
                 var collectedJobs = new Dictionary<long, string>();
                 foreach (var status in new[] { "queued", "in_progress" })
                 {
-                    using var runDoc = Read($"repos/{repository}/actions/runs?status={status}&per_page={runs}", $"list {status} runs");
-                    foreach (var run in runDoc.RootElement.GetProperty("workflow_runs").EnumerateArray())
+                    var ids = Read($"repos/{repository}/actions/runs?status={status}&per_page={runs}", $"list {status} runs",
+                        root => root.GetProperty("workflow_runs").EnumerateArray().Select(run => run.GetProperty("id").GetInt64()).ToArray());
+                    foreach (var id in ids)
                     {
-                        var id = run.GetProperty("id").GetInt64();
-                        using var jobDoc = Read($"repos/{repository}/actions/runs/{id}/jobs?filter=latest&per_page=100", $"read run {id}'s jobs");
-                        if (jobDoc.RootElement.GetProperty("total_count").GetInt32() > 100)
-                            throw new InvalidOperationException($"more than 100 jobs in run {id}: page through them before trusting this check");
-                        collectedJobs[id] = jobDoc.RootElement.GetRawText();
+                        collectedJobs[id] = Read($"repos/{repository}/actions/runs/{id}/jobs?filter=latest&per_page=100", $"read run {id}'s jobs", root =>
+                        {
+                            if (root.GetProperty("total_count").GetInt32() > 100)
+                                throw new InvalidOperationException($"more than 100 jobs in run {id}: page through them before trusting this check");
+                            _ = QueuedWaits(root, now ?? DateTimeOffset.UtcNow).ToArray();
+                            return root.GetRawText();
+                        });
                     }
                 }
-                return Write(Evaluate(runnersDoc.RootElement.GetRawText(), collectedJobs.OrderBy(j => j.Key).Select(j => j.Value),
+                return Write(Evaluate(runnersJson, collectedJobs.OrderBy(j => j.Key).Select(j => j.Value),
                     now ?? DateTimeOffset.UtcNow, maxQueued, maxWait, minOnline), output);
 
-                JsonDocument Read(string path, string action)
+                T Read<T>(string path, string action, Func<JsonElement, T> parse)
                 {
-                    try { return read(path); }
-                    catch (Exception e) when (e is InvalidOperationException or JsonException or System.ComponentModel.Win32Exception)
+                    try
+                    {
+                        using var doc = read(path);
+                        return parse(doc.RootElement);
+                    }
+                    catch (Exception e) when (e is ArgumentException or InvalidOperationException or JsonException or KeyNotFoundException or FormatException or OverflowException or System.ComponentModel.Win32Exception)
                     { throw new InvalidOperationException($"couldn't {action} ({e.Message})", e); }
                 }
             }
