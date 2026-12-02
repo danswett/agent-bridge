@@ -1,0 +1,6 @@
+{"Order":12,"Args":[],"Code":null,"Text":"app-self-test-trace-summary needs exactly --path FILE.","Usage":[
+  "  app-self-test-trace-summary --path FILE",
+  "      Optional offline bounce-trace diagnostic, not a self-test assertion. Reads one JSON",
+  "      frame or an array; emits summary/reason JSON, with independent head 12/tail 6 windows.",
+  "      Missing, unreadable or malformed optional data emits summary:null with a reason (exit 0)."
+]}
