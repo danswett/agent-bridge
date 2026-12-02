@@ -73,6 +73,33 @@ public sealed class WakeWatchTests
         Assert.DoesNotContain("issuecomment-1 ", output, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"user\":null")]
+    [InlineData(",\"user\":\"deleted\"")]
+    [InlineData(",\"user\":[]")]
+    [InlineData(",\"user\":{}")]
+    [InlineData(",\"user\":{\"login\":null}")]
+    [InlineData(",\"user\":{\"login\":123}")]
+    public void Wakes_and_saves_progress_when_a_comment_author_is_unavailable(string author)
+    {
+        var f = new Fixture
+        {
+            Api = (_, _) => "HTTP/2 200\n\n" +
+                $$"""[{"id":1,"updated_at":"{{Revision}}","body":"[to:watch-test] act","html_url":"https://example.test/comment/1"{{author}}}]"""
+        };
+        var output = f.Watch();
+        Assert.Contains($"WAKE comment https://example.test/comment/1 by ghost at {Revision}", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("watch error", output, StringComparison.Ordinal);
+        using var saved = JsonDocument.Parse(f.Files.Values.Single());
+        Assert.Equal(Revision, saved.RootElement.GetProperty("handled").GetProperty("1").GetString());
+        f.Later();
+        output = f.Watch();
+        Assert.Contains("WAKE timeout", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("WAKE comment", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("watch error", output, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Keeps_the_boundary_inclusive_without_repeating_a_handled_revision()
     {

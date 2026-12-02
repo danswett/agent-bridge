@@ -48,6 +48,9 @@ static class WakeWatchCommand
     static string Stamp(string value) => Stamp(Time(value));
     static string Stamp(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
     static string Text(JsonElement element, string name) => element.GetProperty(name).GetString() ?? "";
+    static string Author(JsonElement comment) =>
+        comment.TryGetProperty("user", out var user) && user.ValueKind == JsonValueKind.Object &&
+        user.TryGetProperty("login", out var login) && login.ValueKind == JsonValueKind.String ? login.GetString()! : "ghost";
     static bool ReadError(Exception e) => e is IOException or UnauthorizedAccessException or JsonException or
         ArgumentException or InvalidOperationException or FormatException or KeyNotFoundException or System.ComponentModel.Win32Exception;
 
@@ -153,7 +156,7 @@ static class WakeWatchCommand
                         if (Time(Text(comment, "updated_at")) >= Time(watermark))
                             nextHandled[Id(comment)] = Stamp(Text(comment, "updated_at"));
                     foreach (var hit in hits)
-                        output.WriteLine($"WAKE comment {Text(hit, "html_url")} by {Text(hit.GetProperty("user"), "login")} at {Stamp(Text(hit, "updated_at"))}");
+                        output.WriteLine($"WAKE comment {Text(hit, "html_url")} by {Author(hit)} at {Stamp(Text(hit, "updated_at"))}");
                     Save(watermark, nextHandled);
                     foreach (var comment in comments) handled[Id(comment)] = Stamp(Text(comment, "updated_at"));
                     if (hits.Length > 0) return 0;
