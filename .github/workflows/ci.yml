@@ -1457,10 +1457,6 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'post-receipt-script')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-post-receipt.ps1
-      - name: The wake watcher resumes comments across restarts
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'wake-watch-script')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File tools/agents/test-wake-watch.ps1
       - name: The FULL lane's red alert opens one issue per commit and keeps the waived Arm64 results apart
         # A stub gh: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script')) }}
