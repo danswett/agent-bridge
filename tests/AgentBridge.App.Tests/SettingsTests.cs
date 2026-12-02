@@ -3233,7 +3233,7 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.True(settings.InstallWindowEditable);
         Assert.Equal(new TimeSpan(2, 0, 0), settings.InstallWindowStartTime);
         Assert.Equal(new TimeSpan(5, 0, 0), settings.InstallWindowEndTime);
-        Assert.Equal("Installs by itself only from 02:00 to 05:00 Pacific Time. Restart to update is never limited.", settings.InstallWhenNote);
+        Assert.Equal("Host recovery can restart an idle host only from 02:00 to 05:00 Pacific Time. Downloaded updates do not wait for this window.", settings.InstallWhenNote);
         Assert.False(prefs.InstallHold);
         Assert.Null(prefs.InstallWindowStart);
     }
@@ -3247,7 +3247,7 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.Equal(("00:00", "00:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
         Assert.True(InstallWindow.Of(prefs).IsOpen(Make.T0));
         Assert.False(settings.InstallWindowEditable);
-        Assert.Equal("Installs by itself at any hour. Restart to update is never limited.", settings.InstallWhenNote);
+        Assert.Equal(SettingsViewModel.InstallAnyTimeNote, settings.InstallWhenNote);
 
         settings.InstallWhenIndex = 2;
         Assert.True(prefs.InstallHold);
@@ -3277,7 +3277,7 @@ public sealed class SettingsTests : IAsyncLifetime
         settings.InstallWhenIndex = 0;
 
         Assert.Equal(("01:30", "04:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
-        Assert.Equal("Installs by itself only from 01:30 to 04:00 Pacific Time. Restart to update is never limited.", settings.InstallWhenNote);
+        Assert.Equal("Host recovery can restart an idle host only from 01:30 to 04:00 Pacific Time. Downloaded updates do not wait for this window.", settings.InstallWhenNote);
     }
 
     [Theory]
@@ -3302,7 +3302,7 @@ public sealed class SettingsTests : IAsyncLifetime
 
     // The note says it where a person looks: a release ready and held back by the window or a hold, and when it goes.
     [Fact]
-    public async Task A_ready_update_the_window_or_a_hold_keeps_waiting_says_so_and_when_it_installs()
+    public async Task A_ready_update_shows_an_explicit_hold_but_never_waits_for_recovery_hours()
     {
         await Connected();
         prefs = new() { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns };
@@ -3312,8 +3312,8 @@ public sealed class SettingsTests : IAsyncLifetime
 
         // 21:00 Pacific, outside 02:00-05:00.
         updater.Ready = "0.2.0";
-        Assert.True(page.HasInstallWaitNote);
-        Assert.Equal("An update is ready; it installs at 02:00 Pacific Time.", page.InstallWaitNote);
+        Assert.False(page.HasInstallWaitNote);
+        Assert.Equal("", page.InstallWaitNote);
 
         // 02:00 Pacific: inside the window, nothing is held back by it.
         clock.Advance(TimeSpan.FromHours(5));

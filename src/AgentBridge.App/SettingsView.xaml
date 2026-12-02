@@ -470,20 +470,20 @@
                     <RadioButtons
                         Margin="0,12,0,0"
                         AutomationProperties.AutomationId="InstallWhen"
-                        AutomationProperties.Name="When updates install by themselves"
+                        AutomationProperties.Name="Host recovery window and update hold"
                         SelectedIndex="{x:Bind ViewModel.InstallWhenIndex, Mode=TwoWay}">
                         <RadioButtons.Header>
-                            <TextBlock Text="When updates install by themselves" FontFamily="{StaticResource ContentControlThemeFontFamily}" FontSize="{ThemeResource ControlContentThemeFontSize}" Foreground="{ThemeResource ToggleSwitchHeaderForeground}" />
+                            <TextBlock Text="Host recovery window and update hold" FontFamily="{StaticResource ContentControlThemeFontFamily}" FontSize="{ThemeResource ControlContentThemeFontSize}" Foreground="{ThemeResource ToggleSwitchHeaderForeground}" />
                         </RadioButtons.Header>
-                        <RadioButton AutomationProperties.AutomationId="InstallInWindowMode" AutomationProperties.Name="Only in the update window" AutomationProperties.HelpText="The default">
+                        <RadioButton AutomationProperties.AutomationId="InstallInWindowMode" AutomationProperties.Name="Recover host in the window" AutomationProperties.HelpText="The default">
                             <StackPanel>
-                                <TextBlock Text="Only in the update window" />
+                                <TextBlock Text="Recover host in the window" />
                                 <TextBlock Style="{StaticResource AbSecondaryText}" Text="The default" />
                             </StackPanel>
                         </RadioButton>
-                        <RadioButton AutomationProperties.AutomationId="InstallAnyTimeMode" AutomationProperties.Name="Any time" AutomationProperties.HelpText="At any hour">
+                        <RadioButton AutomationProperties.AutomationId="InstallAnyTimeMode" AutomationProperties.Name="Recover host at any hour" AutomationProperties.HelpText="At any hour">
                             <StackPanel>
-                                <TextBlock Text="Any time" />
+                                <TextBlock Text="Recover host at any hour" />
                                 <TextBlock Style="{StaticResource AbSecondaryText}" Text="At any hour" />
                             </StackPanel>
                         </RadioButton>

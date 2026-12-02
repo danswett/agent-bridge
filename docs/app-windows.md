@@ -630,15 +630,13 @@ controls consume that same contract; this extraction does not disable or remove 
   the app nor the host does: an x64 copy is never offered an Arm64 package, nor the reverse,
   whichever is newer (`HostUpdatesTests`). Moving x64 to another channel name would strand every
   installed copy on its last version, so it stays `win`.
-* **When updates install by themselves** (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"):
-  what installs unasked, Install between turns and the host's version heal, goes only inside
-  the **update window**, 02:00-05:00 Pacific Time by default (`InstallWindow`, read at the instant
-  from the updater's clock, so daylight saving moves it). Settings' **When updates install by
-  themselves**, per machine and profile, chooses **Only in the update window** (with its start and
-  end, kept in `installWindowStart` and `installWindowEnd`), **Any time** (the old behaviour), or
-  **Hold** (`installHold`: nothing unasked at any hour until it is turned off; the hours are kept).
-  A person's own press (Restart to update, a device's Install) is never limited by any of them. A
-  release ready and kept waiting says so in Settings, and when it installs.
+* **Host recovery window and update hold** (#2869, owner Dec 1): a downloaded update never
+  waits for recovery hours. The window, 02:00-05:00 Pacific Time by default, limits only the
+  host-only version heal (`InstallWindow`, including daylight saving). Settings keeps the
+  recovery hours in `installWindowStart` and `installWindowEnd`; **Recover host at any hour**
+  removes that limit. **Hold** (`installHold`) still explicitly stops all unasked installs
+  and recovery until it is turned off, keeping the hours. A person's own press is never
+  limited by hours or a hold. Settings shows an explicit hold beside a ready download.
 * **Updates in the background, installed as "When an update is ready" says** (`AutoUpdater`,
   #516; owner decision on #689, 6674007815; Product, 6674016765 and 6674052423; Creative,
   6674096426): Settings has "Include pre-releases in updates" and "Download updates
@@ -676,12 +674,6 @@ controls consume that same contract; this extraction does not disable or remove 
     update line and the app's machine rows show that line as it is. An Install pressed on another
     device keeps its own rule in either mode (the host idle for two minutes). Changing the setting takes
     effect at once (the app looks again). Setting it from the phone is #801's.
-    **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): the gap and the backstop
-    install only between 02:00 and 05:00 Pacific Time by default (`AppPreferences.InstallWindowStart`/`End`/`Zone`, read
-    at the moment from the updater's clock, so daylight saving moves it). Outside it a ready release waits, phase `waiting`, and
-    `waiting` reads "it waits for the update window 02:00-05:00 Pacific Time". A time unset or unreadable is the whole
-    default pair, never a window open all day; with no time zone known the window is closed and says why. A person's press,
-    Restart to update, a device's Install or Update now, is never held by the window. The per-machine setting is a later slice.
   * **The host restarted onto its installed files** (#2869; owner decision, 2026-11-23, "Yes, at a quiet
     moment": it changes G2's "banner only" for this one case): an update can leave the app on a new
     release with its own host still running the old one (four test machines ran app 0.1.7845 over hosts on
