@@ -1,0 +1,97 @@
+name: Signed Quality tool
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: quality-tool-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish one self-contained executable
+        shell: pwsh
+        run: dotnet publish tools/AgentBridge.Quality -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false "-p:InformationalVersion=0.1.0+$env:GITHUB_SHA" -p:IncludeSourceRevisionInInformationalVersion=false -o out/quality
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quality-unsigned-${{ github.sha }}
+          path: out/quality/agent-bridge-quality.exe
+          if-no-files-found: error
+          retention-days: 1
+  sign:
+    needs: build
+    runs-on: windows-latest
+    environment: signing
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quality-unsigned-${{ github.sha }}
+          path: out/quality
+      - name: Sign in with the app release identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.APP_SIGNING_CLIENT_ID }}
+          tenant-id: ${{ vars.APP_SIGNING_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Sign the executable, not an installer
+        uses: azure/artifact-signing-action@8cfbbcaea3db985b4931db178c5adb6acbaf3dbf
+        with:
+          endpoint: ${{ vars.APP_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.APP_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.APP_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}/out/quality
+          files-folder-filter: exe
+          exclude-environment-credential: true
+      - name: Verify publisher and bind the signed bytes to this commit
+        shell: pwsh
+        env:
+          SIGNER_EKU: ${{ vars.APP_SIGNING_IDENTITY_EKU }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./.github/actions/quality-tool/download.ps1
+          (Get-FileHash out/quality/agent-bridge-quality.exe -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content out/quality/SHA256
+          Assert-QualityTool "$PWD/out/quality" $env:GITHUB_SHA $env:SIGNER_EKU
+      - name: Sign out
+        if: always()
+        shell: pwsh
+        run: |
+          az logout
+          az account clear
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quality-win-x64-${{ github.sha }}
+          path: out/quality
+          if-no-files-found: error
+          retention-days: 90
+  no-build:
+    needs: sign
+    runs-on: windows-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/quality-tool
+        with:
+          allow-build: 'false'
+      - run: agent-bridge-quality --help

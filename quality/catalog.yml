@@ -343,6 +343,18 @@ suites:
     where: ci.yml product
     status: exists
 
+  - id: quality-tool-delivery
+    validation_plan: native
+    kind: packaging
+    ring: 2
+    select: affected
+    platforms: [win-x64]
+    runner: hosted
+    triggers: [.github/workflows/quality-tool.yml, .github/actions/quality-tool/**, build/app-signing.ps1]
+    command: see quality-tool.yml (main only; signed tool build, delivery and no-build smoke)
+    where: quality-tool.yml build, sign, no-build
+    status: exists
+
   # The no-new-HA-call-sites guard (Part of #1396; slipgates-fleet #726's design). It scans every tracked text file outside the top-level
   # tests/, docs/, design/, spikes/ and backlog/ (any bin, obj and node_modules folder, and binary types, are skipped), so the triggers
   # name every other top-level folder, and '*' the root-level files; .github/** and quality/** already run the whole ring

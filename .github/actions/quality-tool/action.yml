@@ -1,0 +1,48 @@
+name: Quality tool
+description: Use the commit's signed Quality executable, or build that exact source.
+inputs:
+  commit:
+    description: Full source commit (PR merge commits normally use the source fallback).
+    default: ${{ github.sha }}
+  signer-eku:
+    description: App release publisher identity EKU (defaults to APP_SIGNING_IDENTITY_EKU).
+  allow-build:
+    description: Set false for strict no-build callers; missing or invalid delivery then fails.
+    default: 'true'
+outputs:
+  directory:
+    description: Directory added to PATH containing agent-bridge-quality.exe.
+    value: ${{ steps.download.outputs.directory || steps.build.outputs.directory }}
+runs:
+  using: composite
+  steps:
+    - id: download
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        QUALITY_ACTION: ${{ github.action_path }}
+        QUALITY_COMMIT: ${{ inputs.commit }}
+        QUALITY_EKU: ${{ inputs.signer-eku || vars.APP_SIGNING_IDENTITY_EKU }}
+        QUALITY_ALLOW_BUILD: ${{ inputs.allow-build }}
+      run: |
+        . "$env:QUALITY_ACTION/download.ps1"
+        Get-QualityTool $env:GITHUB_REPOSITORY $env:QUALITY_COMMIT $env:QUALITY_EKU $env:QUALITY_ALLOW_BUILD
+    - if: steps.download.outputs.directory == ''
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.commit }}
+        path: .quality-source
+        persist-credentials: false
+    - if: steps.download.outputs.directory == ''
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        dotnet-version: '10.0.x'
+    - id: build
+      if: steps.download.outputs.directory == ''
+      shell: pwsh
+      run: | # zizmor: ignore[github-env] -- Only a fresh runner-temp GUID directory is added to PATH.
+        $directory = Join-Path $env:RUNNER_TEMP ("quality-source-" + [guid]::NewGuid())
+        dotnet build .quality-source/tools/AgentBridge.Quality -c Release -o $directory
+        if ($LASTEXITCODE) { throw 'Quality source build failed.' }
+        "directory=$directory" >> $env:GITHUB_OUTPUT
+        $directory >> $env:GITHUB_PATH
