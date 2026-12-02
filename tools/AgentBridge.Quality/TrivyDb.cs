@@ -10,6 +10,9 @@ internal static class TrivyDb
     internal const string Usage = "  trivy-db [--cache-dir DIR] [--fallback-dir DIR] [--trivy EXE] [--output FILE]\n" +
         "      Download the vulnerability database, falling back to a saved database under 48 hours old.";
 
+    [QualityCommand("trivy-db", Usage, 10)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(Program.ParseOptions(args), output);
+
     internal static int Run(Dictionary<string, string> options, TextWriter output, Func<IReadOnlyList<string>, int>? run = null)
     {
         var executable = options.GetValueOrDefault("trivy") ?? "trivy";
