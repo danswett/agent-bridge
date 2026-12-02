@@ -91,7 +91,8 @@ The base is strong. CI already tests what ships, not just the code:
 - **Design:** generated files are checked against `design/`, and every theme is checked for
   contrast.
 - **Relay:** smoke-tested on staging with a throwaway account, two Noise devices, push and
-  blobs. Production is gated on approval.
+  blobs. Production follows staging smoke automatically on `main`, with production smoke and
+  same-job digest recovery on failure; see [relay deployment](../docs/relay-deploy.md).
 - **Live:** the migrate-and-rollback rehearsal on Azure VMs ([parity-checklist.md](../docs/parity-checklist.md),
   automated in part by `agent-bridge-rehearsal`), and the shadow soak on a disposable Azure VM driving real
   Copilot, Claude and Codex sessions.
@@ -132,7 +133,7 @@ Each ring runs everything in the rings below it, plus its own suites. The rule i
 | **1 PR gate** | Every push to a PR that isn't a draft, and marking one ready for review | < 15 min wall | Selected suites on every OS they declare, plus the sentinels (`protocol`, CodeQL, dependency review). Shipped-binary checks (AOT, container, package) when reached. axe for PWA changes. Diff coverage | GitHub-hosted runners | Merge (one required check: `quality-gate`) |
 | **2 Main** | A merge to `main` that changes what decides selection, or whose base can't be proven, before publish; any other merge to `main` runs ring 1 for everything since that base (§4.7) | < 30 min | **Everything** hosted, on every platform: upgrade by delta, WinUI and Apple UI tests, a11y scans, benchmarks recorded, SBOM and attestation, container scan, relay staging smoke | Hosted runners and staging | Publishing to the `dev` channel |
 | **3 Nightly / candidate** | Nightly on `main`'s head, and on demand for a candidate | < 3 h | Lab VMs: install the dev build on clean Windows x64 and Arm64, Linux and macOS. End to end with simulated agents, then real agents. Agent drift. Perf on quiet machines against baselines. Relay load and DAST on staging. Fuzzing | Lab (§6), staging | Promotion to `beta` |
-| **4 Release** | Before promotion to `stable`, or relay production | Hours to days | Migrate and roll back from the S0 snapshot. Shadow soak gate. Relay production smoke. iPhone PWA and screen-reader checklists. A release-readiness report | Lab, real devices, the owner | Promotion to `stable`; relay production approval |
+| **4 Release** | Before promotion to `stable` | Hours to days | Migrate and roll back from the S0 snapshot. Shadow soak gate. iPhone PWA and screen-reader checklists. A release-readiness report | Lab, real devices, the owner | Promotion to `stable` |
 
 **Drafts run the fast ring** (#459). Runners are what every session waits for, and a work in
 progress pushes often. So a push to a draft PR runs, in CI:
@@ -414,6 +415,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    still looks quoted or holds a control character counts as touched: one-per-line output quotes
    such a path, and `tools/AgentBridge.Quality/a"b.cs` once left the whole ring off.
    `.github/CODEOWNERS` asks the owner to review changes to every path on that list.
+   The linked `src/AgentBridge.Transport/ProfileFolders.cs` is also covered by the fixed list, global triggers and CODEOWNERS.
 
    **What this doesn't close.** On `pull_request` GitHub runs the pull request's own ci.yml, so a
    change to `.github/**` can edit this list, the whole-ring step or quality-gate's checks along
@@ -818,7 +820,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      model-verified exact-head receipts. A failed
      receipt from a poster blocks. The `copilot-waived` label is still accepted and changes
      nothing. Bot-only threads, which would still block the ruleset's 0-unresolved-threads
-     requirement, are resolved with `quality/resolve-bot-threads.ps1`.
+     requirement, are resolved with `dotnet run --project tools/AgentBridge.Quality -c Release -- resolve-bot-threads --pr <n>`.
    - A pull request can't loosen its own gate (#487, Finding 1): every trigger
      (`pull_request_target`, `status`, `workflow_run` of every other workflow, `check_suite`, a
      30-minute `schedule`, `workflow_dispatch`) runs main's copy of the workflow, which checks out
@@ -1244,12 +1246,14 @@ the CI builder's: it must have the whole shape above, which `RunnerRouting` chec
 `build/app-ci-self-test.ps1 -Publish <folder> -Result <json> [-Arm64Retry]` runs one
 existing published-app check with the same 720-second timeout and exit status; the retry
 switch only records the existing warning. CI still owns retry conditions and waiver reporting.
-`build/app-ci-sbom.ps1 -Publish <folder> -Version <version> -Runtime <rid> -Out <folder>`
-scans the existing bytes and enriches the same versioned CycloneDX file with licences.
+`dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom`
+with `--publish <folder> --version <version> --runtime <rid> --out <folder>` scans the
+existing bytes and enriches the same versioned CycloneDX file with verified licences.
 FAST's job graph, packing, uploads and failure policy stay unchanged. Build-only FAST
 activation is A3; FULL/release/Pages migration and merge-rule wiring remain A3/B.
-No CI-minutes saving is claimed by this extraction. The offline fixtures use stand-ins,
-never a real app or scanner; `CiAppJobTests` runs them in the Quality test suite.
+No CI-minutes saving is claimed by this extraction. Native `AppCiSbomTests` uses scanner
+stand-ins; `CiAppJobTests` retains the fake-app self-test fixtures. Neither runs a real
+app or scanner. The self-test/desktop/crash-diagnostics port remains a separate cut.
 
 **A3a: additive FULL graph, not complete.** `app-full.yml` is a callable-only,
 currently uncalled x64 build/pack, strict self-test and SBOM definition using the
@@ -1411,6 +1415,8 @@ This is not permission to start a watcher or bypass the no-polling rule.
 An event-driven replacement is follow-up design, not behavior retired by this port.
 
 ## 5. Coverage, timing, flakes and reports
+
+`agent-bridge-quality test-report --results DIR [--coverage-summary FILE] [--title TEXT] [--slowest N]` renders the coverage/timing Markdown and watchdog stderr annotations natively, using the Quality DLL already built by `product`. Missing or malformed result files are reported without failing the report; invalid coverage JSON shapes do not hide readable TRX counts, timings or slowest tests. Native `TestReportTests` cover the retired script's report assertions.
 
 - **Coverage** (collected since #363, no gates yet): the `dotnet-coverage` tool (Cobertura,
   pinned in `.config/dotnet-tools.json`) around `dotnet test` for .NET, with no test project
@@ -1778,8 +1784,9 @@ not a hardcoded fleet list.
 Velopack channels already exist per architecture (`build/app-channels.ps1`). Promotion
 re-publishes the same bytes into the next channel's feed, with the same digest; it never
 rebuilds. A bad build is stopped by not promoting it, and rolled back by promoting the
-previous one. The relay already works this way (staging, then production on approval). This
-section only brings the app into line with it.
+previous one. The relay promotes the staging-tested digest automatically, with production smoke
+and same-job recovery on failure ([runbook](../docs/relay-deploy.md)); no per-deploy person approval.
+The app-channel promotions proposed in this section remain separate.
 
 ## 8. The plan, in phases
 

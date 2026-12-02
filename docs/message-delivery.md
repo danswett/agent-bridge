@@ -65,10 +65,19 @@ possible retirement growth, so an acknowledgement fits even for tiny capsules.
 Explicit host acknowledgement commits ciphertext retirement; a socket send never does.
 No runtime caller, backend registration or capability advertisement uses it.
 Its document ceiling and retained receipts are foundation bounds, not approved
-production retention or the complete never-full solution. Capsule/profile,
+production retention or the complete never-full solution. Durable admission,
 relay wire/reconnect and durable host-lane integration remain separate slices.
 Receipts are never purged: document bytes impose a permanent mailbox lifetime
 ceiling, often below 1024 entries. Production admission also requires receipt GC.
+
+`DurableMessageCapsule` is an unwired, independently decryptable encryption-only
+foundation using existing P-256 device agreement, HKDF-SHA256 and AES-256-GCM.
+Versioned AAD binds account, sender host/principal, target host/session/incarnation
+and request. Missing or changed target keys refuse visibly; no resealing occurs.
+Decryption is not sender authentication or delivery authority. The separate durable
+admission profile (sender proof/signature/hash and current account/kill/device/grant
+checks), key discovery/rotation and host lane adapter remain deferred. No priority,
+prompt approval, grant renewal or `agentStoreForwardV1` advertisement is enabled.
 
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:

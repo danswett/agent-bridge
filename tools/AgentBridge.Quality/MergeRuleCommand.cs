@@ -106,7 +106,7 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
         }
     }
 
-    static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token)
+    internal static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token)
         => RunProcess(args, token, null);
 
     static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token, TimeSpan? timeout)
@@ -311,7 +311,7 @@ static class MergeRuleCommand
         {
             baseCommit = null;
         }
-        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality").Trim().Length > 0;
+        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality", "src/AgentBridge.Transport/ProfileFolders.cs").Trim().Length > 0;
         return new(head, baseCommit, dirty, otherRules);
     }
 
