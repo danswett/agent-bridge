@@ -404,16 +404,18 @@ public sealed class ReplyClearTests
                 return new(InjectionStatus.NothingTyped, "screen-changed");
             if (!plan.Sends.Any(s => s.Enter))
             {
-                Assert.Equal("\u001b[1;5F\u0015", Assert.Single(plan.Sends).Text);
+                var text = Assert.Single(plan.Sends).Text;
+                if (text != "\u001b[1;5F\u0015") { Draft += text; return new(InjectionStatus.Typed, ""); }
                 Clears++;
                 if (!Stuck && DelayedEmpty == 0) Draft = "";
                 if (AfterClear is { } after) await after();
             }
             else
             {
-                Assert.Equal("", Draft);
+                if (Draft.Length > 0) { Assert.Equal("", Assert.Single(plan.Sends).Text); }
                 Replies++;
-                Fixture.Append(events, Copilot.User(plan.Sends[0].Text, 10));
+                Fixture.Append(events, Copilot.User(Draft + plan.Sends[0].Text, 10));
+                Draft = "";
             }
             return new(InjectionStatus.Typed, "");
         }

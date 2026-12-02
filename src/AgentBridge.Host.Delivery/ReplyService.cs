@@ -581,8 +581,9 @@ public sealed partial class ReplyService : ISessionReplier
             if (request.HandoffText is { } handoff)
             {
                 if (keys.Proceed?.Invoke() is { } changed) { return Done(Stale(changed)); }
-                // UTF-8 bytes conservatively bound display cells; leave room for the rail, padding and cursor.
-                request.LimitHandoff?.Invoke(Math.Max(0, box.Rows[^1].Text.Trim().Length - 4));
+                // Bound the visible wrapped composer, not just its first row. Bytes overestimate display cells.
+                if (request.LimitHandoff?.Invoke(Math.Max(0, box.Rows[^1].Text.TrimEnd().Length - 4) * Math.Max(1, box.Rows[^1].Row - 1)) == false)
+                { return Done(Refused("the message is too large to verify in the visible composer; widen the window before delivery")); }
                 words = InjectableText.Collapse(handoff());
                 keys = keys with { Sends = [keys.Sends[0] with { Text = words }, keys.Sends[1]] };
             }
@@ -590,7 +591,7 @@ public sealed partial class ReplyService : ISessionReplier
             try
             {
                 request.KeysGoing?.Invoke();
-                result = await injector.InjectAsync(pid, keys);
+                result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) : await InjectHandoffAsync(pid, keys, words);
             }
             catch (Exception e)
             {
@@ -609,7 +610,7 @@ public sealed partial class ReplyService : ISessionReplier
         if (result.Status == InjectionStatus.Typed) { timeline.Typed(working); }
         log($"typed a reply into {Short(session.Id)} (pid {pid}){(staged.Count > 0 ? $" with {staged.Count} attachment(s)" : "")}: {keys.Describe()} -> {result.Status} {result.Detail}");
         bool Matches(string recorded) => request.HandoffText is not null
-            ? string.Equals(words, recorded.Trim(), StringComparison.Ordinal) : CopilotReply.Matches(words, recorded);
+            ? string.Equals(words, recorded, StringComparison.Ordinal) : CopilotReply.Matches(words, recorded);
         return result.Status switch
         {
             InjectionStatus.NothingTyped when retryChanged => Done(Stale(retryChangedReason)),

@@ -21,6 +21,7 @@ internal sealed record LaneNoticeEvent(LaneNotice Notice, DeliveryState? State, 
 internal sealed class LaneComposition : IDisposable
 {
     readonly Func<AgentMessagingSettings> settings;
+    readonly AsyncLocal<Lazy<AgentMessagingSettings>?> fenceSettings = new();
     readonly Func<bool> modeOn;
     readonly DeliveryGate gate;
     readonly ISessionReplier replier;
@@ -62,9 +63,20 @@ internal sealed class LaneComposition : IDisposable
 
     public bool Enabled()
     {
-        try { return modeOn() && settings().LaneDelivery; }
+        try { return modeOn() && ReadSettings().LaneDelivery; }
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
+
+    internal AgentMessagingSettings ReadSettings() => fenceSettings.Value?.Value ?? settings();
+
+    IDisposable BeginSettingsFence()
+    {
+        var before = fenceSettings.Value;
+        fenceSettings.Value = new(settings);
+        return new SettingsFence(() => fenceSettings.Value = before);
+    }
+
+    sealed class SettingsFence(Action restore) : IDisposable { public void Dispose() => restore(); }
 
     public LaneResolution Resolve()
     {
@@ -78,7 +90,7 @@ internal sealed class LaneComposition : IDisposable
                 journal = open();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate)
-                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation) };
+                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), BeginFence = BeginSettingsFence };
                 return new(LaneStatus.Ready, scheduler);
             }
             catch (Exception e) when (e is not OutOfMemoryException)

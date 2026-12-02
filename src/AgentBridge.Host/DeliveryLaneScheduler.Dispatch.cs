@@ -13,16 +13,15 @@ internal sealed partial class DeliveryLaneScheduler
     readonly HashSet<string> dispatching = [];
     sealed class TargetRateHeldException : Exception;
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
+    public Func<IDisposable>? BeginFence { private get; init; }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
-            string.IsNullOrWhiteSpace(sender.Id) || string.IsNullOrWhiteSpace(body))
+            string.IsNullOrWhiteSpace(sender.Id) || body is null)
         { return new(DeliveryOfferState.Refused, $"Target {target}: invalid offer."); }
         var id = request.ToString("D");
-        if (Invisible.First(DeliveryEnvelope.NormalizeBody(body)) is '/' or '!')
-        { return new(DeliveryOfferState.Refused, $"Target {target}: a reply cannot start with / or !; type commands at the machine."); }
         lock (sync)
         {
             if (journal.Find(request) is { } prior)
@@ -33,6 +32,10 @@ internal sealed partial class DeliveryLaneScheduler
                 { Record(target, prior.Header, body, DeliveryState.Dropped, "restart: pending payload unavailable"); }
                 return Query(request, target, sender);
             }
+            var first = Invisible.First(DeliveryEnvelope.NormalizeBody(body));
+            if (first is null) { return new(DeliveryOfferState.Refused, $"Target {target}: the reply is empty."); }
+            if (first is '/' or '!')
+            { return new(DeliveryOfferState.Refused, $"Target {target}: a reply cannot start with / or !; type commands at the machine."); }
             var revokedProof = false;
             bool Revoked() => revokedProof |= revoked?.Invoke() == true;
             if (Dispatch is null || Revoked() || !current())
@@ -120,22 +123,24 @@ internal sealed partial class DeliveryLaneScheduler
         lanes.Queueable.RemoveAll(i => i.Header.Id == id);
     }
 
-    Item[] Batch(string session, IEnumerable<Item> candidates, Item head, int limit = 16 * 1024)
+    Item[] Batch(string session, IEnumerable<Item> candidates, Item head, int limit = 16 * 1024, bool checkAuthority = true)
     {
         if (head.Sender != DeliveryClass.Agent || head.Header.Priority == "urgent") { return [head]; }
         List<Item> batch = [];
         var bytes = 0;
         foreach (var item in candidates.Take(20))
         {
-            var size = System.Text.Encoding.UTF8.GetByteCount(DeliveryEnvelope.Format(
-                item.Header with { Seq = "q9223372036854775807" }, item.Body)) + 1;
+            var size = FrameBytes(item);
             if (batch.Count > 0 && (item.Sender != DeliveryClass.Agent || bytes + size > limit ||
-                !fences.TryGetValue((session, item.Header.Id), out var authority) || authority.Revoked() || !authority.Current()))
+                checkAuthority && (!fences.TryGetValue((session, item.Header.Id), out var authority) || authority.Revoked() || !authority.Current())))
             { break; }
             batch.Add(item); bytes += size;
         }
         return [.. batch];
     }
+
+    static int FrameBytes(Item item) => System.Text.Encoding.UTF8.GetByteCount(DeliveryEnvelope.Format(
+        item.Header with { Seq = "q9223372036854775807" }, item.Body)) + 1;
 
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
@@ -148,6 +153,7 @@ internal sealed partial class DeliveryLaneScheduler
         {
             lock (sync)
             {
+                using var snapshot = BeginFence?.Invoke();
                 if (admission is null || uncertain || dispatching.Contains(session) || Head(session) is not { } head ||
                     !fences.TryGetValue((session, head.Header.Id), out authority))
                 { return LaneResult.Waiting; }
@@ -179,12 +185,14 @@ internal sealed partial class DeliveryLaneScheduler
         {
             lock (sync)
             {
+                using var snapshot = BeginFence?.Invoke();
                 var box = screen(session);
                 return !uncertain && !cancellation.IsCancellationRequested &&
                     batchCurrent() &&
                     (handedOff.Count > 0 || ReferenceEquals(Head(session), item)) &&
                     (handedOff.Count > 0 || item.Sender != DeliveryClass.Agent || TypingRate.Allows(session)) &&
-                    QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit;
+                    // After handoff the composer is filled; ReplyService owns its fresh, complete Enter fence.
+                    (handedOff.Count > 0 || QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
             }
         }
         string Handoff()
@@ -217,7 +225,8 @@ internal sealed partial class DeliveryLaneScheduler
             var result = await Dispatch!(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = string.Join(" ", batch.Select(i => i.Body)), RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, QueueSubmit = submit == SubmitKey.Queue,
                 StillCurrent = Current, HandoffText = Handoff,
-                LimitHandoff = columns => { lock (sync) { batch = Batch(session, batch, item, columns); } } }, cancellation);
+                LimitHandoff = columns => { lock (sync) { batch = Batch(session, batch, item, columns, checkAuthority: false);
+                    return FrameBytes(item) <= columns; } } }, cancellation);
             if (handedOff.Count == 0) { return LaneResult.Waiting; }
             var delivered = true;
             lock (sync)

@@ -19,18 +19,23 @@ Capacity admission is unbounded; this follow-up changes batch dispatch only. Pen
 so `pending`, restart loss and existing typing-rate limits remain truthful limitations.
 Queueable dispatch now takes a FIFO prefix of at most 20 messages and 16 KiB of
 formatted UTF-8 per handoff (a previously accepted larger single item still goes alone).
-Before reservation, the final composer width further limits the batch to one input row,
-using conservative UTF-8 sizing; single-item compatibility is unchanged. Normalized
-command-prefixed replies are refused before enqueue, regardless of FIFO position.
+Before reservation, the visible composer bounds the batch using conservative UTF-8
+sizing across wrapped rows; sizing never removes a still-fitting stale member.
+An item larger than the visible composer stays pending before reservation or typing,
+until a larger window can safely show it; nothing is pasted into a known undersized box.
+After pasting, the whole complete composer is read again and held, with its current
+footer and mode, to the separately fenced Enter. Normalized blank and command-prefixed
+new replies are refused before enqueue, regardless of FIFO position; UUID history is checked first.
 One idle boundary therefore hands off a batch, not just one message. Further batches
 wait for the existing idle/empty-input fences; no busy typing or native queue capability
 is enabled. Urgent deliveries remain individual and retain precedence. Every member
 keeps its own authenticated sender, UUID, sequence, authority fence and flushed journal
 handoff. One agent batch spends one target typing-rate slot. Revocation or authority loss in
-any selected member before handoff prevents the whole batch; a reservation failure
+any selected member before handoff prevents the whole batch. Each fence snapshots shared
+settings once while checking every member's authority and revocation; a reservation failure
 sends no keys and freezes the lane. Unconfirmed members are never replayed.
 Delivered requires the recorded prompt to retain the exact framed text and every separator,
-not merely match after whitespace collapsing.
+without trimming or whitespace collapsing.
 Protected durable payload recovery, mid-turn safe-point draining, per-sender abuse
 coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.

@@ -6,7 +6,7 @@ using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-public sealed class DeliveryLaneSchedulerTests
+public sealed partial class DeliveryLaneSchedulerTests
 {
     static readonly DeliverySender Person = new("person", Owner: true);
     static readonly GrantAudience Receiver = new(new string('a', 32), "profile");
@@ -27,6 +27,7 @@ public sealed class DeliveryLaneSchedulerTests
         public Action? Noticing;
         public bool FailWrite;
         public Action? Writing;
+        public Action? BeforeLimit;
         public int FailWriteAt = -1;
         public bool Active = true;
         public DeliverySender? LastSender;
@@ -56,6 +57,9 @@ public sealed class DeliveryLaneSchedulerTests
                     await Gate.WaitToTypeAsync(cancellation);
                     try
                     {
+                        if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
+                        BeforeLimit?.Invoke();
+                        request.LimitHandoff?.Invoke(16 * 1024);
                         if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
                         LastSender = request.Sender; LastRequireIdle = request.RequireIdle;
                         var frame = request.HandoffText!();
@@ -132,6 +136,39 @@ public sealed class DeliveryLaneSchedulerTests
         Assert.All(offers.Take(f.Sent.Count), o => Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(o.Id, "target", o.Sender).State));
         Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(offers[f.Sent.Count].Id, "target", offers[f.Sent.Count].Sender).State);
         Assert.Equal(LaneResult.Waiting, await f.Next());
+    }
+
+    [Fact]
+    public async Task A_fitting_member_that_loses_authority_during_sizing_holds_the_whole_attempt()
+    {
+        using var f = new Fake(dispatch: true);
+        var current = true;
+        var sender = new DeliverySender("agent");
+        var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", sender, "first", () => true);
+        f.Scheduler.Offer(second, "target", sender, "second", () => current);
+        f.BeforeLimit = () => current = false;
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Empty(f.Sent);
+        Assert.DoesNotContain(f.Records, r => r.State == "handoff");
+    }
+
+    [Theory]
+    [InlineData("\u2800")]
+    [InlineData("\u0301")]
+    [InlineData("\u200D")]
+    public async Task Each_invisible_body_is_refused_even_behind_visible_text_but_history_is_preserved(string body)
+    {
+        using var f = new Fake(dispatch: true);
+        var sender = new DeliverySender("agent");
+        f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "visible", () => true);
+        Assert.Equal(DeliveryOfferState.Refused, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, body, () => true).State);
+        Assert.Single(f.Records);
+        var id = Guid.NewGuid();
+        f.Journal.Write("target", new(sender.From, id.ToString(), null, f.Clock.GetUtcNow(), "normal", 0), body, DeliveryState.Enqueued);
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(id, "target", sender, body, () => false).State);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Single(f.Sent);
     }
 
     [Fact]

@@ -135,6 +135,33 @@ public sealed class AgentLiteDeliveryTests
         "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)));
 
     [Fact]
+    public async Task Each_batch_fence_reads_shared_settings_once_but_checks_every_members_authority()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
+        var reads = 0; var checks = 0; var revocations = 0; var enabled = true;
+        using var lane = new LaneComposition(() =>
+        {
+            reads++;
+            return new AgentMessagingSettings { LaneDelivery = true, Remote = enabled ? AgentMessagingSettings.OwnAccount : "off",
+                RemoteSet = true, AllowAllLaunchedTargets = true };
+        }, () => true, new DeliveryGate(), f,
+            new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add,
+            f.Clock, () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add));
+        var fence = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true)(Target);
+        for (var i = 0; i < 20; i++)
+            lane.Offer(Guid.NewGuid(), Target, new("agent" + i), "body", () => { checks++; return fence(); },
+                () => { revocations++; return false; });
+        f.OnWait = _ => { reads = 0; checks = 0; revocations = 0; };
+        f.AfterKeys = () => { Assert.Equal(2, reads); Assert.Equal(40, checks); Assert.Equal(40, revocations); };
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        lane.Offer(Guid.NewGuid(), Target, new("agent"), "later", fence);
+        f.OnWait = _ => enabled = false;
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.Single(f.Typed);
+    }
+
+    [Fact]
     public async Task With_the_lane_flag_off_a_Copilot_send_types_through_the_legacy_path()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
@@ -1336,8 +1363,19 @@ public sealed class AgentLiteDeliveryTests
             "\u257B" + new string('\u2584', width - 1), "\u2503",
             "\u2579" + new string('\u2580', width - 1), EmptyBox[^1]] };
         home.Processes.Run(AgentKind.Copilot, 42, startedAt: f.ProcessAt);
-        f.OnInject = plan => global::Fixture.Append(events,
-            Copilot.User(altered ? plan.Sends[0].Text.Replace(" [ab:", "  [ab:") : plan.Sends[0].Text, 2));
+        var pasted = "";
+        f.OnInject = plan =>
+        {
+            if (plan.Sends[0].Text.Length > 0)
+            {
+                pasted = plan.Sends[0].Text;
+                f.Rows = [f.Rows[0], "", f.Rows[2],
+                    .. Enumerable.Range(0, (pasted.Length + width - 5) / (width - 4))
+                        .Select(i => "\u2503 " + pasted.Substring(i * (width - 4), Math.Min(width - 4, pasted.Length - i * (width - 4)))),
+                    f.Rows[^2], EmptyBox[^1]];
+            }
+            else global::Fixture.Append(events, Copilot.User(altered ? pasted.Replace(" [ab:", "  [ab:") : pasted, 2));
+        };
         var gate = new DeliveryGate();
         var replier = new ReplyService(gate, f, home.Processes, new NoBridge(), new NoGuard(), f,
             new ReplyOptions { CopilotHome = home.CopilotHome, PlatformSupported = true, PreRead = false,
@@ -1349,9 +1387,10 @@ public sealed class AgentLiteDeliveryTests
         var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
         foreach (var id in ids) { lane.Offer(id, Target, sender, new string('x', 100), () => true); }
         Assert.Equal(altered ? LaneResult.Unconfirmed : LaneResult.HandedOff, await lane.DeliverNextAsync(Target));
-        var words = Assert.Single(f.Plans).Sends[0].Text;
-        Assert.True(Encoding.UTF8.GetByteCount(words) <= width - 4);
-        Assert.Equal(width == 400 ? DeliveryOfferState.Pending : altered ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered,
+        Assert.Equal(2, f.Plans.Count);
+        var words = Assert.Single(f.Plans[0].Sends).Text;
+        Assert.True(Encoding.UTF8.GetByteCount(words) <= (width - 4) * 3);
+        Assert.Equal(altered ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered,
             lane.Query(ids[1], Target, sender).State);
         Assert.Equal(altered ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered, lane.Query(ids[0], Target, sender).State);
     }
