@@ -537,6 +537,11 @@ export class SessionsPage {
     if (!link) { return null; }
     return {
       service: this.answers, replies: this.replies, stops: this.stops, hostId,
+      showWindow: (id) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.request('session.window.show', { id }, { timeoutMs: 15000 });
+      },
       capabilities: link.capabilities, readOnly: link.machine?.readOnly ?? null,
       stale: this.hosts.staleOf(hostId),
       largeAttachments: () => largeLimit(link.capabilities, this.relayMax()),

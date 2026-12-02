@@ -52,6 +52,22 @@ public sealed class LaneCompositionTests : IDisposable
     }
 
     [Fact]
+    public void Queue_reads_never_build_a_lane_and_hide_it_when_disabled()
+    {
+        var opens = 0;
+        open = () => { opens++; return Memory(); };
+        using var lane = Create();
+        Assert.False(lane.ReadQueue("t").Available);
+        Assert.Equal(0, opens);
+        lane.Offer(Guid.NewGuid(), "t", new("user"), "body", () => true);
+        Assert.Equal(1, opens);
+        Assert.Single(lane.ReadQueue("t").Messages);
+        flag = false;
+        Assert.False(lane.ReadQueue("t").Available);
+        Assert.Equal(1, opens);
+    }
+
+    [Fact]
     public void The_real_journal_opens_once_with_its_private_key_and_observers_never_build_it()
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -91,14 +107,18 @@ public sealed class LaneCompositionTests : IDisposable
         lane.Notices += _ => throw new InvalidOperationException("boom");
         lane.Notices += e => { Assert.True(release.Wait(TimeSpan.FromSeconds(10))); lock (received) { received.Add(e); } done.TrySetResult(); };
         var scheduler = lane.Resolve().Scheduler!;
-        for (var i = 0; i < 10; i++) { Assert.True(scheduler.Enqueue("t", Header(Guid.NewGuid().ToString("D")), "b", DeliveryClass.Owner)); }
-        Assert.False(scheduler.Enqueue("t", Header(Guid.NewGuid().ToString("D")), "b", DeliveryClass.Owner));
+        var revoked = false;
+        var id = Guid.NewGuid();
+        lane.Offer(id, "t", new("user"), "b", () => true, () => revoked);
+        revoked = true;
+        await scheduler.DeliverNextAsync("t");
         lock (received) { Assert.Empty(received); }
         release.Set();
         await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var notice = Assert.Single(received);
         Assert.Equal("t", notice.Notice.Target);
-        Assert.Null(notice.State);
+        Assert.Equal(DeliveryState.Dropped, notice.State);
+        Assert.Equal(DeliveryNoticeCause.RevokedAuthority, notice.Notice.Cause);
         Assert.False(notice.JournalUncertain);
         Assert.Contains(log, l => l.Contains("subscriber failed (InvalidOperationException)") && !l.Contains("boom"));
     }

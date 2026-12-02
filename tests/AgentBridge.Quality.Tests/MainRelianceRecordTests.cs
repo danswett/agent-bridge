@@ -211,12 +211,14 @@ public class MainRelianceRecordTests
 
     [Theory]
     [InlineData("in_progress:10")]
-    [InlineData("queued:3")]
-    [InlineData("waiting:40")]
     public async Task A_first_parent_still_running_is_relied_on_so_this_run_tests_only_its_own_diff(string parentRuns)
         => Assert.Equal(("c2", "2"), await Shortcut(parentRuns));
 
     [Theory]
+    [InlineData("queued:3")]
+    [InlineData("waiting:40")]
+    [InlineData("pending:3")]
+    [InlineData("requested:3")]
     [InlineData("in_progress:180")]
     [InlineData("completed:10")]
     [InlineData("completed:600")]

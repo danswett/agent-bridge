@@ -452,6 +452,8 @@ const BUILDS = {
 
 // Records the PWA neither reads nor builds through a function these tests can call, and why.
 const NOT_REPLAYED = {
+  PendingMessage: 'opt-in queue metadata; the PWA queue view is deferred (#4891)',
+  SessionQueue: 'opt-in session.get queue result; the PWA does not request it yet (#4891)',
   MachineLoadFigures: 'the local pipe\'s load.get reply, for launch admission; the PWA only talks to the relay and never receives it',
   SubscribeResult: 'the PWA waits for sessions.synced and uses nothing of this result',
   SubscribeSince: 'built only within SubscribeRequest, from what the store holds',
@@ -467,6 +469,9 @@ const NOT_REPLAYED = {
   BlobRef: 'written by the blob-store path of uploadAttachment, which needs a relay',
   ResumableIncomplete: 'read only within LaunchOptions, and not yet by the PWA (#95 S3)',
   LaunchDefaults: 'read only within LaunchOptions, where it must name an agent and a workspace offered',
+  FleetLaunchOffer: 'host registry metadata for native fleet options; the PWA does not read it',
+  FleetLaunchAgent: 'part of native fleet launch offers, not PWA launch.options',
+  FleetLaunchWorkspace: 'part of native fleet launch offers, not PWA launch.options',
   TrustAnswerRequest: 'built in ui/launch-view.js; its command is replayed in signed-command.json',
   LaunchTransfer: 'built in ui/launch-view.js; its command is replayed in signed-command.json',
   SignedCommand: 'replayed by signing signed-command.json\'s commands again',

@@ -21,6 +21,26 @@ public sealed class ProductShardWorkflowTests
     }
 
     [Theory]
+    [InlineData("ubuntu-latest", "1", "product (ubuntu-latest, 1/4)")]
+    [InlineData("ubuntu-latest", "4", "product (ubuntu-latest, 4/4)")]
+    [InlineData("windows-latest", "3", "product (windows-latest, 3/4)")]
+    [InlineData("windows-11-arm", "1", "product (windows-11-arm)")]
+    public void Product_names_preserve_the_skipped_family_prefix_and_exact_expanded_waiver(string os, string shard, string expected)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        var name = yaml.Documents[0].RootNode["jobs"]["product"]["name"].ToString();
+        Assert.StartsWith("product (${{ matrix.", name, StringComparison.Ordinal);
+        var expression = name["product (${{".Length..^3];
+        var value = MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?>
+        {
+            ["matrix.os"] = os, ["matrix.shard"] = shard,
+        });
+        Assert.Equal(expected, $"product ({value})");
+    }
+
+    [Theory]
     [InlineData("shard: [1, 2, 3, 4]", "shard: [1, 2, 3]")]
     [InlineData("- { os: windows-11-arm, shard: 4 }", "- { os: windows-11-arm, shard: 1 }")]
     [InlineData("needs: [plan, product]", "needs: [product]")]

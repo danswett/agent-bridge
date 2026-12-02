@@ -18,6 +18,41 @@ Corruption reads empty with a log warning. Deduplication, provenance and authori
 are unchanged; unknown never authorizes a relaunch.
 The launch ledger retains used request IDs for 30 days (4096 entries); at capacity it refuses new IDs rather than evicting unexpired ones.
 
+## Opt-in one-shot Copilot launches
+
+`session.launch` accepts `oneShot: true` for a new direct Copilot session with a
+prompt, only when `launch.options.agents[].oneShot` advertises support. It selects
+Copilot's non-interactive `-p` mode and `--no-ask-user`; ordinary launches remain
+interactive. Agency, Claude, Codex, resumes, transfers, `fleetName` and configured
+`extraArgs` are not supported in this mode; `fleetName` is refused before a process
+starts because a completed turn may never be listed for naming. Local-agent options
+do not advertise this mode while their launch route is held. This is not a host stop-on-idle timer: the CLI
+exits itself when the turn ends.
+
+The launch follower uses fresh unblocked transcript activity instead of an
+interactive-ready screen, including after process exit. Discovery still retires
+exited sessions normally, without a synthetic live registry entry or a stop.
+The retained launch outcome stays `started`; a status read can correctly show
+`registered: false` once the session has exited. This does not certify the work
+or verdict delivery, nor does it suppress actual agent errors.
+Provenance retains the known launched process even without discovery; a running
+launch is still followed for discovery's process binding. An undiscovered exit
+leaves no unfinished record to block an ordinary resume.
+Once proved, launch stays `started` even if later transcript reads fail or show a
+question. Transcript proof is not registry registration: a running undiscovered
+process keeps its pending-launch discovery exemption until it registers or
+following ends.
+
+Reviewer activation and role defaults remain **held**, pending a separate
+delivery/completion gate and an authorized canary. Neither the fleet wrapper nor
+`-BriefRole reviewer` selects this mode yet. The follow-on gate must require a
+verdict send to Quality returning 0 (delivered) or 6 (accepted in Quality's durable
+queue), and a verdict handoff file before exit; any other result or no send must
+keep the reader alive and flag the failure. A prompt instruction alone is not
+that gate. Builders and standing leads remain interactive by default.
+
+## Remote launch route
+
 `session.launch` and `launch.options` ([contract](protocol/v1-launch.md)) start or resume an
 agent session from another device, the way agent-ha-bridge's launch card does. A session from
 another machine is a launch too: [host-transfer.md](host-transfer.md). So is a press of Launch on
@@ -171,10 +206,10 @@ a lapsed raise a new 4 hours.
 
 | Limit | Default | Bounds | What to watch |
 |---|---|---|---|
-| `launchesPerOriginPerHour`, `launchesPerMachinePerHour` | 3, 10 | 1 up to the default (lower only) | `rate-limited` refusals and their retry delay in the launch audit |
-| `launchAttemptsPerOriginPerHour` | 20 | 1 up to the default (lower only) | the same `rate-limited` refusals: every distinct request spends an attempt |
-| `liveAgentLaunched` | 6 | 1 up to the default (lower only) | `live-limit` refusals |
-| `agentLaunchedIdleHours` | 2 | 1 up to the default (lower only) | nothing yet: the idle end is not wired, so no session is ended for idling |
+| `launchesPerOriginPerHour`, `launchesPerMachinePerHour` | 3, 10 | 1 to 60 each | `rate-limited` refusals and their retry delay in the launch audit |
+| `launchAttemptsPerOriginPerHour` | 20 | 1 to 120 | the same `rate-limited` refusals: every distinct request spends an attempt |
+| `liveAgentLaunched` | 6 | 1 to 60 | `live-limit` refusals |
+| `agentLaunchedIdleHours` | 2 | 1 to 24 | nothing yet: the idle end is not wired, so no session is ended for idling |
 | `fleetPerHour`, `liveFleetWorkers` | 8, 6 | 1 to 60 (the owner can raise them) | the cap refusal ("fleet launch limit: ... limits in force: ...") and its `fleet.launch.cap` audit row; how many workers run |
 
 The same key also holds the message limits (`maxDepth` 3, `conversationMessages` 20, `conversationMinutes` 60, `perPairPerMinute` 6, `perTargetPerMinute` 12; each can only
@@ -190,10 +225,14 @@ other; removing the block and writing the same values again does not. A raise ab
 are each an audit row (`fleet.limit.raise`, best effort; the lapse is written at the first read after the expiry, if the block is still there), and a cap refusal while
 it lasts names it ("limits in force: 20 an hour, 12 live; temporary raise until 14:00 UTC"). Once the host has recorded the lapse, setting the clock back does not bring
 the raise back; setting it back before then can make the raise last longer. If the stamp cannot be read or written, the raise is ignored; a damaged `limit-raise.json`
-is left for the person to delete. The agent-launch limits above have no raise: their default is also their ceiling.
+is left for the person to delete. The agent-launch limits above have no temporary raise block.
 
-The hourly defaults and ceilings are 3 launches per agent, 10 per machine and 20
-attempts per agent; they may be lowered, never made unlimited. The gate reads changes
+The defaults remain 3 launches per agent, 10 per machine and 20 attempts per agent.
+A person can configure higher values within the table's finite ceilings; invalid values
+refuse agent launch, never clamp or become unlimited. Raise the attempt budget too when
+more than 20 launches per origin per hour are intended. Existing grants keep their own
+person-approved caps: raising host policy never widens them. These are authorization bounds,
+not launch targets or a new automatic machine-health admission gate. The gate reads changes
 on its next check and records `rate-limited` refusals with the retry delay and caps in
 force. Watch refusal counts and retry delays in the launch audit before and after a
 change. Refusal audit records share the pipe's per-principal windowing: 60 per hour,
