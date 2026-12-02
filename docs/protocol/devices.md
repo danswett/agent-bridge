@@ -605,6 +605,7 @@ socket under its existing frame rate. Large puts/gets must start with the exact 
 `{"t":"records.put"` / `{"t":"records.get-result"` prefix and fit 525328 UTF-8 bytes
 (including worst-case JSON escaping of base64); the decoded body is still limited to 65536 bytes;
 other text/binary frame bounds are unchanged. Logs contain only sizes and closed codes.
+Clients reject duplicate `t` members and recheck the bound against the parsed type.
 The per-account 1 MiB total and 30-writes/minute limit are the next slice, not implemented here.
 
 ## Pinned person devices

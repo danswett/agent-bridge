@@ -3,7 +3,11 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Relay;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace AgentBridge.Transport.Tests;
@@ -129,6 +133,43 @@ public sealed class RecordFramesTests
         await device.Relay.SendRawAsync(data, type == "binary" ? WebSocketMessageType.Binary : WebSocketMessageType.Text);
         await device.Relay.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(CloseCodes.TooLarge, (int?)device.Relay.CloseStatus);
+    }
+
+    [Theory]
+    [InlineData(true, 128)]
+    [InlineData(true, Wire.MaxRecordFrame + 1)]
+    [InlineData(false, Wire.MaxRecordFrame + 1)]
+    [InlineData(false, Wire.MaxRecordFrame)]
+    public async Task Record_replies_reject_duplicate_types_and_obey_their_own_bound(bool duplicate, int size)
+    {
+        var send = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        await using var relay = builder.Build();
+        relay.UseWebSockets();
+        relay.Map("/v1/ws", async (HttpContext ctx) =>
+        {
+            using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
+            using var hello = JsonDocument.Parse((await Wire.ReceiveAsync(ws, Wire.MaxControl, default))!.Value.Data);
+            using var eph = P256KeyPair.Generate();
+            await ws.SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "challenge", eph = Wire.Hex(eph.Public), nonce = Wire.Hex(new byte[32]), account = "1" }), WebSocketMessageType.Text, true, default);
+            await Wire.ReceiveAsync(ws, Wire.MaxControl, default);
+            var device = Wire.DeviceId(Wire.Unhex(hello.RootElement.GetProperty("pub").GetString()!));
+            await ws.SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "ready", device, account = "1", login = "x" }), WebSocketMessageType.Text, true, default);
+            await send.Task;
+            var prefix = (duplicate ? "{\"t\":\"roster\"," : "{") + "\"t\":\"records.get-result\",\"padding\":\"";
+            await ws.SendAsync(Encoding.UTF8.GetBytes(prefix + new string('x', size - prefix.Length - 2) + "\"}"), WebSocketMessageType.Text, true, default);
+            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, null, default);
+        });
+        await relay.StartAsync();
+        using var key = P256KeyPair.Generate();
+        await using var client = await RelayClient.ConnectAsync(new Uri(relay.Urls.First()), "t", key, "client", "app");
+        var received = false;
+        client.Unhandled += _ => received = true;
+        send.SetResult();
+        await client.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(!duplicate && size <= Wire.MaxRecordFrame, received);
     }
 
     [Theory]
