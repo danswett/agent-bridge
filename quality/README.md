@@ -1231,6 +1231,19 @@ activation is A3; FULL/release/Pages migration and merge-rule wiring remain A3/B
 No CI-minutes saving is claimed by this extraction. The offline fixtures use stand-ins,
 never a real app or scanner; `CiAppJobTests` runs them in the Quality test suite.
 
+**A3a: additive FULL graph, not complete.** `app-full.yml` is a callable-only,
+currently uncalled x64 build/pack, strict self-test and SBOM definition using the
+A2 helpers. It revalidates the successful main-push FAST run's exact SHA and
+version counter before checkout; its artifacts have separate `full-` names.
+It snapshots the published bytes before running the app and grants no signing
+or release writes. Its caller must grant `actions: read` and `contents: read`.
+Both preparatory jobs are cataloged alongside the existing FAST app entries;
+FAST, `full-gate`, release and Pages contracts are unchanged.
+Installer/signing/provenance (A3b), publication and
+attestation (A3c), and activation/FAST removal/gate migration (B) remain pending;
+the existing three-stage self-test/join activation is not implemented by A3a.
+`pwsh build/test-app-full.ps1` exercises only its guard with fake metadata.
+
 ### Independent review depth
 
 The [owner-approved #929 rule](https://github.com/danswett/agent-bridge/issues/929#issuecomment-6668478876)
