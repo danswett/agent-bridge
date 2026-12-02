@@ -40,11 +40,35 @@ Verify the author at its named verified frontier through the roster's person adm
 and presence rules, not a self-supplied public key; the current issuer must also remain
 ACTIVE now. An arbitrary ephemeral wrap is NOT an authenticated key.
 
+**Activation prerequisite: retained manifest history (not implemented).** In addition
+to the current `manifest/epoch` singleton, retain EVERY signed manifest wrapper as an
+immutable epoch-history record: kind `manifest`, id
+`hex(SHA-256(bodyBytes)[0..15])` (32 lowercase hex, within order-records.md's id limit).
+Use the body hash, not the key's epoch id: a successor may retain the key/id but still
+needs its own history record. The body and signed wrapper shape above do not change.
+Create history records only if absent; an existing record must verify and have the
+same full body hash, otherwise refuse, never overwrite. The shortened id is a locator,
+not the authenticated hash. Retain all predecessors for the life of the account key,
+including history across key rotations; ordinary record aging/eviction cannot remove
+them. Initial publication and every section 5 cutover MUST atomically retain the
+signed history record alongside the singleton, wraps and replacement records.
+
 Persist the accepted manifest hash/chain, roster frontier and generation durably.
 Accept only the current verified frontier and a chain extending the pinned manifest;
 same body is idempotent, a rollback, fork or different genesis refuses. A new device
 gets the current manifest hash from its approving peer over their authenticated
 enrollment channel; the relay alone cannot choose its first trust anchor.
+Before accepting a newer manifest, walk its `previous` links through the immutable
+history records until the exact pinned body hash is reached. Derive each predecessor's
+locator from the decoded `previous` hash as above, check its FULL SHA-256 body hash
+against that link, and verify every manifest signature and presence assertion against
+its named verified historical roster frontier. Historical issuers need authority at
+that frontier; the current issuer still must be ACTIVE now. Thus a device pinned at
+M0 can verify M2 through retained M1 even while the publishing device is offline.
+A missing, unavailable or invalid predecessor, a cycle, or reaching genesis before
+the pin fails closed to the existing roster re-verification path in devices.md:
+keep the pin, authenticated cache and pending edits, show "Not fully synced", and
+accept no newer manifest. Never silently re-pin or let the relay supply a new anchor.
 After a roster change, reconcile its verified history and authorize a successor manifest
 at the new frontier. Additions may retain the key/id; ANY removal requires section 5.
 Relay versions/timestamps alone prove neither authenticity nor freshness. Withholding
