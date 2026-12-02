@@ -113,6 +113,33 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Theory]
+    [InlineData(null, "result")]
+    [InlineData("result", "outcome")]
+    [InlineData(null, "usage")]
+    [InlineData("usage", "hourly")]
+    [InlineData("usage", "daily")]
+    [InlineData("usage", "live")]
+    public async Task Receipt_fields_keep_protocol_case_insensitivity(string? parent, string field)
+    {
+        var receipt = JsonSerializer.SerializeToNode(Receipt(true), ProtocolJson.Options)!.AsObject();
+        var fields = parent is null ? receipt : receipt[parent]!.AsObject();
+        Assert.True(fields.Remove(field, out var value));
+        fields.Add(field.ToUpperInvariant(), value);
+        var launches = 0;
+        var result = await Run(Flags, (op, _) =>
+        {
+            if (op == LaunchProtocol.Launch) { launches++; }
+            return Task.FromResult(op == LaunchProtocol.Launch
+                ? JsonSerializer.SerializeToElement(receipt) : JsonSerializer.SerializeToElement(new { }));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal("started", result.Json.GetProperty("outcome").GetString());
+        Assert.True(result.Json.GetProperty("registered").GetBoolean());
+        Assert.Equal(2, result.Json.GetProperty("remaining").GetProperty("hour").GetInt32());
+        Assert.Equal(1, launches);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Lost_or_malformed_launch_response_is_uncertain_sanitized_and_never_retried(bool malformed)

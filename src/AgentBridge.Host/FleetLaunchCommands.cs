@@ -152,7 +152,8 @@ public static class FleetLaunchCommands
     internal static FleetLaunchReceipt? ReadReceipt(JsonElement data)
     {
         // Check the raw peer fields before normalization can turn missing fields into explicit defaults.
-        if (!HasFields(data, "result") || !HasFields(data.GetProperty("result"), "outcome")
+        if (!HasFields(data, "result") || !HasFields(data.EnumerateObject()
+                .Single(p => p.Name.Equals("result", StringComparison.OrdinalIgnoreCase)).Value, "outcome")
             || data.EnumerateObject().Any(p => p.Name.Equals("usage", StringComparison.OrdinalIgnoreCase)
                 && p.Value.ValueKind != JsonValueKind.Null && !HasFields(p.Value, "hourly", "daily", "live")))
         { throw new JsonException("invalid receipt"); }
@@ -160,6 +161,7 @@ public static class FleetLaunchCommands
     }
 
     static bool HasFields(JsonElement data, params string[] fields) =>
-        data.ValueKind == JsonValueKind.Object && fields.All(field => data.TryGetProperty(field, out _))
+        data.ValueKind == JsonValueKind.Object && fields.All(field => data.EnumerateObject()
+            .Any(p => p.Name.Equals(field, StringComparison.OrdinalIgnoreCase)))
         && !data.EnumerateObject().GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() != 1);
 }

@@ -1140,6 +1140,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
 
     [Theory]
     [InlineData("valid", 0)]
+    [InlineData("mixed-case", 0)]
     [InlineData("zero-usage", 0)]
     [InlineData("refused", 5)]
     [InlineData("outcome", 7)]
@@ -1174,6 +1175,17 @@ public sealed class AgentPipeLaunchTests : IDisposable
             }
             else if (shape == "duplicate-usage") { raw["usage"]!["Hourly"] = 0; }
             else if (shape == "duplicate-root") { raw["Registered"] = true; }
+            else if (shape == "mixed-case")
+            {
+                foreach (var fields in new[] { raw["result"]!.AsObject(), raw["usage"]!.AsObject(), raw })
+                {
+                    foreach (var field in fields.ToArray())
+                    {
+                        fields.Remove(field.Key);
+                        fields.Add(field.Key.ToUpperInvariant(), field.Value);
+                    }
+                }
+            }
             return Task.FromResult(JsonSerializer.SerializeToElement(raw));
         });
         var input = SenderInput(s.Grant);
