@@ -81,6 +81,11 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               Prints release or dev from assembly metadata in a DLL or the exact
               lib/app/agent-bridge-host.dll entry of a nupkg. Never loads or executes
               the assembly; does not verify signing or publisher identity.
+          nuget-mirror-config --out FILE [--mode generic|ab-ci] [--source-file FILE]
+              Offline XML generation only: source text comes verbatim from stdin or a fixture
+              file, never an argument. Requires an owned, new output file; applies no settings.
+              Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
+              host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
         """;
 
     [Theory]
@@ -109,6 +114,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [InlineData("trivy-db", null, "trivy-db needs --cache-dir or TRIVY_CACHE_DIR.")]
     [InlineData("release-spacing", 2, "spacing undetermined")]
     [InlineData("host-build-identity", 2, "host-build-identity: error:")]
+    [InlineData("nuget-mirror-config", 2, "nuget-mirror-config: invalid options/source or unreadable input/unwritable new output.")]
     public void Every_existing_verb_dispatches_to_its_original_handler(string verb, int? expectedCode, string expectedText)
     {
         Directory.CreateDirectory(Path.Combine(Repo, "quality"));
