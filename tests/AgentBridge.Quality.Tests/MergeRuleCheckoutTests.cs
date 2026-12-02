@@ -15,9 +15,10 @@ public sealed class MergeRuleCheckoutTests : GitRepoTestBase
         try
         {
             Directory.SetCurrentDirectory(Repo);
+            var configPath = Path.Combine(ChangedFiles.RepoRoot(Repo), "quality", "merge-rule.yml");
             var read = typeof(MergeRuleCommand).GetMethod("ReadCheckout", BindingFlags.Static | BindingFlags.NonPublic)!;
             MergeRuleCommand.CheckoutFacts Checkout() =>
-                (MergeRuleCommand.CheckoutFacts)read.Invoke(null, ["main", Path.Combine(Repo, "quality", "merge-rule.yml")])!;
+                (MergeRuleCommand.CheckoutFacts)read.Invoke(null, ["main", configPath])!;
             var clean = Checkout();
             Assert.False(clean.Dirty);
             Assert.Equal(clean.Head, clean.BaseCommit);
