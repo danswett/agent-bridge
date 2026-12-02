@@ -1,4 +1,1 @@
-{"Order":100,"Args":["--help"],"Code":0,"Text":"publish-pending --repository","Usage":[
-  "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.]",
-  ""
-]}
+{"Order":100,"Args":["--help"],"Code":0,"Text":"publish-pending --repository","Usage":["  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.]",""]}

@@ -39,6 +39,7 @@ public sealed class PublishPendingCommandTests
                 path.Contains("/compare/", StringComparison.Ordinal) ? Ancestry : "");
         }
         public void NoPost() => Assert.DoesNotContain(Calls, c => c.Contains("POST"));
+        public void Refuses(string expected) { Assert.Equal(expected, Check()); NoPost(); }
     }
     [Fact]
     public void Waived_red_run_reruns_only_its_publish_job_with_the_original_api_arguments()
@@ -56,11 +57,8 @@ public sealed class PublishPendingCommandTests
     [InlineData("Quality-gate", "success")]
     [InlineData("quality-gate", "failure")]
     [InlineData("publish", "success")]
-    public void Missing_case_mismatched_failed_or_duplicate_jobs_refuse(string gate, string conclusion)
-    {
-        var f = new Fixture { JobList = Jobs(gate, conclusion) };
-        Assert.Equal("no finished run of main's newest 5 built, checked and handed its app to publish", f.Check()); f.NoPost();
-    }
+    public void Missing_case_mismatched_failed_or_duplicate_jobs_refuse(string gate, string conclusion) =>
+        new Fixture { JobList = Jobs(gate, conclusion) }.Refuses("no finished run of main's newest 5 built, checked and handed its app to publish");
     [Fact]
     public void Only_the_five_newest_completed_runs_are_considered_in_descending_number_order()
     {
@@ -70,12 +68,9 @@ public sealed class PublishPendingCommandTests
             f.Calls.Skip(1).Select(c => c[1]));
     }
     [Fact]
-    public void Selection_skips_bad_newer_completed_runs_and_ignores_older_running_runs()
-    {
-        var f = new Fixture { Runs = Run(19, "in_progress") + "\n" + Run() + "\n" + Run(21),
-            JobsFor = path => path.Contains("/21/", StringComparison.Ordinal) ? Jobs() + "\n" + Jobs() : Jobs() };
-        Assert.Equal("re-ran run 20's publish job for v0.1.20", f.Check());
-    }
+    public void Selection_skips_bad_newer_completed_runs_and_ignores_older_running_runs() =>
+        Assert.Equal("re-ran run 20's publish job for v0.1.20", new Fixture { Runs = Run(19, "in_progress") + "\n" + Run() + "\n" + Run(21),
+            JobsFor = path => path.Contains("/21/", StringComparison.Ordinal) ? Jobs() + "\n" + Jobs() : Jobs() }.Check());
     [Theory]
     [InlineData(2.999, true)]
     [InlineData(3, false)]
@@ -97,30 +92,21 @@ public sealed class PublishPendingCommandTests
     [InlineData("v0.1.20")]
     [InlineData("v0.2.1")]
     [InlineData("V0.1.20")]
-    public void Equal_or_higher_numeric_release_blocks(string tag)
-    {
-        var f = new Fixture { Releases = Release(tag) };
-        Assert.Equal($"v0.1.20, main's newest green run's, is released or behind v{tag[1..]}", f.Check()); f.NoPost();
-    }
+    public void Equal_or_higher_numeric_release_blocks(string tag) =>
+        new Fixture { Releases = Release(tag) }.Refuses($"v0.1.20, main's newest green run's, is released or behind v{tag[1..]}");
     [Theory]
     [InlineData("behind")]
     [InlineData("identical")]
     [InlineData("diverged")]
     [InlineData("Ahead")]
-    public void Only_exact_ahead_ancestry_is_accepted(string status)
-    {
-        var f = new Fixture { Releases = Release(), Ancestry = status };
-        Assert.Equal($"{Sha} doesn't follow v0.1.19's commit ({status})", f.Check()); f.NoPost();
-    }
+    public void Only_exact_ahead_ancestry_is_accepted(string status) =>
+        new Fixture { Releases = Release(), Ancestry = status }.Refuses($"{Sha} doesn't follow v0.1.19's commit ({status})");
     [Theory]
     [InlineData("tag\n" + Sha)]
     [InlineData("commit\nABCDEF0123456789abcdef0123456789abcdef01")]
     [InlineData("commit")]
-    public void Unreadable_or_annotated_release_refs_warn_without_rerunning(string reference)
-    {
-        var f = new Fixture { Releases = Release(), Reference = reference };
-        Assert.Equal("::warning::nothing re-run this time: couldn't read v0.1.19's commit; the next check tries again", f.Check()); f.NoPost();
-    }
+    public void Unreadable_or_annotated_release_refs_warn_without_rerunning(string reference) =>
+        new Fixture { Releases = Release(), Reference = reference }.Refuses("::warning::nothing re-run this time: couldn't read v0.1.19's commit; the next check tries again");
     [Theory]
     [InlineData(14.9, true)]
     [InlineData(15, false)]
@@ -133,11 +119,8 @@ public sealed class PublishPendingCommandTests
     [Theory]
     [InlineData("bad", "couldn't read other's publication time ('bad')")]
     [InlineData("2026-12-01T20:01:00Z", "other's publication time 2026-12-01T20:01:00.0000000+00:00 is in the future")]
-    public void Invalid_or_future_publication_times_warn(string at, string message)
-    {
-        var f = new Fixture { Releases = Release("other", at: at) };
-        Assert.Equal($"::warning::nothing re-run this time: {message}; the next check tries again", f.Check()); f.NoPost();
-    }
+    public void Invalid_or_future_publication_times_warn(string at, string message) =>
+        new Fixture { Releases = Release("other", at: at) }.Refuses($"::warning::nothing re-run this time: {message}; the next check tries again");
     [Theory]
     [InlineData("/workflows/")]
     [InlineData("/jobs?")]
