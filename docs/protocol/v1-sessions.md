@@ -83,6 +83,7 @@ with the wrong type):
 | `HelloResult` | `protocol` | |
 | `MachineInfo` | `id` | |
 | `Session` | `id`, `machine` | |
+| `PendingMessage` | `request` | `sender` |
 | `SessionLoad` ([v1-machine-load.md](v1-machine-load.md)) | `session` | |
 | `Subagent` | `id` | |
 | `ToolCall` | `id` | |
@@ -355,6 +356,9 @@ Request `data`: `{ "id": "<session id>" }`. Result: the full `Session`, or
 With `"include": "queue"`, a person's read also returns `queue` on the `Session`.
 It describes only the host's current in-memory pending lane, not the agent terminal's
 own queue. Agent callers on the local pipe are refused this content-bearing read.
+With trusted-peer enforcement enabled, only a relay peer pinned as `person` may
+request it; `service` (including the HA connector) and `host` roles are refused.
+With enforcement off (legacy mode), every relay peer can request it.
 Without this opt-in, lists, subscriptions and ordinary gets are unchanged.
 `queue` has `available`, `durable: false`, `count`, `messages` and `truncated`.
 Unavailable means the lane is disabled or not yet built; its zero count is not
@@ -362,7 +366,7 @@ proof that no messages exist elsewhere. Reading never opens a journal or enables
 Messages carry `request`, `sender` (the envelope's display provenance, not verified
 identity), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
 `sizeBytes` (the normalized delivery body's UTF-8 bytes), and `preview` (normalized
-first line of the offered body, at most 160 UTF-8 bytes). Sender display is capped
+first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
 at 192 UTF-8 bytes. Urgent entries use delivery precedence, then queueable FIFO.
 At most 20 messages and 8 KiB of queue JSON are returned; `count` is the complete
 pending count, and `truncated` says entries were omitted. The host reserves space
