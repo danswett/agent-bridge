@@ -17,9 +17,10 @@ public sealed class LiteLaunchLogTests : IDisposable
     readonly P256KeyPair key = P256KeyPair.Generate();
     readonly List<string> log = [];
     SessionProcess? process = new(42, DateTimeOffset.UnixEpoch.AddTicks(1234567));
+    bool ended;
     public LiteLaunchLogTests() => Directory.CreateDirectory(root);
     public void Dispose() { key.Dispose(); Directory.Delete(root, true); }
-    LiteLaunchLog Open() => new(id => id == Id ? process : null, root, key, log.Add);
+    LiteLaunchLog Open() => new(id => id == Id ? process : null, root, key, log.Add, _ => ended);
     static void Launch(LiteLaunchLog launches, string mode = LaunchProtocol.Ask) =>
         launches.Launched(Id, new LaunchedWith { Agent = "copilot", Permissions = mode });
     static Task<GateDecision> All(LiteLaunchLog launches, AgentMessagingSettings settings) =>
@@ -36,6 +37,33 @@ public sealed class LiteLaunchLogTests : IDisposable
         Launch(Open());
         Assert.True((await new ForcedAskGate(Open()).CheckAsync(null!, Id)).Allowed);
         Assert.Single(Directory.GetFiles(root));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Unknown_discovery_or_start_time_keeps_evidence_but_never_authorises_capture(bool unknownStart)
+    {
+        Launch(Open()); var original = process;
+        var path = Path.Combine(root, LiteLaunchLog.FileName); var evidence = File.ReadAllBytes(path);
+        process = unknownStart ? process! with { StartedAt = null } : null;
+        var launches = Open(); launches.Prune();
+        Assert.Null(launches.Capture(Id));
+        Assert.Null(launches.PermissionsOf(Id));
+        Assert.Equal(evidence, File.ReadAllBytes(path));
+        process = original;
+        Assert.Equal(LaunchProtocol.Ask, launches.PermissionsOf(Id));
+        Assert.Equal(LaunchProtocol.Ask, Open().PermissionsOf(Id));
+    }
+
+    [Fact]
+    public void Native_exit_probe_distinguishes_live_exact_process_from_exit_and_reuse()
+    {
+        using var current = System.Diagnostics.Process.GetCurrentProcess();
+        var bound = new SessionProcess(current.Id, new DateTimeOffset(current.StartTime.ToUniversalTime()));
+        Assert.False(LiteComposition.ProcessEnded(bound));
+        Assert.True(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddTicks(1) }));
+        Assert.True(LiteComposition.ProcessEnded(bound with { Id = int.MaxValue }));
     }
 
     [Theory]
@@ -115,9 +143,9 @@ public sealed class LiteLaunchLogTests : IDisposable
     [Fact]
     public void A_dead_session_is_pruned_and_an_unknown_start_time_never_counts()
     {
-        Launch(Open()); var original = process; process = null;
+        Launch(Open()); var original = process; process = null; ended = true;
         Assert.Null(Open().PermissionsOf(Id));
-        process = original; Assert.Null(Open().PermissionsOf(Id));
+        process = original; ended = false; Assert.Null(Open().PermissionsOf(Id));
         process = process! with { StartedAt = null };
         var launches = Open(); Launch(launches); Assert.Null(launches.PermissionsOf(Id));
     }

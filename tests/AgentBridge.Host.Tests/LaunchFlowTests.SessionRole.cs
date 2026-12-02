@@ -10,6 +10,58 @@ public sealed partial class LaunchFlowTests
     const string Roled = "78787878-7878-4878-8878-787878787878";
 
     [Theory]
+    [InlineData("lead")]
+    [InlineData("builder")]
+    [InlineData("reviewer")]
+    [InlineData("helper")]
+    public async Task A_display_role_is_an_explicit_persisted_launcher_claim_not_coordinator_authority(string role)
+    {
+        var result = await Launcher(Config()).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(),
+            Agent = "copilot", Workspace = "App", DisplayRole = role, SessionRole = "one-shot" }, "phone");
+        Assert.True(result.Outcome == LaunchOutcome.Started, result.Reason);
+        var restarted = Launcher(Config());
+        var process = source.ProcessOf(result.Session!)!;
+        Assert.Equal(role, restarted.DisplayRoleOf(result.Session!, process));
+        Assert.Null(restarted.DisplayRoleOf(result.Session!, process with { Id = process.Id + 1 }));
+        Assert.Equal("one-shot", restarted.SessionRoleOf(result.Session!, process));
+        Assert.Null(restarted.LaunchRole(result.Session!));
+    }
+
+    [Fact]
+    public void Display_role_binding_requires_registration_and_agreement_and_preserves_only_same_session_metadata()
+    {
+        var provenance = new LaunchProvenance(null, logged.Enqueue);
+        var request = Guid.NewGuid();
+        var process = new SessionProcess(10, DateTimeOffset.UnixEpoch.AddDays(1));
+        provenance.Preparing(request, Roled, displayRole: "reviewer");
+        Assert.Null(provenance.DisplayRoleOf(Roled, process));
+        Assert.Null(provenance.DisplayRoleKept(Roled));
+        provenance.Bound(request, Roled, process);
+        Assert.Equal("reviewer", provenance.DisplayRoleKept(Roled));
+        Assert.Null(provenance.DisplayRoleKept(FleetId));
+        Assert.Null(provenance.DisplayRoleOf(Roled, process with { StartedAt = process.StartedAt!.Value.AddSeconds(1) }));
+        var resumed = Guid.NewGuid();
+        provenance.Preparing(resumed, Roled, displayRole: provenance.DisplayRoleKept(Roled));
+        var next = process with { Id = 11 };
+        provenance.Bound(resumed, Roled, next);
+        Assert.Equal("reviewer", provenance.DisplayRoleOf(Roled, next));
+        var conflict = Guid.NewGuid();
+        provenance.Preparing(conflict, Roled, displayRole: "builder");
+        Assert.Null(provenance.DisplayRoleOf(Roled, next));
+        provenance.Bound(conflict, Roled, next);
+        Assert.Null(provenance.DisplayRoleOf(Roled, next));
+        Assert.Null(provenance.DisplayRoleKept(Roled));
+    }
+
+    [Theory]
+    [InlineData("boss", null)]
+    [InlineData("Builder", null)]
+    [InlineData("", null)]
+    [InlineData("builder", Roled)]
+    public void Invalid_display_roles_and_resume_overrides_are_refused(string role, string? resume) =>
+        Assert.NotNull(LaunchProtocol.Check(new LaunchRequest { Request = Guid.NewGuid().ToString(), DisplayRole = role, Resume = resume }));
+
+    [Theory]
     [InlineData("boss", null, false, "unknown sessionRole")]
     [InlineData("One-Shot", null, false, "unknown sessionRole")]
     [InlineData("", null, false, "unknown sessionRole")]

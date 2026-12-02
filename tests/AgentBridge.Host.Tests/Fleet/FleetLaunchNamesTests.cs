@@ -47,6 +47,11 @@ public sealed class FleetLaunchNamesTests : IDisposable
     [InlineData("SG Worker 1", false, """{/* config */"fleetNames":{"launchRule":"on"}}""")]
     [InlineData("SG Worker 1", false, """{"other":true,}""")]
     [InlineData("SG Worker 1", false, """{"fleetNames":{"launchRule":"on",},}""")]
+    [InlineData("Build api-fix (review)+1")]
+    [InlineData("SG Builder roster-identity-1 Chief")]
+    [InlineData("SG Builder 10000")]
+    [InlineData("SG Reviewer AA")]
+    [InlineData("sg Quality Lead")]
     public async Task A_new_launch_publishes_only_its_explicit_name_and_logs_the_caller_without_prompt_text(string name, bool unreadable = false, string? json = null)
     {
         if (json is not null) { File.WriteAllText(Config, json); }
@@ -66,12 +71,13 @@ public sealed class FleetLaunchNamesTests : IDisposable
 
     [Theory]
     [InlineData("")]
-    [InlineData("SG Builder 10000")]
-    [InlineData("SG Reviewer AA")]
-    [InlineData("sg Quality Lead")]
+    [InlineData("bad/name")]
+    [InlineData("bad:name")]
+    [InlineData("   ")]
+    [InlineData("12345678901234567890123456789012345678901234567890123456789012345")]
     [InlineData(" SG Quality Lead")]
     [InlineData("SG Quality Lead\n")]
-    public async Task Names_outside_the_fixed_list_never_start_a_session(string name)
+    public async Task Invalid_or_unbounded_names_never_start_a_session(string name)
     {
         Assert.Equal(LaunchOutcome.Refused, (await policy.RunAsync(Ask(name), "fixture", Start)).Outcome);
         Assert.Empty(source.Sessions);

@@ -2,11 +2,12 @@
 Status, 2026-11-30 PT: Phase 1 S1-S6 are merged, including production Lite composition, dispatch, notices and shutdown wiring; `agentMessaging.laneDelivery` remains default off and enabling is a separate owner act. Native Copilot queue submission/qualification remains unwired. Inputs: #2568
 rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 6867540072. **Change**: a departure, with ID-first addressing approved below.
 
-With the flag on, an authorized busy Copilot send is held in the **host's** memory-only queue as `pending`.
+With the flag on, an authorized busy Copilot send with a verified process binding is held in the **host's** protected queue as `queued`.
 `reply-session.ps1` returns exit 6: accepted, not yet delivered; never resend or fall back to Home Assistant.
 The host waits for a positively idle session and empty input box, then makes one fenced, journaled handoff.
-This is not a native Ctrl+Q submission or durable `queued` acceptance: all native queue capabilities remain Unknown.
-A restart drops never-handed-off pending payloads; a possibly handed-off item stays `unconfirmed` unless verified delivered,
+This is node-bound durable acceptance, not native Ctrl+Q submission: all native queue capabilities remain Unknown.
+A restart recovers authenticated never-handed-off payloads after rechecking account, process and current launch/grant authority.
+A possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
 
 ## Native pending-queue read (part of https://github.com/danswett/agent-bridge/issues/4891)
@@ -15,11 +16,10 @@ the current host lane: sender display, queued time/age, priority, normalized bod
 size and first-line preview. See [the read contract](protocol/v1-sessions.md#sessionget).
 This is observation only: no dispatch, admission, journal write or authority changes.
 The existing lane must already be built and enabled; otherwise availability is false.
-Payloads and previews remain memory-only and disappear on restart. The journal
-still contains metadata, not recoverable queued text; replay is not a pending queue.
-Restart survival and fleet-wide registry propagation remain deferred to
-https://github.com/danswett/agent-bridge/issues/4880 and
-https://github.com/danswett/agent-bridge/issues/4882. No UI or queue actions are added.
+Previews remain memory-only and disappear on restart. The journal contains metadata,
+not queued text; authenticated protected payloads restore eligible never-handed-off
+messages as described below. Fleet-wide registry propagation remains deferred.
+No UI or queue actions are added.
 
 ## Never-full lanes (https://github.com/danswett/agent-bridge/issues/4877)
 The lane no longer has a per-target item-count ceiling: normal, fyi, owner and system
@@ -27,20 +27,28 @@ offers are not refused or dropped because 50 queueable or 10 urgent items are wa
 Owner/system/granted-agent precedence and queueable FIFO remain; capability expiry
 still demotes agent urgent, without evicting another message. Authorization, journal
 failure and final typing fences still fail closed.
-This first slice changes capacity admission only. Pending payloads remain memory-only,
-so `pending`, restart loss and existing typing-rate limits remain truthful limitations.
-Protected durable payload recovery, batched safe-point draining, per-sender abuse
+The core group now adds protected durable payload recovery and startup pump resumption.
+Offers without a positive process start stamp remain memory-only `pending`; no recovery guesses a process.
+Batched safe-point draining, per-sender abuse
 coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
-The next core foundation supplies an **unwired** `DeliveryQueueStore`: one atomically
+`DeliveryQueueStore` keeps one atomically
 renamed, flushed DPAPI CurrentUser blob per UUID in the private `delivery-queue`
 directory, binding body, authenticated sender/account and exact target process.
 The metadata journal can authenticate a recovered body only for an unambiguous
 never-handed-off enqueue/demotion. Orphans, changed bodies/targets, proven drops and
-any historical handoff cannot become new submissions. No production caller opens
-this store yet, so this foundation does not change `pending` into durable `queued`.
-Startup rebinding, draining and per-sender retention/coalescing remain dependent work.
+any historical handoff cannot become new submissions. Production opens it only with
+enabled lane delivery. Payload flush precedes enqueue-journal flush and the `queued`
+answer; recovery rechecks current authority and resumes journal FIFO, not file order.
+Unknown evidence holds; positive account/incarnation revocation drops through the journal.
+An unreadable payload is logged and its UUID held unconfirmed, without blocking unrelated queue files.
+While disabled, discovery-triggered recovery probes read settings at most every 30 seconds; ingress still reads afresh.
+Recovery supplies no receiver capability: recovered agent urgent must pass the existing lapse/demotion path.
+Startup dispatch waits until both app Stop checks pass, reply fences are installed and the host serves.
+Recovery preserves latest lane-entry order, latches observed revocation and shares per-agent discovery resolution.
+A discovery event inside the disabled-probe cooldown retains one deferred wake, rather than losing the final transition.
+Draining and per-sender retention/coalescing remain dependent work; this core group stays draft until they are complete.
 
 **Queue-before-rate (Nov 30, 2026 PT, Chief-approved policy):** a lane-eligible
 Copilot offer enters the host queue even after six other offers.
@@ -53,7 +61,8 @@ Target-host `lite refused:` rows contain bounded target/request identifiers and
 a closed cause, never message text. `State`, `Question`, `Journal`, `ReplayFull`,
 `TargetCap` (legacy admission) and `Rate` distinguish previously flattened busy
 causes. A receiver `Delivery` row is the callback boundary; LiteDeliver logs its
-specific guard separately. Pending is still memory only, not delivered/durable.
+specific guard separately. Memory-only `pending` is not durable `queued` acceptance.
+
 ## Relay custody foundation (unwired)
 For [relay store-and-forward](https://github.com/danswett/agent-bridge/issues/5062),
 `RelayMessageQueue` supplies conditional shared-storage acceptance, per-session
@@ -65,10 +74,43 @@ possible retirement growth, so an acknowledgement fits even for tiny capsules.
 Explicit host acknowledgement commits ciphertext retirement; a socket send never does.
 No runtime caller, backend registration or capability advertisement uses it.
 Its document ceiling and retained receipts are foundation bounds, not approved
-production retention or the complete never-full solution. Capsule/profile,
+production retention or the complete never-full solution. Durable admission,
 relay wire/reconnect and durable host-lane integration remain separate slices.
-Receipts are never purged: document bytes impose a permanent mailbox lifetime
-ceiling, often below 1024 entries. Production admission also requires receipt GC.
+An optional `messageTtl` (unset by default) expires queued entries on queue operations,
+committing sender-scoped `failed:expired` receipts before returning or forwarding.
+Expiry means no host acknowledgement committed before the TTL transition, not proof
+that the host never wrote the message: an acknowledgement may be late or lost.
+Retries must keep the original request id; never resend an expired message under a new id.
+Optional `RelayMessageBounds` limits queued capsule bytes/count per target-host mailbox
+and per sender host within that mailbox, across principals/sessions. All are unset by
+default; an optional sender share (1-99%) of configured target bounds reserves capacity
+for other senders. A new over-bound offer fails `queue-bound`, never evicting accepted
+entries; retries keep their receipt. Terminal entries free admission quota, not document
+space. Receipts are never purged: account ceilings and timed retention (including a
+distinct expired-retention lookup) remain deferred. No production policy is activated.
+
+`DurableMessageCapsule` is an unwired, independently decryptable encryption-only
+foundation using existing P-256 device agreement, HKDF-SHA256 and AES-256-GCM.
+Versioned AAD binds account, sender host/principal, target host/session/incarnation
+and request. Missing or changed target keys refuse visibly; no resealing occurs.
+Decryption is not sender authentication or delivery authority. The separate durable
+admission profile (sender proof/signature/hash and current account/kill/device/grant
+checks) and host lane adapter remain deferred. No priority,
+prompt approval, grant renewal or `agentStoreForwardV1` advertisement is enabled.
+
+`RelayTargetKeyStore` is an inert conditional store, rechecking an authenticated
+caller's current trusted roster on publish/lookup. Its hostSign low-S DER signature
+uses roster `Framing.F` over the v1 label, account, generation, host, invariant decimal
+key version and public ECDH point, in that order. Versions increase within that binding;
+same-version publication is idempotent. Missing keys return `key-unavailable`;
+a pinned version mismatch returns `key-changed`, never resealing an existing capsule.
+Fixed refusals: `record` (invalid shape), `account-mismatch`, `host-mismatch`,
+`generation-mismatch`, `device-unapproved`, `signature`, `version-rollback`,
+and `unavailable` (storage/contended CAS). State is shared through `IRosterStore`;
+reopening needs no local cache. No production trust source or wire handler is added.
+Serving hosts whose signer keys collide also refuse as `device-unapproved`.
+Record-version advances retain the roster ECDH key: replacing it changes host id
+under the capsule contract. Cross-identity key replacement and sender wiring remain deferred.
 
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
@@ -78,7 +120,7 @@ ceiling, often below 1024 entries. Production admission also requires receipt GC
 **Nov 21, 2026, 17:05 PT:** the owner re-approved ID-first addressing, per Chief S9 relay to Engineering R6 / brief 313; not yet recorded on main's owner-decisions.md at this edit. This is relayed provenance, not a direct owner quote. Role-ID code remains paused (Nov 19, 17:58 PT); this doc claims no built role routing.
 ## Phase 1 path: owner decisions, Nov 22, 2026, 14:13 and 14:14 PT
 Relayed by Engineering R7 from the recheck plan; recorded in the [fleet decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-22). Building these slices was approved; enabling remains a separate owner act.
-- **Flag:** `agentMessaging.laneDelivery`, default off in code, read afresh and fail closed (see host-config.md), and always ANDed with `liteKill.On`. Production `LiteComposition` and `LaneComposition` consume it; the journal/scheduler are built lazily when an enabled send resolves the lane.
+- **Flag:** `agentMessaging.laneDelivery`, default off in code, read afresh and fail closed (see host-config.md), and always ANDed with `liteKill.On`. Production `LiteComposition` and `LaneComposition` consume it; the enabled pump resolves the journal/scheduler at startup for recovery, or when later enabled discovery/ingress first resolves it.
 - **Slices, all merged:** [S1 flag](https://github.com/danswett/agent-bridge/pull/3735), [S2a composition](https://github.com/danswett/agent-bridge/pull/3737), [S2b screens](https://github.com/danswett/agent-bridge/pull/3738), [S3 dispatch pump](https://github.com/danswett/agent-bridge/pull/3756), [S4 Lite wiring](https://github.com/danswett/agent-bridge/pull/3794), [S5 notices](https://github.com/danswett/agent-bridge/pull/3832), [S6 restart and shutdown](https://github.com/danswett/agent-bridge/pull/3812). Each slice's cap is 400 WHOLE and sensitive (two families through Quality); merged code does not establish a live flag setting.
 - **No agent urgent:** with the flag on, agent-sent urgent stays refused. A separate later slice and owner go would be needed.
 - **No S8:** the disposable-VM acceptance slice is dropped. Once S1-S6 land through their gates, `laneDelivery` is enabled on the fleet directly. That enabling is a separate act; the default stays off in code. Load and stress tests still never run on live machines.
@@ -191,8 +233,9 @@ Set `Dispatch` to ReplyService's callback on that same scheduler/gate; `DeliverN
 only lifecycle admission, not ReplyService's claim/typing slot. Its host-only `HandoffText` calls
 `ReserveHandoff` in the final fenced typing path and returns the canonical flushed header/frame;
 flush failure sends zero keys. Owner urgent may steer a known working empty box; agents wait idle.
-The host owns memory-only pending payloads; no shared-store adapter means never `Queued`.
-Node loss drops never-handed-off pending metadata; prior handoff stays `Unconfirmed`, never resubmitted.
+The host owns protected node-bound queued payloads; missing process identity permits only memory-only `Pending`.
+Host restart recovers verified never-handed-off queued payloads. Node/user loss is not cross-node recovery;
+prior handoff stays `Unconfirmed`, never resubmitted.
 Known UUIDs bind sender class/id, target and canonical body; re-offers neither renew authority nor
 promote `Typed`/uncertainty. Post-key journal failure atomically freezes further admission.
 The source-only [relay P2 follow-up](https://github.com/danswett/agent-bridge/issues/3717)
@@ -221,9 +264,8 @@ because a stop the host then refuses (a delivery outlasting 15 s) leaves it runn
 delivery is never aborted; the pump and its composition are disposed when the host run ends, the pump first.
 A known limit (#4519): if a stop's lease is released WITHOUT the host exiting (the update apply throws, or the restart handover throws),
 the host keeps running but the pump stays stopped until the host restarts, because BeginStop cannot be undone and releasing the lease does
-not restart it; items already pending, and later offers accepted as pending, are not typed. The restart does not send them either: payloads
-are memory only and the journal holds metadata only, so a never-handed-off item then reads dropped ("Restart: pending payload
-unavailable.") and no keys go.
+not restart it; items already queued, and later offers accepted as queued, are not typed until restart.
+The restarted pump recovers durable never-handed-off payloads; memory-only pending items without a recoverable binding still drop.
 Phase 1 S5 keeps what to tell the sender of a message the lane dropped or could not confirm, and types into no session (owner
 decision, Nov 22 PT, relayed by Engineering Lead R9: changes A, B and C approved; an owner push is out of S5 and becomes a
 "Delivery failures" setting in the PWA notifications work). A LaneNoticeSink, built beside the pump and disposed before it at
@@ -340,8 +382,8 @@ A key that cannot be read is never replaced; a post-handoff write failure retain
    4-5. A drop sends a `from=system` fyi `dropped id=<id> reason=<r>` to the sender's `reply_to` session
    (from `reply-session.ps1`, kept in `dropped`), rebuilt on replay, no TTL, until seen; never about a
    notice. A notice is not recovery. **Durability** (6870556195): the ack says `queued` (accepted) only once
-   the protected payload is recoverable from the shared store by the same id, kept until verified `delivered`
-   or a proven removal (`queued`, `pending`, timeout or unknown never permit disposal); else `pending`,
+   the protected payload is recoverable from this host's queue store by the same id, kept until verified `delivered`
+   or a proven removal (`queued`, `pending`, timeout or unknown never permit disposal); this does not promise cross-node recovery. Else `pending`,
    promising nothing. Sender retention is not accepted. A same-id re-offer dedupes, no keys. Tests: no store
    gives `pending`; a re-offer types once.
 4. **At-least-once where provable, never duplicated.** Retry (at most twice, same id) only if the exact id is

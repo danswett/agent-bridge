@@ -10011,6 +10011,84 @@
         }
       ],
       "refused": []
+    },
+    "ShowWindowRequest": {
+      "direction": "client",
+      "valid": [
+        {
+          "name": "a-session",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "not-an-object",
+          "json": [],
+          "refusedBy": "parse"
+        },
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "ShowWindowResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "shown",
+          "json": {
+            "outcome": "shown"
+          }
+        },
+        {
+          "name": "refused",
+          "json": {
+            "outcome": "refused",
+            "reason": "the session has no current console process"
+          }
+        },
+        {
+          "name": "failed",
+          "json": {
+            "outcome": "failed",
+            "reason": "the console window helper failed or stopped responding"
+          }
+        },
+        {
+          "name": "an-unknown-outcome-reads-as-failed",
+          "json": {
+            "outcome": "future",
+            "reason": "later"
+          },
+          "reads": {
+            "outcome": "failed",
+            "reason": "later"
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "outcome": "shown",
+            "reason": 42
+          },
+          "reads": {
+            "outcome": "shown"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "not-an-object",
+          "json": [],
+          "refusedBy": "parse"
+        }
+      ]
     }
   },
   "knownDifferences": [

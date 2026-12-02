@@ -78,22 +78,6 @@ function Format-WaivedNotice($run) {
     "Arm64 checks waived for this release, which was published: $($lines -join '; ')"
 }
 
-# The FULL run of a commit is found by the commit's head_sha, never by branch: a branch lookup could name another commit's run.
-function Get-FullRunsPath([string]$Repository, [string]$Sha) { "repos/$Repository/actions/workflows/full.yml/runs?head_sha=$Sha&per_page=20" }
-
-# The first run row (id, conclusion, head_sha, event, head_branch[, head repository]; tab-separated, newest first) that counts for the commit: its head_sha IS the commit (a dispatch made at another head
-# has that head's sha and never counts), its event a push, a workflow_run or a run BY HAND (workflow_dispatch), its branch exactly main. A workflow_run run reports the default branch's tip as its head_sha, so
-# only a by-hand run on main names an older commit, and Pages needs it to deploy one; a by-hand run on any BRANCH never counts, so no one can deploy a branch's PWA by dispatching FULL on it. A row that
-# names its repository counts only when it is the one given: a fork's run, or a row compared with no repository at all, is ignored. A pull request's run is no event in the list.
-function Select-FullRunRow([string[]]$Rows, [string]$Sha, [string]$Repository = '') {
-    foreach ($row in $Rows) {
-        $id, $conclusion, $head, $evt, $branch, $repo = $row -split "`t"
-        if ($repo -and $repo -cne $Repository) { continue }
-        if ($head -ceq $Sha -and $evt -cin 'push', 'workflow_run', 'workflow_dispatch' -and $branch -ceq 'main') { return [pscustomobject]@{ Id = $id; Conclusion = $conclusion } }
-    }
-    $null
-}
-
 # What FULL built for a commit, from its run's unexpired artifact names, under the FAST run's number (FULL packs as 0.1.<that number>; its own
 # run number is never the version): both architectures' packages AND both SBOMs, which the attestation needs. Incomplete is named, not a version.
 function Get-FullPackages([string[]]$ArtifactNames, [int]$Number) {
@@ -177,6 +161,7 @@ function Invoke-ReleaseGh {
 # is read off the artifact names, so a minor bump (0.2.n) needs no change here. Not covered by the
 # fixture test's mock gh (the wiring; Complete, head_sha, event, pages); the go-live dispatch checks the real thing.
 function Get-ReleaseRuns([string]$Repository, [int]$Count = 20) {
+    $quality = Join-Path $PSScriptRoot '..' 'tools' 'AgentBridge.Quality' 'bin' 'Release' 'net10.0' 'agent-bridge-quality.dll'
     $list = Invoke-ReleaseGh api "repos/$Repository/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=$Count" --jq '.workflow_runs[] | [.id, .head_sha, .run_number, .conclusion] | @tsv'
     foreach ($row in $list) {
         $id, $sha, $number, $conclusion = $row -split "`t"
@@ -192,7 +177,12 @@ function Get-ReleaseRuns([string]$Repository, [int]$Count = 20) {
         }
         # The FULL run for this commit (full.yml; its newest run, latest attempt), and the packages it built: FULL builds under this run's
         # number (0.1.<number>), so its artifacts carry the version the selector floors against. None yet: Full is $null.
-        $fullRow = Select-FullRunRow @(Invoke-ReleaseGh api (Get-FullRunsPath $Repository $sha) --jq '.workflow_runs[] | [.id, .conclusion, .head_sha, .event, .head_branch] | @tsv') $sha
+        $fullPath = & dotnet $quality release-full-run --repository $Repository --sha $sha
+        if ($LASTEXITCODE) { throw 'FULL run lookup path unavailable' }
+        $fullRows = @(Invoke-ReleaseGh api $fullPath --jq '.workflow_runs[] | [.id, .conclusion, .head_sha, .event, .head_branch] | @tsv')
+        $fullJson = & dotnet $quality release-full-run --sha $sha --rows (ConvertTo-Json -InputObject $fullRows -Compress)
+        if ($LASTEXITCODE) { throw 'FULL run selection unavailable' }
+        $fullRow = $fullJson | ConvertFrom-Json
         $full = $null
         $both = $false
         $prefix = $null

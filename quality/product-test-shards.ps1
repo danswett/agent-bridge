@@ -25,7 +25,9 @@ if ($JobFile) {
         finally { $env:GITHUB_STEP_SUMMARY = $summary }
     } else {
         $argument = if ($job.Filter) { " --filter `"$($job.Filter)`"" } else { '' }
-        $command = Add-DotnetCrashBlame "dotnet test `"$($job.Target)`" -c Release --no-build --nologo --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory `"$($job.Results)`" --logger trx$argument"
+        $command = dotnet $QualityDll dotnet-test-command "dotnet test `"$($job.Target)`" -c Release --no-build --nologo --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory `"$($job.Results)`" --logger trx$argument"
+        if ($LASTEXITCODE) { throw 'Building the crash-diagnostic test command failed.' }
+        $command = $command | ConvertFrom-Json
         dotnet tool run dotnet-coverage collect --nologo -s build/coverage.settings.xml -f cobertura -o "$($job.Results)/coverage.cobertura.xml" $command | Out-Host
         $code = $LASTEXITCODE
     }

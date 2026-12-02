@@ -27,7 +27,9 @@ every account session was present. No polling, host changes or HA reads were use
   clones the request unchanged and adds paging. Later pages retain that projection.
 - `FleetPublisher.cs` obtains names from `FleetNames.Get`, wired in `Program.cs`;
   that store is host-owned `fleet-names.json`, not an agent's `workspace.yaml`.
-  `FleetLaunchNames.cs` accepts only its historical fixed SG-name list.
+  At this historical baseline, `FleetLaunchNames.cs` accepted only a fixed SG-name list.
+  R3a replaces that limit with 1-64 ASCII `A-Za-z0-9 _.+()-`, no surrounding whitespace,
+  using `FleetNames.IsValidName` plus the launch trim check.
   Fleet `tools/launch-remote.ps1` also tells agents to set workspace titles;
   that instruction cannot populate the host's name store.
 - `LaunchProvenance.SessionRoleOf` emits a known word only for agreeing records
