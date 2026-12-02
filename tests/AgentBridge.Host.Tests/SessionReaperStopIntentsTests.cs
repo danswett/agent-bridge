@@ -124,6 +124,56 @@ public sealed class SessionReaperStopIntentsTests
         public override DateTimeOffset GetUtcNow() { BeforeRead?.Invoke(); return Now; }
     }
 
+    [Fact]
+    public void Rolling_back_one_stream_and_its_head_cannot_hide_a_recorded_stop()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-stop-rollback-" + Guid.NewGuid().ToString("N"), "default");
+        using var key = P256KeyPair.Generate();
+        var audit = new AgentAuditLog(folder, new FakeTimeProvider(Now), log.Add) { DeviceKey = key };
+        var row = Stop();
+        try
+        {
+            Assert.True(audit.Append(new("local", row.Request!, row.Principal, [], "session.answer",
+                Target, "attempted", Gate: row.Gate! with { Question = Guid.NewGuid() })));
+            var directory = Path.Combine(folder, AgentAuditLog.FolderName);
+            var file = Assert.Single(Directory.GetFiles(directory, "agents-*.jsonl"));
+            var head = Path.Combine(directory, "agents.head");
+            var earlierFile = File.ReadAllBytes(file);
+            var earlierHead = File.ReadAllBytes(head);
+            Assert.True(audit.Append(new("local", row.Request!, row.Principal, [], row.Action,
+                Target, row.Outcome, Gate: row.Gate)));
+            Assert.True(audit.Append(new("local", Guid.NewGuid().ToString(), row.Principal, [], "session.launch",
+                Target, "attempted", Gate: row.Gate)));
+            Assert.Equal(Target, Assert.Single(SessionReaperStopIntents.Read(audit, log.Add)!));
+            File.WriteAllBytes(file, earlierFile);
+            File.WriteAllBytes(head, earlierHead);
+            Assert.True(audit.Verify(readOnly: true).Intact);
+            Assert.True(audit.Verify(launch: true, readOnly: true).Intact);
+            Assert.Null(SessionReaperStopIntents.Read(audit, log.Add));
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(folder)!, true); }
+    }
+
+    [Theory]
+    [InlineData("agents-2026-11-18.jsonl")]
+    [InlineData("launches-2026-11-18.jsonl")]
+    public void Oversize_audit_is_unavailable_without_acquiring_the_writer_lock(string name)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-stop-budget-" + Guid.NewGuid().ToString("N"), "default");
+        using var key = P256KeyPair.Generate();
+        var audit = new AgentAuditLog(folder, new FakeTimeProvider(Now), log.Add) { DeviceKey = key };
+        try
+        {
+            Assert.True(audit.Append(new("local", "fixture", "person:local", [], "push", Target, "sent")));
+            var directory = Path.Combine(folder, AgentAuditLog.FolderName);
+            using (var file = File.OpenWrite(Path.Combine(directory, name))) { file.SetLength(256 * 1024 + 1); }
+            using var writer = AgentAuditLog.Lock(directory);
+            Assert.Null(SessionReaperStopIntents.Read(audit, log.Add));
+            Assert.Single(log);
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(folder)!, true); }
+    }
+
     [Theory]
     [InlineData("audit_write_failed")]
     [InlineData("session.stop")]

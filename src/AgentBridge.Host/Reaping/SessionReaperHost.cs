@@ -14,7 +14,7 @@ public static class SessionReaperHost
             {
                 At = now, IdleSince = session.StatusSince, State = session.Status.ToString().ToLowerInvariant(),
             }).ToArray();
-            // Native launch roles, custody/completion evidence and durable stop intents are not implemented in this slice.
+            // Native roles and custody/completion evidence are unproved; deny-only stop observations cannot prove coverage.
             return new(new(machine, now, source.Held is null, null, null, rows), null);
         }, () =>
         {

@@ -33,7 +33,11 @@ internal static class SessionReaperStopIntents
     static SessionReaperStopHistory Load(AgentAuditLog audit)
     {
         var folder = Path.Combine(audit.Profile, AgentAuditLog.FolderName);
+        // Keep this optional background scan small: audit-gated writers have a two-second lock deadline.
+        if (!WithinReadBudget(folder)) { return new([], false, null, false); }
         using var held = AgentAuditLog.Lock(folder, read: true);
+        // A writer may have grown the history between the preflight and lock acquisition.
+        if (!WithinReadBudget(folder)) { return new([], false, null, false); }
         // Missing heads, rotation and retention cannot prove that an earlier stop never happened.
         _ = File.GetAttributes(Path.Combine(folder, "agents.head"));
         try
@@ -51,7 +55,21 @@ internal static class SessionReaperStopIntents
         var adopted = true;
         var (rows, complete) = GateAuditProjection.Load(audit.Profile, alreadyLocked: true,
             boundary: (floor, unproven) => { retained = floor; adopted = unproven; });
-        return new(rows, complete && verified, retained, adopted);
+        // Per-stream verification cannot detect one stream and its head being rolled back together.
+        var continuous = !rows.Where(row => row.Gate is not null).Select(row => row.Gate!.Sequence)
+            .Order().Where((sequence, index) => sequence != index + 1L).Any();
+        return new(rows, complete && verified && continuous, retained, adopted);
+    }
+
+    static bool WithinReadBudget(string folder)
+    {
+        long remaining = 256 * 1024;
+        var count = 0;
+        foreach (var file in new DirectoryInfo(folder).EnumerateFiles())
+        {
+            if (++count > 64 || (remaining -= file.Length) < 0) { return false; }
+        }
+        return true;
     }
 
     static bool StartsAtGenesis(string folder)
