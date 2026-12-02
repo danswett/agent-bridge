@@ -200,8 +200,12 @@ All candidates' eligibility and eligible seats' load must be known, fresh and
 complete at one view revision; unknowns HOLD rather than bias selection toward
 another seat. A known closing/closed seat, quiescing/revoked/noHolder binding or
 binding with verified elapsed expiry, or a known-ended/offline holder, is ineligible
-for fallback. Unknown/stale liveness or seat/session binding disagreement HOLDS;
-an expired observation is not a known-ineligible seat. Assigned custody pointing
+for fallback. Known-offline requires fresh E relay presence with `machineOnline:false`;
+known-ended requires a verified, unexpired T tombstone for the bound activation,
+both at the current view revision. These negative proofs permit exclusion despite
+offline-forced session `stale`, never qualification of a live target. Otherwise
+absent/expired/conflicting liveness, stale live-target evidence or seat/session
+binding disagreement HOLDS; an expired observation is not a known-ineligible seat. Assigned custody pointing
 to any ineligible/unavailable seat, unknown holder or conflicting binding HOLDS,
 never falls through to another seat. Direct seat routing needs its exact-key proof,
 not unrelated seats' load/custody. Recheck custody revision and seat binding
