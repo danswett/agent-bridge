@@ -64,10 +64,16 @@ function Write-Trx([string]$Directory, [string]$Assembly, [string[]]$Outcomes, [
 </TestRun>
 "@ | Set-Content (Join-Path $Directory "$Assembly.trx")
 }
+# Linux PATH entries can expose multiple native dotnet applications.
+function Get-Command([string]$Name, [string]$CommandType) {
+    $applications = @(Microsoft.PowerShell.Core\Get-Command $Name -CommandType $CommandType)
+    $applications
+    $applications[0]
+}
 function dotnet {
     if ($args -contains 'dotnet-test-command') {
         if ($script:scenario -eq 'command-error') { $global:LASTEXITCODE = 2; return }
-        & (Get-Command dotnet -CommandType Application).Source @args
+        & (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source @args
         return
     }
     $script:calls.Add(@($args))

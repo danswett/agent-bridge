@@ -13,10 +13,16 @@ $state = $global:AbProductShardChecks = @{ Failures = 0 }
 function Check([bool]$Ok, [string]$Name) {
     if ($Ok) { Write-Host "PASS $Name" } else { Write-Host "FAIL $Name"; $global:AbProductShardChecks.Failures++ }
 }
+# Linux PATH entries can expose multiple native dotnet applications.
+function Get-Command([string]$Name, [string]$CommandType) {
+    $applications = @(Microsoft.PowerShell.Core\Get-Command $Name -CommandType $CommandType)
+    $applications
+    $applications[0]
+}
 function dotnet {
     if ($args -contains 'dotnet-test-command') {
         if ($global:AbProductShardChecks.scenario -eq 'command-error') { $global:LASTEXITCODE = 2; return }
-        & (Get-Command dotnet -CommandType Application).Source @args
+        & (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source @args
         return
     }
     $state = $global:AbProductShardChecks
