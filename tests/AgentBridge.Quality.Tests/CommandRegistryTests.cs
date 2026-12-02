@@ -31,6 +31,10 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               issue list --json number,title,body,labels,author); only the hunt's own and
               --owner's count. Exits 1 when a test failed every run on some OS, or a run broke
               outside any test.
+          host-shards --shard N [--of M] [--weights FILE] [--repo DIR]
+              The legacy host-class weights split (M defaults to 3): one filter line, empty
+              for M=1. Unlisted classes run in the last shard; suffix collisions stay together.
+              FILE defaults to quality/baselines/host-test-class-seconds.json in the repository.
           shard-plan --results DIR --shards N --out FILE [--whole-under SECONDS]
               Generates a shard plan (quality/test-shards.json) offline from CI's TRX files (the
               coverage-<os> artifact): per-class seconds, balanced; the last shard is the remainder.
@@ -77,6 +81,11 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               Exits 0 when spacing is clear (or no published release exists), 1 for an age
               under 15 minutes, 2 for invalid/unreadable input. This spacing-only query
               never grants publish permission and never fetches or publishes anything.
+          nuget-mirror-config --out FILE [--mode generic|ab-ci] [--source-file FILE]
+              Offline XML generation only: source text comes verbatim from stdin or a fixture
+              file, never an argument. Requires an owned, new output file; applies no settings.
+              Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
+              host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
           reply-confirm-delays [--path FILE ...] [--as-json]
               Read host.log and host.log.1 in every profile by default; report reply recording delays.
         """;
@@ -98,6 +107,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [InlineData("logcap-alerts", 1, "FAIL: ")]
     [InlineData("silent-revert", 0, "silent-revert needs --base.")]
     [InlineData("flakes", null, "flakes needs --results DIR.")]
+    [InlineData("host-shards", null, "host-shards needs --shard.")]
     [InlineData("shard-plan", null, "shard-plan needs --results.")]
     [InlineData("shard-verify", null, "shard-verify needs --plan.")]
     [InlineData("shard-filter", null, "shard-filter needs --plan.")]
@@ -107,6 +117,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [InlineData("trivy-db", null, "trivy-db needs --cache-dir or TRIVY_CACHE_DIR.")]
     [InlineData("release-spacing", 2, "spacing undetermined")]
     [InlineData("reply-confirm-delays", null, "Unexpected argument '--unexpected'.")]
+    [InlineData("nuget-mirror-config", 2, "nuget-mirror-config: invalid options/source or unreadable input/unwritable new output.")]
     public void Every_existing_verb_dispatches_to_its_original_handler(string verb, int? expectedCode, string expectedText)
     {
         Directory.CreateDirectory(Path.Combine(Repo, "quality"));
