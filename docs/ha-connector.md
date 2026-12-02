@@ -651,7 +651,12 @@ Power-loss durability is not established. Beyond that queue it does not change t
 publish acks, or provide native receipt. Slice a stores it in the host identity folder and drains each node only
 from that session's reply pass; the crash window between typing and recording delivery remains (see above).
 
-**`tools/agents/reply-session.ps1`** is the in-repo sender. It posts the payload with a rid, waits
+**`tools/agents/reply-session.ps1`** is the in-repo sender. Its target is a full session id
+(8-4-4-4-12 hex, either case; its node id is the first 16 hex digits) or the exact
+`agent_bridge_<16 lowercase hex>` node id. A session's name, a folder name, a shortened or undashed
+id, or any other text is not sent (exit 1) before Home Assistant is asked anything: a name is not an
+identity, so none is looked up ([#4745](https://github.com/danswett/agent-bridge/issues/4745)).
+It posts the payload with a rid, waits
 for the reply sensor to show its own stamp (there is one slot per node, so rapid sends can overwrite
 each other), presses Send, then waits for the host's ack for its own rid. It prints `sent to <node>`
 (exit 0) only on `delivered` followed by a turn on the session's status sensor within `-StatusSeconds`
@@ -662,7 +667,7 @@ is held through this wait, so another send from the machine cannot start a turn 
 the host said `delivered` but no turn showed (or the status could not be read), so the reply is treated as not
 delivered (#150); check the session before resending. Exit 2: `unconfirmed` (it may have arrived), or a
 `duplicate` ack (the host handled the rid earlier and typed nothing now, so it is never reported as sent). Exit 3: `refused`, or no ack within `-AckSeconds` (default 20); retry with `-Rid` so the
-host drops a duplicate. Exit 1: not sent (bad input, no token, Home Assistant unreachable). Exit 4: the reply is
+host drops a duplicate. Exit 1: not sent (bad input or target, no token, Home Assistant unreachable). Exit 4: the reply is
 stuck in the session's input box (#150): refused because text is already typed there, or `unconfirmed` because
 the host typed it but its Enter never went and its words are still in the box. Every later reply is refused
 too, so stop retrying until it is sent or cleared at the machine. Sends from one machine are serialized by a
@@ -826,7 +831,22 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
 * **A person's press** launches what the card shows. The prompt is the payload's whole text when
   it has one, else the box's; a tuning value the selected agent does not offer (left from
   another agent) is the machine's default, `Agent default` is the agent's own; only the exact
-  `Allow all` allows all. The note says `Starting <agent> in <workspace> (<profile>)...` or
+  `Allow all` allows all, and a press that reads the permissions selector as holding no value
+  (`unknown`) asks, whatever the machine's default. A selector the launch needs that cannot be
+  read (the read fails or times out, or the entity is missing, `unavailable` or empty) refuses
+  the press, naming it on the note: agent, resume, workspace, profile (Agency only), model,
+  effort, context or permissions. A resume selector read as `unknown` refuses the same way; an
+  `unknown` agent, workspace, profile, model, effort or context takes the machine's default.
+  These protections for `unknown` last only until the next refresh (every 30 s), which drives an
+  `unknown` selector to its default: resume becomes `New session`, and permissions the machine's
+  default, which may be `Allow all`; a press read after it, the same pass included, gets that.
+  A refresh likewise drives a chosen resume that is no longer offered to `New session`, and such
+  a press starts a new session with no note about it. The prompt box is not a selector: when its
+  read fails, or the box is missing or `unavailable`, the press still launches, with the
+  payload's text or no prompt; when the read times out, whether no answer came or the answer
+  stalled part way, nothing launches and the note says so. A press counts as a person's unless its Home Assistant account
+  is listed in `agentUserIds` (empty by default): **an agent whose account is not listed there is
+  treated as a person, so configure `agentUserIds`.** The note says `Starting <agent> in <workspace> (<profile>)...` or
   `Resuming <label>...`, then goes once the host says the session started, or becomes the
   host's reason when it did not. A prompt that started a session is cleared from each box that
   still holds it once the host says so; a prompt or request written meanwhile is left alone.
@@ -844,8 +864,8 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
   still holds (finished ones for 15 minutes), up to 20 entries and 15,000 bytes so the attribute
   stays under Home Assistant's 16 KiB recorder limit. Without a store (tests, other callers) it
   keeps the newest five, as before. A request published after the press waits for
-  its own; one more than 60 s older than the press is skipped, words and all, and the press
-  launches from the card; an id not matching `^[A-Za-z0-9-]{8,64}$` is refused; one the store
+  its own; one more than 60 s older than the press, or with no publish time, is skipped, words
+  and all, and a person's press launches from the card while an agent's is refused on the note; an id not matching `^[A-Za-z0-9-]{8,64}$` is refused; one the store
   already holds is never launched again, whatever its state, and a second press reports its
   stored outcome; the same id with different text or settings is refused as a conflict, the
   first request standing; when the store cannot be read or written, request launches are refused
@@ -853,8 +873,21 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
   still launches; and one that reached the machine more than five minutes after
   its press is refused rather than started late. An agent's second press within 10 s of the one
   that took a request launches nothing (the daemon's guard against two presses for one request).
-  A press whose prompt payload cannot be read waits for the next pass rather than launching from
-  the card, since it may carry a request with settings of its own.
+  A press whose prompt payload read fails waits for the next pass rather than launching from
+  the card, since it may carry a request with settings of its own. An agent's press also
+  launches nothing when the sensor is missing, `unavailable`, empty or without attributes, or
+  is `unknown` while its attributes carry `request` or `settings` (published without `at`); the
+  note says so. A cleared slot (no `request` or `settings`) still launches from the card. A
+  request already served, pressed within 60 s of its publish: with the store, an id it holds is
+  answered from its record and nothing launches; without a store, or for an id only Home
+  Assistant's `recent` names, the press launches from the card. Later than 60 s it is stale.
+  Refusing a stale request or an invalid id clears the slot, so an agent that
+  presses again without publishing again launches from the card. No refusal of a card press (a
+  selector, the payload, a stale request) writes an outcome entry. An agent's press without a
+  fresh request made while a launch is starting, or within 10 s of a taken request, launches
+  nothing and is only in the host's log, with no note.
+  The host also takes `sessionRole` ([v1-launch.md](protocol/v1-launch.md); only `one-shot`), which the daemon does not
+  have, so the daemon's recorded refusal words do not list it. A host older than this refuses a request that carries it.
 - **Launch options (beyond agent-ha-bridge, #1142).** `sensor.agent_bridge_<machine>_launch_options`
   is read-only. Its state is a 12-character `version` (a hash of `default_agent` and the lists, so it
   changes exactly when an answer does); its attributes (`json_attributes_topic` `newsession/options`,
@@ -897,6 +930,8 @@ Where stage 5 knowingly differs from the daemon:
 | Refusals the host makes itself (an unapproved workspace, an agent that is not installed) carry the host's reason, not the daemon's, on the card's path | The host's launcher decides what may start; the connector does not second-guess it |
 | Whether the card is served is decided when the connector starts | The host's launcher does not come and go while it runs |
 | The note is not cleared when the launched session registers, only when the host says it started (or after ten minutes) | The host reports registration as `Started`; there is no separate signal to wait for |
+| An agent's press whose request was not read, or was stale, is refused rather than launched from the card (agent-ha-bridge's own handling was not verified for this row) | A request may ask for less than the card allows |
+| A selector that cannot be read, or a resume selector read as `unknown`, refuses the press, and a permissions selector read as `unknown` asks (agent-ha-bridge's own handling was not verified for this row) | An unread choice is not a choice to take the machine's default, which may allow all |
 | Outcomes survive a restart (above); the daemon's start over | Beyond parity: otherwise a payload whose clear was lost could be served twice across a restart |
 
 ### Stage 5b: phone notifications

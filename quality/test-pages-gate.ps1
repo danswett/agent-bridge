@@ -73,8 +73,8 @@ if ((& $candidate -Runs @($new, $old)).sha -ne $live) { throw 'newest eligible S
 $new = Run 3 $live; $new.jobs[1].conclusion = 'skipped'
 if ((& $candidate -Runs @($old, $new)).sha) { throw 'older evidence replaced the latest run for a SHA' }
 # The two lanes (S2, #4104): the PWA jobs are in the FAST run today and move to the FULL run (full.yml, found by the commit's head_sha). A commit
-# deploys when plan, product (ubuntu-latest) and every PWA job passed, each in whichever lane holds it. Pages never deploys on a FAST run that lacks them.
-$fastNames = @('plan', 'product (ubuntu-latest)')
+# deploys when plan, all four Linux product shards and every PWA job passed, each in whichever lane holds it. Incomplete evidence never deploys.
+$fastNames = @('plan', 'product (ubuntu-latest, 1/4)', 'product (ubuntu-latest, 2/4)', 'product (ubuntu-latest, 3/4)', 'product (ubuntu-latest, 4/4)')
 $pwaNames = @(Get-Content -Raw (Join-Path $PSScriptRoot 'pages-jobs.json') | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_ -cnotin $fastNames })
 function LaneJobs([string]$sha, [string[]]$names) { @($names | ForEach-Object { @{ name = $_; head_sha = $sha; status = 'completed'; conclusion = 'success' } }) }
 function LaneRun([int]$number, [string]$sha, [string[]]$names) { @{ run_number = $number; head_sha = $sha; event = 'push'; head_branch = 'main'; jobs = (LaneJobs $sha $names) } }
@@ -90,6 +90,21 @@ function Candidate($runs, [hashtable]$fullBySha) {
 }
 function FullRun([string]$sha, [string[]]$names, [string]$conclusion = 'success') { [pscustomobject]@{ Id = 77; Conclusion = $conclusion; jobs = (LaneJobs $sha $names) } }
 
+foreach ($shard in $fastNames | Where-Object { $_ -like 'product*' }) {
+    foreach ($fault in @('success', 'missing', 'failure', 'cancelled', 'skipped', 'in_progress')) {
+        $run = LaneRun 2 $head ($fastNames + $pwaNames)
+        if ($fault -eq 'missing') { $run.jobs = @($run.jobs | Where-Object name -ne $shard) }
+        elseif ($fault -eq 'in_progress') { ($run.jobs | Where-Object name -eq $shard).status = $fault }
+        else { ($run.jobs | Where-Object name -eq $shard).conclusion = $fault }
+        if ([bool](& $candidate -Runs @($run)).sha -ne ($fault -eq 'success')) { throw "Linux product shard fixture failed: $shard $fault" }
+    }
+}
+$historical = LaneRun 2 $head (@('plan', 'product (ubuntu-latest)') + $pwaNames)
+if ((& $candidate -Runs @($historical)).sha -ne $head) { throw 'historical unsharded product evidence was refused' }
+foreach ($extra in @('product (ubuntu-latest)', 'product (ubuntu-latest, 1/4)', 'product (ubuntu-latest, 5/5)')) {
+    $run = LaneRun 2 $head ($fastNames + $pwaNames + $extra)
+    if ((& $candidate -Runs @($run)).sha) { throw "mixed, duplicate or extra product evidence deployed: $extra" }
+}
 $moved = LaneRun 2 $head $fastNames
 $got = Candidate @($moved) @{ $head = (FullRun $head $pwaNames) }
 if ($got.sha -ne $head -or @($got.jobs).Count -ne $fastNames.Count + $pwaNames.Count -or ($script:fullCalls -join ',') -ne $head) { throw 'a FAST run with the PWA jobs in the same commit''s FULL run was refused' }
@@ -145,10 +160,10 @@ function WorkflowGate(
     # The two lanes: the push run holds only plan and product; the PWA jobs are in the same commit's FULL run, found by head_sha (none with -NoFullRun).
     $fastJobs = $jobs; $fullReplies = @{}
     if ($FullLane -or $NoFullRun) {
-        $fastJobs = @($jobs | Where-Object { $_.name -in @('plan', 'product (ubuntu-latest)') })
+        $fastJobs = @($jobs | Where-Object { $_.name -in $fastNames })
         $fullRuns = if ($NoFullRun) { @() } else { @(@{ id = 77; conclusion = 'success'; head_sha = $sha; event = $FullEvent; head_branch = $FullBranch }) }
         $fullReplies = @{ "actions/workflows/full.yml/runs?head_sha=$sha&per_page=20" = @{ workflow_runs = $fullRuns }
-            'actions/runs/77/jobs?filter=latest&per_page=100' = @{ jobs = @($jobs | Where-Object { $_.name -notin @('plan', 'product (ubuntu-latest)') }) } }
+            'actions/runs/77/jobs?filter=latest&per_page=100' = @{ jobs = @($jobs | Where-Object { $_.name -notin $fastNames }) } }
     }
     $configUri = if ($AppAtRoot -eq 'true') { 'https://pages.invalid/config.js?gate=1' } else { 'https://pages.invalid/app/config.js?gate=1' }
     $historyPath = 'actions/workflows/pages.yml/runs?branch=main&event=workflow_dispatch&per_page=100'

@@ -60,6 +60,8 @@ role on a new child launch (not even a coordinator launching a child with its ow
 since workers legitimately name a worker role such as `default`, it just records none). The one way a role survives an
 agent's action is the same session resumed in place, which keeps the role its own earlier record carries (also across a
 reboot restore). A session can never set or raise its own role. Each is a test.
+The roster's `sessionRole` (#4745, [v1-launch.md](../protocol/v1-launch.md)) is a separate field: it reads `lead` for a session
+whose record carries this role, and a launcher may say only `one-shot`. Nothing here reads it, and it makes nobody a coordinator.
 
 **Known limit:** sessions launched before this ships have NO recorded role, so nobody can resume them by this op (fail
 closed) until they are relaunched; the owner resumes those by hand meanwhile.
