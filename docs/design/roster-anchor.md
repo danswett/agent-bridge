@@ -46,8 +46,8 @@ it does not inspect installed binaries or distinguish every legacy launch from
 an older deployed publisher/capability. No claim is made that hosts can never
 publish these fields.
 
-[Role IDs](role-ids.md) remain proposed and code-paused by the Nov 19 two-track
-decision; [lookup](https://github.com/danswett/agent-bridge/issues/1399) under
+[Role IDs](role-ids.md) remain proposed; the Dec 1 decisions in section 5
+partially lift the Nov 19 code pause. [Lookup](https://github.com/danswett/agent-bridge/issues/1399) under
 [HA parity](https://github.com/danswett/agent-bridge/issues/1396) is the canonical
 home, not a new identity epic. **Correction to "no role-ID code on main":**
 `src/AgentBridge.Roster/RoleClaim.cs` already defines unused wire types, UUID
@@ -57,10 +57,21 @@ role-ID lookup, holder or succession system is established by that groundwork.
 
 ## 2. One projection, explicit producers
 
-The roster is the common **read model**, not an authority database, command bus,
-PR provider client, transcript store or message journal. Preserve existing fields
-and their meanings; all additions below are optional until their producer exists.
+The target is the **single real-time decision authority** for session facts:
+Reaper, placement, messaging, routing and dashboards decide from the roster alone,
+with no HA, ledger, transcript or per-machine side reads. This follows the
+[Dec 1 18:46 PT requirement](https://github.com/danswett/agent-bridge/issues/5040#issuecomment-7333195312).
+The roster projects authenticated producers; it does not mint permissions or
+replace command authorization, provider adapters or detailed message stores.
+Preserve existing fields and their meanings; additions are optional until produced.
 Absent means unknown, never zero, no work, finished, trusted or permission.
+
+This document is an interim enrichment plan, not completion of that requirement.
+[The real-time authority epic](https://github.com/danswett/agent-bridge/issues/5040)
+owns the follow-up consumer/field inventory (`roster-contract.md`), per-field
+freshness, bounded paging/indexes, sub-second reads at scale and side-read removal.
+Consumers cannot cut over until their decision fields are complete and fresh;
+the baseline caps and publish cadence below are not the target's acceptance bar.
 
 Every new metadata group carries `revision`, `observedAt` and a bounded source/
 trust classification. Claimed, host-observed and verified-person/service facts
@@ -71,7 +82,10 @@ remain distinguishable; a host signature proves origin, not truth of a claim.
 |---|---|---|
 | Execution identity, existing | Account-scoped machine/node; canonical full session UUID when supported; state/since, online/stale/completeness. Host/process observation. | Addresses an execution. Names and role IDs never replace it. |
 | Friendly name | Existing `name`; person rename or launcher-supplied initial label, committed by the host after registration. Record the source; a person override wins until explicitly cleared. | Same label in app/CLI/MCP, Chief watcher and session list. A workspace title is only a suggested import, never routing or trusted role evidence. |
-| Display role | New `displayRole`: `lead`, `builder`, `reviewer`, `helper`; person-set or bounded launcher claim in the launch record. Optional `roleId` is the canonical UUID type, subject to section 5. | Counts and cost grouping. Do not overload existing `sessionRole` (`one-shot`/`lead`) or infer a role from a name, prompt, folder or model. |
+| Display role | New `displayRole`: `lead`, `builder`, `reviewer`, `helper`; person-set or bounded launcher claim in the launch record. | Counts and cost grouping, not a routing identity. Do not overload existing `sessionRole` (`one-shot`/`lead`) or infer a role from a name, prompt, folder or model. |
+| Role class and seat | `roleClass` (stable class key, e.g. Quality lead), `roleId` (canonical successor-stable seat UUID), class policy revision. Authenticated seat metadata service; section 5's verified binding prerequisites apply. | One class has several stable seats, not one holder. Human-readable seat labels are display-only; class and seat IDs are distinct typed addresses, never friendly-name matching. |
+| Current seat holder | `currentHolder`: exact machine/node, session UUID/activation, seat assignment revision/epoch and verification state; verified binding service, observed by the owning host. | At most one current live holder per seat. Duplicate, unknown, stale or conflicting bindings HOLD routing, never select a plausible holder. No authority follows from holding a seat. |
+| Subject/lane custody | Bounded `custody` references: provider/repository + issue/PR or lane ID, owning seat UUID and revision; durable engine work claim commits. `seatLoad` is a host/engine-produced bounded work count with measurement time and policy revision. | Class routes choose the subject's custodial seat, otherwise the least-loaded eligible seat in that class. Seat routes resolve only that seat's current holder; no cross-seat fallback when its holder is unavailable. |
 | Lifecycle classification | `lifecycle.class`: `persistent`, `reviewer-once`, `builder-assignment`, `manual`; approved policy revision reference. Person-approved project policy, selected by the launcher and recorded by the host. | Supervisor policy hint. A reviewer needs correlated verdict completion plus idle; a builder needs its exact assigned PR's terminal provider evidence. Classification alone never authorizes ending. |
 | Launch provenance | New `launch`: opaque request ID, exact launcher session/activation, lead session/activation and optional lead role ID; host-journaled origin, with verified service assignment reference where available. | Routes a finding to the responsible execution and proves who launched whom. Not the existing composer `provenance` field and not a grant. No arbitrary parent chain or prompt. |
 | Assignment | `assignment`: project ID, provider/repository binding, work-item ref and optional PR ref, assignee execution, assignment revision/evidence ref. Launcher proposes; durable engine work claim commits; provider adapter supplies PR outcome evidence. | PR owner routing and builder completion. Existing `owner.principal` and integer `pr.number` are retained but are insufficient to identify a repository/PR or prove merge. |
@@ -80,12 +94,14 @@ remain distinguishable; a host signature proves origin, not truth of a claim.
 | Machine summary | In `machines[]`: `machineRole` (`general`, `agents`, `coordinators`, `ci-only`), sampled CPU/memory, host version and existing heartbeat/liveness. Person sets role; host observes load; repo adapter may provide bounded runner counts separately. | Machines view and placement inputs. Display role is not launch permission; CI-only exclusion is independently enforced by approved placement policy. |
 
 Keep detailed queue items, previews/actions, audit chains, usage events and provider
-results in their existing authoritative stores/per-session reads. The roster
-carries bounded summaries and references, never their complete contents.
+results in their existing stores for separately authorized inspection/actions.
+Decision facts must be projected into the roster before consumer cutover; a
+reference never licenses a side read to fill a missing decision field.
 
 Consumers use the same local typed projection:
 - Chief PR watcher: count explicit display roles; join exact provider/repo/PR
-  assignment to a live owner activation. Re-resolve by ID before messaging.
+  assignment to a live owner activation. Role routes use section 5's class/seat
+  resolution and revalidate the exact current-holder binding before delivery.
   Missing, duplicate, stale or conflicting owner evidence means HOLD, not a
   guessed lead or name match.
 - [Supervisor](https://github.com/danswett/agent-bridge/issues/4887): deterministic
@@ -110,8 +126,9 @@ another account or widen project access. Reconnect/account change clears cached
 views and pending content projections; completion rechecks scope and credentials.
 Revocation removes the projection before another read can expose it.
 
-`name` remains content-gated. Also content-gate new free text, assignment/repository
-references and launch relationship identifiers: these reveal work and topology.
+`name` remains content-gated. Also content-gate new free text, assignment/custody/
+repository references and launch/holder relationship identifiers: these reveal
+work and topology.
 Closed display-role/lifecycle words and queue/load counts may be metadata, with
 explicit sharing consent and existing read authorization. Usage needs its existing
 usage authorization plus project scope; content alone grants neither. Never
@@ -127,7 +144,7 @@ client order/preferences remain sealed under the roaming design.
 
 Proposed ingress limits, to be fixed in the protocol slice:
 64 permitted name characters (reuse current host validator); canonical UUIDs/
-device IDs; closed enums; at most 4 assignment references, 4 usage buckets and
+device IDs; closed enums; at most 4 combined assignment/custody references, 4 usage buckets and
 4 provenance/evidence references per session. References are typed opaque IDs,
 at most 128 printable ASCII characters each, never arbitrary URLs or log text.
 New session groups share a 1 KiB encoded budget; new machine fields share 512
@@ -207,7 +224,7 @@ a later rename/role edit does not rewrite earlier spend. Never sum an account
 allowance replicated on several machines or add unlike units/currencies.
 Carry partial/unknown coverage through aggregates and mark stale readings.
 
-## 5. Roaming and the bounded role-ID decision
+## 5. Roaming and the recorded role-ID decisions
 
 [Session-order roaming](session-order-roaming.md#11-stable-presentation-identity-change-c1)
 already proposes canonical `r:<roleId>` presentation keys, verified continuation
@@ -215,9 +232,10 @@ and person adoption. A friendly name must follow its session in every list;
 Nov 19 12:10 PT names-display-only/GUID-addressing decision remains unchanged.
 This proposal adds the name/role metadata binding, not another row-key scheme.
 
-Same execution resumed in place retains session UUID, name/person override,
-display role and launch evidence; a new process binding is revalidated.
-A new activation/move never inherits identity from a title or a copied file.
+Only reattachment to the provably same still-running process retains its session
+UUID, name/person override, display role and launch evidence. A new activation,
+including conversation resume, move or recovery, gets a new session UUID as in
+role-ids.md section 1; neither a title nor a copied file establishes continuity.
 Use only the canonical account/generation-scoped, explicitly approved continuation
 binding with exact predecessor/successor, monotonic assignment/epoch, confirmed
 old stop and conflict checks. Preserve the role ID and associated presentation
@@ -226,25 +244,37 @@ freezes inheritance. Keep pins/order/groups through the existing roaming
 registers; drafts, approvals, messages, usage events and grants stay execution-
 bound. Receiving an ID/name never adopts a row or copies another session's rights.
 
-**Recommendation:** unpause only display-role production and the smallest
-canonical successor-stable ID/presentation binding, not role routing, grants,
-autonomous succession, timers or holder authority. Reuse existing UUID/wire
-groundwork and verified-continuation rules; do not mint a competing "display
-lineage ID". This minimal cut still requires durable authenticated adoption,
-CAS/conflict handling and verified continuation prerequisites. Until those exist,
-publish no `roleId`; use the legacy execution row and unknown continuity.
-Waiting for the complete fenced-routing design leaves today's consumers without
-basic names/role counts unnecessarily; names, display roles and queue summaries
-need not wait for full role routing. Names and queue summaries are independent
-of the owner answer; display-role code remains held for that answer as asked below.
+**Recorded decisions, not an open owner question:** the
+[Dec 1 18:42 PT clarification](https://github.com/danswett/agent-bridge/pull/4979#issuecomment-7333095632)
+supersedes the narrower 18:40 PT answer: display-role production, canonical
+successor-stable role-ID/presentation binding **and role-addressed routing are
+unpaused**. Holder authority/grants and autonomous succession remain paused.
+Reuse canonical UUID/wire groundwork and verified continuation; no competing
+"display lineage ID", label-derived authority or new stop/launch permission.
 
-**One owner question:** May we unpause only display-role metadata and canonical
-successor-stable role-ID/presentation binding under these existing verification
-rules, keeping role-ID routing, holder authority, grants and autonomous succession
-paused?
+The [21:45 PT PR correction](https://github.com/danswett/agent-bridge/pull/4979#issuecomment-7336112470)
+and [authority-epic correction](https://github.com/danswett/agent-bridge/issues/5040#issuecomment-7336112144)
+define **role class -> several stable seats -> one current live holder per seat**.
+The successor-stable role UUID identifies a seat, never the whole class.
+A verified successor names the predecessor session and seat; lane and open-PR
+custody stay with that seat. Person-set ratios/caps govern seat counts; seat
+scaling and any launch-permission inheritance require their separately authorized
+implementation, not a display label or this design's merge.
 
-No answer or this document's merge is not approval; default is continued pause
-for role-ID code. Display/lifecycle hints confer no new stop/launch authority.
+A typed class address resolves from roster subject custody (issue/PR/lane),
+otherwise least load among fresh, verified eligible seats in that class.
+Equal known loads use
+canonical seat UUID order. Missing/stale/conflicting custody, load or holder
+evidence means HOLD, not "no custody" or zero load. A typed seat-ID address reaches
+only that seat's verified current holder across successors. Revalidate the binding
+and preserve canonical fencing/no-retarget-on-unknown-outcome delivery rules;
+unpausing routing does not bypass signing, authorization or continuation checks.
+
+Durable authenticated adoption, CAS/conflict handling and verified continuation
+remain prerequisites. Until they exist, publish no `roleId`; use legacy execution
+rows and unknown continuity. Names, display roles and queue summaries need not
+wait for full role routing. This document's merge authorizes no rollout or
+holder/grant changes; display/lifecycle hints confer no stop/launch authority.
 
 ## 6. Implementation slices, dependency order
 
@@ -256,23 +286,25 @@ decisions, including this docs-only design, follow the
 
 | Order | Slice | Prerequisites / acceptance |
 |---|---|---|
-| [R1](https://github.com/danswett/agent-bridge/issues/4968) | Strict additive contract and redacted vectors | This design accepted. Exact groups, scopes, caps, source/trust/unknown states and capability defined; legacy projection unchanged. |
-| [R2](https://github.com/danswett/agent-bridge/issues/4969) | Relay ingress and stream transport | R1. Allow-list/capability, rejection and byte budgets; round-trip every group without trimming; old peers omit safely. |
+| [R1](https://github.com/danswett/agent-bridge/issues/4968) | Strict additive contract and redacted vectors | This design accepted. Exact groups, scopes, caps, source/trust/unknown states and capability; typed class, seat UUID, current holder and subject/lane custody, per-seat uniqueness and load semantics; legacy projection unchanged. |
+| [R2](https://github.com/danswett/agent-bridge/issues/4969) | Relay ingress and stream transport | R1. Allow-list/capability, rejection and byte budgets; round-trip every group including class/seat/holder/custody without trimming; old peers omit safely. |
 | [R3a](https://github.com/danswett/agent-bridge/issues/4970) | Friendly-name producer | Existing name contract/store; no R2 or B2 dependency. Native initial label/person rename, generic names, explicit capture failure; no workspace scraping or SG-only requirement. |
-| [R3b](https://github.com/danswett/agent-bridge/issues/4971) | Shared same-session metadata | R1-R2, R3a and Beta P0 lane B2 durable CAS primitive. Versioned person override/clear, account-scoped same-session resume/move and offline conflict handling; no successor adoption. |
-| [R4](https://github.com/danswett/agent-bridge/issues/4972) | Launch role/policy/provenance/assignment producer | R1-R2 plus Beta P0 lane B2 for committed assignments. Exact registered process/launcher/lead bindings, role separate from lifecycle, authority unchanged; old sessions unknown. Role-bearing code waits for the owner answer. |
+| [R3b](https://github.com/danswett/agent-bridge/issues/4971) | Shared same-session metadata | R1-R2, R3a and Beta P0 lane B2 durable CAS primitive. Versioned person override/clear, account-scoped proven same-process reattachment and offline conflict handling; new activations/moves need R9, no successor adoption here. |
+| [R4](https://github.com/danswett/agent-bridge/issues/4972) | Launch role/policy/provenance/assignment producer | R1-R2 plus Beta P0 lane B2 for committed assignments/custody. Exact process/launcher/lead bindings, display role separate from class/seat/lifecycle, verified current-holder/custody/load producers; seat bindings wait for R9 verification, not an owner answer. Authority unchanged; old sessions unknown. |
 | [R5](https://github.com/danswett/agent-bridge/issues/4973) | Queue summary producer | R1-R2; journal/scheduler owners supply accepted pending state. Enqueue/move/batch/terminal/restart vectors; no body disclosure or duplicate pending count. |
 | [R6](https://github.com/danswett/agent-bridge/issues/4974) | Machine summary producer | R1-R2. Person role vs sampled load/version/liveness; no grant from tags; coordinate existing Machines scope. |
-| [R7](https://github.com/danswett/agent-bridge/issues/4975) | Usage attribution summary | R1-R2, R4, native usage events and B2 durable checkpoints. Deduped provider units, historical role attribution, unknown/partial coverage and price absence; no fabricated dollars. |
-| [R8](https://github.com/danswett/agent-bridge/issues/4976) | Local projection and installed read surfaces | R2; each producer enables independently. Stream-only immutable account/project/content/usage projections; pagination, scope switch, stale/gap tests and zero query I/O. |
-| [R9](https://github.com/danswett/agent-bridge/issues/4977) | Minimal ID and roaming binding, HELD | Owner answer plus canonical signed-adoption/continuation prerequisites, B2, R3b-R4 and R8. Approved successor preserves name/role; replay, conflicting successors, foreign scope and unknown stop refuse inheritance. |
-| [R10](https://github.com/danswett/agent-bridge/issues/4978) | Consumer joins and retirement acceptance | R3a-R8; stable successor joins additionally wait for R9. Existing watcher/supervisor/queue/backlog/Machines/cost owners use one native roster; no HA/ledger/name regex. Product-only proof on disposable Azure VMs only, not live hosts. |
+| [R7](https://github.com/danswett/agent-bridge/issues/4975) | Usage attribution summary | R1-R2, R4, native usage events and B2 durable checkpoints. Deduped provider units, historical display-role/class/seat attribution at measurement time, unknown/partial coverage and price absence; no fabricated dollars. |
+| [R8](https://github.com/danswett/agent-bridge/issues/4976) | Local projection and installed read surfaces | R2; each producer enables independently. Stream-only immutable account/project/content/usage and typed class/seat/holder/custody projections; pagination, scope switch, stale/gap tests and zero query I/O. |
+| [R9](https://github.com/danswett/agent-bridge/issues/4977) | Seat ID, routing and roaming binding | Canonical signed-adoption/continuation and fenced-delivery prerequisites, B2, R3b-R4 and R8; no unanswered owner gate. Verified successor preserves seat ID and custody, renews session ID. Class custody/least-load and exact-seat routing vectors; replay, duplicate holders per seat, foreign scope and unknown stop refuse. No holder authority/grants or autonomous succession. |
+| [R10](https://github.com/danswett/agent-bridge/issues/4978) | Consumer joins and retirement acceptance | R3a-R8; role routing/stable successor joins additionally wait for R9. Existing watcher/supervisor/queue/backlog/Machines/cost owners use one native roster; no HA/ledger/name regex. Complete decision-field cutover/performance remains the linked real-time authority epic. Product-only proof on disposable Azure VMs only, not live hosts. |
 
-The owner-answer gate applies to **all role-bearing code** in R1/R2/R4/R7/R8/R9,
-including `displayRole`, `roleId` and lead-role-ID parsing/publication; reserving
-their proposed shape in docs is not code admission. Unaffected name/queue/machine
-cuts may proceed after their own prerequisites. R9 does not block execution-ID-
-only consumers. B2 remains owned by Beta P0, not this roster plan; unavailable
+The answered owner gate is removed from R1/R2/R4/R7/R8/R9 for display roles,
+successor-stable seat IDs and role routing only. Each cut still needs its listed
+verification, capability, privacy and durability prerequisites; holder authority/
+grants and autonomous succession remain paused. R4 may publish display roles and
+non-seat assignments before R9; verified seat bindings/role routes enable only
+after R9, avoiding a prerequisite cycle. R9 does not block execution-ID-only
+consumers. B2 remains owned by Beta P0, not this roster plan; unavailable
 prerequisites mean HOLD, not a local replacement database.
 All eleven implementation issues above carry `beta-exit` and are linked as
 sub-issues from the beta-exit parent. This design changes no protocol, runtime,
