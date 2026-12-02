@@ -37,6 +37,22 @@ public sealed class CiAppJobTests
     static string? Field(YamlMappingNode step, string key) => step.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : null;
 
     [Fact]
+    public void Installer_builds_the_native_evidence_judge_before_using_it_even_after_a_failed_self_test()
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode).Children[new YamlScalarNode("jobs")];
+        var installer = (YamlMappingNode)jobs.Children[new YamlScalarNode("app-installer")];
+        var steps = ((YamlSequenceNode)installer.Children[new YamlScalarNode("steps")]).Children.Cast<YamlMappingNode>().ToList();
+        var build = steps.FindIndex(s => Field(s, "run") == @"dotnet build tools\AgentBridge.Quality -c Release");
+        var judge = steps.FindIndex(s => Field(s, "run")?.Contains(" app-self-test-cause --evidence ", StringComparison.Ordinal) == true);
+        Assert.True(build >= 0 && judge > build);
+        Assert.Equal("${{ !cancelled() }}", Field(steps[judge], "if"));
+        Assert.Contains("$env:RUNNER_TEMP/selftest/installed/app-exit-cause.json", Field(steps[judge], "run"));
+        Assert.DoesNotContain("test-app-self-test-cause.ps1", Field(steps[judge], "run"));
+    }
+
+    [Fact]
     public void App_calls_the_shared_checks_with_the_same_publish_folder_and_separate_retry_evidence()
     {
         var steps = AppSteps();
