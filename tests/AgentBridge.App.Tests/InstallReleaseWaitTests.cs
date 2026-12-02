@@ -2,7 +2,6 @@ using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
-using System.Threading.Channels;
 using Xunit;
 
 public sealed class InstallReleaseWaitTests : IAsyncLifetime
@@ -53,7 +52,7 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     [InlineData("Connected User Experiences and Telemetry (DiagTrack, pid 4242)")]
     public async Task A_holder_that_never_releases_is_waited_for_two_minutes_without_recording_or_stopping_the_install(string holder)
     {
-        var clock = new ReleaseClock();
+        var clock = new InstallationReleaseClock(Make.T0);
         var begun = false;
         var applied = false;
         var probes = 0;
@@ -75,7 +74,7 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     [Fact]
     public async Task An_unreadable_holder_probe_is_never_treated_as_clear_or_as_permission_to_stop_the_host()
     {
-        var clock = new ReleaseClock();
+        var clock = new InstallationReleaseClock(Make.T0);
         var begun = false;
         var update = Manager(clock).StopAndApplyAsync(() => begun = true, () => begun = true,
             _ => throw new UnauthorizedAccessException("private-path must stay out of recovery text"));
@@ -104,7 +103,7 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     [Fact]
     public async Task Fake_release_time_does_not_expire_a_probe_that_has_not_finished()
     {
-        var clock = new ReleaseClock();
+        var clock = new InstallationReleaseClock(Make.T0);
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         using var exited = new ManualResetEventSlim();
@@ -136,38 +135,6 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
             Assert.True(exited.Wait(TimeSpan.FromSeconds(30)), "fixture probe did not exit");
             try { await finish; }
             catch (UpdateBlockedException) { }
-        }
-    }
-
-    // Only the release-loop delay acknowledges a completed scan. Advancing its independent
-    // scan watchdog while Task.Run is still queued fabricates a Restart Manager timeout.
-    sealed class ReleaseClock() : FakeTimeProvider(Make.T0)
-    {
-        readonly Channel<DateTimeOffset> delays = Channel.CreateUnbounded<DateTimeOffset>();
-
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-        {
-            var timer = base.CreateTimer(callback, state, dueTime, period);
-            if (dueTime > TimeSpan.Zero && dueTime < InstallationFiles.ReleaseWait)
-                Assert.True(delays.Writer.TryWrite(GetUtcNow() + dueTime));
-            return timer;
-        }
-
-        public async Task FinishAsync(Task work)
-        {
-            using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            try
-            {
-                while (!work.IsCompleted)
-                {
-                    var next = delays.Reader.ReadAsync(patience.Token).AsTask();
-                    if (await Task.WhenAny(work, next) == work) { break; }
-                    var due = await next;
-                    Advance(due - GetUtcNow());
-                }
-                await work;
-            }
-            finally { await patience.CancelAsync(); }
         }
     }
 
