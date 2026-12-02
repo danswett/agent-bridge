@@ -244,8 +244,8 @@ public sealed partial class SessionRow : UserControl
         if (Card is not { Row: { } row } c || sender is not ToggleMenuFlyoutItem { Tag: string id } item) { return; }
         if (row.GroupChoices.FirstOrDefault(choice => choice.Id == id) is not { } g || g.Current) { item.IsChecked = true; return; }
         c.WantsRowFocus = true;
-        row.MoveToGroup(id);
-        Say($"Moved to {g.Name}");
+        // Folded away into a collapsed group, its header takes focus and says so.
+        if (row.MoveToGroup(id)) { Say($"Moved to {g.Name}"); }
     }
 
     void OnRemoveFromGroup(object sender, RoutedEventArgs e)
@@ -320,8 +320,7 @@ public sealed partial class SessionRow : UserControl
         if (Card is not { Row: { } row } c) { return; }
         c.WantsRowFocus = true;
         var pinning = !c.Pinned;
-        row.TogglePin();
-        Say(pinning ? "Pinned" : "Unpinned");
+        if (row.TogglePin()) { Say(pinning ? "Pinned" : "Unpinned"); }
     }
 
     // What a move did, said to a screen reader, as the PWA's live region does.
