@@ -59,7 +59,7 @@ platform trailing newline. This additive command does not read GitHub or change
 
 ### Adding a native Quality command
 
-`GitPush.Push` is internal child-process support for the future native revert-culprit
+`GitPush.Push` is internal child-process support for the native revert-culprit
 command, not a registered command or a caller cutover. It requires the caller's token,
 appends a reset and authorization header to inherited numbered `GIT_CONFIG_*` entries only in
 the push child's environment, disables tracing, and masks credentials on failures.
@@ -1639,7 +1639,14 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   The internal native `RevertCulprit` evaluator has focused offline tests in
   `RevertCulpritTests`; missing evidence requests the next read, preserving green-main
   short-circuiting. It shares pure spell calculation with `RedMinutesCommand`.
-  This is not a registered command or caller migration; scripts and workflows stay active.
+  `agent-bridge-quality revert-culprit [--repository owner/repo] [--minutes 15] [--now TIME]`
+  now orchestrates those reads and effects natively; the repository defaults to
+  `GITHUB_REPOSITORY`, and time to UTC now. `GH_TOKEN` is required after deduplication,
+  before proof reads or any write. `GitPush.Push` scopes authentication to the push
+  child. Result strings and artifact bodies retain legacy attribution for parity.
+  `RevertCulpritCommandTests` covers offline orchestration and effect refusals.
+  This additive command does not migrate callers: the workflow still calls the
+  PowerShell script. Workflow cutover is slice 4; script/test removal is later cleanup.
 - **Red minutes on main** (owner target, 2026-11-09): `pwsh quality/red-minutes.ps1` prints how long
   main's CI was red over the last 24 h, the same way the main guardian counts it (a spell runs from a
   failed push run of `ci.yml` to the next success; cancelled and running runs say nothing). Target:
