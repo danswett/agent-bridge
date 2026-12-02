@@ -77,6 +77,11 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               Exits 0 when spacing is clear (or no published release exists), 1 for an age
               under 15 minutes, 2 for invalid/unreadable input. This spacing-only query
               never grants publish permission and never fetches or publishes anything.
+          nuget-mirror-config --out FILE [--mode generic|ab-ci] [--source-file FILE]
+              Offline XML generation only: source text comes verbatim from stdin or a fixture
+              file, never an argument. Requires an owned, new output file; applies no settings.
+              Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
+              host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
           slice-form-check --body FILE --size-lines N
               Offline nine-field form linter. N is a caller-supplied normalized integer
               estimate (1..400), not cross-checked against the nonblank body size field.
@@ -110,6 +115,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [InlineData("ab-ci-capacity", null, "ab-ci-capacity needs --runners FILE.")]
     [InlineData("trivy-db", null, "trivy-db needs --cache-dir or TRIVY_CACHE_DIR.")]
     [InlineData("release-spacing", 2, "spacing undetermined")]
+    [InlineData("nuget-mirror-config", 2, "nuget-mirror-config: invalid options/source or unreadable input/unwritable new output.")]
     [InlineData("slice-form-check", 2, "slice-form-check: invalid arguments;")]
     public void Every_existing_verb_dispatches_to_its_original_handler(string verb, int? expectedCode, string expectedText)
     {
