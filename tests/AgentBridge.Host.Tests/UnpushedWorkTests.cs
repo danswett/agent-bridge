@@ -59,6 +59,13 @@ public sealed class UnpushedWorkTests : IDisposable
     }
 
     [Fact]
+    public void An_overdue_finite_budget_is_not_the_infinite_wait_sentinel()
+    {
+        Assert.False(UnpushedWork.WaitForGit(Task.CompletedTask, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(5001)));
+        Assert.True(UnpushedWork.WaitForGit(Task.CompletedTask, Timeout.InfiniteTimeSpan, TimeSpan.FromMilliseconds(5001)));
+    }
+
+    [Fact]
     public async Task A_repository_state_check_waits_for_a_held_git_filter_without_a_wall_clock_deadline()
     {
         File.WriteAllText(Path.Combine(Work, ".gitattributes"), "a.txt filter=held\n");

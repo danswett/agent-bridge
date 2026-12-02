@@ -54,16 +54,22 @@ internal static class UnpushedWork
         var all = Task.WhenAll(output, git.StandardError.ReadToEndAsync(), git.WaitForExitAsync());
         // A cancellation timer needs a pool worker; the synchronous deadline must still fire when
         // process/pipe work has occupied that pool.
-        var remaining = bound == Timeout.InfiniteTimeSpan ? bound : bound - deadline.Elapsed;
         try
         {
-            if ((remaining == Timeout.InfiniteTimeSpan || remaining > TimeSpan.Zero) && all.Wait(remaining))
+            if (WaitForGit(all, bound, deadline.Elapsed))
             { return git.ExitCode == 0 ? output.Result.Trim() : null; }
             deadlineExpired?.Invoke();
         }
         catch (AggregateException) { /* A failed pipe or exit wait is pending work, never clean. */ }
         try { git.Kill(true); } catch (InvalidOperationException) { /* already gone */ }
         return null;
+    }
+
+    internal static bool WaitForGit(Task completion, TimeSpan bound, TimeSpan elapsed)
+    {
+        var unbounded = bound == Timeout.InfiniteTimeSpan;
+        var remaining = unbounded ? Timeout.InfiniteTimeSpan : bound - elapsed;
+        return (unbounded || remaining > TimeSpan.Zero) && completion.Wait(remaining);
     }
 
     internal static ProcessStartInfo StartInfo(string folder, IReadOnlyDictionary<string, string>? inherited, params string[] args)

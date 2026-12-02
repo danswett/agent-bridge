@@ -326,7 +326,7 @@ public sealed partial class LaunchReplyActivityTests
         {
             var result = await Launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Resume = Id, Prompt = prompt }, "fixture");
             Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
-            await clock.Polls.Reader.ReadAsync();
+            await clock.WaitForPollAsync(following);
             if (followed) { await FinishFollowingAsync(); }
         }
 
@@ -336,7 +336,7 @@ public sealed partial class LaunchReplyActivityTests
         {
             var result = await Launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "codex", Workspace = "App", Prompt = "go" }, "fixture");
             Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
-            await clock.Polls.Reader.ReadAsync();
+            await clock.WaitForPollAsync(following);
         }
 
         public async Task EndCodexFollowingAsync(Func<bool>? until = null)
@@ -430,6 +430,14 @@ public sealed partial class LaunchReplyActivityTests
     sealed class FollowClock(FakeTimeProvider time) : TimeProvider
     {
         public Channel<bool> Polls { get; } = Channel.CreateUnbounded<bool>();
+        public async Task WaitForPollAsync(Task following)
+        {
+            var poll = Polls.Reader.ReadAsync().AsTask();
+            await Task.WhenAny(poll, following);
+            Assert.True(poll.IsCompleted, "the follower ended before arming its next poll");
+            await poll;
+        }
+
         public override DateTimeOffset GetUtcNow() => time.GetUtcNow();
         public override long GetTimestamp() => time.GetTimestamp();
         public override long TimestampFrequency => time.TimestampFrequency;
