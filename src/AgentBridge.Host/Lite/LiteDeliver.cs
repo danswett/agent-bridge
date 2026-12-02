@@ -134,6 +134,7 @@ public sealed class LiteDeliver(
             // A false fence forbids new admission while Offer verifies the existing body's HMAC.
             if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false)); }
             if (query) { return Told(prior); }
+            if (Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         }
         if (lane is not null) { Resolve(); }
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }

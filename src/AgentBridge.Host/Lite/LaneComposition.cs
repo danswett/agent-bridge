@@ -77,6 +77,7 @@ internal sealed class LaneComposition : IDisposable
     }
 
     internal void ObservePump(Func<bool> accepting) { lock (sync) { pumpAccepting = accepting; } }
+    internal bool Accepting { get { lock (sync) { return pumpAccepting?.Invoke() != false; } } }
 
     public LaneResolution Resolve()
     {
@@ -87,7 +88,7 @@ internal sealed class LaneComposition : IDisposable
             if (disposed) { return new(LaneStatus.Refused, null, "lane delivery is disposed"); }
             if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
             if (scheduler is not null) { return new(LaneStatus.Ready, scheduler); }
-            if (pumpAccepting?.Invoke() == false) { return new(LaneStatus.Stopped, null, "the lane pump is stopped"); }
+            if (!Accepting) { return new(LaneStatus.Stopped, null, "the lane pump is stopped"); }
             try
             {
                 journal = open();
@@ -126,7 +127,7 @@ internal sealed class LaneComposition : IDisposable
         var stopped = false;
         bool Admit()
         {
-            lock (sync) { stopped = pumpAccepting?.Invoke() == false; }
+            stopped = !Accepting;
             return !stopped;
         }
         // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.

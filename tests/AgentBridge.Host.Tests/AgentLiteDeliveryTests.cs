@@ -457,6 +457,26 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Fact]
+    public async Task A_built_stopped_lane_with_a_pending_question_refuses_new_requests_but_preserves_authenticated_history()
+    {
+        var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
+        var deliver = f.Build(composition: lane);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        await pump.WhenIdleAsync();
+        pump.BeginStop(); f.Asking = true;
+        var refused = await deliver.DeliverAsync(Envelope("hi", Guid.NewGuid().ToString("D")), "hi", default);
+        Assert.False(refused.Typed);
+        Assert.Equal(LiteCodes.LaneStopped, refused.Code);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        Assert.Equal(LiteKind.Refused, (await deliver.DeliverAsync(Envelope("changed"), "changed", default)).Outcome);
+        Assert.Equal(LiteCodes.LaneStopped, (await deliver.DeliverAsync(Envelope("hi", sender: "OTHER"), "hi", default)).Code);
+        Assert.Single(lane.ReadQueue(Target).Messages);
+        Assert.Empty(f.Typed);
+    }
+
+    [Fact]
     public async Task With_the_lane_flag_on_a_Claude_send_stays_on_the_legacy_path_and_never_touches_the_lane()
     {
         var f = new Fixture { Agent = AgentKind.Claude }; f.Launch(LaunchProtocol.Ask);
