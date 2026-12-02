@@ -113,7 +113,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
 
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
-        string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null)
+        string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -121,7 +121,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         {
             MachineName = machineName,
             CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
-            Time = clock,
+            Time = time ?? clock,
             CopilotHome = homes?.Copilot ?? f.CopilotHome,
             ClaudeHome = homes?.Claude ?? f.ClaudeHome,
             ClaudeConfigDirExplicit = homes?.ClaudeConfigDirExplicit,
@@ -138,7 +138,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             TrustFollowFor = follow ?? TimeSpan.FromMinutes(30),
             ExitGrace = TimeSpan.FromMilliseconds(100),
             // The fixture's folders are under temp, which is a system folder to a real launch.
-            IsSystemDirectory = _ => false,
+            IsSystemDirectory = systemDirectory ?? (_ => false),
             WorktreeUsage = usage,
             LocalNow = now ?? (() => DateTime.Now),
             Transfers = fetcher ?? transfers,
@@ -221,7 +221,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     sealed class RecordedCredentials : ILaunchCredentials
     {
         public readonly List<string> Calls = [];
-        public string? Prepare(string session, string launchId) { Calls.Add($"prepare {session} {launchId}"); return "tok-" + launchId; }
+        public string? Prepare(string session, string launchId, int depth) { Calls.Add($"prepare {session} {launchId}"); return "tok-" + launchId; }
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {launchId} {processId}");
         public void Abandon(string launchId) => Calls.Add($"abandon {launchId}");
     }
@@ -1690,10 +1690,11 @@ public abstract partial class LaunchFlowFixture
         public readonly List<KeyPlan> Plans = [];
         public int Reads;
         public readonly List<(int Process, DateTimeOffset Created, int Columns)> Sizes = [];
+        public Func<Task<ConsoleWidth>>? Size;
         public Task<ConsoleWidth> SizeForLaunchAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default)
         {
             lock (Sizes) { Sizes.Add((processId, createdAt, columns)); }
-            return Task.FromResult(new ConsoleWidth(columns, null, false));
+            return Size?.Invoke() ?? Task.FromResult(new ConsoleWidth(columns, null, false));
         }
         // What the agent does with keys that reached it (a folder-trust answer).
         public Action<KeyPlan>? OnTyped;
@@ -1744,8 +1745,9 @@ public abstract partial class LaunchFlowFixture
     {
         public readonly Dictionary<string, string> Installed = [];
         public string? PathEnvironment;
+        public Action? Finding;
 
-        public string? Find(Launcher launcher, AgentConfig config) => Installed.GetValueOrDefault(launcher.Id);
+        public string? Find(Launcher launcher, AgentConfig config) { Finding?.Invoke(); return Installed.GetValueOrDefault(launcher.Id); }
         public string? ChildPath() => PathEnvironment;
     }
 
@@ -1775,6 +1777,7 @@ public abstract partial class LaunchFlowFixture
         // Starting the agent fails with this.
         public Exception? Throws;
         public Action? BeforeStart;
+        public Action<Started>? AfterStart;
         // The launcher hands its session to a process of its own (its pid + 3000) and exits.
         public bool HandsOn;
         public readonly string CodexId = "66666666-6666-4666-8666-666666666666";
@@ -1794,7 +1797,9 @@ public abstract partial class LaunchFlowFixture
             int pid;
             lock (Specs) { Specs.Add(spec); pid = ++next; Pids.Add(pid); if (!ExitsAtOnce) { running.Add(pid); } if (HandsOn) { running.Add(pid + 3000); } }
             if (Registers) { Register(spec, HandsOn ? pid + 3000 : pid); }
-            return new Started(pid, DateTimeOffset.UtcNow);
+            var started = new Started(pid, DateTimeOffset.UtcNow);
+            AfterStart?.Invoke(started);
+            return started;
         }
 
         public bool Running(Started started)

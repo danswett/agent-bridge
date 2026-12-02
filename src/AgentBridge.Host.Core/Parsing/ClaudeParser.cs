@@ -58,6 +58,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
         Marker("\"user\""),
         Marker("\"compact_boundary\""),
         Marker("\"ai-title\""),
+        Marker("\"custom-title\""),
         Marker("\"summary\""),
         // A delegate's or a background command's end, and a message waking a delegate: an
         // agent started long before the window is still listed as it is now.
@@ -192,6 +193,9 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             case "system" when Json.Str(e, "subtype") == "compact_boundary":
                 S.Compactions++;
                 break;
+            case "custom-title":
+                if (Json.Str(e, "customTitle") is { } set && !Invisible.Blank(set)) { S.CustomTitle = set; }
+                break;
             case "ai-title":
                 S.AgentTitle = Text.NonBlank(Json.Str(e, "aiTitle")) ?? S.AgentTitle;
                 break;
@@ -204,7 +208,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
     protected override bool Apply(JsonElement e, DateTimeOffset? at)
     {
         var type = Json.Str(e, "type");
-        if (type is "ai-title" or "summary") { Count(e); return true; }
+        if (type is "custom-title" or "ai-title" or "summary") { Count(e); return true; }
         if (Json.Bool(e, "isSidechain") == true || Json.Bool(e, "isMeta") == true) { return false; }
         var before = S.Background.Version;
         Delegation(e, at);

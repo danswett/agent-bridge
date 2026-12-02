@@ -286,16 +286,21 @@ is among the caller's ancestors. Anything else is refused, and a token presented
 session is logged as `credential presented from outside its session`. `AGENT_BRIDGE_SESSION` is
 never proof. The reply is
 `{ "principal": "agent:<machine>/<session>", "scope": "read", "expiresAt": "<time>" }`; `expiresAt` is when this credential
-stops being accepted (additive: an older host sends none).
+stops being accepted unless renewed, below (additive: an older host sends none).
 
 A token no live record holds is refused `refused: no live credential matches that token`, the same words whether the host
 never knew it or knows how it ended: a caller learns nothing more. The host log line for that refusal adds the caller's chain
 (pids and image file names) and, when known, how the record ended (expired, replaced at a resume, relaunch, adoption or
 rotation, its process had ended, or revoked), its time, credential id and principal, never the token or its hash. Those
-endings are the newest 256, kept in `agent-credentials-ended.json` beside the store: it admits nothing, and if it can't be
-read or written the log line is the shorter one and the store carries on. A bound process that has ended is refused
-`...: the session's process has ended` and its record removed; one the host only cannot read is refused
-`...: the session's process could not be read` and the record kept.
+endings are the newest 256, kept in `agent-credentials-ended.json` beside the store: it admits nothing, and the store carries
+on if it fails. If it can't be read at host start the list starts empty, so a refusal for an earlier ending logs the shorter
+line. If it can't be written, new endings stay in memory and are logged in full; a later write that succeeds saves the whole
+list (still the newest 256), and what no write has saved is lost when the host restarts. When the token's session record is
+still held and unexpired and its bound session process has ended, a hello that passes the ancestry check is refused
+`...: the session's process has ended` and the record removed. An expired record is removed first, and a record may already
+be gone (issuing a session credential removes those whose process has ended, as does the next request on that session's open
+connection that checks its credential): the answer is then `refused: no live credential matches that token`. A hello whose
+bound session process the host only cannot read is refused `...: the session's process could not be read` and the record kept.
 
 A script credential (`kind` `script`) refuses an agent in its caller's ancestry. Unbound, it needs
 that ancestry read in full, so a scheduled task (SYSTEM service host) is refused. Minted with
@@ -311,6 +316,19 @@ session replaces its old one, so a resumed session's old token is dead. This sli
 holds a credential; what each scope may do, and minting at launch, follow in later slices. Until
 then an agent connection is refused the acting ops exactly as before.
 
+### Renewing: `agent.renew`
+
+`{ "id": 3, "op": "agent.renew", "data": {} }` after `agent.hello` replies `{ "principal", "scope", "expiresAt", "renewed" }`,
+never a token; `data` is not read (any shape, nothing widened). Rules: design/agent-principals.md §3.3. `renewed` is `false`,
+nothing written, when there is too little to gain. Refused with nothing changed: `this connection has no agent credential`,
+`this scope is not renewable`, `the credential is no longer live`, `the credential store is unavailable`, `the caller could not
+be read again`, the `agent.hello` binding reasons, `the session's process has ended or could not be read`, `the renewal policy
+could not be read`, `the renewal could not be saved`, or an unwritable audit log. It removes no ended record; an older host
+refuses the op. host.log records a renewal (id, principal, old and new expiry) and a refusal (reason, id, principal); the audit
+log gets `attempted` before the store is written, then `accepted`, or `refused` on a connection that said hello. A script never
+reaches the op: the script scope gate answers first, `refused: script credentials have read+reply scope: only fleet.list,
+fleet.find and agent.send are allowed; a script cannot raise its own scope`, with host.log `refused script.operation from
+<principal>: ...` and a refused `script.operation` audit row.
 ### Adopting a session the host did not launch
 
 Windows only, local pipe only: none of these ops is served or offered over the relay.

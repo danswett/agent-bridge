@@ -25,16 +25,18 @@ a person ends up with neither.
 
 ## Evidence gates
 
-Quality/SRE owns the evidence on disposable VMs, never a builder and never this doc alone.
+Quality/SRE owns the evidence, never a builder and never this doc alone. The launch-default
+canary uses real assigned fleet work, not disposable-VM test launches; see
+[host-transport-evidence.md](host-transport-evidence.md) for the current Nov 30 authority and pass bar.
 
 | Gate | Unlocks when |
 |---|---|
-| **E1 Host launch proof** | G9 (envelope, receiver, sender, `fleet.launch` op) is merged, and a disposable-VM run shows a remote launch over the Host transport that starts a registered session, with the receiver's own caps, kill switch and counters |
-| **E2 Launch dual run** (not slice 11) | Over an agreed window, launches are issued on the Host transport while the HA path is still present, and for a subset (at least 10 compared pairs, reduced from every launch by an owner decision of 2026-11-30: see `host-transport-evidence.md`, "Pass bar") the two paths' outcomes are compared per request, with no HA twin possible when there is no disposable HA (then the comparison is NOT COVERED, the run is INCONCLUSIVE against that bar and E2 is UNMET unless the owner has recorded a waiver for that run). The comparison, per request, is: same `started` and `registered`, same refusals, no double launch, no HA press made as a fallback. The window and pass count are Quality's to set |
+| **E1 Host launch proof** | G9 (envelope, receiver, sender, `fleet.launch` op) is merged, and 20 consecutive clean real Host launches qualify the wrapper's launch-default switch after their 5-minute checks, with the receiver's own caps, kill switch and reconciled counters. Monitor EVERY launch afterward; the FIRST double, lost launch or HA fallback automatically restores HA and resets the count to zero. The design/runbook retain all other canary checks and prerequisites; this does not qualify the dispatcher |
+| **E2 Launch dual run** (not slice 11) | The HA-twin comparison is WAIVED for the launch-default canary by the Nov 30 owner amendments cited in `host-transport-evidence.md`, not proved. No disposable HA or compared-pair floor is required; the comparison is NOT COVERED, without making the canary INCONCLUSIVE for that reason alone. Zero HA fallbacks and Host outcomes matching the expected-outcome table remain required. HA stays selectable for rollback; no HA parity or connector-removal proof is claimed |
 | **E3 End proof** | G10 (remote stop) is merged and a disposable-VM run shows `fleet end` per session with a fresh request id each, matching what the HA stop press did |
 | **E4 Connector-removal gate** | **All** of: (a) **slice 11**, the 24 h session-registry dual run, which is an **owner gate** before any HA connector removal, passed and accepted by the owner; (b) the load proof (#1949, fleet #314); (c) the HA-off rehearsal: the fleet runs with HA switched off and launch, end, and messaging all work; (d) #1396's required parity-row evidence recorded for every required row and client; (e) the owner's sign-off, in writing, after E1 to E3 and (a) to (d) and (f) have Quality/SRE receipts; (f) the windowed HA-fallback count passes (owner, Nov 22; fleet `ha-retirement.md` section 3 item 2, built by `ha-gate-counters.md` and #3813). The count is required, not optional. Only S8 (a live run as a prerequisite) is superseded; HA stays an optional client. The owner's F1 to F9 answer is the permission to remove the connector, not a gate that unlocks it; removal goes **last** |
 
-E2 is a launch comparison only. It is not slice 11 and does not stand in for it. Rows that remove a
+E2's waived launch comparison is not slice 11 and does not stand in for it or waive E4. Rows that remove a
 fleet tool's HA press (section A) need the gate named in the row. Every row that removes the HA
 connector's launch surface (sections B and C) needs **E4**, whole, never a part of it.
 
