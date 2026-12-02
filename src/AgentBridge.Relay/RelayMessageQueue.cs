@@ -15,13 +15,14 @@ public sealed class RelayQueueException(string code) : Exception("Relay message 
 // Inert storage foundation: callers must authenticate admission and durable host acknowledgements.
 // No socket handler, background worker, default backend or DI registration activates this queue.
 // Retained receipts make the byte ceiling a permanent mailbox lifetime bound until GC is added.
-public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQueue> log, TimeProvider? time = null)
+public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQueue> log,
+    TimeProvider? time = null, TimeSpan? messageTtl = null)
 {
     public const int MaxDocumentBytes = 192 * 1024, MaxMessages = 1024, MaxCapsuleBytes = 16 * 1024;
     public const string Queued = "queued", DeliveredToHost = "delivered-to-host";
     readonly TimeProvider clock = time ?? TimeProvider.System;
     public sealed record Offer(Guid Request, string SenderHost, string Principal, string Session, byte[] Capsule);
-    public sealed record Receipt(Guid Request, string State);
+    public sealed record Receipt(Guid Request, string State, string? Reason = null);
     public sealed record Delivery(Offer Message, DateTimeOffset AcceptedAt);
     sealed record Entry(Guid Request, string SenderHost, string Principal, string Session,
         string Digest, byte[]? Capsule, DateTimeOffset AcceptedAt, string State);
@@ -43,7 +44,7 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
                 if (prior.SenderHost != offer.SenderHost || prior.Principal != offer.Principal ||
                     prior.Session != offer.Session || prior.Digest != digest)
                 { throw new RelayQueueException("request-conflict"); }
-                return (new Receipt(prior.Request, prior.State), false);
+                return (ReceiptFor(prior), false);
             }
             if (entries.Count >= MaxMessages) { throw new RelayQueueException("queue-bound"); }
             entries.Add(new(offer.Request, offer.SenderHost, offer.Principal, offer.Session,
@@ -73,7 +74,7 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
             if (index < 0) { throw new RelayQueueException("not-found"); }
             var entry = entries[index];
             if (session is not null && entry.Session != session) { throw new RelayQueueException("request-conflict"); }
-            if (entry.State == DeliveredToHost) { return (new Receipt(request, entry.State), false); }
+            if (entry.State != Queued) { return (ReceiptFor(entry), false); }
             // Preserve the digest and binding after retirement so an old UUID cannot acquire new text.
             entries[index] = entry with { Capsule = null, State = DeliveredToHost };
             return (new Receipt(request, DeliveredToHost), true);
@@ -85,7 +86,7 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
             var (_, document) = await ReadAsync(Name(account, host), token);
             var entry = document.Entries.Find(e => e.Request == request &&
                 string.Equals(e.SenderHost, senderHost, StringComparison.OrdinalIgnoreCase) && e.Principal == principal);
-            return entry is null ? null : new Receipt(request, entry.State);
+            return entry is null ? null : ReceiptFor(entry);
         }, ct);
 
     // Called on host reconnect by a future wire adapter. True must mean an authenticated host
@@ -102,6 +103,7 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
             foreach (var delivery in heads)
             {
                 ct.ThrowIfCancellationRequested();
+                if (IsExpired(delivery.AcceptedAt, clock.GetUtcNow())) { continue; }
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5), clock);
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
                 try
@@ -110,8 +112,8 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
                 }
                 catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
                 { log.LogWarning("Relay queue host confirmation timed out"); continue; }
-                await AcknowledgeAsync(account, host, delivery.Message.Request, ct);
-                confirmed++;
+                if ((await AcknowledgeAsync(account, host, delivery.Message.Request, ct)).State == DeliveredToHost)
+                { confirmed++; }
             }
         }
     }
@@ -135,7 +137,7 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
             throw new RelayQueueException("unavailable");
         }, ct);
 
-    async Task<(StoredRoster? Stored, Document Document)> ReadAsync(string name, CancellationToken ct)
+    async Task<(StoredRoster? Stored, Document Document)> ReadDocumentAsync(string name, CancellationToken ct)
     {
         var stored = await store.ReadAsync(name, ct);
         if (stored is null) { return (null, new(1, [])); }
@@ -148,7 +150,7 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
         {
             if (e is null || e.Request == Guid.Empty || !ids.Add(e.Request) || !Wire.IsDeviceId(e.SenderHost) ||
                 !Text(e.Principal) || !Text(e.Session) || e.Digest is not { Length: 64 } ||
-                e.State is not (Queued or DeliveredToHost) ||
+                e.State is not (Queued or DeliveredToHost or FailedExpired) ||
                 (e.State == Queued ? e.Capsule is not { Length: > 0 and <= MaxCapsuleBytes } ||
                     Convert.ToHexString(SHA256.HashData(e.Capsule)) != e.Digest : e.Capsule is not null))
             { throw new InvalidDataException(); }
