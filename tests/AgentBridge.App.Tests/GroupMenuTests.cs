@@ -193,6 +193,43 @@ public sealed class GroupMenuTests
         Assert.False(main.WantsNewFocus);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Deleting_the_last_empty_group_without_launch_focuses_Sort_and_consumes_only_successful_requests(bool sortTakesFocus)
+    {
+        await using var local = Host();
+        var main = Show(local);
+        var launch = new LaunchViewModel(main, ui);
+        Assert.False(launch.Available);
+        Header(main, main.CreateGroup("Last")).Actions!.Delete();
+        List<string> attempts = [];
+        main.FocusNewOrSort(launch.Available,
+            () => { attempts.Add("New"); return false; },
+            () => { attempts.Add("Sort"); return sortTakesFocus; });
+        Assert.Equal(["Sort"], attempts);
+        Assert.Equal(!sortTakesFocus, main.WantsNewFocus);
+        main.FocusNewOrSort(false, () => throw new InvalidOperationException("New is hidden"), () => true);
+        Assert.False(main.WantsNewFocus);
+        main.FocusNewOrSort(false, () => throw new InvalidOperationException("Consumed"), () => throw new InvalidOperationException("Consumed"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Deleting_the_last_empty_group_prefers_visible_New_and_tries_Sort_only_if_New_cannot_focus(bool newTakesFocus)
+    {
+        await using var local = Host();
+        var main = Show(local);
+        Header(main, main.CreateGroup("Last")).Actions!.Delete();
+        List<string> attempts = [];
+        main.FocusNewOrSort(true,
+            () => { attempts.Add("New"); return newTakesFocus; },
+            () => { attempts.Add("Sort"); return true; });
+        Assert.Equal(newTakesFocus ? ["New"] : new[] { "New", "Sort" }, attempts);
+        Assert.False(main.WantsNewFocus);
+    }
+
     [Fact]
     public async Task Deleting_the_last_empty_group_focuses_the_adjacent_row_or_header_not_an_earlier_pin()
     {

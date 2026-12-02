@@ -145,7 +145,11 @@ public sealed partial class SessionsPage : UserControl
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (ReferenceEquals(viewModel, main) && main.WantsNewFocus && NewSessionButton.Focus(FocusState.Keyboard)) { main.NewTookFocus(); }
+                if (ReferenceEquals(viewModel, main))
+                {
+                    main.FocusNewOrSort(NewSessionButton.Visibility == Visibility.Visible,
+                        () => NewSessionButton.Focus(FocusState.Keyboard), () => SortButton.Focus(FocusState.Keyboard));
+                }
             });
         }
     }

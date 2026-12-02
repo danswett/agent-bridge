@@ -908,7 +908,8 @@ launch lineage may come later, on top of this, once hosts report it.
   else the one before it, else New), and it is announced politely ("*name* deleted. 3 sessions
   moved to Sessions"). An empty group stays until it is deleted.
   *Windows (#1618 G6):* built as above; Rename group re-labels the header and keeps focus on it. Post-delete row targets
-  are scrolled into view, with New as the empty-list fallback; stale header snapshots cannot reclaim focus after it leaves.
+  are scrolled into view, with New as the empty-list fallback (Sort when launch is unavailable or New cannot take focus);
+  stale header snapshots cannot reclaim focus after it leaves.
 - **Kept and roaming:** groups are kept with your order (above). Their names, their order and
   which sessions are in them roam with your order and pins once #759 lands: keyed by
   machine id + session id, last writer wins per change, in the same record as the order and

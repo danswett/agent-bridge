@@ -72,6 +72,10 @@ public sealed partial class MainViewModel
     bool wantsNewFocus;
     public bool WantsNewFocus { get => wantsNewFocus; private set => Set(ref wantsNewFocus, value); }
     public void NewTookFocus() => WantsNewFocus = false;
+    public void FocusNewOrSort(bool newVisible, Func<bool> focusNew, Func<bool> focusSort)
+    {
+        if (WantsNewFocus && ((newVisible && focusNew()) || focusSort())) { NewTookFocus(); }
+    }
     // Unlike a row-level flag alone, the page can realize this target even when it was folded away.
     public SessionCardViewModel? RowFocusRow => rowFocus;
 
