@@ -51,6 +51,49 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
     Task<LocalChannel> Connect() => LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
 
     [Fact]
+    public async Task Fixed_launch_folder_preview_changes_nothing_and_cancel_starts_nothing()
+    {
+        var root = Path.Combine(dirs, "launch");
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new { version = 1, launch = new { worktrees = new { root } } }));
+        var before = File.ReadAllBytes(ConfigPath);
+        await using var ch = await Connect();
+        var preview = await ch.CallAsync("host.launchFolder", new { });
+        Assert.Equal(root, Text(preview, "path"));
+        Assert.False(Directory.Exists(root));
+        Assert.Equal(before, File.ReadAllBytes(ConfigPath));
+    }
+
+    [Fact]
+    public async Task Fixed_launch_folder_consent_creates_the_worktree_parent_and_selects_it_without_changing_permissions()
+    {
+        var root = Path.Combine(dirs, "launch");
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new
+        { version = 1, retained = 7, launch = new { permissions = "allowAll", worktrees = new { root } } }));
+        await using var ch = await Connect();
+        var preview = await ch.CallAsync("host.launchFolder", new { });
+        await ch.CallAsync("host.launchFolder", new { path = root, baseline = Text(preview, "baseline"), confirmed = true, request = Guid.NewGuid().ToString("D") });
+        var (saved, problem) = HostSettings.Load(folder);
+        Assert.Null(problem);
+        Assert.Equal(root, Assert.Single(saved.Launch.Workspaces).Path);
+        Assert.Equal(saved.Launch.DefaultWorkspace, saved.Launch.Workspaces[0].Label);
+        Assert.Equal("allowAll", saved.Launch.Permissions);
+        Assert.True(Directory.Exists(root));
+    }
+
+    [Theory]
+    [InlineData(CallerKind.Agent)]
+    [InlineData(CallerKind.Other)]
+    [InlineData(CallerKind.HostCli)]
+    public async Task Fixed_launch_folder_is_person_only_even_for_preview(CallerKind kind)
+    {
+        callers.Kind = kind;
+        await using var ch = await Connect();
+        var before = File.ReadAllBytes(ConfigPath);
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync("host.launchFolder", new { }));
+        Assert.Equal(before, File.ReadAllBytes(ConfigPath));
+    }
+
+    [Fact]
     public async Task The_app_approves_a_folder_and_is_told_it_takes_effect_after_a_restart()
     {
         var app = Dir("My Tools");
