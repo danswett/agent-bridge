@@ -93,9 +93,10 @@ public sealed class RelayClient : IAsyncDisposable
     // keeps no roster (an older relay, or one with it off), so nothing can be forgotten either.
     public IReadOnlyList<KnownMachine>? Known => Snapshot.Known;
     public RelayRegistrySnapshot? RegistrySnapshot => registryStream.Snapshot;
-    public string? RegistryStreamError => registryStream.Error;
+    public string? RegistryStreamError => Volatile.Read(ref registryStreamCleanupError) ?? registryStream.Error;
     public event Action? RegistryChanged;
     readonly RelayRegistryStream registryStream;
+    string? registryStreamCleanupError;
     public void StartRegistryStream() => registryStream.Start(Capabilities.Contains("registryStreamV1"));
 
     // Called in order, one frame at a time, so frames from one sender are handled in the
@@ -601,8 +602,10 @@ public sealed class RelayClient : IAsyncDisposable
         // here and replace whatever the caller was handling.
         try { await loop.WaitAsync(TimeSpan.FromSeconds(2)); } catch (Exception) { }
         try { await dispatch.WaitAsync(TimeSpan.FromSeconds(2)); } catch (Exception) { }
-        await registryStream.Completion;
-        ws.Dispose();
+        try { await registryStream.Completion; }
+        catch (OperationCanceledException) when (registryStream.Completion.IsCanceled) { }
+        catch (Exception e) { Volatile.Write(ref registryStreamCleanupError, e.Message); }
+        finally { ws.Dispose(); }
     }
 }
 

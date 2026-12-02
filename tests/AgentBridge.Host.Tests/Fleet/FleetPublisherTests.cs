@@ -11,7 +11,7 @@ using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-public sealed class FleetPublisherTests
+public sealed partial class FleetPublisherTests
 {
     readonly FakeTimeProvider time = new(DateTimeOffset.UtcNow);
     readonly Source source = new();

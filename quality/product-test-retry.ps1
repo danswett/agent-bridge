@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 . (Join-Path $PSScriptRoot 'dotnet-test-command.ps1')
+. (Join-Path $PSScriptRoot 'watchdog.ps1')
 
-function Read-ProductTrx([string]$Directory) {
+function Read-ProductTrx([string]$Directory, [switch]$AllowEmpty) {
     $files = @(Get-ChildItem -LiteralPath $Directory -Filter *.trx -File)
     if (-not $files.Count) { throw "No TRX evidence in $Directory." }
     foreach ($file in $files) {
@@ -10,6 +11,8 @@ function Read-ProductTrx([string]$Directory) {
         $summary = $run.ResultSummary
         $rows = @($run.Results.UnitTestResult | Where-Object { $_ })
         $c = $summary.Counters
+        if (-not $c -or @('total', 'executed', 'passed', 'failed', 'error', 'aborted', 'timeout' |
+            Where-Object { $c.$_ -cnotmatch '^\d+$' }).Count) { throw 'TRX counters are missing or malformed.' }
         $failedNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($row in $rows) {
             if ($row.outcome -eq 'Failed' -and $row.Output.ErrorInfo.Message) {
@@ -41,6 +44,11 @@ function Read-ProductTrx([string]$Directory) {
             # A duplicate stays ambiguous, including when a third definition exists.
             if ($definitionsById.ContainsKey($id)) { $definitionsById[$id] = $null }
             else { $definitionsById[$id] = $definition }
+        }
+        if ($AllowEmpty -and -not $rows.Count) {
+            if ($definitionsById.Count -or $summary.outcome -notin @('Completed', 'Passed') -or
+                @($c.Attributes | Where-Object { $_.Value -cnotmatch '^\d+$' -or [long]$_.Value -ne 0 }).Count) { throw 'Invalid empty TRX.' }
+            [pscustomobject]@{ Assembly = ''; Empty = $true }
         }
         foreach ($row in $rows) {
             $id = [string]$row.testId
@@ -101,6 +109,12 @@ function Get-ProductTestCap {
     return $cap
 }
 
+# A fault in the check must not let a failed run fall through to a retry or to green: red, and said.
+function Find-WatchdogKill([string]$ResultsDirectory, [object[]]$Output) {
+    try { Get-WatchdogKill $ResultsDirectory $Output }
+    catch { throw "The watchdog kill check failed, so the job stays red: $($_.Exception.Message)" }
+}
+
 function Invoke-ProductTestRetry {
     param(
         [Parameter(Mandatory)][string]$Target,
@@ -159,6 +173,12 @@ function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$R
     dotnet tool run dotnet-coverage collect --nologo -s build/coverage.settings.xml -f cobertura -o "$ResultsDirectory/coverage.cobertura.xml" $command 2>&1 | Tee-Object -Variable firstOutput | Out-Host
     $firstExit = $LASTEXITCODE
     if ($firstExit -eq 0) { return 0 }
+    # Before any other reading of the failure: a watchdog kill otherwise passes for a crash.
+    $kill = @(Find-WatchdogKill $ResultsDirectory $firstOutput)
+    if ($kill.Count) {
+        Write-WatchdogAnnotation $kill
+        throw "$($kill -join "`n")`nNot retried."
+    }
     if ($firstExit -ne 1) { throw "Test/coverage command failed with exit $firstExit; not a retryable test exit." }
     if (($firstOutput -join "`n") -match '(?im)^\s*(Error:|.*:\s*error(?:\s|:)|Test Run Aborted)') {
         throw 'Test/coverage command reported a non-test error; refusing recovery.'
@@ -192,9 +212,15 @@ function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$R
             "FullyQualifiedName=$fqn"
         }
         $retryDirectory = Join-Path $ResultsDirectory "retry-$($group.Name)"
-        dotnet test $projects[$group.Name] -c Release --no-build --nologo @parallel --blame-crash --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory $retryDirectory --logger trx --filter ($clauses -join '|') | Out-Host
+        # Cleared each time: a retry that prints nothing must not keep the earlier project's output.
+        $retryOutput = $null
+        dotnet test $projects[$group.Name] -c Release --no-build --nologo @parallel --blame-crash --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory $retryDirectory --logger trx --filter ($clauses -join '|') 2>&1 | Tee-Object -Variable retryOutput | Out-Host
         $code = $LASTEXITCODE
-        if ($code -ne 0) { $retryExit = 1; continue }
+        if ($code -ne 0) {
+            Write-WatchdogAnnotation @(Find-WatchdogKill $retryDirectory $retryOutput)
+            $retryExit = 1
+            continue
+        }
         $retried = @(Read-ProductTrx $retryDirectory)
         if (@($retried | Where-Object {
             $_.Assembly -ne $group.Name -or $_.FullyQualifiedName -cnotin $methods

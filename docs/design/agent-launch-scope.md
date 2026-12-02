@@ -355,6 +355,13 @@ running with Allow all does not widen it.
 
 **Decision.** Sliding one-hour windows, the agent ones from [agent-principals.md](agent-principals.md) §5.4:
 
+The following numbers are defaults, not hard ceilings. Person configuration permits
+up to 60/origin/hour, 60/machine/hour, 60 live, 120 attempts/origin/hour and 24 idle
+hours; defaults stay 3/10/6/20/2. Invalid values refuse, and changing policy retains
+existing hits. See [the shipped tuning contract](../host-launch.md#tuning-the-limits-2768):
+idle ending described below is not wired, and the shared gate's counts are in memory;
+individual grant usage is durable.
+
 | Limit | Default | Counted per |
 |---|---|---|
 | `limits.launchesPerOriginPerHour` | **3** | launching agent session |
