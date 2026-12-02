@@ -762,6 +762,7 @@ public sealed partial class LaunchViewModel : Observable
     {
         if (d.Key.StartsWith(TrustKey, StringComparison.Ordinal)) { OnTrustDelivery(m, d); return; }
         if (d.Key != Key) { return; }
+        if (d.State == DeliveryState.Failed) { MayStartAgents = false; }
         if (m == lastMachine && (via ?? m) == lastVia && (last is null || d.Request == last.Request)) { last = d; Show(); }
         if (d.State != DeliveryState.Done || handled == d.Request) { return; }
         handled = d.Request;

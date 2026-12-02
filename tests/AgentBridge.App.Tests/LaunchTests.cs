@@ -413,10 +413,17 @@ public sealed class LaunchTests : IAsyncLifetime
     [Fact]
     public async Task Try_again_after_a_failed_send_shows_what_became_of_it_not_an_older_error()
     {
+        options = options with { AgentLaunch = true };
+        ui.Post(launch.Opened);
+        await Wait.UntilAsync(() => launch.ShowMayStartAgents, "the tick");
+        ui.Post(() => launch.MayStartAgents = true);
         var fail = true;
         outcome = _ => fail ? throw new InvalidOperationException("the launcher could not be found") : new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
         ui.Post(launch.Launch);
         await Wait.UntilAsync(() => launch.ShowResend, "the failure");
+        Assert.False(launch.MayStartAgents);
+        var original = Assert.Single(Sent());
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, original.GetProperty("agentScope").GetString());
         ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Prompt = ""; launch.Launch(); });
         // Said apart: the failure, and what Try again would send, stay as they were.
         Assert.StartsWith("Not launched: Codex", launch.Problem);
@@ -427,6 +434,10 @@ public sealed class LaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.StartsWith("Session started", TestUi.Read(() => launch.StatusText));
+        Assert.Equal(original.GetRawText(), Sent()[1].GetRawText());
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Prompt = "next"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Length == 3, "next launch");
+        Assert.False(Sent()[2].TryGetProperty("agentScope", out _));
     }
 
     [Fact]
