@@ -122,18 +122,20 @@ public sealed partial class LaunchFlowTests
         Assert.Equal(tick ? 1 : 0, resumed.Count);
     }
 
-    sealed class NoCredentials : AgentBridge.Host.Delivery.ILaunchCredentials
+    sealed class NoCredentials(string? readToken = null) : AgentBridge.Host.Delivery.ILaunchCredentials
     {
-        public string? Prepare(string session, string launchId, int depth = 1) => null;
+        public string? Prepare(string session, string launchId, int depth = 1) => readToken;
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) { }
         public void Abandon(string launchId) { }
     }
 
     // The record never says a scope was given when no credential was issued: the launch is refused, nothing starts.
-    [Fact]
-    public async Task A_scope_launch_with_no_credential_issued_is_refused_and_records_nothing()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("read-only-token")]
+    public async Task A_scope_launch_without_scoped_issuance_is_refused_and_records_nothing(string? readToken)
     {
-        var launcher = Launcher(Config(), credentials: new NoCredentials(), agentLaunchOn: true);
+        var launcher = Launcher(Config(), credentials: new NoCredentials(readToken), agentLaunchOn: true);
         var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "API", Prompt = "go",
             AgentScope = AgentProtocol.ScopeReadReplyLaunch }, "app");
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);

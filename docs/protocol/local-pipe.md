@@ -388,8 +388,9 @@ is `failed` with code `restarted`, and one still queued is `failed` with code `u
 
 ### `fleet.resume` (#4318)
 
-**Not usable today:** it needs a session credential of `read+reply+launch` scope, which no session on this version can hold, and
-it enforces no per-coordinator lane. See [agent-resume.md](../design/agent-resume.md).
+**On HOLD:** a person's supported ticked launch can mint the required depth-0 `read+reply+launch` credential, but
+`agents.resume.roles` must stay unset/empty until trusted own-lane enforcement exists; the tick grants no lane isolation.
+No enabling step is authorized. See [agent-resume.md](../design/agent-resume.md).
 
 `{ "version": 1, "request": "<uuid>", "session": "<full session id>" }`, only from a live agent session credential (not a script, the
 app or the CLI), at depth 0 and not adopted, whose own recorded launch role is listed in `agents.resume.roles`. It resumes an ended

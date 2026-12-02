@@ -91,9 +91,10 @@ with stricter checks for the agent principal. That follows the one-client-protoc
 | `read+reply` | the above, `session.reply`, `agent.send` | a session a person grants it to |
 | `read+reply+launch` | the above, `session.launch` under §3's rules | a session a person grants it to, on a machine with agent launch on |
 
-The four scope names exist in `AgentPrincipals` and are stored by `AgentCredentials`.
-Today `LaunchService.StartAsync` calls credential `Prepare` with `read`;
-this proposal adds the launch-scope check.
+**Built (#4460):** the app's per-launch "May start agents" tick sends `agentScope: read+reply+launch`.
+`LaunchService.StartAsync` checks the combined machine switches immediately before `AgentCredentials.PrepareScoped`
+mints that scope at depth 0 for a person's new supported session. Without the tick it uses `Prepare` (`read`).
+This grants no lane isolation: `agents.resume.roles` stays unset/empty until trusted own-lane enforcement exists.
 
 **Who grants it.** Two keys, both needed:
 * **Machine switch:** `agents.launch.enabled` in that machine's `config.json`, **default
@@ -107,11 +108,10 @@ this proposal adds the launch-scope check.
   launch in v1**: their permission mode is unknown (agent-principals.md §5.3), so adoption gives
   at most `read+reply`.
 
-**Turning it off.** Setting the switch off re-scopes every live `read+reply+launch` credential on
-that machine to `read+reply` at once (the stored record changes; agent-principals.md §3.4,
-"Revocation"), and the next launch is refused. Per session: "Stop this session starting agents"
-in the app, or `agent-bridge-host agents revoke <session>`. The kill switch for all agent
-acts is `agents.enabled: false`, which makes every agent connection `read`.
+**Turning it off.** `agents.launch.enabled: false` refuses new scoped issuance and agent grant launches;
+it does not re-scope live credentials. `fleet.resume` does not read this switch, so it is not a resume revocation
+barrier. `agents.enabled: false` refuses grant launches, `fleet.end` and `fleet.resume`, but changes no credential's
+stored scope. Per-session credential revocation is separate (`agent-bridge-host agents revoke <session>`).
 
 ## 2. Enforcement point
 
@@ -707,8 +707,8 @@ Each has a recommended default; the summary's list is the same.
 5. Cross-machine: this machine only until #55, with a central dispatcher and a launcher on
    each machine for the fleet **(recommended)**; or extend the temporary own-account mode to
    launch now.
-6. Sessions agents start: read only, no launch, agents cannot resume **(recommended)**. A later host operation, `fleet.resume`
-   ([agent-resume.md](agent-resume.md)), is the one designed exception; no session can use it today.
+6. Sessions agents start: read only, no launch, agents cannot resume **(recommended)**. `fleet.resume`
+   ([agent-resume.md](agent-resume.md)) is the built exception, held off by unset/empty `agents.resume.roles` until trusted own-lane enforcement exists.
 7. Audit: launches in their own file, 30 days or 16 MiB per machine, no prompt text
    **(recommended)**; or keep prompts too.
 8. Ask-only in v1 means no bypass flag, no extra arguments, no Agency and no agent project

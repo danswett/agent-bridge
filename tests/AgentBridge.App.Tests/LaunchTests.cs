@@ -122,8 +122,10 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(Sent().Last().TryGetProperty("agentScope", out _));   // hidden means not sent, even if it was ticked before
     }
 
-    [Fact]
-    public async Task Codex_never_offers_or_sends_the_agent_launch_scope_even_if_previously_ticked()
+    [Theory]
+    [InlineData(LaunchOutcome.Started)]
+    [InlineData(LaunchOutcome.Unconfirmed)]
+    public async Task A_Codex_launch_clears_the_previous_Copilot_tick_without_sending_scope(LaunchOutcome result)
     {
         options = options with { AgentLaunch = true };
         ui.Post(launch.Opened);
@@ -131,9 +133,17 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => { launch.MayStartAgents = true; launch.Agent = Pick(launch.Agents, "codex"); });
         Assert.False(launch.ShowMayStartAgents);
         Assert.Null(launch.Settings().AgentScope);
+        outcome = _ => new LaunchResult(result) { Session = "new-1" };
         ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
-        await Wait.UntilAsync(() => launch.State == "started", "Codex started");
+        await Wait.UntilAsync(() => launch.State == (result == LaunchOutcome.Started ? "started" : "unconfirmed"), "Codex outcome");
         Assert.False(Assert.Single(Sent()).TryGetProperty("agentScope", out _));
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
+        Assert.True(launch.ShowMayStartAgents);
+        Assert.False(launch.MayStartAgents);
+        Assert.Null(launch.Settings().AgentScope);
+        ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Length == 2, "next Copilot launch");
+        Assert.False(Sent()[1].TryGetProperty("agentScope", out _));
     }
 
     [Fact]

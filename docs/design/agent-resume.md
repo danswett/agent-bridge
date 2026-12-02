@@ -17,22 +17,22 @@ agent. A builder or any other agent stays refused, as agent-launch-scope.md's `r
 narrows that row (and the grant-launch refusal in `FleetLaunchGrant.cs`, which stays: a launch request never carries
 `resume`) instead of lifting it: only the new `fleet.resume` op, and only for a coordinator caller, may resume.
 
-## State on main: resume cannot be used yet
+## State: resume stays on HOLD
 
-`fleet.resume` is in main (#4325, #4360), but **no caller can use it today and nobody should turn it on**:
+`fleet.resume` is in main (#4325, #4360), but **the default-empty role list keeps it off and nobody should turn it on**:
 
-- **No session can hold the scope it requires.** It needs a live session credential with `read+reply+launch` scope. A launched
-  session gets `read`, a fleet worker `read+reply`, and a session can be adopted only as `read` or `read+reply`. The
-  `agents.issue.launched` setting is read from the file but nothing uses it. So a well-formed request from an agent session is
-  refused with `policy` (a script, the app or the CLI gets an error instead; a malformed request gets `bad-argument`).
+- **Built (#4460): the launch field and app tick can mint the required scope.** A person's new supported session with
+  `agentScope: read+reply+launch` reaches `AgentCredentials.PrepareScoped`, which mints that scope at depth 0 after the
+  combined `agents.enabled` / `agents.launch.enabled` check. Unticked sessions get `read`, fleet workers `read+reply`,
+  and adoption at most `read+reply`. `agents.issue.launched` is still unused. The tick grants no lane isolation.
 - **The owner's "own lane" limit is NOT enforced.** Owner decision, Nov 24 (about 08:15 PT, slipgates-fleet
   `docs/owner-decisions.md`): the owner chose "Leads only (Recommended)". The meaning, as relayed there: the Chief, Engineering and
   Quality leads may resume sessions in their own lane; builders may not. The host checks no lane: a caller that passed every other check could resume any eligible fleet worker.
-- **Not built:** a launch field, app control or tick that makes a coordinator session (open pull requests #4433 and #4460), and a
-  launch path that records a worker's lane (draft #4517 checks a lane but is blocked, since no production launch path records one;
+- **Not built:** a trusted launch path that records a worker's lane (draft #4517 checks a lane but is blocked, since no production launch path records one;
   merging it alone would not lift the HOLD).
-- **HOLD** (Chief ruling relayed on #4318, Nov 29): nobody gives the owner a step to set `agents.resume.roles` until a real lane
-  source exists. Leave it unset; empty means off.
+- **HOLD** (Chief ruling relayed on #4318, Nov 29): `agents.resume.roles` stays unset/empty until trusted own-lane enforcement
+  exists. Nobody supplies an enabling step. `fleet.resume` does not read `agents.launch.enabled`; switching launch off
+  does not revoke an existing scoped credential or serve as a resume barrier.
 
 The older text below about which coordinators may resume (Nov 23) is narrowed by the Nov 24 decision.
 

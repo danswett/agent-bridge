@@ -771,7 +771,7 @@ public sealed partial class LaunchViewModel : Observable
         // that went with it. A later busy launch naming it does not replace it.
         if (outcome == "unconfirmed" && Result(d)?.Trust is { } asking && d.Payload is LaunchRequest went) { askedBy[m.Key] = (asking, went.Prompt, d.Request); }
         FollowLate(m, d);
-        if (outcome is "started" or "unconfirmed" && d.Payload is LaunchRequest { AgentScope: not null }) { MayStartAgents = false; }
+        if (outcome is "started" or "unconfirmed") { MayStartAgents = false; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.
