@@ -14,6 +14,7 @@ public sealed class RelayQueueException(string code) : Exception("Relay message 
 
 // Inert storage foundation: callers must authenticate admission and durable host acknowledgements.
 // No socket handler, background worker, default backend or DI registration activates this queue.
+// Retained receipts make the byte ceiling a permanent mailbox lifetime bound until GC is added.
 public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQueue> log, TimeProvider? time = null)
 {
     public const int MaxDocumentBytes = 192 * 1024, MaxMessages = 1024, MaxCapsuleBytes = 16 * 1024;

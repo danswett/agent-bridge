@@ -52,6 +52,8 @@ No runtime caller, backend registration or capability advertisement uses it.
 Its document ceiling and retained receipts are foundation bounds, not approved
 production retention or the complete never-full solution. Capsule/profile,
 relay wire/reconnect and durable host-lane integration remain separate slices.
+Receipts are never purged: document bytes impose a permanent mailbox lifetime
+ceiling, often below 1024 entries. Production admission also requires receipt GC.
 
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
