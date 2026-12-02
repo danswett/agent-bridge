@@ -28,17 +28,15 @@ permissions:
 
 # A newer push to a pull request cancels that pull request's older run: only the latest head's
 # result counts, and a superseded run only holds runners other work is queued for. First attempts
-# of pushes to main each have a group of their own, ci-main-<sha>, and are never cancelled: every
-# merge gets its full run, and a merge never cancels another's (one shared group kept one running and
-# one waiting run, a newer waiting push run cancelling the one waiting before it started: 3 of 10 main
-# runs on Nov 22; quality/README.md, "CI: speed, runners and what gates main"). GitHub promises no
+# of pushes to main share ci-main: one running run finishes, while a newer push replaces only
+# the pending run. GitHub promises no
 # order between them, so nothing here relies on one: each run plans from the last commit main's CI
 # passed on and the latest published release, so untested and unpaid app changes reach a later run, merge-rule
 # ignores cancelled or unfinished product evidence (quality/README.md §4.9), and publish's checks keep
 # releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
 # its own too, its run id, never cancelled.
 concurrency:
-  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && format('ci-main-{0}', github.sha) || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'ci-main' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -154,7 +152,8 @@ jobs:
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'
           if ($env:EVENT -eq 'push') {
-            # While the first parent's own run is still going it will test the parent's change (a main commit's run is never cancelled by a later
+            # First attempts serialize; the shortcut below can still use a parent's separate rerun.
+            # While the first parent's own run is in progress it will test the parent's change (never cancelled by a later
             # push), so this run may test only its own diff, and then records the parent as what it relied on (the judges then count this run green only if
             # that parent is). A parent still running after 2 hours is a zombie, not relied on; one that failed or was cancelled carries its change
             # forward through the passed base below, as before. The parent replaces that base only when the published release is the parent (below).
@@ -169,7 +168,7 @@ jobs:
                 foreach ($row in $parentRuns) {
                   $state, $created = $row -split "`t"
                   $at = [datetimeoffset]::MinValue
-                  if (($state -cin 'queued', 'in_progress', 'waiting', 'pending', 'requested') -and [datetimeoffset]::TryParse($created, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref] $at) -and ([datetimeoffset]::UtcNow - $at) -le [timespan]::FromHours(2)) { $relied = $parent }
+                  if ($state -ceq 'in_progress' -and [datetimeoffset]::TryParse($created, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref] $at) -and ([datetimeoffset]::UtcNow - $at) -le [timespan]::FromHours(2)) { $relied = $parent }
                 }
               }
             }
@@ -308,12 +307,12 @@ jobs:
         run: |
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
           if ($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true') {
-            ./quality/plan.ps1 -FastRing -Base $env:BASE -Head HEAD -Jobs $jobs
+            ./quality/plan.ps1 -PullRequest -FastRing -Base $env:BASE -Head HEAD -Jobs $jobs
           } elseif ($env:EVENT -eq 'pull_request') {
             # A pull request leaves the windows-11-arm product leg to main; packaging needs
             # an app reason of its own, even in the whole ring.
             $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -ExcludePlatform win-arm64 -Jobs $jobs
+            ./quality/plan.ps1 -PullRequest -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -ExcludePlatform win-arm64 -Jobs $jobs
           } elseif ($env:EVENT -eq 'push' -and $env:BASE_KNOWN -eq 'true') {
             # Main keeps every selected platform; proven docs/ordinary tests need no product run.
             $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
@@ -326,7 +325,7 @@ jobs:
           }
 
   product:
-    name: ${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}
+    name: product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})
     # The product itself (src/, tests/), separate from the spikes. Windows and Linux,
     # since nothing in it may depend on Windows, and Windows on Arm, which the Arm64 package
     # runs on: the injector's console calls and the hook are tried there natively (#222).
@@ -343,8 +342,8 @@ jobs:
           - { os: windows-11-arm, shard: 2 }
           - { os: windows-11-arm, shard: 3 }
           - { os: windows-11-arm, shard: 4 }
-    # Current hosted pool; ab-ci return is a separate hygiene-gated measurement and flag decision.
-    runs-on: ${{ (matrix.os == 'windows-latest' && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","windows","x64","ab-ci"]') || matrix.os }}
+    # Main uses ab-ci; same-repo PRs split Windows evenly across hosted (1-2) and ab-ci (3-4).
+    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || matrix.shard == '3' || matrix.shard == '4') && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","windows","x64","ab-ci"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     timeout-minutes: 30
@@ -604,7 +603,7 @@ jobs:
       # cannot be cleared here, so it is only reported (code scanning, from main). The image had no
       # high or critical finding, fixed or not, when this was added (#433). To accept one for a
       # while, list it in .trivyignore with a reason and an exp: date. The database comes first,
-      # from mirror.gcr.io or else ghcr.io (install-trivy's download-db.ps1); with neither, the
+      # from mirror.gcr.io or else ghcr.io (the quality CLI's trivy-db); with neither, the
       # install fails and nothing is scanned. Both scans use only that database.
       - name: Install Trivy
         if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))

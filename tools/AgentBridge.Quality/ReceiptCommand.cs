@@ -16,6 +16,13 @@ static class ReceiptCommand
               Records approved reviews only; never judges, arms or merges. No effect is retried.
         """;
 
+    [QualityCommand("post-receipt", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
+        return Run([.. args], output, http);
+    }
+
     internal static int Run(string[] args, TextWriter output, HttpClient http,
         Func<string, string?>? environment = null, Func<string, string>? readKey = null)
     {
