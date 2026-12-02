@@ -46,6 +46,16 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
 
     public JsonDocument Rest(string path) => JsonDocument.Parse(Run(["api", path], body: true));
 
+    internal string RestHeaders(string path, string? etag, TimeSpan? timeout = null)
+    {
+        string[] args = etag is null ? ["api", "-i", path] : ["api", "-i", path, "-H", $"If-None-Match: {etag}"];
+        var (exit, stdout, stderr) = exec is null && timeout is not null ? RunProcess(args, null, timeout) : run(args, null);
+        // The watcher judges HTTP status itself, including gh versions that exit nonzero for 304.
+        if (exit != 0 && !Regex.IsMatch(stdout, @"\AHTTP/\S+\s+\d{3}\b", RegexOptions.CultureInvariant))
+            throw new InvalidOperationException($"gh api {path} failed ({exit}): {stderr.Trim()}");
+        return stdout;
+    }
+
     // A job's log holds the runner's colour codes, which newer gh versions refuse to print without
     // this flag; older ones don't know it, and print them anyway.
     public string RestText(string path)
@@ -96,8 +106,12 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
         }
     }
 
-    static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token)
+    internal static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token)
+        => RunProcess(args, token, null);
+
+    static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token, TimeSpan? timeout)
     {
+        var elapsed = Stopwatch.StartNew();
         var start = new ProcessStartInfo("gh") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         if (token is not null)
             start.Environment["GH_TOKEN"] = token;
@@ -105,9 +119,13 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
             start.ArgumentList.Add(arg);
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Couldn't start gh.");
         var stderr = process.StandardError.ReadToEndAsync();
-        var stdout = process.StandardOutput.ReadToEnd();
-        process.WaitForExit();
-        return (process.ExitCode, stdout, stderr.Result);
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        if (!Task.WhenAll(stdout, stderr, process.WaitForExitAsync()).Wait(timeout is null ? Timeout.Infinite : (int)Math.Clamp(timeout.Value.TotalMilliseconds - elapsed.Elapsed.TotalMilliseconds, 0, int.MaxValue)))
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            throw new TimeoutException("GitHub read exceeded wake-watch deadline.");
+        }
+        return (process.ExitCode, stdout.Result, stderr.Result);
     }
 }
 
@@ -293,9 +311,12 @@ static class MergeRuleCommand
         {
             baseCommit = null;
         }
-        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality").Trim().Length > 0;
+        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality", "src/AgentBridge.Transport/ProfileFolders.cs").Trim().Length > 0;
         return new(head, baseCommit, dirty, otherRules);
     }
+
+    [QualityCommand("merge-rule", Usage, 7)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, GhCli.Instance);
 
     public static int Run(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout = null,
         Func<DateTimeOffset>? utcNow = null, Func<string, string?>? variable = null,
@@ -1033,6 +1054,19 @@ static class MergeRuleCommand
         }
     }
 
+    static readonly Regex ProductLegName = new(@"\Aproduct \((?:(?:ubuntu-latest|windows-latest)(?:, [1-4]/4)?|windows-11-arm)\)\z", RegexOptions.CultureInvariant);
+    const string LegacyProductName = "${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}";
+
+    static string MainJobName(JsonElement job)
+    {
+        var name = job.GetProperty("name").GetString()!;
+        if (name != LegacyProductName) return name;
+        // GitHub retained this exact unevaluated name when skipping the old conditional matrix.
+        if (!Incomplete(job) && job.GetProperty("conclusion").GetString() != "skipped")
+            throw new InvalidOperationException("CI product placeholder was not skipped");
+        return "product";
+    }
+
     static IEnumerable<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> CompletedMainCore(Session session, List<long>? skipped, List<Task> started)
     {
         var config = session.Config;
@@ -1069,7 +1103,7 @@ static class MergeRuleCommand
                     || string.IsNullOrWhiteSpace(name.GetString())))
                     throw new InvalidOperationException("CI job has missing or invalid name");
                 // Failed-jobs-only reruns retain earlier successful instances.
-                var latest = jobs.GroupBy(j => j.GetProperty("name").GetString() ?? "", StringComparer.Ordinal)
+                var latest = jobs.GroupBy(MainJobName, StringComparer.Ordinal)
                     .ToDictionary(g => g.Key, g => g.OrderByDescending(RunAttempt).ThenByDescending(j => j.GetProperty("id").GetInt64()).First(), StringComparer.Ordinal);
                 // A failed plan's unexpanded skipped family is replaced when a retry expands it.
                 foreach (var placeholder in latest.Where(j => j.Value.GetProperty("conclusion").GetString() == "skipped"
@@ -1087,6 +1121,10 @@ static class MergeRuleCommand
                 var usable = !planPending && planConclusion == "success";
                 static bool Product(string? name) => name == "product" || name?.StartsWith("product (", StringComparison.Ordinal) == true;
                 var product = latest.Where(j => Product(j.Key)).ToList();
+                if (product.Any(j => j.Key != "product" && !ProductLegName.IsMatch(j.Key)
+                    && !((j.Key == CiPlan.ProductShardName || j.Key == "product (${{ matrix.os }})")
+                        && (Incomplete(j.Value) || j.Value.GetProperty("conclusion").GetString() == "skipped"))))
+                    throw new InvalidOperationException("CI job list has an unknown product leg");
                 if (usable && product.Count == 0)
                     throw new InvalidOperationException("CI job list has no product family");
                 // A classification-skipped family passes over; a retry skipped after any instance ran

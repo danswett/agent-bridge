@@ -653,10 +653,10 @@ public class ChannelTests
         var served = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var log = new List<string>();
         host.Hub.Log = m => { lock (log) { log.Add(m); } if (m.Contains("could not be sent", StringComparison.Ordinal)) { served.TrySetResult(); } };
-        host.Hub.Handler = async (c, _, _) =>
+        host.Hub.Handler = (c, _, _) =>
         {
             c.Fail(new IOException("the channel was closed before the response"));
-            return new ChannelReply(new { stopping = true }, _ => { ran.TrySetResult(); return Task.CompletedTask; }, RunsIfUnsent: action);
+            return Task.FromResult<object?>(new ChannelReply(new { stopping = true }, _ => { ran.TrySetResult(); return Task.CompletedTask; }, RunsIfUnsent: action));
         };
         var ch = await app.Hub.OpenAsync(host.Id);
         try { await ch.RequestAsync("host.stop"); } catch (Exception) { }
