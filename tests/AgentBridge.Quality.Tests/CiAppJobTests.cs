@@ -46,7 +46,7 @@ public sealed class CiAppJobTests
         var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode).Children[new YamlScalarNode("jobs")];
         var installer = (YamlMappingNode)jobs.Children[new YamlScalarNode("app-installer")];
         var steps = ((YamlSequenceNode)installer.Children[new YamlScalarNode("steps")]).Children.Cast<YamlMappingNode>().ToList();
-        var build = steps.FindIndex(s => Field(s, "run") == @"dotnet build tools\AgentBridge.Quality -c Release");
+        var build = steps.FindIndex(s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
         var judge = steps.FindIndex(s => Field(s, "run")?.Contains(" app-self-test-cause --evidence ", StringComparison.Ordinal) == true);
         Assert.True(build >= 0 && judge > build);
         Assert.Equal("${{ !cancelled() }}", Field(steps[judge], "if"));
