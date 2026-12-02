@@ -18,6 +18,41 @@ Corruption reads empty with a log warning. Deduplication, provenance and authori
 are unchanged; unknown never authorizes a relaunch.
 The launch ledger retains used request IDs for 30 days (4096 entries); at capacity it refuses new IDs rather than evicting unexpired ones.
 
+## Opt-in one-shot Copilot launches
+
+`session.launch` accepts `oneShot: true` for a new direct Copilot session with a
+prompt, only when `launch.options.agents[].oneShot` advertises support. It selects
+Copilot's non-interactive `-p` mode and `--no-ask-user`; ordinary launches remain
+interactive. Agency, Claude, Codex, resumes, transfers, `fleetName` and configured
+`extraArgs` are not supported in this mode; `fleetName` is refused before a process
+starts because a completed turn may never be listed for naming. Local-agent options
+do not advertise this mode while their launch route is held. This is not a host stop-on-idle timer: the CLI
+exits itself when the turn ends.
+
+The launch follower uses fresh unblocked transcript activity instead of an
+interactive-ready screen, including after process exit. Discovery still retires
+exited sessions normally, without a synthetic live registry entry or a stop.
+The retained launch outcome stays `started`; a status read can correctly show
+`registered: false` once the session has exited. This does not certify the work
+or verdict delivery, nor does it suppress actual agent errors.
+Provenance retains the known launched process even without discovery; a running
+launch is still followed for discovery's process binding. An undiscovered exit
+leaves no unfinished record to block an ordinary resume.
+Once proved, launch stays `started` even if later transcript reads fail or show a
+question. Transcript proof is not registry registration: a running undiscovered
+process keeps its pending-launch discovery exemption until it registers or
+following ends.
+
+Reviewer activation and role defaults remain **held**, pending a separate
+delivery/completion gate and an authorized canary. Neither the fleet wrapper nor
+`-BriefRole reviewer` selects this mode yet. The follow-on gate must require a
+verdict send to Quality returning 0 (delivered) or 6 (accepted in Quality's durable
+queue), and a verdict handoff file before exit; any other result or no send must
+keep the reader alive and flag the failure. A prompt instruction alone is not
+that gate. Builders and standing leads remain interactive by default.
+
+## Remote launch route
+
 `session.launch` and `launch.options` ([contract](protocol/v1-launch.md)) start or resume an
 agent session from another device, the way agent-ha-bridge's launch card does. A session from
 another machine is a launch too: [host-transfer.md](host-transfer.md). So is a press of Launch on

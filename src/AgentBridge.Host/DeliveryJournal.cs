@@ -25,6 +25,7 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly Action<string> log;
     readonly Dictionary<(string, string), DeliveryJournalRecord> latest = [];
     readonly Dictionary<(string, string), DeliveryJournalRecord> handoffs = [];
+    readonly HashSet<(string, string)> droppedHistory = [];
     readonly Dictionary<(string, char), long> reserved = [];
     readonly HashSet<(string, string)> replayed = [];
     readonly HashSet<(string, string)> unverified = [];
@@ -61,6 +62,7 @@ public sealed partial class DeliveryJournal : IDisposable
                 throw new InvalidDataException("Delivery journal evidence cannot enter legacy replay.");
             }
             var id = (r.Session, r.Header.Id);
+            if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
             if (r.Header.N != 0 && (refused || state is not (DeliveryState.Enqueued or DeliveryState.Demoted)))
             { unverified.Add(id); log("delivery journal body unavailable; replay is unconfirmed and inert for authority"); }
             // A MAC-valid zero-body record linked to refused priority evidence is still inert history, never Dropped.
@@ -154,6 +156,7 @@ public sealed partial class DeliveryJournal : IDisposable
                 return DeliveryState.Unconfirmed;
             }
             latest[id] = record;
+            if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
             replayed.Remove(id);
             unverified.Remove(id);
             if (state == DeliveryState.Handoff)
