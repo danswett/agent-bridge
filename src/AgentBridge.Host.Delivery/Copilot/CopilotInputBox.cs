@@ -25,6 +25,7 @@ namespace AgentBridge.Host.Delivery.Copilot;
 public sealed record CopilotInputBox(IReadOnlyList<ScreenRow> Rows, string Content)
 {
     public bool Empty => Content.Length == 0;
+    public int ViewportHeight { get; init; }
 }
 
 // What the screen shows of the one input box it holds, whatever is in it, for a caller that
@@ -122,7 +123,7 @@ public static partial class CopilotInputBoxReader
         {
             return (null, "Couldn't check Copilot's input box at the machine, so nothing was typed; reply at the machine", false, state);
         }
-        return (box, null, true, state);
+        return (box with { ViewportHeight = rows.Count }, null, true, state);
     }
 
     // What is in the box, as a person is shown it: hidden characters escaped (ShownText.Reveal),

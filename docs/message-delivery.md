@@ -32,11 +32,12 @@ Offers without a positive process start stamp remain memory-only `pending`; no r
 Queueable dispatch now takes a FIFO prefix of at most 20 messages and 16 KiB of
 formatted UTF-8 per handoff (a previously accepted larger single item still goes alone).
 Before reservation, the visible composer bounds the batch using conservative UTF-8
-sizing across wrapped rows; sizing never removes a still-fitting stale member.
+sizing across the viewport height minus both borders and the footer; sizing never removes a still-fitting stale member.
 An item larger than the visible composer stays pending before reservation or typing,
 until a larger window can safely show it; nothing is pasted into a known undersized box.
 After pasting, the whole complete composer is read again and held, with its current
-footer and mode, to the separately fenced Enter. Normalized blank and command-prefixed
+footer and mode, to the separately fenced Enter. A fresh narrow window or idle-required handoff
+also rejects a working footer and retains that no-turn guard through Enter. Normalized blank and command-prefixed
 new replies are refused before enqueue, regardless of FIFO position; UUID history is checked first.
 One idle boundary therefore hands off a batch, not just one message. Further batches
 wait for the existing idle/empty-input fences; no busy typing or native queue capability

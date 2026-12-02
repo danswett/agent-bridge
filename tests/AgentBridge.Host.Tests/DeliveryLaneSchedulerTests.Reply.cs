@@ -19,6 +19,13 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("", "race")]
     [InlineData("", "aged")]
     [InlineData("", "oversize")]
+    [InlineData("", "narrow")]
+    [InlineData("", "narrow-race")]
+    [InlineData("", "working")]
+    [InlineData("", "working-race")]
+    [InlineData("", "top")]
+    [InlineData("", "urgent-working")]
+    [InlineData("", "urgent-working-race")]
     public async Task A_100_column_batch_requires_the_whole_composer_and_raw_recorded_frames(string recordedChange, string beforeEnter)
     {
         using var fixture = new Fixture();
@@ -29,7 +36,11 @@ public sealed partial class DeliveryLaneSchedulerTests
         await using var source = fixture.Source();
         await source.RefreshAsync();
         var console = new BatchConsole(events, recordedChange, beforeEnter);
-        console.AfterPaste = () => { if (beforeEnter == "aged") fixture.Time.Advance(TimeSpan.FromSeconds(4)); };
+        console.AfterPaste = () =>
+        {
+            if (beforeEnter == "aged") fixture.Time.Advance(TimeSpan.FromSeconds(4));
+            if (beforeEnter.StartsWith("narrow", StringComparison.Ordinal)) console.Width = 60;
+        };
         var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
         await screens.RefreshAsync(id);
         var gate = new DeliveryGate();
@@ -42,8 +53,9 @@ public sealed partial class DeliveryLaneSchedulerTests
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get,
             (_, _, _) => throw new InvalidOperationException(), _ => { }, fixture.Time)
         { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
-        var sender = new DeliverySender("agent");
-        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        var sender = new DeliverySender("agent", Owner: beforeEnter.StartsWith("narrow", StringComparison.Ordinal)
+            || beforeEnter.StartsWith("urgent", StringComparison.Ordinal));
+        var ids = sender.Owner ? new[] { Guid.NewGuid() } : new[] { Guid.NewGuid(), Guid.NewGuid() };
         foreach (var request in ids)
             Assert.Equal(DeliveryOfferState.Pending, scheduler.Offer(request, id, sender,
                 beforeEnter == "oversize" ? new string('x', 4096) : "body", () => console.Current).State);
@@ -60,7 +72,7 @@ public sealed partial class DeliveryLaneSchedulerTests
             Assert.All(ids, request => Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(request, id, sender).State));
             return;
         }
-        var safe = beforeEnter is "" or "aged";
+        var safe = beforeEnter is "" or "aged" or "top" or "urgent-working" or "urgent-working-race";
         var success = recordedChange.Length == 0 && safe;
         Assert.Equal(success ? LaneResult.HandedOff : LaneResult.Unconfirmed, result);
         Assert.All(ids, request => Assert.Equal(success ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed,
@@ -83,23 +95,25 @@ public sealed partial class DeliveryLaneSchedulerTests
         public int Submits;
         public Action? AfterPaste;
         bool pasted;
+        bool working;
         string[] Rows()
         {
             var shown = beforeEnter == "text" && pasted ? Text + "x" : Text;
             var columns = Width - 4;
             var lines = shown.Length == 0 ? new[] { "" } : Enumerable.Range(0, (shown.Length + columns - 1) / columns)
                 .Select(i => shown.Substring(i * columns, Math.Min(columns, shown.Length - i * columns))).ToArray();
-            string[] rows = [.. Enumerable.Repeat("", 8), "\u257B" + new string('\u2584', Width - 1),
+            string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" ? 0 : 8), "\u257B" + new string('\u2584', Width - 1),
                 .. lines.Select(s => "\u2503 " + s), "\u2579" + new string('\u2580', Width - 1),
-                beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
+                working ? " Working \u00B7 esc interrupt" : beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
                     ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues"];
-            return rows.Length <= 30 ? rows : rows[^30..];
+            return rows.Length <= 30 ? [.. rows, .. Enumerable.Repeat("", 30 - rows.Length)] : rows[^30..];
         }
         public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default) =>
             Task.FromResult(new ConsoleScreen(Rows(), null));
         public Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken ct = default)
         {
             if (pasted && beforeEnter == "race") Text += "x";
+            if (pasted && beforeEnter is "narrow-race" or "working-race" or "urgent-working-race") working = true;
             if (plan.Proceed?.Invoke() is { } why) return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, why));
             foreach (var send in plan.Sends)
             {
@@ -112,6 +126,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                 {
                     pasted = true;
                     AfterPaste?.Invoke();
+                    if (beforeEnter is "narrow" or "working" or "urgent-working") working = true;
                     if (beforeEnter == "authority") Current = false;
                     if (beforeEnter == "question") Fixture.Append(events, Copilot.Event("permission.requested",
                         new { requestId = "r", permissionRequest = new { kind = "shell" } }, 4));

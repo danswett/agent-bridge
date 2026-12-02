@@ -5,21 +5,26 @@ namespace AgentBridge.Host.Delivery;
 
 public sealed partial class ReplyService
 {
-    async Task<InjectionResult> InjectHandoffAsync(int pid, KeyPlan keys, string words)
+    async Task<InjectionResult> InjectHandoffAsync(int pid, KeyPlan keys, string words, bool requireIdle)
     {
         var pasted = await injector.InjectAsync(pid, keys with { Sends = [keys.Sends[0]] });
         if (pasted.Status != InjectionStatus.Typed) { return pasted; }
         var (_, _, _, box) = await InputBoxAsync(pid);
+        var noTurn = requireIdle || box is not null && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content));
         if (box is not { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal }
-            || !Holds(box.Content, words))
+            || noTurn && box.Working || !Holds(box.Content, words))
         { return new(InjectionStatus.Interrupted, WorkerInjector.ScreenChangedPartway); }
 
         var footerShift = box.Rows[^1].Row - keys.Sends[0].Expect![^1].Row;
         var submit = keys.Sends[1] with
         {
             Expect = box.Rows,
-            Checks = keys.Sends[1].Checks!.Select(c => c with
-            { Row = c.Kind == ScreenCheck.NotStartingWith ? box.Rows[1].Row : c.Row + footerShift }).ToArray(),
+            Checks =
+            [
+                .. keys.Sends[1].Checks!.Select(c => c with
+                { Row = c.Kind == ScreenCheck.NotStartingWith ? box.Rows[1].Row : c.Row + footerShift }),
+                .. noTurn ? [new ScreenRowCheck(box.Rows[^1].Row + 1, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
+            ],
         };
         var result = await injector.InjectAsync(pid, keys with { Sends = [submit] });
         return result.Status == InjectionStatus.Typed ? result : result with { Status = InjectionStatus.Interrupted };
