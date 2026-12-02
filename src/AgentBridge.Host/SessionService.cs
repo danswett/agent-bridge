@@ -269,7 +269,7 @@ public sealed class SessionService
         HandleAsync(channel, op, data, shape, null);
 
     internal async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data, Func<HelloResult, HelloResult>? shape,
-        AgentAuditLog? actionAudit, GateLaunchIngress? launchIngress = null, Func<ReplyIntent>? replyIntent = null)
+        AgentAuditLog? actionAudit, GateLaunchIngress? launchIngress = null, Func<ReplyIntent>? replyIntent = null, Func<string?>? personTrust = null)
     {
         switch (op)
         {
@@ -321,9 +321,9 @@ public sealed class SessionService
                 return new PushListResult([]);
             case LaunchProtocol.Options when launcher is not null:
                 var options = await launcher.OptionsAsync();
-                return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q))] };
+                return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q, personTrust))] };
             case LaunchProtocol.Launch when launcher is not null:
-                return await LaunchAsync(channel, data, actionAudit, launchIngress);
+                return await LaunchAsync(channel, data, actionAudit, launchIngress, personTrust);
             // Host to host, through the relay only: another machine of the account asking for a
             // session with a command a person's device signed.
             case TransferProtocol.Op when transfers is not null && channel is SecureChannel secure:
@@ -334,8 +334,13 @@ public sealed class SessionService
                 return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
                 return LiteKill.HandleKill(Lite.LiteChannel.Of(secure), data);
-            // A person's device through the relay, with a command it signed. Never this machine's
-            // pipe, which agents and the MCP server reach, nor the Home Assistant connector.
+            // The local App's fresh caller guard, or a remote person's signed command.
+            case TrustProtocol.Answer when personTrust is not null && launcher is not null:
+                var choice = String(data, "choice");
+                if (!Guid.TryParse(String(data, "request"), out var press) || String(data, "question") is not { Length: > 0 } question
+                    || choice is not (TrustProtocol.Trust or TrustProtocol.Quit))
+                { throw new ArgumentException("launch.trust.answer needs a request UUID, question and trust or quit choice"); }
+                return await launcher.AnswerPersonTrustAsync(press, question, choice == TrustProtocol.Trust, "local app", personTrust);
             case TrustProtocol.Answer when TrustAnswers is not null && channel is SecureChannel secure:
                 return await TrustAnswers.AnswerAsync(secure.PeerId, data);
             case TrustProtocol.Answer:
@@ -828,7 +833,7 @@ public sealed class SessionService
             : await stops.StopAsync(request);
     }
 
-async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, GateLaunchIngress? ingress)
+async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, GateLaunchIngress? ingress, Func<string?>? personTrust)
     {
         // As for answers: a request without a request UUID fails as a request, and anything
         // that can be read gets an outcome. The whole request is bounded, prompt and all.
@@ -844,15 +849,22 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
         var result = audit is null ? await launcher!.LaunchAsync(request, channel.PeerId)
             : await GateLaunchAudit.LaunchAsync(launcher!, request, channel.PeerId, audit,
                 ingress ?? new("local", "person-client", "person:local", audit.ControlWriterRun));
-        return result.Trust is null ? result : result with { Trust = ForPeer(channel, result.Trust) };
+        if (result.Trust is not { } question) { return result; }
+        var offered = ForPeer(channel, question, personTrust);
+        return result with { Trust = offered, Reason = result.Outcome == LaunchOutcome.Unconfirmed && offered.Answerable && !question.Answerable
+            ? $"{question.Label} started, and is asking whether to trust {question.Workspace}. A person can answer here or in the app on the machine; the session appears here once they do"
+            : result.Reason };
     }
 
     // A folder-trust question as this caller may answer it: the machine says whether it can be
-    // answered at all, and this says whether by this device. Only a device a person approved at
-    // the machine, through the relay; never this machine's pipe, which agents and the MCP server
-    // reach. So a card never offers buttons that would only be refused.
-    TrustQuestion ForPeer(IProtocolChannel channel, TrustQuestion question)
+    // answered at all, and this adds the local App or independently verified remote person.
+    internal bool AnswersLocalTrust => launcher?.AnswersTrust == true;
+
+    TrustQuestion ForPeer(IProtocolChannel channel, TrustQuestion question, Func<string?>? personTrust = null)
     {
+        if (personTrust is not null && personTrust() is null
+            || launcher?.DefaultPersonTrust == true && channel is SecureChannel person && TrustAnswers?.VerifiedPerson(person.PeerId) == true)
+        { return launcher!.ForPerson(question); }
         if (!question.Answerable) { return question; }
         string? why = null;
         if (TrustAnswers is null || channel is not SecureChannel secure)

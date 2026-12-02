@@ -60,6 +60,10 @@ public interface ISessionLauncher
 
     // Whether it takes launch.trust.answer at all (hello's launch.trust).
     bool AnswersTrust => false;
+    bool DefaultPersonTrust => false;
+    TrustQuestion ForPerson(TrustQuestion question) => question;
+    Task<TrustAnswerResult> AnswerPersonTrustAsync(Guid request, string question, bool trust, string by, Func<string?> authorized) =>
+        Task.FromResult(new TrustAnswerResult(TrustAnswerOutcome.Refused, "person trust is unavailable"));
 
     // The devices approved at the machine to answer from (LaunchService.TrustDevices).
     IReadOnlyCollection<string> TrustDevices => [];
@@ -271,6 +275,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             () => new TrustAnswerResult(TrustAnswerOutcome.Refused, "the host is preparing a departure"));
         remoteFolderTrust = options.Config.RemoteFolderTrust;
         TrustDevices = options.Config.RemoteFolderTrustDevices;
+        defaultPersonTrust = options.Config.DefaultPersonTrust && !options.Config.RemoteFolderTrust && options.Config.RemoteFolderTrustDevices.Count == 0;
     }
 
     LaunchConfig Config => options.Config;
@@ -311,13 +316,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public event Action<string>? SeenReadyLate;
 
     public bool AnswersTrust => Available;
+    public bool DefaultPersonTrust => Volatile.Read(ref defaultPersonTrust);
+    bool defaultPersonTrust;
 
     // launch.remoteFolderTrust as it is now: config.json's at start, and the app's setting at once
     // when it changes it (HostControl), so it can be allowed while a question waits.
     public bool RemoteFolderTrust
     {
         get => Volatile.Read(ref remoteFolderTrust);
-        set => Volatile.Write(ref remoteFolderTrust, value);
+        set { Volatile.Write(ref defaultPersonTrust, false); Volatile.Write(ref remoteFolderTrust, value); }
     }
 
     bool remoteFolderTrust;
@@ -329,7 +336,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public IReadOnlyCollection<string> TrustDevices
     {
         get => Volatile.Read(ref trustDevices);
-        set => Volatile.Write(ref trustDevices, new HashSet<string>(value, StringComparer.Ordinal));
+        set { Volatile.Write(ref defaultPersonTrust, false); Volatile.Write(ref trustDevices, new HashSet<string>(value, StringComparer.Ordinal)); }
     }
 
     IReadOnlyCollection<string> trustDevices = new HashSet<string>(StringComparer.Ordinal);
@@ -1615,7 +1622,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
                 // A question a person may answer from their devices is followed for longer, so it
                 // can still be answered, and its answer seen, after the usual ten minutes.
-                var followFor = (RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
+                var followFor = p.Question == StartupQuestion.Trust || Volatile.Read(ref p.Answering) != 0
                     ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor;
                 // Never while an answer is being typed or its effect looked for: what it started is
                 // only seen by following, so stopping now would read a session that started as not.
@@ -1751,7 +1758,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             return [.. pending.Where(p => p.Launcher.Kind == AgentKind.Copilot && !p.Closed && p.RegisteredAt is null && starter.Running(p.Started))
                 .Select(p => new PendingCopilotLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt,
-                    p.At + ((RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
+                    p.At + ((p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
                         ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor)))];
         }
     }
@@ -1976,7 +1983,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         // Nothing that waits is silent: the last one listed says how many more there are, in a label every client shows.
         if (more > 0) { left[^1] = left[^1] with { Label = $"{left[^1].Label} ({more} more waiting, not listed)" }; }
-        return [.. waiting.Take(MostTrustQuestions).Select(Question), .. left];
+        return [.. waiting.Take(MostTrustQuestions).Select(p => Question(p)), .. left];
     }
 
     // A launch left asking goes only when its process has gone, or its session has appeared.
@@ -2021,15 +2028,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Why a folder-trust question cannot be answered from a person's device now, and what would
     // change that; null when it can.
-    string? AtMachine(Pending? p, StartupQuestions.TrustScreen? screen)
+    string? AtMachine(Pending? p, StartupQuestions.TrustScreen? screen, bool person = false)
     {
-        if (!RemoteFolderTrust)
+        if (!person && !RemoteFolderTrust)
         {
             return $"Answer at the machine. To answer from your devices, turn on \"Answer folder-trust questions from my devices\" in {AppSettings}, "
                 + "or run agent-bridge-host config set launch.remoteFolderTrust true there and restart the host.";
         }
         if (probe.Active() is { } off) { return $"Answer at the machine: {off}."; }
-        if (TrustDevices.Count == 0)
+        if (!person && TrustDevices.Count == 0)
         {
             return $"Answer at the machine. No device is approved yet to answer these from: approve yours in {AppSettings}, "
                 + "or add its id to launch.remoteFolderTrustDevices there.";
@@ -2040,11 +2047,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return null;
     }
 
-    TrustQuestion Question(Pending p)
+    public TrustQuestion ForPerson(TrustQuestion question)
+    {
+        Pending? p;
+        lock (pendingGate) { p = pending.FirstOrDefault(x => x.Trust?.Id == question.Id && x.Asks(StartupQuestion.Trust)); }
+        return p is null ? question : Question(p, person: true);
+    }
+
+    TrustQuestion Question(Pending p, bool person = false)
     {
         var shown = p.Trust;
         var screen = shown?.Screen;
-        var why = AtMachine(p, screen);
+        var why = AtMachine(p, screen, person);
         return new TrustQuestion
         {
             Id = shown?.Id ?? "",
@@ -2070,10 +2084,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public Task<TrustAnswerResult> AnswerTrustAsync(Guid request, string questionId, bool trust, string device, string by, CancellationToken cancellationToken = default) =>
         trustAnswers.Once(request, () => AnswerTrustOnceAsync(questionId, trust, device, by), r => log($"folder-trust answer {Short(request)} from {by}: {r.Outcome.ToString().ToLowerInvariant()}{(r.Reason is { } why ? $" ({why})" : "")}"));
 
+    public Task<TrustAnswerResult> AnswerPersonTrustAsync(Guid request, string question, bool trust, string by, Func<string?> authorized) =>
+        trustAnswers.Once(request, () => AnswerTrustOnceAsync(question, trust, "", by, authorized),
+            r => log($"folder-trust answer {Short(request)} from {by}: {r.Outcome.ToString().ToLowerInvariant()}{(r.Reason is { } why ? $" ({why})" : "")}"));
+
     static TrustAnswerResult TrustRefused(string reason) => new(TrustAnswerOutcome.Refused, reason);
 
-    async Task<TrustAnswerResult> AnswerTrustOnceAsync(string questionId, bool trust, string device, string by)
+    async Task<TrustAnswerResult> AnswerTrustOnceAsync(string questionId, bool trust, string device, string by, Func<string?>? person = null)
     {
+        string? Stopped(string d) => probe.Active() ?? (person is null ? this.Stopped(d) : person());
+        string Refusal(string d) => person is null ? this.Refusal(d) : Stopped(d) ?? "person trust is unavailable";
         Pending? p;
         lock (pendingGate) { p = pending.FirstOrDefault(x => x.Trust?.Id == questionId); }
         if (p is null || !p.Asks(StartupQuestion.Trust)) { return TrustRefused("that question is no longer waiting: it was answered, or the agent closed"); }

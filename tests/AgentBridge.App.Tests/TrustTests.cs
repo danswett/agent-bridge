@@ -631,7 +631,7 @@ public sealed class TrustTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task This_machines_question_is_answered_through_the_relay_as_its_host_lists_it_there()
+    public async Task This_machines_question_uses_the_local_app_route_even_when_the_relay_is_connected()
     {
         localTrust = [Question() with { Workspace = "here" }];
         localHost.On(TrustProtocol.Answer, d => answer(d));
@@ -642,9 +642,7 @@ public sealed class TrustTests : IAsyncLifetime
         ui.Post(page.TrustQuestions[0].Trust);
 
         await Wait.UntilAsync(() => page.TrustQuestions[0].State == "started", "started");
-        // Through the loopback: the relay's channel to this machine's own host, never the pipe.
-        Assert.Equal("host-id", Assert.Single(link.Trusted).Machine);
-        Assert.NotNull(fleet.CurrentLoopback);
+        Assert.Empty(link.Trusted);
         Assert.Equal("q-1", Assert.Single(localHost.Sent(TrustProtocol.Answer)).GetProperty("question").GetString());
     }
 }

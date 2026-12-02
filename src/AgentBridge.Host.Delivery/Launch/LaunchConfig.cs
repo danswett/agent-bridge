@@ -38,6 +38,8 @@ public sealed record LaunchConfig
     public bool RemoteFolderTrust { get; init; }
     // The devices, by id, a person approved at the machine to answer from: none until they do.
     public IReadOnlyList<string> RemoteFolderTrustDevices { get; init; } = [];
+    // An absent legacy policy uses independently verified person devices, not relay-declared kinds.
+    public bool DefaultPersonTrust { get; init; } = true;
     // The GitHub login a Copilot launch must be made as (launch.copilotAccount). Unset asks only
     // that COPILOT_GITHUB_TOKEN be valid and have quota (#1518).
     public string? CopilotAccount { get; init; }
@@ -97,6 +99,8 @@ public sealed record LaunchConfig
                 }
                 config = config with { WorkerMcp = roles };
             }
+            if (l.TryGetProperty("remoteFolderTrust", out _) || l.TryGetProperty("remoteFolderTrustDevices", out _))
+            { config = config with { DefaultPersonTrust = false }; }
             if (Get(l, "remoteFolderTrust") is { } rft) { config = config with { RemoteFolderTrust = Bool(rft, "launch.remoteFolderTrust") }; }
             if (Get(l, "remoteFolderTrustDevices") is { } rfd)
             {

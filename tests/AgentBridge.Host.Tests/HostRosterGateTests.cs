@@ -39,6 +39,23 @@ public sealed class HostRosterGateTests
     }
 
     [Fact]
+    public void Default_folder_trust_requires_a_pinned_person_past_probation_and_ends_on_removal()
+    {
+        w.Add("H", "G", "H", "B", kind: "host");
+        var verifier = w.Verifier();
+        var gate = new HostRosterGate(() => verifier);
+        Assert.True(gate.IsPerson(w.Id("G")));
+        Assert.False(gate.IsPerson(w.Id("B")));
+        w.Now += RosterVerifier.Probation + TimeSpan.FromHours(1);
+        Assert.True(gate.IsPerson(w.Id("B")));
+        Assert.False(gate.IsPerson(w.Id("H")));
+        Assert.False(new HostRosterGate(() => null).IsPerson(w.Id("G")));
+        w.Remove("R", "G", "B", "H");
+        w.Feed(verifier, "R");
+        Assert.False(gate.IsPerson(w.Id("B")));
+    }
+
+    [Fact]
     public async Task An_authorization_waits_for_a_roster_refresh_and_observes_its_removal()
     {
         var verifier = w.Verifier();

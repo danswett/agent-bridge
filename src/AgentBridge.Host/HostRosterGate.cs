@@ -29,4 +29,14 @@ internal sealed class HostRosterGate(Func<RosterVerifier?> verifier, IReadOnlySe
             return !senior.Contains(op) || !v.OnProbation(add);
         }
     }
+
+    public bool IsPerson(string peerId)
+    {
+        if (verifier() is not { } v) { return false; }
+        lock (v)
+        {
+            return v.State.Active.TryGetValue(peerId, out var add) && !v.Held.Contains(peerId)
+                && !v.OnProbation(add) && v.State.Device(peerId) is { IsPerson: true, Presence: Presence.Key };
+        }
+    }
 }

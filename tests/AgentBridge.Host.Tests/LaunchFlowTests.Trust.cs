@@ -76,10 +76,10 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         "╰──────────────────────────╯",
     ];
 
-    FolderTrustAnswers ServeTrust(LaunchConfig config, TimeSpan? trustConfirm = null, TimeSpan? follow = null, RemoteAuthorization? trust = null)
+    FolderTrustAnswers ServeTrust(LaunchConfig config, TimeSpan? trustConfirm = null, TimeSpan? follow = null, RemoteAuthorization? trust = null, Func<string, bool>? rosterPerson = null)
     {
         var launcher = trustLauncher = Launcher(config, trustConfirm: trustConfirm, follow: follow);
-        var answers = new FolderTrustAnswers(host.Key, launcher) { Trust = trust };
+        var answers = new FolderTrustAnswers(host.Key, launcher) { Trust = trust, RosterPerson = rosterPerson };
         answers.Attach(host.Relay);
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: launcher) { TrustAnswers = answers }.HandleAsync;
         return answers;
@@ -138,14 +138,29 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         var launched = await LaunchTrustAsync(ch, new { workspace = "App", prompt = "go" });
         Assert.Equal("unconfirmed", launched.GetProperty("outcome").GetString());
         Assert.Single(starter.Specs);
+        var q = launched.GetProperty("trust");
+        Assert.Equal(role == TrustedPeerStore.Person, q.GetProperty("answerable").GetBoolean());
+        if (role == TrustedPeerStore.Person) { Assert.Contains("A person can answer here", launched.GetProperty("reason").GetString()); }
         if (revoked) { store.Revoke(client.Key.Public); }
-        var service = new SessionService(source, new MachineInfo("host-id", "Test", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers };
-        var q = Assert.Single(Assert.IsType<LaunchOptions>(await service.HandleAsync(ch, LaunchProtocol.Options, JsonSerializer.SerializeToElement(new { }))).Trust!);
-        Assert.Equal(allowed, q.Answerable);
-        screens.OnTyped = _ => screens.Rows = ["❯ ready"];
-        var answer = await answers.AnswerAsync(client.Id, JsonSerializer.SerializeToElement(Answer(ch, q.Id, "trust", client.Key), ProtocolJson.Options));
+        screens.OnTyped = _ => screens.Rows = ["╻", "┃"];
+        var answer = await answers.AnswerAsync(client.Id, JsonSerializer.SerializeToElement(Answer(ch, q.GetProperty("id").GetString()!, "trust", client.Key), ProtocolJson.Options));
         Assert.Equal(allowed ? TrustAnswerOutcome.Started : TrustAnswerOutcome.Refused, answer.Outcome);
         Assert.Equal(allowed ? 1 : 0, screens.Typed.Count);
+    }
+
+    [Fact]
+    public async Task The_pinned_roster_person_default_needs_no_transitional_trusted_peer_setting()
+    {
+        screens.Rows = CopilotAsks();
+        var store = new TrustedPeerStore(Path.Combine(f.Root, "roster-trust"), host.Key.Public, () => host.Relay.AccountId);
+        using var authorization = new RemoteAuthorization(false, store);
+        ServeTrust(Config(), trust: authorization, rosterPerson: peer => peer == client.Id);
+        var ch = await OpenAsync();
+        var q = (await LaunchTrustAsync(ch, new { workspace = "App", prompt = "go" })).GetProperty("trust");
+        Assert.True(q.GetProperty("answerable").GetBoolean());
+        screens.OnTyped = _ => screens.Rows = ["╻", "┃"];
+        Assert.Equal("started", (await AnswerAsync(ch, Answer(ch, q.GetProperty("id").GetString()!, "trust", client.Key))).Outcome);
+        Assert.Single(screens.Typed);
     }
 
     [Theory]
@@ -168,7 +183,7 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
             : Assert.IsType<LaunchOptions>(await service.HandleAsync(new PipeChannel(), LaunchProtocol.Options, JsonSerializer.SerializeToElement(new { })));
         var q = Assert.Single(choices.Trust!);
         Assert.Equal(kind == CallerKind.App, q.Answerable);
-        screens.OnTyped = _ => screens.Rows = ["❯ ready"];
+        screens.OnTyped = _ => screens.Rows = ["╻", "┃"];
         var data = new { request = Guid.NewGuid().ToString(), question = q.Id, choice = "trust" };
         if (kind == CallerKind.App)
         {
@@ -181,6 +196,62 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
             Assert.Equal(TrustAnswerOutcome.Refused, result.Outcome);
             Assert.Empty(screens.Typed);
         }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Person_authority_is_rechecked_after_moving_the_highlight_before_Enter(bool local)
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = ClaudeAsks();
+        var store = new TrustedPeerStore(Path.Combine(f.Root, "revoke-trust"), host.Key.Public, () => host.Relay.AccountId);
+        store.Reset();
+        store.Put(client.Key.Public, TrustedPeerStore.Person, DateTimeOffset.UtcNow.AddHours(1));
+        using var authorization = new RemoteAuthorization(true, store);
+        authorization.Attach(host.Hub);
+        var answers = ServeTrust(Config(), trust: authorization);
+        var kind = CallerKind.App;
+        var handler = LocalApi.Handler(new SessionService(source, new MachineInfo("host-id", "Test", "windows", "0.1.0"), launcher: trustLauncher),
+            null!, new ChangingCaller(() => kind));
+        await using var server = LocalServer.Start(LocalEndpoint.For(Path.Combine(f.Root, "revoke")), handler);
+        await using var pipe = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(f.Root, "revoke")), Patience);
+        var ch = await OpenAsync();
+        var q = (await LaunchTrustAsync(ch, new { agent = "claude", workspace = "App", prompt = "go" })).GetProperty("trust").GetProperty("id").GetString()!;
+        screens.OnTyped = _ => { screens.Rows = ClaudeAsks(onYes: true); kind = CallerKind.Agent; store.Revoke(client.Key.Public); };
+        var answer = local
+            ? await pipe.CallAsync<TrustAnswerResult>(TrustProtocol.Answer, new { request = Guid.NewGuid().ToString(), question = q, choice = "trust" })
+            : await answers.AnswerAsync(client.Id, JsonSerializer.SerializeToElement(Answer(ch, q, "trust", client.Key), ProtocolJson.Options));
+        Assert.Equal(TrustAnswerOutcome.Unconfirmed, answer.Outcome);
+        Assert.Contains("Enter was not pressed", answer.Reason);
+        Assert.False(Assert.Single(Assert.Single(screens.Plans).Sends).Enter);
+    }
+
+    sealed class ChangingCaller(Func<CallerKind> kind) : ICallerGuard
+    {
+        public Caller Classify(IProtocolChannel channel, bool fresh = false) => new(kind(), "fixture");
+    }
+
+    [Theory]
+    [InlineData("""{"remoteFolderTrust":false}""")]
+    [InlineData("""{"remoteFolderTrustDevices":[]}""")]
+    public async Task An_explicit_remote_policy_is_not_overridden_by_the_verified_person_default(string policy)
+    {
+        screens.Rows = CopilotAsks();
+        var store = new TrustedPeerStore(Path.Combine(f.Root, "explicit-trust"), host.Key.Public, () => host.Relay.AccountId);
+        store.Reset();
+        store.Put(client.Key.Public, TrustedPeerStore.Person, DateTimeOffset.UtcNow.AddHours(1));
+        using var authorization = new RemoteAuthorization(true, store);
+        authorization.Attach(host.Hub);
+        var parsed = LaunchConfig.Read(JsonSerializer.Deserialize<JsonElement>(policy)).Config;
+        var answers = ServeTrust(parsed with { Workspaces = Config().Workspaces }, trust: authorization);
+        var ch = await OpenAsync();
+        var q = (await LaunchTrustAsync(ch, new { workspace = "App", prompt = "go" })).GetProperty("trust");
+        Assert.False(q.GetProperty("answerable").GetBoolean());
+        var answer = await answers.AnswerAsync(client.Id, JsonSerializer.SerializeToElement(Answer(ch, q.GetProperty("id").GetString()!, "trust", client.Key), ProtocolJson.Options));
+        Assert.Equal(TrustAnswerOutcome.Refused, answer.Outcome);
+        Assert.Empty(screens.Typed);
     }
 
     [Fact]

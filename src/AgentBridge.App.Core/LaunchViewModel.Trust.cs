@@ -9,8 +9,7 @@ namespace AgentBridge.App.Core;
 // applies to and the agent's own words, never shortened. Where the machine allows it, Trust and
 // Quit answer it with launch.trust.answer and a command this app signs as a person's device for
 // that machine, question and choice; otherwise it says to answer at the machine, and how to allow
-// it there. Like a transfer, an answer only ever goes through the relay: for this machine, to its
-// own host through the relay (Fleet.Loopback), never the pipe, which agents reach.
+// it there. This machine uses the App-only pipe route; older hosts use the relay loopback.
 public sealed class TrustCard : Observable
 {
     readonly LaunchViewModel page;
@@ -89,8 +88,7 @@ public sealed partial class LaunchViewModel
     // By machine key: the question an unconfirmed launch from here met, and the prompt it sent.
     readonly Dictionary<string, (TrustQuestion Question, string? Prompt, string Request)> askedBy = new(StringComparer.Ordinal);
     readonly Dictionary<string, TrustCard> trustCards = new(StringComparer.Ordinal);
-    // This machine's questions as its host lists them through the relay, where each says whether
-    // this app may answer it: the pipe's never can. Null until asked, or when it could not be.
+    // This machine's questions as listed for this app, locally or through an older host's loopback.
     IReadOnlyList<TrustQuestion>? localTrust;
     // Answers whose outcome was acted on (a session opened), by request.
     readonly HashSet<string> trustHandled = new(StringComparer.Ordinal);
@@ -103,11 +101,10 @@ public sealed partial class LaunchViewModel
 
     static string AnswerKey(string machine, string question) => $"{machine}/{question}";
 
-    // The connection an answer to m's questions goes through: m's own, through the relay; for this
-    // machine, its loopback.
-    Machine? TrustVia(Machine m) => m.IsLocal ? watchedLoopback : m;
+    // Older hosts do not advertise trust on the pipe and still need their relay loopback.
+    Machine? TrustVia(Machine m) => m.IsLocal && !m.Host.Can(TrustProtocol.Capability) ? watchedLoopback : m;
 
-    bool Answers(Machine? via) => via is not null && main.Fleet is not null && !via.Offline && via.Host.Can(TrustProtocol.Capability);
+    bool Answers(Machine? via) => via is not null && (via.IsLocal || main.Fleet is not null) && !via.Offline && via.Host.Can(TrustProtocol.Capability);
 
     IEnumerable<TrustQuestion> TrustFor(Machine m)
     {
@@ -234,16 +231,19 @@ public sealed partial class LaunchViewModel
     // the machine acts on once whatever is resent.
     internal void AnswerTrust(TrustCard card, string choice)
     {
-        if (main.MachineOf(card.MachineKey) is not { } m || TrustVia(m) is not { } via || !Answers(via) || main.Fleet is not { } fleet || DeviceOf(m) is not { } machineId) { return; }
+        if (main.MachineOf(card.MachineKey) is not { } m || TrustVia(m) is not { } via || !Answers(via)) { return; }
+        var fleet = main.Fleet;
+        var machineId = DeviceOf(m);
+        if (!via.IsLocal && (fleet is null || machineId is null)) { return; }
         var key = AnswerKey(m.Key, card.Id);
         if (trustAnswers.TryGetValue(key, out var known) && known.Via.Deliveries.Get(TrustKey + card.Id) is { State: not DeliveryState.Done } d && d.Request == known.Request) { return; }
         var question = card.Question;
         if (!question.Answerable) { return; }
-        object Data(string request) => new TrustAnswerRequest
+        object Data(string request) => via.IsLocal ? new { request, question = question.Id, choice } : new TrustAnswerRequest
         {
             Question = question.Id,
             Choice = choice,
-            Command = fleet.SignTrust(via.Host.PeerKey, machineId, question.Id, choice, request)
+            Command = fleet!.SignTrust(via.Host.PeerKey, machineId!, question.Id, choice, request)
                 ?? throw new HostNotRunningException($"not connected to {m.Name} through the relay"),
         };
         // Never replayed to a host that restarted: it remembers the request only in memory.
@@ -391,6 +391,7 @@ public sealed partial class LaunchViewModel
     // launch.options is costly at the host.
     async Task<IReadOnlyList<TrustQuestion>?> LocalTrustAsync(LaunchOptions? piped)
     {
+        if (main.Local.Host.Can(TrustProtocol.Capability)) { return piped?.Trust; }
         if (piped?.Trust is not { Count: > 0 } || main.Fleet is not { } f) { return null; }
         var lb = f.Loopback();
         if (lb is null) { return null; }

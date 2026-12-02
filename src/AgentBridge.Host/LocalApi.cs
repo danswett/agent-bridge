@@ -39,6 +39,10 @@ public static class LocalApi
             AuditScriptAction(credentials?.ScriptPrincipal(channel), op, "refused", audit, e.Message);
             throw;
         }
+        string? PersonTrust() => channel is LocalChannel && !channel.Closed.IsCompleted && credentials?.Of(channel) is null
+            && callers.Classify(channel, fresh: true).Kind == CallerKind.App ? null : "only the person in the local app may answer folder trust";
+        if (op == TrustProtocol.Answer && PersonTrust() is { } noPerson)
+        { log?.Invoke($"folder-trust answer refused: {noPerson}"); return new TrustAnswerResult(TrustAnswerOutcome.Refused, noPerson); }
         if (op == LaunchProtocol.Launch && credentials?.IsScriptConnection(channel) == true)
         {
             InvalidOperationException FleetRefusal(string why)
@@ -346,6 +350,7 @@ public static class LocalApi
             CallerKind.App => hello with { Capabilities = [.. hello.Capabilities.Where(c => c != SessionWindows.Capability
                 || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
+                .. sessions.AnswersLocalTrust && PersonTrust() is null ? new[] { TrustProtocol.Capability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
                 .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability } : [],
                 .. control.HasAgentInstall ? new[] { HostOps.AgentInstallCapability } : [],
@@ -355,7 +360,8 @@ public static class LocalApi
             _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c != SessionWindows.Capability)] },
         }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
-            replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null);
+            replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null,
+            personTrust: op is (LaunchProtocol.Options or LaunchProtocol.Launch or TrustProtocol.Answer) && PersonTrust() is null ? PersonTrust : null);
     };
 
     internal sealed class RefusalAudits(TimeProvider time)

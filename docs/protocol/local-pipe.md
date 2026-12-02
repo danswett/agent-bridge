@@ -137,6 +137,11 @@ for them to review), `not-approved` (the folder is not on the list), `not-a-path
 removal keeps every other setting and folder as written. Nothing is approved, trusted, restarted or launched; a removal applies after a restart. Both are
 a person's act, refused with `person-only` as `host.workspace.add` is, and every `remove` outcome writes one host-log audit line. Capability `host.workspaces`, in hello for the app only.
 
+`launch.trust.answer` is App-only: `{ "request": UUID, "question": id, "choice": "trust" | "quit" }`.
+It needs fresh App ancestry with no agent/script credential before every key, never a CLI or agent
+claim. It needs no relay or remote-trust setting; read-only and exact-screen verification remain.
+Only that caller is offered `launch.trust`; see [folder trust](v1-launch.md#folder-trust).
+
 `host.roster.pin` (#3450, same-PC trust) takes exactly `{ "account", "generation",
 "genesis", "heads", "device" }` from the signed-in app's own verified roster and answers
 `{ "state": "pinned" }` or a closed refusal code (`pin-exists`, `account-mismatch`,
