@@ -72,6 +72,12 @@ public static class LocalApi
             { throw Refuse(op, caller, "only the local app may read or change workspace fleet workers", log); }
             return control.WorkspaceFleetWorkers(data);
         }
+        if (op == SessionWindows.Show)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (channel is not LocalChannel || caller.Kind != CallerKind.App || credentials?.Of(channel) is not null)
+            { throw Refuse(op, caller, "showing a session window is for the person in the app", log); }
+        }
         if (op == HostOps.WorkspaceAdd)
         {
             var caller = callers.Classify(channel, fresh: true);
@@ -332,7 +338,8 @@ public static class LocalApi
         // Shaped inside the service, so hello.changed compares what this caller is told (#651).
         return await sessions.HandleAsync(channel, op, data, hello => callers.Classify(channel).Kind switch
         {
-            CallerKind.App => hello with { Capabilities = [.. hello.Capabilities, HostOps.Capability, HostOps.WorkspacesCapability,
+            CallerKind.App => hello with { Capabilities = [.. hello.Capabilities.Where(c => c != SessionWindows.Capability
+                || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
                 .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability } : [],
@@ -340,7 +347,7 @@ public static class LocalApi
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },
             CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains)] },
-            _ => hello,
+            _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c != SessionWindows.Capability)] },
         }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
             replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null);

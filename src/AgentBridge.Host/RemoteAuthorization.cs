@@ -13,7 +13,7 @@ public sealed class RemoteAuthorization : IDisposable
         FleetRemoteLaunch.Op];
     static readonly HashSet<string> PersonOperations =
     [
-        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop,
+        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show,
         // A session's earlier turns: a person's devices only, never the HA connector's service role,
         // whose connector-read profile is the latest exchange (docs/protocol/v1-history.md).
         HistoryProtocol.Op,
@@ -89,6 +89,8 @@ public sealed class RemoteAuthorization : IDisposable
 
     public Func<SecureChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, AgentAuditLog? launchAudit = null) => async (channel, op, data) =>
     {
+        if (op == SessionWindows.Show && !IsPinnedPerson(channel))
+        { throw new InvalidOperationException("showing a session window requires a current person pin"); }
         var audit = op is LaunchProtocol.Launch or Ops.SessionAnswer ? launchAudit : null;
         var ingress = audit is null ? null : new GateLaunchIngress("relay", "person-client", $"person:{channel.PeerId}", audit.ControlWriterRun);
         if (!Enabled) { return await sessions.HandleAsync(channel, op, data, hello => DiagnosticsFor(channel, hello), op == Ops.SessionStop ? launchAudit : audit, ingress); }
@@ -132,6 +134,7 @@ public sealed class RemoteAuthorization : IDisposable
 
     HelloResult DiagnosticsFor(SecureChannel channel, HelloResult hello) => hello with
     {
+        Capabilities = [.. hello.Capabilities.Where(c => c != SessionWindows.Capability || IsPinnedPerson(channel))],
         Machine = hello.Machine with
         {
             DiagnosticsReason = hello.Machine.DiagnosticsReason is null ? null

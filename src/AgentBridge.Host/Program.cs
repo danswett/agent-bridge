@@ -84,6 +84,13 @@ using AgentBridge.Transport;
 // Device names carry characters outside the console's legacy code page ("iPhone · Agent Bridge"),
 // which a redirected log otherwise records as replacement characters.
 Console.OutputEncoding = System.Text.Encoding.UTF8;
+if (args is ["--show-session-window", var windowPid, var windowCreated] && OperatingSystem.IsWindows()
+    && uint.TryParse(windowPid, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var showPid)
+    && long.TryParse(windowCreated, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var showCreated))
+{
+    Console.WriteLine(JsonSerializer.Serialize(SessionWindowControl.Run(showPid, showCreated), ProtocolJson.Options));
+    return 0;
+}
 // A profile root override (ProfileFolders.RootVariable, #4520) that is not an absolute path: said once,
 // before any profile is read or written, and never replaced by the real folder.
 if (ProfileFolders.RootProblem is { } profileRootRefusal) { Console.Error.WriteLine(profileRootRefusal); return 2; }
@@ -816,6 +823,7 @@ async Task<int> ServeAsync(HostHandover handover)
         FleetLaunchSwitch = () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null } fleet && fleet.Policy.FleetLaunchEnabled,
         LoadEnabled = () => settings.LoadEnabled,
         Load = loadService,
+        ShowSessionWindow = OperatingSystem.IsWindows() ? new SessionWindowControl(Log).ShowAsync : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
         Drivers = drivers,
         ClientOf = channel => PersonDevices.Client(personRoster, channel),
