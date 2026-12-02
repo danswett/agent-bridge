@@ -31,6 +31,7 @@ public sealed partial class SessionsPage : UserControl
         // reads where they are first (LanePointerLets).
         laneAnswers = new AnswerWatch(LaneItems, null, GuardLane);
         LaneItems.AddHandler(PointerPressedEvent, new PointerEventHandler(OnLanePressed), true);
+        WatchListHolds();
         Loaded += (_, _) =>
         {
             Measure();
@@ -42,7 +43,7 @@ public sealed partial class SessionsPage : UserControl
             if (!LaneItems.IsHitTestVisible) { GuardLane(); }
         };
         // A lane held as the page went keeps no timer running; it is held afresh as the page comes back.
-        Unloaded += (_, _) => { laneTimer?.Stop(); laneAnswers.Stop(); SettleSelection(); };
+        Unloaded += (_, _) => { laneTimer?.Stop(); laneAnswers.Stop(); SettleSelection(); ReleaseListHolds(); };
         // The list shown for the first time (one column, after a session opened at start).
         List.SizeChanged += (_, _) => Ready();
         List.Loaded += (_, _) => WatchListScroll();
@@ -101,6 +102,7 @@ public sealed partial class SessionsPage : UserControl
             Layout.Moved += OnMoved;
             Layout.PropertyChanged += OnLaneShown;
             value.PropertyChanged += OnMain;
+            value.AfterEvents = then => DispatcherQueue.TryEnqueue(() => then());
             value.Machines.CollectionChanged += (_, _) => BuildMachineTabs();
             value.Sessions.CollectionChanged += OnSessionsChanged;
             value.NeedsYou.CollectionChanged += OnLaneChanged;
@@ -200,6 +202,8 @@ public sealed partial class SessionsPage : UserControl
         // entry appearing, the entries moving, or those after a removed one shifting up into its
         // place. The lane takes no click for a moment (AnswerGuard).
         GuardLane();
+        // A focused entry that goes may raise nothing here: focus is read again once the lane has changed.
+        DispatcherQueue.TryEnqueue(HoldListFocus);
         if (!ready || viewModel is null || Layout?.ShowList != true || e.Action != NotifyCollectionChangedAction.Add) { return; }
         foreach (NeedsYouEntry entry in e.NewItems ?? Array.Empty<object>())
         {
@@ -209,6 +213,44 @@ public sealed partial class SessionsPage : UserControl
                 if (Glyph(item) is { } mark) { Motion.Enter(mark, "ListItem"); }
             });
         }
+    }
+
+    // Most recent holds still while the pointer is over the list, or focus is anywhere in it (#1858):
+    // the list as a whole, so passing from row to row, or from Needs you to a row, ends nothing.
+    void WatchListHolds()
+    {
+        List.GotFocus += (_, _) => HoldListFocus();
+        List.LostFocus += (_, _) => HoldListFocus();
+        var over = new PointerEventHandler((_, e) => HoldPointer(e, true));
+        var gone = new PointerEventHandler((_, e) => HoldPointer(e, false));
+        // Handled or not: a row's controls and the list's scroller mark some of these handled.
+        List.AddHandler(PointerEnteredEvent, over, true);
+        List.AddHandler(PointerMovedEvent, over, true);
+        List.AddHandler(PointerExitedEvent, gone, true);
+        List.AddHandler(PointerCanceledEvent, gone, true);
+        // A list hidden from under the pointer may hear no exit.
+        ListPane.RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => { if (ListPane.Visibility != Visibility.Visible) { ReleaseListHolds(); } });
+    }
+
+    void HoldPointer(PointerRoutedEventArgs e, bool on)
+    {
+        if (e.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Touch) { viewModel?.Hold(ListHold.Pointer, on); }
+    }
+
+    // Read from where focus is now, not from which event said so.
+    void HoldListFocus()
+    {
+        var focused = XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as DependencyObject : null;
+        var inside = focused is not null && Motion.Within(focused, List);
+        var up = focused;
+        while (inside && up is not null and not ListViewItem) { up = VisualTreeHelper.GetParent(up); }
+        viewModel?.Hold(ListHold.Focus, inside, up is ListViewItem item ? List.ItemFromContainer(item) as SessionCardViewModel : null);
+    }
+
+    void ReleaseListHolds()
+    {
+        viewModel?.Hold(ListHold.Pointer, false);
+        viewModel?.Hold(ListHold.Focus, false);
     }
 
     static StatusGlyphView? Glyph(DependencyObject node)

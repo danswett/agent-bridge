@@ -658,8 +658,8 @@ public sealed class UpdateService
             UpdateDeparture? late = null;
             var (departure, own, recorded) = parts.Manage.CommitUpdateNow(() =>
             {
-                // Just before committing, under the cap's lock: a turn, question or approval that
-                // came since, or a press past its 15 minutes, commits nothing and spends no slot.
+                // Under the cap's lock: an unconfirmed busy machine or an expired press commits
+                // nothing and spends no slot. Update anyway already covers all session churn.
                 if (Busy(parts).CoveredBy(press.Accept) is var after and not UpdateBusyView.Cover.Covered)
                 {
                     late = UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(after));

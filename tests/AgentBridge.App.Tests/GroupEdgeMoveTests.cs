@@ -75,13 +75,16 @@ public sealed class GroupEdgeMoveTests : IDisposable
         Assert.Null(order.Groups.GroupOf(K("e")));
     }
 
-    [Fact]
-    public void A_collapsed_group_is_skipped_in_both_directions()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_collapsed_group_is_skipped_in_both_directions(bool reload)
     {
-        var (order, a, b) = Seed();
+        var (order, a, b) = Seed(FilePath);
         var c = order.Groups.Create("C");
         order.Groups.SetGroup(K("e"), c);
-        order.GroupCollapsed = id => id == b;
+        order.SetGroupCollapsed(b, true);
+        if (reload) { order = new SessionOrder(FilePath); }
         Assert.Equal("ab | cd | e | ", Screen(order));
         Assert.True(order.Move(K("b"), 1));
         Assert.Equal(c, order.Groups.GroupOf(K("b")));
@@ -94,7 +97,7 @@ public sealed class GroupEdgeMoveTests : IDisposable
     public void Collapsed_groups_beyond_the_last_open_one_are_passed_to_Sessions()
     {
         var (order, _, b) = Seed();
-        order.GroupCollapsed = id => id == b;
+        order.SetGroupCollapsed(b, true);
         Assert.True(order.Move(K("b"), 1));
         Assert.Null(order.Groups.GroupOf(K("b")));
     }

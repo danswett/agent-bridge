@@ -68,6 +68,7 @@ public sealed class SessionOrder
         public Dictionary<string, string?> SeenTurns { get; set; } = [];
         public GroupRecordSet GroupRecords { get; set; } = new();
         public Dictionary<string, DateTimeOffset> GroupListed { get; set; } = [];
+        public List<string> CollapsedGroups { get; set; } = [];  // this device's, never roamed
         public string? GroupDeviceTag { get; set; }
     }
 
@@ -86,6 +87,7 @@ public sealed class SessionOrder
         if (!Usable) { state.Sort = SessionSort.Recent; }
         if (!Guid.TryParseExact(state.GroupDeviceTag, "N", out _)) { state.GroupDeviceTag = Guid.NewGuid().ToString("N"); }
         state.GroupRecords ??= new();
+        state.CollapsedGroups ??= [];
         Groups = new(state.GroupRecords.Groups ??= [], state.GroupRecords.Membership ??= [], state.GroupListed ??= [],
             state.GroupDeviceTag, this.time, Save, key =>
             {
@@ -100,8 +102,16 @@ public sealed class SessionOrder
 
     public SessionGroups Groups { get; }
 
-    // Whether a group is collapsed on this device; the view sets it. Alt+Up/Down passes over collapsed groups.
-    public Func<string, bool> GroupCollapsed { get; set; } = _ => false;
+    // Collapse is this device's (session-order-roaming.md §3): kept in the local file beside the order, never in the group registers.
+    public bool IsGroupCollapsed(string id) => state.CollapsedGroups.Contains(id) && Groups.Items.Any(g => g.Id == id);
+
+    public void SetGroupCollapsed(string id, bool collapsed)
+    {
+        if (!Groups.Items.Any(g => g.Id == id)) { throw new ArgumentOutOfRangeException(nameof(id), "Group does not exist."); }
+        state.CollapsedGroups.Remove(id);
+        if (collapsed) { state.CollapsedGroups.Add(id); }
+        Save();
+    }
 
     public static string KeyOf(string machine, string session) => $"{machine}\n{session}";
 
@@ -286,7 +296,7 @@ public sealed class SessionOrder
         for (var s = sections.IndexOf(Groups.GroupOf(key)) + delta; s >= 0 && s < sections.Count; s += delta)
         {
             var id = sections[s];
-            if (id is not null && GroupCollapsed(id)) { continue; }
+            if (id is not null && IsGroupCollapsed(id)) { continue; }
             var members = shownSessions.Where(k => Groups.GroupOf(k) == id).ToList();
             if (members.Count == 0) { return (id, null, false); }
             var anchor = delta > 0 ? members[0] : members[^1];
@@ -376,6 +386,7 @@ public sealed class SessionOrder
     {
         seenDirty = false;
         Groups.Saved();
+        state.CollapsedGroups.RemoveAll(id => Groups.Items.All(g => g.Id != id));  // a deleted group takes its collapse with it
         // A failed read left fallback state, not the person's saved order. Never overwrite it.
         if (Failure == SessionOrderFailure.LoadFailed || path is null) { return; }
         try
