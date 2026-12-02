@@ -48,9 +48,10 @@ without typing or holding ReplyService's claim/typing slot. The authenticated
 sender, resolved target and captured launch/grant/process fence stay bound to it.
 An ended ingress request does not revoke that authority; each dispatch rechecks it.
 
-Without recoverable protected shared payload storage the outcome is `pending`,
-not durable acceptance; this adapter never invents `queued` or `delivered`.
-The current `reply-session.ps1` maps this initial `pending` acknowledgement to
+With a verified process start binding, the host flushes a DPAPI-protected payload and
+its enqueue journal record before returning node-bound durable `queued`. Without
+that binding it returns memory-only `pending`, never invented durability.
+The current `reply-session.ps1` maps either initial acknowledgement to
 **exit 6**, just as it maps `queued`: accepted, not yet delivered. Neither permits
 a resend or a Home Assistant fallback. The host waits for a positively idle
 session and empty input box, then makes one fenced, journaled handoff.
@@ -59,7 +60,9 @@ host `pending` does not mean the CLI's own queue accepted anything.
 The receiver and sender preserve `pending`, `queued` and `unconfirmed` separately.
 Same-ID signed reoffers query existing bound state, never enqueue again or bypass
 channel, signature, body or target checks. Restarted handoffs remain unconfirmed
-without new keys; memory-only pending payloads follow the kernel's restart drop.
+without new keys. Never-handed-off durable payloads recover in journal FIFO after
+current account, exact process and launch/grant fences pass; missing evidence holds.
+Memory-only pending payloads follow the kernel's restart drop.
 The failed-stop pump limitation in [message-delivery](../message-delivery.md#lanes-and-key-path-slice-2)
 still applies. S5 notices are memory-only and returned on an authenticated same-ID
 reoffer/replay; they do not push an eventual receipt to the sender.
@@ -74,7 +77,8 @@ An optional positive-revocation predicate distinguishes an identified PID/start
 stamp or account change from a temporarily false current fence. Proven revocation
 flushes `dropped: revoked authority` before removing the item and notifying through
 the existing notice seam. After admission, busy, questions, holds and missing
-dispatch evidence keep the item pending. Phase 1 adds no shared payload store or live probe.
+dispatch evidence keep the item queued/pending. The queue store is node-bound, not
+shared cross-node storage; no live probe is added.
 
 - ID-first host selection ([#3607](https://github.com/danswett/agent-bridge/issues/3607)): `machine` is an exact present host device ID (32 hex digits; publishers use canonical lowercase and comparisons are exact). Names are display only; names, fragments and a name-reusing successor never retarget. Unknown or offline IDs refuse loudly with the ID, before signing or opening a channel; the host never retries or falls back to HA.
 - Sender boundary: this cut acquires no session roster. The pipe still takes the receiver's exact session node, and the receiver retains its existing full-ID/node resolution and final-effect fences below. No role IDs or claims are introduced.
@@ -83,7 +87,7 @@ dispatch evidence keep the item pending. Phase 1 adds no shared payload store or
 - Every host signed in to the account and present on the relay is trusted; there is no pin, and no per-device approval or
   revocation by the signed roster until the roster lands.
 - Text only, at most 4096 characters. Delivery uses the same typing routine the Home Assistant reply path
-  uses, and text goes only into an idle session (a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words). Delivered text starts with one fixed
+  uses, and text goes only into an idle session (a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
   prefix line naming the sending machine and session on the legacy path; the lane uses its canonical delivery envelope.
 - Allow-all sessions: with explicit `remote: "own-account"`, a session receives only if this host launched it in allow-all mode and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or the owner has enabled `agentMessaging.allowAllLaunchedTargets` on this machine. The new boolean switch defaults false, invalid/non-boolean is false, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
 - Target: the full session id or the node id `agent_bridge_<16 lowercase hex>` the roster and `fleet.find` publish (#3399). A node id is used only when exactly one live session here maps to it, discovery does not hold that session's agent (a held pass may miss a second one) and any hold stays the same during the lookup (#3933, [reply-deduplication.md](../design/reply-deduplication.md)). Otherwise it is refused, never guessed: as `sessionResolutionIncomplete` when a hold was seen (the session may be live but not listed yet: retry), else as `noSuchSession`. A full session id is not affected by a hold. Gates, the allow-all list, rate and typing all use the resolved full id; the log keeps the target as sent.
@@ -135,6 +139,8 @@ first attempt became, and the sender keeps nothing about what it sent.
    and 4,096 bounds; no text, no name. A refusal at the door, before an id is remembered (mode, channel, signature, lifetime), is not
    recorded, and a probe of it answers `unknown`. The journal entry also keeps the signed principal of the original request (the session,
    or a script's identity), so only the same sender on the same peer host can read it, not another session on that host.
+   Once recorded, `delivered` is terminal: an older overlapping delivery or replay result cannot replace that confirmation.
+   Every completion is bound to the admitted entry's generation, so an expired delivery or replay cannot change a fresh entry reusing the same peer/request key.
 2. **A probe that never types.** A lookup is a new signed lite envelope carrying the existing `session.read` action (in the lite profile
    it means only this; `LiteProfile.Check` still accepts only `session.reply`, and the probe check accepts only `session.read`, so
    neither is taken for the other), the original request id in the signed `request` field, and empty data, sealed by the same device
@@ -187,7 +193,7 @@ journal is **memory only, 150 s**: a restart forgets it, and a lookup after one 
 2. Then run `agent-bridge-host agents lite kill [--profile <name>]` (L6) at a machine's own command line; it is
    refused inside an agent session. It turns that machine off at once: it saves a new kill epoch, sets
    `agentMessaging.remote` to `off` and cancels the sends in flight there (they end `unconfirmed`). If the setting
-   cannot be written (another part of `config.json` is invalid), the kill record holds the
+   cannot be written (any section of `config.json` has a problem, `agentMessaging` or a name read as it included), the kill record holds the
    machine off (the command exits 0 when it does; it exits 1 only if messaging is still on afterwards), across restarts, until a start can write the setting off. Within about 5 seconds the running host
    tells each host the relay lists as present on this account, which turns off too; it retries a host that
    answers with an error or has not taken the epoch. A kill is believed only from such a host whose channel key

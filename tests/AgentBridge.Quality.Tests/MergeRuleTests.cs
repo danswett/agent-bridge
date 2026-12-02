@@ -1098,6 +1098,7 @@ public class MergeRuleTests
     //   verdict and a finished one needn't re-judge anything, #2454),
     //   Release feed deploy (dispatch only, main only: it deploys the release feed Worker and judges no pull request).
     //   Full (S2, #4104: workflow_run of CI on main and dispatch; the FULL lane never gates a merge, so a finished run needn't re-judge anything).
+    //   FULL app preparation (uncalled workflow_call only, main-guarded; never gates a merge).
     //   ab-ci smoke (dispatch only: proves an ab-ci runner's environment by hand, judges no pull request, #4104).
     //   Stale PWA alarm (schedule every 4 h and dispatch, on main: reads the served site and main's history, judges no pull request, #4369).
     //   Publish pending release (schedule every 5 min, dispatch: re-runs a deferred publish job of main's, judges no pull
@@ -1105,7 +1106,7 @@ public class MergeRuleTests
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
         "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Beta acceptance", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
-        "Full", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
+        "Full", "FULL app preparation", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
 
     static YamlMappingNode LoadWorkflow(string file)
@@ -2326,10 +2327,11 @@ public class MergeRuleTests
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), unfinished, OnMain);
 
             Assert.Equal(1, exit);
+            // Independent heads finish in either order; both exact verdicts must still be posted.
             Assert.Equal(
-                [$"{Head} error merge-rule Couldn't read main's CI: gh: HTTP 502 ",
-                 $"{Older} success merge-rule Copilot reviewed 0000000; every check passed; independent review on file; fixes-main tests-only bypass used "],
-                unreadable.Posted);
+                new[] { $"{Head} error merge-rule Couldn't read main's CI: gh: HTTP 502 ",
+                    $"{Older} success merge-rule Copilot reviewed 0000000; every check passed; independent review on file; fixes-main tests-only bypass used " }.Order(StringComparer.Ordinal),
+                unreadable.Posted.Order(StringComparer.Ordinal));
             Assert.Equal([$"{Head} failure merge-rule No completed CI product evidence on main: waiting for one "], unfinished.Posted);
         }
         finally
@@ -2595,8 +2597,8 @@ public class MergeRuleTests
 
     /// <summary>
     /// Just enough of GitHub's expression language for a job's <c>if</c>: (), !, ==, !=, &amp;&amp;
-    /// and ||, over string literals and context values, compared without regard to case as
-    /// GitHub does. A value the context doesn't hold is null, which equals no string.
+    /// and ||, over string and nonnegative integer literals and context values. Strings are
+    /// compared without regard to case as GitHub does. Missing context values are null.
     /// </summary>
     internal static class IfExpression
     {
@@ -2610,7 +2612,7 @@ public class MergeRuleTests
 
         public static object? Value(string condition, IReadOnlyDictionary<string, string?> context)
         {
-            var tokens = System.Text.RegularExpressions.Regex.Matches(condition, @"\s*(\(|\)|,|&&|\|\||==|!=|!|'(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.\-]*)\s*")
+            var tokens = System.Text.RegularExpressions.Regex.Matches(condition, @"\s*(\(|\)|,|&&|\|\||==|!=|!|'(?:[^']|'')*'|[0-9]+|[A-Za-z_][A-Za-z0-9_.\-]*)\s*")
                 .Select(m => m.Groups[1].Value).ToList();
             Assert.Equal(System.Text.RegularExpressions.Regex.Replace(condition, @"\s", ""), string.Concat(tokens).Replace(" ", "", StringComparison.Ordinal));
             var position = 0;
@@ -2670,6 +2672,8 @@ public class MergeRuleTests
                     return !Truthy(Primary());
                 if (token is "true" or "false")
                     return token == "true";
+                if (int.TryParse(token, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var number))
+                    return number;
                 if (token == "format")
                 {
                     Assert.Equal("(", tokens[position++]);
@@ -2702,7 +2706,7 @@ public class MergeRuleTests
 
         }
 
-        static bool Truthy(object? value) => value switch { bool b => b, string s => s.Length > 0, _ => false };
+        static bool Truthy(object? value) => value switch { bool b => b, int n => n != 0, string s => s.Length > 0, _ => false };
     }
 
     // The merge-rule GitHub App (docs/merge-rule-app.md).
@@ -2883,6 +2887,24 @@ public class MergeRuleTests
     }
 
     [Theory]
+    [InlineData("success", "success")]
+    [InlineData("failure", "failure")]
+    public void A_replaced_pending_push_with_no_jobs_preserves_the_newest_finished_main_verdict(string finished, string expected)
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head),
+            mainRuns: MainRuns((7, "queued", null, 1), (6, "completed", "cancelled", 1), (5, "completed", finished, 1)),
+            jobsByRun: new Dictionary<long, string> { [7] = """{"total_count":0,"jobs":[]}""", [6] = """{"total_count":0,"jobs":[]}""" });
+        var config = WriteConfig();
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+            Assert.Contains($" {expected} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Contains(github.RestPaths, p => p.Contains("/actions/runs/5/jobs?", StringComparison.Ordinal));
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Theory]
     [InlineData("success", "failure")]
     [InlineData("failure", "failure")]
     public void Cancelled_jobs_without_step_evidence_hold_even_after_an_older_green_run(string conclusion, string state)
@@ -3014,13 +3036,89 @@ public class MergeRuleTests
     static Dictionary<string, string?> ProductRun() => new[] { "plan", "product (ubuntu-latest)", "product (windows-latest)", "product-complete", "ha-integration",
         "light", "app (win-x64)", "app (win-arm64)", "app-installer (win-x64)" }.ToDictionary(n => n, _ => (string?)"success");
 
+    [Theory]
+    [InlineData("green", "success")]
+    [InlineData("failed", "failure")]
+    [InlineData("unknown", "error")]
+    [InlineData("renamed", "error")]
+    [InlineData("missing", "error")]
+    [InlineData("arm-renamed", "error")]
+    public void Expanded_product_shards_keep_strict_family_names_and_the_exact_Arm64_waiver(string scenario, string state)
+    {
+        var jobs = ProductRun();
+        jobs.Remove("product (ubuntu-latest)");
+        jobs.Remove("product (windows-latest)");
+        foreach (var os in new[] { "ubuntu-latest", "windows-latest" })
+            foreach (var shard in Enumerable.Range(1, 4))
+                jobs[$"product ({os}, {shard}/4)"] = "success";
+        jobs["product (windows-11-arm)"] = "failure";
+        if (scenario == "failed") jobs["product (windows-latest, 3/4)"] = "failure";
+        if (scenario == "unknown") jobs["product (unknown, 1/4)"] = "success";
+        if (scenario == "arm-renamed")
+        {
+            jobs.Remove("product (windows-11-arm)");
+            jobs["product (windows-11-arm, 1/4)"] = "failure";
+        }
+        if (scenario is "renamed" or "missing")
+            foreach (var name in jobs.Keys.Where(n => n.StartsWith("product (", StringComparison.Ordinal)).ToArray())
+            {
+                if (scenario == "renamed") jobs[name.Replace("product (", "renamed (", StringComparison.Ordinal)] = jobs[name];
+                jobs.Remove(name);
+            }
+
+        Assert.Contains($" {state} merge-rule ", JudgeRealMain(new() { [6] = jobs, [5] = ProductRun() }).Posted, StringComparison.Ordinal);
+    }
+
     const string NoApp = "app (${{ matrix.runtime }})";
+    const string HeldProductName = "${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}";
 
     // A docs or ordinary-test change's main push: the plan leaves product, ha-integration and the app out.
     static Dictionary<string, string?> NoProductRun() => new()
     {
         ["plan"] = "success", ["product"] = "skipped", ["product-complete"] = "success", ["ha-integration"] = "skipped", ["light"] = "success", [NoApp] = "skipped",
     };
+
+    [Theory]
+    [InlineData("skipped", "success", "success")]
+    [InlineData("skipped", "failure", "failure")]
+    [InlineData("skipped", "absent", "failure")]
+    [InlineData("failure", "success", "error")]
+    [InlineData("success", "success", "error")]
+    [InlineData("running", "success", "failure")]
+    [InlineData("renamed", "success", "error")]
+    [InlineData("plan-failed", "success", "failure")]
+    [InlineData("aggregate-failed", "success", "failure")]
+    public void The_held_conditional_product_placeholder_is_only_a_skipped_family_not_new_product_evidence(string scenario, string older, string state)
+    {
+        // Name/conclusion projection of run 46748826154's held skipped job 143006441228.
+        var newest = NoProductRun();
+        newest.Remove("product");
+        newest[scenario == "renamed" ? HeldProductName.Replace("product (", "renamed (", StringComparison.Ordinal) : HeldProductName] =
+            scenario is "failure" or "success" or "running" ? scenario : "skipped";
+        if (scenario == "plan-failed") newest["plan"] = "failure";
+        if (scenario == "aggregate-failed") newest["product-complete"] = "failure";
+        var runs = new Dictionary<long, Dictionary<string, string?>> { [6] = newest };
+        if (older != "absent") runs[5] = With(ProductRun(), "light", older);
+
+        var (posted, output) = JudgeRealMain(runs);
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+        if (state == "success") Assert.Contains("Main: ci.yml run 5 ", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(HeldProductName)]
+    [InlineData(CiPlan.ProductShardName)]
+    [InlineData("product (${{ matrix.os }})")]
+    public void A_pending_product_placeholder_waits_for_its_plan_without_replacing_older_evidence(string name)
+    {
+        var newest = NoProductRun();
+        newest.Remove("product");
+        newest["plan"] = "running";
+        newest[name] = "running";
+        var (posted, output) = JudgeRealMain(new() { [6] = newest, [5] = ProductRun() }, going: 6);
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains("Main: ci.yml run 5 ", output, StringComparison.Ordinal);
+    }
 
     static Dictionary<string, string?> With(Dictionary<string, string?> jobs, string name, string? conclusion)
     {

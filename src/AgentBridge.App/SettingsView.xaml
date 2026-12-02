@@ -494,7 +494,7 @@
                             </StackPanel>
                         </RadioButton>
                     </RadioButtons>
-                    <local:WrapRow Spacing="12">
+                    <local:WrapRow Spacing="12" Visibility="{x:Bind local:Ui.Show(ViewModel.InstallWindowEditable), Mode=OneWay}">
                         <TimePicker Header="Window starts" AutomationProperties.AutomationId="InstallWindowStart" ClockIdentifier="24HourClock" IsEnabled="{x:Bind ViewModel.InstallWindowEditable, Mode=OneWay}" Time="{x:Bind ViewModel.InstallWindowStartTime, Mode=TwoWay}" />
                         <TimePicker Header="Window ends" AutomationProperties.AutomationId="InstallWindowEnd" ClockIdentifier="24HourClock" IsEnabled="{x:Bind ViewModel.InstallWindowEditable, Mode=OneWay}" Time="{x:Bind ViewModel.InstallWindowEndTime, Mode=TwoWay}" />
                     </local:WrapRow>

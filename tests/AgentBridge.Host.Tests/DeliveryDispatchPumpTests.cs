@@ -40,14 +40,16 @@ public sealed class DeliveryDispatchPumpTests
         public Func<Task> Reading = () => Task.CompletedTask;
         public Func<Task> BeforeHandoff = () => Task.CompletedTask;
         public Func<Task<ReplyResult>> Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
-        public Fake(Source? sessions = null)
+        public Fake(Source? sessions = null, bool recovery = false, bool flag = true)
         {
             Sessions = sessions ?? new();
+            Flag = flag;
             Gate = new(Clock);
             Lane = new(() => { SettingsReads++; return new AgentMessagingSettings { LaneDelivery = Flag }; }, () => true, Gate, this,
                 new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, true); }, Clock),
                 "unused", Logs.Add, Clock, () => { Opens++; return new(new byte[32],
-                    _ => { if (FailWrite) { throw new IOException("fake disk"); } Interlocked.Increment(ref Writes); }, _ => { }); });
+                    _ => { if (FailWrite) { throw new IOException("fake disk"); } Interlocked.Increment(ref Writes); }, _ => { }); },
+                recovery: recovery ? _ => (() => true, () => false) : null);
             Pump = new(Lane, Sessions, Logs.Add);
         }
         public bool Available => true;
@@ -76,6 +78,16 @@ public sealed class DeliveryDispatchPumpTests
             return id;
         }
         public async ValueTask DisposeAsync() { await Pump.DisposeAsync(); Lane.Dispose(); }
+    }
+
+    [Fact]
+    public async Task Disabled_recovery_probes_do_not_read_settings_on_every_session_change()
+    {
+        await using var f = new Fake(recovery: true, flag: false);
+        f.Sessions.Change(); f.Sessions.Change("other");
+        Assert.Equal(1, f.SettingsReads);
+        f.Clock.Advance(TimeSpan.FromSeconds(30)); f.Sessions.Change();
+        Assert.Equal(2, f.SettingsReads); Assert.Equal(0, f.Opens);
     }
 
     [Fact]
@@ -407,6 +419,7 @@ public sealed class DeliveryDispatchPumpTests
         var composition = Line("using var laneComposition = liteDeliver.Composition;");
         var pump = Line("await using var lanePump = liteDeliver.Pump;");
         Assert.True(created < hook && hook < composition && composition < pump);
+        Assert.True(Line("startGate.Serving();") < Line("lanePump?.Start();"));
         // The one assignment: a later one (null, or another hook) would replace it.
         At(@"\bStopHeld\s*(\?\?|\+|-)?=(?!=)");
     }
