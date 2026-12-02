@@ -135,7 +135,7 @@ receipts retain their original activation and cannot affect a replacement.
 | `lifecycle` | `{class:persistent/reviewer-once/builder-assignment/manual,policyRef:id,endWhenIdle:bool,keepAlive:bool,protected:bool}` | H from person-approved policy / V / A | G [FL][SS]; never infer unprotected from an absent flag. |
 | `custody` | `{held:bool,private:bool,keep:bool,protected:bool,policyRef:id}` | H from committed custody policy / V / P | G; local Reaper demands explicit false protections [reaper]. No private-work details. |
 | `stopIntent` | `{id:uuid,state:none/reserved/attempted/unconfirmed/ended,revision:n64}` | H durable stop journal, R projection / E / A | G; consumers currently inspect reservation/prior-attempt files [reaper-live][autoend]. Known none must be explicit. |
-| `ended` | `{at:time,reason:idle-reap/owner/crash/credit/unknown}` | H, R retains tombstone / T / A | G: ended rows currently disappear; no retained reason in list [FP][FL]. |
+| `ended` | `{state:live}` or `{state:ended,at:time,reason:idle-reap/owner/crash/credit/unknown}` | H, R retains tombstone / E for live, T for ended / A | G: ended rows currently disappear; no retained reason in list [FP][FL]. Known live needs explicit process-bound evidence, not an absent tombstone. |
 
 ### Health, assignment, model and usage
 
@@ -182,7 +182,8 @@ They use V fences and per-field observations; a missing holder is not a missing 
 
 Only a committed authorized release/reassignment retires custody; a terminal
 issue/PR alone does not. A verified released record proves no current assignment
-at that revision and is excluded from `assignedSubjects`. Expiry without confirmed
+at that revision, is a proven no-match for fallback and is excluded from
+`assignedSubjects`; its former seat is not consulted. Expiry without confirmed
 release is unknown and invalidates affected custody/load proofs until refreshed.
 Retain release revisions through outstanding snapshot/cursor horizons so an old
 assignment cannot be resurrected by deletion. Class addressing adds no P/D rights:
@@ -198,8 +199,9 @@ This contract's load order and stable ID tie-break make fallback deterministic.
 All candidates' eligibility and eligible seats' load must be known, fresh and
 complete at one view revision; unknowns HOLD rather than bias selection toward
 another seat. A known closing/closed seat, quiescing/revoked/noHolder binding or
-binding with verified elapsed expiry is ineligible for fallback; an expired
-observation is still unknown, not a known-ineligible seat. Custody pointing
+binding with verified elapsed expiry, or a known-ended/offline holder, is ineligible
+for fallback. Unknown/stale liveness or seat/session binding disagreement HOLDS;
+an expired observation is not a known-ineligible seat. Assigned custody pointing
 to any ineligible/unavailable seat, unknown holder or conflicting binding HOLDS,
 never falls through to another seat. Direct seat routing needs its exact-key proof,
 not unrelated seats' load/custody. Recheck custody revision and seat binding
