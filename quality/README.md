@@ -936,6 +936,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      a slower merge, never a wrong verdict.
      Every admitted writer still waits in the shared `merge-rule` job group with
      `cancel-in-progress: false` and `queue: max`, reading main only after taking that lock.
+     Additive native parity: `agent-bridge-quality merge-rule-backstop --repository OWNER/REPO
+     --run-id ID [--now TIME]` reads the paginated queue and bounded cron history, emits escaped
+     warnings on uncertainty, and prints `proceed=true|false`. It posts nothing; the existing
+     PowerShell workflow caller and its offline tests remain until a separate cutover.
      A scoped event cannot displace a sweep or another
      head; a newer sweep replaces only a pending sweep, and still judges every open PR. A scoped run that finds main not
      green judges every open pull request, as `--all` does, so a sweep displaced while main turns
