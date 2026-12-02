@@ -110,17 +110,20 @@ same authenticated sender to the same session and to print `STALE: sent HH:mm PT
 never for authorization, expiry, dedupe or anything else. It is believed only within two minutes after and a day before the envelope's
 own `issuedAt`; otherwise it is ignored and the header says `send time not given`. Absent, `issuedAt` is used and nothing changes.
 
-## Receipt lookup for an unconfirmed send (design; slices 1 to 3)
+<a id="receipt-lookup-for-an-unconfirmed-send-design-slices-1-to-3"></a>
+
+## Receipt lookup for an unconfirmed send (slices 1 and 2 built; slice 3 planned)
 
 When a send ends `unconfirmed` (no acknowledgement in 10 s, the channel lost, or the mode switched off while waiting) the sender
 cannot say whether the text was typed, and `reply-session` prints "Delivery is uncertain; Receipt lookup is unavailable; do not
-resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). This section is the lookup. It changes
-no behavior until its slices land, and adds no envelope action: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
+resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). Host slices 1 and 2 below are built:
+the receiver journal/probe and the sender's in-memory request record with `agent.receipt` lookup. Slice 3, the fleet `reply-session`
+integration, is not built. This adds no envelope action: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
 
 **What already holds.** The envelope id is the request id. The receiver remembers `peer/request` for 150 s (in memory, at most 4,096
 ids, a restart forgets them), and a same-id offer from the same peer never types a second time: it is refused `replay` (or, with the
 lane, answered from the lane's own same-id query). An envelope lives 120 s. What is missing is an answer: `replay` does not say what the
-first attempt became, and the sender keeps nothing about what it sent.
+first attempt became. The receiver journal and lookup below can now answer while their records remain.
 
 **Two different things, never mixed (a, b).** A lookup can fail in two ways that look alike and mean opposite things.
 
@@ -131,7 +134,7 @@ first attempt became, and the sender keeps nothing about what it sent.
   channel, an offline host, an unreadable answer, or `status: "unknown"`. Nothing was learned and the text may have been typed: the send
   stays uncertain. A lookup result never feeds `reply-session`'s busy retry or the Home Assistant fallback, and never invites a resend.
 
-**The design.**
+**Host behavior (items 1 to 4 built; item 5 planned).**
 
 1. **Receiver journal.** Beside the replay id the receiver records what the first attempt became, exactly as it acknowledged it and
    nothing stronger: `in-flight`, `delivered`, `refused` with its code, or the lane's `pending`/`queued`/`unconfirmed`. If delivery throws
@@ -153,14 +156,15 @@ first attempt became, and the sender keeps nothing about what it sent.
    original acknowledgement did not already, and exposes no session or text. `refused:<code>` requires a nonempty code; bare `refused`
    or `refused:` is unreadable, so the lookup returns `unknown` with `lookup: unreadable acknowledgement`, never a confirmed refusal.
 4. **Sender keeps a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host keeps the request id, the target
-   machine and the credential in memory until the original signed `issuedAt + 120 s`, not 120 s after the acknowledgement wait.
+   machine, target session and credential id in memory until the original signed `issuedAt + 120 s`, not 120 s after the acknowledgement wait.
+   The record keeps no message text.
    There are at most 64 entries per credential and 256 total per sender; either cap drops the oldest remembered entry in its scope.
    Every record insertion and lookup prunes expired entries across all credentials; restart forgets them all.
    The host serves these records to the agent pipe op, `agent.receipt { request }`. It requires an agent connection with its session
    credential and its own earlier unconfirmed send, with no additional scope check; script connections are
    refused. The op writes an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
    unknown and sent nowhere. See `agent-operations.md` and `local-pipe.md` for the op's contract.
-5. **Fleet tool.** After `unconfirmed`, `reply-session` asks `agent.receipt` up to three times, 5 s apart (about 40 s with each ask up to
+5. **Fleet tool (slice 3; not built).** Planned: after `unconfirmed`, `reply-session` asks `agent.receipt` up to three times, 5 s apart (about 40 s with each ask up to
    10 s, while it holds its send lock; the whole lookup is capped at 45 s), and prints: delivered (confirmed by receipt); accepted when
    the receipt is `queued` (exit 6, #3828); not delivered, with the code, only for a receipt `refused:<code>` (a); and for everything else
    (`in-flight`, `pending`, `unconfirmed`, `unknown`, no answer, any lookup failure, b) uncertain, exit 2, with today's sentence. `unknown`
@@ -236,14 +240,14 @@ What the sender gets, and what the legacy fleet messenger does (report-only, out
 These historical fallback rows describe external scripts, not a host fallback or permission to
 resolve names. The ID-first refusal contract above takes precedence for identity failures.
 For current `reply-session.ps1`, an initial `pending` or `queued` result is exit 6,
-never a resend or HA fallback; the receipt lookup design above is not implemented.
+never a resend or HA fallback. Host receipt lookup (slices 1 and 2 above) is built; fleet `reply-session` integration (slice 3) is not.
 
 | Outcome | The messenger |
 | --- | --- |
 | `delivered` | success; the only success |
 | `refused` with `badMachine` or `noSuchMachine` | final identity failure naming the device ID; no name, fragment or HA fallback |
 | `off` (including the mode turned off while the signing key was made; nothing sent) or `undeliverable` (machine offline, nothing queued; a device id matches only the present host with that id, never a host name) | falls back to Home Assistant once |
-| `unconfirmed` (no acknowledgement in 10 seconds, or the mode went off while waiting) | no fallback over any transport: the first message may already have been typed, so a resend could deliver it twice. It is meant to be reported from the host's memory-only status store, which the sender would pull by request id (**planned**: the store is #3926, still open, and the lookup op `agent.receipt` of the receipt-lookup design, #3875, is not built, so today the sender's last word is `unconfirmed`; after a host restart the lookup would answer unknown, reported as unconfirmed) |
+| `unconfirmed` (no acknowledgement in 10 seconds, or the mode went off while waiting) | no fallback over any transport: the first message may already have been typed, so a resend could deliver it twice. Host `agent.receipt` lookup is built, but fleet `reply-session` integration is not; script credentials are refused, so the messenger still reports `unconfirmed` without a lookup. A receiver restart forgets its journal; a probe then answers `unknown`. |
 | `refused` with `busy` or `notReplyTarget` | falls back to Home Assistant once; such a refusal means nothing was typed: Lite refuses before any key goes, which is its own proof until the planned `KeyDisposition.NoKeysSent` exists (reply-deduplication.md, cut 3), after which the fallback requires it. Never after a queued (Accepted) or `unconfirmed` result |
 | `refused` with `rate` | final failure shown to the sender; never sent over Home Assistant |
 | `refused` with `queueHeld` or `statusFull` | final failure shown to the sender; never retried and never sent over Home Assistant (a `busy` code here would bypass the depth cap) |

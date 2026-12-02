@@ -497,7 +497,7 @@ Same caller rules as `agent.send`: Windows only, pipe only, a connection that ha
 an agent connection that has passed agent.hello`; a host without agent credentials or a sender answers `refused: agent.receipt isn't
 available on this host`). A script credential is refused: its only allowed ops are `fleet.list`, `fleet.find` and `agent.send`, so a script that sends (the pump and the messenger tools run as scripts) gets no receipt lookup: its unconfirmed sends stay uncertain, as they are today. After caller and input
 validation, like `agent.send`, the host appends an `attempted` audit entry before asking, then the terminal outcome. Early caller and
-input refusals (not hello, `badRequest`) are not audited. If the `attempted` entry cannot be written nothing is asked
+input refusals in the handler (not hello, `badRequest`) are not audited; a script credential's refusal is audited by the LocalApi script gate. If the `attempted` entry cannot be written nothing is asked
 (`auditUnwritable`); if the terminal entry cannot be written the lookup was already attempted (a probe may have been sent), so
 `auditUnwritable` is returned and any answer is lost.
 
@@ -514,9 +514,9 @@ across all credentials, and restart forgets them all. Anything else is refused l
 
 | `outcome` | Meaning |
 |---|---|
-| `delivered`, `pending`, `queued`, `unconfirmed`, `in-flight` | the target's recorded outcome of the first attempt, as it acknowledged it (`code` may add detail, e.g. `deliveryFailed`) |
-| `refused` | the first attempt was refused, with `code`; **only an answered receipt can say this**, and only then was nothing typed |
-| `unknown` | the target has no record, or the lookup itself failed (`code` then starts `lookup:`, e.g. `lookup: timeout`, `lookup: offline`, `lookup: refused:rate`); the send stays uncertain and must not be resent |
+| `delivered`, `pending`, `queued`, `unconfirmed`, `in-flight` | the target's recorded outcome of the first attempt; `code` is null |
+| `refused` | the first attempt was refused, with `code` set to its refusal code; **only an answered receipt can say this**, and only then was nothing typed |
+| `unknown` | the target has no record (`code` is null), or the lookup itself failed (`code` starts `lookup:`, e.g. `lookup: timeout`, `lookup: offline`, `lookup: refused:rate`); the send stays uncertain and must not be resent |
 
 A confirmed refusal requires a `status: "receipt"` acknowledgement with `code: "refused:<nonempty code>"`. Bare `refused` or `refused:`
 is unreadable and returns `unknown` with `lookup: unreadable acknowledgement`, never a definitive refusal.
