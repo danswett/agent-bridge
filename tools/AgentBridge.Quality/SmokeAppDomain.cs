@@ -5,6 +5,35 @@ namespace AgentBridge.Quality;
 
 static class SmokeAppDomain
 {
+    const string Usage = """
+          smoke-app-domain [--origin URL] [--relay URL] [--relay-only]
+              Read-only PWA domain checks: CORS, page, manifest, worker, spikes and redirect.
+
+        """;
+
+    [QualityCommand("smoke-app-domain", Usage, 0)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(ParseOptions(args), output);
+
+    internal static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)
+    {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Count; i++)
+        {
+            var arg = args[i];
+            if (arg == "--relay-only") options["relay-only"] = "";
+            else if (arg is "--origin" or "--relay")
+            {
+                if (i + 1 >= args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    throw new ArgumentException($"{arg} needs a value.");
+                var name = arg[2..];
+                var value = args[++i];
+                options[name] = options.TryGetValue(name, out var existing) && existing.Length > 0 ? existing + "," + value : value;
+            }
+            else throw new ArgumentException($"Unexpected argument '{arg}'.");
+        }
+        return options;
+    }
+
     public static int Run(Dictionary<string, string> options, TextWriter output)
     {
         using var pages = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });

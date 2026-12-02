@@ -13,6 +13,22 @@ public sealed class SmokeAppDomainTests
     ];
 
     [Fact]
+    public void The_registered_command_parses_its_own_options_before_any_network_request()
+    {
+        using var output = new StringWriter();
+        Assert.Throws<UriFormatException>(() => Program.Run(
+            ["smoke-app-domain", "--origin", "invalid", "--relay", "https://relay.example", "--relay-only"], output));
+    }
+
+    [Theory]
+    [InlineData("--origin")]
+    [InlineData("--relay")]
+    [InlineData("--origin", "--relay-only")]
+    [InlineData("--unknown")]
+    public void Invalid_command_options_are_rejected(params string[] args) =>
+        Assert.Throws<ArgumentException>(() => SmokeAppDomain.ParseOptions(args));
+
+    [Fact]
     public async Task The_default_probe_preserves_every_check_output_and_request_in_order()
     {
         using var handler = new Pages();
@@ -111,7 +127,7 @@ public sealed class SmokeAppDomainTests
     {
         using var client = new HttpClient(handler, disposeHandler: false);
         using var output = new StringWriter();
-        var exit = await SmokeAppDomain.RunAsync(Program.ParseOptions(args), output, client, client);
+        var exit = await SmokeAppDomain.RunAsync(SmokeAppDomain.ParseOptions(args), output, client, client);
         return (exit, output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries));
     }
 
