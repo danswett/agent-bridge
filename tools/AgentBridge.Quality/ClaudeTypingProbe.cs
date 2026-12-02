@@ -15,6 +15,9 @@ static class ClaudeTypingProbe
               Build the injector first: dotnet build src/AgentBridge.Injector -c Release.
         """;
 
+    [QualityCommand("claude-typing-probe", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args.ToArray(), output);
+
     internal static int Run(string[] args, TextWriter output)
     {
         if (args is ["--help"] or ["-h"]) { output.WriteLine(Usage); return 0; }
