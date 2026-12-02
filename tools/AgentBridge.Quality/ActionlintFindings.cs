@@ -6,6 +6,31 @@ namespace AgentBridge.Quality;
 
 internal static class ActionlintFindings
 {
+    const string Usage = """
+          actionlint-findings --findings FILE --exit-code N --allowed MESSAGE [--repo DIR]
+              Annotates actionlint JSON; only the exact queue-key findings at the three
+              approved job locations pass. An empty MESSAGE disables the exception.
+
+        """;
+
+    [QualityCommand("actionlint-findings", Usage, 2)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Count; i++)
+        {
+            var name = args[i];
+            if (name is not ("--findings" or "--exit-code" or "--allowed" or "--repo"))
+                throw new ArgumentException($"Unexpected argument '{name}'.");
+            if (i + 1 == args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                throw new ArgumentException($"{name} needs a value.");
+            var value = args[++i];
+            var key = name[2..];
+            options[key] = options.TryGetValue(key, out var existing) && existing.Length > 0 ? existing + "," + value : value;
+        }
+        return Run(options, output);
+    }
+
     static readonly Dictionary<string, string> Targets = new(StringComparer.Ordinal)
     {
         [".github/workflows/ci.yml"] = "publish",

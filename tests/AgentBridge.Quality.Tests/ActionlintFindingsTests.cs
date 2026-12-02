@@ -47,6 +47,17 @@ public sealed class ActionlintFindingsTests : IDisposable
         Assert.Contains(text, result.Text);
     }
 
+    [Theory]
+    [InlineData(new[] { "--findings" }, "--findings needs a value.")]
+    [InlineData(new[] { "--allowed", "--repo", "dir" }, "--allowed needs a value.")]
+    [InlineData(new[] { "--unknown", "value" }, "Unexpected argument '--unknown'.")]
+    public void The_command_rejects_unknown_options_and_missing_values(string[] args, string message)
+    {
+        using var output = new StringWriter();
+        var error = Assert.Throws<ArgumentException>(() => Program.Run(["actionlint-findings", .. args], output));
+        Assert.Equal(message, error.Message);
+    }
+
     [Fact]
     public void The_workflow_exception_is_exactly_the_pinned_actionlint_error()
     {
