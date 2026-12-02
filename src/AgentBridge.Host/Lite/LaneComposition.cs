@@ -109,6 +109,9 @@ internal sealed class LaneComposition : IDisposable
 
     public bool HasPending(string session) => Built?.HasPending(session) == true;
 
+    public SessionQueue ReadQueue(string session) =>
+        Enabled() ? Built?.ReadQueue(session) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
+
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true; } } }
 
     public bool Uncertain => JournalUncertain || Built?.Uncertain == true;

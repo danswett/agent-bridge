@@ -352,6 +352,26 @@ consistent list uses `sessions.subscribe`.
 Request `data`: `{ "id": "<session id>" }`. Result: the full `Session`, or
 `{ "missing": true }` once the session has ended and been dropped.
 
+With `"include": "queue"`, a person's read also returns `queue` on the `Session`.
+It describes only the host's current in-memory pending lane, not the agent terminal's
+own queue. Agent callers on the local pipe are refused this content-bearing read.
+Without this opt-in, lists, subscriptions and ordinary gets are unchanged.
+`queue` has `available`, `durable: false`, `count`, `messages` and `truncated`.
+Unavailable means the lane is disabled or not yet built; its zero count is not
+proof that no messages exist elsewhere. Reading never opens a journal or enables a lane.
+Messages carry `request`, `sender` (the envelope's display provenance, not verified
+identity), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
+`sizeBytes` (the normalized delivery body's UTF-8 bytes), and `preview` (normalized
+first line of the offered body, at most 160 UTF-8 bytes). Sender display is capped
+at 192 UTF-8 bytes. Urgent entries use delivery precedence, then queueable FIFO.
+At most 20 messages and 8 KiB of queue JSON are returned; `count` is the complete
+pending count, and `truncated` says entries were omitted. The host reserves space
+for this snapshot before fitting the other session fields to 40 KiB. A handoff
+removes the entry before typing; it is no longer pending, not proof of delivery.
+No full text, actions, push updates or restart survival are offered in this slice.
+An older host ignores `include`; absent `queue` means unsupported, not empty.
+The `agent` sub-agent read takes precedence and does not include `queue`.
+
 With `"agent": "<sub-agent id>"` as well, the result is that one entry of the session's
 `subagents` in full: the [Subagent](#subagent) with its own `response` (at most 16 KiB, the end
 kept, `responseTruncated` set when cut), `reasoning` (at most 4 KiB) and `history` (its latest
