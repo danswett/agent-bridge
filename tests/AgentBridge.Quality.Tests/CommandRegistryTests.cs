@@ -77,6 +77,9 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               Exits 0 when spacing is clear (or no published release exists), 1 for an age
               under 15 minutes, 2 for invalid/unreadable input. This spacing-only query
               never grants publish permission and never fetches or publishes anything.
+          dotnet-test-command COMMAND
+              Adds --blame-crash once to a leading dotnet test command, otherwise unchanged.
+              Prints a JSON string preserving whitespace and quoting; never executes COMMAND.
         """;
 
     [Theory]

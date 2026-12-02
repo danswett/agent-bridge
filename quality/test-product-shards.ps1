@@ -14,6 +14,11 @@ function Check([bool]$Ok, [string]$Name) {
     if ($Ok) { Write-Host "PASS $Name" } else { Write-Host "FAIL $Name"; $global:AbProductShardChecks.Failures++ }
 }
 function dotnet {
+    if ($args -contains 'dotnet-test-command') {
+        if ($global:AbProductShardChecks.scenario -eq 'command-error') { $global:LASTEXITCODE = 2; return }
+        & (Get-Command dotnet -CommandType Application).Source @args
+        return
+    }
     $state = $global:AbProductShardChecks
     $global:LASTEXITCODE = 0
     if ($args -contains 'shard-filter') {
@@ -71,7 +76,7 @@ function Start-Process {
     $selection = (Get-Content -LiteralPath $state.worker.Target -Raw | ConvertFrom-Json).solution
     Check ([IO.Path]::IsPathRooted($selection.path) -and @($selection.projects).Count -eq 1) 'each child uses one selected project and the original absolute solution'
     # Exercise each platform-specific worker path independently of the fixture host.
-    if ($state.scenario -in 'linux', 'summary') {
+    if ($state.scenario -in 'linux', 'summary', 'command-error') {
         $state.worker.Windows = $state.scenario -eq 'summary'
         $state.worker | ConvertTo-Json | Set-Content -LiteralPath $file
     }
@@ -143,6 +148,8 @@ try {
     $env:AB_TEST_THREADS = $null
     $r = Run-Case 'linux'
     Check (-not $r.Message -and $state.commands.Count -eq 3) 'Linux keeps its one coverage attempt per selected project'
+    $r = Run-Case 'command-error'
+    Check ([bool]$r.Message -and -not $state.commands.Count) 'a failed native command builder never starts shard coverage or tests'
     $r = Run-Case 'summary'
     Check (-not $r.Message -and @($state.specs | Where-Object { -not $_.Windows }).Count -eq 0 -and
         @(Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY).Count -eq 3) 'the parent serially retains every Windows worker summary on either fixture host'

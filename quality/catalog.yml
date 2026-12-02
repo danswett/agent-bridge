@@ -368,7 +368,7 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [.github/workflows/ci.yml, quality/run.ps1, quality/dotnet-test-command.ps1, quality/test-product-crash.ps1]
+    triggers: [.github/workflows/ci.yml, quality/run.ps1, tools/AgentBridge.Quality/DotnetTestCommand.cs, tests/AgentBridge.Quality.Tests/DotnetTestCommandTests.cs, quality/test-product-crash.ps1]
     command: pwsh -NoProfile -File quality/test-product-crash.ps1
     where: ci.yml light
     status: exists
