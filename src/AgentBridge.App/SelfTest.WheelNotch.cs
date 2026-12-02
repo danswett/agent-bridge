@@ -200,11 +200,13 @@ static partial class SelfTest
                 {
                     for (var step = 0; step < 12; step++)
                     {
-                        var response = card.Response + $"\n\nStreamed line {step} of the reply at the end.";
+                        var line = $"Streamed line {step} of the reply at the end{(wheel ? ", wheel turned" : "")}.";
+                        var response = card.Response + $"\n\n{line}";
+                        bool Landed() => card.Response?.TrimEnd().EndsWith(line, StringComparison.Ordinal) == true;
                         await demo.PutAsync(fixture with { Activity = fixture.Activity with { Response = response } });
                         if (wheel) { RealNotches(1); }
-                        for (var n = 0; n < 180 && (n < 8 || card.Response != response); n++) { await Frame(); }
-                        landed += card.Response == response ? 1 : 0;
+                        for (var n = 0; n < 180 && (n < 8 || !Landed()); n++) { await Frame(); }
+                        landed += Landed() ? 1 : 0;
                     }
                     for (var n = 0; n < 30; n++) { await Frame(); }
                 }
