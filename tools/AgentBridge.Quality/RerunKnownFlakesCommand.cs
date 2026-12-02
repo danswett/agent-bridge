@@ -14,6 +14,13 @@ static class RerunKnownFlakesCommand
     internal sealed record Match(string Job, string Test, int Issue);
     internal sealed record Decision(bool Rerun, string? Reason, IReadOnlyList<Match> Matched);
 
+    internal static string Pacific(DateTime utc, string zone = "America/Los_Angeles")
+    {
+        try { return TimeZoneInfo.ConvertTimeBySystemTimeZoneId(utc, zone).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " PT"; }
+        catch (Exception e) when (e is TimeZoneNotFoundException or InvalidTimeZoneException)
+        { return utc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " UTC"; }
+    }
+
     [QualityCommand("rerun-known-flakes", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
         Run(args, output, ExecuteGh, Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY"));
@@ -116,7 +123,7 @@ static class RerunKnownFlakesCommand
                     evidence.Add($"job={job.GetProperty("id")} name={name} attempt=1 reason={reason}");
                 }
                 Emit(string.Join("\n", evidence), true);
-                var when = TimeZoneInfo.ConvertTimeBySystemTimeZoneId(DateTime.UtcNow, "America/Los_Angeles").ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " PT";
+                var when = Pacific(DateTime.UtcNow);
                 foreach (var group in decision.Matched.GroupBy(m => m.Issue))
                 {
                     var lines = group.Select(m => $"rerun-known-flakes: test={m.Test} run={runId} attempt=1 job={m.Job}");

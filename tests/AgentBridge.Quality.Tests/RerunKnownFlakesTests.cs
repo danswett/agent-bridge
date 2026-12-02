@@ -13,6 +13,13 @@ public sealed class RerunKnownFlakesTests
         new(4, "flaky: reduced-motion.spec.mjs:20 and e2e/deep.spec.mjs:7", "", [], "danswett")];
 
     [Fact]
+    public void Missing_time_zone_keeps_a_UTC_timestamp_instead_of_losing_issue_comments()
+    {
+        var utc = new DateTime(2026, 11, 9, 12, 0, 0, DateTimeKind.Utc);
+        Assert.Equal("2026-11-09 12:00 UTC", RerunKnownFlakesCommand.Pacific(utc, "missing-zone"));
+    }
+
+    [Fact]
     public void Log_parser_finds_distinct_dotnet_and_Playwright_failures_not_summary_or_build_errors()
     {
         var log = "2026-11-09T05:00:00.0000000Z   Failed AgentBridge.Transport.Tests.ChannelTests.Revalidation_waits(outbound: True) [1 s]\n" +
