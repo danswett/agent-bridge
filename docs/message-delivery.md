@@ -9,6 +9,18 @@ This is not a native Ctrl+Q submission or durable `queued` acceptance: all nativ
 A restart drops never-handed-off pending payloads; a possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
 
+## Native pending-queue read (part of https://github.com/danswett/agent-bridge/issues/4891)
+A person's `session.get { id, include: "queue" }` can observe a bounded snapshot of
+the current host lane: sender display, queued time/age, priority, normalized body
+size and first-line preview. See [the read contract](protocol/v1-sessions.md#sessionget).
+This is observation only: no dispatch, admission, journal write or authority changes.
+The existing lane must already be built and enabled; otherwise availability is false.
+Payloads and previews remain memory-only and disappear on restart. The journal
+still contains metadata, not recoverable queued text; replay is not a pending queue.
+Restart survival and fleet-wide registry propagation remain deferred to
+https://github.com/danswett/agent-bridge/issues/4880 and
+https://github.com/danswett/agent-bridge/issues/4882. No UI or queue actions are added.
+
 ## Never-full lanes (https://github.com/danswett/agent-bridge/issues/4877)
 The lane no longer has a per-target item-count ceiling: normal, fyi, owner and system
 offers are not refused or dropped because 50 queueable or 10 urgent items are waiting.
@@ -20,6 +32,15 @@ so `pending`, restart loss and existing typing-rate limits remain truthful limit
 Protected durable payload recovery, batched safe-point draining, per-sender abuse
 coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
+
+The next core foundation supplies an **unwired** `DeliveryQueueStore`: one atomically
+renamed, flushed DPAPI CurrentUser blob per UUID in the private `delivery-queue`
+directory, binding body, authenticated sender/account and exact target process.
+The metadata journal can authenticate a recovered body only for an unambiguous
+never-handed-off enqueue/demotion. Orphans, changed bodies/targets, proven drops and
+any historical handoff cannot become new submissions. No production caller opens
+this store yet, so this foundation does not change `pending` into durable `queued`.
+Startup rebinding, draining and per-sender retention/coalescing remain dependent work.
 
 **Queue-before-rate (Nov 30, 2026 PT, Chief-approved policy):** a lane-eligible
 Copilot offer enters the host queue even after six other offers.
@@ -33,6 +54,22 @@ a closed cause, never message text. `State`, `Question`, `Journal`, `ReplayFull`
 `TargetCap` (legacy admission) and `Rate` distinguish previously flattened busy
 causes. A receiver `Delivery` row is the callback boundary; LiteDeliver logs its
 specific guard separately. Pending is still memory only, not delivered/durable.
+## Relay custody foundation (unwired)
+For [relay store-and-forward](https://github.com/danswett/agent-bridge/issues/5062),
+`RelayMessageQueue` supplies conditional shared-storage acceptance, per-session
+heads, request-binding deduplication and sender-scoped receipts. Its inert
+reconnect coordinator advances a session only after a durable host confirmation.
+Each confirmation wait expires after five seconds, retaining an unconfirmed head
+while allowing other sessions to be offered. Admission reserves each queued entry's
+possible retirement growth, so an acknowledgement fits even for tiny capsules.
+Explicit host acknowledgement commits ciphertext retirement; a socket send never does.
+No runtime caller, backend registration or capability advertisement uses it.
+Its document ceiling and retained receipts are foundation bounds, not approved
+production retention or the complete never-full solution. Capsule/profile,
+relay wire/reconnect and durable host-lane integration remain separate slices.
+Receipts are never purged: document bytes impose a permanent mailbox lifetime
+ceiling, often below 1024 entries. Production admission also requires receipt GC.
+
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."
@@ -355,6 +392,7 @@ Status: DRAFT. The flag is proposed and defaults off; slice B (#3843) is merged 
 For a Claude target on the default transport, a **busy** session (`Working`, no pending `Question`) is not refused: Lite sends with `RequireIdle=false`, the relay types once and Claude Code queues it. Copilot, Codex, the urgent lane and the lane journal are unchanged. Flag `agentMessaging.claudeBusyQueue`, default off, own-account only, ANDed with `liteKill.On`, read afresh, fail closed. Kept: rate limit, pending `Question` refusal, unknown status refusal, `StillCurrent` fence before the first key, `KeysGoing`, and `KeySend.Expect` (the keys are held to the box's rows as read).
 ### Composer guard: owner decision (a), Nov 22, 2026 PT
 Recorded by Chief S16 ([comment](https://github.com/danswett/agent-bridge/pull/3828#issuecomment-7094450173)) and relayed by Engineering R9; not yet in owner-decisions.md. Keep the `composerNotEmpty` guard, type past Claude's suggested-prompt placeholder, refuse if unsure, never type over a real draft. **Recognition is UNPROVEN:** the repo records that a screen read cannot tell Claude's suggestion from typed words (LiteDeliver.cs ~237, ReplyService.cs ~765, host-replies.md line 277), and today's Claude check refuses only a box starting with `/` or `!`. So the rule is: refuse unless the box is positively empty or shows exactly the known hint (`ClaudeComposer.QueuedHint`, `Press up to edit queued messages`). Slice C (#3865) implements this and proves that hint text from a real screen before the flag can be armed; until then busy sends to a non-empty box are refused.
+**A labeled top rule ([#4791](https://github.com/danswett/agent-bridge/issues/4791); the cause is a hypothesis, not reproduced):** a Claude box under a top rule that carries a short label is found, and is typed into only while empty or showing that hint, **with the flag off too**; otherwise `composerNotEmpty`, no keys. The exact shape is in [host-replies.md](host-replies.md#claude-code-and-codex).
 ### Risks
 1. **Duplicate or ambiguous handoff.** Claude is not on the lane, so there is no `handoff` journal. After any key goes, an unknown result is never resent by the relay or `reply-session.ps1`, and never falls back to HA. A retry is allowed only for a refusal, which means nothing was typed ([reply-deduplication.md](design/reply-deduplication.md); [agent-lite.md](protocol/agent-lite.md)).
 2. **Screen Expect.** The screen redraws while Claude works; confirmation is the transcript, not the screen.
