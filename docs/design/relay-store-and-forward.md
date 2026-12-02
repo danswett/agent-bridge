@@ -46,10 +46,14 @@ The capsule/profile and key-discovery cut must precede production admission.
 The inert `DurableMessageCapsule` encryption sub-slice is implemented separately
 from Noise: P-256 ephemeral agreement, HKDF-SHA256 and AES-256-GCM, with target
 incarnation additionally bound in AAD. It neither verifies the sender nor admits
-a message. Inert authenticated key records now use conditional shared storage and
+a message. The separate, inert `DurableMessageAdmission` profile checks sender
+proof/signature/hash, exact binding and caller-supplied current authority, returning
+only a message; it neither persists acceptance evidence nor calls the lite validator.
+Inert authenticated key records now use conditional shared storage and
 the current trusted roster's hostSign; record versions advance monotonically and
 stale sender versions fail visibly. ECDH replacement changes host identity and
-remains deferred, as do the durable admission profile and production wiring.
+remains deferred, as does production wiring. No production caller uses the capsule,
+profile or key store.
 
 Existing lite envelopes expire after 120 seconds and require a present sender.
 Do not extend or bypass that validator to drain an old queue. Define and review
@@ -135,8 +139,13 @@ Optional `messageTtl`, unset by default, commits `failed:expired` receipts on
 queue operations; it has no timer, garbage collection or runtime caller.
 Expiry records a missing committed host acknowledgement, not proof of no host
 write; late/lost acknowledgements must never prompt a resend with a new id.
-Configurable admission quotas, sender fairness, account ceilings and timed
-receipt retention remain separate work; no production policy is activated.
+Inert optional `RelayMessageBounds` now bounds queued capsule bytes/count per
+target-host mailbox and per sender host within it (across principals/sessions).
+All limits default unset; optional sender share (1-99%) caps that host's use of
+configured target bounds, rounded down, reserving room for other senders.
+Terminal receipts do not consume these quotas but still consume document space.
+Account ceilings and timed receipt retention, including distinct expired-retention
+lookup, remain separate work; no production policy is activated.
 Its finite store cannot claim the complete never-full requirement.
 
 Receipt lookup addresses `(authenticated account, target host, request id)` and

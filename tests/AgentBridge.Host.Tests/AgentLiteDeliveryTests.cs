@@ -19,6 +19,7 @@ public sealed class AgentLiteDeliveryTests
     sealed class Fixture : ISessionSource, ISessionReplier, IConsoleInjector
     {
         public SessionStatus Status = SessionStatus.Idle;
+        public Background? Background;
         public bool Exists = true, FlipAfterFirstGet, AllowAllTargets, BusyQueue, BusyQueueThrows, Asking;
         public bool FenceCurrent = true, ProcessKnown = true;
         public bool ForbidDiscovery;
@@ -96,7 +97,7 @@ public sealed class AgentLiteDeliveryTests
             OnSnapshot?.Invoke();
             return listed;
         }
-        Session Live(string id, int pid) => new() { Id = id, Agent = Agent, Status = Status, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, ProcessId = pid, Activity = new Activity(), Question = Asking ? new Question { Id = "q", Kind = QuestionKind.Approval, Message = "Run it?", AskedAt = DateTimeOffset.UnixEpoch } : null };
+        Session Live(string id, int pid) => new() { Id = id, Agent = Agent, Status = Status, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, ProcessId = pid, Activity = new Activity { Background = Background }, Question = Asking ? new Question { Id = "q", Kind = QuestionKind.Approval, Message = "Run it?", AskedAt = DateTimeOffset.UnixEpoch } : null };
         public SessionSubscription Subscribe() => throw new NotSupportedException();
         public Task RefreshAsync(CancellationToken ct = default) => Task.CompletedTask; public Task StartAsync(CancellationToken ct = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask; public bool Available => true;
@@ -134,10 +135,48 @@ public sealed class AgentLiteDeliveryTests
     }
 
     static Task<LiteDelivery> Send(Fixture f, string text = "hi") => f.Build().DeliverAsync(Envelope(text), text, default);
-    static LaneComposition Composition(Fixture f, bool flag = true, Func<DeliveryJournal>? open = null, Func<bool>? flagNow = null) => new(
+    static LaneComposition Composition(Fixture f, bool flag = true, Func<DeliveryJournal>? open = null, Func<bool>? flagNow = null, bool realScreens = false) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flagNow?.Invoke() ?? flag }, () => true,
-        new DeliveryGate(), f, new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
+        new DeliveryGate(), f, realScreens ? LaneScreens.Create(f, f, f.Clock) : new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
         "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)));
+
+    static string[] BackgroundScreen(string footer) => [new('\u2500', 96), "\u276F ", new('\u2500', 96), footer];
+
+    [Theory]
+    [InlineData(1, 0, "Waiting for background agents")]
+    [InlineData(0, 1, "Waiting for background commands")]
+    public async Task A_pending_background_wait_hands_off_once_but_generating_with_the_same_background_work_does_not(int agents, int shells, string label)
+    {
+        var f = new Fixture { Status = SessionStatus.Working, Background = Background.Of(agents, shells),
+            Rows = BackgroundScreen("Working ctrl+c interrupt") };
+        f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f, realScreens: true);
+        var deliver = f.Build(composition: lane);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        var scheduler = lane.Resolve().Scheduler!;
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
+        Assert.Empty(f.Typed);
+        f.Rows = BackgroundScreen(label + " ctrl+c stop agents");
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
+        Assert.True((await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Typed);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
+        Assert.Single(f.Typed);
+    }
+
+    [Fact]
+    public async Task A_background_wait_with_the_lane_off_uses_the_same_narrow_readiness_test()
+    {
+        var f = new Fixture { Status = SessionStatus.Working, Background = Background.Of(1, 0),
+            Rows = BackgroundScreen("Waiting for background agents ctrl+c stop agents") };
+        f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f, flag: false);
+        Assert.True((await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Typed);
+        f.Rows = BackgroundScreen("Working ctrl+c interrupt");
+        Assert.Equal(LiteCodes.Busy, (await f.Build(composition: lane).DeliverAsync(Envelope("next"), "next", default)).Code);
+        Assert.True(Assert.Single(f.Typed).AllowBackgroundWait);
+    }
 
     static LaneComposition DurableComposition(Fixture f, string folder, Func<DeliveryJournal>? open = null, Func<bool>? enabled = null) => new(
         () => new AgentMessagingSettings { LaneDelivery = enabled?.Invoke() ?? true }, () => true, new DeliveryGate(f.Clock), f,
@@ -167,7 +206,9 @@ public sealed class AgentLiteDeliveryTests
             var path = Path.Combine(folder, LiteLaunchLog.FileName); var evidence = File.ReadAllBytes(path);
             if (restart) { f = new Fixture(folder, key, processKnown: false); }
             f.ProcessKnown = false; f.Status = SessionStatus.Idle;
-            using var reopened = DurableComposition(f, folder);
+            DeliveryJournal? witness = null;
+            using var reopened = DurableComposition(f, folder, open: () =>
+                witness = new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add));
             await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
             f.DiscoveryChanged(); await pump.WhenIdleAsync();
             Assert.Null(f.Launches.Capture(Target));
@@ -176,7 +217,9 @@ public sealed class AgentLiteDeliveryTests
             Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Queued, reopened.Status(id, Target, new("SENDER/sess-9"))!.State));
             f.ProcessKnown = true; f.DiscoveryChanged(); await pump.WhenIdleAsync();
             f.Clock.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync();
-            Assert.Equal(ids.Select(id => id.ToString()), f.Typed.Select(r => r.Text!.Split("|id=")[1].Split('|')[0]));
+            Assert.Equal(ids.Select(id => id.ToString()), DeliveryEnvelope.Parse(Target,
+                InjectableText.Collapse(Assert.Single(f.Typed).Text!), witness!.VerifyHandoff)
+                .Where(e => e.Header is not null).Select(e => e.Header!.Id));
             Assert.False(reopened.HasPending(Target));
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
@@ -277,14 +320,17 @@ public sealed class AgentLiteDeliveryTests
                 Assert.Empty(f.Typed);
             }
             f.Status = SessionStatus.Idle;
+            f.AfterKeys = () => f.Status = SessionStatus.Working;
+            DeliveryJournal? witness = null;
             var enabled = false;
-            using var reopened = DurableComposition(f, folder, enabled: () => enabled);
+            using var reopened = DurableComposition(f, folder, open: () =>
+                witness = new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add), enabled: () => enabled);
             await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
             enabled = true; reopened.Resolve();
             await pump.WhenIdleAsync();
-            for (var i = 0; reopened.HasPending(Target) && i < 9; i++)
-            { f.Clock.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync(); }
-            Assert.Equal(ids.Select(id => id.ToString()), f.Typed.Select(r => r.Text!.Split("|id=")[1].Split('|')[0]));
+            var turn = InjectableText.Collapse(Assert.Single(f.Typed).Text!);
+            var entries = DeliveryEnvelope.Parse(Target, turn, witness!.VerifyHandoff).Where(e => e.Header is not null).ToArray();
+            Assert.Equal(ids.Select(id => id.ToString()), entries.Select(e => e.Header!.Id));
             Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Delivered, reopened.Status(id, Target, sender)!.State));
             Assert.False(reopened.HasPending(Target));
         }
@@ -456,28 +502,30 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task The_lane_accepts_seven_offers_but_the_pump_types_only_six_until_the_window_reopens()
+    public async Task The_pump_limits_handoffs_not_admission_when_offers_require_separate_batches()
     {
         var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
         var attempts = 0; f.OnReply = () => attempts++;
+        f.AfterKeys = () => Assert.True(f.LastReply!.StillCurrent!());
         using var lane = Composition(f);
         await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
         var deliver = f.Build(composition: lane);
         var first = Guid.NewGuid().ToString("D");
+        // Three UTF-8 bytes per character exceed half a burst within Lite's character limit.
+        var body = new string('\u4E00', LiteDeliver.MaxChars);
         for (var i = 0; i < LiteDeliver.MaxPerMinute + 1; i++)
         {
             var request = i == 0 ? first : Guid.NewGuid().ToString("D");
-            Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi", request, sender: "sender" + i % 2), "hi", default)).Outcome);
+            Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope(body, request, sender: "sender" + i % 2), body, default)).Outcome);
         }
         Assert.Equal(LiteDeliver.MaxPerMinute + 1, f.Log.Count(l => l.StartsWith("lite deliver: from", StringComparison.Ordinal)));
-        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi", first, sender: "sender0"), "hi", default)).Outcome);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope(body, first, sender: "sender0"), body, default)).Outcome);
         await pump.WhenIdleAsync();
         Assert.Empty(f.Typed);
         f.Status = SessionStatus.Idle; pump.Wake(Target);
         await pump.WhenIdleAsync();
         Assert.Equal(LiteDeliver.MaxPerMinute, f.Typed.Count);
         Assert.Equal(LiteDeliver.MaxPerMinute, attempts);
-        Assert.All(f.Typed, r => Assert.True(r.StillCurrent!()));
         Assert.True(lane.HasPending(Target));
         f.Clock.Advance(TimeSpan.FromSeconds(59)); await pump.WhenIdleAsync();
         Assert.Equal(LiteDeliver.MaxPerMinute, f.Typed.Count);
