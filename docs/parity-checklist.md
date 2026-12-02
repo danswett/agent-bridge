@@ -131,11 +131,11 @@ It creates only the resource group `rg-agent-bridge-rehearsal` (westus2, tagged
 `purpose=rehearsal-39`). That group holds a Windows 11 Pro VM `REHEARSAL-W` (Standard_D4s_v5,
 which runs nested virtualization for WSL2, with Standard_D4as_v5 as the fallback), a static
 public IP and an NSG. It refuses to run if `az` is signed in as anyone other than
-the account `az` was signed in as when it started (see below), or if an
+the soak's pinned or explicitly overridden account (see below), or if an
 existing group of that name lacks the tag. It needs Windows (the password file is DPAPI) and PowerShell 7.3 or later.
 
 **The sign-in it belongs to (no owner step).** The script, and `build/shadow-soak-vm.ps1`, which calls it, run as the account `az`
-is already signed in as (`az account show`) and print which account that is. No address is kept in the repo and none is typed into a
+is already signed in as for the requested subscription (`az account show --subscription ...`) and print which account that is. No address is kept in the repo and none is typed into a
 command. The `AGENT_BRIDGE_REHEARSAL_AZURE_USER` user environment variable is an optional override: if set, it wins. Optional setup:
 
 1. Open Start and type **environment variables**, then choose **Edit environment variables for your account**.

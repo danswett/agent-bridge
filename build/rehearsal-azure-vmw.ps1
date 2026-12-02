@@ -76,7 +76,8 @@
 .PARAMETER ExpectedAzureUser
     The az sign-in the rehearsal belongs to. Default: the optional AGENT_BRIDGE_REHEARSAL_AZURE_USER
     override if set, else the account az is already signed in as (printed), so no address is kept in
-    the repo. Any other sign-in is refused unless -AllowOtherAzureUser.
+    the repo. A sign-in that differs from the soak's pinned or explicitly overridden account is
+    refused unless -AllowOtherAzureUser.
 
 .PARAMETER JumpVia
     user@host of an SSH jump host (VM-M) for an operator whose own SSH egress the NSG does not

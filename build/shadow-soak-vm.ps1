@@ -87,7 +87,7 @@ $vmScript = Join-Path $PSScriptRoot 'rehearsal-azure-vmw.ps1'
 # Every mode, -Finish included, needs the sign-in: without it the rehearsal script refuses before it writes, and -Finish would
 # leave both VMs running and billing. Say so now, before anything is started or stopped.
 # The sign-in defaults to the account az is already signed in as; AGENT_BRIDGE_REHEARSAL_AZURE_USER is an optional override. No parameter takes it, so no command line carries it.
-$who = @{ ExpectedAzureUser = (& (Join-Path $PSScriptRoot 'resolve-rehearsal-azure-user.ps1') -AzureConfigDir $AzureConfigDir) }
+$who = @{ ExpectedAzureUser = (& (Join-Path $PSScriptRoot 'resolve-rehearsal-azure-user.ps1') -Subscription $Subscription -AzureConfigDir $AzureConfigDir) }
 $scratch = Join-Path $HOME '.agentbridge-rehearsal'
 $soak = 'C:\rehearsal\soak'
 $repoUrl = 'https://github.com/danswett/agent-bridge.git'
