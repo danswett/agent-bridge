@@ -36,8 +36,10 @@ static class ShadowTaskXmlCommand
                 throw new ArgumentException($"shadow-task-xml requires {name}.\n{Usage}");
 
         var arguments = args.Skip(index + 1).ToArray();
-        output.WriteLine(Build(options["--user"], options["--launcher"], options["--description"],
-            arguments, options.GetValueOrDefault("--delay")));
+        var xml = Build(options["--user"], options["--launcher"], options["--description"],
+            arguments, options.GetValueOrDefault("--delay"));
+        output.WriteLine(xml.Replace("encoding=\"UTF-16\"",
+            $"encoding=\"{output.Encoding.WebName.ToUpperInvariant()}\"", StringComparison.Ordinal));
         return 0;
     }
 

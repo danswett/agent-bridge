@@ -1,3 +1,4 @@
+using System.Text;
 using System.Xml.Linq;
 using AgentBridge.Quality;
 
@@ -18,6 +19,22 @@ public sealed class ShadowTaskXmlCommandTests
 
     static string[] Options =>
         ["--user", User, "--launcher", Launcher, "--description", Description];
+
+    [Fact]
+    public void Utf8_stdout_bytes_parse_and_preserve_xml_text()
+    {
+        const string description = "caf\u00e9 \u96ea";
+        using var bytes = new MemoryStream();
+        using (var output = new StreamWriter(bytes, new UTF8Encoding(false), leaveOpen: true))
+        {
+            Assert.Equal(0, Program.Run(["shadow-task-xml", "--user", User, "--launcher", Launcher,
+                "--description", description], output));
+        }
+        bytes.Position = 0;
+        var task = XDocument.Load(bytes);
+        Assert.Equal("UTF-8", task.Declaration?.Encoding);
+        Assert.Equal(description, task.Descendants(Ns + "Description").Single().Value);
+    }
 
     [Theory]
     [InlineData(false, false)]
