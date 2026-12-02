@@ -114,11 +114,15 @@ public sealed partial class SessionView
 
     // The self-test's control-level notch takes the same path as the wheel handler (SelfTest.WheelNotch).
     internal void WheelForSelfTest(int delta) { if (ConversationScroll is { } scroll) { WheelTurned(scroll, delta); } }
+    // Every wheel event the transcript heard, the self-test's and the OS's, so a real wheel lost before it reached the app can be told apart.
+    internal int WheelsHeard { get; private set; }
+    internal int PinReleases => pinReleases;
 
     // Turned toward the edge the view is already at, the wheel moves nothing: the pin and the view stay as they are,
     // so a reply streaming in at the end is still followed (#4313). Positive is away from the person (up).
     void WheelTurned(ScrollViewer scroll, int delta)
     {
+        WheelsHeard++;
         if (delta < 0 && scroll.VerticalOffset >= scroll.ScrollableHeight - 0.5 || delta > 0 && scroll.VerticalOffset <= 0.5) { return; }
         WheelInput(towardEnd: delta < 0);
     }
