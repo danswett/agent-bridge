@@ -201,6 +201,12 @@ clients cache and rebase pending edits on CAS conflicts (§4), not merge-everywh
 Key creation/wrapping/removal follows [account-key.md](../protocol/account-key.md); sync remains
 dark until its authenticated epoch-cutover prerequisites and roster enforcement are met.
 
+### D1. Session-set authority
+
+The Dec 2 account-registry direction, current coverage gaps, client cutover and ordered
+follow-up slices are in [Session set from the relay account registry](session-set.md).
+That design does not enable sync or approve CHANGE C1-C6 below.
+
 ## 11. Stable presentation identity (CHANGE C1)
 
 Use the existing [ROLE ID design](role-ids.md), not a name, truncated node ID, provider
