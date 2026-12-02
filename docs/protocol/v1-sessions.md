@@ -1078,7 +1078,8 @@ supersedes the base-v1 agent rule "nothing queued; working-session reply refused
 This applies to authorized agent senders using the mode-capable `session.reply` path;
 all other agent guards remain. Hosts without that capability retain the old rule and
 may refuse `notIdle`; a sender reports that refusal, not delivery. AP5-lite (#1353)
-is a separate profile: its idle-only, no-queue/no-retry contract is unchanged.
+is a separate profile: its no-queue/no-retry contract is unchanged, and it stays idle-only except
+for the guarded Copilot [background-only wait](agent-lite.md#copilot-background-only-wait).
 
 Some shipped clients still label `typed` plus `working` as Queued. That legacy UI
 is not queue evidence; updating those receipts belongs to later #2468 client work.
