@@ -1112,6 +1112,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // What ended serving, for the journal's HostStopped: nothing on a normal stop.
     Exception? stoppedBy = null;
     startGate.Serving();
+    lanePump?.Start();
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
     {

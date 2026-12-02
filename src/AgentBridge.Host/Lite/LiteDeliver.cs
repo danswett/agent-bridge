@@ -96,8 +96,8 @@ public sealed class LiteDeliver(
         // A query is never a send: without a lane here (a Claude target stays on the legacy path) a replay is refused and nothing is typed.
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
-        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, preview) : lane!.Offer(offered, to, from, text, current, revoked, preview: preview);
+        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable) : lane!.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable);
         try
         {
             safe = Escape(lane is null ? text : DeliveryEnvelope.NormalizeBody(text));
@@ -157,7 +157,9 @@ public sealed class LiteDeliver(
             bool Current() => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id) &&
                 source.Get(id) is { Agent: AgentKind.Copilot, Question: null } live && live.ProcessId == pid &&
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
-            return Told(Offer(request, id, sender, laneBody, Current, Revoked));
+            var durable = incarnation is null ? null : new DeliveryQueueItem(request, id, target, sender, laneBody,
+                body.Account, incarnation, time.GetUtcNow());
+            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         if (!await ComposerEmptyAsync(session.Agent, pid, busyQueue, ct)) { return Refused(LiteCodes.ComposerNotEmpty); }
@@ -310,7 +312,9 @@ public sealed class LiteDeliver(
     string? FromNodeId(string target) => FromNodeId(target, out _);
 
     // sawHold: discovery was held at either read, so a refusal is "retry", even if the hold has ended since.
-    string? FromNodeId(string target, out bool sawHold)
+    string? FromNodeId(string target, out bool sawHold) => FromNodeId(source, target, out sawHold);
+
+    internal static string? FromNodeId(ISessionSource source, string target, out bool sawHold)
     {
         sawHold = false;
         const string prefix = "agent_bridge_";
