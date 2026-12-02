@@ -1,0 +1,7 @@
+{"Order":9,"Args":[],"Code":null,"Text":"ab-ci-capacity needs --runners FILE.","Usage":[
+  "  ab-ci-capacity --runners FILE --jobs DIR [--max-queued N] [--max-wait SECONDS] [--min-online N] [--now ISO-8601]",
+  "      The ab-ci pool's capacity check (quality/ab-ci-capacity.ps1 fetches its input): FILE is the repository's",
+  "      runners (GET actions/runners), DIR holds one jobs JSON per queued or in-progress run. Exits 1 when fewer",
+  "      than --min-online (1) ab-ci runners are online, more than --max-queued (0) ab-ci jobs are queued, or one",
+  "      has waited longer than --max-wait (60) seconds; set AB_CI_SELF_HOSTED to true only while it exits 0."
+]}

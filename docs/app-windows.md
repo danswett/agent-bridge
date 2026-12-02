@@ -6,6 +6,12 @@ never the host itself (design §3.2): closing the app never stops a session's br
 everything the app does goes through the same protocol ops and the same host code as the
 phone.
 
+When a Windows host offers `sessions.window.show`, Details has **Show window**.
+The tray also lists its sessions, including hidden consoles, while the app window is
+closed. Each action goes to that session's own machine; it shows the console there,
+not inside the app. A tray notification or inline status reports refusals and partial
+foreground activation. Disconnected or stale sessions cannot be shown.
+
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
  ┌──────────────────────────────┐   local pipe  ┌───────────────────────────┐
@@ -1216,7 +1222,14 @@ connector's Install button on a machine the dashboard drives.
   * The shadow ledger records `hostDev` false (`ha shadow` reports it), and `ha status` no
     longer gives the G6 refusal.
 
-  Nothing else reads it: not updates, delivery, migration or the relay.
+  No other runtime behavior reads it: not updates, delivery, migration or the relay.
+
+  The additive offline `agent-bridge-quality host-build-identity --path FILE` command
+  prints `release` or `dev` from PE metadata in a supplied DLL or the exact
+  `lib/app/agent-bridge-host.dll` entry of a nupkg, without loading or executing it.
+  Missing/unreadable inputs and malformed archives/metadata fail visibly with exit 2.
+  This is a build-flavor marker, not signing or publisher verification; existing
+  packaging/publishing callers still use `build/host-identity.ps1`.
 * A pre-release is unsigned until the owner turns signing on (Signing, below), but attested: once `publish` has uploaded it (not on a
   re-run that finds it already out, whose rebuilt SBOMs would not be of it), CI's `attest` job downloads
   the release's packages back (the full and delta packages, `Setup.exe` and `Portable.zip` of
@@ -1720,6 +1733,14 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   the package (`build/publish-prerelease.ps1
   -DryRun`) and uploads `Setup.exe` and the packages as an artifact, which the `publish` job
   publishes for a push to main.
+  The installer's offline evidence gate is now native:
+  `dotnet tools\AgentBridge.Quality\bin\Release\net10.0\agent-bridge-quality.dll app-self-test-cause --evidence FILE`.
+  It accepts a pass, or a failed run with either stderr plus a matching app-process event and
+  exit code, or exit code 1 plus failed checks; any capture error leaves an evidence gap.
+  It never reruns the app, and a captured cause still requires review. The installer job
+  builds Quality with normal NuGet restore; shipping jobs still do not restore Actions caches.
+  Retiring the production `build/app-self-test.ps1` runner and its parser coverage is a
+  separate follow-up; this slice retires only `build/test-app-self-test-cause.ps1`.
 * Distribution notices (#744): `build/app-notices.ps1` copies the project's `LICENSE` verbatim
   to `LICENSE.txt`, creates `SOURCE.txt` with exact-commit source/archive/build/install links,
   and bundles restored, version-specific NuGet licence/copyright/notice files under
@@ -1747,7 +1768,9 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   CI checks the actual portable and full-package entries, and the silently installed copy,
   byte-for-byte against the notice inventory. `app-self-test-<runtime>` includes
   `installed/distribution-evidence.json`: the installer and archive SHA-256 values, exact archive
-  file lists, installed file hashes and source identity. The SBOM step adds package-declared
+  file lists, installed file hashes and source identity. The native Quality tool's `app-ci-sbom`
+  command scans the existing publish folder with Trivy (no PowerShell child), validates its
+  notice manifest, paths and SHA-256 inventory, then adds package-declared
   SPDX expressions or verbatim declared licence-file text where present, and the project's
   verbatim AGPL text for its published project entries; it retains existing fields and warns
   rather than inventing a licence for an unmatched component.

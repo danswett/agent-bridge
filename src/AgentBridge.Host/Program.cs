@@ -647,7 +647,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // through the relay's blob store (docs/host-transfer.md). Bundles wait in the profile's own
     // private folder, never a shared temporary one.
     using var transfers = new SessionTransfers(identity.Key, Path.Combine(identity.Folder, "transfers"), Log) { Trust = trustedPeers };
-    var agentCredentials = OperatingSystem.IsWindows() ? new AgentCredentials(identity.Folder, machine.Id, log: Log, rootAlive: AgentCredentials.SameProcessAlive, jobs: new WindowsSessionJobs(), rootGone: AgentCredentials.ProcessGone,
+    var agentCredentials = OperatingSystem.IsWindows() ? new AgentCredentials(identity.Folder, machine.Id, log: Log, rootAlive: AgentCredentials.SameProcessAlive, tasks: new WindowsScriptTaskReader(), jobs: new WindowsSessionJobs(), rootGone: AgentCredentials.ProcessGone,
         renewalDays: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: var policy } ? policy.CredentialDays : null) : null;
     // Made here, not beside RemoteDiagnostics, because launches record into it too (#737).
     var diagnosticsJournal = new DiagnosticsJournal(TimeProvider.System, Path.Combine(identity.Folder, "diagnostics-journal.jsonl"));
@@ -816,6 +816,7 @@ async Task<int> ServeAsync(HostHandover handover)
         FleetLaunchSwitch = () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null } fleet && fleet.Policy.FleetLaunchEnabled,
         LoadEnabled = () => settings.LoadEnabled,
         Load = loadService,
+        PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
         Drivers = drivers,
         ClientOf = channel => PersonDevices.Client(personRoster, channel),
         FleetNames = fleetNames,
@@ -1082,6 +1083,13 @@ async Task<int> ServeAsync(HostHandover handover)
     usageMonitor?.Start();
     await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token);
     reaper.Start();
+    await using var rosterSnapshotJob = new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
+    {
+        var (settings, problem) = HostSettings.Load(identity.Folder);
+        if (problem is not null) { throw new InvalidDataException("host config unavailable"); }
+        return settings.FleetRosterSnapshot;
+    }, Log, stopping: stop.Token);
+    rosterSnapshotJob.Start();
     var hostVersion = HostVersion();
     diagnosticsJournal.Record(JournalEvents.HostStarted(hostVersion));
     var backoff = new ReconnectBackoff();

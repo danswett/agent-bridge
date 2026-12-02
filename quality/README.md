@@ -12,6 +12,31 @@ it costs. It also holds the plan for growing the tests into a harness we can rep
 developer's inner loop to a release. [catalog.yml](catalog.yml) lists every suite, existing and
 planned, and is the source of truth the tooling below reads.
 
+The manual `update-gap.yml` measurement uses `dotnet run --project tools/AgentBridge.Quality -c Release -- measure-update-gap --publish <app publish> --work <scratch directory>`.
+It packs throwaway 1.0.0/1.0.1 copies, runs five demo-only updates, prints per-run timings and medians, and fails on a missing window, wrong version or updater failure.
+Defaults: `--runtime win-x64`, `--runs 5`, `--vpk vpk`. Hooks are guarded from the host unless `--real-hooks` is set; that option is only for disposable runners. Each run bounds window/updater waits at 120 seconds and process cleanup at 15 seconds; the parent uses `--waitPid`, not the app's parent-wait path.
+
+The native quality CLI retains the host-class weights splitter:
+`dotnet run --project tools/AgentBridge.Quality -- host-shards --shard 1 --of 3`.
+It prints the same inclusion filter for shards 1..N-1 and exclusion filter for the last
+shard; unlisted classes always reach the last shard and suffix collisions stay together.
+`--weights FILE` overrides `quality/baselines/host-test-class-seconds.json`; `--of` defaults
+to 3. One shard prints an empty line; invalid numbers or an empty multi-shard filter fail.
+`HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
+to the existing quality-tool product tests, without a PowerShell process or workflow change.
+
+### Offline package release notes
+
+`agent-bridge-quality release-notes render --snapshot input.json --commit COMMIT --out notes.md [--most N]`
+renders the package Markdown locally (default: 15 bullets). The JSON object requires
+`latestTag` (string or null) and `compareSubjects` (string array in GitHub's oldest-first
+order, or null); `commitSubject` is an optional string or null. Use null explicitly for
+unavailable sources. Empty/unavailable compares fall back to the commit subject, then
+`Built from COMMIT.`, with a visible `degraded` diagnostic. Invalid input/I/O exits 2.
+Only the supplied output is written, in UTF-8 without BOM, with LF between bullets and a
+platform trailing newline. This additive command does not read GitHub or change
+`build/release-notes.ps1`, packaging callers, publishing or retirement status.
+
 | Read | For |
 |---|---|
 | [catalog.yml](catalog.yml) | Every suite: kind, ring, platforms, runner, triggers, command, baseline, status |
@@ -24,6 +49,25 @@ planned, and is the source of truth the tooling below reads.
 | §7 | Release channels and promotion |
 | §8 | The plan, in phases |
 | §9 | Decisions for the owner |
+
+### Adding a native Quality command
+
+In the command's own file, annotate a static `int` handler taking
+`IReadOnlyList<string> args, TextWriter output` with
+`[QualityCommand("verb", Usage)]`, where `Usage` is its constant help text.
+The registry discovers handlers once at startup and supplies arguments without the verb.
+Parse new options in that file; do not edit `Program.cs` or its legacy shared option lists.
+Help order is the attribute's optional numeric order (default 100), then verb ordinally;
+existing commands keep their historical order. Duplicate verbs or invalid signatures fail startup.
+Add focused command tests and a NEW `tests/AgentBridge.Quality.Tests/CommandPins/<verb>.json`;
+do not edit a shared help snapshot, dispatch list or argument switch.
+Each pin has `Order` (the command's numeric order, pinned against accidental reordering),
+`Args` (use `$REPO` for the throwaway repository), `Code` (null means
+`ArgumentException`), `Text` (an ordinal expected substring), and `Usage` (exact help
+lines, including indentation; a final empty string pins a trailing source newline).
+The registry tests discover every pin, reject missing/orphan pins, dispatch with
+`MemberData`, and compare the complete help exactly in registry order. Only source
+checkout line endings are adapted; LF block separators and the final newline stay pinned.
 
 ## 1. Where we are (2026-11-02)
 
@@ -932,6 +976,16 @@ reads the mirror. Overriding only the package sources (`--source`) isn't enough:
 tries nuget.org from `nuget.config`, and its NU1900 warning is an error here. Unset, nothing
 changes, and the committed `nuget.config`, which CI uses, keeps nuget.org.
 
+**Additive offline native generator:** `agent-bridge-quality nuget-mirror-config --out FILE
+[--mode generic|ab-ci] [--source-file FILE]` reads source text verbatim from stdin or a
+fixture file, never a source-valued argument. It writes only a new, explicitly supplied
+owned output, refusing overwrite; it does not apply settings or restore packages.
+Generic mode preserves the raw absolute URI/folder as the sole package and audit source.
+`ab-ci` permits only HTTPS `packagefeedproxy.microsoft.io` without userinfo, any explicit
+port (including `:443`), query or fragment; it writes the normalized URI, requires the
+three committed nuget.org SHA256 certificates and clears fallback folders. Errors/status
+never echo input. Existing PowerShell builders, tests, callers and CI wiring remain active.
+
 ### CI: speed, runners and what gates main
 
 Owner decisions of Nov 22 and 23, 2026 (recorded on #2454 by the Chief; Part of #2454 and #2225). The target is a pull
@@ -978,6 +1032,10 @@ An empty ring/shard intersection is accepted only with complete zero-result TRX;
 whole process tree. The existing offline retry checks also run `quality/test-product-shards.ps1` and the completeness fixtures.
 `ci.yml` runs four hosted shards per selected Ubuntu/Windows x64 OS; the exact legacy `product (windows-11-arm)` remains unsharded and keeps only its existing
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
+PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner
+contention alongside main and app jobs. This is a per-run cap, not reserved capacity or a repository-wide limit:
+all selected shards still run, potentially in two waves. Main and critical-release dispatches retain all nine
+possible product legs in parallel (four per x64 OS plus Arm64); their cancellation and publish rules are unchanged.
 `product-complete`, required by both `quality-gate` and `main_green`, matches typed result records to every planned OS/shard and the current run/SHA.
 Missing, duplicate, cancelled or failed blocking legs fail closed. Successful records from earlier attempts of the same run/SHA support failed-only reruns.
 Each leg records its status after build-server cleanup and preserves cleanup failures; only artifact uploads may follow that final script.
@@ -1186,12 +1244,27 @@ the CI builder's: it must have the whole shape above, which `RunnerRouting` chec
 `build/app-ci-self-test.ps1 -Publish <folder> -Result <json> [-Arm64Retry]` runs one
 existing published-app check with the same 720-second timeout and exit status; the retry
 switch only records the existing warning. CI still owns retry conditions and waiver reporting.
-`build/app-ci-sbom.ps1 -Publish <folder> -Version <version> -Runtime <rid> -Out <folder>`
-scans the existing bytes and enriches the same versioned CycloneDX file with licences.
+`dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom`
+with `--publish <folder> --version <version> --runtime <rid> --out <folder>` scans the
+existing bytes and enriches the same versioned CycloneDX file with verified licences.
 FAST's job graph, packing, uploads and failure policy stay unchanged. Build-only FAST
 activation is A3; FULL/release/Pages migration and merge-rule wiring remain A3/B.
-No CI-minutes saving is claimed by this extraction. The offline fixtures use stand-ins,
-never a real app or scanner; `CiAppJobTests` runs them in the Quality test suite.
+No CI-minutes saving is claimed by this extraction. Native `AppCiSbomTests` uses scanner
+stand-ins; `CiAppJobTests` retains the fake-app self-test fixtures. Neither runs a real
+app or scanner. The self-test/desktop/crash-diagnostics port remains a separate cut.
+
+**A3a: additive FULL graph, not complete.** `app-full.yml` is a callable-only,
+currently uncalled x64 build/pack, strict self-test and SBOM definition using the
+A2 helpers. It revalidates the successful main-push FAST run's exact SHA and
+version counter before checkout; its artifacts have separate `full-` names.
+It snapshots the published bytes before running the app and grants no signing
+or release writes. Its caller must grant `actions: read` and `contents: read`.
+Both preparatory jobs are cataloged alongside the existing FAST app entries;
+FAST, `full-gate`, release and Pages contracts are unchanged.
+Installer/signing/provenance (A3b), publication and
+attestation (A3c), and activation/FAST removal/gate migration (B) remain pending;
+the existing three-stage self-test/join activation is not implemented by A3a.
+`pwsh build/test-app-full.ps1` exercises only its guard with fake metadata.
 
 ### Independent review depth
 
@@ -1288,6 +1361,16 @@ each reader posts its own receipt comment (naming its model family) and sets its
 per-command route. Quality spot-checks them and alone gates, arms and merges.
 To roll back, revoke the App's key or suspend it in GitHub settings; nothing else depends on it.
 
+The additive native publisher is `dotnet run --project tools/AgentBridge.Quality --
+post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
+--receipt independent-review=<model>,independent-review-2=<model> --key-path <pinned-file>`.
+`AGENT_BRIDGE_RECEIPTS_KEY_PATH` can supply the pin; `--dry-run` signs offline without
+network access. It records approved evidence, not review or merge authorization.
+Effects are never retried automatically; a transport failure is unconfirmed.
+Failed token revocation fails the command even when posting succeeded.
+The existing PowerShell publisher and CI script tests remain until the separate
+caller-migration/deletion cut; native fake-HTTP tests live in `AgentBridge.Quality.Tests`.
+
 ### The silent-revert guard (#4465)
 
 PR #3968's merge of main silently reverted #4126, its code and its four tests together, and CI stayed green because the tests went with the code. `agent-bridge-quality silent-revert --base REF
@@ -1297,7 +1380,20 @@ subject, the change's own number left out. It names the deleted test methods (a 
 `git diff main...HEAD --stat` and confirm it removes nothing that is not yours); this is the automatic backstop. It is **bounded** (#4490): the step fetches only the base's last 1000 commits, a line older than that
 is reported as not checked (never blamed on the shallow boundary), and a 90 s time box (read before each blame call of at most 500 lines; a git call itself has no timeout; the deleted tests are then named with one more git call, skipped with a note if the box is spent) and a 20,000-line budget stop it and say what it left (the clock is read only between blame calls and before the grep, so the only hard bound is the 5-minute step timeout, and a killed step prints no note). A local `blame.showRoot`, `diff.noprefix`, `diff.external` or `GIT_EXTERNAL_DIFF` cannot change what it reads (it passes `--no-root --no-ext-diff --no-textconv --inter-hunk-context=0` and fixed prefixes; `GIT_DIFF_OPTS` is not neutralised). On a pull request it runs as a step of `ci.yml`'s plan job (so on a draft too); through the catalog's command (`run.ps1`, Linux, ring 1) it compares only `HEAD^1` to `HEAD`, without `--pr`.
 
+### Offline slice-form lint
+
+`agent-bridge-quality slice-form-check --body FILE --size-lines N` checks the nine
+required slice fields and returns an ordered JSON `missingFields` list. Exit 0 means
+complete, 1 means missing/invalid fields, and 2 means invalid arguments/unreadable input.
+N is a **caller-supplied normalized estimate**, bounded to 1..400; the body's size field
+must be nonblank, but its free text is deliberately not cross-checked or normalized.
+This is non-authoritative local lint, not placement, a grant, label authority or verified
+future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
+the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
+
 ## 5. Coverage, timing, flakes and reports
+
+`agent-bridge-quality test-report --results DIR [--coverage-summary FILE] [--title TEXT] [--slowest N]` renders the coverage/timing Markdown and watchdog stderr annotations natively, using the Quality DLL already built by `product`. Missing or malformed result files are reported without failing the report; invalid coverage JSON shapes do not hide readable TRX counts, timings or slowest tests. Native `TestReportTests` cover the retired script's report assertions.
 
 - **Coverage** (collected since #363, no gates yet): the `dotnet-coverage` tool (Cobertura,
   pinned in `.config/dotnet-tools.json`) around `dotnet test` for .NET, with no test project
