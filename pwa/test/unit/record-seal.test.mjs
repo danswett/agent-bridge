@@ -1,9 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createCipheriv, createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { seal, open, chainFields, RecordSealError } from '../../js/record-seal.js';
 import { parseOrder } from '../../js/order-record.js';
+import { generateMarkerVectors, writeOrderRecordVectors } from './order-record-vector-helpers.mjs';
 
 const path = new URL('../../../docs/protocol/vectors/order-records.json', import.meta.url);
 const source = readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
@@ -57,16 +61,27 @@ function buildVectors() {
 test('the committed sealed vectors match an independent oracle; rewriting is opt-in', () => {
   const generated = buildVectors();
   if (process.env.UPDATE_PROTOCOL_VECTORS === '1') {
-    const marker = source.indexOf('\n "sealed": ');
-    const prefix = (marker < 0 ? source.trimEnd().slice(0, -1) : source.slice(0, marker)).trimEnd().replace(/,$/, '');
-    const formatted = Object.entries(generated).map(([k, value]) => `  ${JSON.stringify(k)}: ${Array.isArray(value)
-      ? `[\n${value.map((c) => `   ${JSON.stringify(c)}`).join(',\n')}\n  ]` : JSON.stringify(value)}`).join(',\n');
-    const markerStart = source.indexOf('\n "marker": ');
-    const suffix = markerStart < 0 ? '\n}\n' : source.slice(markerStart);
-    writeFileSync(path, `${prefix},\n "sealed": {\n${formatted}\n }${markerStart < 0 ? '' : ','}${suffix}`);
+    writeOrderRecordVectors(path, generated);
     vectors.sealed = generated;
   }
   assert.deepEqual(vectors.sealed, generated);
+});
+
+test('one regeneration replaces both stale sections and preserves the order fixture bytes', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'order-record-vectors-'));
+  const file = pathToFileURL(join(folder, 'order-records.json'));
+  try {
+    for (const newline of ['\n', '\r\n']) {
+      const original = source.replace(/\n/g, newline);
+      writeFileSync(file, original.replace('"sealed": {', '"sealed": {"stale":true,').replace('"marker": {', '"marker": {"stale":true,'));
+      writeOrderRecordVectors(file, buildVectors());
+      const updated = readFileSync(file, 'utf8');
+      assert.equal(updated, original);
+      assert.deepEqual(JSON.parse(updated).marker, generateMarkerVectors());
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 const fieldsOf = (v) => ({ ...v.context, epochId: bytes(v.fields.epochId), writer: bytes(v.fields.writer),
