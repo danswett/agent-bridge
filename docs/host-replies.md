@@ -307,9 +307,18 @@ send only. 4500 characters took about 3 s and arrived whole in the probe below. 
 typed as before, and a reply of 100 units or fewer is one send. Bracketed paste was not used: Claude
 would hold a `[Pasted text]` placeholder, and the recorded prompt could no longer be matched to the
 reply. **Owner-approved CHANGE, Nov 23 (Part of #2568).** The probe is
-`ops/tools/claude-typing-probe.ps1`: synthetic marker text typed into the builder's own session
+`dotnet run --project tools/AgentBridge.Quality -- claude-typing-probe --target-pid <pid> --injector <exe>`:
+synthetic marker text typed into the builder's own disposable session
 without Enter, read back from the screen and cleared; never another person's session. Claude's paste
 detection depends on timing, so a machine that still folds a chunked reply shows it there first.
+Build the injector first with `dotnet build src/AgentBridge.Injector -c Release`.
+Defaults are `--sizes 400,1000,4500 --chunk 100 --pause-ms 40`: each size runs as one
+burst and then paced chunks, waits 800 ms, reports placeholders and visible markers,
+and clears the box (also on failure). The native command launches the injector directly,
+with a 120-second deadline per call; it does not launch PowerShell. Offline regression
+tests exercise the plans and screen reader without touching a console.
+Nonzero injector exits are reported on stderr without skipping the remaining probes
+or clear passes; the command then exits 1 instead of silently reporting success.
 
 **Long text (Codex), probed Nov 23 on a fleet machine in an idle Codex session, synthetic text, no Enter, cleared:** it does
 not need chunking. A single burst of 400 characters shows as typed; of 1000, as typed; of 2500 and of 4500, as
