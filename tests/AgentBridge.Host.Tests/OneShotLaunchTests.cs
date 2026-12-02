@@ -14,6 +14,74 @@ public sealed class OneShotLaunchTests : LaunchFlowFixture
             request = Guid.NewGuid().ToString(), agent, prompt, resume, oneShot,
         }), ProtocolJson.Options)!;
 
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("asking")]
+    [InlineData("permission")]
+    public async Task A_transcript_only_start_stays_started_when_its_evidence_is_lost_before_exit(string evidence)
+    {
+        starter.Registers = false;
+        screens.Rows = [];
+        var events = "";
+        starter.AfterStart = process =>
+        {
+            var args = starter.Specs[0].Arguments.ToList();
+            events = f.CopilotSession(args[args.IndexOf("--session-id") + 1], null);
+            Fixture.Append(events, Copilot.User("Review this head", 1).Replace(Copilot.At(1), process.StartedAt.ToString("O")));
+        };
+        var launcher = Launcher(Config(), statusFolder: Path.Combine(f.Root, "status"));
+        var registered = 0;
+        var failed = 0;
+        launcher.RequestRegistered += (_, _) => Interlocked.Increment(ref registered);
+        launcher.RequestFailed += _ => Interlocked.Increment(ref failed);
+        var request = Request();
+        var result = await launcher.LaunchAsync(request, "fixture").WaitAsync(Patience);
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        if (evidence == "missing") { File.Delete(events); }
+        else if (evidence == "asking") { Fixture.Append(events, Copilot.ToolStart("question", "ask_user", new { message = "Which?" }, 2)); }
+        else { Fixture.Append(events, Copilot.Event("permission.requested", new { requestId = "permission" }, 2)); }
+        // A later trust screen makes the follower's removal observable without answering it.
+        screens.Rows = ["Confirm folder trust", app, "Do you trust the files in this folder?"];
+        await WaitAsync(() => Task.FromResult(launcher.TrustQuestions().Count == 1));
+        starter.Exit(starter.Pids[0]);
+        await WaitAsync(() => Task.FromResult(launcher.TrustQuestions().Count == 0));
+
+        Assert.Equal("started", Assert.Single(launcher.LaunchStatuses()).Outcome);
+        Assert.Equal(1, registered);
+        Assert.Equal(0, failed);
+        Assert.Equal(result, await launcher.LaunchAsync(request, "fixture").WaitAsync(Patience));
+        Assert.Empty(source.Snapshot());
+        Assert.Empty(screens.Typed);
+    }
+
+    [Fact]
+    public async Task A_transcript_only_start_stays_pending_for_discovery_until_its_real_registration()
+    {
+        starter.Registers = false;
+        screens.Rows = [];
+        starter.AfterStart = process =>
+        {
+            var args = starter.Specs[0].Arguments.ToList();
+            var events = f.CopilotSession(args[args.IndexOf("--session-id") + 1], null);
+            Fixture.Append(events, Copilot.User("Review this head", 1).Replace(Copilot.At(1), process.StartedAt.ToString("O")));
+            f.Processes.Run(AgentKind.Copilot, process.ProcessId, "copilot", process.StartedAt);
+        };
+        var launcher = Launcher(Config());
+        source.PendingCopilotLaunches = launcher.PendingCopilotLaunches;
+        var result = await launcher.LaunchAsync(Request(), "fixture").WaitAsync(Patience);
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.Equal(result.Session, Assert.Single(launcher.PendingCopilotLaunches()).SessionId);
+        await source.RefreshAsync();
+        Assert.Null(source.Held);
+        Assert.Empty(source.Snapshot());
+
+        starter.Register(Assert.Single(starter.Specs));
+        await WaitAsync(async () => { await source.RefreshAsync(); return launcher.PendingCopilotLaunches().Count == 0; });
+        Assert.NotNull(source.Get(result.Session!));
+        starter.Exit(source.ProcessOf(result.Session!)!.Id);
+        starter.Exit(starter.Pids[0]);
+    }
+
     [Fact]
     public async Task One_shot_with_a_fleet_name_is_refused_before_starting_any_process()
     {

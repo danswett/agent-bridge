@@ -153,6 +153,9 @@ proves launch, not successful review, exit code or verdict delivery. No activity
 old activity or an open question is not proof; existing failure/unconfirmed
 handling applies. The live registry is not populated with a synthetic session:
 after exit it can be empty while the retained launch outcome remains `started`.
+Once launch is proved, later missing or blocked transcript evidence does not
+downgrade it. Transcript confirmation does not register a session; a running
+undiscovered launch remains pending for discovery while it is followed.
 
 **Trust is a person's to answer.** An agent may ask, before its session registers, whether to
 trust the folder (Copilot's "Confirm folder trust", Claude's "Do you trust this folder?",

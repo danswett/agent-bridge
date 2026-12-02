@@ -1679,9 +1679,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // This new session's own activity proves launch, not verdict delivery.
     bool OneShotStarted(Pending p)
     {
-        if (p.Launched.OneShot != true || (p.Question != StartupQuestion.None && starter.Running(p.Started))
-            || p.Transcript?.Read().StartedSince(p.Started.StartedAt) != true) { return false; }
-        p.RegisteredAt ??= options.Time.GetUtcNow();
+        if (p.Launched.OneShot != true || (p.StartedDecided == 0
+            && ((p.Question != StartupQuestion.None && starter.Running(p.Started))
+                || p.Transcript?.Read().StartedSince(p.Started.StartedAt) != true))) { return false; }
+        // Launch proof is latched, but discovery must still account for an unregistered process.
+        if (source.Get(p.SessionId) is not null) { p.RegisteredAt ??= options.Time.GetUtcNow(); }
         p.LiveId = p.SessionId;
         var process = source.ProcessOf(p.SessionId);
         // The transcript proves this assigned id ran. Keep the known launch identity even if

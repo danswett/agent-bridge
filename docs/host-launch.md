@@ -38,6 +38,10 @@ or verdict delivery, nor does it suppress actual agent errors.
 Provenance retains the known launched process even without discovery; a running
 launch is still followed for discovery's process binding. An undiscovered exit
 leaves no unfinished record to block an ordinary resume.
+Once proved, launch stays `started` even if later transcript reads fail or show a
+question. Transcript proof is not registry registration: a running undiscovered
+process keeps its pending-launch discovery exemption until it registers or
+following ends.
 
 Reviewer activation and role defaults remain **held**, pending a separate
 delivery/completion gate and an authorized canary. Neither the fleet wrapper nor
