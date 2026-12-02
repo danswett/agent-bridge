@@ -816,6 +816,7 @@ async Task<int> ServeAsync(HostHandover handover)
         FleetLaunchSwitch = () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null } fleet && fleet.Policy.FleetLaunchEnabled,
         LoadEnabled = () => settings.LoadEnabled,
         Load = loadService,
+        PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
         Drivers = drivers,
         ClientOf = channel => PersonDevices.Client(personRoster, channel),
         FleetNames = fleetNames,

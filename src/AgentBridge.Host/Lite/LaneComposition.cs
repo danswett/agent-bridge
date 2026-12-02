@@ -94,12 +94,12 @@ internal sealed class LaneComposition : IDisposable
     }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
-        Func<bool>? revoked = null)
+        Func<bool>? revoked = null, string? preview = null)
     {
         if (Resolve() is not { Status: LaneStatus.Ready, Scheduler: { } lane })
         { return new(DeliveryOfferState.Refused, $"Target {target}: lane delivery is not available."); }
         // The scheduler keeps this predicate for every later fence, so it must carry the switches too.
-        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked);
+        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, preview: preview);
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
         return status;
     }
@@ -108,6 +108,9 @@ internal sealed class LaneComposition : IDisposable
     DeliveryLaneScheduler? Built { get { lock (sync) { return scheduler; } } }
 
     public bool HasPending(string session) => Built?.HasPending(session) == true;
+
+    public SessionQueue ReadQueue(string session) =>
+        Enabled() ? Built?.ReadQueue(session) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
 
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true; } } }
 
