@@ -168,6 +168,22 @@ public sealed class LaneDeliveryConfigTests : IDisposable
         Assert.Throws<InvalidDataException>(() => LaneDeliveryConfig.Read(folder));
     }
 
+    [Theory]
+    [InlineData(3), InlineData(LaneDeliveryConfig.MaxBytes + 1)]
+    public void Growth_after_the_length_check_is_refused_using_the_original_read_bound(int grownLength)
+    {
+        using var stream = new GrowingLengthStream(grownLength);
+        Assert.Throws<InvalidDataException>(() => LaneDeliveryConfig.ReadBytes(stream));
+        Assert.Equal(1, stream.LengthReads);
+        Assert.Equal(3, stream.Position);
+    }
+
+    sealed class GrowingLengthStream(int grownLength) : MemoryStream(new byte[grownLength])
+    {
+        internal int LengthReads { get; private set; }
+        public override long Length => ++LengthReads == 1 ? 2 : base.Length;
+    }
+
     [Fact]
     public void A_candidate_that_would_exceed_the_read_bound_is_refused_before_any_commit()
     {

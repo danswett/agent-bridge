@@ -71,13 +71,19 @@ internal static class LaneDeliveryConfig
             { throw new InvalidDataException("remote config needs a plain file"); }
             if (new FileInfo(path).Length > MaxBytes) { throw new InvalidDataException("config exceeds remote limit"); }
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            if (stream.Length > MaxBytes) { throw new InvalidDataException("config exceeds remote limit"); }
-            var bytes = new byte[(int)stream.Length]; stream.ReadExactly(bytes);
-            if (stream.ReadByte() != -1) { throw new InvalidDataException("config grew past its read bound"); }
-            return bytes;
+            return ReadBytes(stream);
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         { return null; }
+    }
+
+    internal static byte[] ReadBytes(Stream stream)
+    {
+        var length = stream.Length;
+        if (length > MaxBytes) { throw new InvalidDataException("config exceeds remote limit"); }
+        var bytes = new byte[(int)length]; stream.ReadExactly(bytes);
+        if (stream.ReadByte() != -1) { throw new InvalidDataException("config grew past its read bound"); }
+        return bytes;
     }
 
     static (Snapshot Snapshot, JsonObject Root, byte[]? Original) Load(string folder)

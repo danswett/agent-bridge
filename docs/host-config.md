@@ -73,7 +73,9 @@ serialization, not person authority, and does not change any caller guard.
 
 The dormant laneDelivery resource seam reads only plain UTF-8 config files
 (optional BOM), at most 1 MiB, and refuses duplicate properties, invalid sections
-and future schemas. Revisions hash exact bytes; absence has a distinct revision.
+and future schemas. Each open-file read captures and bounds one length before
+allocating; a trailing-byte check refuses growth beyond that snapshot.
+Revisions hash exact bytes; absence has a distinct revision.
 Only the boolean leaf changes. Restoring an absent parent/file removes it only
 when empty, never discarding unrelated choices saved later. Unchanged leaf state
 does not reformat the file. Checked replace/remove uses a plain-file-only policy on
