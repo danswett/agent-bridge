@@ -1,0 +1,214 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace AgentBridge.Quality;
+
+static class IssueReconcileCommand
+{
+    internal const string Usage = """
+          issue-reconcile --snapshot FILE [--json]
+              Dry-run planner; inactive until the issue-reconcile workflow lands.
+        """;
+    internal const string Marker = "<!-- issue-reconcile:v1 -->";
+    internal const string AutoClose = "<!-- issue-reconcile:auto-close -->";
+    static readonly JsonSerializerOptions Json = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase, RespectRequiredConstructorParameters = true,
+        AllowDuplicateProperties = false
+    };
+    // Snapshot JSON uses camelCase for these records. Arrays are explicit, not nullable.
+    // One merged PR per snapshot; repo is owner/name. Parent is the singular native parent.
+    // Acquisition supplies complete candidate parents (search discovery is best-effort),
+    // native closing refs, connection completeness, and comment authors, never inferred links.
+    internal sealed record Identity(string Repo, int Number);
+    internal sealed record Leaf(string Repo, int Number, string State, string? StateReason, Identity? Parent);
+    internal sealed record Comment(string Id, string Author, string Body);
+    internal sealed record Parent(string Repo, int Number, string Body, string UpdatedAt, bool Locked,
+        string State, string? StateReason, Identity? ParentIssue, Leaf[] SubIssues, bool SubIssuesComplete,
+        Comment[] Comments, bool CommentsComplete);
+    internal sealed record Snapshot(string Repo, int PrNumber, string Body, Leaf[] ClosingIssuesReferences,
+        Parent[] Parents, string BotAuthor = "github-actions[bot]");
+    internal sealed record Operation(string Kind, string Repo, int Number, string? Value, string? CommentId, string UpdatedAt);
+    internal sealed record Plan(Operation[] Operations, string[] Reports);
+
+    [QualityCommand("issue-reconcile", Usage)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        if (args is ["--help"] or ["-h"]) { output.WriteLine(Usage); return 0; }
+        try
+        {
+            if (args is not (["--snapshot", _] or ["--snapshot", _, "--json"]))
+                throw new FormatException("Expected issue-reconcile --snapshot FILE [--json].");
+            var snapshot = JsonSerializer.Deserialize<Snapshot>(File.ReadAllText(args[1]), Json)
+                ?? throw new FormatException("Null snapshot.");
+            var plan = Build(snapshot);
+            if (args.Count == 3) output.WriteLine(JsonSerializer.Serialize(plan, Json));
+            else
+            {
+                output.WriteLine("Dry-run planner; inactive until the issue-reconcile workflow lands.");
+                foreach (var op in plan.Operations) output.WriteLine($"{op.Kind} {op.Repo}#{op.Number}: {op.Value}");
+                foreach (var report in plan.Reports) output.WriteLine(report);
+            }
+            return 0;
+        }
+        catch (Exception e) when (e is JsonException or FormatException or IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            output.WriteLine(e is FormatException ? e.Message : "Invalid or unreadable reconciliation snapshot.");
+            return 2;
+        }
+    }
+
+    internal static Plan Build(Snapshot s)
+    {
+        if (string.IsNullOrWhiteSpace(s.Repo) || s.PrNumber <= 0 || s.Body is null || string.IsNullOrWhiteSpace(s.BotAuthor) ||
+            s.ClosingIssuesReferences is null || s.Parents is null ||
+            s.ClosingIssuesReferences.Any(l => l is null || l.Number <= 0 || l.Repo is null || l.State is null ||
+                l.Parent is { } id && (id.Repo is null || id.Number <= 0)) ||
+            s.Parents.Any(p => p is null || p.Number <= 0 || p.Repo is null || p.Body is null || p.UpdatedAt is null ||
+                p.State is null || p.Comments is null || p.SubIssues is null ||
+                p.Comments.Any(c => c is null || c.Id is null || c.Author is null || c.Body is null) ||
+                p.SubIssues.Any(l => l is null || l.Number <= 0 || l.Repo is null || l.State is null)) ||
+            s.Parents.GroupBy(p => (p.Repo.ToUpperInvariant(), p.Number)).Any(g => g.Count() > 1))
+            throw new FormatException("Snapshot fields must be explicit, valid and unambiguous.");
+        var ops = new List<Operation>();
+        var reports = new List<string>();
+        var delivered = s.ClosingIssuesReferences.Where(Completed).ToArray();
+        foreach (var leaf in s.ClosingIssuesReferences.Where(l => !Completed(l)))
+            reports.Add($"{leaf.Repo}#{leaf.Number}: {(leaf.State == "OPEN" ? "pending" : "not completed")}");
+        var prLines = Prose(s.Body);
+        var mappings = s.Body.Split('\n').Select((l, i) => Regex.Match(
+            prLines[i].StartsWith("Delivers #", StringComparison.Ordinal) ? l.TrimEnd('\r') : "",
+            @"^Delivers #([1-9]\d*): (.+)$")).Where(m => m.Success).ToArray();
+        foreach (var map in mappings.Where(m => !s.Parents.Any(p => SameRepo(p.Repo, s.Repo) &&
+            p.Number.ToString(System.Globalization.CultureInfo.InvariantCulture) == m.Groups[1].Value)))
+            reports.Add($"#{map.Groups[1].Value}: mapping target missing from snapshot");
+        foreach (var p in s.Parents.OrderBy(p => p.Repo, StringComparer.Ordinal).ThenBy(p => p.Number))
+        {
+            var target = $"{p.Repo}#{p.Number}";
+            var reason = !SameRepo(p.Repo, s.Repo) ? "cross-repo needs a credential" :
+                IssueReconcileDenyList.Contains(p.Repo, p.Number) ? "deny-list" : p.Locked ? "locked" :
+                p.State != "OPEN" ? "closed/not-planned" : null;
+            if (reason is not null) { reports.Add($"{target}: skipped: {reason}"); continue; }
+            var lines = p.Body.Split('\n');
+            var visible = Prose(p.Body);
+            var acceptance = Prose(p.Body, includeIndented: true);
+            var boxes = lines.Select((line, i) => (Match: Regex.Match(line, @"^(\s*[-*+] \[)([ xX])(\] )(.+?)\r?$"), Index: i))
+                .Where(row => row.Match.Success && acceptance[row.Index].Length > 0).ToArray();
+            var selected = new HashSet<int>();
+            foreach (var row in boxes.Where(row => row.Match.Groups[2].Value == " "))
+                if (delivered.Any(l => SameRepo(l.Repo, p.Repo) && References(visible[row.Index], l.Repo, l.Number)))
+                    selected.Add(row.Index);
+            var maps = mappings.Where(m => m.Groups[1].Value == p.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+            foreach (var map in maps)
+            {
+                var matches = boxes.Where(row => visible[row.Index].Length > 0 && row.Match.Groups[4].Value == map.Groups[2].Value).ToArray();
+                if (matches.Length != 1 || maps.Count(m => m.Groups[2].Value == map.Groups[2].Value) != 1)
+                    reports.Add($"{target}: ambiguous or missing mapping");
+                else if (matches[0].Match.Groups[2].Value == " ") selected.Add(matches[0].Index);
+            }
+            var relevant = selected.Count > 0 || maps.Length > 0 ||
+                delivered.Any(l => l.Parent is { } parent && SameRepo(parent.Repo, p.Repo) && parent.Number == p.Number) ||
+                prLines.Any(l => Regex.IsMatch(l, $@"^Part[ -]of #{p.Number}(?!\d)[.]?$", RegexOptions.IgnoreCase));
+            if (!relevant) continue;
+            foreach (var i in selected)
+            {
+                var pos = lines[i].IndexOf("[ ]", StringComparison.Ordinal);
+                lines[i] = lines[i].Remove(pos + 1, 1).Insert(pos + 1, "x");
+            }
+            if (selected.Count > 0) ops.Add(new("tick-line", p.Repo, p.Number, string.Join('\n', lines), null, p.UpdatedAt));
+            if (!p.CommentsComplete || !p.SubIssuesComplete)
+            {
+                reports.Add($"{target}: incomplete comments/sub-issues; no marker choice or closure");
+                continue;
+            }
+            var marked = p.Comments.Where(c => c.Body.Contains(Marker, StringComparison.Ordinal)).ToArray();
+            if (marked.Length > 1 || marked.Any(c => c.Author != s.BotAuthor))
+                reports.Add($"{target}: duplicate or untrusted marker");
+            else
+            {
+                var comment = marked.SingleOrDefault();
+                var evidence = $"- PR #{s.PrNumber}: merged; delivered " +
+                    string.Join(',', delivered.Select(l => $"{l.Repo}#{l.Number}").Order(StringComparer.Ordinal)) +
+                    (maps.Length == 0 ? "; evidence only (no acceptance mapping)." : "; explicit acceptance mapping.");
+                string body;
+                try { body = Progress(comment?.Body, s.PrNumber, evidence); }
+                catch (FormatException) { reports.Add($"{target}: malformed progress marker; no upsert or closure"); continue; }
+                if (body != comment?.Body) ops.Add(new("upsert-progress", p.Repo, p.Number, body, comment?.Id, p.UpdatedAt));
+            }
+            if (visible.Any(l => l.Contains(AutoClose, StringComparison.Ordinal)) &&
+                p.SubIssues.All(Completed) && boxes.All(row => row.Match.Groups[2].Value != " " || selected.Contains(row.Index)) &&
+                (p.SubIssues.Length > 0 || boxes.Length > 0))
+                ops.Add(new("close-parent", p.Repo, p.Number, null, null, p.UpdatedAt));
+        }
+        foreach (var op in ops.Skip(25)) reports.Add($"{op.Repo}#{op.Number}: cap deferred {op.Kind}");
+        return new(ops.Take(25).ToArray(), reports.ToArray());
+    }
+
+    static bool Completed(Leaf leaf) => leaf.State == "CLOSED" && leaf.StateReason == "COMPLETED";
+    static bool SameRepo(string a, string b) => a.Equals(b, StringComparison.OrdinalIgnoreCase);
+    static bool References(string line, string repo, int number) => Regex.IsMatch(
+        Regex.Replace(line, @"\[[^\]]*\]\((https://github\.com/[^)]+)\)", "$1"),
+        $@"(?<![\w/#])#{number}(?!\d)|https://github\.com/{Regex.Escape(repo)}/issues/{number}(?![\w/])");
+
+    static string[] Prose(string body, bool includeIndented = false)
+    {
+        var lines = body.Split('\n');
+        char fence = '\0'; int width = 0, inline = 0;
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i].TrimEnd('\r');
+            var edge = Regex.Match(line, @"^ {0,3}(`{3,}|~{3,})(.*)$");
+            if (edge.Success && inline == 0 && (fence == '\0' ||
+                (edge.Groups[1].Value[0] == fence && edge.Groups[1].Length >= width && edge.Groups[2].Value.Trim().Length == 0)))
+            {
+                if (fence == '\0') { fence = edge.Groups[1].Value[0]; width = edge.Groups[1].Length; }
+                else fence = '\0';
+                lines[i] = ""; continue;
+            }
+            if (fence != '\0' || (!includeIndented && (line.StartsWith("    ", StringComparison.Ordinal) || line.StartsWith('\t'))))
+            { lines[i] = ""; continue; }
+            var chars = line.ToCharArray();
+            for (var j = 0; j < chars.Length;)
+            {
+                if (chars[j] != '`') { if (inline > 0) chars[j] = ' '; j++; continue; }
+                var end = j; while (end < chars.Length && chars[end] == '`') end++;
+                var run = end - j;
+                inline = inline == 0 ? run : inline == run ? 0 : inline;
+                Array.Fill(chars, ' ', j, run); j = end;
+            }
+            lines[i] = new string(chars);
+        }
+        return lines;
+    }
+
+    static string Progress(string? old, int pr, string evidence)
+    {
+        var entries = new SortedDictionary<int, string>();
+        var count = 0; var through = 0;
+        if (old is not null)
+        {
+            var lines = old.Split('\n');
+            if (lines.Length < 2 || lines[0] != Marker) throw new FormatException("Malformed progress marker.");
+            var watermark = Regex.Match(lines[1], @"^<!-- dropped:(\d+) through:(\d+) -->$");
+            if (!watermark.Success || !int.TryParse(watermark.Groups[1].Value, out count) ||
+                !int.TryParse(watermark.Groups[2].Value, out through))
+                throw new FormatException("Malformed progress watermark.");
+            foreach (var line in lines.Skip(2))
+            {
+                var key = Regex.Match(line, @"^- PR #([1-9]\d*): ");
+                if (!key.Success || !int.TryParse(key.Groups[1].Value, out var n) || n <= through || !entries.TryAdd(n, line))
+                    throw new FormatException("Malformed or duplicate progress entry.");
+            }
+        }
+        if (pr > through) entries[pr] = evidence;
+        string Render() => Marker + $"\n<!-- dropped:{count} through:{through} -->" +
+            string.Concat(entries.Values.Select(line => "\n" + line));
+        while (entries.Count > 100 || Render().Length > 60000)
+        {
+            through = entries.First().Key;
+            entries.Remove(through);
+            if (count < int.MaxValue) count++;
+        }
+        return Render();
+    }
+}
