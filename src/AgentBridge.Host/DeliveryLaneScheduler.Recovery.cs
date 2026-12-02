@@ -25,7 +25,8 @@ internal sealed partial class DeliveryLaneScheduler
                 fences[(saved.Target, header.Id)] = (saved.Sender, fence.Current, () => revoked |= fence.Revoked());
                 if (!sessions.TryGetValue(saved.Target, out var lanes)) { sessions[saved.Target] = lanes = new(); }
                 var sender = saved.Sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent;
-                (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender));
+                (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender,
+                    Preview: AgentBridge.Protocol.Limits.KeepStart(saved.Body, 160)!));
                 recoverable.Add(id);
             }
         }

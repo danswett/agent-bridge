@@ -355,26 +355,45 @@ Request `data`: `{ "id": "<session id>" }`. Result: the full `Session`, or
 `{ "missing": true }` once the session has ended and been dropped.
 
 With `"include": "queue"`, a person's read also returns `queue` on the `Session`.
-It describes only the host's current in-memory pending lane, not the agent terminal's
-own queue. Agent callers on the local pipe are refused this content-bearing read.
+It describes the host lane's authenticated pending journal records with loaded payloads,
+not the agent terminal's own queue. Agent callers on the local pipe are refused this content-bearing read.
 With trusted-peer enforcement enabled, only a relay peer pinned as `person` may
 request it; `service` (including the HA connector) and `host` roles are refused.
 With enforcement off (legacy mode), every relay peer can request it.
 Without this opt-in, lists, subscriptions and ordinary gets are unchanged.
-`queue` has `available`, `durable: false`, `count`, `messages` and `truncated`.
+`queue` has `available`, `durable`, `count`, `messages`, `truncated` and optional `next`.
+`durable: true` means every pending entry has protected recoverable payload evidence
+and the journal is certain. Memory-only offers or pending journal records without
+loaded authenticated payloads make it false; those unavailable payloads are excluded
+from `count` and `messages`. Normal lane startup
+recovers eligible never-handed-off entries after a host restart; reads do not initiate recovery.
 Unavailable means the lane is disabled or not yet built; its zero count is not
 proof that no messages exist elsewhere. Reading never opens a journal or enables a lane.
 Messages carry `request`, `sender` (the envelope's display provenance, not verified
 identity), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
 `sizeBytes` (the normalized delivery body's UTF-8 bytes), and `preview` (normalized
 first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
-at 192 UTF-8 bytes. Urgent entries use delivery precedence, then queueable FIFO.
+at 192 UTF-8 bytes. After restart, original line boundaries are unavailable:
+recovered previews use the first 160 UTF-8 bytes of the saved normalized body.
+Urgent entries use delivery precedence, then queueable FIFO.
 At most 20 messages and 8 KiB of queue JSON are returned; `count` is the complete
-pending count, and `truncated` says entries were omitted. The host reserves space
+pending count. Send optional `queueCursor` from `next` to continue; `truncated`
+means more entries follow. Cursors are opaque and bound to the session and pending
+order/priority snapshot. Invalid or stale cursors fail the request; restart without
+a cursor when the queue changes. There is no retained paging snapshot. The host reserves space
 for this snapshot before fitting the other session fields to 40 KiB. A handoff
 removes the entry before typing; it is no longer pending, not proof of delivery.
-No full text, actions, push updates or restart survival are offered in this slice.
+For one pending message only, send `queueRequest: "<request UUID>"` together with
+`include: "queue"` and without `queueCursor`. The result has one message with `text`
+(the complete normalized delivery body), no `next`, and `truncated: false`; `count`
+still describes the complete pending list. Missing/nonpending UUIDs and full text
+whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
+`queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
+Text is never included in queue pages, lists, subscriptions or ordinary gets.
+No actions or push updates are offered.
 An older host ignores `include`; absent `queue` means unsupported, not empty.
+Hosts predating paging/full-text ignore those options: clients must not infer completeness
+without `next`/`truncated`, or treat a preview without `text` as the full message.
 The `agent` sub-agent read takes precedence and does not include `queue`.
 
 With `"agent": "<sub-agent id>"` as well, the result is that one entry of the session's
