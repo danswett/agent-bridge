@@ -52,6 +52,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     readonly Task _dispatch;
     Task? _loop;
     long _revision;
+    long _stopSafetyGeneration;
+    bool _stopSafetyReady;
     volatile bool _discoverRequested;
     // Monotonic discovery and activity timestamps, under _gate.
     long? _lastDiscovery;
@@ -109,6 +111,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // What the transcript says, before the ending override; what SetEndingAsync shows
         // again when a stop fails.
         public Session Full = null!;
+        public bool TranscriptRead;
         // When the ending override last changed, which a client sees, so UpdatedAt never
         // goes back behind it.
         public DateTimeOffset? Touched;
@@ -206,6 +209,22 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     public Session? GetForStop(string id)
     {
         lock (_gate) { return _entries.TryGetValue(id, out var e) ? e.Full : null; }
+    }
+
+    public long? StopSafetyGeneration
+    {
+        get { lock (_gate) { return _stopSafetyReady && _stopSafetyGeneration % 2 == 0 ? _stopSafetyGeneration : null; } }
+    }
+
+    public SessionStopSafetySnapshot? CaptureStopSafety()
+    {
+        lock (_gate)
+        {
+            if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0) { return null; }
+            return new(_stopSafetyGeneration, _held, [.. Sorted().Select(e =>
+                new SessionStopSafety(e.Full, e.Tracker.Discovered is { ProcessId: { } pid } d
+                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead))]);
+        }
     }
 
     public void AnswerAttemptsChanged() => Wake(activity: true);
@@ -436,6 +455,19 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
     void Pass(bool discover)
     {
+        // Tracker.Update mutates discovery before it commits the session, outside _gate.
+        // Fence the entire pass, including changes to rows already acquired by a reader.
+        lock (_gate) { _stopSafetyGeneration++; _stopSafetyReady = false; }
+        try
+        {
+            PassCore(discover);
+            lock (_gate) { _stopSafetyReady = true; }
+        }
+        finally { lock (_gate) { _stopSafetyGeneration++; } }
+    }
+
+    void PassCore(bool discover)
+    {
         List<DiscoveredSession> found;
         var release = false;
         DiscoveryHeld? held = null;
@@ -521,6 +553,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             Entry? entry;
             lock (_gate) { entry = replaced.Contains(discovered.Id) ? null : _entries.GetValueOrDefault(discovered.Id); }
             var tracker = entry?.Tracker ?? NewTracker(discovered);
+            if (entry is not null) { entry.TranscriptRead = false; }
             // A restored session's boundary, before the transcript is read: what the interrupted run
             // left asking is set aside before the status and its times are worked out (#780).
             lock (_gate)
@@ -543,7 +576,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             {
                 if (_restoreMarks.TryGetValue(discovered.Id, out var read) && tracker.QuestionsFrom == read.Given.At) { read.Interrupted = tracker.InterruptedQuestions; }
             }
-            Commit(entry ?? new Entry(tracker), full);
+            entry ??= new Entry(tracker);
+            entry.TranscriptRead = tracker.TranscriptRead;
+            Commit(entry, full);
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
         if (release) { SetHeld(held); }

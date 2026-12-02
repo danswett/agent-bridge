@@ -113,9 +113,13 @@ entry of `protectedIds` or of the stop intents is not a whole session id, or whe
 Missing tool, custody, completion or PR evidence means KEEP, not a safe default.
 The dry-run adapter reads the host's untrimmed stop-safety session form for
 questions, errors, current tools and background work, including unaged shells.
-Missing process bindings leave tool/question evidence unknown. Held discovery,
-changed revisions, disappearing rows and process changes invalidate the read;
-its timestamp starts before refresh so a slow read cannot renew stale evidence.
+Missing process bindings or failed transcript reads leave tool/question evidence
+unknown, even when cached idle state remains. Sessions, transcript-read outcomes and
+process bindings are acquired together; a generation fences the entire discovery
+and tailing pass, including process-only changes that do not move presentation
+revisions. In-progress updates, held discovery, changed generations or revisions
+invalidate the read; its timestamp starts before refresh so a slow read cannot
+renew stale evidence.
 These observations grant no stop authority. Roles, custody, completion, git/PR
 state, verdicts and durable stop intents remain unproved; every native session is kept.
 Builders require clean, unstashed, non-operation git state and HEAD contained in

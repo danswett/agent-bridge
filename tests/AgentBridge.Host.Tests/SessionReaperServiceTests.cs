@@ -46,6 +46,8 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
             UpdatedAt = DateTimeOffset.UtcNow, Activity = new(),
         };
         public IReadOnlyList<Session> Snapshot() => [session];
+        public long? StopSafetyGeneration => 0;
+        public SessionStopSafetySnapshot? CaptureStopSafety() => new(0, null, [new(session, null, false)]);
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public Session? Get(string id) => Snapshot().SingleOrDefault(session => session.Id == id);
         public SessionSubscription Subscribe() => throw new NotSupportedException();

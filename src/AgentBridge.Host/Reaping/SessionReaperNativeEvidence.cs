@@ -11,18 +11,19 @@ internal static class SessionReaperNativeEvidence
         var began = clock.GetUtcNow();
         await source.RefreshAsync(ct);
         var revision = source.Revision;
+        var snapshot = source.CaptureStopSafety()
+            ?? throw new InvalidDataException("native stop-safety snapshot unavailable");
         CheckDiscovery();
         var rows = new List<ReaperSession>();
-        foreach (var listed in source.Snapshot())
+        foreach (var observed in snapshot.Sessions)
         {
             ct.ThrowIfCancellationRequested();
-            var process = source.ProcessOf(listed.Id);
-            var current = source.GetForStop(listed.Id);
-            if (current is null || current.Id != listed.Id)
-                throw new InvalidDataException("native session identity unavailable");
+            var process = observed.Process;
+            var current = observed.Session;
             var bound = process is { Id: > 0, StartedAt: { } started } && started.Offset == TimeSpan.Zero
                 && started > DateTimeOffset.MinValue && started <= began;
-            var known = bound && current.Agent is AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex;
+            var known = bound && observed.TranscriptRead
+                && current.Agent is AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex;
             rows.Add(new(current.Id, current.Title ?? "", machine)
             {
                 At = began, IdleSince = current.StatusSince, State = current.Status.ToString().ToLowerInvariant(),
@@ -31,8 +32,6 @@ internal static class SessionReaperNativeEvidence
                 AskingQuestion = !known ? null : current.Question is not null || current.WaitingOn is not null
                     || current.Status == SessionStatus.Waiting ? true : current.Attention is null ? false : null,
             });
-            if (source.ProcessOf(listed.Id) != process || source.GetForStop(listed.Id) != current)
-                throw new InvalidDataException("native session changed during evidence read");
         }
         CheckDiscovery();
         // Roles, custody, completion, git/PR, verdict and durable stop intents remain unproved.
@@ -41,7 +40,8 @@ internal static class SessionReaperNativeEvidence
         void CheckDiscovery()
         {
             ct.ThrowIfCancellationRequested();
-            if (source.Held is not null || source.Revision != revision)
+            if (snapshot.Held is not null || source.Held is not null || source.Revision != revision
+                || source.StopSafetyGeneration != snapshot.Generation)
                 throw new InvalidDataException("native discovery incomplete or changed");
         }
     }

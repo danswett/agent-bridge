@@ -138,23 +138,138 @@ public sealed class SessionReaperNativeEvidenceTests
         Assert.False(SessionReaperPolicy.Fresh(Assert.Single(result.Snapshot.Sessions).At, clock.GetUtcNow()));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_idle_session_losing_its_transcript_does_not_receive_fresh_quiescence(bool unreadable)
+    {
+        using var fixture = new Fixture();
+        var path = fixture.CopilotSession(Idle.Id, 123);
+        fixture.Processes.Run(AgentKind.Copilot, 123);
+        Fixture.Append(path, Copilot.User("done", 1), Copilot.TurnEnd(2));
+        await using var native = fixture.Source();
+        await native.RefreshAsync();
+        var source = new Source { Native = native };
+        var before = Assert.Single((await Read(source)).Snapshot.Sessions);
+        Assert.Equal(0, before.RunningTools);
+        Assert.False(before.AskingQuestion);
+
+        File.Delete(path);
+        if (unreadable) { Directory.CreateDirectory(path); }
+        await native.RefreshAsync();
+        Assert.Null(native.Held);
+        var after = Assert.Single((await Read(source)).Snapshot.Sessions);
+        Assert.Null(after.RunningTools);
+        Assert.Null(after.AskingQuestion);
+        if (unreadable) { Directory.Delete(path); }
+        Fixture.Append(path, Copilot.User("done", 1), Copilot.TurnEnd(2));
+        await native.RefreshAsync();
+        var recovered = Assert.Single((await Read(source)).Snapshot.Sessions);
+        Assert.Equal(0, recovered.RunningTools);
+        Assert.False(recovered.AskingQuestion);
+    }
+
+    [Fact]
+    public async Task An_in_progress_native_update_invalidates_the_whole_acquisition()
+    {
+        using var fixture = new Fixture();
+        var path = fixture.CopilotSession(Idle.Id, 123);
+        fixture.Processes.Run(AgentKind.Copilot, 123);
+        Fixture.Append(path, Copilot.User("done", 1), Copilot.TurnEnd(2));
+        await using var native = fixture.Source();
+        await native.RefreshAsync();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        fixture.Processes.Queried = agent =>
+        {
+            if (agent != AgentKind.Copilot) { return; }
+            entered.Set();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) { throw new TimeoutException(); }
+        };
+        var update = Task.Run(() => native.RefreshAsync());
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            await Assert.ThrowsAsync<InvalidDataException>(() => Read(new Source { Native = native }));
+        }
+        finally
+        {
+            release.Set();
+            await update.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Fact]
+    public async Task A_process_only_change_to_an_earlier_row_invalidates_the_whole_acquisition()
+    {
+        await using var source = new Source { Second = Idle with { Id = Guid.Empty.ToString() } };
+        source.OnSecondRead = () => source.Bound = Process with { StartedAt = Now.AddHours(-1) };
+        await Assert.ThrowsAsync<InvalidDataException>(() => Read(source));
+        Assert.Equal(0, source.Revision);
+    }
+
+    [Fact]
+    public async Task Native_process_only_changes_advance_safety_generation_without_a_presentation_revision()
+    {
+        using var fixture = new Fixture();
+        var path = fixture.CopilotSession(Idle.Id, 123);
+        fixture.Processes.Run(AgentKind.Copilot, 123);
+        Fixture.Append(path, Copilot.User("done", 1), Copilot.TurnEnd(2));
+        await using var native = fixture.Source();
+        await native.RefreshAsync();
+        var before = Assert.IsType<SessionStopSafetySnapshot>(native.CaptureStopSafety());
+        var revision = native.Revision;
+        fixture.Processes.Run(AgentKind.Copilot, 123, startedAt: Fixture.T0.AddMinutes(-30));
+        await native.RefreshAsync();
+        var after = Assert.IsType<SessionStopSafetySnapshot>(native.CaptureStopSafety());
+        Assert.Equal(revision, native.Revision);
+        Assert.NotEqual(before.Generation, after.Generation);
+        Assert.NotEqual(Assert.Single(before.Sessions).Process, Assert.Single(after.Sessions).Process);
+    }
+
     sealed class Source : ISessionSource
     {
+        public SessionSource? Native { get; init; }
         public long Revision { get; set; }
-        public Session? Current { get; set; } = Idle;
-        public SessionProcess? Bound { get; set; } = Process;
+        long generation;
+        Session? current = Idle;
+        SessionProcess? bound = Process;
+        public Session? Current { get => current; set { current = value; generation++; } }
+        public SessionProcess? Bound { get => bound; set { bound = value; generation++; } }
         public DiscoveryHeld? Held { get; set; }
         public Action? Refresh { get; init; }
         public Action? OnRead { get; set; }
+        public Session? Second { get; init; }
+        public Action? OnSecondRead { get; set; }
+        public long? StopSafetyGeneration => Native is not null ? Native.StopSafetyGeneration : generation;
+        public SessionStopSafetySnapshot? CaptureStopSafety()
+        {
+            if (Native is not null) { return Native.CaptureStopSafety(); }
+            var before = generation;
+            var rows = new List<SessionStopSafety>();
+            foreach (var listed in Snapshot())
+            {
+                var session = GetForStop(listed.Id);
+                if (session is null || session.Id != listed.Id) { throw new InvalidDataException(); }
+                rows.Add(new(session, ProcessOf(listed.Id), true));
+            }
+            return new(before, Held, rows);
+        }
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
-        public IReadOnlyList<Session> Snapshot() => [Idle];
+        public IReadOnlyList<Session> Snapshot() => Native?.Snapshot() ?? (Second is { } second ? [Idle, second] : [Idle]);
         public Session? GetForStop(string id)
         {
+            if (Native is not null) { return Native.GetForStop(id); }
+            if (id == Second?.Id)
+            {
+                var secondRead = OnSecondRead; OnSecondRead = null; secondRead?.Invoke();
+                return Second;
+            }
             var current = Current;
             var change = OnRead; OnRead = null; change?.Invoke();
             return current;
         }
-        public SessionProcess? ProcessOf(string id) => Bound;
+        public SessionProcess? ProcessOf(string id) => Native is not null ? Native.ProcessOf(id) : id == Second?.Id ? Process : Bound;
         public Task RefreshAsync(CancellationToken cancellationToken = default)
         { Refresh?.Invoke(); return Task.CompletedTask; }
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
