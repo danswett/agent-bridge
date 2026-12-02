@@ -336,17 +336,19 @@ public sealed class HostManager
             await turn;
             try
             {
+                var recoveryMarker = recoverUpdate ? stoppedMarker : null;
                 if (recoverUpdate && stopPossiblyAccepted && stoppingHost is { } h)
                 {
                     // A host can close its pipe before its shutdown drain ends; the normal start
                     // budget belongs to its replacement, not to that original process's departure.
                     while (processes.IsRunning(h.Pid) && (h.Started is not { } began || processes.StartedAt(h.Pid) is not { } now || now == began))
                     {
+                        if (recoveryMarker is { } marker) { CheckRecoveryStop(marker); }
                         await Task.Delay(Poll, both.Token);
                     }
                     both.Token.ThrowIfCancellationRequested();
                 }
-                await StartNowAsync(both.Token);
+                await StartNowAsync(both.Token, recoveryMarker);
                 Interlocked.Exchange(ref startFailures, 0);
             }
             catch (Exception e) when (e is TimeoutException or InvalidOperationException) { Interlocked.Increment(ref startFailures); throw; }
@@ -370,10 +372,11 @@ public sealed class HostManager
     // Cancelled by each Stop, and replaced, so Starts under way or waiting give way to it.
     CancellationTokenSource startsCancel = new();
 
-    async Task StartNowAsync(CancellationToken ct)
+    async Task StartNowAsync(CancellationToken ct, string? recoveryMarker = null)
     {
         // Whatever starts it now, a stop asked for earlier is over (#106).
-        ClearStopped();
+        if (recoveryMarker is { } marker) { CheckRecoveryStop(marker, clear: true); }
+        else { ClearStopped(); }
         if (await IsRunningAsync(ct)) { return; }
         if (!HostInstalled) { throw new InvalidOperationException($"the host is not beside the app ({layout.HostExe})"); }
         if (tasks.Exists(TaskName)) { await RunTaskAsync(ct); return; }
@@ -399,7 +402,13 @@ public sealed class HostManager
     void StartLauncher() => UnlessStopped(() => launcher = processes.Start(layout.LauncherExe, layout.ServeArguments));
 
     // The look for a marker and the start, under the marker's lock, as above.
-    void UnlessStopped(Action start)
+    void UnlessStopped(Action start) => WithStopMarkerLock(() =>
+    {
+        if (File.Exists(StopMarker)) { throw new OperationCanceledException(StoppedWhileStarting); }
+        start();
+    });
+
+    void WithStopMarkerLock(Action action)
     {
         using var held = HostLauncherContract.LockStopMarker(layout.ProfileFolder, StopMarkerLockWait);
         if (held is null)
@@ -407,9 +416,18 @@ public sealed class HostManager
             Log($"the host was not started: its stop marker's lock ({HostLauncherContract.StopMarkerLock}) was held for {StopMarkerLockWait.TotalSeconds:0} s");
             throw new InvalidOperationException($"the host was not started: {HostLauncherContract.StopMarkerLock} was held by another process for {StopMarkerLockWait.TotalSeconds:0} s; try again");
         }
-        if (File.Exists(StopMarker)) { throw new OperationCanceledException(StoppedWhileStarting); }
-        start();
+        action();
     }
+
+    // Recovery may clear only its own Stop, never a later Stop from another app or process.
+    void CheckRecoveryStop(string marker, bool clear = false) => WithStopMarkerLock(() =>
+    {
+        if (File.Exists(StopMarker) && File.ReadAllText(StopMarker) != marker)
+        {
+            throw new OperationCanceledException(StoppedWhileStarting);
+        }
+        if (clear) { File.Delete(StopMarker); }
+    });
 
     bool LauncherAlive() => CurrentLauncher() is { } pid && processes.IsRunning(pid);
 
@@ -476,17 +494,18 @@ public sealed class HostManager
     void MarkStopped()
     {
         marked = true;
+        var marker = stoppedMarker = Guid.NewGuid().ToString("N");
         try
         {
             Directory.CreateDirectory(layout.ProfileFolder);
             using var held = HostLauncherContract.LockStopMarker(layout.ProfileFolder, StopMarkerLockWait);
-            File.WriteAllText(StopMarker, "");
+            File.WriteAllText(StopMarker, marker);
             if (held is not null) { return; }
             Log($"the host's stop marker was written without its lock ({HostLauncherContract.StopMarkerLock} was held for {StopMarkerLockWait.TotalSeconds:0} s)");
             using var later = HostLauncherContract.LockStopMarker(layout.ProfileFolder, StopMarkerLockWait);
             if (later is not null && !File.Exists(StopMarker))
             {
-                File.WriteAllText(StopMarker, "");
+                File.WriteAllText(StopMarker, marker);
                 Log("the host's stop marker had gone meanwhile, and was written again under its lock");
             }
         }
@@ -694,6 +713,7 @@ public sealed class HostManager
     // The second now begins after the first, and finds the host stopped.
     // Whether the stop under way wrote the marker: only that one is its to clear.
     bool marked;
+    string? stoppedMarker;
     bool stopPossiblyAccepted;
     (int Pid, DateTimeOffset? Started)? stoppingHost;
 
@@ -732,6 +752,7 @@ public sealed class HostManager
         try
         {
             marked = false;
+            stoppedMarker = null;
             stopPossiblyAccepted = false;
             stoppingHost = null;
             // A host that answered when the update began but not now (its pipe hung, say) was never

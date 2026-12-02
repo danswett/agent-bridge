@@ -569,6 +569,24 @@ public sealed class HostManagerTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task Failed_update_recovery_leaves_an_answering_host_alone_when_it_refused_the_stop()
+    {
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException("a delivery is active"));
+        host.Start();
+
+        var error = await Assert.ThrowsAsync<HostRefusedException>(() =>
+            manager.StopAndApplyAsync(() => { }, () => Assert.Fail("a refused stop must not apply"), abandonUsageProbes: true));
+
+        Assert.Contains("a delivery is active", error.Message);
+        Assert.True(await manager.IsRunningAsync());
+        Assert.False(File.Exists(StopMarker));
+        Assert.Empty(processes.Started);
+        Assert.Empty(processes.Killed);
+        Assert.Empty(tasks.Ran);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task Update_recovery_does_not_wait_for_a_refusing_replacement_after_the_first_host_accepted_its_stop()
     {
         await using var replacement = new FakeHost();

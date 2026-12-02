@@ -1008,8 +1008,10 @@ controls consume that same contract; this extraction does not disable or remove 
     Restart to update, or a device's Install, while one installs is refused): an install that
     fails attempts to start the host again before reporting the failure. After a possibly accepted
     stop, recovery first waits for that original PID and start time to depart, even if its pipe
-    already closed or still answers; only then does the unchanged startup budget begin. A later
-    Stop cancels recovery. A genuine stop refusal leaves the answering host alone.
+    already closed or still answers; only then does the unchanged startup budget begin. This
+    departure wait has no separate bound: it ends when the old host exits or a later Stop arrives.
+    A later Stop from this app or another process cancels recovery without clearing that Stop's
+    marker. A genuine stop refusal leaves the answering host alone.
     Quitting gives up probe waits, applies nothing, and attempts recovery within 25 seconds;
     timeout or failure is logged and can leave the host down. An app killed meanwhile, or one
     that quits before recovery completes, starts the host at its next start, with the host's
@@ -1652,7 +1654,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   page's choices, every setting and the whole prompt sent, resume, Codex's first prompt,
   busy, failed and Try again, a lost response sent again with the same request, no approved folder,
   profile and context, and a launch on another machine, including one whose machine leaves or drops out; and the app reaching another
-  host through the in-process relay with the host's account), toast plans and activation handling, background updates (`AutoUpdaterTests`: a release downloaded and waiting for Restart to update, a device's Install waiting for the sessions however long that takes, a read-only host beside agent-ha-bridge updating like any other, the other profiles it never stops, failed-install recovery and its Quit bound, a lost link made again, "Needs you" past six hours, and the rate-limit hold), host lifecycle with a
+  host through the in-process relay with the host's account), toast plans and activation handling, background updates (`AutoUpdaterTests`: a release downloaded and waiting for Restart to update, a device's Install waiting for the sessions however long that takes, a read-only host beside agent-ha-bridge updating like any other, the other profiles it never stops, a lost link made again, "Needs you" past six hours, and the rate-limit hold), host lifecycle (`HostManagerTests`: failed-install recovery and its Quit bound) with a
   fake task scheduler and launcher, the Markdown model and the demo host. Platform-neutral,
   so they run on Linux too.
 * CI (`app` jobs, one for x64 on `windows-latest` and one for Arm64 on `windows-11-arm`) runs on
