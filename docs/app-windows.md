@@ -648,10 +648,6 @@ controls consume that same contract; this extraction does not disable or remove 
   without stopping the host or closing anything. Then **When an update is ready**, a two-choice
   picker kept per machine and profile (`whenUpdateReady`, unset meaning the default,
   `AppPreferences.DefaultWhenReady`), says what happens:
-  Each local Restart to update logs its request and exact refusal/code. The banner and Settings
-  keep that refusal beside the summary (#2869).
-  Local presses skip usage-probe waits, including the shutdown drain on new hosts. Ordinary
-  host Stop still waits; package identity, file-lock and host delivery refusals remain enforced.
   * **Restart to update** (*For a machine you use*), the default for a new install and any
     machine not set: it waits, for as long as it takes, for the person's Restart to update:
     **nothing installs because the host is idle, or because it has waited long enough**. Before
@@ -740,9 +736,9 @@ controls consume that same contract; this extraction does not disable or remove 
     (ui.md §9.1 A6). Errors name the next step in one sentence: "The update didn't download.
     *Product* will try again at *time*.", or "The update didn't install because bridge
     profile 'work' host (pid 4242) runs from this installation." Profile blockers name the
-    profile and PID (or explicitly say the profile is unknown); other reasons stay a kind
-    (the installer's error, a newer download, the host not answering), never a path or an error's
-    own words. A failed install is a
+    profile and PID (or explicitly say the profile is unknown); other reasons keep their summary kind.
+    `Details:` adds the exact refusal when it differs, including paths or exception text. Each local
+    Restart to update logs its request and exact refusal/code. A failed install is a
     warning bar whose button reads **Try again**; while restarting, the button shows its progress
     ring, ignores presses, keeps focus and says "Restarting…" to a screen reader, never drawn at
     rest in accent (Creative on #719, 6675195544). There is one restart with one state, whichever
