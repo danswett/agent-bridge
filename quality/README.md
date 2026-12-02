@@ -25,6 +25,8 @@ to 3. One shard prints an empty line; invalid numbers or an empty multi-shard fi
 `HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
 to the existing quality-tool product tests, without a PowerShell process or workflow change.
 
+`agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
+
 ### Offline stale-PWA alarm
 
 `agent-bridge-quality stale-pwa --config-path config.js --newest-path newest.json [--max-age-hours 24]`
