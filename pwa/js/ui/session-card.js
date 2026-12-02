@@ -37,6 +37,7 @@ import { answerability } from '../answers.js';
 import { escapedApprove } from '../escaped.js';
 import { ReplyBox } from './reply-view.js';
 import { EndSession } from './stop-view.js';
+import { SessionWindow } from './session-window.js';
 import { lastSegment, pathView, setFacts } from './meta.js';
 import { RowMenu } from './row-menu.js';
 import { DelegateDetail, DelegatesBlock, DelegateStrip } from './delegates-view.js';
@@ -483,6 +484,7 @@ export class SessionCard {
   #replyDraft = { hostId: null, text: '' };
   #stop = null;
   #stopHost = null;
+  #window = null;
   #selected = false;
   #pinned = false;
   #tab = 'conversation';
@@ -743,8 +745,13 @@ export class SessionCard {
     e.facts = h('dl', { class: 'facts' });
     // End session lives in Details (ui.md §6.2), last and furthest from Send.
     e.stop = h('div', { class: 'stop-slot' });
+    this.#window = new SessionWindow({ machineName: this.machineName, show: () => {
+      const ctx = this.answering();
+      if (!this.#s || !ctx?.capabilities?.includes('sessions.window.show')) { throw new Error('the session window is no longer available'); }
+      return ctx.showWindow(this.#s.id);
+    } });
     e.details = h('section', { class: 'details', id: this.ids.details, 'aria-labelledby': `${this.ids.details}-h` },
-      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, e.stop);
+      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, e.stop);
     e.historyBody = h('div', { class: 'history-body' });
     e.tools = h('section', { class: 'tools-panel', id: this.ids.tools, role: 'tabpanel', 'aria-labelledby': this.ids.tabT },
       h('h3', { class: 'section-head' }, 'Tools'), e.historyBody);
@@ -1534,6 +1541,7 @@ export class SessionCard {
     this.#reply?.destroy();
     this.#reply = null;
     this.#stop?.destroy();
+    this.#window?.destroy();
     this.#stop = null;
     this.#menu.close(false);
     this.#dropLeaving();
@@ -1763,6 +1771,8 @@ export class SessionCard {
   // End session, while the connected machine can end sessions.
   #renderStop(s) {
     const ctx = this.answering();
+    this.#window.update({ offered: ctx?.capabilities?.includes('sessions.window.show') && typeof ctx.showWindow === 'function',
+      held: staleNote(ctx?.stale, this.machineName, 'shown') });
     const hostId = ctx?.stops && ctx.capabilities?.includes('sessions.stop') ? ctx.hostId : null;
     if (this.#stopHost !== hostId || (hostId && !this.#stop)) {
       this.#stop?.destroy();

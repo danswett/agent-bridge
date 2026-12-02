@@ -8,6 +8,25 @@ namespace AgentBridge.Quality.Tests;
 public class PlanScriptTests
 {
     [Theory]
+    [InlineData("docs/nested/guide.md", true, false)]
+    [InlineData("docs/nested/diagram.svg", true, false)]
+    [InlineData("docs/protocol/contract.md", false, true)]
+    [InlineData("docs/protocol/vectors/demo.json", false, true)]
+    [InlineData("docs/fleet-load-limits.json", false, false)]
+    [InlineData("docs/design/session-details.json", false, false)]
+    [InlineData("pwa/README.md", true, false)]
+    [InlineData("src/AgentBridge.App/README.md", false, true)]
+    [InlineData("tests/Example.Tests/README.md", false, false)]
+    [InlineData("quality/README.md", false, false)]
+    [InlineData("docs/protocol/examples/demo.json", false, true)]
+    public Task Only_documentation_PRs_skip_product_and_packaging_not_shipped_or_selection_inputs(string path, bool docsOnly, bool packages) =>
+        CheckPlan("pull_request", path, packages, path.StartsWith("quality/", StringComparison.Ordinal), docsOnly: docsOnly);
+
+    [Fact]
+    public Task Documentation_mixed_with_product_code_keeps_the_PR_product_and_packaging_jobs() =>
+        CheckPlan("pull_request", "docs/nested/guide.md", true, false, anotherFile: "src/AgentBridge.App/View.cs");
+
+    [Theory]
     [InlineData("pull_request", ".github/workflows/merge-rule.yml", false, true)]
     [InlineData("pull_request", "quality/merge-rule.yml", false, true)]
     [InlineData("pull_request", ".github/workflows/ci.yml", true, true)]
@@ -75,7 +94,7 @@ public class PlanScriptTests
         string changed, bool runsUnreadable) => CheckPlan("push", changed, true, true, runsUnreadable);
 
     static async Task CheckPlan(
-        string eventName, string changed, bool packages, bool wholeRing, bool? runsUnreadable = null, string? anotherFile = null, bool unpaidApp = false)
+        string eventName, string changed, bool packages, bool wholeRing, bool? runsUnreadable = null, string? anotherFile = null, bool unpaidApp = false, bool docsOnly = false)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var folder = Fixture.ScratchFolder();
@@ -101,7 +120,7 @@ public class PlanScriptTests
                     kind: unit
                     ring: 1
                     select: always
-                    triggers: [docs/protocol/**]
+                    triggers: [docs/protocol/**, docs/fleet-load-limits.json, docs/design/*.json]
                     platforms: [linux-x64, win-x64, win-arm64]
                     runner: hosted
                     command: see ci.yml
@@ -200,7 +219,8 @@ public class PlanScriptTests
                              function global:gh {
                                  $global:LASTEXITCODE = if ($env:CI_PLAN_TEST_RUNS -eq 'unreadable') { 1 } else { 0 }
                                  if ($env:CI_PLAN_TEST_RUNS -eq 'release-debt') {
-                                     if ($args[1] -like '*actions/workflows/*') { "1`t$(git rev-parse HEAD^1)" }
+                                     if ($args[1] -like '*head_sha=*') { }
+                                     elseif ($args[1] -like '*actions/workflows/*') { "1`t$(git rev-parse HEAD^1)`t2026-11-01T00:00:00Z" }
                                      elseif ($args[1] -like '*/jobs?*' -or $args[1] -like '*/annotations?*') { }
                                      elseif ($args[1] -like '*releases?*') { 'v0.1.1' }
                                      else { throw "Unexpected offline gh call: $($args -join ' ')" }
@@ -232,7 +252,8 @@ public class PlanScriptTests
             Assert.Equal($"app={expected}\napp-installer={expected}",
                 $"app={outputs["app"]}\napp-installer={outputs["app-installer"]}");
             foreach (var job in new[] { "product", "ha-integration" })
-                Assert.Equal(job == "product" && eventName == "push" && changed.StartsWith("tests/", StringComparison.Ordinal)
+                Assert.Equal(job == "product" && docsOnly ? "false"
+                    : job == "product" && eventName == "push" && changed.StartsWith("tests/", StringComparison.Ordinal)
                     && !wholeRing && anotherFile is null && !unpaidApp && changed != "tests/Example.Tests/Shared.cs" ? "false"
                     : wholeRing || unpaidApp || changed != "docs/guide.md" ? "true" : "false", outputs[job]);
             Assert.Equal("true", outputs["light"]);

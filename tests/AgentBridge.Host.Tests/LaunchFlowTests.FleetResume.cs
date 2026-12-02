@@ -12,8 +12,8 @@ public sealed partial class LaunchFlowTests
     const string Coordinator = "agent:machine/99999999-9999-4999-8999-999999999999";
 
     // The launch record of the session's first run: its process has since ended.
-    void Earlier(string? grant, string? role = null) => File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(f.Root, "profile")).FullName, "launch-provenance.json"), System.Text.Json.JsonSerializer.Serialize(
-        new Dictionary<Guid, object> { [Guid.NewGuid()] = new { session = FleetId, process = new { id = 4242, startedAt = DateTimeOffset.Parse("2026-11-23T00:00:00Z") }, grant, role } },
+    void Earlier(string? grant, string? role = null, string? sessionRole = null) => File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(f.Root, "profile")).FullName, "launch-provenance.json"), System.Text.Json.JsonSerializer.Serialize(
+        new Dictionary<Guid, object> { [Guid.NewGuid()] = new { session = FleetId, process = new { id = 4242, startedAt = DateTimeOffset.Parse("2026-11-23T00:00:00Z") }, grant, role, sessionRole } },
         new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)));
 
     [Fact]

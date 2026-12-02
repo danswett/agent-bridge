@@ -13,13 +13,37 @@ public static class GrantCommands
 {
     public const string Usage = "grants issue <document.json> | grants revoke <id> <generation> | grants list [--profile <name>]";
 
-    public static async Task<int> RunAsync(string[] args, string root, TextWriter output, TextWriter error)
+    internal static async Task<int> WithConsoleAsync(Func<Task<int>> run, Func<bool> keepOpen, TextReader input, TextWriter error)
+    {
+        try { return await run(); }
+        finally
+        {
+            if (keepOpen())
+            {
+                error.WriteLine("Press Enter to close.");
+                error.Flush();
+                input.ReadLine();
+            }
+        }
+    }
+
+    public static Task<int> RunAsync(string[] args, string root, TextWriter output, TextWriter error) =>
+        WithConsoleAsync(() => RunCoreAsync(args, root, output, error),
+            () => DesktopIssue(args, Console.IsInputRedirected || Console.IsOutputRedirected,
+                ProcessChain.Read(Environment.ProcessId), Environment.ProcessPath, CallerGuard.DesktopShell()),
+            Console.In, error);
+
+    internal static bool DesktopIssue(string[] args, bool redirected, ProcessAncestry ancestry, string? image, PeerProcess? shell) =>
+        args is ["grants", "issue", ..] && !redirected
+            && new CallerGuard(() => [], null, hostImage: image, desktopShell: () => shell).Classify(ancestry).Kind == CallerKind.HostCli;
+
+    static async Task<int> RunCoreAsync(string[] args, string root, TextWriter output, TextWriter error)
     {
         var profile = "default";
         if (args is [.. var command, "--profile", var selected]) { args = command; profile = selected; }
         if (!Identity.IsValidProfile(profile)) { error.WriteLine("invalid profile"); return 2; }
         var folder = Path.Combine(root, profile);
-        var audit = new AgentAuditLog(folder);
+        var audit = new AgentAuditLog(folder, log: error.WriteLine);
         bool Refused()
         {
             var ancestry = ProcessChain.Read(Environment.ProcessId);
@@ -29,6 +53,7 @@ public static class GrantCommands
                 || new CallerGuard(known, null, hostImage: Environment.ProcessPath, desktopShell: CallerGuard.DesktopShell).Classify(ancestry).Kind != CallerKind.HostCli;
         }
         if (args is not ["grants", "list"] && Refused()) { return Deny(args, audit, error); }
+        var step = "host-identity";
         try
         {
             // Never provision a device key just to inspect or issue a grant.
@@ -41,17 +66,20 @@ public static class GrantCommands
             string? document = null;
             if (args is ["grants", "issue", _])
             {
+                step = "grant-document";
                 document = ReadDocument(args[2]);
                 var candidate = JsonSerializer.Deserialize<GrantDocument>(document, ProtocolJson.Options)
                     ?? throw new JsonException("grant document required");
                 var shape = GrantValidator.Parse(document, candidate.Scope);
                 if (!shape.Valid) { error.WriteLine($"refused: invalid grant ({shape.Reason})"); return 2; }
+                step = "host-policy";
                 var (settings, problem) = HostSettings.Load(folder);
                 acceptedSettings = settings;
                 if (problem is not null || settings.SectionProblems.Any() || settings.ReadOnly
                     || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled
                     || settings.Agents.InboundLocal.Launch is not { } inbound || identity.Account is null)
                 { error.WriteLine("refused: receiving host launch policy is unavailable or off"); return 4; }
+                step = "launch-options";
                 await using var local = await LocalClient.ConnectAsync(LocalEndpoint.For(folder));
                 await local.HelloAsync();
                 var offered = await local.ReadAsync<LaunchOptions>(LaunchProtocol.Options, new { });
@@ -71,6 +99,7 @@ public static class GrantCommands
                     new(Math.Min(limits.LaunchesPerOriginPerHour, limits.LaunchesPerMachinePerHour), 5000, limits.LiveAgentLaunched),
                     true, true, inbound.AllowAllLaunch);
             }
+            step = "grant-operation";
             return Run(args, Refused, audit, () => new(folder, key, audit, policy?.Scope!),
                 () => RecheckPolicy(folder, acceptedSettings, policy ?? throw new InvalidOperationException("policy unavailable")),
                 _ => document ?? throw new JsonException("document unavailable"),
@@ -82,8 +111,8 @@ public static class GrantCommands
                 }, key, output, error, disk: new ProfileDisk(folder, log: error.WriteLine));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or CryptographicException
-            or HostErrorException or TimeoutException or InvalidOperationException)
-        { error.WriteLine($"refused: grant operation unavailable ({e.GetType().Name})"); return 4; }
+            or HostErrorException or TimeoutException or InvalidOperationException or System.Security.SecurityException)
+        { error.WriteLine($"refused: grant operation unavailable ({step}: {e.GetType().Name})"); return 4; }
     }
 
     internal static ImmutableArray<string> ApprovedWorkspaces(HostSettings settings, IReadOnlyList<LaunchWorkspace> offered) =>
@@ -123,15 +152,17 @@ public static class GrantCommands
         P256KeyPair key, TextWriter output, TextWriter error, TimeProvider? time = null, ProfileDisk? disk = null)
     {
         int Fail(string message, int code = 4) { error.WriteLine($"refused: {message}"); return code; }
+        int StoreFailure(GrantStoreProblem problem, string? diagnostic) =>
+            Fail(diagnostic is null ? problem.ToString() : $"{problem} ({diagnostic})");
         if (args is not ["grants", "list"] && refused()) { return Deny(args, audit, error); }
         if (args is ["grants", "list"])
         {
             var listed = open().List();
-            if (listed.Problem != GrantStoreProblem.None) { return Fail(listed.Problem.ToString()); }
+            if (listed.Problem != GrantStoreProblem.None) { return StoreFailure(listed.Problem, listed.Diagnostic); }
             output.WriteLine(JsonSerializer.Serialize(listed.Grants.Select(g => new
             {
                 g.Id, g.Generation, g.Issuer.Account, g.Issuer.Device, g.Issuer.Digest, g.Subjects, g.Actions,
-                g.Scope, g.Caps, g.ExpiresAt, g.AllowAllLaunch
+                g.Scope, g.Caps, g.ExpiresAt, g.UntilRevoked, g.AllowAllLaunch
             }), ProtocolJson.Options));
             return 0;
         }
@@ -140,7 +171,7 @@ public static class GrantCommands
         {
             if (refused()) { return Deny(args, audit, error); }
             var revoked = open().Revoke(uuid, generation);
-            if (!revoked.Usable) { return Fail(revoked.Problem.ToString()); }
+            if (!revoked.Usable) { return StoreFailure(revoked.Problem, revoked.Diagnostic); }
             output.WriteLine(JsonSerializer.Serialize(new { id = uuid, generation, tombstone = true }, ProtocolJson.Options));
             return 0;
         }
@@ -149,15 +180,15 @@ public static class GrantCommands
         if (disk?.Refusal() is { } low) { return Fail(low); }
         var current = policy();
         var parsed = GrantValidator.Parse(read(file), current.Scope);
-        if (!parsed.Valid || parsed.Grant is not { ExpiresAt: not null } grant)
-        { return Fail($"explicit valid subjects, scope, caps and expiry required ({parsed.Reason})", 2); }
+        if (!parsed.Valid || parsed.Grant is not { } grant)
+        { return Fail($"explicit valid subjects, scope, caps and lifetime required ({parsed.Reason})", 2); }
         var now = (time ?? TimeProvider.System).GetUtcNow();
         grant = grant with { Issuer = new(current.Account, current.Audience.Device, "AQ", grant.Issuer.IssuedAt, new('0', 64)) };
         var valid = GrantValidator.Validate(grant, current.Scope);
         if (!valid.Valid || !Within(grant, current, now) || grant.Scope.Machines.Length != 1
             || grant.StopTargets is { IsDefault: false, Length: > 0 })
         { return Fail("grant exceeds receiving host policy"); }
-        grant = valid.Grant! with { Roles = grant.Roles.IsDefault ? [] : grant.Roles,
+        grant = valid.Grant! with { ExpiresAt = GrantValidator.Expiry(valid.Grant!), Roles = grant.Roles.IsDefault ? [] : grant.Roles,
             StopTargets = grant.StopTargets.IsDefault ? [] : grant.StopTargets };
         // Digest covers the complete normalized document except the proof and digest themselves.
         var body = JsonSerializer.SerializeToUtf8Bytes(grant with
@@ -172,7 +203,7 @@ public static class GrantCommands
         grant = grant with { Issuer = grant.Issuer with
         { Digest = digest, PersonProof = AgentBridge.Roster.Codec.Base64Url(CommandMac.Of(key, key.Public, body)) } };
         var issued = open().Issue(grant);
-        if (!issued.Usable) { return Fail(issued.Problem.ToString()); }
+        if (!issued.Usable) { return StoreFailure(issued.Problem, issued.Diagnostic); }
         if (issued.Rotated) { output.WriteLine($"notice: this machine's pre-grant audit log was retired and a new one started ({AgentAuditLog.FirstGrantReason})"); }
         output.WriteLine(JsonSerializer.Serialize(new
         { grant.Id, grant.Generation, digest, grant.AllowAllLaunch, state = "issued" }, ProtocolJson.Options));
@@ -181,7 +212,8 @@ public static class GrantCommands
 
     static bool Within(GrantDocument grant, HostPolicySnapshot policy, DateTimeOffset now) =>
         grant.Account == policy.Account && grant.Audience == policy.Audience && policy.LaunchAllowed
-        && (!grant.Actions.Contains("stop") || policy.StopAllowed) && grant.Issuer.IssuedAt <= now && grant.ExpiresAt > now
+        && (!grant.Actions.Contains("stop") || policy.StopAllowed) && grant.Issuer.IssuedAt <= now
+        && (GrantValidator.Expiry(grant) is not { } expiry || expiry > now)
         && (!grant.Scope.Permissions.Contains("allowAll") || grant.AllowAllLaunch && policy.AllowAll)
         && grant.Caps.Hourly <= policy.Caps.Hourly && grant.Caps.Daily <= policy.Caps.Daily && grant.Caps.Live <= policy.Caps.Live;
 

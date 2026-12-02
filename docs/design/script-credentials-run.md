@@ -34,6 +34,9 @@ also exposes the same behaviour as `agent-bridge-host scripts run`, for a person
   child executable AND the script named after `-File` (the script argument of the interpreter; **a command whose script file cannot be named, such as inline code with `-Command`, `-c` or `/c`, is refused**), plus any `--file` the person adds; the mint press lists them all
   for the person, and **the mint is refused if any of them, or any folder above them, is writable by a non-administrator.** Otherwise a user-writable, unpinned
   script would receive the token on the next run. Files the script itself goes on to run are covered only if named with `--file` (the existing rule).
+  A program run on its own must have a file name ending in `.exe` (so no trailing dot or space), without `~` (a short-name alias), and must not be a command or script
+  host such as `cmd`, `wscript` or a bare `pwsh` (#4643); the pin and the launcher apply the same rule. The launcher compares the leading pinned files (launcher,
+  program, script); the host's list may be longer by the person's `--file` entries.
 - **The environment is built, not inherited whole.** It is the environment the Scheduler gives the task, minus every `AGENT_BRIDGE_*` variable (so a
   planted variable cannot shadow the real one), plus the token. A user can still edit the user-level variables a task starts with; the pin cannot cover that, and
   the absolute-path rule is what stops a redirected PATH from choosing the program.

@@ -232,11 +232,13 @@ public sealed class FleetLaunchDispatchTests : LaunchFlowFixture
         var launcher = Launcher(Config(c => c with { Workspaces = [new("App", app, true)] }), credentials: new AgentCredentials(profile, "machine"),
             agentWorktreeCheck: (workspace, made, _) => AgentLaunchWorktreeCheck.Check(workspace, made, "claude"));
         var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Workspace = "App",
-            Permissions = LaunchProtocol.AllowAll, Prompt = "fixture", Role = "quality-lead" };
+            Permissions = LaunchProtocol.AllowAll, Prompt = "fixture", Role = "quality-lead", SessionRole = "one-shot" };
         var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, new AgentAuditLog(profile),
             new("local", "agent", principal, null), fleet: true, refusal: () => null);
 
         Assert.True(result.Outcome == LaunchOutcome.Started, result.Reason);
         Assert.Null(launcher.LaunchRole(result.Session!));
+        // #4745: an agent or script may say its new worker is one-shot.
+        Assert.Equal("one-shot", launcher.SessionRoleOf(result.Session!, source.ProcessOf(result.Session!)));
     }
 }

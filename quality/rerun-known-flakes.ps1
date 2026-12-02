@@ -27,10 +27,6 @@ Set-StrictMode -Version Latest
 # owner and the hunt's own bot. The `flaky` label alone is not enough.
 $script:TrustedAuthors = @('danswett', 'app/github-actions', 'github-actions', 'github-actions[bot]')
 $script:GhCommand = 'gh'
-# ci.yml's aggregate job runs `if: always()` and fails whenever any other job did, with no test in
-# its log of its own; the jobs it summarises are the ones read.
-$script:GateJob = 'quality-gate'
-
 function Invoke-Gh {
     $global:LASTEXITCODE = 0
     $out = & $script:GhCommand @args
@@ -108,8 +104,13 @@ function Invoke-RerunKnownFlakes([long]$RunId, [string]$Repository, [switch]$Dry
     if (@($timeouts | Where-Object { 'windows-latest' -notin $_.labels -and 'windows-11-arm' -notin $_.labels }).Count -gt 0) {
         return [pscustomobject]@{ Rerun = $false; Reason = 'a non-Windows job timed out'; Matched = @() }
     }
+    $gateJobs = @('quality-gate')
+    # Completeness can fail independently: ignore it only beside a red product leg, still checked below.
+    if (@($jobs | Where-Object { $_.name -match '^product(?: \(|$)' -and $_.conclusion -in @('failure', 'timed_out') }).Count) {
+        $gateJobs += 'product-complete'
+    }
     $failedByJob = [ordered]@{}
-    foreach ($job in @($jobs | Where-Object { $_.conclusion -eq 'failure' -and $_.name -ne $script:GateJob })) {
+    foreach ($job in @($jobs | Where-Object { $_.conclusion -eq 'failure' -and $_.name -notin $gateJobs })) {
         $log = (Invoke-Gh api "repos/$Repository/actions/jobs/$($job.id)/logs" --allow-escape-sequences) -join "`n"
         $failedByJob[$job.name] = Get-FailedTests $log
     }
@@ -121,7 +122,7 @@ function Invoke-RerunKnownFlakes([long]$RunId, [string]$Repository, [switch]$Dry
 
     Invoke-Gh run rerun $RunId --repo $Repository --failed | Out-Null
     $evidence = @("Re-ran failed jobs of run $RunId once from attempt=1; GitHub records the next attempt. A repeated failure stays red.")
-    foreach ($job in @($jobs | Where-Object { $_.conclusion -in @('failure', 'timed_out') -and $_.name -ne $script:GateJob })) {
+    foreach ($job in @($jobs | Where-Object { $_.conclusion -in @('failure', 'timed_out') -and $_.name -notin $gateJobs })) {
         $reason = if ($job.conclusion -eq 'timed_out') { 'Windows timeout' }
             else { 'known flake: ' + (($decision.Matched | Where-Object Job -eq $job.name | ForEach-Object { "$($_.Test) (issue #$($_.Issue))" }) -join '; ') }
         $evidence += "job=$($job.id) name=$($job.name) attempt=1 reason=$reason"

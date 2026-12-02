@@ -74,6 +74,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // The Codex launches this host is still following, which a Codex registration that names no
     // process may be the session of (#3644). Null where nothing launches (a read-only command).
     public Func<IReadOnlyList<PendingCodexLaunch>>? PendingCodexLaunches { get; set; }
+    public Func<IReadOnlyList<PendingCopilotLaunch>>? PendingCopilotLaunches { get; set; }
     // The most a Codex nothing accounts for keeps a registration naming no process held, from when
     // it was written: a backstop where what launched what cannot be read (macOS), so nothing
     // that only looks like a session holds discovery for good.
@@ -627,6 +628,15 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsEmbedded(p.CommandLine)).Select(p => p.Id));
             // Nor is one that only prints information or runs a management command (#3933 option c).
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsNonSessionInvocation(AgentKind.Copilot, p.CommandLine)).Select(p => p.Id));
+            // Read AFTER observing processes: creation and publication share the launcher's snapshot lock.
+            var starting = PendingCopilotLaunches?.Invoke() ?? [];
+            foreach (var process in observed.Processes)
+            {
+                var root = observed.CopilotLauncherOf.GetValueOrDefault(process.Id) ?? process;
+                if (root.StartedAt is { } born && starting.Any(l => l.ProcessId == root.Id && l.StartedAt == born
+                    && _time.GetUtcNow() < l.Until && !sessions.Any(s => s.Id == l.SessionId)))
+                { accounted.Add(process.Id); }
+            }
             Account(AgentKind.Copilot, observed, accounted, previous, holds);
             result.Add(new(AgentKind.Copilot, sessions, holds, observed));
         }
