@@ -187,7 +187,8 @@ public sealed class UnpushedWorkTests : IDisposable
         try
         {
             var error = child.StandardError.ReadToEndAsync();
-            await child.WaitForExitAsync();
+            // A parent watchdog bounds regressions that deadlock the child; it is not a git deadline assertion.
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
             Assert.True(child.ExitCode == 0, await error);
         }
         finally
