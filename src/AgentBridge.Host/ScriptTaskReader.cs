@@ -58,8 +58,9 @@ internal static class ScriptTaskXml
         if (program is null || !Pinnable(program)) { return null; }
         if (Launcher.Equals(program[(program.LastIndexOfAny(['\\', '/']) + 1)..], StringComparison.OrdinalIgnoreCase)) { return LauncherFiles(task, exec, program); }
         if (Tokens(exec.Elements().FirstOrDefault(e => e.Name.LocalName == "Arguments")?.Value ?? "") is not { } args) { return null; }
-        if (args.Count == 0) { return [program]; }
-        if (!Interpreters.Contains(program[(program.LastIndexOfAny(['\\', '/']) + 1)..])) { return null; }
+        var file = program[(program.LastIndexOfAny(['\\', '/']) + 1)..];
+        if (args.Count == 0) { return Standalone(file) ? [program] : null; }
+        if (!Interpreters.Contains(file)) { return null; }
         for (var i = 0; i < args.Count; i++)
         {
             if (args[i].Length < 2 || args[i][0] is not ('-' or '/')) { return null; }
@@ -86,7 +87,8 @@ internal static class ScriptTaskXml
         if (Tokens(exec.Elements().FirstOrDefault(e => e.Name.LocalName == "Arguments")?.Value ?? "") is not { } args) { return null; }
         if (args.Count < 3 || args[1] != "--" || !ScriptName.IsMatch(args[0]) || args[0] is "." or ".." || !Pinnable(args[2])) { return null; }
         var child = args[2];
-        if (!Interpreters.Contains(child[(child.LastIndexOfAny(['\\', '/']) + 1)..])) { return args.Count == 3 ? [launcher, child] : null; }
+        var file = child[(child.LastIndexOfAny(['\\', '/']) + 1)..];
+        if (!Interpreters.Contains(file)) { return args.Count == 3 && Standalone(file) ? [launcher, child] : null; }
         bool noProfile = false, nonInteractive = false;
         for (var i = 3; i < args.Count; i++)
         {
@@ -109,6 +111,14 @@ internal static class ScriptTaskXml
     static readonly HashSet<string> Interpreters = new(["pwsh.exe", "powershell.exe"], StringComparer.OrdinalIgnoreCase);
     static readonly HashSet<string> PlainSwitches = ["noprofile", "nologo", "noninteractive", "mta", "sta"];
     static readonly HashSet<string> ValuedSwitches = ["executionpolicy", "windowstyle"];
+
+    // Programs that run a script or another program from their surroundings (a profile, cmd's AutoRun), so never a program on their own. The launcher has the same list.
+    static readonly HashSet<string> ScriptHosts = new(["cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe", "pwsh.exe", "powershell.exe", "powershell_ise.exe", "rundll32.exe",
+        "regsvr32.exe", "msiexec.exe", "conhost.exe", "wsl.exe", "bash.exe", "sh.exe", "python.exe", "pythonw.exe", "py.exe", "node.exe", "perl.exe", "ruby.exe", "java.exe",
+        "javaw.exe", "dotnet.exe"], StringComparer.OrdinalIgnoreCase);
+
+    // A program run on its own (#4643): a real .exe name, so Windows adds no extension and drops no trailing dot or space, with no ~ short-name alias, and no script host.
+    static bool Standalone(string file) => file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && !file.Contains('~') && !ScriptHosts.Contains(file);
 
     // A Windows drive path with no environment variable, wildcard, stream, control character or relative segment. Written here, not
     // Path.IsPathFullyQualified, so it decides the same on every platform.
