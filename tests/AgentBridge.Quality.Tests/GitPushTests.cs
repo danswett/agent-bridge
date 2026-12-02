@@ -30,7 +30,7 @@ public sealed class GitPushTests
         return start;
     }
 
-    [Theory]
+    [Theory, Trait("Category", "Process")]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
@@ -85,13 +85,67 @@ public sealed class GitPushTests
         Assert.Contains("Invalid inherited GIT_CONFIG_COUNT", error.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Process")]
     public void Empty_inherited_count_and_parameters_are_treated_as_unset()
     {
         var start = StandIn();
         start.Environment["GIT_CONFIG_COUNT"] = "";
         start.Environment["GIT_CONFIG_PARAMETERS"] = "";
         GitPush.Push(AppContext.BaseDirectory, "revert-culprit/offline", Fake.Token, () => start);
+    }
+
+    [Theory, Trait("Category", "Process")]
+    [InlineData("https://github.com/offline/")]
+    [InlineData("https://github.com/offline/repository.git")]
+    public async Task More_specific_inherited_headers_cannot_override_the_supplied_credential(string scope)
+    {
+        var directory = Directory.CreateTempSubdirectory("git-push-config-").FullName;
+        try
+        {
+            var config = Path.Combine(directory, "global.config");
+            File.WriteAllText(config, $"[http \"{scope}\"]\n\textraheader = AUTHORIZATION: inherited\n");
+            var start = StandIn();
+            start.Environment["GIT_CONFIG_GLOBAL"] = config;
+            start.Environment["GIT_CONFIG_NOSYSTEM"] = "1";
+            GitPush.Push(directory, "revert-culprit/offline", Fake.Token, () => start);
+            // Ask real git to select the effective header, without a network request.
+            start.FileName = "git";
+            start.ArgumentList.Clear();
+            foreach (var arg in new[] { "config", "--get-urlmatch", "http.extraheader", Fake.PushUrl })
+                start.ArgumentList.Add(arg);
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("git did not start.");
+            process.StandardInput.Close();
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            try { await process.WaitForExitAsync(timeout.Token); }
+            catch (OperationCanceledException)
+            {
+                process.Kill(entireProcessTree: true);
+                throw;
+            }
+            Assert.Equal(0, process.ExitCode);
+            Assert.Equal("", await error);
+            var basic = Convert.ToBase64String(Encoding.ASCII.GetBytes($"x-access-token:{Fake.Token}"));
+            Assert.Equal($"AUTHORIZATION: basic {basic}", (await output).Trim());
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Theory, Trait("Category", "Process")]
+    [InlineData("")]
+    [InlineData("https://github.com/offline/one.git\nhttps://github.com/offline/two.git")]
+    [InlineData("http://github.com/offline/repository.git")]
+    [InlineData("https://example.invalid/offline/repository.git")]
+    [InlineData("https://user@github.com/offline/repository.git")]
+    public void Ambiguous_or_unsupported_push_urls_refuse_before_supplying_auth(string urls)
+    {
+        var start = StandIn();
+        start.Environment["FAKE_GIT_PUSH_URL"] = urls;
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            GitPush.Push(AppContext.BaseDirectory, "revert-culprit/offline", Fake.Token, () => start));
+        Assert.StartsWith("Authenticated pushes require exactly one HTTPS GitHub push URL", error.Message, StringComparison.Ordinal);
+        Assert.False(start.Environment.ContainsKey("GIT_CONFIG_VALUE_0"));
     }
 
     [Theory]
