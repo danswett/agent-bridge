@@ -17,8 +17,8 @@ namespace AgentBridge.App.Core;
 //   goes quiet installs anyway after WaitAtMost (and ReturnGrace after the machine last stopped
 //   refusing), over a turn running, but never while a question waits or whether one does cannot
 //   be told: the update stops the host, and the question must not be stranded (Product's rule).
-//   It says "Needs you" instead. All of it only inside the update window, 02:00-05:00 Pacific Time by default (#4468),
-//   as the host's heal (HealHostAsync); a person's press is never held by the window.
+//   It says "Needs you" instead. Downloaded updates do not wait for the host recovery window;
+//   the person's explicit hold still applies.
 // "Download updates automatically", on by default, per profile beside "Include pre-releases",
 // checks on start and every half hour; a release it finds is downloaded at once. A download that fails is tried again in the background, more rarely each time
 // (ObservedUpdater.HoldAfter), and never ends the app. A release that has waited longer than
@@ -434,7 +434,7 @@ public sealed class AutoUpdater
 
     string? Skipping(DateTimeOffset now) =>
         BetweenTurns && Asked(UpdateAskKind.Install) is null && Ready is not null && lastWhyNot is null && foundAt is not null
-            && now >= ForcedAt(now) && InUpdateWindow(now) && BackstopHeld() == QuestionWaits ? QuestionLine : null;
+            && now >= ForcedAt(now) && !prefs().InstallHold && BackstopHeld() == QuestionWaits ? QuestionLine : null;
 
     string Busyness()
     {
@@ -445,7 +445,7 @@ public sealed class AutoUpdater
         }
         // Install between turns: the update window, the gap settling, or the backstop's time.
         var now = time.GetUtcNow();
-        if (!InUpdateWindow(now)) { return Window.Held ? "updates are held on this machine; it waits for your press" : $"it waits for the update window {Window.Label}"; }
+        if (prefs().InstallHold) { return "updates are held on this machine; it waits for your press"; }
         if (FailedRetryAt(now) is not null) { return "update failed; trying again soon, or at Restart to update"; }
         if (PolicyUnchecked) { return PolicyHold; }
         var at = ForcedAt(now);
@@ -457,9 +457,7 @@ public sealed class AutoUpdater
     // Set to Install between turns (Settings' "When an update is ready").
     bool BetweenTurns => prefs().WhenReady == UpdateWhenReady.InstallBetweenTurns;
 
-    // The update window (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between
-    // turns (its gap and its backstop) and the host's heal, goes only inside it; outside it a ready release waits and the
-    // state says so. A person's press (Restart to update, a device's Install, Update now) never waits for it.
+    // The window limits host-only version recovery, never a downloaded update (#2869).
     InstallWindow Window => InstallWindow.Of(prefs());
     bool InUpdateWindow(DateTimeOffset now) => Window.IsOpen(now);
 
@@ -519,7 +517,7 @@ public sealed class AutoUpdater
             if (Asked(UpdateAskKind.Install) is not null) { return lastProbe ?? Busyness(); }
             // Install between turns: only the backstop held by a question (or not knowing) keeps
             // it; until then it installs at the first gap, or at ForcedAt.
-            if (BetweenTurns) { return now >= ForcedAt(now) && InUpdateWindow(now) ? BackstopHeld() : null; }
+            if (BetweenTurns) { return now >= ForcedAt(now) && !prefs().InstallHold ? BackstopHeld() : null; }
             return WaitsForRestart;
         }
         // Not offered: a newer release found since, whose download keeps failing, is the reason,
@@ -715,7 +713,7 @@ public sealed class AutoUpdater
         // so the host idle for IdleFor, never a settled gap or the backstop (Copilot, r4488279902).
         // Install between turns governs only what installs unasked.
         if (asked) { return Due(now) ? $"another device asked for it and no session has been busy for {IdleFor.TotalMinutes:0} minutes" : null; }
-        if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || !InUpdateWindow(now)) { return null; }
+        if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || prefs().InstallHold) { return null; }
         if (IdleSince(now, SettleFor)) { return "it installs between turns and no session here has a turn running or a question waiting"; }
         if (now >= ForcedAt(now) && BackstopHeld() is null) { return $"it installs between turns and has waited {WaitAtMost.TotalHours:0} hours with a turn always running"; }
         if (idleSince is not null) { Arm(now); }

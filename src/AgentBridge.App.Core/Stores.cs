@@ -152,9 +152,8 @@ public sealed record AppPreferences
     public static UpdateWhenReady DefaultWhenReady => UpdateWhenReady.RestartToUpdate;
     [JsonIgnore]
     public UpdateWhenReady WhenReady => WhenUpdateReady ?? DefaultWhenReady;
-    // The update window (#4468, owner Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between
-    // turns and the host's version heal, goes only between these local times (HH:mm) in this time zone; a person's press
-    // never waits for it. Unset, each is InstallWindow's default, so a later default reaches every machine nobody set.
+    // The host-only recovery window (HH:mm in this time zone). Downloaded updates never wait
+    // for it. Unset uses InstallWindow's defaults; an explicit hold below still stops unasked work.
     public string? InstallWindowStart { get; init; }
     public string? InstallWindowEnd { get; init; }
     public string? InstallWindowZone { get; init; }
