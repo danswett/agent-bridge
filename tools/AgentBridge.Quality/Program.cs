@@ -20,6 +20,8 @@ static class Program
               publish-gate's needs, the suite ids steps test for) has drifted.
           logcap-alerts [--repo DIR]
               Checks the A-LOGCAP queries, Bicep alert wiring and Built alert inventory offline.
+          test-report --results DIR [--coverage-summary FILE] [--title TEXT] [--slowest N] [--repo DIR]
+              Writes coverage, test-project timings, slowest tests and watchdog evidence as Markdown.
           silent-revert --base REF [--head REF] [--pr N] [--repo DIR] [--summary FILE] [--max-seconds N] [--max-lines N]
               The silent-revert guard (#4465): for every line this change deletes against its merge base,
               names the merged pull request that last changed it (git blame, the "(#N)" of the squash
@@ -79,6 +81,8 @@ static class Program
         if (args[0] == "release-spacing")
             return ReleaseSpacingCommand.Run(args[1..], output);
         var options = ParseOptions(args.Skip(1));
+        if (args[0] == "test-report")
+            return TestReport.Run(options, output, Console.Error);
         if (args[0] == "logcap-alerts")
             return LogcapAlerts.Run(options.GetValueOrDefault("repo") ?? ChangedFiles.RepoRoot(Directory.GetCurrentDirectory()), output);
         if (args[0] == "trivy-db")
@@ -158,7 +162,7 @@ static class Program
     static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "explain", "dry-run", "check" };
     static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "ring", "base", "head", "files", "suite", "platform", "repo", "results", "issues", "run-url", "commit", "plan", "summary", "owner",
         "runners", "jobs", "max-queued", "max-wait", "min-online", "now", "project", "shard", "shards", "out", "whole-under", "pr", "max-seconds", "max-lines", "dll", "of",
-        "cache-dir", "fallback-dir", "trivy", "output" };
+        "cache-dir", "fallback-dir", "trivy", "output", "coverage-summary", "title", "slowest" };
 
     /// <summary>
     /// The flake hunt's reporter (quality/README.md §5): classifies every test in the hunt's TRX
