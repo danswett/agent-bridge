@@ -36,8 +36,11 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
             if (!Allowed()) { return; }
             log("roster snapshot: attempted");
             if (pendingRead is { IsCompleted: false }) { throw new InvalidOperationException("previous read pending"); }
-            using var fresh = RegistryReads.Scope(true);
-            pendingRead = roster.ReadScopedAsync(token);
+            pendingRead = Task.Run(async () =>
+            {
+                using var fresh = RegistryReads.Scope(true);
+                return await roster.ReadScopedAsync(token);
+            }, token);
             _ = pendingRead.ContinueWith(task => { _ = task.Exception; }, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             var snapshot = await pendingRead.WaitAsync(token);
@@ -61,7 +64,7 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
             });
             log("roster snapshot: published");
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException
             or OperationCanceledException or System.Security.SecurityException)
         {
             log($"roster snapshot: {(committing ? "unconfirmed" : "refused")} ({e.GetType().Name}); no immediate retry");
@@ -77,6 +80,7 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
 
     static byte[] Project(IReadOnlyList<FleetMachine> machines, DateTimeOffset now)
     {
+        if (machines.Any(machine => machine.Truncated)) { throw new InvalidDataException("truncated roster"); }
         var rows = new List<object>();
         foreach (var machine in machines)
         foreach (var session in machine.Sessions)

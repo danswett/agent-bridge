@@ -10,11 +10,19 @@ public sealed class RosterSnapshotJobTests : IDisposable
     readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero));
     readonly List<string> log = [];
     readonly Roster roster = new();
+    readonly TaskCompletionSource refused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly TaskCompletionSource published = new(TaskCreationOptions.RunContinuationsAsynchronously);
     bool enabled = true;
     string Target => Path.Combine(folder, "roster-snapshot.json");
 
     public RosterSnapshotJobTests() => Directory.CreateDirectory(folder);
-    RosterSnapshotJob Job() => new(folder, roster, () => enabled, log.Add, time, boardOff: () => false);
+    void Log(string message)
+    {
+        log.Add(message);
+        if (message.Contains("refused")) { refused.TrySetResult(); }
+        if (message.Contains("published")) { published.TrySetResult(); }
+    }
+    RosterSnapshotJob Job() => new(folder, roster, () => enabled, Log, time, boardOff: () => false);
     public void Dispose() => Directory.Delete(folder, recursive: true);
 
     [Fact]
@@ -64,6 +72,40 @@ public sealed class RosterSnapshotJobTests : IDisposable
         Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Invalid_roster_or_config_is_logged_and_the_next_tick_recovers(bool configError)
+    {
+        var invalid = true;
+        roster.OnRead = () => { if (invalid) { throw new InvalidDataException("invalid roster"); } };
+        await using var job = new RosterSnapshotJob(folder, roster,
+            () => configError && invalid ? throw new InvalidDataException("invalid config") : enabled, Log, time, boardOff: () => false);
+        File.WriteAllText(Target, "previous");
+        job.Start();
+        await refused.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("previous", File.ReadAllText(Target));
+        invalid = false;
+        time.Advance(TimeSpan.FromMinutes(1));
+        await published.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains(log, s => s.Contains("refused (InvalidDataException)"));
+        Assert.NotEqual("previous", File.ReadAllText(Target));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Truncated_machines_even_without_sessions_preserve_the_snapshot(bool empty)
+    {
+        roster.Machines = [Roster.Machine, Roster.Machine with { Truncated = true, Sessions = empty ? [] : Roster.Machine.Sessions }];
+        await using var job = Job();
+        File.WriteAllText(Target, "previous");
+        await job.CycleAsync();
+        Assert.Equal("previous", File.ReadAllText(Target));
+        Assert.Contains(log, s => s.Contains("refused"));
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+    }
+
     [Fact]
     public async Task Offline_rows_are_not_presented_as_live_idle_sessions()
     {
@@ -83,6 +125,7 @@ public sealed class RosterSnapshotJobTests : IDisposable
         await using var job = Job();
         using var stop = new CancellationTokenSource();
         var first = job.CycleAsync(stop.Token);
+        await roster.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await job.CycleAsync();
         Assert.Equal(1, roster.Reads);
         stop.Cancel();
@@ -117,6 +160,7 @@ public sealed class RosterSnapshotJobTests : IDisposable
         {
             job.Start();
             job.Start();
+            await roster.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(1, roster.Reads);
             time.Advance(TimeSpan.FromSeconds(59));
             Assert.Equal(1, roster.Reads);
@@ -133,6 +177,7 @@ public sealed class RosterSnapshotJobTests : IDisposable
         roster.Pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var job = Job();
         var cycle = job.CycleAsync();
+        await roster.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         time.Advance(TimeSpan.FromSeconds(30));
         await cycle;
         await job.CycleAsync();
@@ -140,6 +185,43 @@ public sealed class RosterSnapshotJobTests : IDisposable
         Assert.Contains(log, s => s.Contains("refused") && s.Contains("CanceledException"));
         roster.Pending.SetResult(new("fixture-account", [Roster.Machine]));
         Assert.False(File.Exists(Target));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Synchronous_reader_cannot_block_the_deadline_or_host_stop(bool hostStop)
+    {
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        roster.OnRead = () => { Assert.True(RegistryReads.FreshRequested); entered.SetResult(); release.Wait(); };
+        var job = Job();
+        File.WriteAllText(Target, "previous");
+        var startup = Task.Run(job.Start);
+        Task? disposal = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await startup.WaitAsync(TimeSpan.FromSeconds(5));
+            if (!hostStop)
+            {
+                time.Advance(TimeSpan.FromSeconds(30));
+                await refused.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await job.CycleAsync();
+                Assert.Equal(1, roster.Reads);
+            }
+            disposal = job.DisposeAsync().AsTask();
+            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("previous", File.ReadAllText(Target));
+            Assert.False(RegistryReads.FreshRequested);
+        }
+        finally
+        {
+            release.Set();
+            await roster.Returned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await startup.WaitAsync(TimeSpan.FromSeconds(5));
+            await (disposal ?? job.DisposeAsync().AsTask()).WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     [Theory]
@@ -155,6 +237,8 @@ public sealed class RosterSnapshotJobTests : IDisposable
             [new("agent_bridge_0123456789abcdef", "private prompt", "idle", new(2026, 12, 1, 11, 55, 0, TimeSpan.Zero))], Name: "fixture");
         public IReadOnlyList<FleetMachine> Machines = [Machine];
         public int Reads;
+        public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Returned = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Action? OnRead;
         public bool RefuseCompletion;
         public TaskCompletionSource<FleetRosterSnapshot>? Pending;
@@ -162,7 +246,9 @@ public sealed class RosterSnapshotJobTests : IDisposable
         public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
         {
             Reads++;
+            Started.TrySetResult();
             OnRead?.Invoke();
+            Returned.TrySetResult();
             return Pending?.Task ?? Task.FromResult(new FleetRosterSnapshot("fixture-account", Machines)
             {
                 Completion = build => RefuseCompletion ? throw new InvalidOperationException("connection changed") : build(),
