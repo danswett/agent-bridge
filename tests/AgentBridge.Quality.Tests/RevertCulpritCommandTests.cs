@@ -14,6 +14,7 @@ public class RevertCulpritCommandTests
         internal int Minutes = 20, Commits = 1, Pulls = 1;
         internal string? Token = "offline-placeholder";
         internal string Test = "A.B.C.Method", RedSha = Red;
+        internal string FetchUrl = "https://github.com/o/r.git", PushUrl = "https://github.com/o/r.git";
         internal readonly List<string[]> Calls = [], GitCalls = [];
         internal readonly List<string> Effects = [];
         internal string? Body, Title, Artifact, FailEffect;
@@ -74,6 +75,7 @@ public class RevertCulpritCommandTests
             GitCalls.Add(args);
             return args[0] switch
             {
+                "remote" => (0, args.Contains("--push") ? PushUrl : FetchUrl),
                 "fetch" or "switch" => (0, ""),
                 "rev-parse" => ParentMissing ? (1, "") : (0, Green + "\n"),
                 "ls-remote" => (Leftover ? 0 : 128, ""),
@@ -128,12 +130,46 @@ public class RevertCulpritCommandTests
     }
 
     [Fact]
+    public void Fork_fetch_URL_is_refused_before_fetch_or_any_effect()
+    {
+        var s = new Scenario { FetchUrl = "https://github.com/fork/r.git" };
+        Assert.Contains("origin fetch and push URLs", Assert.Throws<InvalidOperationException>(() => s.Tick()).Message);
+        Assert.All(s.GitCalls, c => Assert.Equal("remote", c[0]));
+        Assert.Empty(s.Effects);
+    }
+
+    [Theory]
+    [InlineData("git@github.com:fork/r.git")]
+    [InlineData("https://elsewhere.example/o/r.git")]
+    [InlineData("https://github.com/o/r.git\nhttps://github.com/fork/r.git")]
+    public void Fork_or_untrusted_push_URL_is_refused_with_matching_fetch_URL(string pushUrl)
+    {
+        var s = new Scenario { PushUrl = pushUrl };
+        Assert.Contains("origin fetch and push URLs", Assert.Throws<InvalidOperationException>(() => s.Tick()).Message);
+        Assert.All(s.GitCalls, c => Assert.Equal("remote", c[0]));
+        Assert.Empty(s.Effects);
+    }
+
+    [Theory]
+    [InlineData("https://GitHub.com/O/R.git", "git@github.com:o/r")]
+    [InlineData("git@github.com:o/r.git", "ssh://git@github.com/O/R.git")]
+    [InlineData("ssh://git@github.com/o/r", "https://github.com/o/r")]
+    public void Matching_effective_fetch_and_push_URLs_allow_the_revert(string fetchUrl, string pushUrl)
+    {
+        var s = new Scenario { FetchUrl = fetchUrl, PushUrl = pushUrl };
+        Assert.Equal("opened a revert PR for #42", s.Tick());
+        Assert.Equal(new[] { "remote get-url --all origin", "remote get-url --push --all origin" },
+            s.GitCalls.Take(2).Select(c => string.Join(' ', c)));
+    }
+
+    [Fact]
     public void Proven_revert_preserves_git_order_body_and_dedup_across_a_moved_first_red()
     {
         var s = new Scenario { Test = string.Join("\n  ", Enumerable.Range(1, 12).Select(n => $"Test{n}")) };
         Assert.Equal("opened a revert PR for #42", s.Tick());
         Assert.Equal(new[] { "label", "push", "pr" }, s.Effects);
-        Assert.Equal(new[] { "fetch --quiet origin +refs/heads/main:refs/remotes/origin/main", $"rev-parse --verify --quiet {Red}^1",
+        Assert.Equal(new[] { "remote get-url --all origin", "remote get-url --push --all origin",
+            "fetch --quiet origin +refs/heads/main:refs/remotes/origin/main", $"rev-parse --verify --quiet {Red}^1",
             $"ls-remote --exit-code --heads origin {Branch}", $"switch --quiet -C {Branch} origin/main",
             $"-c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com revert --no-edit {Red}" },
             s.GitCalls.Select(a => string.Join(' ', a)));

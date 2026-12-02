@@ -107,6 +107,14 @@ static class RevertCulpritCommand
         var why = verdict.Reason;
         if (why is null)
         {
+            var originPattern = @"\A(?:https://github\.com(?::443)?/|ssh://git@github\.com(?::22)?/|git@github\.com:)" +
+                Regex.Escape(repository) + @"(?:\.git)?\z";
+            foreach (var args in new[] { new[] { "remote", "get-url", "--all", "origin" }, ["remote", "get-url", "--push", "--all", "origin"] })
+            {
+                var urls = GitChecked(args).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+                if (urls.Length != 1 || !Regex.IsMatch(urls[0], originPattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                    throw new InvalidOperationException($"origin fetch and push URLs must both name github.com/{repository}; nothing was changed.");
+            }
             GitChecked("fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main");
             var parent = git(["rev-parse", "--verify", "--quiet", red + "^1"]);
             if (parent.Code != 0 || !StringComparer.InvariantCultureIgnoreCase.Equals(parent.Text.Trim(), verdict.Green!.Sha))

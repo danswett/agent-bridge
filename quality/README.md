@@ -1642,7 +1642,10 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   `agent-bridge-quality revert-culprit [--repository owner/repo] [--minutes 15] [--now TIME]`
   now orchestrates those reads and effects natively; the repository defaults to
   `GITHUB_REPOSITORY`, and time to UTC now. `GH_TOKEN` is required after deduplication,
-  before proof reads or any write. `GitPush.Push` scopes authentication to the push
+  before proof reads or any write. Before fetching or changing the checkout, both effective
+  `origin` fetch and push URLs (including Git URL rewrites) must name that GitHub repository;
+  HTTPS and SSH forms, case differences and an optional `.git` suffix are accepted.
+  `GitPush.Push` scopes authentication to the push
   child. Result strings and artifact bodies retain legacy attribution for parity.
   `RevertCulpritCommandTests` covers offline orchestration and effect refusals.
   This additive command does not migrate callers: the workflow still calls the
