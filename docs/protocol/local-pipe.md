@@ -407,7 +407,7 @@ fleet worker in place with its recorded launch settings; a running session is re
 | `bad-argument` | The request is not that shape |
 | `policy` | The caller fails the credential or role check, the host settings are unreadable or have problems, there are no recorded launch settings, or the launcher refused |
 | `kill-switch` | `delivery.readOnly` is set, or `agents.enabled` or `launch.enabled` is off. A host held because agent-ha-bridge is active answers `policy` |
-| `scope` | The caller's own session; an excluded caller, session, fleet name or workspace; a workspace not approved; or not a fleet-launched session |
+| `scope` | The caller's own session; a caller or session excluded by its id; an excluded workspace; a workspace not approved; or not a fleet-launched session |
 | `running` | The session is running |
 | `busy` | The launcher is busy; a repeat of the same request id is tried again |
 | `failed` | With `unconfirmed`: the launcher did not confirm the start |
