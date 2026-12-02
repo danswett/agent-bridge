@@ -35,6 +35,85 @@ public sealed partial class MainViewModel
     public void MoveToGroup(SessionCardViewModel card, string id) { Order.Groups.SetGroup(KeyOf(card), id); Rearrange(chosen: true); }
     public void RemoveFromGroup(SessionCardViewModel card) { Order.Groups.SetGroup(KeyOf(card), null); Rearrange(chosen: true); }
 
+    // Why a group can't take this name, in words for a dialog; null when it can. except: the group being renamed.
+    public string? GroupNameProblem(string name, string? except = null)
+    {
+        try { Order.Groups.ValidateName(name, except); return null; }
+        catch (ArgumentException e) { return e.Message; }
+    }
+
+    // The header's Delete group (G6): its rows return to Sessions, pins kept, and the first of them takes focus; with none, the
+    // next group's header, else the first row, else the header before. Says what happened.
+    public string DeleteGroupAndFocus(string id)
+    {
+        var groups = Groups.ToList();
+        var at = groups.FindIndex(g => g.Id == id);
+        if (at < 0) { return ""; }
+        var members = byId.Values.Where(c => Order.Groups.GroupOf(KeyOf(c)) == id && !Order.IsPinned(KeyOf(c))).ToHashSet();
+        DeleteGroup(id);
+        if (Sessions.FirstOrDefault(members.Contains) is { } moved) { moved.WantsRowFocus = true; }
+        else if (at + 1 < groups.Count) { FocusHeader(groups[at + 1].Id, ""); }
+        else if (Sessions.FirstOrDefault() is { } first) { first.WantsRowFocus = true; }
+        else if (at > 0) { FocusHeader(groups[at - 1].Id, ""); }
+        var name = groups[at].Name;
+        return members.Count == 0 ? $"{name} deleted" : $"{name} deleted. {members.Count} {(members.Count == 1 ? "session" : "sessions")} moved to Sessions";
+    }
+
+    // A header to take keyboard focus and what it is to say (G6): until it does, or the person next changes the list.
+    (string Id, string Say)? headerFocus;
+    bool focusing;
+
+    internal void FocusHeader(string id, string say)
+    {
+        headerFocus = (id, say);
+        focusing = true;
+        try { Refold(); } finally { focusing = false; }
+    }
+
+    public void HeaderTookFocus(string id) { if (headerFocus?.Id == id) { headerFocus = null; } }
+
+    // A row the person moved, pinned or unpinned that is now folded away in a collapsed group: its header takes the focus the row
+    // asked for and says what happened. Whether the row is still listed.
+    internal bool Refocus(SessionCardViewModel card, string say)
+    {
+        if (Sessions.Contains(card)) { return true; }
+        var wanted = card.WantsRowFocus;
+        // A hidden row must not take focus later when its group is expanded.
+        card.WantsRowFocus = false;
+        if (wanted && Order.Groups.GroupOf(KeyOf(card)) is { } id) { FocusHeader(id, say); }
+        return false;
+    }
+
+    // Needs you's filter (G6, ui.md Groups "Filters open"): only rows that need you, and a collapsed group holding one shows it
+    // open without changing its kept collapse. A row shown stays until the filter is off, so answering it doesn't pull it away.
+    bool needsYouFilter;
+    readonly HashSet<string> filterShown = new(StringComparer.Ordinal);
+
+    public bool NeedsYouFilter
+    {
+        get => needsYouFilter;
+        set
+        {
+            if (needsYouFilter == value) { return; }
+            needsYouFilter = value;
+            filterShown.Clear();
+            headerFocus = null;
+            var row = focusedRow;
+            Raise();
+            Refold();
+            // The focused row folds away with its group: the group's header takes focus.
+            if (row is not null && byId.ContainsValue(row) && !Sessions.Contains(row) && Order.Groups.GroupOf(KeyOf(row)) is { } id) { FocusHeader(id, ""); }
+        }
+    }
+
+    bool Kept(SessionCardViewModel c)
+    {
+        if (!needsYouFilter) { return true; }
+        var key = KeyOf(c);
+        if (c.Session.Question is not null) { filterShown.Add(key); }
+        return filterShown.Contains(key);
+    }
+
     public bool CanSort(int index) => index >= 0 && index < SortChoices.Count
         && (index != (int)SessionSort.Yours || Order.Usable);
 
@@ -148,6 +227,7 @@ public sealed partial class MainViewModel
     // updates move rows). chosen: the person moved, pinned, grouped or sorted, which moves rows anyway.
     void Rearrange(bool chosen = false)
     {
+        if (chosen && !focusing) { headerFocus = null; }
         var sort = Order.Sort;
         // In Most recent the batches decide what moves while someone types: a row that arrives still does.
         recent ??= new RecentBatch(Time);
@@ -198,7 +278,7 @@ public sealed partial class MainViewModel
             foreach (var h in waiting) { TrailingGroupHeaders.Add(h); }
             Raise(nameof(HasTrailingGroupHeaders));
         }
-        SyncEnded(a.Ended);
+        SyncEnded(needsYouFilter ? [] : a.Ended);
         Raise(nameof(Groups));
         Raise(nameof(GroupCounts));
         Raise(nameof(Empty));
@@ -212,25 +292,43 @@ public sealed partial class MainViewModel
         if (Order.Sort != sort) { Rearrange(chosen); }
     }
     // Pinned, then each group's rows, then the rows in no group (ui.md Groups). A collapsed group lists only the rows that need you and
-    // the session that is open. With them, every group's header in order, for Rearrange to set over the rows.
+    // the session that is open. With them, every group's header in order, for Rearrange to set over the rows. Under Needs you's
+    // filter, only the rows it keeps, and only the groups holding one, shown open.
     (List<SessionCardViewModel> Rows, List<GroupHeader> Headers) Sectioned(Arrangement a)
     {
-        var rows = a.Pinned.Select(e => byId[e.Key]).ToList();
+        var rows = a.Pinned.Select(e => byId[e.Key]).Where(Kept).ToList();
         var rest = a.Sessions.Select(e => byId[e.Key]).ToList();
         var headers = new List<GroupHeader>();
         foreach (var g in Order.Groups.Items)
         {
             var members = rest.Where(c => Order.Groups.GroupOf(KeyOf(c)) == g.Id).ToList();
             var folded = Order.IsGroupCollapsed(g.Id);
-            headers.Add(new GroupHeader(g.Id, g.Name, members.Count, members.Count(c => c.Session.Question is not null), !folded, ShowGroup));
+            var needs = members.Count(c => c.Session.Question is not null);
+            var unread = members.Any(c => c != open && Order.Unread(KeyOf(c), c.Session.Activity?.ResponseTurn));
+            var focus = headerFocus is { } f && f.Id == g.Id ? f.Say : null;
+            var actions = new GroupActions(this, g.Id);
+            if (needsYouFilter)
+            {
+                var kept = members.Where(Kept).ToList();
+                if (kept.Count == 0) { continue; }
+                // Shown open, and its press does nothing: the kept collapse is the person's, for when the filter is off.
+                headers.Add(new GroupHeader(g.Id, g.Name, kept.Count, needs, true, null, unread, actions) { Focus = focus });
+                rows.AddRange(kept);
+                continue;
+            }
+            headers.Add(new GroupHeader(g.Id, g.Name, members.Count, needs, !folded, ShowGroup, unread, actions) { Focus = focus });
             rows.AddRange(members.Where(c => !folded || c.Session.Question is not null || c == open));
         }
-        rows.AddRange(rest.Where(c => Order.Groups.GroupOf(KeyOf(c)) is null));
+        rows.AddRange(rest.Where(c => Order.Groups.GroupOf(KeyOf(c)) is null && Kept(c)));
         return (rows, headers);
     }
 
-    // A header's press says whether the group is now to show its rows.
-    void ShowGroup(string id, bool show) => SetGroupCollapsed(id, !show);
+    // A header's press says whether the group is now to show its rows. The header is drawn again, so it keeps the focus it had.
+    void ShowGroup(string id, bool show)
+    {
+        Order.SetGroupCollapsed(id, !show);
+        FocusHeader(id, "");
+    }
 
     void SyncEnded(IReadOnlyList<EndedSession> ended)
     {
@@ -257,8 +355,8 @@ public sealed partial class MainViewModel
         settled: k => MachineOf(k)?.Host.Sessions.Complete != false,
         knownLive: byId.Values.Select(c => new OrderEntry(owner[c].Key, c.Session)).ToList());
 
-    // "ended 3m ago" moves on with the clock.
-    void RefreshEnded() => SyncEnded(Arranged().Ended);
+    // "ended 3m ago" moves on with the clock; nothing ended shows under Needs you's filter.
+    void RefreshEnded() => SyncEnded(needsYouFilter ? [] : Arranged().Ended);
 }
 
 public sealed record EndedRow(string Key, string Title, string Meta);
@@ -282,12 +380,18 @@ public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
         var before = main.Groups.FirstOrDefault(g => g.Id == main.Order.Groups.GroupOf(Key));
         if (!main.Move(card, delta)) { return false; }
         var after = main.Groups.FirstOrDefault(g => g.Id == main.Order.Groups.GroupOf(Key));
-        announce?.Invoke(before?.Id != after?.Id
+        var said = before?.Id != after?.Id
             ? after is not null ? $"Moved to {after.Name}" : $"Removed from {before!.Name}"
-            : delta < 0 ? "Moved up" : "Moved down");
+            : delta < 0 ? "Moved up" : "Moved down";
+        if (main.Refocus(card, said)) { announce?.Invoke(said); }
         return true;
     }
-    public void TogglePin() => main.SetPinned(card, !card.Pinned);
+    // Whether the row is still listed: unpinned into a collapsed group, its header takes focus instead.
+    public bool TogglePin()
+    {
+        main.SetPinned(card, !card.Pinned);
+        return main.Order.IsPinned(Key) || main.Refocus(card, $"Unpinned into {main.Groups.FirstOrDefault(g => g.Id == main.Order.Groups.GroupOf(Key))?.Name}");
+    }
 
     // The row menu's groups (G5b): every group with its count and whether this row is in it.
     public IReadOnlyList<GroupChoice> GroupChoices
@@ -301,20 +405,15 @@ public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
     }
     public bool InGroup => main.Order.Groups.GroupOf(Key) is not null;
     public bool CanRemoveFromGroup => InGroup;
-    public void MoveToGroup(string id)
+    // Whether the row is still listed: moved into a collapsed group, its header takes the focus it asked for.
+    public bool MoveToGroup(string id)
     {
         main.MoveToGroup(card, id);
-        // A hidden row must not take focus later when its group is expanded.
-        if (!main.Sessions.Contains(card)) { card.WantsRowFocus = false; }
+        return main.Refocus(card, $"Moved to {main.Groups.FirstOrDefault(g => g.Id == id)?.Name}");
     }
     public void RemoveFromGroup() => main.RemoveFromGroup(card);
     // Why a new group can't be made with this name, in words for the dialog; null when it can.
-    public string? NewGroupProblem(string name)
-    {
-        if (main.Groups.Count >= 32) { return "At most 32 groups can be kept."; }
-        try { main.Order.Groups.ValidateName(name); return null; }
-        catch (ArgumentException e) { return e.Message; }
-    }
+    public string? NewGroupProblem(string name) => main.Groups.Count >= 32 ? "At most 32 groups can be kept." : main.GroupNameProblem(name);
     // Makes the group and moves this session into it; throws ArgumentException for a name NewGroupProblem refuses.
     public string NewGroup(string name)
     {

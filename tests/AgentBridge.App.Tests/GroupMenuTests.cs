@@ -58,7 +58,7 @@ public sealed class GroupMenuTests
         Assert.NotNull(actions.RenameProblem("  "));
         Assert.Null(actions.RenameProblem("WORK"));
         actions.Rename(" Team ");
-        Assert.Equal("Team · 0", Header(main, work).Text);
+        Assert.Equal(("Team · 0", ""), (Header(main, work).Text, Header(main, work).Focus));  // it keeps focus as it is drawn again
     }
 
     [Fact]
@@ -84,7 +84,7 @@ public sealed class GroupMenuTests
         var main = Show(local, "a");
         var empty = main.CreateGroup("Empty");
         var next = main.CreateGroup("Next");
-        Assert.Equal("Empty deleted.", Header(main, empty).Actions!.Delete());
+        Assert.Equal("Empty deleted", Header(main, empty).Actions!.Delete());
         Assert.NotNull(Header(main, next).Focus);
     }
 
