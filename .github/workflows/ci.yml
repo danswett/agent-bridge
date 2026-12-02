@@ -1413,7 +1413,7 @@ jobs:
     #  - lab-scripts: the clean-VM lab's provisioning and runner-interface drafts, offline;
     #  - post-receipt-script: the receipts App's posting script, refusals and a dry run, offline;
     #  - red-minutes-script: the red-minutes figure's spell counting, offline (quality/red-minutes.ps1);
-    #  - full-red-script: the FULL lane's red alert (one issue per commit), on a stub gh (quality/full-red.ps1);
+    #  - full-red-script: the native FULL lane's red alert (one issue per commit), on offline gh fixtures;
     #  - rerun-known-flakes: the automatic re-run of a known flake on main, refusals included, offline;
     #  - forms-soak-scripts: the forms soak rig's redaction checks and a syntax check of its stub
     #    server, offline (tools/lab/forms-soak);
@@ -1460,11 +1460,14 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'wake-watch-script')) }}
         shell: pwsh
         run: pwsh -NoProfile -File tools/agents/test-wake-watch.ps1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script')) }}
+        with:
+          dotnet-version: '10.0.x'
       - name: The FULL lane's red alert opens one issue per commit and keeps the waived Arm64 results apart
         # A stub gh: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-full-red.ps1
+        run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~FullRedCommandTests
       - name: The red-minutes figure counts spells the way the guardian does
         # A fixed run list: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'red-minutes-script')) }}

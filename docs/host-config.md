@@ -297,6 +297,7 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `fleet.share` | `true` | Share this host's allow-listed session registry with its own account through the relay. `false` publishes an empty list: online with no sessions. Invalid or unreadable configuration disables sharing and reports a configuration problem. Restart-only; change through the existing `config set fleet.share false` command. Names come only from the host-owned fleet-name setting, never titles, prompts or folders |
 | `fleetNames.launchRule` | `"on"` | `"on"` allows explicit fleet names for new sessions: 1-64 ASCII `A-Za-z0-9 _.+()-` with no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check; [roster-anchor R3a](design/roster-anchor.md#6-implementation-slices-dependency-order)); `"off"` refuses named launches. Absent means on; any other value or an unreadable file fails closed. In the Windows app, Settings > **Allow fleet names for new sessions** saves this same key through the person-only local settings path. Agent sessions cannot change it. Applies to the next launch without restart; existing names, self-rename refusals and trust are unchanged |
 | `launch.enabled` | `true` | Launching from other devices at all. `false` leaves `sessions.launch` out of `hello` |
+| `launch.hiddenConsole` | `true` | Hide host-launched Windows consoles; a person at the machine can select visible consoles with `agent-bridge-host config set launch.hiddenConsole false`. Restart the host to apply; CLI sign-in stays visible |
 | `launch.workspaces` | `[]` | **The approved folders.** A new session starts only in one of these, and a session is resumed only if it ran in one of these folders itself (or in a worktree this host or agent-ha-bridge made for an isolated one), as agent-ha-bridge has it: not in a folder below one. Each is a path, or `{ "path", "label", "isolate" }`. `path` is absolute (`~` is the home folder); `label` defaults to the folder's name, and is what a client names; `isolate: true` starts each new session in a git worktree of its own ([host-launch.md](host-launch.md#isolation)). A folder that does not exist, or a system folder (Windows, Program Files, ProgramData, temp, a drive root), is not offered. At most 64 |
 | `launch.defaultWorkspace` | first | The label a launch gets when it names none |
 | `launch.defaultAgent` | `auto` | `auto` (the first installed of Agency, Copilot, Claude, Codex) or one of `agency`, `copilot`, `claude`, `codex` |
@@ -705,6 +706,18 @@ The command does not create profiles or load identity, configuration or session 
 It is a metadata read, **not a chain-integrity verdict**. A malformed complete record,
 unsupported major version or read failure returns nonzero with a content-free error;
 earlier output may be partial. An incomplete final JSON prefix is ignored with a warning.
+
+`agent-bridge-host sends list [--since <ISO timestamp with explicit offset or Z>]
+[--json] [--profile <name>]` reports retained `agent.send` records and per-outcome
+counts through the same read-only audit reader. The start time is inclusive.
+Counts are audit records, not unique messages: an attempt and its terminal outcome
+can share a request ID. Records expose only Pacific time, direction, request,
+principal, target and outcome, never message text, reasons or unknown fields.
+Text output shows counts followed by JSON metadata lines; `--json` returns one
+object with `complete`, `counts` and `records`. Missing profiles give empty results
+without creating anything. Malformed files fail without a report; incomplete-log
+warnings mark the report incomplete and return exit 1. This is not a
+chain-integrity verdict or proof of delivery beyond the recorded outcomes.
 Archive, durable chain heads and pruning changes remain separate #1401 A6 slices.
 Optional `gate` metadata is versioned and allow-listed by the same reader. Its host-only
 ids, sequence, route, actor kind and bounded reason code contain no action text or hashes. A person's `session.launch` rows may also carry `coordinatorRole`, the plain role name the person gave the session (agent-resume.md); no other row can.

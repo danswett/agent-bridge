@@ -60,6 +60,18 @@ platform trailing newline. This additive command does not read GitHub or change
 
 ### Adding a native Quality command
 
+`GitPush.Push` is internal child-process support for the future native revert-culprit
+command, not a registered command or a caller cutover. It requires the caller's token,
+appends a reset and authorization header to inherited numbered `GIT_CONFIG_*` entries only in
+the push child's environment, disables tracing, and masks credentials on failures.
+An empty inherited `GIT_CONFIG_COUNT` is treated as unset. Any nonempty inherited
+`GIT_CONFIG_PARAMETERS` is refused before git starts, with a fixed error that never
+echoes its contents: Git applies it after numbered entries, and refusing the entire
+mechanism avoids duplicating Git's quoting parser. Callers must use numbered
+entries for inherited configuration; empty or unset parameters remain supported.
+`GitPushTests` uses the native `AgentBridge.FakeGit` executable offline; it makes no
+network requests. The existing PowerShell command and workflow remain unchanged.
+
 In the command's own file, annotate a static `int` handler taking
 `IReadOnlyList<string> args, TextWriter output` with
 `[QualityCommand("verb", Usage)]`, where `Usage` is its constant help text.
@@ -1084,7 +1096,9 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   The trigger also exports `ci-run-id` and `ci-run-number` from that completed successful FAST push, for app artifacts and `0.1.<FAST run number>` versions.
   A by-hand run refuses to start its work without a successful FAST push to `main` for its exact commit; it never substitutes a different commit or FULL's own run number.
 * **A red FULL lane opens an issue** (`full-red.yml`: **one open issue per red job**, label `full-red`, a comment on it for each later red commit) and
-  **never holds a merge**: merges continue. It is built (piece 7, `quality/full-red.ps1`, `quality/test-full-red.ps1`, and the workflow `full-red.yml`). It acts only on a Full run **of this repository, on main, started by `workflow_run` or by hand**: a fork's run, a
+  **never holds a merge**: merges continue. `agent-bridge-quality full-red --run-id N --repository OWNER/REPO` implements the alert in `full-red.yml`, using the same workflow token and permissions.
+  Native offline fixtures live in `FullRedCommandTests`; deletion of `quality/full-red.ps1`, `quality/test-full-red.ps1` and their remaining catalog triggers is the follow-up to keep this cut within 400 WHOLE lines.
+  It acts only on a Full run **of this repository, on main, started by `workflow_run` or by hand**: a fork's run, a
   pull request's, and a fork's branch named `main` are passed over, in the script and again in the workflow's `if:`. It finds a job's open issue by the hidden marker
   `<!-- full-red-job:<name> -->` in its body, never by label (Quality may change labels), so a persistently red job is one issue with a comment per commit, not a
   flood; a re-run of a recorded commit adds nothing, and when the job passes again it comments once that it is green and leaves the closing to a person. It lists
