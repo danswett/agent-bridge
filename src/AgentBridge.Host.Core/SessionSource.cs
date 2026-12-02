@@ -52,6 +52,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     readonly Task _dispatch;
     Task? _loop;
     long _revision;
+    long _stopSafetyGeneration;
+    bool _stopSafetyReady;
     volatile bool _discoverRequested;
     // Monotonic discovery and activity timestamps, under _gate.
     long? _lastDiscovery;
@@ -109,6 +111,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // What the transcript says, before the ending override; what SetEndingAsync shows
         // again when a stop fails.
         public Session Full = null!;
+        public bool TranscriptRead;
+        public bool TranscriptComplete;
         // When the ending override last changed, which a client sees, so UpdatedAt never
         // goes back behind it.
         public DateTimeOffset? Touched;
@@ -206,6 +210,22 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     public Session? GetForStop(string id)
     {
         lock (_gate) { return _entries.TryGetValue(id, out var e) ? e.Full : null; }
+    }
+
+    public long? StopSafetyGeneration
+    {
+        get { lock (_gate) { return _stopSafetyReady && _stopSafetyGeneration % 2 == 0 ? _stopSafetyGeneration : null; } }
+    }
+
+    public SessionStopSafetySnapshot? CaptureStopSafety()
+    {
+        lock (_gate)
+        {
+            if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0) { return null; }
+            return new(_stopSafetyGeneration, _held, [.. Sorted().Select(e =>
+                new SessionStopSafety(e.Full, e.Tracker.Discovered is { ProcessId: { } pid } d
+                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete))]);
+        }
     }
 
     public void AnswerAttemptsChanged() => Wake(activity: true);
@@ -436,6 +456,19 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
     void Pass(bool discover)
     {
+        // Tracker.Update mutates discovery before it commits the session, outside _gate.
+        // Fence the entire pass, including changes to rows already acquired by a reader.
+        lock (_gate) { _stopSafetyGeneration++; _stopSafetyReady = false; }
+        try
+        {
+            PassCore(discover);
+            lock (_gate) { _stopSafetyReady = true; }
+        }
+        finally { lock (_gate) { _stopSafetyGeneration++; } }
+    }
+
+    void PassCore(bool discover)
+    {
         List<DiscoveredSession> found;
         var release = false;
         DiscoveryHeld? held = null;
@@ -521,6 +554,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             Entry? entry;
             lock (_gate) { entry = replaced.Contains(discovered.Id) ? null : _entries.GetValueOrDefault(discovered.Id); }
             var tracker = entry?.Tracker ?? NewTracker(discovered);
+            if (entry is not null) { entry.TranscriptRead = false; }
             // A restored session's boundary, before the transcript is read: what the interrupted run
             // left asking is set aside before the status and its times are worked out (#780).
             lock (_gate)
@@ -543,7 +577,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             {
                 if (_restoreMarks.TryGetValue(discovered.Id, out var read) && tracker.QuestionsFrom == read.Given.At) { read.Interrupted = tracker.InterruptedQuestions; }
             }
-            Commit(entry ?? new Entry(tracker), full);
+            entry ??= new Entry(tracker);
+            entry.TranscriptRead = tracker.TranscriptRead;
+            entry.TranscriptComplete = tracker.TranscriptComplete;
+            Commit(entry, full);
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
         if (release) { SetHeld(held); }
@@ -621,15 +658,18 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
         {
             var observed = _processes.Observe(AgentKind.Copilot);
+            // Read after observing: an identity-less reservation hides a suspended startup.
+            var starting = PendingCopilotLaunches?.Invoke() ?? [];
+            var preparing = observed.Processes.Where(p => starting.Any(l => l.ProcessId == 0 && l.SessionId == CommandLine.CopilotSessionId(p.CommandLine)
+                && p.StartedAt >= l.StartedAt && _time.GetUtcNow() < l.Until)).Select(p => p.Id).ToHashSet();
             var holds = new List<string>();
-            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes, holds, observed.Unidentified);
+            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList(), holds, observed.Unidentified);
             var accounted = sessions.Where(s => s.ProcessId is not null).Select(s => s.ProcessId!.Value).ToHashSet();
+            accounted.UnionWith(preparing);
             // Scout's embedded `copilot --headless` is nobody's session and never will be.
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsEmbedded(p.CommandLine)).Select(p => p.Id));
             // Nor is one that only prints information or runs a management command (#3933 option c).
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsNonSessionInvocation(AgentKind.Copilot, p.CommandLine)).Select(p => p.Id));
-            // Read AFTER observing processes: creation and publication share the launcher's snapshot lock.
-            var starting = PendingCopilotLaunches?.Invoke() ?? [];
             foreach (var process in observed.Processes)
             {
                 var root = observed.CopilotLauncherOf.GetValueOrDefault(process.Id) ?? process;

@@ -165,6 +165,36 @@ public class AgentLiteSenderTests
         }
     }
 
+    [Fact]
+    public async Task Urgent_metadata_reaches_the_verified_receiver_without_changing_the_signed_principal()
+    {
+        using var r = new Rig();
+        Receiving(r);
+        await r.Sender().SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Priority: "urgent", Reason: "release blocked"), default);
+        Assert.Equal("urgent", r.Deliver.Envelope!.RequestedPriority);
+        Assert.Equal("release blocked", r.Deliver.Envelope.PriorityReason);
+        Assert.Equal("agent", r.Deliver.Envelope.Body.Principal.Kind);
+    }
+
+    [Fact]
+    public async Task A_malformed_urgent_request_is_rejected_by_the_receiver_before_delivery()
+    {
+        using var r = new Rig();
+        Receiving(r);
+        var receive = r.Link.Reply;
+        r.Link.Reply = (req, ct) =>
+        {
+            var data = System.Text.Json.JsonSerializer.SerializeToNode(req)!.AsObject();
+            data["priority"] = "urgent";
+            data["reason"] = new string('x', 257);
+            return receive(data, ct);
+        };
+        var result = await r.Send();
+        Assert.Equal(LiteKind.Refused, result.Kind);
+        Assert.Equal(LiteReceiver.Malformed, result.Code);
+        Assert.Null(r.Deliver.Envelope);
+    }
+
     // Answers as the real receiver does, so the sealed envelope is checked end to end rather than assumed.
     static void Receiving(Rig r, LiteDelivery? result = null, string? target = null)
     {

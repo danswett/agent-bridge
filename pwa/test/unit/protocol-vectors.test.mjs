@@ -57,7 +57,8 @@ const ROSTER_STATE = 'roster-state.json';
 const ROSTER_COMMANDS = 'roster-commands.json';
 const ROLE_CLAIM = 'role-claim.json'; // A role claim's bytes, not records: RoleClaimVectorTests.cs replays them (C# only for now).
 const ORDER_RECORDS = 'order-records.json'; // The sealed order record's plaintext, not records: order-record.test.mjs replays it.
-const files = readdirSync(folder).filter((f) => f.endsWith('.json') && f !== SIGNED && f !== PATCHES && f !== NOISE && f !== ENVELOPE && f !== FLEET_SIGNING && f !== ROSTER && f !== ROSTER_STATE && f !== ROSTER_COMMANDS && f !== ROLE_CLAIM && f !== ORDER_RECORDS).sort().map((f) => [f, load(f)]);
+const ACCOUNT_KEY = 'account-key.json'; // Cryptographic reference bytes: account-key.test.mjs replays them.
+const files = readdirSync(folder).filter((f) => f.endsWith('.json') && f !== SIGNED && f !== PATCHES && f !== NOISE && f !== ENVELOPE && f !== FLEET_SIGNING && f !== ROSTER && f !== ROSTER_STATE && f !== ROSTER_COMMANDS && f !== ROLE_CLAIM && f !== ORDER_RECORDS && f !== ACCOUNT_KEY).sort().map((f) => [f, load(f)]);
 const records = new Map(files.flatMap(([file, json]) => Object.entries(json.records).map(([name, r]) => [name, { ...r, file, contexts: json.contexts }])));
 const known = new Map(files.flatMap(([, json]) => json.knownDifferences).filter((d) => d.differs === 'pwa').map((d) => [`${d.vector}:${d.step}`, d]));
 
@@ -516,6 +517,8 @@ const NOT_REPLAYED = {
   AgentCredentialResult: 'agent.adopt is local pipe only; no PWA or relay channel serves it (#721)',
   SamePcPinRequest: 'host.roster.pin is same-PC app/local pipe only; no PWA or relay channel serves it (#3450)',
   SamePcPinResult: 'host.roster.pin is same-PC app/local pipe only; no PWA or relay channel serves it (#3450)',
+  ShowWindowRequest: 'the PWA does not send session.window.show yet (#5058)',
+  ShowWindowResult: 'the PWA does not read session.window.show results yet (#5058)',
 
   JournalEntry: 'read by readEntry into what Review shows, not as sent; test/unit/diagnostics.test.mjs replays it',
   JournalStage: 'part of JournalEntry, read by readEntry',

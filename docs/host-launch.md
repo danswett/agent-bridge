@@ -1,5 +1,16 @@
 # How the host launches sessions
 
+## Showing a session window
+
+`sessions.window.show` advertises `session.window.show { id }`. The local app or a
+remote device with a current person pin may show that session's console on the host
+machine; agents, scripts, host/service peers and unpinned relay devices cannot.
+Discovery supplies both PID and creation time, checked again by a disposable console
+helper. The serving host never attaches to the agent console; WorkerInjector is unchanged.
+Missing or changed processes are refused; failures are explicit. `shown` may include a
+reason when Windows refused foreground activation: select the visible window in the
+host machine's taskbar. No terminal output is streamed.
+
 ## Host CLI: read launch status
 
 `agent-bridge-host launches status --request <guid> [--json] [--profile <name>]` reads
@@ -71,6 +82,14 @@ errors log only the exception type, never its potentially credential-bearing mes
 Non-HA launches and all credential handling stay unchanged;
 providing this URL does not itself establish that an HA agent credential is available.
 
+## Terminal process isolation
+
+Windows launches, restore and `fleet.resume` use `conhost.exe -ForceNoHandoff`, never shared Terminal.
+The bootstrap authenticates both pipe ends, preserves commands/cwd/environment/titles, and suspends the client until its startup record is published.
+Pipe connection waits never lock discovery; only client creation through startup-record publication delays a scan, without locking existing session state. Console exit cancels startup, with no fallback. The bootstrap exits immediately after registration and resuming its client; it never waits for a launcher or owns a session job, so launcher handoffs survive and the bootstrap does not pin the app package for the session's lifetime.
+Machine setting: `launch.hiddenConsole` (default true; a person at the machine can run `agent-bridge-host config set launch.hiddenConsole false` and restart the host for visible consoles). CLI sign-in stays visible.
+Session jobs/resource caps, show-window controls and hidden-console injection qualification remain [separate work](https://github.com/danswett/agent-bridge/issues/5047).
+
 ## Fleet launch provenance
 
 The host's fleet launch route persists `grant: "fleet"` in `launch-provenance.json`
@@ -125,8 +144,9 @@ once it is seen running and then gone, the usual 60-second drop applies. The lau
 replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
 `busy`; the handler writes an audit row for each request it evaluates (none for a remembered repeat; if the row cannot be written a
 refusal is still answered, and one made before the launcher is then recorded nowhere). Only the caller needs a recorded role. The other conditions on the session resumed are in
-[agent-resume.md](design/agent-resume.md). Today no session can call it: the host issues no session the
-`read+reply+launch` scope it requires.
+[agent-resume.md](design/agent-resume.md). A person's ticked new supported launch can now receive the required
+`read+reply+launch` scope at depth 0, but default-empty `agents.resume.roles` keeps resume off and on HOLD until trusted
+own-lane enforcement exists. No enabling step is supplied.
 
 ## Answering `launch.options` without a sessions scan of its own (#1527)
 
@@ -276,7 +296,7 @@ From `hooks/daemon-launch.ps1` (`Use-DaemonLaunchRequest`, `Resolve-DaemonReques
   daemon runs unelevated in the user's logon session (a logon task, hidden through a `.vbs`),
   so the agent's console is a normal window on the person's desktop. No window title is set
   on Windows.
-* **Width.** The host's launches (Windows) open the agent's console in a normal window, shown
+* **Width (historical, before dedicated conhost above).** The host's launches (Windows) opened the agent's console in a normal window, shown
   as any program started from the desktop is. When Windows Terminal is the
   default terminal it takes the console over (tabs, scrollbars, a live title), and the person
   can type into it at the machine; otherwise the console host shows it. The width is whatever
@@ -385,7 +405,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    workspace gets its worktree (below), a resume in one of this host's worktrees reuses it;
    either is locked until the session registers. Attachments are staged. The command line is
    built and checked for length (`refused`). The agent is started (`failed` if Windows will
-   not): a new console in a normal window (Width, above), the workspace as working directory, the host's environment.
+   not): a dedicated conhost with visibility from `launch.hiddenConsole` (hidden by default;
+   see [Terminal process isolation](#terminal-process-isolation)), the workspace as working directory, the host's environment.
 7. The launch is followed: every 500 ms, a discovery pass (during the first 60 s) and a look
    for its session; its window read every second for a startup question; its process checked.
    Registered: `started`, except for Copilot, which registers (its `inuse.<pid>.lock`) before

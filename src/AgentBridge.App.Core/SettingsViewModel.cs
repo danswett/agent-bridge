@@ -931,7 +931,7 @@ public sealed partial class SettingsViewModel : Observable
     public Task RestartHostAsync() => RunAsync(async () =>
     {
         if (manager.HostInstalled) { await manager.RestartAsync(); }
-        else if (host.State == LinkState.Connected) { await host.CallAsync(HostOps.Restart); }
+        else if (host.State == LinkState.Connected) { await host.CallAsync(HostOps.Restart, new { asked = true }); }
         else { throw new InvalidOperationException($"the host is not beside the app ({manager.Layout.HostExe})"); }
     });
 

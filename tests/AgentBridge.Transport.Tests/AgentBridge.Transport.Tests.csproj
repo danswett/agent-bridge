@@ -19,6 +19,7 @@
     <!-- The fake GitHub and push service, and the relay itself, run in-process on loopback. -->
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\..\src\AgentBridge.Transport\AgentBridge.Transport.csproj" />
+    <ProjectReference Include="..\..\src\AgentBridge.AgentEnvelope\AgentBridge.AgentEnvelope.csproj" />
     <!-- Only to check a roster signing key's signatures with the roster's own rules (#55 R1d). -->
     <ProjectReference Include="..\..\src\AgentBridge.Roster\AgentBridge.Roster.csproj" />
     <!-- The roster scenarios' signed entries, so the relay is tested against the same bytes as the library. -->

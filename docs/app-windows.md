@@ -653,6 +653,9 @@ controls consume that same contract; this extraction does not disable or remove 
   **Hold** (`installHold`: nothing unasked at any hour until it is turned off; the hours are kept).
   A person's own press (Restart to update, a device's Install) is never limited by any of them. A
   release ready and kept waiting says so in Settings, and when it installs.
+  The hour pickers are hidden and disabled for Any time and Hold. Loading or refreshing their hours is not an edit:
+  saved equal endpoints remain Any time (or Hold), without rewriting preferences or re-entering the setters.
+  Unreadable hours display the whole default pair; merely opening Settings does not repair or save them.
 * **Updates in the background, installed as "When an update is ready" says** (`AutoUpdater`,
   #516; owner decision on #689, 6674007815; Product, 6674016765 and 6674052423; Creative,
   6674096426): Settings has "Include pre-releases in updates" and "Download updates
@@ -1296,7 +1299,10 @@ cumulative plan. Since #4104 `ci.yml`'s `publish` no longer stands aside for a l
 so a green run publishes its own commit without waiting for the train.
 
 * **Which commit** (`build/select-release-commit.ps1`, fixtures in
-  `build/test-select-release-commit.ps1`). `main`'s push runs, newest first, each as its latest
+  `build/test-select-release-commit.ps1`; the shared FULL-run lookup/selection boundary is native
+  `release-full-run` in `tools/AgentBridge.Quality`, tested by `ReleaseFullRunCommandTests`).
+  Build that tool in Release before using the selector's GitHub gathering.
+  `main`'s push runs, newest first, each as its latest
   attempt (a successful re-run counts). The first that has all of these:
   - **FAST:** `quality-gate` and the x64 `app` job succeeded; a cancelled or superseded run counts only if those
     both did. **And FULL**, once `full.yml` exists (S2, #4104; not built yet, see quality/README.md; the selector already requires it): the
