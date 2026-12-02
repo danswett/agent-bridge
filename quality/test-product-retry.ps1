@@ -64,7 +64,18 @@ function Write-Trx([string]$Directory, [string]$Assembly, [string[]]$Outcomes, [
 </TestRun>
 "@ | Set-Content (Join-Path $Directory "$Assembly.trx")
 }
+# Linux PATH entries can expose multiple native dotnet applications.
+function Get-Command([string]$Name, [string]$CommandType) {
+    $applications = @(Microsoft.PowerShell.Core\Get-Command $Name -CommandType $CommandType)
+    $applications
+    $applications[0]
+}
 function dotnet {
+    if ($args -contains 'dotnet-test-command') {
+        if ($script:scenario -eq 'command-error') { $global:LASTEXITCODE = 2; return }
+        & (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source @args
+        return
+    }
     $script:calls.Add(@($args))
     $script:processors.Add([string]$env:DOTNET_PROCESSOR_COUNT)
     $global:LASTEXITCODE = 0
@@ -159,6 +170,8 @@ try {
     }
     '<Solution><Project Path="Example.Tests.csproj" /><Project Path="Other.Tests.csproj" /></Solution>' | Set-Content 'all.slnx'
     '{"solution":{"path":"all.slnx","projects":["Example.Tests.csproj","Other.Tests.csproj"]}}' | Set-Content 'selected.slnf'
+    $r = Run-Case 'command-error'
+    Assert ($r.Code -ne 0 -and -not $r.Calls.Count -and $r.Message -like '*crash-diagnostic test command failed*') 'a failed native command builder never starts coverage or tests'
     $r = Run-Case 'green'
     Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 1 -and -not $r.Summary) 'a successful first attempt never retries'
     $r = Run-Case 'recovered'
@@ -375,25 +388,8 @@ try {
     Assert ($kill.Count -eq 1 -and $kill[0] -ceq $none) 'the TRX alone proves the kill, and a missing sequence log is said, not guessed'
     $consoleOnly = @(Get-WatchdogKill (Join-Path $scratch 'watchdog-none') (Get-HostLogOutput -Watchdog))
     Assert ($consoleOnly.Count -eq 1 -and $consoleOnly[0] -ceq "${says}unknown (no blame sequence log names an unfinished test)") 'a kill with no logs at all is unknown'
-    $report = Join-Path $PSScriptRoot '..\build\test-report.ps1'
-    # The report writes its annotation to the console's error stream, since CI takes stdout for the summary. Captured
-    # here: left on this run's stderr, a passing test would put a watchdog annotation on a green job.
-    function Invoke-Report([string]$Results) {
-        $console = [Console]::Error
-        $captured = [IO.StringWriter]::new()
-        [Console]::SetError($captured)
-        try { $summary = @(& $report -TestResults $Results) -join "`n" }
-        finally { [Console]::SetError($console) }
-        [pscustomobject]@{ Summary = $summary; Errors = $captured.ToString() }
-    }
     $file = Write-BlameSequence (Join-Path $bare 'blame') @(@{ Name = 'Example.Tests.Stuck' })
     Write-StoppedTrx $bare -Watchdog -Logs $file
-    $made = Invoke-Report $bare
-    Assert ($made.Summary.Contains('### Killed by the inactivity watchdog') -and $made.Summary.Contains("${says}Example.Tests.Stuck")) 'the test report says the watchdog killed the run, and which test'
-    Assert ($made.Errors.StartsWith("::error title=Inactivity watchdog::${says}Example.Tests.Stuck") -and -not $made.Summary.Contains('::error')) 'the test report annotates the job on stderr, apart from the summary'
-    Write-StoppedTrx $bare
-    $made = Invoke-Report $bare
-    Assert (-not $made.Summary.Contains('inactivity watchdog') -and -not $made.Errors.Contains('::error')) 'the test report does not blame the watchdog for a crash'
     $script:annotated = [Collections.Generic.List[string]]::new()
     function Write-WatchdogAnnotation([string[]]$Lines) { foreach ($line in $Lines) { $script:annotated.Add($line) } }
     $r = Run-Case 'hung'

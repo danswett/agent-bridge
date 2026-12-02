@@ -2,22 +2,28 @@
 
 Status: implementation plan for [5054](https://github.com/danswett/agent-bridge/issues/5054),
 December 1, 2026, Pacific. The 21:35 owner decision replaces per-process grants;
-the 21:40 amendment also permits bounded lead succession, and the 21:45 correction
-makes uniqueness per seat, not per role class. This document enables
-nothing. Runtime and UI wiring must land before the feature is described as available.
+the 21:40 amendment permits bounded lead succession, and the
+[21:45 correction](https://github.com/danswett/agent-bridge/issues/5054#issuecomment-7336111834)
+scopes it to stable seats within a role class. This document enables nothing.
+Runtime and UI wiring must land before the feature is described as available.
 
 ## Contract
 
 The person selects "Leads may launch and end builders and reviewers on fleet VMs".
 It is off by default. The person selects the lead-role set, concurrent sessions
 per receiving machine and launches per hour per caller. Caps are positive bounded
-integers, never unlimited. Only the person enables/disables it, changes roles or
+integers, never unlimited. Only the person enables/disables it, changes role classes or
 raises caps. Existing host workspace, isolation, extra-argument, permissions,
 read-only, disk and exclusion checks continue to narrow it.
 
-Authority comes from the caller's recorded `coordinatorRole`
+Authority comes from the caller's recorded `coordinatorRole` class
 ([4433](https://github.com/danswett/agent-bridge/pull/4433)), never its display name,
 prompt, requested role, script credential or a role supplied by the caller.
+Each class (Chief, Engineering lead, Quality lead, SRE) can have multiple stable
+seats, such as `quality-2` or `eng-lane-ci`, with one live holder per seat.
+The successor-stable role ID identifies a seat, not the class. Admission verifies
+the caller is that seat's current holder against the authoritative roster; a
+caller-selected seat is not authority.
 The source host authenticates the live session/process credential and records the
 principal and chain. For remote actions it attests those facts under its device
 identity. The receiver verifies same-account fleet-device membership, signed
@@ -29,7 +35,9 @@ An unknown policy, account, membership, process binding, role, cap state or audi
 is a refusal. Legacy agent and script paths must not bypass these checks.
 Workers get builder/reviewer roles, not lead authority or permission to answer
 questions, trust folders or change permissions. A successor inherits its recorded
-lead role, not the predecessor's process credential.
+lead class, stable seat, lanes, open-PR custody and launch permission, not the
+predecessor's process credential. Every admitted lead seat holder has launch
+permission, subject to the per-caller and per-machine caps.
 
 ## Durable accounting and audit
 
@@ -43,7 +51,7 @@ payload or principal refuses. Audit intent precedes every side effect; audit
 failure refuses or returns unconfirmed after a possible effect.
 
 Every launch/end audit includes the authenticated caller principal and chain.
-Successors additionally record predecessor and role lineage, for app/roster
+Successors additionally record predecessor, role class and stable seat lineage, for app/roster
 projection with [5040](https://github.com/danswett/agent-bridge/issues/5040).
 Refusals contain bounded reason codes, no prompt or credential.
 
@@ -88,17 +96,24 @@ Do not silently enable a fallback when policy storage is unavailable.
 
 Roles are classes with multiple stable seats (`quality-2`, `eng-lane-ci`), with
 one live holder and at most one pending successor per seat, not per class.
-Successor requests name the predecessor's exact session, seat and recorded
-class. Chief successors may be launched by any admitted lead. Other successors may
-be launched by Chief or the outgoing holder itself. The predecessor must be ended,
+Successor requests name the predecessor's exact session and stable seat ID,
+matching its recorded class and seat. Chief-seat successors may be launched by
+any admitted lead. Other seat successors may be launched by an admitted Chief
+holder or that seat's outgoing holder itself. The predecessor must be ended,
 unreachable with authoritative fencing, or handing over. Silence is not proof of
-death. An account-wide compare-and-swap seat reservation/fence allows at most one
-pending successor and one active holder; an outgoing holder loses acting authority
-before its successor becomes active. A crash or uncertain registration retains the
-reservation until reconciled, never an automatic retry or a second successor.
-New seats are opened/closed by Chief (later placement) under person-set fleet
-ratios and total-seat caps; creating a new role class or raising caps stays
-person-only. Seat identity preserves lanes/custody and routes to its current
+death. An account-wide compare-and-swap reservation/fence keyed by stable seat
+allows at most one pending successor and one active holder per seat; the outgoing
+holder loses that seat's acting authority before its successor becomes active.
+Other seats in the same class remain active and are never fenced by this transition.
+A crash or uncertain registration retains that seat's reservation until reconciled,
+never an automatic retry or a second successor.
+
+The person sets per-class lead-to-worker ratios and total-seat caps. Within those
+bounds, the Chief (or later placement controller) opens a seat when the ratio is
+exceeded and closes an idle seat when below it, without person intervention.
+Creating a new role class or raising ratios/caps remains person-only; succession
+reuses an existing seat, never creates one or bypasses its reservation.
+Seat identity preserves lanes/custody and routes to its current
 holder; class routing uses subject custody, otherwise the least-loaded seat.
 
 ## Small ordinary PRs
@@ -118,8 +133,9 @@ ordinary base-branch dependency explicitly. No builder arms or merges a PR.
    launches and safe fleet ends; negative authorization tests.
 5. Remote admission: source-host role attestation, receiver membership/binding,
    replay and dispatch rechecks; fake-channel tests only.
-6. Lead succession: account-wide fenced role transition and predecessor lineage;
-   competing successors, stale holders and uncertain outcomes tested without agents.
+6. Lead succession: account-wide seat-fenced transition, inherited custody and
+   predecessor lineage; competing successors, stale holders, uncertain outcomes
+   and two seats of one class not fencing each other tested without agents.
 7. CLI and `slipgates-fleet` Host transport: versioned no-grant launch/end contract,
    strict receipts, no HA fallback, no retry after uncertainty; mocked CLI tests.
 8. Cutover documentation: dated owner decision, superseded per-process grant

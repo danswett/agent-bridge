@@ -1080,11 +1080,13 @@ public class MergeRuleTests
     //                               branch's tip, never a pull request's head, and it cannot be dispatched.
     //   Re-run known flakes         the same trigger, the same reason.
     //   Full red                    workflow_run, completed Full on main only (Full is itself a workflow_run of CI on main), the same reason.
+    //   Signed Quality tool         push to main only, no dispatch; every run sits on a main commit,
+    //                               never a pull request's head.
     //   Upload release halt policy  push to main and dispatch; its one job runs only on refs/heads/main, so a dispatch
     //                               on a pull request's branch ends skipped, which the judge counts as passing.
     // None of them posts a commit status or a check by API (no statuses: write or checks: write). A workflow that is not
     // here and not listed in merge-rule.yml fails A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again.
-    static readonly string[] CannotReachAPullRequestHead = ["Full red", "Main red", "Re-run known flakes", "Upload release halt policy"];
+    static readonly string[] CannotReachAPullRequestHead = ["Full red", "Main red", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
 
     // The second set: workflows with no pull_request, pull_request_target or push trigger, only schedule, workflow_call, a
     // workflow_run of CI on main, or workflow_dispatch. Their scheduled and workflow_run runs sit on the default branch's tip,
@@ -1098,6 +1100,7 @@ public class MergeRuleTests
     //   verdict and a finished one needn't re-judge anything, #2454),
     //   Release feed deploy (dispatch only, main only: it deploys the release feed Worker and judges no pull request).
     //   Full (S2, #4104: workflow_run of CI on main and dispatch; the FULL lane never gates a merge, so a finished run needn't re-judge anything).
+    //   FULL app preparation (uncalled workflow_call only, main-guarded; never gates a merge).
     //   ab-ci smoke (dispatch only: proves an ab-ci runner's environment by hand, judges no pull request, #4104).
     //   Stale PWA alarm (schedule every 4 h and dispatch, on main: reads the served site and main's history, judges no pull request, #4369).
     //   Publish pending release (schedule every 5 min, dispatch: re-runs a deferred publish job of main's, judges no pull
@@ -1105,7 +1108,7 @@ public class MergeRuleTests
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
         "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Beta acceptance", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
-        "Full", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
+        "Full", "FULL app preparation", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
 
     static YamlMappingNode LoadWorkflow(string file)
@@ -1113,6 +1116,13 @@ public class MergeRuleTests
         var stream = new YamlStream();
         stream.Load(new StringReader(File.ReadAllText(file)));
         return (YamlMappingNode)stream.Documents[0].RootNode;
+    }
+
+    static void RequirePushToMainOnly(YamlMappingNode on)
+    {
+        Assert.Equal(["push"], on.Children.Keys.Select(k => k.ToString()));
+        var push = (YamlMappingNode)on.Children[new YamlScalarNode("push")];
+        Assert.Equal(["main"], ((YamlSequenceNode)push.Children[new YamlScalarNode("branches")]).Children.Select(n => n.ToString()));
     }
 
     // A workflow left out of merge-rule.yml's workflow_run list could still fail after the last
@@ -1154,6 +1164,10 @@ public class MergeRuleTests
                 Assert.All(jobs.Children.Values.Cast<YamlMappingNode>(),
                     job => Assert.Contains("refs/heads/main", job.Children[new YamlScalarNode("if")].ToString(), StringComparison.Ordinal));
             }
+            else if (name == "Signed Quality tool")
+            {
+                RequirePushToMainOnly(on);
+            }
             else
             {
                 Assert.Equal(["workflow_run"], triggers);
@@ -1174,6 +1188,18 @@ public class MergeRuleTests
             }
             Assert.DoesNotMatch(@"(statuses|checks):\s*write", File.ReadAllText(file!));
         }
+    }
+
+    [Fact]
+    public void The_main_push_only_exclusion_rejects_an_unguarded_dispatch()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var on = (YamlMappingNode)LoadWorkflow(Path.Combine(root, ".github", "workflows", "quality-tool.yml")).Children[new YamlScalarNode("on")];
+        RequirePushToMainOnly(on);
+
+        on.Add("workflow_dispatch", new YamlMappingNode());
+
+        Assert.Throws<Xunit.Sdk.EqualException>(() => RequirePushToMainOnly(on));
     }
 
     [Fact]
@@ -2596,8 +2622,8 @@ public class MergeRuleTests
 
     /// <summary>
     /// Just enough of GitHub's expression language for a job's <c>if</c>: (), !, ==, !=, &amp;&amp;
-    /// and ||, over string literals and context values, compared without regard to case as
-    /// GitHub does. A value the context doesn't hold is null, which equals no string.
+    /// and ||, over string and nonnegative integer literals and context values. Strings are
+    /// compared without regard to case as GitHub does. Missing context values are null.
     /// </summary>
     internal static class IfExpression
     {
@@ -2611,7 +2637,7 @@ public class MergeRuleTests
 
         public static object? Value(string condition, IReadOnlyDictionary<string, string?> context)
         {
-            var tokens = System.Text.RegularExpressions.Regex.Matches(condition, @"\s*(\(|\)|,|&&|\|\||==|!=|!|'(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.\-]*)\s*")
+            var tokens = System.Text.RegularExpressions.Regex.Matches(condition, @"\s*(\(|\)|,|&&|\|\||==|!=|!|'(?:[^']|'')*'|[0-9]+|[A-Za-z_][A-Za-z0-9_.\-]*)\s*")
                 .Select(m => m.Groups[1].Value).ToList();
             Assert.Equal(System.Text.RegularExpressions.Regex.Replace(condition, @"\s", ""), string.Concat(tokens).Replace(" ", "", StringComparison.Ordinal));
             var position = 0;
@@ -2671,6 +2697,8 @@ public class MergeRuleTests
                     return !Truthy(Primary());
                 if (token is "true" or "false")
                     return token == "true";
+                if (int.TryParse(token, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var number))
+                    return number;
                 if (token == "format")
                 {
                     Assert.Equal("(", tokens[position++]);
@@ -2703,7 +2731,7 @@ public class MergeRuleTests
 
         }
 
-        static bool Truthy(object? value) => value switch { bool b => b, string s => s.Length > 0, _ => false };
+        static bool Truthy(object? value) => value switch { bool b => b, int n => n != 0, string s => s.Length > 0, _ => false };
     }
 
     // The merge-rule GitHub App (docs/merge-rule-app.md).

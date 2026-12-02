@@ -18,15 +18,16 @@ internal static class UnpushedWork
 
     // inherited: variables added to the environment the git child would inherit, so a test can prove the GIT_* scrub without setting
     // anything on its own process (a process-wide GIT_DIR broke other test classes running git in parallel).
-    internal static bool Pending(string folder, IReadOnlyDictionary<string, string>? inherited)
+    internal static bool Pending(string folder, IReadOnlyDictionary<string, string>? inherited, TimeSpan? budget = null, Action? deadlineExpired = null)
     {
         var deadline = Stopwatch.StartNew();
+        var bound = budget ?? Bound;
         try
         {
             // The repository's own config must not hide work: untracked files and submodule changes always count.
-            if (Run(folder, deadline, inherited, "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none") is not { Length: 0 }) { return true; }
-            if (Run(folder, deadline, inherited, "stash", "list") is not { Length: 0 }) { return true; }
-            if (Run(folder, deadline, inherited, "for-each-ref", "--format=%(upstream)%00%(upstream:track)%00", "refs/heads") is not { } branches) { return true; }
+            if (Run(folder, deadline, bound, inherited, deadlineExpired, "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none") is not { Length: 0 }) { return true; }
+            if (Run(folder, deadline, bound, inherited, deadlineExpired, "stash", "list") is not { Length: 0 }) { return true; }
+            if (Run(folder, deadline, bound, inherited, deadlineExpired, "for-each-ref", "--format=%(upstream)%00%(upstream:track)%00", "refs/heads") is not { } branches) { return true; }
             // NUL-separated (upstream, track) pairs, one pair per branch; git ends each record with a newline.
             var fields = branches.Split('\0');
             for (var i = 0; i + 1 < fields.Length; i += 2)
@@ -35,15 +36,15 @@ internal static class UnpushedWork
                 if (upstream.Length == 0 || fields[i + 1].Contains("ahead") || fields[i + 1].Contains("gone")) { return true; }
             }
             // A detached HEAD has no branch row above: its commits still need an upstream to be safe.
-            return Run(folder, deadline, inherited, "rev-list", "--count", "@{upstream}..HEAD") != "0";
+            return Run(folder, deadline, bound, inherited, deadlineExpired, "rev-list", "--count", "@{upstream}..HEAD") != "0";
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return true; }
     }
 
     // null for any failure or for the deadline, so a failed or slow read is never taken for "nothing pending".
-    static string? Run(string folder, Stopwatch deadline, IReadOnlyDictionary<string, string>? inherited, params string[] args)
+    static string? Run(string folder, Stopwatch deadline, TimeSpan bound, IReadOnlyDictionary<string, string>? inherited, Action? deadlineExpired, params string[] args)
     {
-        if (deadline.Elapsed >= Bound) { return null; }
+        if (bound != Timeout.InfiniteTimeSpan && deadline.Elapsed >= bound) { deadlineExpired?.Invoke(); return null; }
         var info = StartInfo(folder, inherited, args);
         using var git = Process.Start(info) ?? throw new InvalidOperationException("git did not start");
         LastPid = git.Id;
@@ -53,15 +54,22 @@ internal static class UnpushedWork
         var all = Task.WhenAll(output, git.StandardError.ReadToEndAsync(), git.WaitForExitAsync());
         // A cancellation timer needs a pool worker; the synchronous deadline must still fire when
         // process/pipe work has occupied that pool.
-        var remaining = Bound - deadline.Elapsed;
         try
         {
-            if (remaining > TimeSpan.Zero && all.Wait(remaining))
+            if (WaitForGit(all, bound, deadline.Elapsed))
             { return git.ExitCode == 0 ? output.Result.Trim() : null; }
+            deadlineExpired?.Invoke();
         }
         catch (AggregateException) { /* A failed pipe or exit wait is pending work, never clean. */ }
         try { git.Kill(true); } catch (InvalidOperationException) { /* already gone */ }
         return null;
+    }
+
+    internal static bool WaitForGit(Task completion, TimeSpan bound, TimeSpan elapsed)
+    {
+        var unbounded = bound == Timeout.InfiniteTimeSpan;
+        var remaining = unbounded ? Timeout.InfiniteTimeSpan : bound - elapsed;
+        return (unbounded || remaining > TimeSpan.Zero) && completion.Wait(remaining);
     }
 
     internal static ProcessStartInfo StartInfo(string folder, IReadOnlyDictionary<string, string>? inherited, params string[] args)

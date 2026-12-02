@@ -333,6 +333,9 @@ public static class ProtocolVectors
 
     static void Sessions(VectorFileBuilder f)
     {
+        f.Record<PendingMessage>(Host)
+            .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
+        f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })
@@ -699,6 +702,15 @@ public static class ProtocolVectors
             .Valid("confirm", new StopResult(StopOutcome.Confirm, "this session is still working; the confirmation lapses in 10 s") { Confirm = "q2vU3dJ7n0x-AbC_9zYw1A", ConfirmSeconds = 10 })
             .Valid("refused", new StopResult(StopOutcome.Refused, "the session is elevated"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"paused","reason":"later"}""");
+        f.Record<ShowWindowRequest>(Client)
+            .Valid("a-session", new ShowWindowRequest(SessionId))
+            .Refused("not-an-object", "[]");
+        f.Record<ShowWindowResult>(Host)
+            .Valid("shown", new ShowWindowResult(ShowWindowOutcome.Shown))
+            .Valid("refused", new ShowWindowResult(ShowWindowOutcome.Refused, "the session has no current console process"))
+            .Valid("failed", new ShowWindowResult(ShowWindowOutcome.Failed, "the console window helper failed or stopped responding"))
+            .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"future","reason":"later"}""")
+            .Refused("not-an-object", "[]");
     }
 
     // ---- attachments ----
@@ -1284,9 +1296,10 @@ public static class ProtocolVectors
             .Valid("a-release", host)
             .Valid("a-version-not-recorded", new DiagnosticsHost(null, Dev: true, T0.AddHours(-2), 7200, DiagnosticsMissing.NotRecorded))
             .Refused("a-version-left-out", j => j.Remove("version"));
-        // The last restart is this process's start; why it restarted is not recorded (#802).
+        // The last restart is this process's start; its cause only where the host that left recorded one (#1964).
         var restart = new DiagnosticsRestart(T0.AddHours(-2), DiagnosticsMissing.NotRecorded);
-        f.Record<DiagnosticsRestart>(Host).Valid("this-process", restart);
+        f.Record<DiagnosticsRestart>(Host).Valid("this-process", restart)
+            .Valid("a-planned-restart", new DiagnosticsRestart(T0.AddHours(-2), null, DiagnosticsRestartCause.Watchdog));
         var relay = new DiagnosticsRelay(DiagnosticsRelayState.Connected, T0.AddHours(-1));
         f.Record<DiagnosticsRelay>(Host)
             .Valid("connected", relay)
