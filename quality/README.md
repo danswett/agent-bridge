@@ -25,6 +25,17 @@ planned, and is the source of truth the tooling below reads.
 | §8 | The plan, in phases |
 | §9 | Decisions for the owner |
 
+### Adding a native Quality command
+
+In the command's own file, annotate a static `int` handler taking
+`IReadOnlyList<string> args, TextWriter output` with
+`[QualityCommand("verb", Usage)]`, where `Usage` is its constant help text.
+The registry discovers handlers once at startup and supplies arguments without the verb.
+Parse new options in that file; do not edit `Program.cs` or its legacy shared option lists.
+Help order is the attribute's optional numeric order (default 100), then verb ordinally;
+existing commands keep their historical order. Duplicate verbs or invalid signatures fail startup.
+Add focused dispatch tests and update the full help snapshot in `CommandRegistryTests`.
+
 ## 1. Where we are (2026-11-02)
 
 The base is strong. CI already tests what ships, not just the code:

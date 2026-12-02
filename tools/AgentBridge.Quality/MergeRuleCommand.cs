@@ -297,6 +297,9 @@ static class MergeRuleCommand
         return new(head, baseCommit, dirty, otherRules);
     }
 
+    [QualityCommand("merge-rule", Usage, 7)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, GhCli.Instance);
+
     public static int Run(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout = null,
         Func<DateTimeOffset>? utcNow = null, Func<string, string?>? variable = null,
         Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead = null)
