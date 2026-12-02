@@ -34,6 +34,12 @@ public sealed record CopilotField(
 // Message is the question the prompt shows over its fields, as asked.
 public sealed record CopilotForm(IReadOnlyList<CopilotField> Fields, string? Message = null)
 {
+    // Set only after the call's event-stream arguments agree with the client's question.
+    internal bool QuestionVerified { get; private init; }
+
+    internal CopilotForm? VerifiedFor(Question question) =>
+        Matches(question) ? this with { QuestionVerified = true } : null;
+
     // Null with a reason when the prompt cannot be driven by keys from here.
     public static (CopilotForm? Form, string? Problem) Read(JsonElement arguments)
     {
@@ -191,6 +197,7 @@ public sealed record CopilotForm(IReadOnlyList<CopilotField> Fields, string? Mes
     // mean the keys would be planned for a different prompt, so nothing is typed.
     public bool Matches(Question question)
     {
+        if ((Message ?? "") != question.Message) { return false; }
         if (question.Fields.Count != Fields.Count) { return false; }
         for (var i = 0; i < Fields.Count; i++)
         {

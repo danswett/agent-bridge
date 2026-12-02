@@ -388,6 +388,7 @@ public static partial class CopilotFormScreen
     static string? Find(IReadOnlyList<string> rows, CopilotForm form, int index, Found found)
     {
         var headed = Enumerable.Range(0, rows.Count).Where(r => Heads(rows, r)).ToList();
+        if (headed.Count == 0 && form.QuestionVerified) { return Focused(rows, form, index, found); }
         if (headed.Count == 0 && !CopilotPermissionScreen.Ends(rows, rows.Count) && Clipped(rows, form) is >= 0 and var clipped) { return found.Fail(FormCheck.Tall, clipped, index > 0 ? TallLater : Tall); }
         if (headed.Count != 1) { return found.Fail(FormCheck.Heading, headed.Count > 1 ? headed[1] : -1, CopilotPermissionScreen.Ends(rows, rows.Count) ? Prompted : NotForm); }
         // The form's frame closes with the top's own rule again (`MIo`), and the frame is the
@@ -496,6 +497,48 @@ public static partial class CopilotFormScreen
         // above that (an option, or words typed into a field, reading "1. Yes") is the form's
         // own.
         return CopilotPermissionScreen.Ends(frame, headed[0] - 1) || rows.Skip(end + 1).Any(Permission) ? found.Fail(FormCheck.Prompted, end + 1, Prompted) : null;
+    }
+
+    // The question's identity comes from its still-pending main-agent call, not from text
+    // above the window. Here the screen only checks the keyboard model's focused field.
+    static string? Focused(IReadOnlyList<string> rows, CopilotForm form, int index, Found found)
+    {
+        if (CopilotPermissionScreen.Ends(rows, rows.Count)) { return found.Fail(FormCheck.Prompted, -1, Prompted); }
+        var bottom = rows.Count - 1;
+        while (bottom >= 0 && rows[bottom].Trim(' ').Length == 0) { bottom--; }
+        if (bottom < 0 || !IsRule(rows[bottom])) { return found.Fail(FormCheck.BottomRule, bottom, NotForm); }
+        var rule = rows[bottom].TrimEnd(' ');
+        // A visible top rule with another elicitation's heading is not a clipped Copilot form.
+        if (rows.Take(bottom).Any(r => r.TrimEnd(' ') == rule)) { return found.Fail(FormCheck.Heading, -1, NotForm); }
+        if (index < 0 || index >= form.Fields.Count || form.Fields[index].Label is null) { return found.Fail(FormCheck.Field, -1, NotForm); }
+        var field = form.Fields[index];
+        var frame = rows.Take(bottom).ToList();
+        var typed = field.Kind is CopilotFieldKind.Text or CopilotFieldKind.Number;
+        if (Hints(frame, 0, index, form.Fields.Count, typed) is not var (start, end, cancels))
+        {
+            return found.Fail(FormCheck.Hints, -1, NotForm);
+        }
+        if (frame.Skip(end + 1).Any(r => r.Trim(' ').Length > 0))
+        {
+            return found.Fail(FormCheck.Under, end + 1, frame.Skip(end + 1).Any(Permission) ? Prompted : Under);
+        }
+        var headings = new List<int>();
+        for (var r = 0; r < start; r++)
+        {
+            var at = r;
+            if (Drawn(frame, ref at, Headed(field), rule.Trim(' ').Length - 2) && at <= start) { headings.Add(at - 1); }
+        }
+        if (headings.Count > 1) { return found.Fail(FormCheck.FieldHeading, headings[1], NotForm); }
+        // A list may itself be taller than the window. Its heading then disappears too;
+        // the tracked field index and its hints still hold its value/index keyboard walk.
+        // A visible heading (including another field's) must not contradict that model.
+        if (headings.Count == 0 && (typed || frame.Take(start).Any(r =>
+            Indent(r) == Indent(rule) + 1 && r.TrimEnd(' ').EndsWith(':') && !r.TrimStart(' ').StartsWith('\u276F'))))
+        {
+            return found.Fail(FormCheck.FieldHeading, -1, NotForm);
+        }
+        (found.Heading, found.Hints, found.Cancels) = (headings.SingleOrDefault(-1), start, cancels);
+        return null;
     }
 
     static bool Permission(string row) => PermissionRow().IsMatch(row);

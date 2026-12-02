@@ -318,22 +318,22 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     phone-size PWA regression retains Red, Yes and Test after a refusal, enables retry, and
     unlocks the reply box after delivery. Its WebKit demo checks the UI retry path, not a
     live iPhone-to-host delivery; that remains a separate acceptance check.
-    A form taller than the session's window shows only its bottom: the CLI draws the question
-    whole, so a long one pushes the heading ("Copilot needs information.") and the top rule
-    above the window, and the screen read takes the visible rows alone. With no heading, the
-    rows are named as such a form (`tall`) when the last row drawn is a rule no row above
-    repeats (a form's top rule would) and above it is one of this question's field headings
-    over the hints that field draws; the answer is refused before any key, and no Esc, with
-    "This question is taller than the session window, so Slipgates cannot check it. Make the
-    window taller, or answer it at the machine." A 120 by 30 console showed so live, a
-    choice, a Yes/No and a text field under a long question, refused as the form gone
-    (#1123, #1193); the same form, read with the injector on another machine, is the test's
-    screen. Naming it lets no key go: what asked, and which question, are above the window.
-    Past the first field (a later field's box growing the form off the window), its reason is
-    "the question's form grew taller than the session window, so Slipgates could not check its
-    next field", inside the unconfirmed answer's reason, which says to finish at the machine.
+    A form taller than the session window no longer needs its question to fit on screen
+    ([#5051](https://github.com/danswett/agent-bridge/issues/5051)). Before typing, the host
+    verifies its message, field names/types/order and option values against the pending
+    main-agent call's own `events.jsonl` arguments and the question shown to the client.
+    Only that verified form may use the clipped-screen path: a bottom rule without a
+    matching visible top rule, nothing below it, and the keyboard model's field heading
+    and navigation hints. A list's heading may itself be offscreen; a visible conflicting
+    heading is refused. Text/number boxes still need their heading and readable input.
+    A whole visible form retains the stricter checks above, including the message.
+    The value/index keyboard walk, per-write call/prompt watches, screen-bound injection,
+    typed-word checks and transcript confirmation remain unchanged. No console resizing,
+    scrolling or live agent test is needed: the recorded 120 by 30 screen from
+    #1123/#1193 is replayed with an in-memory injector. An unverified form still reports
+    `tall` and lets no key go.
     What cannot be known beforehand (a permission prompt opening over a later field, or a
-    long field scrolling the form's heading off a short window) still stops the keys there:
+    long field scrolling its text box out of a short window) still stops the keys there:
     the answer is then `unconfirmed`, and its reason names the fields that were answered,
     the one typed into but not submitted, if any, and that the rest were not typed, for the
     person to finish the form at the machine. A screen that has settled
