@@ -9,6 +9,169 @@ public class MergeRuleTests
     const string Head = "abcdef0123456789abcdef0123456789abcdef01";
     const string Older = "0000000123456789abcdef0123456789abcdef01";
 
+    static (GhCli Client, List<IReadOnlyList<string>> Calls, List<TimeSpan> Delays, List<string> Log) ScriptedRead(
+        params (int Exit, string Out, string Err)[] answers)
+    {
+        var calls = new List<IReadOnlyList<string>>();
+        var delays = new List<TimeSpan>();
+        var log = new List<string>();
+        var client = new GhCli((args, _) =>
+        {
+            calls.Add(args);
+            return answers[Math.Min(calls.Count - 1, answers.Length - 1)];
+        }, delays.Add, log.Add);
+        return (client, calls, delays, log);
+    }
+
+    [Theory]
+    [InlineData("gh: HTTP 500")]
+    [InlineData("gh: HTTP 501")]
+    [InlineData("gh: HTTP 502")]
+    [InlineData("gh: HTTP 503")]
+    [InlineData("gh: HTTP 504")]
+    [InlineData("gh: HTTP 429")]
+    [InlineData("You have exceeded a secondary rate limit")]
+    [InlineData("read: connection reset by peer")]
+    [InlineData("i/o timeout")]
+    [InlineData("connection timed out")]
+    [InlineData("context deadline exceeded")]
+    [InlineData("net/http: TLS handshake timeout")]
+    [InlineData("remote error: tls: handshake failure")]
+    [InlineData("EOF")]
+    public void A_transient_body_read_uses_the_second_answer_and_logs_its_attempt_count(string error)
+    {
+        var (client, calls, delays, log) = ScriptedRead((1, "", error), (0, """{"total_count":1}""", ""));
+
+        using var doc = client.Rest("repos/o/r/actions/workflows/ci.yml/runs");
+
+        Assert.Equal(1, doc.RootElement.GetProperty("total_count").GetInt32());
+        Assert.Equal(2, calls.Count);
+        Assert.Equal([TimeSpan.FromSeconds(2)], delays);
+        Assert.Contains("after 2 attempts", Assert.Single(log), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Three_transient_answers_stop_with_the_attempt_count_and_bounded_backoff()
+    {
+        var (client, calls, delays, log) = ScriptedRead((1, "", "gh: HTTP 502"));
+
+        var error = Assert.Throws<InvalidOperationException>(() => client.Rest("repos/o/r/actions/workflows/ci.yml/runs"));
+
+        Assert.Contains("after 3 attempts", error.Message, StringComparison.Ordinal);
+        Assert.Equal(3, calls.Count);
+        Assert.Equal([TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5)], delays);
+        Assert.Empty(log);
+    }
+
+    [Fact]
+    public void The_third_answer_can_recover_after_a_truncated_answer_and_a_transient_error()
+    {
+        var (client, calls, delays, log) = ScriptedRead((1, "", "unexpected EOF"), (1, "", "gh: HTTP 503"), (0, "{}", ""));
+
+        using var doc = client.Rest("repos/o/r/actions/workflows/ci.yml/runs");
+
+        Assert.Equal(3, calls.Count);
+        Assert.Equal([TimeSpan.FromSeconds(5)], delays);
+        Assert.Contains("after 3 attempts", Assert.Single(log), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(0, "", "")]
+    [InlineData(0, " \t", "")]
+    [InlineData(1, "", "unexpected EOF")]
+    [InlineData(1, "", "unexpected end of JSON input")]
+    public void The_third_answer_can_recover_after_a_transient_error_and_a_truncated_answer(int exit, string stdout, string stderr)
+    {
+        var (client, calls, delays, log) = ScriptedRead((1, "", "gh: HTTP 503"), (exit, stdout, stderr), (0, """{"total_count":1}""", ""));
+
+        using var doc = client.Rest("repos/o/r/actions/workflows/ci.yml/runs");
+
+        Assert.Equal(1, doc.RootElement.GetProperty("total_count").GetInt32());
+        Assert.Equal(3, calls.Count);
+        Assert.Equal([TimeSpan.FromSeconds(2)], delays);
+        Assert.Contains("after 3 attempts", Assert.Single(log), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(0, "", "")]
+    [InlineData(1, "", "unexpected EOF")]
+    public void A_truncated_third_answer_does_not_extend_the_overall_attempt_cap(int exit, string stdout, string stderr)
+    {
+        var (client, calls, delays, log) = ScriptedRead(
+            (1, "", "gh: HTTP 503"), (1, "", "gh: HTTP 503"), (exit, stdout, stderr), (0, "{}", ""));
+
+        var error = Assert.Throws<InvalidOperationException>(() => client.Rest("repos/o/r/actions/workflows/ci.yml/runs"));
+
+        Assert.Contains("after 3 attempts", error.Message, StringComparison.Ordinal);
+        Assert.Equal(3, calls.Count);
+        Assert.Equal([TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5)], delays);
+        Assert.Empty(log);
+    }
+
+    [Theory]
+    [InlineData("gh: HTTP 401")]
+    [InlineData("gh: HTTP 403: secondary rate limit")]
+    [InlineData("gh: HTTP 404: unexpected EOF")]
+    [InlineData("gh: HTTP 422")]
+    [InlineData("gh: HTTP 400")]
+    [InlineData("gh: HTTP 505: timeout")]
+    [InlineData("x509: certificate signed by unknown authority")]
+    [InlineData("unknown error")]
+    public void Permanent_or_unrecognized_errors_are_not_retried(string message)
+    {
+        var (client, calls, delays, log) = ScriptedRead((1, "", message));
+
+        Assert.Throws<InvalidOperationException>(() => client.Rest("repos/o/r/actions/runs/7/jobs"));
+
+        Assert.Single(calls);
+        Assert.Empty(delays);
+        Assert.Empty(log);
+    }
+
+    [Fact]
+    public void A_status_post_with_a_502_is_never_retried()
+    {
+        var (client, calls, delays, _) = ScriptedRead((1, "", "gh: HTTP 502"));
+
+        Assert.Throws<InvalidOperationException>(() => client.PostStatus("o/r", Head, "success", "merge-rule", "ok", null));
+
+        Assert.Single(calls);
+        Assert.Empty(delays);
+    }
+
+    [Theory]
+    [InlineData("7", 7)]
+    [InlineData("120", 30)]
+    [InlineData("0", 0)]
+    [InlineData("invalid", 2)]
+    [InlineData("future", 30)]
+    [InlineData("past", 0)]
+    public void Rate_limit_retry_after_is_honored_and_capped_through_the_delay_seam(string header, int seconds)
+    {
+        header = header switch
+        {
+            "future" => DateTimeOffset.UtcNow.AddMinutes(2).ToString("r"),
+            "past" => DateTimeOffset.UtcNow.AddMinutes(-2).ToString("r"),
+            _ => header,
+        };
+        var (client, calls, delays, _) = ScriptedRead((1, "", $"gh: HTTP 429\nRetry-After: {header}"), (0, "{}", ""));
+
+        using var doc = client.Rest("repos/o/r/actions/workflows/ci.yml/runs");
+
+        Assert.Equal(2, calls.Count);
+        Assert.Equal([TimeSpan.FromSeconds(seconds)], delays);
+    }
+
+    [Fact]
+    public void A_truncated_rate_limit_response_still_honors_retry_after()
+    {
+        var (client, _, delays, _) = ScriptedRead((1, "", "gh: HTTP 429: unexpected EOF\nRetry-After: 9"), (0, "{}", ""));
+
+        using var doc = client.Rest("repos/o/r/actions/workflows/ci.yml/runs");
+
+        Assert.Equal([TimeSpan.FromSeconds(9)], delays);
+    }
+
     const string ConfigYaml = """
         base: main
         status_poster: github-actions
