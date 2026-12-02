@@ -72,6 +72,7 @@ public sealed class LiteDeliver(
         var body = envelope.Body;
         if (query && Lane is null && Composition?.Enabled() != true) { return Refused(LiteReceiver.Replay); }
         string safe;
+        string? preview = null;
         if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(Encoding.UTF8.GetBytes(text)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
         var id = target;
         Session? session = null;
@@ -96,8 +97,16 @@ public sealed class LiteDeliver(
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
         DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, durable) : lane!.Offer(offered, to, from, text, current, revoked, durable: durable);
-        try { safe = Escape(lane is null ? text : DeliveryEnvelope.NormalizeBody(text)); }
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable) : lane!.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable);
+        try
+        {
+            safe = Escape(lane is null ? text : DeliveryEnvelope.NormalizeBody(text));
+            if (lane is not null)
+            {
+                var newline = text.IndexOfAny(['\r', '\n']);
+                preview = Escape(DeliveryEnvelope.NormalizeBody(newline < 0 ? text : text[..newline])).Replace("\uFF20", "(at)", StringComparison.Ordinal);
+            }
+        }
         catch (ArgumentException) { return Refused(LiteCodes.NotReplyTarget); } // not valid Unicode
         var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId :
             $"{body.Principal.Machine}/{body.Principal.SenderId}");
@@ -303,7 +312,9 @@ public sealed class LiteDeliver(
     string? FromNodeId(string target) => FromNodeId(target, out _);
 
     // sawHold: discovery was held at either read, so a refusal is "retry", even if the hold has ended since.
-    string? FromNodeId(string target, out bool sawHold)
+    string? FromNodeId(string target, out bool sawHold) => FromNodeId(source, target, out sawHold);
+
+    internal static string? FromNodeId(ISessionSource source, string target, out bool sawHold)
     {
         sawHold = false;
         const string prefix = "agent_bridge_";
@@ -348,13 +359,14 @@ public sealed class LiteDeliver(
 
     // Claude's box is found by its rules; it shows a suggested prompt in an empty box that a screen read
     // cannot tell from typed words, so it is held to what the replier checks: on screen, no command waiting.
+    // Under a labeled top rule (#4791), as with strictClaude, it must be empty.
     async Task<bool> ComposerEmptyAsync(AgentKind agent, int pid, bool strictClaude, CancellationToken ct)
     {
         try
         {
             var screen = await injector.ReadScreenAsync(pid, ct);
             return screen.Rows is { } rows && (agent == AgentKind.Claude
-                ? ClaudeComposer.Find(rows) is { } box && (strictClaude ? box.Empty : !box.Content.StartsWith('/') && !box.Content.StartsWith('!'))
+                ? ClaudeComposer.Find(rows) is { } box && (strictClaude || box.Labeled ? box.Empty : !box.Content.StartsWith('/') && !box.Content.StartsWith('!'))
                 : CopilotInputBoxReader.Read(rows).Box is not null);
         }
         catch (Exception e) when (e is not OperationCanceledException) { return false; }

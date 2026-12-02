@@ -32,6 +32,7 @@ param(
     [switch] $FastRing,
     # Main can reuse completed product evidence for proven docs/ordinary-test-only changes.
     [switch] $MainPush,
+    [switch] $PullRequest,
     [Parameter(Mandatory)]
     [string] $Base,
     [Parameter(Mandatory)]
@@ -82,7 +83,8 @@ $ids = @($suites | ForEach-Object { $_.id })
 $productIds = @($ci['product'] ?? @())
 $productSuites = @($suites | Where-Object { $_.id -in $productIds })
 $testProjects = @($productSuites | Where-Object { $_.project } | ForEach-Object { $_.project } | Sort-Object -Unique)
-$whole = $selection.mode -in 'full', 'everything'
+$docsOnlyPr = $PullRequest -and $selection.documentationOnly -eq $true
+$whole = -not $docsOnlyPr -and $selection.mode -in 'full', 'everything'
 # GitHub's runner for each platform a product suite declares, in the order the matrix always had.
 $runners = [ordered]@{ 'linux-x64' = 'ubuntu-latest'; 'win-x64' = 'windows-latest'; 'win-arm64' = 'windows-11-arm' }
 $platforms = @($productSuites | ForEach-Object { $_.platforms })
@@ -122,6 +124,7 @@ $outputs = [ordered]@{}
 foreach ($job in $Jobs) {
     $runs = if ($job -in $Narrow -and $ring1) { Test-OwnReason $job } else { $ci.ContainsKey($job) }
     if ($MainPush -and $job -eq 'product' -and -not $whole -and $selection.nonProductOnly -eq $true) { $runs = $false }
+    if ($docsOnlyPr -and $job -in 'product', 'app', 'app-installer') { $runs = $false }
     $outputs[$job] = if ($runs) { 'true' } else { 'false' }
 }
 $outputs['suites'] = ConvertTo-JsonArray $ids
@@ -158,6 +161,7 @@ if ($FastRing) {
     $md.Add("")
 }
 $md.Add("Ring $Ring over $($selection.files.Count) changed file(s) from $(Text $selection.source). Mode: **$($selection.mode)**.")
+if ($docsOnlyPr) { $md.Add("Documentation-only PR: product and app shards are skipped; their existing aggregate gates still report success. Shipped project inputs and selection roots are never documentation-only.") }
 $nativeCount = @($suites | Where-Object validationPlan -eq 'native').Count
 $haCount = @($suites | Where-Object validationPlan -eq 'ha-compatibility').Count
 $md.Add("Validation plans (reporting only): native=$nativeCount, ha-compatibility=$haCount.")

@@ -10,6 +10,17 @@ A restart recovers authenticated never-handed-off payloads after rechecking acco
 A possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
 
+## Native pending-queue read (part of https://github.com/danswett/agent-bridge/issues/4891)
+A person's `session.get { id, include: "queue" }` can observe a bounded snapshot of
+the current host lane: sender display, queued time/age, priority, normalized body
+size and first-line preview. See [the read contract](protocol/v1-sessions.md#sessionget).
+This is observation only: no dispatch, admission, journal write or authority changes.
+The existing lane must already be built and enabled; otherwise availability is false.
+Previews remain memory-only and disappear on restart. The journal contains metadata,
+not queued text; authenticated protected payloads restore eligible never-handed-off
+messages as described below. Fleet-wide registry propagation remains deferred.
+No UI or queue actions are added.
+
 ## Never-full lanes (https://github.com/danswett/agent-bridge/issues/4877)
 The lane no longer has a per-target item-count ceiling: normal, fyi, owner and system
 offers are not refused or dropped because 50 queueable or 10 urgent items are waiting.
@@ -33,6 +44,9 @@ Unknown evidence holds; positive account/incarnation revocation drops through th
 An unreadable payload is logged and its UUID held unconfirmed, without blocking unrelated queue files.
 While disabled, discovery-triggered recovery probes read settings at most every 30 seconds; ingress still reads afresh.
 Recovery supplies no receiver capability: recovered agent urgent must pass the existing lapse/demotion path.
+Startup dispatch waits until both app Stop checks pass, reply fences are installed and the host serves.
+Recovery preserves latest lane-entry order, latches observed revocation and shares per-agent discovery resolution.
+A discovery event inside the disabled-probe cooldown retains one deferred wake, rather than losing the final transition.
 Per-sender retention/coalescing remain dependent work; this core group stays draft until they are complete.
 
 At a safe point, production dispatch takes a FIFO prefix of the selected urgent or
@@ -62,6 +76,52 @@ a closed cause, never message text. `State`, `Question`, `Journal`, `ReplayFull`
 `TargetCap` (legacy admission) and `Rate` distinguish previously flattened busy
 causes. A receiver `Delivery` row is the callback boundary; LiteDeliver logs its
 specific guard separately. Memory-only `pending` is not durable `queued` acceptance.
+
+## Relay custody foundation (unwired)
+For [relay store-and-forward](https://github.com/danswett/agent-bridge/issues/5062),
+`RelayMessageQueue` supplies conditional shared-storage acceptance, per-session
+heads, request-binding deduplication and sender-scoped receipts. Its inert
+reconnect coordinator advances a session only after a durable host confirmation.
+Each confirmation wait expires after five seconds, retaining an unconfirmed head
+while allowing other sessions to be offered. Admission reserves each queued entry's
+possible retirement growth, so an acknowledgement fits even for tiny capsules.
+Explicit host acknowledgement commits ciphertext retirement; a socket send never does.
+No runtime caller, backend registration or capability advertisement uses it.
+Its document ceiling and retained receipts are foundation bounds, not approved
+production retention or the complete never-full solution. Durable admission,
+relay wire/reconnect and durable host-lane integration remain separate slices.
+An optional `messageTtl` (unset by default) expires queued entries on queue operations,
+committing sender-scoped `failed:expired` receipts before returning or forwarding.
+Expiry means no host acknowledgement committed before the TTL transition, not proof
+that the host never wrote the message: an acknowledgement may be late or lost.
+Retries must keep the original request id; never resend an expired message under a new id.
+Receipts are never purged: document bytes still impose a permanent mailbox lifetime
+ceiling. Configurable admission quotas, sender fairness, account ceilings and timed
+receipt retention remain deferred; no production limit or retention policy is activated.
+
+`DurableMessageCapsule` is an unwired, independently decryptable encryption-only
+foundation using existing P-256 device agreement, HKDF-SHA256 and AES-256-GCM.
+Versioned AAD binds account, sender host/principal, target host/session/incarnation
+and request. Missing or changed target keys refuse visibly; no resealing occurs.
+Decryption is not sender authentication or delivery authority. The separate durable
+admission profile (sender proof/signature/hash and current account/kill/device/grant
+checks) and host lane adapter remain deferred. No priority,
+prompt approval, grant renewal or `agentStoreForwardV1` advertisement is enabled.
+
+`RelayTargetKeyStore` is an inert conditional store, rechecking an authenticated
+caller's current trusted roster on publish/lookup. Its hostSign low-S DER signature
+uses roster `Framing.F` over the v1 label, account, generation, host, invariant decimal
+key version and public ECDH point, in that order. Versions increase within that binding;
+same-version publication is idempotent. Missing keys return `key-unavailable`;
+a pinned version mismatch returns `key-changed`, never resealing an existing capsule.
+Fixed refusals: `record` (invalid shape), `account-mismatch`, `host-mismatch`,
+`generation-mismatch`, `device-unapproved`, `signature`, `version-rollback`,
+and `unavailable` (storage/contended CAS). State is shared through `IRosterStore`;
+reopening needs no local cache. No production trust source or wire handler is added.
+Serving hosts whose signer keys collide also refuse as `device-unapproved`.
+Record-version advances retain the roster ECDH key: replacing it changes host id
+under the capsule contract. Cross-identity key replacement and sender wiring remain deferred.
+
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."
@@ -391,6 +451,7 @@ Status: DRAFT. The flag is proposed and defaults off; slice B (#3843) is merged 
 For a Claude target on the default transport, a **busy** session (`Working`, no pending `Question`) is not refused: Lite sends with `RequireIdle=false`, the relay types once and Claude Code queues it. Copilot, Codex, the urgent lane and the lane journal are unchanged. Flag `agentMessaging.claudeBusyQueue`, default off, own-account only, ANDed with `liteKill.On`, read afresh, fail closed. Kept: rate limit, pending `Question` refusal, unknown status refusal, `StillCurrent` fence before the first key, `KeysGoing`, and `KeySend.Expect` (the keys are held to the box's rows as read).
 ### Composer guard: owner decision (a), Nov 22, 2026 PT
 Recorded by Chief S16 ([comment](https://github.com/danswett/agent-bridge/pull/3828#issuecomment-7094450173)) and relayed by Engineering R9; not yet in owner-decisions.md. Keep the `composerNotEmpty` guard, type past Claude's suggested-prompt placeholder, refuse if unsure, never type over a real draft. **Recognition is UNPROVEN:** the repo records that a screen read cannot tell Claude's suggestion from typed words (LiteDeliver.cs ~237, ReplyService.cs ~765, host-replies.md line 277), and today's Claude check refuses only a box starting with `/` or `!`. So the rule is: refuse unless the box is positively empty or shows exactly the known hint (`ClaudeComposer.QueuedHint`, `Press up to edit queued messages`). Slice C (#3865) implements this and proves that hint text from a real screen before the flag can be armed; until then busy sends to a non-empty box are refused.
+**A labeled top rule ([#4791](https://github.com/danswett/agent-bridge/issues/4791); the cause is a hypothesis, not reproduced):** a Claude box under a top rule that carries a short label is found, and is typed into only while empty or showing that hint, **with the flag off too**; otherwise `composerNotEmpty`, no keys. The exact shape is in [host-replies.md](host-replies.md#claude-code-and-codex).
 ### Risks
 1. **Duplicate or ambiguous handoff.** Claude is not on the lane, so there is no `handoff` journal. After any key goes, an unknown result is never resent by the relay or `reply-session.ps1`, and never falls back to HA. A retry is allowed only for a refusal, which means nothing was typed ([reply-deduplication.md](design/reply-deduplication.md); [agent-lite.md](protocol/agent-lite.md)).
 2. **Screen Expect.** The screen redraws while Claude works; confirmation is the transcript, not the screen.

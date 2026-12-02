@@ -236,7 +236,7 @@ public sealed class LaunchRequestStore
             var stateText = Json.Str(item, "state");
             LaunchRequestState? state = Enum.GetValues<LaunchRequestState>().Where(s => Name(s) == stateText).Select(s => (LaunchRequestState?)s).FirstOrDefault();
             if (!IsValidId(id) || state is not { } known || !IsHash(hash)
-                || Json.Time(item, "queuedAt") is not { } queued || Json.Time(item, "changedAt") is not { } changed || changed < queued
+                || Time(item, "queuedAt") is not { } queued || Time(item, "changedAt") is not { } changed || changed < queued
                 || (session is not null && !IsToken(session, 128)) || (code is not null && !IsToken(code, 128))
                 || (known == LaunchRequestState.Launched) != (session is not null)
                 || (known is LaunchRequestState.Refused or LaunchRequestState.Failed) != (code is not null)
@@ -255,13 +255,26 @@ public sealed class LaunchRequestStore
             {
                 var id = Json.Str(item, "id");
                 var hash = Json.Str(item, "textHash");
-                if (!IsValidId(id) || !IsHash(hash) || Json.Time(item, "finishedAt") is not { } at || records.ContainsKey(id!) || !used.TryAdd(id!, new(hash!, at)))
+                if (!IsValidId(id) || !IsHash(hash) || Time(item, "finishedAt") is not { } at || records.ContainsKey(id!) || !used.TryAdd(id!, new(hash!, at)))
                 {
                     return null;
                 }
             }
         }
         return (records, used);
+    }
+
+    // Unlike tolerant transcript timestamps, persisted dedupe evidence must name a complete instant.
+    static DateTimeOffset? Time(JsonElement item, string name)
+    {
+        var text = Json.Str(item, name);
+        return text is { Length: >= 20 }
+            && (text[19] != '.' || text.Length > 20 && char.IsAsciiDigit(text[20]))
+            && DateTimeOffset.TryParseExact(text,
+                ["yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
+                    "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz"],
+                CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var time)
+            ? time : null;
     }
 
     static bool IsHash([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] string? s) => s is { Length: 64 } && s.All(char.IsAsciiHexDigitLower);

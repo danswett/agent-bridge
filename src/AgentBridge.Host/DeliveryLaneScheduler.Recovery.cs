@@ -13,7 +13,7 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync)
         {
             var items = payloads.ToDictionary(item => item.Request);
-            // Journal insertion order preserves FIFO even for offers with identical receipt timestamps.
+            // Lane-entry order includes demotions, even when receipt timestamps tie.
             foreach (var record in journal.PendingRecords())
             {
                 if (!Guid.TryParseExact(record.Header.Id, "D", out var id) || !items.TryGetValue(id, out var saved) ||
@@ -21,7 +21,8 @@ internal sealed partial class DeliveryLaneScheduler
                     !journal.RecoverPending(saved.Target, id, saved.Body, out var header) || header is null)
                 { continue; }
                 var fence = authority(saved);
-                fences[(saved.Target, header.Id)] = (saved.Sender, fence.Current, fence.Revoked);
+                var revoked = false;
+                fences[(saved.Target, header.Id)] = (saved.Sender, fence.Current, () => revoked |= fence.Revoked());
                 if (!sessions.TryGetValue(saved.Target, out var lanes)) { sessions[saved.Target] = lanes = new(); }
                 var sender = saved.Sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent;
                 (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender));

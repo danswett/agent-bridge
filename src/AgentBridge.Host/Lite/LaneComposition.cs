@@ -32,6 +32,8 @@ internal sealed class LaneComposition : IDisposable
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
     DeliveryJournal? journal;
     long? recoveryProbe;
+    ITimer? recoveryWake;
+    bool disposed;
     DeliveryLaneScheduler? scheduler;
     string? refusal;
     int draining;
@@ -79,6 +81,7 @@ internal sealed class LaneComposition : IDisposable
         DeliveryLaneScheduler ready;
         lock (sync)
         {
+            if (disposed) { return new(LaneStatus.Refused, null, "lane delivery is disposed"); }
             if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
             if (scheduler is not null) { return new(LaneStatus.Ready, scheduler); }
             try
@@ -107,12 +110,12 @@ internal sealed class LaneComposition : IDisposable
     }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
-        Func<bool>? revoked = null, DeliveryQueueItem? durable = null)
+        Func<bool>? revoked = null, string? preview = null, DeliveryQueueItem? durable = null)
     {
         if (Resolve() is not { Status: LaneStatus.Ready, Scheduler: { } lane })
         { return new(DeliveryOfferState.Refused, $"Target {target}: lane delivery is not available."); }
         // The scheduler keeps this predicate for every later fence, so it must carry the switches too.
-        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, durable: durable);
+        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, preview: preview, durable: durable);
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
         return status;
     }
@@ -124,15 +127,30 @@ internal sealed class LaneComposition : IDisposable
         if (recovery is null) { return []; }
         lock (sync)
         {
+            if (disposed) { return []; }
             var now = Time.GetTimestamp();
-            if (scheduler is null && recoveryProbe is { } at && Time.GetElapsedTime(at, now) < TimeSpan.FromSeconds(30)) { return []; }
+            if (scheduler is null && recoveryProbe is { } at && Time.GetElapsedTime(at, now) < TimeSpan.FromSeconds(30))
+            {
+                recoveryWake ??= Time.CreateTimer(_ => RecoverLater(), null,
+                    TimeSpan.FromSeconds(30) - Time.GetElapsedTime(at, now), Timeout.InfiniteTimeSpan);
+                return [];
+            }
+            recoveryWake?.Dispose(); recoveryWake = null;
             recoveryProbe = now;
+        }
+        void RecoverLater()
+        {
+            lock (sync) { recoveryWake?.Dispose(); recoveryWake = null; }
+            foreach (var target in RecoverTargets()) { Raise(Offered, target); }
         }
         return Resolve().Scheduler?.PendingTargets() ?? [];
     }
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 
     public bool HasPending(string session) => Built?.HasPending(session) == true;
+
+    public SessionQueue ReadQueue(string session) =>
+        Enabled() ? Built?.ReadQueue(session) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
 
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true; } } }
 
@@ -179,5 +197,5 @@ internal sealed class LaneComposition : IDisposable
         catch (Exception e) when (e is not OutOfMemoryException) { log($"lane subscriber failed ({e.GetType().Name}); delivery is unaffected"); }
     }
 
-    public void Dispose() { lock (sync) { journal?.Dispose(); } }
+    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; journal?.Dispose(); } }
 }

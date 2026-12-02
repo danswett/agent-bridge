@@ -17,7 +17,7 @@ internal sealed partial class DeliveryLaneScheduler
     internal DeliveryQueueStore? QueueStore { private get; init; }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
-        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
+        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
         DeliveryQueueItem? durable = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
@@ -61,6 +61,7 @@ internal sealed partial class DeliveryLaneScheduler
                 header = header with { Priority = decision.Priority };
                 if (decision.Priority == "urgent") { granted = receiver; }
             }
+            LatchJournalUncertainty();
             if (uncertain) { throw new InvalidOperationException("The delivery journal is uncertain; no offer can be saved."); }
             if (QueueStore is not null && durable is not null)
             {
@@ -68,7 +69,7 @@ internal sealed partial class DeliveryLaneScheduler
                 recoverable.Add(request);
             }
             fences[(target, id)] = (sender, current, Revoked);
-            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted);
+            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted, preview);
             return Query(request, target, sender);
         }
     }

@@ -144,6 +144,18 @@ agent-bridge-host shadow summary [--days 7] [--gate] [--json]
 
 ## Running it
 
+### Staged native tooling
+
+The Quality tool's `shadow-task-xml --user USER --launcher PATH --description TEXT
+[--delay DURATION] [-- ARGUMENT...]` command prints the shadow logon task XML
+offline. Arguments after `--` are the launcher's ordered arguments; `--delay PT1M`
+adds the comparison task's one-minute logon delay. It never registers tasks,
+starts processes, reads profile configuration, or changes the live installation.
+This is only the XML-generation slice of the native port: the PowerShell installer,
+its tests and all current callers below remain in use until their separate migration.
+
+### Current installer
+
 On the machine being cut over (a dev VM first), as the user agent-ha-bridge runs for,
 from a checkout of the commit to be compared, in PowerShell 7, not elevated, and from an ordinary terminal: inside an agent session agent-bridge-host refuses to change its own config (#44), and the install stops saying so:
 

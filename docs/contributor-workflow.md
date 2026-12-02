@@ -164,8 +164,8 @@ needs a migration plan, not a silent exception.
 
 GitHub's ruleset needs 0 unresolved threads, so threads left only by the Copilot or
 Codex reviewer bots would block a merge. Once the PR has its receipts on the head,
-`pwsh quality/resolve-bot-threads.ps1 -Pr <n>` lists the threads whose every comment
-came from those bots (a dry run); add `-Apply` to resolve them with GraphQL
+`dotnet run --project tools/AgentBridge.Quality -c Release -- resolve-bot-threads --pr <n>` lists the threads whose every comment
+came from those bots (a dry run); add `--apply` to resolve them with GraphQL
 `resolveReviewThread`. It refuses without the receipts, and never touches a thread a
 person commented in.
 

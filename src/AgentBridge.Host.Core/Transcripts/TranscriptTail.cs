@@ -54,6 +54,10 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
 
     public long Offset => _offset;
 
+    // I/O success does not recover state omitted by a skim or dropped line. Only a
+    // restart that parses the entire transcript can establish complete evidence.
+    public bool Complete { get; private set; }
+
     // Tests: how many times the file was opened.
     internal int Opens { get; private set; }
     // Tests: run once a read has parsed what it found, before it notes where it stopped.
@@ -118,6 +122,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         if (restart)
         {
             sink.Reset();
+            Complete = true;
             _offset = 0;
             _aligned = true;
             _anchorLength = 0;
@@ -133,6 +138,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         var aligned = _aligned;
         if (parseFrom > from)
         {
+            Complete = false;
             var skimEnd = Math.Min(parseFrom, from + options.MaxSkimBytes);
             // Lines that start before the window are skimmed whole, so the line straddling
             // its edge is neither lost nor seen twice.
@@ -232,7 +238,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
                             }
                             if (!whole.IsEmpty) { onLine(whole); }
                         }
-                        if (oversized) { sink.Dropped(head.Line()); }
+                        if (oversized) { Complete = false; sink.Dropped(head.Line()); }
                     }
                     dropping = false;
                     oversized = false;

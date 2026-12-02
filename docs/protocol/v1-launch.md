@@ -63,6 +63,7 @@ Request `data`: `{}`. Result, what `session.launch` can name on this machine now
 | `agents[].defaults` | What the machine starts it with when a launch does not say: `model`, `effort`, `context`, `profile`. Absent means the agent's own |
 | `agents[].attachments` | The opening prompt can carry attachments (Copilot and Agency, with `sessions.attach`) |
 | `agents[].needsPrompt` | It creates its session only on a first message (Codex), so a launch must carry a prompt |
+| `agents[].oneShot` | `true` only for direct Copilot on a host supporting the opt-in non-interactive mode below. Omitted from local-agent options while that route is held. Absent means unsupported; never infer support from `kind` |
 | `workspaces` | The folders approved at the machine that exist now, at most 64. `label` is what a launch names; `isolate` means each new session starts in a git worktree of its own |
 | `resumable` | Sessions that can be resumed, newest first, at most 50 (12 by default): ended (never live), and only those whose folder is in an approved workspace or a worktree the host made for one. None of an agent whose discovery is held ([below](#while-discovery-is-held)). `launcher` resumes it; `title` is at most 120 characters, unique in the list. Whether a folder is approved is checked one session at a time, newest first, and the whole `launch.options` call has a budget of 60 seconds from its start: a session whose folder was not checked by then is left out, never offered unchecked, so a slow folder check (a stuck `git`) shortens this list rather than holding the answer past a client's deadline. The host logs how many were left out, and says so in `resumableIncomplete` (below). `session.launch` and a restore have no such budget |
 | `resumableIncomplete` | Present only when sessions were left out of `resumable` because their folders were not checked within the budget, so a client can tell a partial list from a full one; absent when every candidate was checked, so existing clients are unaffected. `omitted` is how many (an integer, at least 1; a record with 0 or fewer is read as absent) and `reason` why: `deadline` is the only value v1 sends, and a client treats any value the same. It never carries a title, folder or path. A client shows one quiet line (for example "Some sessions are not shown yet") with a way to reload, never a count of titles |
@@ -98,7 +99,7 @@ Request `data`:
 | `agent` | A launcher `id` from `launch.options`. Absent: the machine's default; for a resume, the launcher the session lists |
 | `workspace` | A workspace `label`. Absent: the machine's default. Not with `resume` |
 | `resume` | A `resumable` session's `id`, to reopen it in its own folder, instead of starting a new one |
-| `fleetName` | Optional exact name from the fixed SG launch list ([Names](../design/fleet-session-registry.md#names)), only for a new host-created session, never `resume` or `transfer`. Outside-list names, live duplicates or a disabled/unreadable launch rule are refused before starting. Names grant no trust or routing authority |
+| `fleetName` | Optional generic display name: 1-64 ASCII letters, digits, space or `_.+()-`, without surrounding whitespace. Only for a new host-created session, never `resume` or `transfer`. Invalid names, live duplicates or a disabled/unreadable launch rule are refused before starting. Saved only after registration; capture failure returns unconfirmed, never silently overwrites a person rename. Names grant no trust or routing authority |
 | `transfer` | With `sessions.transfer`: `{ from, session, command }`, a session from another machine of the account, brought here and resumed under a new id in `workspace`, which it then requires ([v1-transfer.md](v1-transfer.md)). Not with `resume` |
 | `profile` | Agency only: one of its `profiles`. Absent: its default |
 | `model`, `effort`, `context` | One of the agent's values, or `""` for the agent's own default over the machine's. Absent: the machine's default (`agents[].defaults`) |
@@ -107,6 +108,8 @@ Request `data`:
 | `coordinatorRole` | A PERSON's launch only (the app's Role box): the role a coordinator session (a lead, Quality, SRE, the Chief) is recorded with, letters, digits and hyphens, at most 64, for a new session only. It narrows no MCP servers (unlike `role`) and is only recorded in the launch record, which `fleet.resume` reads (docs/design/agent-resume.md). A launch by an agent or a script that carries it is refused. When the machine lists roles in `agents.resume.roles`, a person's launch naming a role not in that list is refused as a typo, saying which roles are allowed; with no list the role is recorded and has no authority |
 | `sessionRole` | Optional, only for a new session (not with `resume` or `transfer`): the one value a launch may say is `one-shot` (a worker that is done after its task); anything else is refused. The fleet roster ([roster.md](roster.md)) publishes `one-shot`, or `lead` for a session whose launch record carries a coordinator role: that comes only from a person's `coordinatorRole` above, and it reads `lead` whatever else is recorded. Separate from `role`: it narrows no MCP server and no host path allows anything because of it. A session never sets or changes its own. Any launcher, an agent included, may record only `one-shot`, on its own new session. A resume, restore or transfer keeps only what this machine's own record already says for that session. **Absent means unknown, and a reader must refuse unknown**; sessions launched before this field stay unknown, unless a person gave one a coordinator role. A forgeable (same-user-writable) field can only BLOCK, never UNLOCK. See the [design](../design/session-role.md). An agent's `session.launch`, a fleet script's launch and a Home Assistant launch request may carry it; grant and remote fleet launches do not yet |
 | `prompt` | The opening prompt, at most **16 KiB** of UTF-8. Optional, except for an agent with `needsPrompt` |
+| `oneShot` | Optional boolean, default off. `true` requires explicit `agent: "copilot"`, a non-empty flattened prompt and a new session (no `resume` or `transfer`); `fleetName` and configured `extraArgs` are refused before starting a process. A completed turn may never be listed for naming. Runs `-p` with `--no-ask-user` instead of `-i`, so the CLI exits after its turn. Send only when that agent advertises `oneShot: true`. This launch mode is separate from the roster's `sessionRole` and grants no ending authority |
+| `displayRole` | Optional explicit launcher claim: `lead`, `builder`, `reviewer` or `helper`, only on a new session (not resume/transfer). Also accepted by native `fleet.launch` grant input. This opts into relay-visible display metadata when fleet sharing is on. Same-session resume/restore keeps agreeing host-recorded metadata; no successor inherits it. Unknown/legacy sessions stay unknown. Separate from `sessionRole`, `role` and `coordinatorRole`: never grants lifecycle, routing, holder or launch authority |
 | `attachments` | Optional, for an agent with `attachments`: files the same device sent with `attachment.start` and `attachment.chunk` first, at most 10, as for a reply ([Attachments](v1-sessions.md#attachments)) |
 
 **The prompt goes whole.** A launch takes the prompt on the agent's command line, in one
@@ -142,6 +145,18 @@ context, permissions, transfer }`, where `cwd` is where the agent starts (a new 
 isolated workspace, with `worktree: true`), and `transfer`, for a session brought from another
 machine, is `{ from, session, bytes }` with `resume` its new id here. A client treats an outcome it does not know as
 `unconfirmed`: something may have started.
+
+For `oneShot: true`, `launched.oneShot` is `true`. A fresh, readable transcript
+showing this session's own activity since process start, with no open question or
+permission request, proves `started` without an interactive composer. This also
+covers a session that completed and exited between discovery passes. `started`
+proves launch, not successful review, exit code or verdict delivery. No activity,
+old activity or an open question is not proof; existing failure/unconfirmed
+handling applies. The live registry is not populated with a synthetic session:
+after exit it can be empty while the retained launch outcome remains `started`.
+Once launch is proved, later missing or blocked transcript evidence does not
+downgrade it. Transcript confirmation does not register a session; a running
+undiscovered launch remains pending for discovery while it is followed.
 
 **Trust is a person's to answer.** An agent may ask, before its session registers, whether to
 trust the folder (Copilot's "Confirm folder trust", Claude's "Do you trust this folder?",

@@ -93,7 +93,7 @@ public static class GrantCommands
                     Common(agents.Select(a => a.Efforts)), Common(agents.Select(a => a.Contexts)),
                     inbound.AllowAllLaunch ? ["ask", "allowAll"] : ["ask"]);
                 var limits = settings.Agents.Limits.Launch;
-                if (candidate.Subjects.Any(s => settings.Agents.ExcludedSessions.Contains(s.Session)))
+                if (candidate.Subjects.Any(s => settings.Agents.Excludes(s.Session)))
                 { error.WriteLine("refused: excluded subject"); return 4; }
                 policy = new(identity.Account.AccountId, new(device, profile), candidate.Subjects[0], scope,
                     new(Math.Min(limits.LaunchesPerOriginPerHour, limits.LaunchesPerMachinePerHour), 5000, limits.LiveAgentLaunched),
@@ -162,7 +162,7 @@ public static class GrantCommands
             output.WriteLine(JsonSerializer.Serialize(listed.Grants.Select(g => new
             {
                 g.Id, g.Generation, g.Issuer.Account, g.Issuer.Device, g.Issuer.Digest, g.Subjects, g.Actions,
-                g.Scope, g.Caps, g.ExpiresAt, g.AllowAllLaunch
+                g.Scope, g.Caps, g.ExpiresAt, g.UntilRevoked, g.AllowAllLaunch
             }), ProtocolJson.Options));
             return 0;
         }
@@ -180,15 +180,15 @@ public static class GrantCommands
         if (disk?.Refusal() is { } low) { return Fail(low); }
         var current = policy();
         var parsed = GrantValidator.Parse(read(file), current.Scope);
-        if (!parsed.Valid || parsed.Grant is not { ExpiresAt: not null } grant)
-        { return Fail($"explicit valid subjects, scope, caps and expiry required ({parsed.Reason})", 2); }
+        if (!parsed.Valid || parsed.Grant is not { } grant)
+        { return Fail($"explicit valid subjects, scope, caps and lifetime required ({parsed.Reason})", 2); }
         var now = (time ?? TimeProvider.System).GetUtcNow();
         grant = grant with { Issuer = new(current.Account, current.Audience.Device, "AQ", grant.Issuer.IssuedAt, new('0', 64)) };
         var valid = GrantValidator.Validate(grant, current.Scope);
         if (!valid.Valid || !Within(grant, current, now) || grant.Scope.Machines.Length != 1
             || grant.StopTargets is { IsDefault: false, Length: > 0 })
         { return Fail("grant exceeds receiving host policy"); }
-        grant = valid.Grant! with { Roles = grant.Roles.IsDefault ? [] : grant.Roles,
+        grant = valid.Grant! with { ExpiresAt = GrantValidator.Expiry(valid.Grant!), Roles = grant.Roles.IsDefault ? [] : grant.Roles,
             StopTargets = grant.StopTargets.IsDefault ? [] : grant.StopTargets };
         // Digest covers the complete normalized document except the proof and digest themselves.
         var body = JsonSerializer.SerializeToUtf8Bytes(grant with
@@ -212,7 +212,8 @@ public static class GrantCommands
 
     static bool Within(GrantDocument grant, HostPolicySnapshot policy, DateTimeOffset now) =>
         grant.Account == policy.Account && grant.Audience == policy.Audience && policy.LaunchAllowed
-        && (!grant.Actions.Contains("stop") || policy.StopAllowed) && grant.Issuer.IssuedAt <= now && grant.ExpiresAt > now
+        && (!grant.Actions.Contains("stop") || policy.StopAllowed) && grant.Issuer.IssuedAt <= now
+        && (GrantValidator.Expiry(grant) is not { } expiry || expiry > now)
         && (!grant.Scope.Permissions.Contains("allowAll") || grant.AllowAllLaunch && policy.AllowAll)
         && grant.Caps.Hourly <= policy.Caps.Hourly && grant.Caps.Daily <= policy.Caps.Daily && grant.Caps.Live <= policy.Caps.Live;
 

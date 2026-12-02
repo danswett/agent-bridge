@@ -250,13 +250,12 @@ public sealed class GrantCommandsTests : IDisposable
     [Theory]
     [InlineData("caps")]
     [InlineData("hourly")]
-    [InlineData("expiresAt")]
     [InlineData("wide")]
     [InlineData("digest")]
     [InlineData("scope")]
     [InlineData("subject")]
     [InlineData("lifetime")]
-    public void Missing_caps_expiry_wider_policy_or_wrong_confirmation_never_installs_a_grant(string fault)
+    public void Missing_caps_invalid_lifetime_wider_policy_or_wrong_confirmation_never_installs_a_grant(string fault)
     {
         var json = JsonNode.Parse(JsonSerializer.Serialize(Grant(), ProtocolJson.Options))!;
         if (fault is "caps" or "expiresAt") { json.AsObject().Remove(fault); }
@@ -264,9 +263,39 @@ public sealed class GrantCommandsTests : IDisposable
         if (fault == "wide") { json["caps"]!["hourly"] = 4; }
         if (fault == "scope") { json["scope"]!["models"] = new JsonArray("unknown"); }
         if (fault == "subject") { json["subjects"]![0]!["session"] = "SG Builder"; }
-        if (fault == "lifetime") { json["expiresAt"] = clock.GetUtcNow().AddHours(25); }
+        if (fault == "lifetime") { json["expiresAt"] = clock.GetUtcNow(); }
         Assert.NotEqual(0, Run(["grants", "issue", "document.json"], json.ToJsonString(), confirm: d => fault == "digest" ? new('b', 64) : d));
         Assert.False(File.Exists(Path.Combine(Folder, GrantStore.FileName)) || Directory.Exists(Path.Combine(Folder, "audit", "retired")));
+    }
+
+    [Theory]
+    [InlineData("default")]
+    [InlineData("chosen")]
+    [InlineData("until-revoked")]
+    public void Person_confirms_the_exact_normalized_lifetime_and_list_retains_it(string lifetime)
+    {
+        var grant = Grant() with { ExpiresAt = lifetime == "chosen" ? clock.GetUtcNow().AddYears(10) : null,
+            UntilRevoked = lifetime == "until-revoked" };
+        grant = grant with { Issuer = grant.Issuer with { IssuedAt = grant.Issuer.IssuedAt.ToOffset(TimeSpan.FromHours(-8)) },
+            NotBefore = grant.NotBefore.ToOffset(TimeSpan.FromHours(-8)),
+            ExpiresAt = grant.ExpiresAt?.ToOffset(TimeSpan.FromHours(-8)) };
+        var output = new StringWriter();
+        Assert.Equal(0, Run(["grants", "issue", "document.json"], JsonSerializer.Serialize(grant, ProtocolJson.Options), output: output));
+        var shown = JsonNode.Parse(output.ToString().Trim().Split('\n')[0])!;
+        using var raw = JsonDocument.Parse(output.ToString().Trim().Split('\n')[0]);
+        Assert.True(raw.RootElement.TryGetProperty("expiresAt", out var printedExpiry));
+        Assert.Equal(lifetime == "until-revoked" ? JsonValueKind.Null : JsonValueKind.String, printedExpiry.ValueKind);
+        var stored = Store.TryGetUsable(grant.Id, 1).Grant!;
+        Assert.Equal(lifetime == "until-revoked", stored.UntilRevoked);
+        Assert.Equal(lifetime == "default" ? clock.GetUtcNow().AddHours(8) : grant.ExpiresAt, stored.ExpiresAt);
+        Assert.Equal(stored.ExpiresAt, shown["expiresAt"]?.GetValue<DateTimeOffset>());
+        if (stored.ExpiresAt is { } expiry) { Assert.Equal(TimeSpan.Zero, expiry.Offset); }
+        Assert.Equal(stored.UntilRevoked, shown["untilRevoked"]?.GetValue<bool>() ?? false);
+        var body = JsonSerializer.SerializeToUtf8Bytes(stored with { Issuer = stored.Issuer with { PersonProof = "", Digest = "" } }, ProtocolJson.Options);
+        Assert.Equal(stored.Issuer.Digest, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(body)));
+        output.GetStringBuilder().Clear();
+        Assert.Equal(0, Run(["grants", "list"], "", output: output));
+        Assert.Equal(stored.UntilRevoked, JsonNode.Parse(output.ToString())![0]!["untilRevoked"]!.GetValue<bool>());
     }
 
     [Theory]
