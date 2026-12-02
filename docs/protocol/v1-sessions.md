@@ -83,6 +83,7 @@ with the wrong type):
 | `HelloResult` | `protocol` | |
 | `MachineInfo` | `id` | |
 | `Session` | `id`, `machine` | |
+| `PendingMessage` | `request` | `sender` |
 | `SessionLoad` ([v1-machine-load.md](v1-machine-load.md)) | `session` | |
 | `Subagent` | `id` | |
 | `ToolCall` | `id` | |
@@ -351,6 +352,29 @@ consistent list uses `sessions.subscribe`.
 
 Request `data`: `{ "id": "<session id>" }`. Result: the full `Session`, or
 `{ "missing": true }` once the session has ended and been dropped.
+
+With `"include": "queue"`, a person's read also returns `queue` on the `Session`.
+It describes only the host's current in-memory pending lane, not the agent terminal's
+own queue. Agent callers on the local pipe are refused this content-bearing read.
+With trusted-peer enforcement enabled, only a relay peer pinned as `person` may
+request it; `service` (including the HA connector) and `host` roles are refused.
+With enforcement off (legacy mode), every relay peer can request it.
+Without this opt-in, lists, subscriptions and ordinary gets are unchanged.
+`queue` has `available`, `durable: false`, `count`, `messages` and `truncated`.
+Unavailable means the lane is disabled or not yet built; its zero count is not
+proof that no messages exist elsewhere. Reading never opens a journal or enables a lane.
+Messages carry `request`, `sender` (the envelope's display provenance, not verified
+identity), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
+`sizeBytes` (the normalized delivery body's UTF-8 bytes), and `preview` (normalized
+first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
+at 192 UTF-8 bytes. Urgent entries use delivery precedence, then queueable FIFO.
+At most 20 messages and 8 KiB of queue JSON are returned; `count` is the complete
+pending count, and `truncated` says entries were omitted. The host reserves space
+for this snapshot before fitting the other session fields to 40 KiB. A handoff
+removes the entry before typing; it is no longer pending, not proof of delivery.
+No full text, actions, push updates or restart survival are offered in this slice.
+An older host ignores `include`; absent `queue` means unsupported, not empty.
+The `agent` sub-agent read takes precedence and does not include `queue`.
 
 With `"agent": "<sub-agent id>"` as well, the result is that one entry of the session's
 `subagents` in full: the [Subagent](#subagent) with its own `response` (at most 16 KiB, the end
@@ -1548,6 +1572,43 @@ Each attempt uses a fresh request id. A resend is a new message and is never aut
 
 ### Managing a machine
 
+#### Remote lane-delivery configuration: contract only
+
+The first protocol slice of [the no-RDP route](https://github.com/danswett/agent-bridge/issues/4834)
+adds `RemoteConfigProtocol` argument validation only. **No receiver, capability,
+config write, audit producer or client UI is enabled by this slice.** Existing
+`manage.config.get/set` remain held, and the local pipe and LifecycleGuard
+refusals are unchanged. The later route is a person's action, not an agent grant.
+
+The reserved capability is `manage.config.laneDelivery`; operations are
+`manage.config.read`, `manage.config.change`, `manage.config.undo` and
+`manage.config.history`. Before implementing their receiver, require the existing
+device-signed person-command verification over the relay, current remote-management
+and read-only gates, bounded replay records, durable host audit and app-visible
+one-step undo. Same-account presence, a role name or a valid argument shape alone
+is never authority. Windows and PWA clients must show verified outcomes, not infer
+success from submission.
+
+Change and undo carry a `ManageCommand`; all inputs are inside its signed body's
+`args`, with no `contentSha256` or session/question/shown target. The signed
+`action` must match the operation. Parsers refuse duplicate, unknown and wrong-case
+argument names. `revision` is a receiver-produced 64-character lowercase hex
+SHA-256 revision of the configuration snapshot, checked again before commit.
+
+| Action | Exact signed arguments |
+|---|---|
+| `manage.config.change`, set | `{ "key": "agentMessaging.laneDelivery", "revision": "<revision>", "operation": "set", "value": true }` (`false` is also valid) |
+| `manage.config.change`, unset | `{ "key": "agentMessaging.laneDelivery", "revision": "<revision>", "operation": "unset" }` (no `value`, including JSON null) |
+| `manage.config.undo` | `{ "change": "<nonzero canonical lowercase hyphenated UUID>", "revision": "<current revision>" }` |
+
+Only the exact lane-delivery key is admitted. No prefixes, wildcards, arbitrary
+values, trust settings, kill switches or grant changes are delegated.
+`RemoteConfigChange.Value == null` means remove the explicit setting, not write
+JSON null. A parsed change/undo is not a committed change or an authorization
+receipt; storage, conflict handling and audit/undo execution are later slices.
+
+#### Existing person management
+
 **New (#801 slice A).** A person's phone, browser or Windows app restarts a machine's host, or
 repairs the hooks of an agent that machine's installation set up, so nobody has to sign in to
 it for either. The design record, with the open and answered questions, is draft
@@ -2222,6 +2283,8 @@ status rather than instead of it.
 | `retryAt` | time? | `error`: when the agent said it can be tried again (a rate limit, a quota) |
 | `signIn` | `"phone"` \| `"machine"` \| `"unknown"`? | `signInNeeded`: `phone` when this host can relay the agent's own device-code sign-in to a person's device; `machine` only when the host knows it can be signed in nowhere else. Absent while not known; a host never sends `unknown`. A value a client does not know reads as `unknown`, which claims nothing: no sign-in from the phone is offered on it, and it is not said to be the machine's only |
 | `recovery` | `"checking"` \| `"signingIn"` \| `"pending"` \| `"failed"`? | `signInNeeded`: the host is checking for a still-valid stored credential, a person has started signing in, the agent is signed in again and the host is waiting for the session to show it (`pending`), or the check found none (`failed`). Absent otherwise. Unknown reads as `failed` |
+| `failure` | object? | Optional closed classification: `cause` and derived `disposition` (`transient` only for `emptyResponse`, otherwise `critical`). Causes: `unknown`, `emptyResponse`, `auth`, `quota`, `context`, `hostWedge`, `repeated`, `crashLoop`, `noProgress`, `unconfirmed`, `audit`, `exhausted`, `interrupted`, `cancelled`, `unavailable`. Unknown causes are `unknown`/`critical`, never arbitrary agent text. Display metadata, not permission to send |
+| `autoRecovery` | object? | Optional, separate from sign-in `recovery`: `state` (`scheduled`, `sending`, `awaitingProgress`, `recovered`, `stopped`; unknown means `stopped`), `attempt` (integer; not range-checked by this contract), optional `nextAt`, `lastAt` and `stopCause` (the same closed causes). Older hosts omit both fields; readers ignore unknown fields. Neither is populated by the initial contract/classification slice; runtime wiring is a follow-up |
 | `lastEventAt` | time? | The transcript's last event, including while `error` or `signInNeeded` is present (#1844); not `updatedAt`, which can change without an agent event. Older hosts may omit it |
 
 * **`status` stays truthful.** A turn that ended on an error or a sign-in failure has ended, so
@@ -2287,11 +2350,15 @@ code when it is an HTTP status (100 to 599):
 | `error` / `other` | "*Agent* stopped with an error (*status*)." |
 | `notResponding` | "*Agent* isn't responding." |
 
-For exactly `errorType: "query"` with no `statusCode` or `remediation`, and the complete message
+For exactly `errorType: "query"` and the complete message
 `"No response was returned. Send your message again to retry."`, the host recognises an empty
-response (`CopilotTurnErrors.CanRetry`) and sends its own fixed template:
+response only when `CopilotTurnErrors.CanRetry` accepts the data: property names must be unique,
+and the only other fields allowed are `statusCode`, `remediation`, `code`, `status`, `error`,
+`retryable` and `retryAfter`, each absent or null. Only then does it send its fixed template:
 "Copilot returned no response. Sending your message again usually fixes it."
-Other errors keep their class template; no arbitrary agent text is copied.
+Any non-null extra signal (including `retryable: false`), unknown field (even null), or duplicate
+property keeps the class template instead. Other errors also keep their class template;
+no arbitrary agent text is copied.
 Details shows optional Error type, Message and Last activity age. The new rows appear only for errors.
 
 Copilot CLI follows the error that ends a turn with a notice of its own, an `assistant.message`

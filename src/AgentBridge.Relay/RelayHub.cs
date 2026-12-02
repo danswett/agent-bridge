@@ -237,7 +237,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         await RosterChangedAsync(conn.Account.Id);
         // blobs: present only with a blob store, so a device knows whether files over 256 KiB can go.
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised,
-            capabilities = new[] { FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability } });
+            capabilities = new[] { FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability } });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
 
         string end = "closed";
@@ -479,35 +479,49 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         var accountReads = registryReads.GetOrAdd(account, _ => new TokenBucket(RegistryReadLimit.AccountBurst, RegistryReadLimit.AccountRefillPerSecond, time));
         if (!conn.RegistryReads.TryTake() || !accountReads.TryTake()) { await conn.SendJsonAsync(new { t = "registry", id, error = "slow-down" }); return; }
         var parts = new List<Dictionary<string, object?>>();
-        foreach (var (machine, json, lastSeen, fresh) in registry.Read(account))
+        object[] known = [];
+        (string Generation, long Revision) watermark;
+        // Disconnect and forget take devices before the registry gate. Capture metadata in
+        // that same order, but never hold either gate while writing to a socket.
+        lock (devices)
         {
-            var host = devices.TryGetValue(machine, out var d) && d.Kind == "host" ? d : null;
-            var online = host is not null && fresh;
-            parts.Add(new() { ["t"] = "registry", ["id"] = id, ["machine"] = machine, ["name"] = host?.Name, ["online"] = online, ["lastSeen"] = lastSeen, ["record"] = online ? JsonDocument.Parse(json).RootElement : null });
+            watermark = Stream(account).Capture((generation, revision) =>
+            {
+                foreach (var (machine, json, lastSeen, fresh) in registry.Read(account))
+                {
+                    var host = devices.TryGetValue(machine, out var d) && d.Kind == "host" ? d : null;
+                    var online = host is not null && fresh;
+                    parts.Add(new() { ["t"] = "registry", ["id"] = id, ["machine"] = machine, ["name"] = host?.Name, ["online"] = online, ["lastSeen"] = lastSeen, ["record"] = online ? JsonDocument.Parse(json).RootElement : null });
+                }
+                known = (roster.Known(account, _ => false) ?? [])
+                    .Select(k => (object)new { machine = k.Id, name = k.Name, lastSeen = k.LastSeen, online = devices.ContainsKey(k.Id) }).ToArray();
+                return (generation, revision);
+            });
         }
-        var known = (roster.Known(account, _ => false) ?? [])
-            .Select(k => new { machine = k.Id, name = k.Name, lastSeen = k.LastSeen, online = devices.ContainsKey(k.Id) });
         for (var p = 0; p < parts.Count; p++)
         {
             parts[p]["part"] = p + 1;
             parts[p]["of"] = parts.Count;
+            parts[p]["generation"] = watermark.Generation;
+            parts[p]["revision"] = watermark.Revision;
             await conn.SendJsonAsync(parts[p], RegistryJson);
         }
-        await conn.SendJsonAsync(new { t = "registry", id, known }, RegistryJson);
+        await conn.SendJsonAsync(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
     }
 
     // registry-changed to the account's subscribed sockets. Callers hold the account's RegistryGate, so the
     // order frames are queued is the order the registry changed; nothing here waits on a socket.
     void NotifyRegistry(string account, object frame)
     {
+        var bytes = Stream(account).Changed(frame, RegistryJson);
         if (!accounts.TryGetValue(account, out var devices)) { return; }
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(frame, RegistryJson);
         foreach (var c in devices.Values) { if (c.RegistrySubscribed) { c.EnqueueRegistry(bytes); } }
     }
 
     // One gate per account, so one account's puts never wait on another's.
-    readonly ConcurrentDictionary<string, object> registryGates = new();
-    object RegistryGate(string account) => registryGates.GetOrAdd(account, _ => new object());
+    readonly ConcurrentDictionary<string, RegistryStream> registryStreams = new();
+    RegistryStream Stream(string account) => registryStreams.GetOrAdd(account, _ => new RegistryStream());
+    object RegistryGate(string account) => Stream(account).Gate;
     readonly object sweeperGate = new();
     ITimer? registrySweeper;
 

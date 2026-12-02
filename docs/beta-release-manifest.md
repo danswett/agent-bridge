@@ -9,7 +9,8 @@ staffs review and Quality admits the PRs. This contract does not authorize deplo
 
 After the existing app publish step completes both architectures, authenticated CI
 reads the published release metadata and runs
-[`build/release-manifest.ps1`](../build/release-manifest.ps1) with `-Publish`. It uploads
+the native Quality CLI's `release-manifest --release-json FILE --repository OWNER/REPO
+--out beta-release.json --publish` command. It uploads
 `beta-release.json` alongside the installers:
 
 ```text
@@ -110,7 +111,8 @@ build, establish signing, prove #54 setup/approval, or admit the beta.
 `pwsh -NoProfile -File build/test-release-manifest.ps1` exercises offline metadata
 fixtures in `ci.yml`'s fast `light` job, including raw wire timestamps under
 non-Gregorian/time-separator cultures and publication reruns against a stand-in
-`gh`. The default producer makes no network calls; only `-Publish` enables them.
+`gh`. Native `ReleaseManifestCommandTests` preserve those cases and exact wire bytes.
+The default native producer makes no network calls; only `--publish` enables them.
 Existing Windows publisher fixtures also
 cover the new-upload versus manifest-repair outputs, without changing attest's
 meaning. CI runs both fixture suites; neither authorizes local target execution

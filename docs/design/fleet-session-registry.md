@@ -310,36 +310,68 @@ wired to `fleet.list`. Signature checks are still to come (#1776).
     reader that was offline learns it from the next `registry-get`, which no longer lists the
     machine, and drops cache entries for machines not listed in `registry` or `known`.
 
-## One registry read for every local caller (#1396)
+## Connection-local registry views (supersedes #1396 single-flight)
 
-A host has one relay connection, and every local reader shares it: `fleet.list` and `fleet.find` for each
-agent session on the machine, and the Lite receiver's account and roster checks. Each used to make its own
-`registry-get`, so two sessions replying within the same two seconds made the relay answer `slow-down`
-(seen as "fleet.list refused: the relay allows one registry read every 2 seconds" from `reply-session`).
-The relay's rate is now a token bucket (see "Size and paging", #3787); this rule removes the avoidable reads
-so the bucket is spent on distinct work.
+The [host-local read contract](local-fleet-registry.md) replaces the shared `registry-get`
+and 1 s reuse window. `fleet.list`, `fleet.find` and Lite roster reads project immutable
+views published from the connection's registry stream and presence snapshots. Queries
+do not fetch, wait for a single flight or take the writer's parse/cache lock.
 
-* **Single flight.** While a `registry-get` is in flight on the host's relay connection, readers that may share
-  wait for that one read and get its result. One shared read serves both of the host's roster readers
-  (the fleet roster and the Lite messaging roster), not one each.
-* **Freshness window.** A successful read is reused for `RegistryReadFreshness` (1 s, monotonic clock) by a reader that may
-  share. Liveness is judged on the registry's own `lastSeen` (5 s and 60 s windows), and the target host
-  resolves a node id again itself before typing.
-* **Who may share, and who must not.** Sharing is for listing and routing: `fleet.list` and `fleet.find` as an agent
-  session calls them to send to a node id or to look at the fleet. These **bypass it and always start their own
-  read, after the request arrived**: (1) the send-time name fence, which asks `fleet.list` with `fresh: true`
-  (a name that moved from A to B must never send to A); (2) name-uniqueness checks, the rename enrollment's duplicate
-  test and a named launch's availability test; any caller that sends `fresh: true`. A shared read is never used for
-  a decision about whether a name is free or still belongs to a node.
-* **Never cached:** a failed or refused read (a `slow-down` or a transport failure is reported to each caller, never
-  answered from an older copy), a read after the connection changed (attaching a new connection resets the shared
-  read, and a read still in flight for the old connection is not kept for the new one), and anything across accounts.
-* **Same answer.** The reply shape and scoping of `fleet.list` and `fleet.find` do not change; `fresh` is the only new
-  request field, and a value that is not the boolean `true` means not fresh. The shared read is the account snapshot
-  before each caller's own filtering and authorization.
-* **Not changed:** the sender's refusal when the target is not live in the read, the expected-node fence and the
-  name fence (now fresh by the rule above). A held discovery pass on the target is a separate refusal
-  (`sessionResolutionIncomplete`, #3802). The 30 s pin on a lost reply is not changed here (follow-up).
+* **`fresh: true` means locally fully published.** For `fleet.list`/`fleet.find`, the
+  captured view must match the connection's latest registry and presence snapshots
+  both at read and reply completion; an update still being published refuses.
+  Only boolean `true` requests this extra check. It starts no network read and does
+  not wait for publication. Without it, a same-generation published view may lag
+  an update; connection/account, stream availability/generation and membership
+  completion fences still apply.
+* **Name/send-time fence limits.** A caller rechecking a name with `fleet.list`
+  and `fresh: true` gets that local-publication guarantee, not a relay observation
+  after its request arrived. A rename already received in the latest snapshots
+  cannot be hidden behind an older published view in a successful fresh reply.
+  A rename not yet received, or one after the check, is not covered; the check
+  does not reserve a name or atomically bind a later send. Enrollment duplicate
+  checks and named-launch availability checks also request local freshness, not
+  a separate relay read or an account-wide uniqueness transaction.
+* **Unchanged safety boundaries.** Record liveness is the 60 s `at` rule; accepted
+  history is bounded to 24 h on a monotonic clock. Reconnect clears local history,
+  and unavailable reads refuse instead of fetching on demand. Authorization,
+  own-account messaging restrictions and target expected-node/discovery fences
+  remain separate. Names remain display text, not `fleet.find` selectors.
+
+**Deploy relay first:** the relay from [PR #4814](https://github.com/danswett/agent-bridge/pull/4814)
+advertising `registryStreamV1` must be deployed before host activation. Without it,
+`fleet.list`/`fleet.find`, Lite roster reads and registry-dependent named sends
+refuse with `unsupported`; there is no per-query registry-get fallback.
+
+## Native local roster projection
+
+Preparatory slice for [4951](https://github.com/danswett/agent-bridge/issues/4951)
+and [4959](https://github.com/danswett/agent-bridge/issues/4959):
+`fleet.rosterSnapshot` opts a serving host into a compiled, CI-agnostic job.
+It runs at startup and once per minute, single-flight, with a 30-second read
+deadline and host-stop cancellation. A reader ignoring cancellation blocks
+further reads until it completes; its late result is never published.
+Each tick is one attempt, without immediate retries. This job can only replace
+an idempotent local projection; it is not a retry engine for uncertain effects.
+
+The current host's account/membership-fenced registry supplies the rows, without
+network reads or PowerShell. A same-folder flushed temporary file atomically
+replaces the profile's `roster-snapshot.json` only after the completion fence,
+cancellation and enable checks pass. `FLEET_BOARD=off` or the adjacent
+`roster-snapshot.off` prevents reads and publication. Empty, invalid or over-budget
+views preserve the old file: at most 1024 rows and 512 KiB, never silent truncation.
+The legacy board allow-list is retained: short ID, sanitized role name, state,
+since, minutes/idle minutes, sanitized machine label, null model/compactions;
+only `captured_at` and `rows` appear at the root. Offline rows say `unknown`,
+never live idle/working. Attempts, published/refused/unconfirmed writes, overlap
+and cleanup failures use the host log, without row contents or exception text.
+
+It may run on any opted-in host; when that host leaves, its local file ages out
+under the board's existing two-minute freshness rule. Registry authority remains
+in the relay; the file is a disposable local cache, not a second registry.
+Consumer path migration, authorized disposable-Azure-VM parity evidence and
+explicit task/retained-state retirement are later slices. No existing task or
+publisher is disabled or replaced operationally by this preparatory change.
 
 ## Offline machines and the cache
 
@@ -464,16 +496,17 @@ first-pin requirement. Scope comes from the authenticated connection, never requ
 but production `Verified` remains false. Verified cases are fixtures/future reader inputs,
 not today's roster-verified behavior. Own-account messaging uses the distinct trust exception in these branches; #2360 changes signed replacement selection only after the external reader lands:
 
-1. `incomplete`: any machine that could hold a match (every live machine, or only the one given
-   as `machine`) has `truncated: true`. This applies even when a verified match was seen, because a
-   duplicate could be hidden.
-2. `unverified`: at least one live unverified match without own-account messaging trust, whether or not a verified live match also
+1. `unverified`: at least one live unverified match without own-account messaging trust, whether or not a verified live match also
    exists.
-3. `ambiguous`: two or more roster-verified or own-account messaging live matches, including duplicates on the same machine.
-4. `offline`: matches exist only on offline or stale machines.
-5. `found`: exactly one roster-verified or own-account messaging live match in scope, with or without `machine`.
-   Offline/stale matches do not create a live duplicate.
-6. `notFound`: otherwise.
+2. `ambiguous`: two or more roster-verified or own-account messaging live matches, including duplicates on the same machine.
+3. `found`: exactly one roster-verified or own-account messaging live ID match in scope, with or without `machine`.
+   Offline/stale matches do not create a live duplicate. Truncation does not suppress observed
+   matches: this proves membership, not uniqueness against omitted rows; the send still checks
+   the target machine/channel ([roster scale](roster-scale.md)).
+4. `incomplete`: no live ID match was observed and a live machine in scope has `truncated: true`;
+   absence is unknown. A machine pin restricts this check too.
+5. Otherwise refuse the unknown, stale or offline ID explicitly; legacy `offline`/`notFound`
+   below are historical name-selector responses, not current ID lookup results.
 
 * **Name-only is not identity proof.** A verified same-account machine can claim another
   session's name while the original is offline. Removing the first pin does not solve
@@ -502,7 +535,7 @@ process wins only when the reader can prove one strictly newest signed `startedA
 | Multiple live names, equal/missing/unprovable order or insufficient cross-machine gap | `unverified` | `ambiguous` | Explicit `ambiguous` refusal, no selected session |
 | One live name, offline/stale predecessors | `unverified` | `found` | `found`; predecessors never compete |
 | Any live unverified match beside verified matches | `unverified` | `unverified` | Unchanged; one legacy unsigned same-name machine blocks rollout selection |
-| Live truncated machine in scope | `incomplete` | `incomplete` | Unchanged, before verification/order |
+| No observed live ID match; live truncated machine in scope | `incomplete` | `incomplete` | Page completeness governs absence; see [roster scale](roster-scale.md) |
 | Offline/stale only, or no match | `offline`, or `notFound` | Same | Same |
 
 `startedAt` is a proposed optional session-entry extension, not in today's relay allow-list.
