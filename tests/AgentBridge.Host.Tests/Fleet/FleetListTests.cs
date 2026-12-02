@@ -31,7 +31,8 @@ public sealed partial class FleetListTests : IDisposable
         return chan;
     }
 
-    FleetList Op() => new(store, roster, new FixedTime(Started.AddSeconds(90)), new AgentAuditLog(root)) { AuditFleetList = audited.Add };
+    FleetList Op(Func<string, bool>? launchReadReady = null) => new(store, roster, new FixedTime(Started.AddSeconds(90)), new AgentAuditLog(root))
+    { AuditFleetList = audited.Add, LaunchReadReady = launchReadReady };
 
     static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
