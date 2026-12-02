@@ -135,6 +135,8 @@ first attempt became, and the sender keeps nothing about what it sent.
    and 4,096 bounds; no text, no name. A refusal at the door, before an id is remembered (mode, channel, signature, lifetime), is not
    recorded, and a probe of it answers `unknown`. The journal entry also keeps the signed principal of the original request (the session,
    or a script's identity), so only the same sender on the same peer host can read it, not another session on that host.
+   Once recorded, `delivered` is terminal: an older overlapping delivery or replay result cannot replace that confirmation.
+   Every completion is bound to the admitted entry's generation, so an expired delivery or replay cannot change a fresh entry reusing the same peer/request key.
 2. **A probe that never types.** A lookup is a new signed lite envelope carrying the existing `session.read` action (in the lite profile
    it means only this; `LiteProfile.Check` still accepts only `session.reply`, and the probe check accepts only `session.read`, so
    neither is taken for the other), the original request id in the signed `request` field, and empty data, sealed by the same device
