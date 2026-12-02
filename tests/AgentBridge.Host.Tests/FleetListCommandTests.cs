@@ -46,6 +46,33 @@ public sealed class FleetListCommandTests
     }
 
     [Theory]
+    [InlineData(false, false), InlineData(true, false)]
+    [InlineData(false, true), InlineData(true, true)]
+    public async Task Only_the_first_fleet_response_may_omit_page_metadata(bool find, bool later)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        var pages = 0;
+        Task<JsonElement> Request(string op, object? _)
+        {
+            if (op != "fleet.list") { return Task.FromResult(Json(new { })); }
+            pages++;
+            return Task.FromResult(later && pages == 1 ? Page([], [Machine(A)], count: 2, rows: 1)
+                : Json(new { sessions = new[] { Session(A) }, machines = new[] { Machine(A) } }));
+        }
+        var code = find
+            ? await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--name", "SG Lead", "--json"], output, error, "fixture-token", Request)
+            : await FleetListCommands.ExecuteAsync(["fleet", "list", "--json"], output, error, "fixture-token", Request);
+        Assert.Equal(later ? 6 : 0, code);
+        Assert.Equal(later ? 2 : 1, pages);
+        if (later)
+        {
+            Assert.Equal("error", JsonSerializer.Deserialize<JsonElement>(output.ToString()).GetProperty("result").GetString());
+            Assert.DoesNotContain("SG Lead", output.ToString()); Assert.NotEmpty(error.ToString());
+        }
+        else { Assert.Contains("SG Lead", output.ToString()); Assert.Contains(A, output.ToString()); Assert.Empty(error.ToString()); }
+    }
+
+    [Theory]
     [InlineData("SG Lead", null, 4, 2)]
     [InlineData("SG Lead", A, 0, 1)]
     [InlineData("sg lead", null, 3, 0)]

@@ -101,7 +101,11 @@ public static class FleetListCommands
                 SessionsFindCommands.Text(row, "state");
                 sessions.Add(row.Clone());
             }
-            var info = reply.GetProperty("page");
+            if (!reply.TryGetProperty("page", out var info))
+            {
+                if (index == 0) { return new(sessions, machines.Values.ToList()); }
+                throw new InvalidDataException("missing fleet page");
+            }
             var current = SessionsFindCommands.Text(info, "snapshot");
             snapshot ??= current; count ??= info.GetProperty("count").GetInt32(); rows ??= info.GetProperty("rows").GetInt32();
             if (current != snapshot || info.GetProperty("index").GetInt32() != index || count <= index || rows < 0
