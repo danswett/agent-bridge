@@ -1637,7 +1637,7 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'halts-upload-test')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-halts-upload.ps1
-      - name: The lab nightly's gate refuses every run today, and its verdict passes only a cut both roles pass
+      - name: The lab nightly's verdict passes only a cut both roles pass, and its workflow keeps the lab fenced
         # Offline: nothing reaches Azure or GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         shell: pwsh

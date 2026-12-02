@@ -1806,6 +1806,16 @@ They plan only and refuse execution; neither produces scenario evidence or `resu
   through OIDC, like `relay.yml`, with a `lab` environment and its own principal scoped to
   `rg-agent-bridge-lab` only. Nothing in it can reach the owner's machines, Home Assistant or
   broker.
+- **Held nightly gate:** `agent-bridge-quality lab-nightly-gate --root <checkout>
+  --relay <staging|ppe> --event-name <schedule|workflow_dispatch> --ref refs/heads/main
+  --repository danswett/agent-bridge --github-run-id <id> --run-attempt 1 [--cut v0.1.N]`
+  observes dependency presence and refuses every run with exit 1; all ten prerequisites
+  remain unmet in `LabNightlyGateCommand.cs`. The workflow builds the native Quality tool
+  before calling it, with read-only package-cache restore and unchanged contents-only
+  permissions. It writes neither `cleared` nor `run-id`, matching the held refusal path;
+  activation and a success/RunId contract require a separate reviewed change. Native guard
+  and workflow-output tests are `LabNightlyGateCommandTests` in `quality-tool`;
+  `lab-nightly` retains the offline verdict and downstream workflow-fence checks.
 - **Accounts:** for v1, `Slipgates-lab-bot`, a dedicated, revocable GitHub account that is
   never the owner's identity, which the owner alone signs in to the relay by GitHub device
   flow on each fresh VM in every run, not on a golden image (owner decision B3, its

@@ -1291,9 +1291,9 @@ suites:
     kind: unit
     ring: 0
     select: affected
-    # The held nightly lab run's gate and cut verdict (lab-nightly.yml), offline: the gate refuses
-    # every run until the lab's prerequisites are met in reviewed source, and the verdict passes a
-    # cut only when both roles pass it. Ring 0 on Linux, so a draft's fast ring runs it too.
+    # The held nightly lab run's cut verdict and workflow fences, offline. The native gate's
+    # refusal and empty workflow outputs are covered by LabNightlyGateCommandTests (quality-tool).
+    # The verdict passes a cut only when both roles pass it. Ring 0 includes Linux drafts.
     platforms: [win-x64, linux-x64]
     runner: local
     triggers: [quality/lab/**, .github/workflows/lab-nightly.yml]

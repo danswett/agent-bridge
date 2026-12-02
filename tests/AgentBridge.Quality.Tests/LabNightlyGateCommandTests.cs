@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using YamlDotNet.RepresentationModel;
+
 namespace AgentBridge.Quality.Tests;
 
 public sealed class LabNightlyGateCommandTests : IDisposable
@@ -190,6 +193,58 @@ public sealed class LabNightlyGateCommandTests : IDisposable
             foreach (var hold in Holds.Append("ppe-relay")) Assert.Contains("- " + hold + " (", result.Text);
         }
         finally { Environment.SetEnvironmentVariable(name, previous); }
+    }
+
+    [Theory]
+    [InlineData("schedule", "staging", "")]
+    [InlineData("workflow_dispatch", "staging", "v0.1.600")]
+    [InlineData("workflow_dispatch", "ppe", "")]
+    public async Task The_workflow_propagates_native_refusal_without_publishing_clearance_or_a_run_id(string trigger, string relay, string cut)
+    {
+        var repo = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(repo, ".github", "workflows", "lab-nightly.yml"))));
+        var document = (YamlMappingNode)yaml.Documents[0].RootNode;
+        var jobs = (YamlMappingNode)document.Children[new YamlScalarNode("jobs")];
+        var gate = (YamlMappingNode)jobs.Children[new YamlScalarNode("gate")];
+        var steps = (YamlSequenceNode)gate.Children[new YamlScalarNode("steps")];
+        var step = Assert.Single(steps.Children.OfType<YamlMappingNode>(), s =>
+            s.Children.TryGetValue(new YamlScalarNode("id"), out var id) && ((YamlScalarNode)id).Value == "gate");
+        var body = ((YamlScalarNode)step.Children[new YamlScalarNode("run")]).Value!;
+        var outputFile = Path.Combine(root, "github-output");
+        var start = new ProcessStartInfo("pwsh")
+        {
+            WorkingDirectory = repo,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        foreach (var argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", body })
+            start.ArgumentList.Add(argument);
+        foreach (var (name, value) in new Dictionary<string, string>
+        {
+            ["RELAY"] = relay,
+            ["CUT"] = cut,
+            ["EVENT"] = trigger,
+            ["REF"] = "refs/heads/main",
+            ["REPO"] = "danswett/agent-bridge",
+            ["GH_RUN_ID"] = "41973345451",
+            ["GH_RUN_ATTEMPT"] = "1",
+            ["GITHUB_OUTPUT"] = outputFile
+        })
+            start.Environment[name] = value;
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        try { await process.WaitForExitAsync(timeout.Token); }
+        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        Assert.Equal(1, process.ExitCode);
+        var text = await stdout;
+        Assert.Contains("The lab nightly is refused before any sign-in, cut or Azure call:", text);
+        foreach (var hold in Holds) Assert.Contains("- " + hold + " (", text);
+        Assert.Empty(await stderr);
+        Assert.False(File.Exists(outputFile), "The held gate must leave both workflow outputs unset.");
     }
 
     public void Dispose() => Directory.Delete(root, recursive: true);
