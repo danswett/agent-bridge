@@ -317,7 +317,9 @@ public sealed class HostManager
     // waiters in the order they queued: a Stop that let go of the lock before it queued let a
     // Start asked for after it go first, report the host started, and then be stopped (#478
     // review, Copilot 4487576706).
-    public async Task StartAsync(CancellationToken ct = default)
+    public Task StartAsync(CancellationToken ct = default) => StartAsync(false, ct);
+
+    async Task StartAsync(bool recoverUpdate, CancellationToken ct = default)
     {
         CancellationToken stop;
         CancellationTokenSource both;
@@ -334,6 +336,16 @@ public sealed class HostManager
             await turn;
             try
             {
+                if (recoverUpdate && stopPossiblyAccepted && stoppingHost is { } h)
+                {
+                    // A host can close its pipe before its shutdown drain ends; the normal start
+                    // budget belongs to its replacement, not to that original process's departure.
+                    while (processes.IsRunning(h.Pid) && (h.Started is not { } began || processes.StartedAt(h.Pid) is not { } now || now == began))
+                    {
+                        await Task.Delay(Poll, both.Token);
+                    }
+                    both.Token.ThrowIfCancellationRequested();
+                }
                 await StartNowAsync(both.Token);
                 Interlocked.Exchange(ref startFailures, 0);
             }
@@ -612,7 +624,7 @@ public sealed class HostManager
             lock (updating)
             {
                 updateStop = null;
-                restart = quitting ? null : updateRestart = Task.Run(() => StartAsync());
+                restart = quitting ? null : updateRestart = Task.Run(() => StartAsync(true));
             }
             if (restart is null) { throw; }
             try { await restart; }
@@ -639,10 +651,8 @@ public sealed class HostManager
         if (blockers is not null) { throw new UpdateBlockedException(blockers); }
     }
 
-    // The app quitting: an update that had stopped the host, or was stopping it, and not applied,
-    // leaves it running again rather than down until the next sign-in or app start. Waits for the
-    // stop to finish first: until then the old host still answers, and starting it would do
-    // nothing. Bounded, since it runs on the way out.
+    // The app quitting attempts recovery after an unapplied update's stop finishes. Its caller's
+    // bounded wait can end before the old process departs or the replacement answers.
     public void Quit(TimeSpan wait, Action<string> log)
     {
         Task? stop, restart;
@@ -663,7 +673,7 @@ public sealed class HostManager
                 // A stop that failed or was refused still leaves the host to be started, or running.
                 try { await stop!; }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
-                await StartAsync();
+                await StartAsync(true);
             }).Wait(wait);
             if (!back) { log($"the host stopped for an update was not back within {wait.TotalSeconds:0} s"); }
         }
@@ -685,6 +695,7 @@ public sealed class HostManager
     // Whether the stop under way wrote the marker: only that one is its to clear.
     bool marked;
     bool stopPossiblyAccepted;
+    (int Pid, DateTimeOffset? Started)? stoppingHost;
 
     // hold: gives up the wait for the probes only, before anything is stopped. host: the host this
     // profile ran when an update began (its pid, and when it started), which must not outlive a stop
@@ -722,6 +733,7 @@ public sealed class HostManager
         {
             marked = false;
             stopPossiblyAccepted = false;
+            stoppingHost = null;
             // A host that answered when the update began but not now (its pipe hung, say) was never
             // held, nor asked to stop: still running, the update would end it, and a standalone Codex
             // probe with it, part-way through refreshing its sign-in (#197 E4). Refused, as a host
@@ -789,6 +801,7 @@ public sealed class HostManager
             await using var ch = await connect(ct);
             await ch.HelloAsync(ct);
             pid = (await ch.CallAsync<HostStatus>(HostOps.Status, ct: ct)).ProcessId;
+            var stopping = (Pid: pid.Value, Started: processes.StartedAt(pid.Value));
             using (var holding = CancellationTokenSource.CreateLinkedTokenSource(ct, hold))
             {
                 try { if (probeWait is { } wait) { await ProbesDoneAsync(ch, wait, "the host", holding.Token); } }
@@ -810,13 +823,13 @@ public sealed class HostManager
             try
             {
                 await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null), timeout: TimeSpan.FromSeconds(25), ct: ct);
-                stopPossiblyAccepted = true;
+                (stopPossiblyAccepted, stoppingHost) = (true, stopping);
             }
             catch (HostErrorException e) { throw new HostRefusedException(e.Message); }
             catch (Exception e) when (e is IOException or TimeoutException)
             {
                 // The reply may have been lost after the host accepted and began stopping.
-                stopPossiblyAccepted = true;
+                (stopPossiblyAccepted, stoppingHost) = (true, stopping);
                 throw;
             }
             reached = true;
