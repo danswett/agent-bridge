@@ -154,6 +154,14 @@ Serving hosts whose signer keys collide also refuse as `device-unapproved`.
 Record-version advances retain the roster ECDH key: replacing it changes host id
 under the capsule contract. Cross-identity key replacement and sender wiring remain deferred.
 
+`RelayMessageComposer` is an inert sender-only composer over that store. Fresh
+composition resolves the exact authenticated account/host, normalizes key-resolution
+refusals to `key-unavailable`, and retains the resolved key version and composition
+time beside immutable capsule bytes. A caller retains and supplies that result for
+retries: unchanged binding/body returns the original ciphertext without key lookup
+or resealing, not fresh authority. Admission, durable sender retention and runtime
+wiring remain deferred; no capability is advertised.
+
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."

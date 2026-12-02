@@ -5,11 +5,12 @@ using Xunit;
 
 public sealed class OrderRecordTests
 {
+    internal static JsonNode ReadVectors() =>
+        JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "fixtures", "order-records.json")))!;
+
     public static IEnumerable<object[]> Vectors()
     {
-        var root = JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "fixtures", "order-records.json")))!;
-        // Sealed vectors are a separate top-level section, owned by the later sealing port.
-        foreach (var (kind, cases) in root["order"]!.AsObject())
+        foreach (var (kind, cases) in ReadVectors()["order"]!.AsObject())
             foreach (var vector in cases!.AsArray())
                 yield return [kind, vector!["name"]!.GetValue<string>(), vector.ToJsonString()];
     }

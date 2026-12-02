@@ -96,9 +96,10 @@ public sealed class LiteDeliver(
         // A query is never a send: without a lane here (a Claude target stays on the legacy path) a replay is refused and nothing is typed.
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
+        var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
         DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal) :
-                lane!.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal);
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal) :
+                lane!.Offer(offered, to, from, text, current, revoked, priority, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal);
         Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
         try
         {
@@ -165,6 +166,7 @@ public sealed class LiteDeliver(
                 body.Account, incarnation, time.GetUtcNow());
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable));
         }
+        if (priority.Priority == "urgent") { return Refused("priorityUnavailable"); }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         if (!await ComposerEmptyAsync(session, pid, busyQueue, ct))
         { return Refused(session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty); }

@@ -43,6 +43,7 @@ public sealed class AgentLiteSender(
     public async Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
     {
         if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
+        DeliveryPriorityRequest.Validate(input.Priority, input.Reason);
         var request = Guid.NewGuid().ToString("D");
         LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request);
 
@@ -96,7 +97,7 @@ public sealed class AgentLiteSender(
         flight.CancelAfter(ackTimeout);
         try
         {
-            var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = input.Text, killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point), sentAt = Math.Min(input.SentAt ?? issuedAt, issuedAt) }, flight.Token);
+            var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = input.Text, killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point), sentAt = Math.Min(input.SentAt ?? issuedAt, issuedAt), priority = input.Priority, reason = input.Reason }, flight.Token);
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
             return ack.Status switch
@@ -162,6 +163,16 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
     public string Self => now?.Relay.DeviceId ?? localId;
     public string Account => now?.Relay.AccountId ?? localAccount?.Invoke() ?? "";
     public IReadOnlyList<PresenceEntry> Presence => now?.Relay.Presence ?? [];
+    public PresenceSnapshot? AuthenticatedPresence
+    {
+        get
+        {
+            var current = Volatile.Read(ref now);
+            var snapshot = current?.Relay.Snapshot;
+            return current is not null && !current.Relay.Completion.IsCompleted && snapshot?.Previous is not null
+                && ReferenceEquals(current, Volatile.Read(ref now)) ? snapshot : null;
+        }
+    }
 
     // G9c2: one request to a present host of this account on its own channel, judged by the same own-peer rule as a lite send.
     // Nothing is sent to a peer the rule refuses; the channel is always closed; a failure after the send is the caller's to treat as unconfirmed.

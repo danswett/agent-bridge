@@ -30,7 +30,8 @@ to the existing quality-tool product tests, without a PowerShell process or work
 `agent-bridge-quality stale-pwa --config-path config.js --newest-path newest.json [--max-age-hours 24]`
 preserves the alarm's workflow annotations, step-summary lines and 0/1 fresh/stale-or-unreadable
 exit codes. It reads files only; the scheduled workflow still owns both read-only GETs.
-The legacy scripts, their CI test step and catalog row remain for a separate deletion slice.
+The `stale-pwa` catalog suite runs `StalePwaCommandTests` and `StalePwaWorkflowTests`
+in CI's existing product job; no separate PowerShell script or light-job test remains.
 
 ### Offline package release notes
 
@@ -59,7 +60,7 @@ platform trailing newline. This additive command does not read GitHub or change
 
 ### Adding a native Quality command
 
-`GitPush.Push` is internal child-process support for the future native revert-culprit
+`GitPush.Push` is internal child-process support for the native revert-culprit
 command, not a registered command or a caller cutover. It requires the caller's token,
 appends a reset and authorization header to inherited numbered `GIT_CONFIG_*` entries only in
 the push child's environment, disables tracing, and masks credentials on failures.
@@ -899,6 +900,17 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      assessment readiness, writer consumption, action completion and readiness-to-action delay.
      Actions distinguish posted, unchanged, dry-run, not judged, moved heads and failed posts; compare each
      eligible head's correct-status latency, not merely total job time. No new saving is measured yet.
+     Before posting head verdicts, an `--all` writer reuses an unchanged authorized pending/success
+     `merge-rule-generation` checkpoint, otherwise posts pending on origin/main, even under `--allow-non-main`.
+     Unreadable/failed invalidation withholds head successes but permits failure/error revocations.
+     The generation hashes MainFact and sorted named-gate/plan conclusions, selected-run identities,
+     held results, reliance and alerts, not logs, non-gating progress or irrelevant attempt counters.
+     A fresh main probe immediately precedes each success post and finishes every full drain,
+     even after errors; changed evidence restarts the drain without narrowing a widened scope.
+     Only a complete, error-free `--all` drain marks the generation successful, without reposting success.
+     Scoped runs, even widened ones, post no checkpoints. Probe reads count in `API`.
+     Checkpoints do not suppress duplicate sweeps or change admission, widening or head ordering.
+     The workflow ignores both checkpoint states to avoid self-triggering.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
@@ -1128,6 +1140,7 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   **never deploys**; a job in both lanes, a missing or extra shard, a running or wrong-commit job are refused; only the named jobs count, so a FULL run red
   elsewhere (spikes, Arm64) does not hold Pages. `pages.yml` passes the lookup (`-GetFull`) and watches `Full` as well as `CI`.
   Pages builds `tools/AgentBridge.Quality` in Release with a NuGet cache before calling its DLL.
+  The additive offline `pages-gate --head SHA [--live SHA] [--status STATUS] [--main-status STATUS] [--files [PATH ...]] [--rollback-status STATUS]` command preserves the script's ordered two-line verdicts; `PagesGateCommandTests` ports its gate cases, while candidate/rollback/workflow coverage, callers and all existing Pages scripts remain unchanged pending cutover.
   `release-full-run --repository OWNER/REPO --sha SHA` prints the bounded, head-scoped API path;
   adding `--rows JSON` selects from a JSON array of TSV rows (id, conclusion, head_sha, event,
   head_branch, optional repository) and prints `{ "Id": "...", "Conclusion": "..." }` or `null`.
@@ -1154,9 +1167,13 @@ now. Release order no longer rests on `ci.yml`: the release train orders release
 **Where jobs run.** The Windows x64 product build-and-test jobs (`product (windows-latest, N/4)`) can run on
 the **`ab-ci` pool**, labels `[self-hosted, windows, x64, ab-ci]`, ephemeral repo-level runners that SRE R4 registers on
 SRE-owned machines (tools: git, pwsh 7, the .NET SDK from `global.json`, Node 20, Visual Studio Build Tools and the
-Windows SDK). **Use both Windows pools:** with `AB_CI_SELF_HOSTED=true`, main push
-product legs use `ab-ci`; same-repository PR Windows product shards 1-2 use hosted
-`windows-latest`, and shards 3-4 use `ab-ci`. Fork PRs use hosted runners for all shards.
+Windows SDK). **Main has `ab-ci` first:** with `AB_CI_SELF_HOSTED=true`, main push
+product legs use `ab-ci`, and same-repository PR Windows product shards run on hosted `windows-latest`. Shards 3-4 of a
+same-repository PR use `ab-ci` too only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
+so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
+`ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
+shards queued behind them (#5034). This is the credential-free interim; #5038's reserved `ab-ci-main`/`ab-ci-pr`
+labels with hosted overflow remain the long-term design. Fork PRs use hosted runners for all shards.
 Linux, Windows on Arm and the entire `app` job stay hosted.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
@@ -1165,7 +1182,7 @@ Linux, Windows on Arm and the entire `app` job stay hosted.
   and falls back to the hosted label otherwise. A fork pull request, and anything run by `pull_request_target`, never
   reaches a self-hosted runner (the owner also set fork-PR approval to every external contributor). The repository
   variable `AB_CI_SELF_HOSTED` flips every leg back to hosted runners when not `true`, without a
-  workflow change. The routing lint pins the hybrid shard split as well as the fork guard. **Capacity first
+  workflow change. The routing lint pins the main-first shard rule and its `AB_CI_PR_SHARDS` switch as well as the fork guard. **Capacity first
 (proposed):** even after pending main runs are coalesced, a selected full run costs about 101 job-minutes today and about 55 once
 pack, installer and `sign` are off the gate, and the pool is first-come first-served. Before `AB_CI_SELF_HOSTED` is set to
 `true`, SRE R4 checks the pool's queue (runners registered against the jobs a busy hour sends it) and sets it only while jobs
@@ -1446,7 +1463,7 @@ This is non-authoritative local lint, not placement, a grant, label authority or
 future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
 the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
 
-### Native wake watcher (additive retirement stage)
+### Native wake watcher (legacy test retirement stage)
 
 `agent-bridge-quality wake-watch --team TEAM [--prs 1,2] [--since ISO-TIMESTAMP]
 [--ignore-ids 1,2] [--comment-seconds 60] [--ci-seconds 180] [--max-minutes 120]
@@ -1461,9 +1478,11 @@ version-1 per-team file under `~/.copilot/wake-watch`; an explicit `--since`
 replays history. Unreadable state is left untouched, and failed saves warn once
 and continue in memory. Wakes are announced before progress is saved.
 
-This stage adds the command and native tests only: the PowerShell scripts,
-workflow/catalog callers and PR-event-relay design references remain unchanged
-until the removal stage. No installed watcher or registration is changed.
+Native `WakeWatchTests` in `AgentBridge.Quality.Tests` cover this behavior through
+the existing `quality-tool` suite in CI's `product` job. The legacy Pester tests
+and their workflow/catalog wiring are retired. The PowerShell watcher and
+PR-event-relay design references remain unchanged until the script-removal stage.
+No installed watcher or registration is changed.
 This is not permission to start a watcher or bypass the no-polling rule.
 An event-driven replacement is follow-up design, not behavior retired by this port.
 
@@ -1641,7 +1660,17 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   The internal native `RevertCulprit` evaluator has focused offline tests in
   `RevertCulpritTests`; missing evidence requests the next read, preserving green-main
   short-circuiting. It shares pure spell calculation with `RedMinutesCommand`.
-  This is not a registered command or caller migration; scripts and workflows stay active.
+  `agent-bridge-quality revert-culprit [--repository owner/repo] [--minutes 15] [--now TIME]`
+  now orchestrates those reads and effects natively; the repository defaults to
+  `GITHUB_REPOSITORY`, and time to UTC now. `GH_TOKEN` is required after deduplication,
+  before proof reads or any write. Before fetching or changing the checkout, both effective
+  `origin` fetch and push URLs (including Git URL rewrites) must name that GitHub repository;
+  HTTPS and SSH forms, case differences and an optional `.git` suffix are accepted.
+  `GitPush.Push` scopes authentication to the push
+  child. Result strings and artifact bodies retain legacy attribution for parity.
+  `RevertCulpritCommandTests` covers offline orchestration and effect refusals.
+  This additive command does not migrate callers: the workflow still calls the
+  PowerShell script. Workflow cutover is slice 4; script/test removal is later cleanup.
 - **Red minutes on main** (owner target, 2026-11-09): `pwsh quality/red-minutes.ps1` prints how long
   main's CI was red over the last 24 h, the same way the main guardian counts it (a spell runs from a
   failed push run of `ci.yml` to the next success; cancelled and running runs say nothing). Target:
