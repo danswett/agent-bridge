@@ -121,9 +121,11 @@ static class RelayProbeCommand
                 var cors = transport.Request(new(target.Url + "/v1/auth/device"), target.Timeout, "OPTIONS",
                     new Dictionary<string, string> { ["Origin"] = origin, ["Access-Control-Request-Method"] = "POST", ["Access-Control-Request-Headers"] = "content-type" });
                 var allow = cors.Header("Access-Control-Allow-Origin");
-                var pass = cors.Status is 200 or 204 && string.Equals(allow, origin, StringComparison.OrdinalIgnoreCase);
+                var allowsContentType = cors.Header("Access-Control-Allow-Headers")?.Split(',', StringSplitOptions.TrimEntries)
+                    .Any(header => header == "*" || header.Equals("content-type", StringComparison.OrdinalIgnoreCase)) == true;
+                var pass = cors.Status is 200 or 204 && string.Equals(allow, origin, StringComparison.OrdinalIgnoreCase) && allowsContentType;
                 Add(check, pass ? "PASS" : "FAIL", pass ? $"preflight allows {origin}"
-                    : $"preflight HTTP {cors.Status}, allow-origin '{allow}': {origin} can't sign in");
+                    : $"preflight HTTP {cors.Status}, allow-origin '{allow}', content-type allowed: {allowsContentType}: {origin} can't sign in");
             }
             if (uri.Scheme != "https") Add("tls certificate", "WARN", $"not checked: {uri.Scheme}, not https");
             else

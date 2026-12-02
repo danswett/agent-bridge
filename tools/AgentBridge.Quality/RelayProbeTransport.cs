@@ -47,7 +47,7 @@ sealed class RelayProbeTransport : IRelayProbeTransport, IDisposable
                 foreach (var (name, value) in headers) request.Headers.Add(name, value);
             using var response = http.SendAsync(request, cancel.Token).GetAwaiter().GetResult();
             if ((int)response.StatusCode is 300 or 301 or 302 or 303 or 307 or 308 && response.Headers.Location is not null)
-                return new(0, "", new Dictionary<string, string>(), watch.ElapsedMilliseconds, new InvalidOperationException().Message);
+                return new((int)response.StatusCode, "", new Dictionary<string, string>(), watch.ElapsedMilliseconds, $"HTTP {(int)response.StatusCode}: redirect refused.");
             var body = response.Content.ReadAsStringAsync(cancel.Token).GetAwaiter().GetResult();
             var fields = response.Headers.Concat(response.Content.Headers)
                 .ToDictionary(h => h.Key, h => h.Value.FirstOrDefault() ?? "", StringComparer.OrdinalIgnoreCase);

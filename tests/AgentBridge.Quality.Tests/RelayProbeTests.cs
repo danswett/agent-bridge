@@ -19,6 +19,7 @@ public sealed class RelayProbeTests
         internal readonly List<(Uri Uri, int Timeout, string Method, IReadOnlyDictionary<string, string>? Headers)> Requests = [];
         internal readonly List<Uri> Certificates = [];
         internal readonly List<(string Name, string Type)> Queries = [];
+        internal string? AllowHeaders = "content-type";
         internal Func<Uri, RelayProbeHttp> Http = uri => uri.AbsolutePath switch
         {
             "/healthz" => Response(200, """{"ok":true,"online":3,"version":"abcdef123456789"}"""),
@@ -35,8 +36,13 @@ public sealed class RelayProbeTests
         {
             Requests.Add((uri, timeout, method, headers));
             var response = Http(uri);
-            return method == "OPTIONS" && response.Status == 204 && response.Headers.Count == 0
-                ? response with { Headers = new Dictionary<string, string> { ["access-control-allow-origin"] = headers!["Origin"] } } : response;
+            if (method == "OPTIONS" && response.Status == 204 && response.Headers.Count == 0)
+            {
+                var fields = new Dictionary<string, string> { ["access-control-allow-origin"] = headers!["Origin"] };
+                if (AllowHeaders is not null) fields["access-control-allow-headers"] = AllowHeaders;
+                return response with { Headers = fields };
+            }
+            return response;
         }
         public RelayProbeCertificate Certificate(Uri uri)
         {
@@ -254,10 +260,26 @@ public sealed class RelayProbeTests
     {
         var fake = new Fake();
         var normal = fake.Http;
-        fake.Http = u => u.AbsolutePath == "/v1/auth/device" ? new(status, "", new Dictionary<string, string> { ["Access-Control-Allow-Origin"] = origin }, 1) : normal(u);
+        fake.Http = u => u.AbsolutePath == "/v1/auth/device" ? new(status, "", new Dictionary<string, string>
+        { ["Access-Control-Allow-Origin"] = origin, ["Access-Control-Allow-Headers"] = "content-type" }, 1) : normal(u);
         var (_, rows, _) = Run(fake);
         Assert.Equal(expected, rows.Single(r => r.Check == "cors (pwa origin)").Status);
         Assert.Equal("FAIL", rows.Single(r => r.Check == "cors (app origin)").Status);
+    }
+
+    [Theory]
+    [InlineData(null, "FAIL", 1)]
+    [InlineData("", "FAIL", 1)]
+    [InlineData("x-content-type, authorization", "FAIL", 1)]
+    [InlineData("content-*", "FAIL", 1)]
+    [InlineData("CONTENT-TYPE", "PASS", 0)]
+    [InlineData("authorization,\tContent-Type ", "PASS", 0)]
+    [InlineData("*", "PASS", 0)]
+    public void Cors_requires_content_type_permission_for_anonymous_preflights(string? allowHeaders, string expected, int exit)
+    {
+        var (code, rows, _) = Run(new Fake { AllowHeaders = allowHeaders });
+        Assert.All(rows.Where(r => r.Check.StartsWith("cors", StringComparison.Ordinal)), r => Assert.Equal(expected, r.Status));
+        Assert.Equal(exit, code);
     }
 
     [Theory]
@@ -365,29 +387,38 @@ public sealed class RelayProbeTests
         Assert.Throws<ArgumentException>(() => RelayProbeCommand.Parse(args));
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Native_http_keeps_redirects_status_utf8_headers_user_agent_and_cancellation_offline(bool redirect)
+    [InlineData(302, false)]
+    [InlineData(300, true)]
+    [InlineData(301, true)]
+    [InlineData(302, true)]
+    [InlineData(303, true)]
+    [InlineData(307, true)]
+    [InlineData(308, true)]
+    public void Native_http_keeps_redirects_status_utf8_headers_user_agent_and_cancellation_offline(int status, bool redirect)
     {
         using var settings = RelayProbeTransport.Handler(false);
         Assert.False(settings.AllowAutoRedirect);
         Assert.False(settings.UseCookies);
+        var requests = 0;
         using var transport = new RelayProbeTransport(new Handler((request, cancel) =>
         {
+            requests++;
             Assert.True(cancel.CanBeCanceled);
             Assert.Equal("agent-bridge-ops-probe", request.Headers.UserAgent.ToString());
             Assert.Equal(HttpMethod.Options, request.Method);
             Assert.Equal("https://app.slipgates.com", Assert.Single(request.Headers.GetValues("Origin")));
-            var response = new HttpResponseMessage(HttpStatusCode.Redirect) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("caf\u00e9")) };
+            var response = new HttpResponseMessage((HttpStatusCode)status) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("caf\u00e9")) };
             response.Headers.TryAddWithoutValidation("X-Multiple", new[] { "first", "second" });
-            if (redirect) response.Headers.Location = new("https://example.invalid/");
+            if (redirect) response.Headers.Location = new("https://example.invalid/private?secret=hidden");
             return Task.FromResult(response);
         }));
         var result = transport.Request(new("https://example.test:8443/path"), 15, "OPTIONS", new Dictionary<string, string> { ["Origin"] = "https://app.slipgates.com" });
-        Assert.Equal(redirect ? 0 : 302, result.Status);
+        Assert.Equal(status, result.Status);
         Assert.Equal(redirect ? "" : "caf\u00e9", result.Body);
         Assert.Equal(redirect ? null : "first", result.Header("x-multiple"));
-        Assert.Equal(redirect ? new InvalidOperationException().Message : null, result.Error);
+        Assert.Equal(redirect ? $"HTTP {status}: redirect refused." : null, result.Error);
+        Assert.Equal(1, requests);
+        Assert.Null(result.Header("Location"));
         using var failed = new RelayProbeTransport(new Handler((_, _) => throw new HttpRequestException("offline")));
         Assert.Equal("offline", failed.Request(new("https://example.test"), 15).Error);
         using var timeout = new RelayProbeTransport(new Handler((_, _) => throw new TaskCanceledException("timed out")));
