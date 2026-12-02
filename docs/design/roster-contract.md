@@ -186,13 +186,18 @@ and launch-request records are bounded/paged roster projections, not full journa
 | `M.messaging` | `{enabled:bool,remoteEnabled:bool,readOnly:bool,reason:id?}` | H effective settings / V / A | G [FL]; projection is advisory, never bypasses live effect guards. |
 | `M.modelWorking` | paged `{model:id,working:n32,maxWorking:n32,policyRef:id}` | R deduped complete counts plus approved policy / E / A | G: Fleet placement takes ModelUsage/ModelLimits separately [placement]. One snapshot fences concurrent reservations. |
 | `M.providerState` | <=8 `{provider:id,scopeKey:id,state:ok/exhausted/auth-expired/unavailable/unknown,remaining:n64?,unit:id?,authExpiresAt:time?,resetsAt:time?,windows:window[]}` | H existing usage/auth provider, R dedupes scope / U / U | L/G: AgentUsage has measured allowance/windows/error, not roster or reliable auth expiry [usage][SS]. Opaque account-scoped key only; no token/account identity. Windows use the bounded definition below. |
-| `M.providerState.windows` | pages of <=6 `{key:id,percent:finite>=0,startsAt:time?,resetsAt:time?}` per scope; never truncate | H measured allowance windows, R scope/window dedupe / U per window / U | L/G: percent is measured usage, possibly >100, not session spend or derived from remaining. [Claude][claude-windows] supplies percentage-only session/weekly/model windows; absent amounts/reset times stay unknown [usage]. |
+| `M.providerState.windows` | pages of <=6 `{key:id,percent:finite>=0,measuredAt:time,startsAt:time?,resetsAt:time?}` per scope; never truncate | H measured allowance windows, R scope/window dedupe / U for availability; retained display below / U | L/G: percent is measured usage, possibly >100, not session spend or derived from remaining. [Claude][claude-windows] supplies percentage-only session/weekly/model windows; absent amounts/reset times stay unknown [usage]. |
 | `M.update` | `{channel:id,installedVersion:string<=64,availableVersion:string<=64?,state:idle/checking/downloading/ready/installing/failed/unknown}` | H updater / E / A | L: PWA probes update/hello separately [pwa-fleet]; not roster [FL]. |
 
-Quota consumers select the fullest unexpired measured window and retain the existing
-75% warning / 90% critical thresholds [quota-ui]; reset windows never become zero.
+Quota displays select the fullest retained measured window whose reset has not
+passed, retaining 75% warning / 90% critical thresholds [quota-ui]. U expiry makes
+a window unknown for availability/admission, not erased from warning display.
+Keep last-known percent and original `measuredAt` under existing bounded usage
+history, even after a newer refresh failure; never restamp it as a new success.
+Preserve the age label (stale after one hour), including cached/transcript readings
+older than five minutes. Reset-lapsed windows show Reset, never a figure or zero.
 Missing/partial/expired observations cannot prove quota available; session `usage`
-cannot reconstruct allowance. Do not retire usage subscriptions until this is projected.
+cannot reconstruct allowance. Retire usage subscriptions only after this parity.
 
 Q exists without a session row: publish committed starting/refusal/failure/uncertain
 outcomes, then correlate late registration to the same scoped request and activation.
@@ -308,7 +313,7 @@ parallel engine or claim the rest of the epic is delivered by this document.
 | 27 | Machine sampled load/capacity producer (26) | M.load/capacity incl disk and sampling time; unknown never headroom. |
 | 28 | Machine runner/update adapters (26) | M.runner/update from structured producers, not per-query channels. |
 | 29 | Session usage attribution (7,17; native metering/durable checkpoint prerequisites) | usage session totals/coverage, event dedupe; anchor R7, no fabricated spend. |
-| 30 | Provider quota/auth binding (26,29) | providerScopeKey and M.providerState including windows; scope/window-key dedupe, percent-only multi-window/reset/75%-90% warning parity, expiry/unknown gates. |
+| 30 | Provider quota/auth binding (26,29) | providerScopeKey and M.providerState including windows; scope/window-key dedupe, percent-only multi-window/reset/75%-90% warning parity, expiry/unknown admission gates; retain last-known warnings/age after five minutes, one hour and refresh failure for cache/transcript sources. |
 | 31 | Machine launch-offer producer (7,26,30) | M.launchOffer with exact agent/model/workspace/provider binding; bounded nested collections. |
 | 32 | Launch reservations/model counts (10,13,20,26) | M.pendingLaunches/recentLaunchFailures/modelWorking; count unregistered requests without ledger reads. |
 | 33 | Native Reaper roster adapter (8,10,14-16,18-22,26) | Delete source.Refresh/session/settings side decisions; preserve thresholds/reserve/keep-by-default. |
@@ -325,8 +330,8 @@ parallel engine or claim the rest of the epic is delivered by this document.
 | 44 | Stall alarm adapter (14,20-22) | Delete name/Since join and configured lead_node; role-addressed escalation. |
 | 45 | Stuck-prompt replacement adapter (14-16,20-22) | Delete SessionRoot/local progress decision reads; structured safe replacement evidence. |
 | 46 | Dashboard adapter (10-14,26-30,42) | Delete snapshot/KPI authority; show unknown/stale; include launch-lead workspace-title handoff retirement. |
-| 47 | PWA session summary adapter (10-15,20-25,29-30) | Delete per-machine session summary authority only with allowance-window/warning/reset parity from 30; conversation/actions retain separate authorization. |
-| 48 | PWA machine summary adapter (26-32,47) | Delete hello/usage/update/load summary probes only after per-scope allowance-window and warning/reset parity, including percent-only providers. |
+| 47 | PWA session summary adapter (10-15,20-25,29-30) | Delete per-machine session summary authority only with allowance-window/warning/reset/stale-history parity from 30; conversation/actions retain separate authorization. |
+| 48 | PWA machine summary adapter (26-32,47) | Delete hello/usage/update/load summary probes only after per-scope allowance-window and warning/reset/stale-history parity, including percent-only/cache/transcript providers. |
 | 49 | Windows/native summary adapter (10-15,20-32) | Same projection and gates as PWA, no per-machine decision fallback. |
 | 50 | Side-read architecture boundary tests (33-49) | Each adapter supplies forbidden-access tests; central dependency check permits only typed roster facts + commands, not HA/files/transcript/provider/session-source fact access. |
 | 51 | Offline scale/correctness harness (9-10,12,22,25,50) | 1,500/5,000, large machine/incomplete neighbor, indexed keys, ended churn, gated worst-case rows; missing/truncated/blocked results or p95 failures fail. No live load tests. |
@@ -356,7 +361,7 @@ parallel engine or claim the rest of the epic is delivered by this document.
 [launch-status]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host.Delivery/Launch/LaunchStatusLedger.cs#L6-L91
 [launch-status-read]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host/SessionService.cs#L60-L75
 [claude-windows]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host.Core/Usage/ClaudeUsage.cs#L506-L535
-[quota-ui]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/pwa/js/usage.js#L75-L196
+[quota-ui]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/pwa/js/usage.js#L75-L257
 [lane]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host/DeliveryLaneScheduler.cs#L15-L110
 [journal]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host/DeliveryJournal.cs#L79-L105
 [pwa-host]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/pwa/js/host-session.js#L1-L28
