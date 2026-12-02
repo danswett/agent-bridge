@@ -59,7 +59,8 @@ public sealed partial class MainViewModel
         return members.Count == 0 ? $"{name} deleted" : $"{name} deleted. {members.Count} {(members.Count == 1 ? "session" : "sessions")} moved to Sessions";
     }
 
-    // A header to take keyboard focus and what it is to say (G6): until it does, or the person next changes the list.
+    // A header to take keyboard focus and what it is to say (G6): until the person next changes the list or moves focus off it. Once
+    // taken, it is held with nothing to say, so a header drawn again by an update takes it back.
     (string Id, string Say)? headerFocus;
     bool focusing;
 
@@ -68,9 +69,15 @@ public sealed partial class MainViewModel
         headerFocus = (id, say);
         focusing = true;
         try { Refold(); } finally { focusing = false; }
+        Raise(nameof(HeaderFocusRow));
     }
 
-    public void HeaderTookFocus(string id) { if (headerFocus?.Id == id) { headerFocus = null; } }
+    // The row whose header is to take focus: the list draws it, if far off, so the header can.
+    public SessionCardViewModel? HeaderFocusRow => headerFocus is { } f ? Sessions.FirstOrDefault(c => c.GroupHeaders.Any(h => h.Id == f.Id)) : null;
+
+    public void HeaderTookFocus(string id) { if (headerFocus?.Id == id) { headerFocus = (id, ""); } }
+
+    public void HeaderLostFocus(string id) { if (headerFocus?.Id == id) { headerFocus = null; } }
 
     // A row the person moved, pinned or unpinned that is now folded away in a collapsed group: its header takes the focus the row
     // asked for and says what happened. Whether the row is still listed.

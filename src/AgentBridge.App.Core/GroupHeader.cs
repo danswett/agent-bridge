@@ -28,4 +28,5 @@ public sealed record GroupActions(MainViewModel Main, string Id)
     // Deletes the group and says what happened; focus goes where the view model says (DeleteGroupAndFocus).
     public string Delete() => Main.DeleteGroupAndFocus(Id);
     public void TookFocus() => Main.HeaderTookFocus(Id);
+    public void LostFocus() => Main.HeaderLostFocus(Id);
 }

@@ -47,6 +47,26 @@ public sealed class GroupMenuTests
     }
 
     [Fact]
+    public async Task A_header_that_took_focus_keeps_it_through_updates_until_focus_leaves_and_its_row_is_named_to_bring_it_into_view()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b", "c");
+        var work = main.CreateGroup("Work");
+        main.SetGroupCollapsed(work, true);
+        var a = Card(main, "a");
+        a.WantsRowFocus = true;
+        a.Row!.MoveToGroup(work);
+        Assert.Same(main.Sessions.Single(c => c.GroupHeaders.Any(h => h.Id == work)), main.HeaderFocusRow);  // drawn, if far off
+        Header(main, work).Actions!.TookFocus();
+        local.Sessions.Upsert(Make.Session("c", response: "news"));  // drawn again: focus stays, not said again
+        Assert.Equal("", Header(main, work).Focus);
+        Header(main, work).Actions!.LostFocus();
+        local.Sessions.Upsert(Make.Session("c", response: "more"));
+        Assert.Null(Header(main, work).Focus);
+        Assert.Null(main.HeaderFocusRow);
+    }
+
+    [Fact]
     public async Task Rename_from_the_header_uses_the_new_group_rules_and_allows_its_own_name()
     {
         await using var local = Host();

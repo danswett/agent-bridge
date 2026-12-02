@@ -18,6 +18,7 @@ public sealed partial class GroupHeaderView : UserControl
     {
         InitializeComponent();
         Loaded += (_, _) => TakeFocus();
+        Disclosure.LostFocus += (_, _) => Left();
     }
 
     public GroupHeader? Header
@@ -50,6 +51,16 @@ public sealed partial class GroupHeaderView : UserControl
             actions.TookFocus();
             Disclosure.StartBringIntoView();
             if (say.Length > 0) { Say(say); }
+        });
+    }
+
+    // Focus moved off the header by the person, not by its being drawn again (a header replaced is unloaded, or given a new record).
+    void Left()
+    {
+        if (Header is not { Actions: { } actions } h) { return; }
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (IsLoaded && ReferenceEquals(Header, h) && Disclosure.FocusState == FocusState.Unfocused) { actions.LostFocus(); }
         });
     }
 
