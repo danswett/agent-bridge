@@ -52,6 +52,13 @@ platform trailing newline. This additive command does not read GitHub or change
 
 ### Adding a native Quality command
 
+`GitPush.Push` is internal child-process support for the future native revert-culprit
+command, not a registered command or a caller cutover. It requires the caller's token,
+appends a reset and authorization header to inherited `GIT_CONFIG_*` entries only in
+the push child's environment, disables tracing, and masks credentials on failures.
+`GitPushTests` uses the native `AgentBridge.FakeGit` executable offline; it makes no
+network requests. The existing PowerShell command and workflow remain unchanged.
+
 In the command's own file, annotate a static `int` handler taking
 `IReadOnlyList<string> args, TextWriter output` with
 `[QualityCommand("verb", Usage)]`, where `Usage` is its constant help text.
