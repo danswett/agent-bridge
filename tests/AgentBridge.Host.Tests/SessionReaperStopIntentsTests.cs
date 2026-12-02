@@ -1,0 +1,199 @@
+using AgentBridge.Host;
+using AgentBridge.Host.Reaping;
+using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+public sealed class SessionReaperStopIntentsTests
+{
+    static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-11-18T05:00:00Z");
+    static readonly string Target = SessionReaperPolicyTests.Builder().Id;
+    readonly List<string> log = [];
+
+    static AuditCommands.Row Stop(string phase = "intent", string outcome = "attempted") =>
+        new(Now.AddMinutes(-1), "person:local", "session.stop", outcome, Request: Guid.NewGuid().ToString(),
+            Target: Target, Gate: new(1, Guid.NewGuid(), Guid.NewGuid(), 1, phase, "local", "person-client",
+                Guid.NewGuid(), "none"));
+
+    IReadOnlyList<string>? Read(SessionReaperStopHistory history, Func<int>? pending = null) =>
+        SessionReaperStopIntents.Read(() => history, pending ?? (() => 0), log.Add, Now);
+
+    [Fact]
+    public void Complete_verified_audit_history_can_report_no_observed_stop_rows()
+    {
+        Assert.Empty(Assert.IsAssignableFrom<IReadOnlyList<string>>(Read(new([], true, 0, false))));
+        Assert.Empty(log);
+    }
+
+    [Theory]
+    [InlineData("intent", "attempted")]
+    [InlineData("terminal", "ended")]
+    [InlineData("terminal", "unconfirmed")]
+    [InlineData("terminal", "refused")]
+    [InlineData("terminal", "busy")]
+    public void Every_recorded_stop_remains_reserved_even_after_a_terminal_or_restart(string phase, string outcome)
+    {
+        var row = Stop(phase, outcome);
+        var history = new SessionReaperStopHistory([row, row], true, 0, false);
+        Assert.Equal(Target, Assert.Single(Read(history)!));
+        Assert.Equal(Target, Assert.Single(Read(history)!));
+    }
+
+    [Theory]
+    [InlineData("incomplete")]
+    [InlineData("missing-head")]
+    [InlineData("trimmed")]
+    [InlineData("adopted")]
+    [InlineData("legacy-stop")]
+    [InlineData("invalid-target")]
+    [InlineData("invalid-metadata")]
+    [InlineData("future-record")]
+    [InlineData("non-utc-record")]
+    [InlineData("unaudited")]
+    public void Unknown_or_partial_history_is_never_an_empty_success(string problem)
+    {
+        var row = Stop();
+        var history = new SessionReaperStopHistory([row], true, 0, false);
+        history = problem switch
+        {
+            "incomplete" => history with { Complete = false },
+            "missing-head" => history with { RetainedThrough = null },
+            "trimmed" => history with { RetainedThrough = 1 },
+            "adopted" => history with { Adopted = true },
+            "legacy-stop" => history with { Rows = [row with { Gate = null }] },
+            "invalid-target" => history with { Rows = [row with { Target = "SG Builder" }] },
+            "invalid-metadata" => history with { Rows = [row with { Gate = row.Gate! with { Incarnation = Guid.Empty } }] },
+            "future-record" => history with { Rows = [row with { At = Now.AddSeconds(1) }] },
+            "non-utc-record" => history with { Rows = [row with { At = Now.ToOffset(TimeSpan.FromHours(-8)) }] },
+            _ => history with { Rows = [row with { Action = "audit_write_failed" }] },
+        };
+        var intents = Read(history);
+        Assert.Null(intents);
+        Assert.Single(log);
+        var decision = Assert.Single(SessionReaperPolicy.Plan(
+            SessionReaperPolicyTests.Snapshot(SessionReaperPolicyTests.Builder()), Now, [], [], intents));
+        Assert.False(decision.Eligible);
+        Assert.Equal("recorded stop intents unreadable", decision.Reason);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_pending_unaudited_stop_before_or_during_the_read_invalidates_history(bool during)
+    {
+        var pending = during ? 0 : 1;
+        var result = SessionReaperStopIntents.Read(() =>
+        {
+            pending = during ? 1 : 0;
+            return new([], true, 0, false);
+        }, () => pending, log.Add, Now);
+        Assert.Null(result);
+        Assert.Single(log);
+    }
+
+    [Fact]
+    public void Unrelated_actions_are_not_stop_intents()
+    {
+        var row = Stop() with { Action = "session.launch" };
+        Assert.Empty(Read(new([row], true, 0, false))!);
+    }
+
+    [Theory]
+    [InlineData("complete")]
+    [InlineData("missing-head")]
+    [InlineData("pending-rotation")]
+    [InlineData("rotated")]
+    [InlineData("corrupt")]
+    public void The_native_reader_never_changes_the_fake_profile_or_repairs_missing_evidence(string state)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-stop-audit-" + Guid.NewGuid().ToString("N"), "default");
+        using var key = P256KeyPair.Generate();
+        var audit = new AgentAuditLog(folder, new FakeTimeProvider(Now), log.Add) { DeviceKey = key };
+        var row = Stop();
+        try
+        {
+            Assert.True(audit.Append(new("local", row.Request!, row.Principal, [], row.Action,
+                Target, row.Outcome, Gate: row.Gate)));
+            var directory = Path.Combine(folder, AgentAuditLog.FolderName);
+            if (state == "missing-head") { File.Delete(Path.Combine(directory, "agents.head")); }
+            if (state == "pending-rotation") { File.WriteAllText(Path.Combine(directory, "rotation.pending"), "{}"); }
+            if (state == "rotated") { Assert.Null(audit.RotateForFirstGrant(key, Guid.NewGuid())); }
+            if (state == "corrupt")
+            {
+                var file = Assert.Single(Directory.GetFiles(directory, "agents-*.jsonl"));
+                File.AppendAllText(file, "{broken");
+            }
+            string[] Contents() => Directory.GetFiles(Path.GetDirectoryName(folder)!, "*", SearchOption.AllDirectories)
+                .Order(StringComparer.Ordinal).Select(file => file + ":" +
+                    Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file)))).ToArray();
+            var before = Contents();
+            if (state == "missing-head")
+                Assert.Throws<FileNotFoundException>(() => SessionReaperStopIntents.Read(audit, log.Add));
+            else if (state != "complete") { Assert.Null(SessionReaperStopIntents.Read(audit, log.Add)); }
+            else { Assert.Equal(Target, Assert.Single(SessionReaperStopIntents.Read(audit, log.Add)!)); }
+            Assert.Equal(before, Contents());
+        }
+        finally
+        {
+            var root = Path.GetDirectoryName(folder)!;
+            if (Directory.Exists(root)) { Directory.Delete(root, true); }
+        }
+    }
+
+    [Theory]
+    [InlineData("empty", true, "dry-run: eligible")]
+    [InlineData("recorded", true, "local stop intent already recorded; never retry")]
+    [InlineData("unknown", true, "recorded stop intents unreadable")]
+    [InlineData("empty", false, "recorded stop intents unreadable")]
+    [InlineData("recorded", false, "recorded stop intents unreadable")]
+    public async Task The_dry_run_records_observations_but_never_promotes_unknown_global_coverage(
+        string kind, bool coverage, string reason)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-stop-evidence-" + Guid.NewGuid().ToString("N"));
+        var history = new SessionReaperStopHistory(kind == "recorded" ? [Stop()] : [], kind != "unknown", 0, false);
+        var calls = 0;
+        try
+        {
+            await using var service = new SessionReaperService(folder, "fixture-vm",
+                _ => Task.FromResult(new SessionReaperEvidence(
+                    SessionReaperPolicyTests.Snapshot(SessionReaperPolicyTests.Builder()), coverage ? [] : null)),
+                () => new() { MachineId = "fixture-vm", IsVm = true, OwnerLaptop = false, Live = true },
+                log.Add, new FakeTimeProvider(Now))
+            {
+                ReadStopIntents = () => { calls++; return Read(history); },
+            };
+            var receipt = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+            Assert.Equal(1, calls);
+            Assert.Null(receipt.Problem);
+            Assert.Empty(receipt.Ended);
+            string[]? observed = kind == "unknown" ? null : kind == "recorded" ? [Target] : [];
+            Assert.Equal(observed, receipt.ObservedStopIntents);
+            var decision = Assert.Single(receipt.Kept);
+            Assert.False(decision.Eligible);
+            Assert.Equal(reason, decision.Reason);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    [Fact]
+    public async Task An_audit_reader_failure_is_receipted_as_unknown_without_private_details()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-stop-failure-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            await using var service = new SessionReaperService(folder, "fixture-vm",
+                _ => Task.FromResult(new SessionReaperEvidence(
+                    SessionReaperPolicyTests.Snapshot(SessionReaperPolicyTests.Builder()), [])),
+                () => new(), log.Add, new FakeTimeProvider(Now))
+            {
+                ReadStopIntents = () => throw new FileNotFoundException("private fixture detail"),
+            };
+            var receipt = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+            Assert.NotNull(receipt.Problem);
+            Assert.DoesNotContain("private fixture detail", receipt.Problem);
+            Assert.Empty(receipt.Ended);
+            Assert.Null(receipt.ObservedStopIntents);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+}
