@@ -28,7 +28,7 @@ name lookup resolves an exact execution and must re-fence before sending.
 ## Decisions and their exact inputs
 
 Paths are relative to a session row unless prefixed `M.` (machine), `V.` (view),
-or `R.` (indexed receipt). Every decision also needs the scope/freshness fence
+`R.` (indexed receipt), or `Q.` (indexed launch request). Every session decision also needs the scope/freshness fence
 `V.scope`, `V.generation`, `V.revision`, `V.complete`, field `observations`,
 `machine`, `node`, `sessionId`, `activationId`, `machineOnline`, `stale`, `trust`.
 Completeness is scoped to the requested machine/page/index key, never every machine.
@@ -42,13 +42,14 @@ not zero, false, finished, permission or proof of absence.
 | Reaper: issue exactly one authorized stop and observe its outcome | Previous row plus `stopIntent`, `ended`; compare activation and producer revision in the existing command gate, persist intent before effect; uncertain intent never retries. Tombstones distinguish an ended execution from lost discovery. |
 | Placement: exclude unsuitable/CI-only/protected/offline machines | `M.role`, `M.protection`, `M.connectivity`, `M.discoveryHeld`, `M.eligibility`, `M.launchOffer`, `M.providerState`, `M.clockSkewMs`, `M.complete`; exact requested agent/model/workspace offer must exist. Labels do not authorize a launch. |
 | Placement: rank headroom and reserve capacity without double placement | `M.load`, `M.capacity`, `M.sessionsByState`, `M.pendingLaunches`, `M.recentLaunchFailures`, `M.runner`, `M.modelWorking`, `M.eligibility`; session `agentKind`, `model`, `displayRole`, `providerScopeKey`; reservation commits outside the read model and returns through it. Unknown load or incomplete aggregate cannot qualify. |
-| Messaging: resolve a unique current target and choose deliver/queue/refuse | `state`, `attention`, `openAsks`, `unsentLength`, `unsentHash`, `provenance`, `senderVerified`, `delivery`, `permissionMode`; `M.connectivity`, `M.messaging`. Busy is not idle; unknown composer/lane state cannot admit typing. |
+| Launch recovery: resolve one request even before a session exists | `Q.callerScopeKey`, `Q.requestId`, `Q.sourceRequestId`, `Q.machine`, `Q.outcome`, `Q.sessionId`, `Q.activationId`, `Q.permissions`, `Q.registered`, `Q.changedAt`, `Q.expiresAt`, exact-key view coverage and observations. No session-row fence is required until bound; absent/expired/uncertain status never licenses relaunch. |
+| Messaging: resolve a unique current target and choose deliver/queue/refuse | `state`, `attention`, `openAsks`, `screenIdle`, `mainInputReady`, `unsentLength`, `unsentHash`, `provenance`, `senderVerified`, `delivery`, `permissionMode`; `M.connectivity`, `M.messaging`. Queueable needs `screenIdle:true`; authorized urgent needs known idle, not necessarily true; both require `mainInputReady:true`. Unknown blocks admission. |
 | Messaging: prove one message outcome, suppress duplicate/retry, escalate backlog | `delivery`, `lastReplyAt`, `R.messageId`, `R.targetActivationId`, `R.outcome`, `R.at`, `R.reason`, `R.senderVerified`; correlate exact ID, never reply text or latest receipt alone. Unconfirmed is not delivered and never licenses blind resend. |
 | Role routing: resolve name/role ID to the current holder across successors | `name`, `nameSource`, `displayRole`, `roleId`, `roleBinding`, `predecessor`, `successor`, `ended`; role index validates canonical binding, epoch, expiry and scope; duplicate/unknown/quiescing holders HOLD. Route to the bound execution, not a guessed title or copied GUID. |
 | Chief/watcher: count role/model capacity; detect missing, waiting, idle or unhealthy owners | `displayRole`, `model`, `state`, `since`, `lastActivityAt`, `lastReplyAt`, `attention`, `openAsks`, `wait`, `error`, `compactions`, `transcriptBytes`, `contextUse`, `launch`, `roleBinding`, `ended`; counts use complete scoped aggregates, never name regex. |
 | Chief/watcher: route work, delivery evidence and blockers to the right owner | `owner`, `assignment`, `completion`, `statusRef`, `launch`, `roleId`, `roleBinding`, `custody`, `git`, `delivery`; repo-qualified issue/PR and exact head are required, not just integer `pr.number`. PR/CI provider adapters publish bounded evidence before it affects a session decision. |
 | Dashboards/PWA: show/sort/filter session cards, role groups, age, health, queue and end state | `name`, `nameSource`, `displayRole`, `roleId`, `roleBinding`, `agentKind`, `model`, `effort`, `contextTier`, `contextUse`, `state`, `since`, `lastActivityAt`, `lastReplyAt`, `attention`, `openAsks`, `error`, `wait`, `compactions`, `transcriptBytes`, `delivery`, `ended`; unknown/stale is visible, never hidden as an empty fleet. |
-| Dashboards/PWA: machine tiles, placement explanation, usage/quota/update warnings | `M.name`, `M.role`, `M.hostVersion`, `M.connectivity`, `M.complete`, `M.discoveryHeld`, `M.load`, `M.capacity`, `M.sessionsByState`, `M.runner`, `M.providerState`, `M.update`, session `usage`, `providerScopeKey`; dedupe provider allowance by opaque scope, never sum it once per session. |
+| Dashboards/PWA: machine tiles, placement explanation, usage/quota/update warnings | `M.name`, `M.role`, `M.hostVersion`, `M.connectivity`, `M.complete`, `M.discoveryHeld`, `M.load`, `M.capacity`, `M.sessionsByState`, `M.runner`, `M.providerState` including `windows`, `M.update`, session `usage`, `providerScopeKey`; dedupe allowance by opaque scope/window key, never sum it once per session. |
 
 Conversation rendering, prompt/approval bodies and queue item previews remain
 separate, authorized content reads, not decision inputs. They cannot supply a
@@ -141,6 +142,7 @@ receipts retain their original activation and cannot affect a replacement.
 | `attention` | `{kind:none/question/approval/trust/permission/unknown}` | H / E / A | Y/W: current producer collapses several waits/errors to unknown [SE][FP]. No question text. |
 | `openAsks` | `n32` | H / E / A | Y: pending prompts including delegated asks [FP][SE]. |
 | `unsentLength`, `unsentHash` | `n32`; lowercase SHA256 hex | H composer observation / S / A | W: accepted evidence, no FP producer [SE][FP]. Hash is sensitive correlation metadata, never a body or an authorization proof. |
+| `screenIdle`, `mainInputReady` | `bool` or unknown, independently | H screen/session observation / S / A | L: [LaneScreens][screens] maps idle to session idle with no question AND no screen-observed working turn; readiness means its reader accepted one complete, empty, main input box outside shell/vim-normal mode. Missing/ambiguous screen is unknown; draft, shell, vim-normal, misplaced/cut-off box or unverifiable narrow working mode cannot be ready [input-box]. Neither state nor zero unsentLength proves readiness. |
 | `provenance`, `senderVerified` | `{source:host-observed/relay-supplied,sendMarker:bool?,unsentHash:sha256?}`; `bool` or unknown | H/R with original source / S / D | W: accepted only, not produced by FP [SE][FP]. Sender identity is verified by existing channel rules, not a label. |
 | `compactions` | `n32` | H parser counter / E / A | L: Activity.Compactions, absent from SessionEvidence and fleet projection [SS][SE][FL]. |
 | `transcriptBytes`, `transcriptBytesUnavailable` | `n64`; closed unavailable reason | H transcript-stat producer / E / A | L: Session uses `transcript_bytes`, unavailable reason and observation; fleet lacks all three [SS]. No path/text/stat side read by consumer. |
@@ -161,12 +163,15 @@ receipts retain their original activation and cannot affect a replacement.
 ### Delivery, machine and index records
 
 `M` is keyed by exact device ID; no machine display-name joins. Indexed receipt
-records are bounded/paged roster projections, not full journal payloads.
+and launch-request records are bounded/paged roster projections, not full journal payloads.
 
 | Field | Type | Producer / freshness / privacy | Today and source |
 |---|---|---|---|
 | `delivery` | `{enabled:bool,queueDepth:n32,oldestQueuedAt:time?,lastDelivered:{messageId:uuid,at:time}?,lastFailed:{messageId:uuid,at:time,reason:id}?,busyRetryExhaustions:n32,acceptsUrgent:bool,journalCertain:bool}` | H scheduler/journal / E; admission S / D | G: scheduler/journal exists, no roster summary [lane][journal]. Oldest null only for known empty; summaries cannot prove any other message outcome. |
 | `R.messageId`, `R.targetActivationId`, `R.outcome`, `R.at`, `R.reason`, `R.senderVerified` | `uuid`; `uuid`; queued/delivered/failed/unconfirmed/refused; `time`; closed reason; `bool` or unknown | H committed journal, R exact-ID index / E / D | G in roster; journal State(session,id) is today local [journal]. Retain through existing message expiry/idempotence horizon, never expire a pending item into delivered. |
+| `Q.callerScopeKey`, `Q.requestId`, `Q.sourceRequestId`, `Q.machine` | opaque `id`; `uuid`; nullable `uuid`; device ID | H committed launch journal, R authenticated index / E / C plus existing caller/target launch-status authorization | G in roster: [LaunchStatusLedger][launch-status] keys by principal/request and retains source-request aliases. Publish only verified same-scope aliases; no raw principal or credential. |
+| `Q.outcome`, `Q.sessionId`, `Q.activationId`, `Q.permissions`, `Q.registered` | starting/started/unconfirmed/failed/refused/busy/unknown; nullable `uuid`; nullable `uuid`; ask/allowAll/unknown; `bool` or unknown | H launch outcome and registration observer / E / same as Q key | G: local ledger has outcome, nullable session/permissions and registration projection [launch-status][launch-status-read]. No fabricated session/activation before binding; registered true requires exact session/activation proof, not outcome alone. |
+| `Q.changedAt`, `Q.expiresAt` | `time`; `time` | H durable outcome revision/retention / E / same as Q key | G: preserve the existing 15-minute result horizon from outcome time [launch-status]; heartbeat cannot extend it. Status retention is not command dedupe retention. |
 | `M.name`, `M.hostVersion` | display string <=64; version <=64 | H, R account-bound name / V / target name C, version A | Y/L: machineName is A today, needs versioned C migration; host version only in MachineInfo [FL][SS]. |
 | `M.role`, `M.protection` | general/agents/coordinators/ci-only/control-plane; `{isVm:bool,ownerLaptop:bool,protected:bool}` | H person-declared settings / V / A | L/G: MachineInfo.Role/local Reaper config, absent from FleetListMachine [SS][reaper][reaper-host]. |
 | `M.connectivity`, `M.clockSkewMs` | `{hostOnline:bool,relayOnline:bool,lastSeen:time}`; signed int64 | R transport presence plus H heartbeat / E / A | Y/G: state/lastSeen exist; independent connectivity/skew evidence missing [FL][RF]. Excess/unknown skew invalidates time-dependent admission. |
@@ -180,8 +185,22 @@ records are bounded/paged roster projections, not full journal payloads.
 | `M.launchOffer` | pages of <=16 `{agentKind:id,providerScopeKey:id,models:id[],workspaces:id[],permissions:id[]}`, <=16 IDs per nested array; paginate continuation, never truncate | H native launch options / V / C for workspace IDs, A otherwise; providerScopeKey U | W: internal FleetMachine.Launch exists; not FleetListMachine projection [FL][FP]. Workspaces are configured IDs, never paths. |
 | `M.messaging` | `{enabled:bool,remoteEnabled:bool,readOnly:bool,reason:id?}` | H effective settings / V / A | G [FL]; projection is advisory, never bypasses live effect guards. |
 | `M.modelWorking` | paged `{model:id,working:n32,maxWorking:n32,policyRef:id}` | R deduped complete counts plus approved policy / E / A | G: Fleet placement takes ModelUsage/ModelLimits separately [placement]. One snapshot fences concurrent reservations. |
-| `M.providerState` | <=8 `{provider:id,scopeKey:id,state:ok/exhausted/auth-expired/unavailable/unknown,remaining:n64?,unit:id?,authExpiresAt:time?,resetsAt:time?}` | H existing usage/auth provider, R dedupes scope / U / U | L/G: AgentUsage has measured allowance/windows/error, not roster or reliable auth expiry [usage][SS]. Opaque account-scoped key only; no token/account identity. |
+| `M.providerState` | <=8 `{provider:id,scopeKey:id,state:ok/exhausted/auth-expired/unavailable/unknown,remaining:n64?,unit:id?,authExpiresAt:time?,resetsAt:time?,windows:window[]}` | H existing usage/auth provider, R dedupes scope / U / U | L/G: AgentUsage has measured allowance/windows/error, not roster or reliable auth expiry [usage][SS]. Opaque account-scoped key only; no token/account identity. Windows use the bounded definition below. |
+| `M.providerState.windows` | pages of <=6 `{key:id,percent:finite>=0,startsAt:time?,resetsAt:time?}` per scope; never truncate | H measured allowance windows, R scope/window dedupe / U per window / U | L/G: percent is measured usage, possibly >100, not session spend or derived from remaining. [Claude][claude-windows] supplies percentage-only session/weekly/model windows; absent amounts/reset times stay unknown [usage]. |
 | `M.update` | `{channel:id,installedVersion:string<=64,availableVersion:string<=64?,state:idle/checking/downloading/ready/installing/failed/unknown}` | H updater / E / A | L: PWA probes update/hello separately [pwa-fleet]; not roster [FL]. |
+
+Quota consumers select the fullest unexpired measured window and retain the existing
+75% warning / 90% critical thresholds [quota-ui]; reset windows never become zero.
+Missing/partial/expired observations cannot prove quota available; session `usage`
+cannot reconstruct allowance. Do not retire usage subscriptions until this is projected.
+
+Q exists without a session row: publish committed starting/refusal/failure/uncertain
+outcomes, then correlate late registration to the same scoped request and activation.
+Preserve aliases across recovery, never join by name or aggregate counts. Restart
+turns interrupted starting into unconfirmed; missing, expired, capacity-lost or
+unreadable status is unknown, not failed/never-started or permission to relaunch.
+Keep producer journals/idempotence; retire consumer reads only after exact-request
+index and retention/registration proofs exist, including sessionless requests.
 
 ## Side reads to delete from consumers
 
@@ -191,9 +210,9 @@ not producer journals, custody protection, audit retention or person-only conten
 
 | Gap / current side read | Consumers and replacement |
 |---|---|
-| HA `/api/states`, `_status`, online and machine `_sessions` | Explicit HA lookup in [find-nodes][find]; launch list/options/recovery/ending in [launch]; [end-sessions][end-tool] defaults to HA, confirms ended from status and protects leads by name regex. Replace with exact-ID roster/index, `M.connectivity`, `M.launchOffer`, `launch`, `ended`, `custody`, `roleBinding`. No automatic HA fallback. |
+| HA `/api/states`, `_status`, online and machine `_sessions` | Explicit HA lookup in [find-nodes][find]; launch list/options/recovery/ending in [launch]; [end-sessions][end-tool] defaults to HA, confirms ended from status and protects leads by name regex. Replace with exact-ID roster/index, `M.connectivity`, `M.launchOffer`, `launch`, `Q`, `ended`, `custody`, `roleBinding`. No automatic HA fallback. |
 | HA decision/model/compactions, `_reply_payload`, activity/reply-ack sensors | [FleetMessenger][messenger], [FleetTransport][transport] retained HA paths; replace with attention/health/composer/receipt projections. HA sends are already retired by default, not an active default dependency; dual-run parity reader is test evidence, never authority. |
-| `launched-sessions.txt`/pending ledger and local launch-result cache | [launch], [autoend], [status-board]; replace role/name/request/launcher/permission/delivered joins with `launch`, `displayRole`, `completion`, `assignment`. Preserve durable request idempotence at producer. |
+| `launched-sessions.txt`/pending ledger and local launch-result cache | [launch], [autoend], [status-board]; replace role/name/request/launcher/permission/delivered joins with `launch`, `Q`, `displayRole`, `completion`, `assignment`. Q replaces exact-request recovery even without session registration; aggregates cannot. Preserve durable request idempotence at producer. |
 | Quality delivery/verdict file and PR-body `Builder:`/creation-time inference | [autoend]; replace with verified `completion` bound to assignment/request/activation/head. GitHub remains a producer input, not a session consumer fallback. |
 | Reaper worktree `.git`, git status/stash/fetch/upstream containment | [reaper-live]; publish `git` and opaque assignment worktree binding; delete per-candidate consumer git reads. Atomic effect guards still reject changed revisions. |
 | Reaper reservation files, prior-attempt journal and protection settings as private decision inputs | [reaper-live], [autoend], [reaper-service]; project `stopIntent`, `custody`, `lifecycle`, `M.protection`. Keep authoritative durable intents and authorization in the command service. |
@@ -202,8 +221,8 @@ not producer journals, custody protection, audit retention or person-only conten
 | `workspace.yaml` title/repository/branch and launch prompts telling workers to edit it | [workspace], [launch], [launch-lead][lead-launch]; host may explicitly ingest consented metadata as a producer, but consumers use `name/nameSource/assignment`. No scraping title as role, owner or authority; this session's title edit does not populate FleetNames. |
 | Transcript/tool/reply text or file mtime used to infer progress, completion or delivery | Native Session [SS] and Keeper [keeper] expose the temptation; use structured health/completion/receipt fields. Parsing stays host-side; no consumer transcript read is allowed. No additional unobserved live script is claimed. |
 | `roster-snapshot.json` plus separate KPI snapshots; name-regex role/name filters | [board-writer], [board-sessions], [status-board]; render directly from the scoped typed projection and explicit roles, not a second stale authority. |
-| Per-machine session subscriptions/hello/usage/update probes and load channel | [pwa-host], [pwa-fleet], [pwa-load]; replace decision/header/list summary inputs with roster health/machine/usage fields. Keep separately authorized conversation/action channels; they cannot override roster facts. |
-| Local delivery/event logs and native scheduler screen/journal reads by decision code | [messenger], [screens], [lane], [journal]; move screen/journal observation to background producers and expose `delivery`, composer and exact receipts. Keep command-side atomic typing/dedupe safety, never substitute a stale roster for it. |
+| Per-machine session subscriptions/hello/usage/update probes and load channel | [pwa-host], [pwa-fleet], [pwa-load]; replace decision/header/list summary inputs with roster health/machine/usage fields, including M.providerState.windows and warning/reset parity. Keep separately authorized conversation/action channels; they cannot override roster facts. |
+| Local delivery/event logs and native scheduler screen/journal reads by decision code | [messenger], [screens], [lane], [journal]; move screen/journal observation to background producers and expose `screenIdle`, `mainInputReady`, `delivery`, composer and exact receipts. Keep command-side atomic typing/dedupe safety, never substitute a stale roster for it. |
 | Pump `node_roster` per-machine JSON role-to-node map | [pump nodes][pump-nodes]; replace with current `roleId`/`roleBinding` exact execution, never a private map. |
 | Stuck-prompt replacement `SessionRoot` local session-state input | [replacement adapter][replace]; replace with structured `wait`, health/progress, assignment and protection evidence; no local directory fallback. |
 | Stall alarm name/`Since` join and configured `lead_node` | [alarm][alarm] and [recipient config][alarm-role]; replace role/name inference and fixed recipient with `roleId`/`roleBinding`, state age and `launch.leadRoleId`. |
@@ -230,7 +249,7 @@ Do not silently remove required fields to fit the anchor's proposed 1 KiB budget
 
 Maintain exact `(scope,machine,sessionId,activationId)`, node, authorized name,
 role-ID and receipt-ID indices plus complete role/model/state aggregates at update
-time. Colliding/ambiguous keys HOLD; an incomplete unrelated machine cannot veto
+time, plus `(scope,callerScopeKey,machine,requestId)` and verified Q alias indices independent of session indices. Colliding/ambiguous keys HOLD; an incomplete unrelated machine cannot veto
 a uniquely proven target elsewhere. A negative/ambiguous result requires complete
 coverage for that key; do not claim a unique name from an incomplete name index.
 Role lookup and send recheck binding epoch/revocation/activation at completion.
@@ -279,17 +298,17 @@ parallel engine or claim the rest of the epic is delivered by this document.
 | 17 | Work claim/assignment/status reference (1,5,7; durable CAS prerequisite) | owner/pr/finished and assignment/statusRef, repo-qualified head/worktree IDs; anchor R4. |
 | 18 | Git safety producer (16-17) | git summary exact activation/head, dirty/unpublished/unknown HOLD, no consumer git reads. |
 | 19 | Completion/verdict adapter (16-17) | completion from correlated Quality/provider evidence; no PR-body heuristic. |
-| 20 | Launch/display-role/lineage projection (7,11,17) | launch/displayRole/sessionRole/sessionRoleTrust/predecessor/successor; canonical continuation prerequisite for lineage, no autonomous succession. |
+| 20 | Launch/display-role/lineage and request-status projection (7,11,17) | launch/displayRole/sessionRole/sessionRoleTrust/predecessor/successor plus Q, with caller-scoped exact-request/alias index independent of sessions; prove sessionless outcomes, late registration, restart uncertainty and 15-minute retention. Canonical continuation prerequisite for lineage, no autonomous succession. |
 | 21 | Adopted role binding verification (6,20; canonical adoption prerequisites) | roleId/roleBinding, expiry/revocation/epoch/conflict/old-stop proofs; anchor R9. |
 | 22 | Indexed role routing and successor fence (8-9,21) | Verified current holder across predecessor end, no holder-authority/grant expansion. |
-| 23 | Composer/sender proof producer (1,5,14-15) | unsentLength/unsentHash/provenance/senderVerified, original observation time and S expiry. |
+| 23 | Screen/composer/sender proof producer (1,5,14-15) | screenIdle/mainInputReady and unsentLength/unsentHash/provenance/senderVerified, original observation time and S expiry; pin LaneScreens parity for working, shell/vim-normal, draft, narrow/ambiguous/missing box and unknown. |
 | 24 | Lane/receipt summary producer (7,23) | delivery and M.messaging, queue/oldest/last outcome/certainty/retry summary; anchor R5. |
 | 25 | Exact-ID receipt index (9,24) | All R fields, activation-bound retention; latest receipt cannot prove another delivery. |
 | 26 | Machine identity/protection/eligibility (1,5) | M.name/hostVersion/role/protection/eligibility/connectivity/clockSkewMs/complete/discoveryHeld; anchor R6. |
 | 27 | Machine sampled load/capacity producer (26) | M.load/capacity incl disk and sampling time; unknown never headroom. |
 | 28 | Machine runner/update adapters (26) | M.runner/update from structured producers, not per-query channels. |
 | 29 | Session usage attribution (7,17; native metering/durable checkpoint prerequisites) | usage session totals/coverage, event dedupe; anchor R7, no fabricated spend. |
-| 30 | Provider quota/auth binding (26,29) | providerScopeKey and M.providerState, scope-key dedupe/expiry/unknown gates. |
+| 30 | Provider quota/auth binding (26,29) | providerScopeKey and M.providerState including windows; scope/window-key dedupe, percent-only multi-window/reset/75%-90% warning parity, expiry/unknown gates. |
 | 31 | Machine launch-offer producer (7,26,30) | M.launchOffer with exact agent/model/workspace/provider binding; bounded nested collections. |
 | 32 | Launch reservations/model counts (10,13,20,26) | M.pendingLaunches/recentLaunchFailures/modelWorking; count unregistered requests without ledger reads. |
 | 33 | Native Reaper roster adapter (8,10,14-16,18-22,26) | Delete source.Refresh/session/settings side decisions; preserve thresholds/reserve/keep-by-default. |
@@ -297,17 +316,17 @@ parallel engine or claim the rest of the epic is delivered by this document.
 | 35 | AutoEnd adapter (19-20,22,33-34) | Delete launch/Quality-file/PR-body joins and local prior-attempt decision reads. |
 | 36 | Placement adapter (13,26-32) | Delete KPI/pending/live/offer side joins; full-coverage headroom/reservation tests. |
 | 37 | Fleet messenger adapter (12,15,22-26) | Delete retained HA/log decision paths; receipt correlation and existing atomic safety unchanged. |
-| 38 | Native lane decision adapter (15,23-25) | Delete direct screen/session/journal fact reads from planning; producers and atomic typing/dedupe guards remain. |
+| 38 | Native lane decision adapter (15,23-25) | Delete direct screen/session/journal fact reads only after screenIdle/mainInputReady parity; queueable requires idle true, authorized urgent permits known false, both require ready true; unknown refuses. Producers and atomic typing/dedupe guards remain. |
 | 39 | Find-nodes and pump role-map adapter (9,12,22) | Delete explicit HA discovery and node_roster file; both resolve exact current execution. |
-| 40 | Launch-remote recovery/options adapter (20,26,29-32) | Delete HA/ledger fact joins; roster request provenance and offers only. |
+| 40 | Launch-remote recovery/options adapter (20,26,29-32) | Delete HA/ledger/cache fact joins only after Q exact-request/alias, caller isolation, nullable-session, late-registration, restart and retention proofs; launch provenance/aggregates alone are insufficient. Offers remain roster-only. |
 | 41 | End-sessions adapter (8,16,22,33) | Delete HA confirmation and lead-name regex, use exact activation/end tombstone/protection. |
 | 42 | Chief/status-board adapter (10,14,17,19-22,25,30,32) | Delete regex roles, launch/Quality-file identity joins; exact owner/head routing. |
 | 43 | Keeper adapter (13-14,20-22) | Delete local transcript-size/state/fallback maps; role binding and health only. |
 | 44 | Stall alarm adapter (14,20-22) | Delete name/Since join and configured lead_node; role-addressed escalation. |
 | 45 | Stuck-prompt replacement adapter (14-16,20-22) | Delete SessionRoot/local progress decision reads; structured safe replacement evidence. |
 | 46 | Dashboard adapter (10-14,26-30,42) | Delete snapshot/KPI authority; show unknown/stale; include launch-lead workspace-title handoff retirement. |
-| 47 | PWA session summary adapter (10-15,20-25,29-30) | Delete per-machine session summary authority; conversation/actions retain separate authorization. |
-| 48 | PWA machine summary adapter (26-32,47) | Delete hello/usage/update/load summary probes. |
+| 47 | PWA session summary adapter (10-15,20-25,29-30) | Delete per-machine session summary authority only with allowance-window/warning/reset parity from 30; conversation/actions retain separate authorization. |
+| 48 | PWA machine summary adapter (26-32,47) | Delete hello/usage/update/load summary probes only after per-scope allowance-window and warning/reset parity, including percent-only providers. |
 | 49 | Windows/native summary adapter (10-15,20-32) | Same projection and gates as PWA, no per-machine decision fallback. |
 | 50 | Side-read architecture boundary tests (33-49) | Each adapter supplies forbidden-access tests; central dependency check permits only typed roster facts + commands, not HA/files/transcript/provider/session-source fact access. |
 | 51 | Offline scale/correctness harness (9-10,12,22,25,50) | 1,500/5,000, large machine/incomplete neighbor, indexed keys, ended churn, gated worst-case rows; missing/truncated/blocked results or p95 failures fail. No live load tests. |
@@ -333,6 +352,11 @@ parallel engine or claim the rest of the epic is delivered by this document.
 [usage]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Protocol/Usage.cs#L12-L58
 [workspace]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host.Core/Parsing/Workspace.cs#L3-L36
 [screens]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host/Lite/LaneScreens.cs#L8-L65
+[input-box]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host.Delivery/Copilot/CopilotInputBox.cs#L47-L134
+[launch-status]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host.Delivery/Launch/LaunchStatusLedger.cs#L6-L91
+[launch-status-read]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host/SessionService.cs#L60-L75
+[claude-windows]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host.Core/Usage/ClaudeUsage.cs#L506-L535
+[quota-ui]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/pwa/js/usage.js#L75-L196
 [lane]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host/DeliveryLaneScheduler.cs#L15-L110
 [journal]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/src/AgentBridge.Host/DeliveryJournal.cs#L79-L105
 [pwa-host]: https://github.com/danswett/agent-bridge/blob/e84e72f1d2305637d3c075e9d927061f61ceeb7a/pwa/js/host-session.js#L1-L28
