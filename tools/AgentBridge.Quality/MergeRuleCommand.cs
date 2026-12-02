@@ -526,10 +526,10 @@ static class MergeRuleCommand
             if (judged.Count > 1)
                 output.WriteLine($"    {judged.Count} pull requests share {MergeRule.Short(sha)}; its status is the worst verdict, {combined.State}: {combined.Description}");
         }
-        if (post && (options.ContainsKey("all") || widened) && problems == 0)
+        if (post && (options.ContainsKey("all") || widened))
         {
             dirty = dirty || EvidenceChanged();
-            if (!dirty && drained) Checkpoint("success");
+            if (!dirty && drained && problems == 0) Checkpoint("success");
             if (dirty) output.WriteLine("Main evidence changed during the drain; judging again before releasing the writer.");
         }
         if (prs.Count == 0 && !(options.ContainsKey("pr") && !widened))

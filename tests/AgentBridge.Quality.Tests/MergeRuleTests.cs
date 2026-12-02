@@ -1577,6 +1577,38 @@ public class MergeRuleTests
     }
 
     [Fact]
+    public void The_completion_probe_revokes_an_earlier_success_even_when_the_last_post_failed()
+    {
+        var a = GraphQLPullRequest(Head, number: 42);
+        var b = GraphQLPullRequest(Older, number: 7);
+        using var release = new ManualResetEventSlim(false);
+        var failed = false;
+        FakeGitHub? github = null;
+        github = new FakeGitHub(a, listed: [a, b], byNumber: new Dictionary<int, string> { [42] = a, [7] = b },
+            beforeRest: path =>
+            {
+                if (path.Contains("/compare/", StringComparison.Ordinal) && path.EndsWith(Older, StringComparison.Ordinal))
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(20)));
+            }, onPost: sha =>
+            {
+                if (sha == Head) release.Set();
+                if (sha != Older || failed) return;
+                failed = true;
+                github!.CurrentRuns = MainRuns((5, "completed", "failure", 1));
+                throw new InvalidOperationException("last head post unavailable");
+            });
+        var config = WriteConfig();
+        try
+        {
+            Assert.Equal(1, MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain));
+            Assert.Contains(github.Posted, p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal));
+            Assert.Equal(2, github.Posted.Count(p => p.Contains(" failure merge-rule Main is red", StringComparison.Ordinal)));
+            Assert.Equal("success", github.Checkpoints.Last().State);
+        }
+        finally { release.Set(); File.Delete(config); }
+    }
+
+    [Fact]
     public void Only_gate_relevant_changes_invalidate_the_completed_generation()
     {
         var folder = Fixture.ScratchFolder();
