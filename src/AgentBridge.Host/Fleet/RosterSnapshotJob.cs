@@ -83,6 +83,7 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
         foreach (var session in machine.Sessions)
         {
             if (rows.Count >= 1024) { throw new InvalidDataException("row budget"); }
+            if (session.Node is null || (machine.Online && session.State is null)) { throw new InvalidDataException("missing node or state"); }
             if (!Matches(session.Node, @"\Aagent_bridge_[0-9a-f]{16}\z")) { throw new InvalidDataException("invalid node"); }
             var shortId = session.Node.Substring(13, 8);
             var name = Regex.Replace(session.Name ?? "", @"\A(Copilot|Claude|Agency): ", "").Trim();

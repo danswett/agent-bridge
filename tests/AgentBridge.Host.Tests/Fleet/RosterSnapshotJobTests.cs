@@ -73,19 +73,25 @@ public sealed class RosterSnapshotJobTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Invalid_roster_or_config_is_logged_and_the_next_tick_recovers(bool configError)
+    [InlineData("roster")]
+    [InlineData("config")]
+    [InlineData("node")]
+    [InlineData("state")]
+    public async Task Invalid_roster_fields_or_config_are_logged_and_the_next_tick_recovers(string failure)
     {
         var invalid = true;
-        roster.OnRead = () => { if (invalid) { throw new InvalidDataException("invalid roster"); } };
+        var session = Roster.Machine.Sessions[0];
+        roster.Machines = [Roster.Machine with { Sessions = [session with {
+            Node = failure == "node" ? null! : session.Node, State = failure == "state" ? null! : session.State }] }];
+        roster.OnRead = () => { if (invalid && failure == "roster") { throw new InvalidDataException("invalid roster"); } };
         await using var job = new RosterSnapshotJob(folder, roster,
-            () => configError && invalid ? throw new InvalidDataException("invalid config") : enabled, Log, time, boardOff: () => false);
+            () => failure == "config" && invalid ? throw new InvalidDataException("invalid config") : enabled, Log, time, boardOff: () => false);
         File.WriteAllText(Target, "previous");
         job.Start();
         await refused.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("previous", File.ReadAllText(Target));
         invalid = false;
+        roster.Machines = [Roster.Machine];
         time.Advance(TimeSpan.FromMinutes(1));
         await published.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Contains(log, s => s.Contains("refused (InvalidDataException)"));
@@ -160,7 +166,7 @@ public sealed class RosterSnapshotJobTests : IDisposable
         {
             job.Start();
             job.Start();
-            await roster.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await published.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(1, roster.Reads);
             time.Advance(TimeSpan.FromSeconds(59));
             Assert.Equal(1, roster.Reads);
