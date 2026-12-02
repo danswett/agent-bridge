@@ -111,7 +111,15 @@
             FontWeight="{x:Bind local:SessionRow.Weight(Card.Unread), Mode=OneWay}"
             Text="{x:Bind Card.Title, Mode=OneWay}" />
         <!-- The same line height as the title, so the two share line 1's baseline. -->
-        <Grid Grid.Row="1" Grid.Column="2" Height="20">
+        <StackPanel Grid.Row="1" Grid.Column="2" Orientation="Horizontal" Spacing="8">
+            <Border Padding="5,0" CornerRadius="4" BorderThickness="1" BorderBrush="{ThemeResource AbText2}"
+                    Visibility="{x:Bind local:Ui.Show(Card.Queue.ShowBadge), Mode=OneWay}"
+                    AutomationProperties.AutomationId="QueuedMessageBadge"
+                    AutomationProperties.Name="{x:Bind Card.Queue.BadgeLabel, Mode=OneWay}"
+                    ToolTipService.ToolTip="{x:Bind Card.Queue.BadgeLabel, Mode=OneWay}">
+                <TextBlock Style="{StaticResource AbTypeMeta}" Text="{x:Bind Card.Queue.Badge, Mode=OneWay}" />
+            </Border>
+            <Grid Height="20">
             <!-- Fades in, and out where it was as a copy that is only drawn (ui.md §5.3, Activity dot), both at
                  the trailing edge, which stays put as the age takes the cell. -->
             <Ellipse
@@ -140,7 +148,8 @@
                 AutomationProperties.AutomationId="Age"
                 Text="{x:Bind Card.AgeText, Mode=OneWay}"
                 Visibility="{x:Bind local:Ui.Show(Card.ShowAge), Mode=OneWay}" />
-        </Grid>
+            </Grid>
+        </StackPanel>
 
         <!-- Line 2: what the session does, in its tone, then where. One line, cut at the end. -->
         <TextBlock

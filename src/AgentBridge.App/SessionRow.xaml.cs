@@ -53,6 +53,7 @@ public sealed partial class SessionRow : UserControl
 
     void OnCard(SessionCardViewModel? old, SessionCardViewModel? card)
     {
+        if (attached && old is not null) { old.Queue.RailVisible = false; }
         if (attached && old is not null) { old.PropertyChanged -= OnCardChanged; }
         if (card is not null)
         {
@@ -60,6 +61,7 @@ public sealed partial class SessionRow : UserControl
             AutomationProperties.SetAutomationId(this, $"Row:{card.Id}");
         }
         if (!attached) { return; }
+        if (card is not null) { card.Queue.RailVisible = true; }
         Bindings.Update();
         Settle();
         NameRow();
@@ -102,6 +104,7 @@ public sealed partial class SessionRow : UserControl
         if (attached) { return; }
         attached = true;
         if (Card is { } c) { c.PropertyChanged += OnCardChanged; }
+        if (Card is { } card) { card.Queue.RailVisible = true; }
         Bindings.Update();
         Settle();
         NameRow();
@@ -114,6 +117,7 @@ public sealed partial class SessionRow : UserControl
     {
         if (!attached) { return; }
         attached = false;
+        if (Card is { } card) { card.Queue.RailVisible = false; }
         if (Card is { } c) { c.PropertyChanged -= OnCardChanged; }
         Bindings.StopTracking();
     }

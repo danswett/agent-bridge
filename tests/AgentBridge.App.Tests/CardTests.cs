@@ -43,6 +43,26 @@ public sealed class CardTests : IAsyncLifetime
 
     QuestionViewModel Question(Question q, IReadOnlyList<string>? caps = null) => new(q, "s1", AgentKind.Copilot, caps ?? connection.Capabilities, deliveries, "Test PC");
 
+    [Fact]
+    public async Task Queue_reads_opt_in_without_replacing_the_sessions_subscription_record()
+    {
+        host.On(Ops.SessionGet, data => Make.Session() with { Queue = new SessionQueue(true, 4, []) });
+        var card = new SessionCardViewModel(Make.Session(), Context());
+        try
+        {
+            await card.Queue.RefreshAsync();
+            Assert.Equal("4", card.Queue.Badge);
+            Assert.Contains("4 queued messages", card.RowLabel);
+            Assert.Null(card.Session.Queue);
+            var sent = Assert.Single(host.Sent(Ops.SessionGet));
+            Assert.Equal(card.Id, sent.GetProperty("id").GetString());
+            Assert.Equal("queue", sent.GetProperty("include").GetString());
+            card.Update(Make.Session());
+            Assert.True(card.Queue.ShowBadge);
+        }
+        finally { card.Detach(); }
+    }
+
     [Theory]
     [InlineData(false, false, false, false, false)]
     [InlineData(false, true, false, false, true)]

@@ -83,6 +83,9 @@ public sealed partial class SessionCardViewModel : Observable
     {
         this.session = session;
         this.ctx = ctx;
+        Queue = new SessionQueueViewModel(FetchQueueAsync, () => ctx.Current() && ctx.Host?.State == LinkState.Connected,
+            () => ctx.Host?.ConnectionNumber ?? 0, ctx.Ui ?? ctx.Deliveries.Ui);
+        Queue.PropertyChanged += OnQueueChanged;
         folded = ctx.Folds.IsFolded(session.Id);
         Delegates = new DelegatesViewModel(session, ctx, () => reply);
         ctx.Deliveries.Changed += OnDelivery;
@@ -90,6 +93,16 @@ public sealed partial class SessionCardViewModel : Observable
     }
 
     public Session Session => session;
+    public SessionQueueViewModel Queue { get; }
+    async Task<SessionQueue?> FetchQueueAsync()
+    {
+        if (ctx.Host is not { } host) { throw new IOException("the machine is not connected"); }
+        var result = await host.CallAsync(Ops.SessionGet, new { id = session.Id, include = "queue" }, TimeSpan.FromSeconds(15));
+        if (result.TryGetProperty("missing", out var missing) && missing.ValueKind == System.Text.Json.JsonValueKind.True)
+        { throw new IOException("the session ended"); }
+        return Received.Read<Session>(result).Queue;
+    }
+    void OnQueueChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => Raise(nameof(RowLabel));
     public bool ReplyReturnSends(bool ctrl, bool shift, bool composing) => !composing && (ctrl || (ctx.ReturnSends() && !shift));
     public string ReplySendTooltip => ctx.ReturnSends() ? "Send (Enter)" : "Send (Ctrl+Enter)";
     SessionHistory? stored;
@@ -375,6 +388,7 @@ public sealed partial class SessionCardViewModel : Observable
         var first = !synced;
         synced = true;
         session = next;
+        Queue.RefreshAvailability();
         Stored?.Observe(next);
         RefreshPrompt();
         Sync();
@@ -425,6 +439,7 @@ public sealed partial class SessionCardViewModel : Observable
     // row says, and whether its question, reply and End session can be used.
     internal void CurrentChanged()
     {
+        Queue.RefreshAvailability();
         question?.Refresh();
         reply?.Refresh();
         end?.Refresh();
@@ -607,6 +622,7 @@ public sealed partial class SessionCardViewModel : Observable
 
     public void RefreshTimes()
     {
+        Queue.RefreshAvailability();
         var now = ctx.Time.GetUtcNow();
         // Idle needs no clock; delegating does, since it is waiting on something.
         SinceText = View == "idle" ? "" : $"for {Words.Duration(session.StatusSince, now)}";
@@ -661,6 +677,8 @@ public sealed partial class SessionCardViewModel : Observable
 
     public void Detach()
     {
+        Queue.PropertyChanged -= OnQueueChanged;
+        Queue.Dispose();
         if (stored is not null) { stored.Changed -= OnStoredChanged; }
         ctx.Deliveries.Changed -= OnDelivery;
         question?.Detach();
