@@ -13,9 +13,21 @@ public sealed class SessionWindowViewModel(Func<Task<JsonElement>> show, Func<bo
     public string Title => title();
     public string MachineName => machine() ?? "this machine";
     public bool CanPress => !disposed && !pending && current();
-    public string StatusText { get => statusText; private set => Set(ref statusText, value); }
+    public string StatusText { get => statusText; private set { Set(ref statusText, value); Say(); } }
     public Tone StatusTone { get => statusTone; private set => Set(ref statusTone, value); }
+    public string Announcement { get; private set; } = "";
+    public bool AnnouncementUrgent { get; private set; }
     public void Refresh() => Raise(nameof(CanPress));
+
+    void Say()
+    {
+        AnnouncementUrgent = StatusTone == Tone.Bad;
+        Raise(nameof(AnnouncementUrgent));
+        Announcement = "";
+        Raise(nameof(Announcement));
+        Announcement = StatusText;
+        Raise(nameof(Announcement));
+    }
 
     public async Task<string> PressAsync()
     {
@@ -34,7 +46,7 @@ public sealed class SessionWindowViewModel(Func<Task<JsonElement>> show, Func<bo
             StatusText = outcome == "shown" ? reason ?? $"Window shown on {MachineName}."
                 : $"Window not shown: {reason ?? "the machine returned no recognised outcome"}.";
         }
-        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException)
+        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException or ObjectDisposedException or InvalidOperationException or JsonException)
         { StatusTone = Tone.Bad; StatusText = $"Window not shown: {e.Message}"; }
         finally { pending = false; Refresh(); }
         return StatusText;

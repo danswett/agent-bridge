@@ -297,9 +297,9 @@ public sealed partial class MainViewModel : Observable
 
     // Each machine's rows as last drawn: whether they can be acted on, and whether it is away
     // (offline, or its link down) and so says so.
-    readonly Dictionary<Machine, (bool Current, bool Offline, bool Connected)> currency = [];
+    readonly Dictionary<Machine, (bool Current, bool Offline, bool Connected, bool SnapshotCurrent)> currency = [];
 
-    static (bool Current, bool Offline, bool Connected) CurrencyOf(Machine m) => (m.Current, m.Offline, m.Host.State == LinkState.Connected);
+    static (bool Current, bool Offline, bool Connected, bool SnapshotCurrent) CurrencyOf(Machine m) => (m.Current, m.Offline, m.Host.State == LinkState.Connected, m.SnapshotCurrent);
 
     // A machine left the relay's presence or came back (Fleet), its link went or came, or a snapshot
     // began or confirmed its rows (#269): its cards say whether they can be acted on, Needs you and

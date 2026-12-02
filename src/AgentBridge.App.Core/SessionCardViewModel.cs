@@ -32,6 +32,8 @@ public sealed class CardContext
     // Set by the card's Machine (#269): whether its rows are its host's word now, to be acted on;
     // and what a row says while the machine is away, null while it is not.
     public Func<bool> Current { get; internal set; } = () => true;
+    // Show window needs a confirmed, complete snapshot even for this machine's own rows.
+    public Func<bool> SnapshotCurrent { get; internal set; } = () => false;
     // Signs an escaped approval's confirmation (session, question, shown, request) for this card's
     // machine, through the relay (#803); null for this machine's own, reached through its pipe.
     public Func<string, string, string, string, DateTimeOffset, SignedCommand?>? SignEscaped { get; init; }
@@ -518,7 +520,7 @@ public sealed partial class SessionCardViewModel : Observable
         {
             Window = new(() => ctx.Host is { } host ? host.CallAsync(SessionWindowViewModel.Op, new { id = session.Id }, TimeSpan.FromSeconds(15))
                 : Task.FromException<System.Text.Json.JsonElement>(new IOException("the machine is not connected")),
-                () => ctx.Current() && ctx.Host?.State == LinkState.Connected, () => Title, ctx.MachineName);
+                () => ctx.Current() && ctx.SnapshotCurrent() && ctx.Host?.State == LinkState.Connected, () => Title, ctx.MachineName);
         }
         else if (!windows && window is not null) { window.Dispose(); Window = null; }
         window?.Refresh();

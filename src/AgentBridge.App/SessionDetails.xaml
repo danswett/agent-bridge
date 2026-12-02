@@ -62,6 +62,8 @@
             <Button Content="Show window" AutomationProperties.AutomationId="ShowSessionWindow"
                     IsEnabled="{x:Bind Card.Window.CanPress, Mode=OneWay, FallbackValue=False}" Click="OnShowWindow" />
             <TextBlock Text="{x:Bind Card.Window.StatusText, Mode=OneWay}" TextWrapping="Wrap" Style="{StaticResource AbTypeMeta}"
+                       local:ReceiptMarkView.Urgent="{x:Bind Card.Window.AnnouncementUrgent, Mode=OneWay}"
+                       local:ReceiptMarkView.Announcement="{x:Bind Card.Window.Announcement, Mode=OneWay}"
                        AutomationProperties.LiveSetting="Polite" Foreground="{x:Bind local:Ui.ToneBrush(Card.Window.StatusTone), Mode=OneWay}" />
         </StackPanel>
 

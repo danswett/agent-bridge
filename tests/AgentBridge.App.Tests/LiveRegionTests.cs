@@ -1,3 +1,6 @@
+using System.Xml.Linq;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Xunit;
 
 namespace AgentBridge.App.Tests;
@@ -25,5 +28,32 @@ public class LiveRegionTests
             .Select(f => Path.GetRelativePath(Root, f));
 
         Assert.Empty(silent);
+    }
+
+    [Fact]
+    public void Show_window_status_binds_the_announcement_and_its_urgency_to_the_live_region()
+    {
+        XNamespace ui = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace local = "using:AgentBridge.App";
+        var details = XDocument.Load(Path.Combine(Root, "src", "AgentBridge.App", "SessionDetails.xaml"));
+        var status = Assert.Single(details.Descendants(ui + "TextBlock").Where(e => (string?)e.Attribute("Text") == "{x:Bind Card.Window.StatusText, Mode=OneWay}"));
+        Assert.Equal("{x:Bind Card.Window.Announcement, Mode=OneWay}", (string?)status.Attribute(local + "ReceiptMarkView.Announcement"));
+        Assert.Equal("{x:Bind Card.Window.AnnouncementUrgent, Mode=OneWay}", (string?)status.Attribute(local + "ReceiptMarkView.Urgent"));
+    }
+
+    [Fact]
+    public void Rebinding_session_details_does_not_repeat_a_stored_window_announcement()
+    {
+        var source = File.ReadAllText(Path.Combine(Root, "src", "AgentBridge.App", "SessionDetails.xaml.cs"));
+        var updates = CSharpSyntaxTree.ParseText(source).GetRoot().DescendantNodes().OfType<MemberAccessExpressionSyntax>()
+            .Where(e => e.Expression.ToString() == "Bindings" && e.Name.Identifier.ValueText == "Update").ToArray();
+        Assert.NotEmpty(updates);
+        Assert.All(updates, update =>
+        {
+            var argument = Assert.IsType<ArgumentSyntax>(update.Parent);
+            var arguments = Assert.IsType<ArgumentListSyntax>(argument.Parent);
+            var call = Assert.IsType<InvocationExpressionSyntax>(arguments.Parent);
+            Assert.Equal("ReceiptMarkView.Hushed", call.Expression.ToString());
+        });
     }
 }
