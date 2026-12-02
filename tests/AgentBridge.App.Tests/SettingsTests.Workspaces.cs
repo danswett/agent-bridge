@@ -22,6 +22,7 @@ public sealed partial class SettingsTests
     }
 
     [Theory]
+    [InlineData("invalid-request", "simple name")]
     [InlineData("label-in-use", "different label")]
     [InlineData("already-approved", "already approved")]
     [InlineData("system-folder", "System folders")]
@@ -115,5 +116,33 @@ public sealed partial class SettingsTests
         Assert.StartsWith("Folder approval saved.", settings.WorkspaceApprovalStatus);
         await ConnectedWith(host.Status with { StartedAt = host.Status.StartedAt.AddMinutes(1) });
         Assert.Equal("", settings.WorkspaceApprovalStatus);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Workspace_approval_delayed_reply_applies_only_to_the_host_run_that_was_approved(bool restarted)
+    {
+        await Connected();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(HostOps.WorkspaceAdd, async _ => { await FakeHost.Until(release.Task); return new { result = "added", restartRequired = true }; });
+        var approval = settings.ApproveWorkspaceAsync(@"C:\projects\repo", "Project");
+        try
+        {
+            await Wait.UntilAsync(() => host.Sent(HostOps.WorkspaceAdd).Count == 1, "folder approval");
+            await ConnectedWith(host.Status with { StartedAt = host.Status.StartedAt.AddMinutes(restarted ? 1 : 0) });
+            if (restarted) { Assert.Equal("", settings.WorkspaceApprovalStatus); }
+            else { Assert.Contains("not confirmed", settings.WorkspaceApprovalStatus); }
+        }
+        finally { release.TrySetResult(); await approval; }
+        if (restarted)
+        {
+            Assert.Equal("", settings.WorkspaceApprovalStatus);
+            await ConnectedWith(host.Status with { Settings = new(true, Name: "Renamed") });
+            Assert.Equal("", settings.WorkspaceApprovalStatus);
+        }
+        else { Assert.StartsWith("Folder approval saved.", settings.WorkspaceApprovalStatus); }
+        Assert.Single(host.Sent(HostOps.WorkspaceAdd));
+        Assert.True(settings.CanApproveWorkspace);
     }
 }

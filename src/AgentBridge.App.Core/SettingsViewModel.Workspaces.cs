@@ -1,4 +1,5 @@
 using AgentBridge.Local;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
 
@@ -18,7 +19,7 @@ public sealed partial class SettingsViewModel
         private set => Set(ref workspaceApprovalStatus, value);
     }
 
-    public const string WorkspaceApprovalScope = "Approve only this exact folder for Slipgates to start sessions in. Subfolders are not included. This does not grant CLI folder trust, hook trust, Allow all permissions, or permission to answer trust prompts from another device.";
+    public const string WorkspaceApprovalScope = $"Approve only this exact folder for {Product.Name} to start sessions in. Subfolders are not included. This does not grant CLI folder trust, hook trust, Allow all permissions, or permission to answer trust prompts from another device.";
     public const string WorkspaceRestartGuidance = "Restart the host using Restart under Host on this machine when it is safe, then reload launch choices. Existing sessions are not restarted. Complete any CLI trust or permission prompts yourself.";
 
     public void WorkspacePickerFailed() => WorkspaceApprovalStatus = "The folder picker could not open. Try again on this machine.";
@@ -43,9 +44,11 @@ public sealed partial class SettingsViewModel
         }
         return RunAsync(async () =>
         {
-            workspaceApprovalRun = Status?.StartedAt;
+            var run = Status?.StartedAt;
+            workspaceApprovalRun = run;
             WorkspaceApprovalStatus = "Folder approval is not confirmed until the host replies. After a lost connection, you may add the same folder again; the host will report if it is already approved.";
             var reply = await host.CallAsync<WorkspaceApprovalReply>(HostOps.WorkspaceAdd, new { path, label });
+            if (Status?.StartedAt != run) { return; }
             WorkspaceApprovalStatus = reply switch
             {
                 { Result: "added", RestartRequired: true } => $"Folder approval saved. {WorkspaceRestartGuidance}",
@@ -53,6 +56,7 @@ public sealed partial class SettingsViewModel
                 {
                     "already-approved" => $"This folder is already approved. If it is missing from launch choices, {WorkspaceRestartGuidance}",
                     "label-in-use" => "That label is already used. Add the folder again with a different label.",
+                    "invalid-request" => "The host rejected the folder details. Add the folder again and replace the optional label with a simple name.",
                     "not-a-path" or "missing" => "The folder is unavailable. Choose an existing folder on this machine.",
                     "system-folder" => "System folders and drive roots cannot be approved. Choose a project folder.",
                     "not-local" => "Choose a folder on this machine's fixed drive, not a network or removable drive.",
