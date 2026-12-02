@@ -25,7 +25,7 @@ public sealed record GrantCounterResult(GrantCounterProblem Problem, GrantStoreP
 {
     public bool Accepted => Problem == GrantCounterProblem.None;
 }
-internal sealed record GrantCounterState(DateTimeOffset ObservedAt, GrantReservation[] Reservations);
+internal sealed record GrantCounterState(DateTimeOffset ObservedAt, GrantReservation[] Reservations, StopTarget[]? RecoveryTargets = null);
 
 // Receiver-owned inputs and reconciliation evidence only; no launch or process inspection runs here.
 public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
@@ -130,6 +130,12 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
                 { next = reservation with { State = GrantReservationState.NotLaunched, FinishedAt = now }; }
                 else if (evidence.Target is { } target)
                 {
+                    if (state.RecoveryTargets?.Contains(target) == true)
+                    {
+                        reservations.Add(reservation with { Target = target, State = GrantReservationState.Committed,
+                            Permissions = evidence.Permissions ?? reservation.Permissions, RecoveryPending = true });
+                        continue;
+                    }
                     var observed = inspect(target.ProcessInstance.Pid);
                     if (!Enum.IsDefined(observed.Status) || observed.Status == GrantProcessStatus.Live
                         && (observed.Instance is null || observed.Instance.Pid != target.ProcessInstance.Pid || observed.Instance.StartedAt == default))
@@ -145,9 +151,15 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
             return (state with { Reservations = reservations.ToArray() }, new(GrantCounterProblem.None));
         }, auditGrant: grant);
 
-    internal static GrantStore.State HoldTree(GrantStore.State state, StopTarget target, bool pending) => state with
-    { Counters = state.Counters is not { } counters ? null : counters with
-        { Reservations = counters.Reservations.Select(r => r.Target == target ? r with { RecoveryPending = pending } : r).ToArray() } };
+    internal static GrantStore.State HoldTree(GrantStore.State state, StopTarget target, bool pending)
+    {
+        var counters = state.Counters ?? new GrantCounterState(DateTimeOffset.UtcNow, []);
+        var targets = (counters.RecoveryTargets ?? []).Where(t => t != target).ToArray();
+        if (pending && targets.Length >= MaxRequests) { throw new InvalidOperationException("refused: recovery holds are full"); }
+        // A reservation may not bind until registration arrives after recovery or a restart.
+        return state with { Counters = counters with { RecoveryTargets = pending ? [.. targets, target] : targets,
+            Reservations = counters.Reservations.Select(r => r.Target == target ? r with { RecoveryPending = pending } : r).ToArray() } };
+    }
 
     GrantCounterResult Run(Guid grant, long generation, bool admission,
         Func<GrantCounterState, GrantDocument?, DateTimeOffset, (GrantCounterState State, GrantCounterResult Result)> change,
@@ -190,6 +202,8 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
             spent.Count(r => r.RecoveryPending || r.State is GrantReservationState.Pending or GrantReservationState.Committed or GrantReservationState.Abandoned));
     }
     internal static bool Valid(GrantCounterState? state) => state is null || state.ObservedAt != default
+        && (state.RecoveryTargets is null || state.RecoveryTargets.Length <= MaxRequests
+            && state.RecoveryTargets.All(GrantValidator.Target) && state.RecoveryTargets.Distinct().Count() == state.RecoveryTargets.Length)
         && state.Reservations is { Length: <= MaxRequests } reservations
         && reservations.Select(r => r?.Request).Distinct().Count() == reservations.Length
         && reservations.All(r => r is not null && r.Request != Guid.Empty && r.Grant != Guid.Empty && r.Generation > 0

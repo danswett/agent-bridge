@@ -234,7 +234,8 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
             var replayed = false;
             var result = await stops.StopAuditedAsync(new() { Id = target!.Session, Request = input.Request.ToString() },
                 Dispatch, principal: principal, onReplay: () => replayed = true, personConfirmation: false, fleetRecovery: recovery);
-            var reason = denial ?? (result.Outcome == StopOutcome.Confirm ? "person-required"
+            var reason = recovery && result is { Outcome: StopOutcome.Failed, Reason: "still-running" } ? "still-running"
+                : denial ?? (result.Outcome == StopOutcome.Confirm ? "person-required"
                 : result.Outcome == StopOutcome.Ended ? "none" : result.Reason == "still-running" ? "still-running" : "policy");
             var outcome = result.Outcome == StopOutcome.Ended ? "ended" : result.Outcome == StopOutcome.Failed ? "unconfirmed" : "refused";
             if (replayed)

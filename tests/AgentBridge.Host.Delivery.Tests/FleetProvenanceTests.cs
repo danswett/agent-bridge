@@ -168,4 +168,18 @@ public sealed class FleetProvenanceTests : IDisposable
         File.WriteAllText(Path, "{");
         Assert.Throws<InvalidOperationException>(() => Open().IsFleetWorker(Session, Process));
     }
+
+    [Fact]
+    public void Rebinding_preserves_both_person_launch_scope_and_an_unresolved_recovery_hold()
+    {
+        var request = Guid.NewGuid();
+        var store = Open();
+        store.Preparing(request, Session, depth: 1, scope: "read+reply+launch");
+        store.Bound(request, Session, Process);
+        Assert.True(store.HoldRecoveryTree(Session, Process, true));
+        var reopened = Open();
+        reopened.Bound(request, Session, Process);
+        Assert.Equal("read+reply+launch", Open().ScopeOf(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().Preparing(request, Session));
+    }
 }

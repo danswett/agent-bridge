@@ -355,7 +355,8 @@ public sealed class StopService : ISessionStopper
             }
             // An agent cannot confirm interrupting work that began during the graceful wait.
             if (!personConfirmation && CheckAgent() is { } terminationRefusal)
-            { return fleetRecovery && terminationRefusal.Outcome == StopOutcome.Stale ? Failed("still-running") : terminationRefusal; }
+            { return fleetRecovery && (terminationRefusal.Outcome == StopOutcome.Stale || source.GetForStop(session.Id) is null)
+                ? Failed("still-running") : terminationRefusal; }
             // A failed injector worker, this stop's or an earlier delivery's, may still be typing:
             // terminating would let the id pass to another process it could type into.
             if (pendingWorker is not null || gate.WorkerProof() is not null)

@@ -116,6 +116,33 @@ public sealed class GrantCountersTests : IDisposable
         Assert.Equal(new GrantUsage(1, 1, 0), Open().Read(grant.Id, 1).Usage);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Recovery_target_holds_are_exact_and_only_proven_tree_exit_releases_late_bound_quota(bool abandoned)
+    {
+        var grant = Issue(new(4, 4, 1));
+        var request = Reserve(Open(), grant).Reservation!.Request;
+        if (abandoned) { Assert.True(Open().Abandon(request, false).Accepted); }
+        var target = Target();
+        void Hold(bool pending) => Assert.True(Store().Transaction(state =>
+            (GrantStore.Next(GrantCounters.HoldTree(state, target, pending), grant.Id, "grant.update"),
+                new(GrantStoreProblem.None)), allowNew: false).Usable);
+        Hold(true);
+        Assert.True(Open().Reconcile(grant.Id, _ => new(target), _ => new(GrantProcessStatus.Exited)).Accepted);
+        Assert.Equal(GrantCounterProblem.Live, Reserve(Open(), grant).Problem);
+        Hold(false);
+        Assert.True(Open().Reconcile(grant.Id, _ => new(null), _ => new(GrantProcessStatus.Exited)).Accepted);
+        Assert.True(Reserve(Open(), grant).Accepted);
+        // A hold for a different process instance must not pin this reservation.
+        target = Target();
+        Hold(true);
+        Assert.True(Open().Reconcile(grant.Id, _ => new(target with
+            { ProcessInstance = target.ProcessInstance with { StartedAt = target.ProcessInstance.StartedAt.AddTicks(1) } }),
+            _ => new(GrantProcessStatus.Exited)).Accepted);
+        Assert.True(Reserve(Open(), grant).Accepted);
+    }
+
     [Fact]
     public void Backwards_clock_refuses_admission_across_restart_until_the_watermark_catches_up()
     {

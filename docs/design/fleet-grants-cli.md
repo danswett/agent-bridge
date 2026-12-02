@@ -48,11 +48,15 @@ The host holds the discovered tree before asking it to exit, waits at most 12 se
 then terminates its safely bound members and waits at most 5 seconds. Exit also requires
 a successful rescan with no newly discovered descendants or possible orphans. Without
 launch-time containment, any other process with a new or unreadable creation time
-prevents proof, even if unrelated; busy Windows hosts may rarely reach `ended`.
+prevents proof, even if unrelated; normal Windows hosts commonly cannot prove `ended`.
 Unproven exit is audited
 `unconfirmed` (`still-running`, exit 7); both live caps retain a durable recovery hold
 across reconciliation and host restarts, released only after proven tree exit in that
 operation. Root-only exit never clears a hold; unresolved holds can persist indefinitely.
+Recovery also persists an exact-target hold for reservations not yet bound to a process;
+late registration or commit cannot let root-only reconciliation release their live quota.
+Losing the root from discovery during the graceful wait remains unconfirmed and never
+authorizes termination after a failed fence.
 Grant, provenance,
 process identity, exclusions and question/trust protections are rechecked before
 termination. Healthy working sessions still require a person; this adds no confirm

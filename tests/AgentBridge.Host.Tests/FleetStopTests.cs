@@ -952,6 +952,44 @@ public sealed class FleetStopTests : IDisposable
         Assert.Equal(("unconfirmed", 1), (receipt.Outcome, counters.Read(grant.Id, 1).Usage!.Live));
     }
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Unbound_recovery_reservations_keep_admission_closed_after_restart_and_late_registration(bool abandoned, bool commit)
+    {
+        grant = grant with { Id = Guid.NewGuid(), Caps = new(3, 3, 1), StopTargets = [Target] };
+        Assert.True(store.Issue(grant).Usable);
+        Assert.True(counters.Reserve(grant.Id, 1, launch, grant.Subjects[0], new('b', 64)).Accepted);
+        if (abandoned) { Assert.True(counters.Abandon(launch, false).Accepted); }
+        Hung();
+        control.TreeExited = false;
+        var receipt = await End(Recorded("grant"));
+        Assert.Equal(("unconfirmed", "still-running", true), (receipt.Outcome, receipt.Reason, control.Exited));
+        var restarted = new GrantCounters(new(Folder, key, new(Folder), grant.Scope));
+        Assert.True(restarted.Reconcile(grant.Id, _ => new(null), _ => new(GrantProcessStatus.Exited)).Accepted);
+        Assert.Equal(GrantCounterProblem.Live, restarted.Reserve(grant.Id, 1, Guid.NewGuid(), grant.Subjects[0], new('c', 64)).Problem);
+        if (commit) { Assert.True(restarted.Commit(launch, Target, "ask").Accepted); }
+        var ended = false;
+        Assert.True(restarted.Reconcile(grant.Id, _ => new(Target, Permissions: "ask"), _ => new(GrantProcessStatus.Exited),
+            _ => ended = true).Accepted);
+        Assert.Equal(GrantCounterProblem.Live, new GrantCounters(new(Folder, key, new(Folder), grant.Scope))
+            .Reserve(grant.Id, 1, Guid.NewGuid(), grant.Subjects[0], new('d', 64)).Problem);
+        Assert.False(ended);
+    }
+    [Fact]
+    public async Task Root_disappearing_during_grace_with_a_surviving_child_is_audited_unconfirmed_without_termination()
+    {
+        Own(); Hung();
+        control.TreeExited = false;
+        control.BeforeWait = () => source.Sessions.Clear();
+        var receipt = await End(Recorded("grant"));
+        Assert.Equal(("unconfirmed", "still-running", 1, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Terminations));
+        Assert.Contains(GateAuditProjection.Load(Folder).Rows, r => r.Action == Ops.SessionStop
+            && r.Gate?.Phase == "terminal" && r.Outcome == "unconfirmed");
+        Assert.Equal(GrantCounterProblem.Live, counters.Reserve(grant.Id, 1, Guid.NewGuid(), grant.Subjects[0], new('c', 64), new(3, 3, 1)).Problem);
+    }
+    [Theory]
     [InlineData("none")]
     [InlineData("child")]
     [InlineData("orphan")]
