@@ -30,6 +30,11 @@ once, and shows each machine's updates with Check, Install and Check all, per
 [v1-update.md](../docs/protocol/v1-update.md).
 Larger files come next.
 
+On hosts offering `sessions.window.show`, a session's Details includes **Show window**.
+It shows that console on its host machine, not in the browser; stale sessions cannot
+be acted on. The status reports connection failures, refusals and windows that became
+visible but could not take foreground focus. No terminal output is streamed.
+
 The app was called Agent Bridge before it became Slipgates (#538). The app shows the new name
 as soon as it updates, and an installed app takes the new name and icon too, except that an
 installed iPhone/iPad app keeps its old icon until you choose to reinstall it, with the name
@@ -168,6 +173,7 @@ a session panel in full (agent, the whole folder path, the repository root it ap
 agent's own warning); with `launch.trust` and where the machine allows it (`answerable`), Trust
 and Quit answer it with `launch.trust.answer` and a command this device signs for that choice.
 Otherwise it says to answer at the machine, and how to allow it there (or approve this device).
+A launch left waiting (`wasAskingAt`) says only that, with the machine and when it was asking, and offers no answer.
 A machine that does not take launches now (read-only, agent-ha-bridge) still shows a waiting
 question, read-only. It is asked for one again when it reconnects, and on updates at most every
 30 seconds. With every machine shown it is offered only when no machine takes launches, and then

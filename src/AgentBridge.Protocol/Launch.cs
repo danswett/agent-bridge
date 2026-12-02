@@ -60,6 +60,11 @@ public static partial class LaunchProtocol
         if (launch.Role is not null && !RoleName().IsMatch(launch.Role)) { return $"'{Cut(launch.Role)}' is not a role name; use letters, digits and hyphens, at most {MaxRole}"; }
         if (launch.CoordinatorRole is not null && !RoleName().IsMatch(launch.CoordinatorRole)) { return $"'{Cut(launch.CoordinatorRole)}' is not a coordinator role name; use letters, digits and hyphens, at most {MaxRole}"; }
         if (launch.CoordinatorRole is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "a coordinator role is for a new session"; }
+        if (launch.SessionRole is not null)
+        {
+            if (launch.SessionRole != SessionRoles.OneShot) { return "unknown sessionRole; a launch may say only one-shot (a coordinator is given coordinatorRole)"; }
+            if (launch.Resume is not null || launch.Transfer is not null) { return "sessionRole is only for a new session"; }
+        }
         if (launch.Resume is not null && launch.Workspace is not null)
         {
             return "a resumed session reopens in its own folder; name a workspace or a session to resume, not both";
@@ -83,6 +88,9 @@ public static partial class LaunchProtocol
 
         var prompt = launch.Prompt ?? "";
         if (Encoding.UTF8.GetByteCount(prompt) > MaxPrompt) { return $"the prompt is longer than {MaxPrompt / 1024} KiB; send the rest as an attachment or a reply once it has started"; }
+        if (launch.OneShot == true && launch.FleetName is not null) { return "oneShot does not support fleetName"; }
+        if (launch.OneShot == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || Flatten(prompt).Length == 0))
+        { return "oneShot requires an explicit new copilot session with a prompt"; }
         // The agent takes the prompt as its first input, so the rules for a reply hold: one
         // beginning with / or ! would run as a command on the machine, however many invisible
         // characters come first (Invisible).
@@ -126,6 +134,7 @@ public static partial class LaunchProtocol
 public sealed record LaunchRequest
 {
     public required string Request { get; init; }
+    public bool? OneShot { get; init; }
     public string? Agent { get; init; }
     public string? Workspace { get; init; }
     public string? Resume { get; init; }
@@ -143,6 +152,8 @@ public sealed record LaunchRequest
     // it narrows no MCP servers. The host records it in the launch record, and only a person's launch can (an agent's or a script's is refused);
     // a later fleet.resume judges the caller by it (docs/design/agent-resume.md).
     public string? CoordinatorRole { get; init; }
+    // What a new session is for, for the fleet roster (SessionRoles). Separate from Role: it narrows nothing and grants nothing.
+    public string? SessionRole { get; init; }
     public string? Prompt { get; init; }
     public IReadOnlyList<AttachmentRef>? Attachments { get; init; }
     // With sessions.transfer: a session from another machine, resumed here as one of its own
@@ -168,6 +179,7 @@ public enum LaunchOutcome { Started, Unconfirmed, Busy, Refused, Failed }
 public sealed record LaunchedWith
 {
     public required string Agent { get; init; }
+    public bool? OneShot { get; init; }
     public string? Workspace { get; init; }
     public string? Resume { get; init; }
     public string? Cwd { get; init; }
@@ -254,6 +266,7 @@ sealed class ResumableIncompleteConverter : JsonConverter<ResumableIncomplete>
 // agent's own default, which a client offers as well and sends as "".
 public sealed record LaunchAgent
 {
+    public bool? OneShot { get; init; }
     [Strict(Strictness.Identity)]
     public required string Id { get; init; }
     public required string Label { get; init; }
@@ -308,4 +321,17 @@ public sealed record LaunchDefaults
     // What a launch runs with unless the person picks otherwise: never guessed.
     [Strict(Strictness.Security)]
     public required string Permissions { get; init; }
+}
+
+// `sessionRole` (#4745) in the fleet roster, never said by the session itself: `one-shot` is the launcher's word about a new
+// session; `lead` is read from the coordinator role only a person's launch records (coordinatorRole). Absent is unknown. It
+// comes from same-user-writable host state, untrusted wherever it is read.
+// A forgeable (same-user-writable) field can only BLOCK, never UNLOCK.
+public static class SessionRoles
+{
+    public const string OneShot = "one-shot";
+    public const string Lead = "lead";
+    // In the relay's ready when its roster allow-list takes sessionRole; an older relay refuses a whole record that carries it.
+    public const string RelayCapability = "rosterSessionRole";
+    public static string? Known(string? role) => role is OneShot or Lead ? role : null;
 }

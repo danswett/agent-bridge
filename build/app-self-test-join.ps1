@@ -27,6 +27,7 @@ foreach ($path in $Results) {
     if ($label -notmatch '^([1-3])/([1-3])$') { $problems.Add("$path names no shard (shard='$label')"); continue }
     $index = [int]$Matches[1]; $of = [int]$Matches[2]
     if ($of -ne $Count) { $problems.Add("shard $label is of $of, not $Count"); continue }
+    if ($index -gt $Count) { $problems.Add("shard $label is outside the expected 1..$Count"); continue }
     if ($shards.ContainsKey($index)) { $problems.Add("shard $label is there twice"); continue }
     $shards[$index] = $path
     $mine = @($r.stages)

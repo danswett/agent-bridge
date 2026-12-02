@@ -11,10 +11,11 @@ internal sealed partial class DeliveryLaneScheduler
 {
     readonly Dictionary<(string, string), (DeliverySender Sender, Func<bool> Current, Func<bool> Revoked)> fences = [];
     readonly HashSet<string> dispatching = [];
+    sealed class TargetRateHeldException : Exception;
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
-        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null)
+        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || string.IsNullOrWhiteSpace(body))
@@ -47,7 +48,7 @@ internal sealed partial class DeliveryLaneScheduler
                 try
                 {
                     decision = journal.DecidePriority(request, target, sender, body, priority, receiver, header.At,
-                        effective => HasRoom(target, effective));
+                        _ => true);
                 }
                 finally { LatchJournalUncertainty(); }
                 if (!decision.Accepted) { return new(DeliveryOfferState.Refused, $"Target {target}: priority {decision.Reason}."); }
@@ -55,8 +56,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (decision.Priority == "urgent") { granted = receiver; }
             }
             fences[(target, id)] = (sender, current, Revoked);
-            if (!Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted))
-            { fences.Remove((target, id)); return new(DeliveryOfferState.Refused, $"Target {target}: lane full."); }
+            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted, preview);
             return Query(request, target, sender);
         }
     }
@@ -89,13 +89,6 @@ internal sealed partial class DeliveryLaneScheduler
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
             return new(state, text.Length > 0 ? text : null);
         }
-    }
-
-    bool HasRoom(string session, string priority)
-    {
-        sessions.TryGetValue(session, out var lanes);
-        return priority == "urgent" ? (lanes?.Urgent.Count ?? 0) < 10 :
-            (lanes?.Queueable.Count ?? 0) < 50 || lanes!.Queueable.Any(i => i.Header.Priority == "fyi");
     }
 
     // A grant that lapsed (revoked, expired, journal doubt) fails closed: the item may only wait as normal.
@@ -153,6 +146,7 @@ internal sealed partial class DeliveryLaneScheduler
                 var box = screen(session);
                 if (QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent") is not { } key)
                 { return LaneResult.Waiting; }
+                if (head.Sender == DeliveryClass.Agent && !TypingRate.Allows(session)) { return LaneResult.Waiting; }
                 item = head; submit = key; dispatching.Add(session);
             }
         }
@@ -166,6 +160,7 @@ internal sealed partial class DeliveryLaneScheduler
                 return !uncertain && !cancellation.IsCancellationRequested && !authority.Revoked() && authority.Current() &&
                     !GrantLapsed(session, item, authority.Sender) &&
                     (handedOff is not null || ReferenceEquals(Head(session), item)) &&
+                    (handedOff is not null || item.Sender != DeliveryClass.Agent || TypingRate.Allows(session)) &&
                     QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit;
             }
         }
@@ -174,6 +169,8 @@ internal sealed partial class DeliveryLaneScheduler
             lock (sync)
             {
                 if (handedOff is not null || !Current()) { throw new InvalidOperationException($"Target {session}: handoff is no longer current."); }
+                // Admission never spends this window; reserve only at the final fenced handoff.
+                if (item.Sender == DeliveryClass.Agent && !TypingRate.Allows(session, spend: true)) { throw new TargetRateHeldException(); }
                 try { handedOff = journal.ReserveHandoff(session, item.Header, item.Body, item.Header.Priority == "urgent" ? 'u' : 'q'); }
                 catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
                 RemoveItem(session, item.Header.Id);
@@ -197,6 +194,7 @@ internal sealed partial class DeliveryLaneScheduler
             Unconfirmed(handedOff);
             return LaneResult.Unconfirmed;
         }
+        catch (TargetRateHeldException) when (handedOff is null) { return LaneResult.Waiting; }
         catch
         {
             if (handedOff is not null)
