@@ -531,7 +531,10 @@ reported apart.
 
 Run `dotnet run --project tools/AgentBridge.Quality -- reply-confirm-delays` to read every
 profile's `host.log.1` and `host.log` (under `%LOCALAPPDATA%\AgentBridge` on Windows,
-`~/.agent-bridge` elsewhere). Repeat `--path FILE` for explicit logs; add `--as-json` for JSON
+`~/.agent-bridge` elsewhere), or under an absolute `AGENT_BRIDGE_PROFILE_ROOT` override;
+a relative override is refused without falling back. If you redirected the old script with
+`LOCALAPPDATA`, use `--path FILE` for those copied logs instead. Repeat `--path FILE` for
+explicit logs; add `--as-json` for JSON
 instead of the table. Both formats retain the per-agent/state counts, percentiles and timeouts.
 
 ## Messages from other own-agents (AP5-lite, #1353)

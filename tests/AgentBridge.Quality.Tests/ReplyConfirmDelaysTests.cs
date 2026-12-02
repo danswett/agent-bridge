@@ -1,7 +1,9 @@
+using System.Globalization;
 using System.Text.Json;
 
 namespace AgentBridge.Quality.Tests;
 
+[Collection("Reply confirm process state")]
 public sealed class ReplyConfirmDelaysTests : IDisposable
 {
     readonly string folder = Fixture.ScratchFolder();
@@ -39,20 +41,75 @@ public sealed class ReplyConfirmDelaysTests : IDisposable
     }
 
     [Theory]
-    [InlineData(299, "", 0)]
-    [InlineData(300, "", 1)]
-    [InlineData(301, "2026-01-01 00:00:00 stopped", 0)]
-    [InlineData(301, "2026-01-01 00:05:00 watching 2 live session(s) as test", 0)]
-    [InlineData(301, "2026-01-01 00:05:01 stopped", 1)]
-    [InlineData(1, "reply 00000001 late: not recorded within 300 s more", 1)]
-    [InlineData(301, "reply 00000001 late: its transcript could not be read: unavailable", 0)]
-    public void Never_recorded_requires_a_completed_observable_watch(int seconds, string extra, int never)
+    [InlineData(299, "", 0, "en-US")]
+    [InlineData(300, "", 1, "en-US")]
+    [InlineData(301, "2026-01-01 00:00:00 stopped", 0, "en-US")]
+    [InlineData(301, "2026-01-01 00:05:00 watching 2 live session(s) as test", 0, "en-US")]
+    [InlineData(301, "2026-01-01 00:05:01 stopped", 1, "en-US")]
+    [InlineData(1, "reply 00000001 late: not recorded within 300 s more", 1, "en-US")]
+    [InlineData(301, "reply 00000001 late: its transcript could not be read: unavailable", 0, "en-US")]
+    [InlineData(299, "", 0, "th-TH")]
+    public void Never_recorded_requires_a_completed_observable_watch(int seconds, string extra, int never, string culture)
     {
-        var end = new DateTime(2026, 1, 1).AddSeconds(seconds).ToString("yyyy-MM-dd HH:mm:ss");
-        var row = Json(Log("watch", "2026-01-01 00:00:00 " + Confirm("00000001"), extra, end + " heartbeat"));
-        Assert.Equal(never, row.GetProperty("NeverRecorded").GetInt32());
-        Assert.Equal(1 - never, row.GetProperty("PendingOrNotObservable").GetInt32());
-        Assert.Equal(JsonValueKind.Null, row.GetProperty("P50Ms").ValueKind);
+        var saved = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+            var end = new DateTime(2026, 1, 1).AddSeconds(seconds).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            var row = Json(Log("watch", "2026-01-01 00:00:00 " + Confirm("00000001"), extra, end + " heartbeat"));
+            Assert.Equal(never, row.GetProperty("NeverRecorded").GetInt32());
+            Assert.Equal(1 - never, row.GetProperty("PendingOrNotObservable").GetInt32());
+            Assert.Equal(JsonValueKind.Null, row.GetProperty("P50Ms").ValueKind);
+        }
+        finally { CultureInfo.CurrentCulture = saved; }
+    }
+
+    [Fact]
+    public void Live_log_can_be_read_while_the_host_has_an_append_handle_open()
+    {
+        var path = Log("live", Confirm("00000001", "75"));
+        using var host = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        Assert.Equal(1, Json(path).GetProperty("Replies").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Unreadable_and_missing_logs_return_one_diagnostic_and_exit_two(bool missing)
+    {
+        using var error = new StringWriter();
+        var saved = Console.Error;
+        try
+        {
+            Console.SetError(error);
+            Assert.Equal(2, Program.Main(["reply-confirm-delays", "--path", missing ? Path.Combine(folder, "missing") : folder]));
+            Assert.StartsWith("agent-bridge-quality: ", error.ToString());
+            Assert.Single(error.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries));
+        }
+        finally { Console.SetError(saved); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Default_discovery_honors_absolute_profile_roots_and_refuses_relative_ones(bool relative)
+    {
+        var logs = Path.Combine(folder, "profile", "logs");
+        Directory.CreateDirectory(logs);
+        File.WriteAllText(Path.Combine(logs, "host.log"), Confirm("00000001", "75"));
+        const string variable = "AGENT_BRIDGE_PROFILE_ROOT";
+        var saved = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, relative ? "relative-root" : folder);
+            using var output = new StringWriter();
+            if (relative)
+                Assert.Contains("must be an absolute path", Assert.Throws<InvalidOperationException>(() =>
+                    Program.Run(["reply-confirm-delays", "--as-json"], output)).Message);
+            else
+                Assert.Equal(1, Json().GetProperty("Replies").GetInt32());
+        }
+        finally { Environment.SetEnvironmentVariable(variable, saved); }
     }
 
     [Fact]
@@ -62,6 +119,9 @@ public sealed class ReplyConfirmDelaysTests : IDisposable
             Log("two", "2026-01-02 00:00:00 heartbeat"));
         Assert.Equal(2, row.GetProperty("PendingOrNotObservable").GetInt32());
     }
+
+    [CollectionDefinition("Reply confirm process state", DisableParallelization = true)]
+    public sealed class ReplyConfirmProcessStateCollection { }
 
     [Fact]
     public void Default_discovery_reads_both_rotations_in_each_profile_but_not_other_files()

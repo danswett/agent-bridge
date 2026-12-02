@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentBridge.Transport;
 
 namespace AgentBridge.Quality;
 
@@ -20,7 +21,11 @@ static class ReplyConfirmDelays
         ? Directory.EnumerateDirectories(root).SelectMany(p => new[] { Path.Combine(p, "logs", "host.log.1"), Path.Combine(p, "logs", "host.log") }).Where(File.Exists).ToArray() : [];
 
     [QualityCommand("reply-confirm-delays", Usage, 12)]
-    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args.ToArray(), output);
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        try { return Run(args.ToArray(), output); }
+        catch (UnauthorizedAccessException e) { throw new IOException(e.Message, e); }
+    }
 
     internal static int Run(string[] args, TextWriter output)
     {
@@ -32,8 +37,7 @@ static class ReplyConfirmDelays
             else throw new ArgumentException($"Unexpected argument '{args[i]}'.\n{Usage}");
         if (paths.Count == 0)
         {
-            var root = OperatingSystem.IsWindows() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentBridge")
-                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".agent-bridge");
+            var root = ProfileFolders.DefaultRoot;
             paths.AddRange(DefaultPaths(root));
             if (paths.Count == 0) throw new IOException($"No host.log found under {root}; pass --path.");
         }
@@ -45,7 +49,9 @@ static class ReplyConfirmDelays
         {
             ends[file] = null;
             marks[file] = [];
-            foreach (var line in File.ReadLines(file))
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            while (reader.ReadLine() is { } line)
             {
                 var stamp = Stamp.Match(line);
                 DateTime? at = stamp.Success ? DateTime.ParseExact(stamp.Groups["at"].Value, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) : null;
