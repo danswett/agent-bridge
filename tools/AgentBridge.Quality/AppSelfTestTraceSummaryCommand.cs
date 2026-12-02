@@ -16,6 +16,9 @@ static class AppSelfTestTraceSummaryCommand
     static readonly string[] Fields = ["ms", "phase", "kind", "offset", "extent", "viewport", "rows",
         "requiredRows", "floor", "drawnHistory", "visibleHistory", "visibleResponse", "valid", "arrived"];
 
+    [QualityCommand("app-self-test-trace-summary", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
+
     internal static int Run(IReadOnlyList<string> args, TextWriter output)
     {
         if (args.Count == 1 && args[0] is "--help" or "-h")
