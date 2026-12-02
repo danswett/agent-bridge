@@ -46,8 +46,11 @@ The capsule/profile and key-discovery cut must precede production admission.
 The inert `DurableMessageCapsule` encryption sub-slice is implemented separately
 from Noise: P-256 ephemeral agreement, HKDF-SHA256 and AES-256-GCM, with target
 incarnation additionally bound in AAD. It neither verifies the sender nor admits
-a message. The durable admission profile and authenticated key records remain
-unimplemented; no production caller uses the capsule.
+a message. The separate, inert `DurableMessageAdmission` profile checks sender
+proof/signature/hash, exact binding and caller-supplied current authority, returning
+only a message; it neither persists acceptance evidence nor calls the lite validator.
+Authenticated key records and production adapters remain unimplemented; no production
+caller uses the capsule or profile.
 
 Existing lite envelopes expire after 120 seconds and require a present sender.
 Do not extend or bypass that validator to drain an old queue. Define and review

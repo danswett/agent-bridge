@@ -65,7 +65,7 @@ possible retirement growth, so an acknowledgement fits even for tiny capsules.
 Explicit host acknowledgement commits ciphertext retirement; a socket send never does.
 No runtime caller, backend registration or capability advertisement uses it.
 Its document ceiling and retained receipts are foundation bounds, not approved
-production retention or the complete never-full solution. Durable admission,
+production retention or the complete never-full solution. Production admission,
 relay wire/reconnect and durable host-lane integration remain separate slices.
 Receipts are never purged: document bytes impose a permanent mailbox lifetime
 ceiling, often below 1024 entries. Production admission also requires receipt GC.
@@ -74,9 +74,27 @@ ceiling, often below 1024 entries. Production admission also requires receipt GC
 foundation using existing P-256 device agreement, HKDF-SHA256 and AES-256-GCM.
 Versioned AAD binds account, sender host/principal, target host/session/incarnation
 and request. Missing or changed target keys refuse visibly; no resealing occurs.
-Decryption is not sender authentication or delivery authority. The separate durable
-admission profile (sender proof/signature/hash and current account/kill/device/grant
-checks), key discovery/rotation and host lane adapter remain deferred. No priority,
+Decryption is not sender authentication or delivery authority. `DurableMessageAdmission`
+is a separate unwired, pure agent-message profile; it does not call the lite validator.
+Callers supply the binding used to open the capsule, its claim/body/evidence, and a
+trusted current snapshot (account, both device approvals, kill switches, exact target
+incarnation, applicable unexpired/unrevoked grant and roster-bound sender keys).
+The hostSign signs `Framing.F` of the ASCII label `agent-bridge durable message admission v1`
+and default UTF-8 JSON of `DurableMessageClaim`, in declaration order. The existing
+`Wire.ProofMac` uses a 32-byte HKDF-SHA256 key from sender/target static ECDH,
+with SHA-256 of those framed bytes as salt/nonce. HKDF info is `Framing.F` of
+`agent-bridge durable message device proof v1`, account, sender-host and target-host
+UTF-8 bytes: relay-connect challenges cannot mint this proof. The MAC also binds
+the account. Strict low-S P-256 signatures and SHA-256 bind the
+principal, request, exact target, action and body. These are not lite envelopes.
+Fixed `CapsuleException.Code` refusals are `binding`, `principal`, `action`, `signature`,
+`device-proof`, `body-hash`, `account`, `killed`, `device-approval`, `target-incarnation`
+and `grant`; no refusal returns an admitted message. The result carries only a
+copied body and authenticated identities, never a priority/approval/renewal command.
+This is not acceptance storage, lane admission or permission to type: adapters must
+retain acceptance evidence, deduplicate reoffers and recheck current authority and
+no-answering fences. This stateless check itself can admit the same request again.
+Key discovery/rotation and host lane adapter remain deferred. No priority,
 prompt approval, grant renewal or `agentStoreForwardV1` advertisement is enabled.
 
 ## Owner decisions cited
