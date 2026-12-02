@@ -1,4 +1,5 @@
 using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -63,10 +64,12 @@ public sealed class LaneScreensTests
     [Fact]
     public void The_screen_is_empty_only_for_the_main_box_without_a_draft_and_idle_only_when_no_turn_runs()
     {
-        Assert.Equal((true, true), LaneScreens.Map(true, Box));
-        Assert.Equal((false, true), LaneScreens.Map(false, Box));
-        Assert.Equal((true, false), LaneScreens.Map(true, Draft));
-        Assert.Equal((false, false), LaneScreens.Map(true, Working));
-        Assert.Equal((null, null), LaneScreens.Map(true, ["nothing here"]));
+        var idle = new Session { Id = "t", Agent = AgentKind.Copilot, Status = SessionStatus.Idle,
+            StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new() };
+        Assert.Equal((true, true), LaneScreens.Map(idle, Box));
+        Assert.Equal((false, true), LaneScreens.Map(idle with { Status = SessionStatus.Working }, Box));
+        Assert.Equal((true, false), LaneScreens.Map(idle, Draft));
+        Assert.Equal((false, false), LaneScreens.Map(idle, Working));
+        Assert.Equal((null, null), LaneScreens.Map(idle, ["nothing here"]));
     }
 }

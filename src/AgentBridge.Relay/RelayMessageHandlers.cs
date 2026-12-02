@@ -26,7 +26,10 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
     public async Task HandleAsync(JsonElement message, CancellationToken ct = default)
     {
         Guid.TryParse(Text(message, "request"), out var request);
-        string? state = null, error = null;
+        var target = Text(message, "host");
+        var host = target is not null && Wire.IsDeviceId(target) ? target.ToLowerInvariant() : null;
+        RelayMessageQueue.Receipt? receipt = null;
+        string? error = null;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, peer.Disconnected);
         try
         {
@@ -39,8 +42,8 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
             }
             else
             {
-                var host = Text(message, "host"); var session = Text(message, "session");
-                if (request == Guid.Empty || host is null || !Wire.IsDeviceId(host) || string.IsNullOrWhiteSpace(session))
+                var session = Text(message, "session");
+                if (request == Guid.Empty || host is null || string.IsNullOrWhiteSpace(session))
                 { throw new RelayQueueException("bad-request"); }
                 if (type == "message-put")
                 {
@@ -50,13 +53,13 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     { throw new RelayQueueException("bad-request"); }
                     var offer = new RelayMessageQueue.Offer(request, peer.Device, principal,
                         session, Convert.FromBase64String(capsule));
-                    state = (await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token)).State;
+                    receipt = await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token);
                 }
                 else if (type == "message-ack")
                 {
                     if (!string.Equals(host, peer.Device, StringComparison.OrdinalIgnoreCase))
                     { throw new RelayQueueException("not-target"); }
-                    state = (await queue.AcknowledgeAsync(peer.Account, peer.Device, request, session, lifetime.Token)).State;
+                    receipt = await queue.AcknowledgeAsync(peer.Account, peer.Device, request, session, lifetime.Token);
                 }
                 else { throw new RelayQueueException("bad-request"); }
             }
@@ -64,7 +67,13 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
         catch (RelayQueueException e) { error = e.Code; }
         catch (Exception e) when (e is ArgumentException or FormatException) { error = "bad-request"; }
         if (error is not null) { log.LogWarning("Relay message control refused: {Code}", error); }
-        await peer.SendAsync(new { t = "message-result", request, state, error }, lifetime.Token);
+        var result = new Dictionary<string, object?>
+        {
+            ["t"] = "message-result", ["host"] = host, ["request"] = request,
+            ["state"] = receipt?.State, ["error"] = error
+        };
+        if (receipt?.Reason is { } reason) { result["reason"] = reason; }
+        await peer.SendAsync(result, lifetime.Token);
     }
 
     async Task RequireApprovalAsync(CancellationToken ct)
@@ -95,6 +104,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                 try
                 {
                     await RequireApprovalAsync(send.Token);
+                    if (queue.IsExpired(delivery)) { continue; }
                     await peer.SendAsync(new { t = "message-deliver", request = offer.Request, host = peer.Device,
                         session = offer.Session, senderHost = offer.SenderHost, principal = offer.Principal,
                         capsule = Convert.ToBase64String(offer.Capsule) }, send.Token).WaitAsync(send.Token);

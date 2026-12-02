@@ -26,7 +26,8 @@ public sealed record FleetSession(string Node, string? Name, string State, DateT
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
     [property: JsonIgnore] SessionEvidence? Evidence = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SessionId = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SessionRole = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SessionRole = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DisplayRole = null);
 
 public interface IFleetRoster
 {
@@ -191,7 +192,8 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
                         s.GetProperty("state").GetString()!, s.GetProperty("since").GetDateTimeOffset(), s.TryGetProperty("id", out var sid) ? sid.GetString() : null,
                         s.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.String ? model.GetString() : null, SessionEvidence.Read(s, futureAttention: true),
                         s.TryGetProperty("sessionId", out var fullId) && fullId.ValueKind == JsonValueKind.String ? fullId.GetString() : null,
-                        s.TryGetProperty("sessionRole", out var role) && role.ValueKind == JsonValueKind.String ? SessionRoles.Known(role.GetString()) : null));
+                        s.TryGetProperty("sessionRole", out var role) && role.ValueKind == JsonValueKind.String ? SessionRoles.Known(role.GetString()) : null,
+                        s.TryGetProperty("displayRole", out var display) && display.ValueKind == JsonValueKind.String ? DisplayRoles.Known(display.GetString()) : null));
                 }
             }
             JsonElement? launch = hasRegistryRecord && rec.TryGetProperty("launch", out var offer) && FleetLaunchOffers.Valid(offer) ? offer.Clone() : null;
@@ -246,7 +248,8 @@ public sealed record FleetListSession(string Machine, string Node, string State,
     [property: JsonIgnore] SessionEvidence? Evidence = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Trust = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SessionRole = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SessionRoleTrust = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SessionRoleTrust = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DisplayRole = null)
 {
     static readonly JsonElement True = JsonSerializer.SerializeToElement(true);
 
@@ -289,6 +292,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         // A fresh name fence needs the latest fully published local stream, never a network get.
         using var fresh = RegistryReads.Scope(IsFresh(data));
         AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("launchOptions", out var target))
+        { return await LaunchOptionsAsync(data, target, caller, ct); }
         return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("page", out var page)
             ? await PageAsync(channel, page, withNames, caller, ct)
             : await ListAsync(withNames, caller, ct);
@@ -408,7 +413,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         machines.SelectMany(m => m.Sessions.Select(s => new FleetListSession(
             m.Id, s.Node, s.State, s.Since, Math.Max(0, (long)(now - s.Since).TotalSeconds), m.Online, withNames ? s.Name : null, m.Name, s.Evidence, m.MessagingTrust,
             // A role only from a live row: a cached one says nothing about the session now.
-            m.Online ? s.SessionRole : null, RoleTrust(m, m.Online ? s.SessionRole : null)))).ToList(),
+            m.Online ? s.SessionRole : null, RoleTrust(m, m.Online ? s.SessionRole : null), m.Online ? s.DisplayRole : null))).ToList(),
         machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => new FleetListMachine(
             m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated)).ToList());
 }

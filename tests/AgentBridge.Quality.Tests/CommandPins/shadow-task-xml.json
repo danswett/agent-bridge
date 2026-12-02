@@ -1,0 +1,7 @@
+{"Order":100,"Args":["--help"],"Code":0,"Text":"never registers or starts","Usage":[
+  "  shadow-task-xml --user USER --launcher PATH --description TEXT [--delay DURATION]",
+  "                  [-- ARGUMENT...]",
+  "      Prints the shadow logon task XML offline; never registers or starts a task,",
+  "      reads profile config, or runs the host. Arguments after -- retain their order.",
+  "      Staged port of shadow-week's XML generation only, not an installer replacement."
+]}

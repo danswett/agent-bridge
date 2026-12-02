@@ -10,12 +10,13 @@ namespace AgentBridge.Transport.Tests;
 public class RelayMessageReceiptHandlerTests
 {
     const string Host = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Sender = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    static RelayMessageQueue Queue(Store store, FakeTimeProvider? clock = null) =>
-        new(store, NullLogger<RelayMessageQueue>.Instance, clock);
+    static RelayMessageQueue Queue(Store store, FakeTimeProvider? clock = null, TimeSpan? ttl = null,
+        TimeSpan? retention = null) =>
+        new(store, NullLogger<RelayMessageQueue>.Instance, clock, messageTtl: ttl, receiptRetention: retention);
     static async Task<JsonElement> Query(Store store, Peer peer, Guid request, string? host = Host,
-        FakeTimeProvider? clock = null)
+        FakeTimeProvider? clock = null, TimeSpan? retention = null)
     {
-        var handler = new RelayMessageReceiptHandler(Queue(store, clock), peer,
+        var handler = new RelayMessageReceiptHandler(Queue(store, clock, retention: retention), peer,
             NullLogger<RelayMessageReceiptHandler>.Instance);
         await handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-receipt", request, host,
             account = "7", senderHost = Sender, principal = "principal" }));
@@ -33,19 +34,16 @@ public class RelayMessageReceiptHandlerTests
     [Theory]
     [InlineData("queued", null)]
     [InlineData("delivered-to-host", null)]
-    [InlineData("delivered-to-session", null)]
     [InlineData("failed", "expired")]
-    [InlineData("failed", "queue-bound")]
-    [InlineData("failed", "target-ended")]
-    [InlineData("failed", "revoked")]
-    [InlineData("failed", "key-unavailable")]
+    [InlineData("expired-retention", null)]
     public async Task Original_sender_reads_each_retained_state_after_reopen(string state, string? reason)
     {
-        var store = new Store(); var request = await store.Seed(state, reason);
+        var store = new Store(); var request = await store.Seed(state);
         var writes = store.Inner.Writes;
         var result = await Query(store, new Peer { Device = Sender.ToUpperInvariant() }, request, Host.ToUpperInvariant());
         Result(result, state, reason);
         Assert.Equal(request, result.GetProperty("request").GetGuid());
+        Assert.Equal(Host, result.GetProperty("host").GetString());
         Assert.Equal(writes, store.Inner.Writes);
     }
 
@@ -65,29 +63,31 @@ public class RelayMessageReceiptHandlerTests
     }
 
     [Theory]
-    [InlineData("queued", false)]
-    [InlineData("failed", false)]
-    [InlineData("delivered-to-session", true)]
-    public async Task Non_owner_refusal_is_identical_to_unknown_even_after_retention(string state, bool expired)
+    [InlineData("queued")]
+    [InlineData("delivered-to-host")]
+    [InlineData("failed")]
+    [InlineData("expired-retention")]
+    public async Task Non_owner_refusal_is_identical_to_unknown_even_after_retention(string state)
     {
-        var clock = new FakeTimeProvider(); var store = new Store();
-        var request = await store.Seed(state, state == "failed" ? "revoked" : null,
-            expired ? clock.GetUtcNow().AddSeconds(-1) : null);
-        var hidden = await Query(store, new Peer { Principal = "other" }, request, clock: clock);
-        var unknown = await Query(new Store(), new Peer { Principal = "other" }, request, clock: clock);
-        Result(hidden, null, error: "not-found");
-        Assert.Equal(unknown.GetRawText(), hidden.GetRawText());
+        var store = new Store(); var request = await store.Seed(state);
+        foreach (var peer in new[] { new Peer { Principal = "other" }, new Peer { Device = Host } })
+        {
+            var hidden = await Query(store, peer, request);
+            var unknown = await Query(new Store(), new Peer { Principal = peer.Principal, Device = peer.Device }, request);
+            Result(hidden, null, error: "not-found");
+            Assert.Equal(unknown.GetRawText(), hidden.GetRawText());
+        }
     }
 
     [Fact]
     public async Task Unknown_expired_retention_and_unavailable_storage_are_distinct()
     {
         var clock = new FakeTimeProvider(); var store = new Store();
-        var deadline = clock.GetUtcNow().AddSeconds(1);
-        var request = await store.Seed("delivered-to-session", expires: deadline);
-        Result(await Query(store, new Peer(), request, clock: clock), "delivered-to-session");
+        var retention = TimeSpan.FromSeconds(1);
+        var request = await store.Seed("delivered-to-host", clock);
+        Result(await Query(store, new Peer(), request, clock: clock, retention: retention), "delivered-to-host");
         clock.Advance(TimeSpan.FromSeconds(1));
-        Result(await Query(store, new Peer(), request, clock: clock), null, error: "receipt-expired");
+        Result(await Query(store, new Peer(), request, clock: clock, retention: retention), "expired-retention");
         Result(await Query(store, new Peer(), Guid.NewGuid(), clock: clock), null, error: "not-found");
         store.Fail = true;
         var unavailable = await Query(store, new Peer(), request, clock: clock);
@@ -101,38 +101,57 @@ public class RelayMessageReceiptHandlerTests
         var store = new Store(); var request = await store.Seed("queued");
         await Queue(store).AcceptAsync("7", Sender, new(request, Sender, "principal", "a", [1, 2, 3]));
         await Queue(store).AcknowledgeAsync("7", Sender, request);
-        Result(await Query(store, new Peer(), request), "queued");
-        Result(await Query(store, new Peer(), request, Sender), "delivered-to-host");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peer = new Peer { BeforeApproval = () => release.Task };
+        var handler = new RelayMessageReceiptHandler(Queue(store), peer,
+            NullLogger<RelayMessageReceiptHandler>.Instance);
+        var first = handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-receipt", request, host = Host }));
+        try { await handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-receipt", request, host = Sender })); }
+        finally { release.TrySetResult(); }
+        await first;
+        Assert.Collection(peer.Replies,
+            result => { Result(result, "delivered-to-host"); Assert.Equal(Sender, result.GetProperty("host").GetString()); },
+            result => { Result(result, "queued"); Assert.Equal(Host, result.GetProperty("host").GetString()); });
+        Assert.All(peer.Replies, result => Assert.Equal(request, result.GetProperty("request").GetGuid()));
     }
 
     [Fact]
     public async Task Incomplete_address_or_unapproved_socket_cannot_observe_a_receipt()
     {
         var store = new Store(); var request = await store.Seed("queued");
+        var reads = store.Reads;
         Result(await Query(store, new Peer(), request, null), null, error: "bad-request");
+        var invalidHost = await Query(store, new Peer(), request, "not-a-host");
+        Result(invalidHost, null, error: "bad-request");
+        Assert.Null(invalidHost.GetProperty("host").GetString());
         Result(await Query(store, new Peer(), Guid.Empty), null, error: "bad-request");
         foreach (var peer in new[] { new Peer { Approved = false }, new Peer { Kind = "app" },
             new Peer { Principal = "" } })
         { Result(await Query(store, peer, request), null, error: "not-approved"); }
-        Assert.Equal(1, store.Reads);
+        Assert.Equal(reads, store.Reads);
     }
 
     [Fact]
-    public async Task Invalid_terminal_reason_is_storage_unavailable_not_returned_to_the_sender()
+    public async Task Invalid_terminal_state_is_storage_unavailable_not_returned_to_the_sender()
     {
-        var store = new Store(); var request = await store.Seed("failed", "private storage details");
-        Result(await Query(store, new Peer(), request), null, error: "unavailable");
+        var store = new Store(); var request = await store.Seed("failed");
+        var name = Assert.Single(store.Inner.Names); var stored = (await store.Inner.ReadAsync(name, default))!;
+        var doc = JsonNode.Parse(stored.Body)!; doc["Entries"]![0]!["State"] = "private storage details";
+        await store.Inner.WriteAsync(name, JsonSerializer.SerializeToUtf8Bytes(doc), stored.ETag, default);
+        var result = await Query(store, new Peer(), request);
+        Result(result, null, error: "unavailable");
+        Assert.DoesNotContain("private storage", result.GetRawText());
     }
 
     [Fact]
     public async Task Delayed_host_ack_and_duplicate_put_preserve_a_terminal_outcome()
     {
-        var store = new Store(); var request = await store.Seed("failed", "revoked");
+        var store = new Store(); var request = await store.Seed("failed");
         var ack = await Queue(store).AcknowledgeAsync("7", Host, request);
         Assert.Equal("failed", ack.State);
         var retry = await Queue(store).AcceptAsync("7", Host, new(request, Sender, "principal", "a", [1, 2, 3]));
         Assert.Equal("failed", retry.State);
-        Result(await Query(store, new Peer(), request), "failed", "revoked");
+        Result(await Query(store, new Peer(), request), "failed", "expired");
         Assert.Empty(await Queue(store).PendingAsync("7", Host));
     }
 
@@ -143,9 +162,14 @@ public class RelayMessageReceiptHandlerTests
         public string Principal { get; init; } = "principal";
         public string Kind { get; init; } = "host";
         public bool Approved { get; init; } = true;
+        public Func<Task>? BeforeApproval { get; set; }
         public CancellationToken Disconnected => CancellationToken.None;
         public readonly List<JsonElement> Replies = [];
-        public Task<bool> ApprovedAsync(CancellationToken ct) => Task.FromResult(Approved);
+        public async Task<bool> ApprovedAsync(CancellationToken ct)
+        {
+            if (BeforeApproval is { } before) { BeforeApproval = null; await before(); }
+            return Approved;
+        }
         public Task SendAsync(object control, CancellationToken ct)
         { Replies.Add(JsonSerializer.SerializeToElement(control)); return Task.CompletedTask; }
     }
@@ -155,15 +179,20 @@ public class RelayMessageReceiptHandlerTests
         public readonly MemoryRosterStore Inner = new();
         public bool Fail;
         public int Reads;
-        public async Task<Guid> Seed(string state, string? reason = null, DateTimeOffset? expires = null)
+        public async Task<Guid> Seed(string state, FakeTimeProvider? clock = null)
         {
+            clock ??= new();
             var request = Guid.NewGuid();
-            await Queue(this).AcceptAsync("7", Host, new(request, Sender, "principal", "a", [1, 2, 3]));
-            var name = Assert.Single(Inner.Names); var stored = (await Inner.ReadAsync(name, default))!;
-            var doc = JsonNode.Parse(stored.Body)!; var entry = doc["Entries"]![0]!;
-            entry["State"] = state; entry["Reason"] = reason; entry["ReceiptExpiresAt"] = JsonValue.Create(expires);
-            if (state != "queued") { entry["Capsule"] = null; }
-            await Inner.WriteAsync(name, JsonSerializer.SerializeToUtf8Bytes(doc), stored.ETag, default);
+            var duration = TimeSpan.FromSeconds(1);
+            var queue = Queue(this, clock, ttl: state == "failed" ? duration : null,
+                retention: state == "expired-retention" ? duration : null);
+            await queue.AcceptAsync("7", Host, new(request, Sender, "principal", "a", [1, 2, 3]));
+            if (state is "delivered-to-host" or "expired-retention") { await queue.AcknowledgeAsync("7", Host, request); }
+            if (state is "failed" or "expired-retention")
+            {
+                clock.Advance(duration);
+                await queue.LookupAsync("7", Host, Sender, "principal", request);
+            }
             return request;
         }
         public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct)

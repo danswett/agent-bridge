@@ -1,12 +1,11 @@
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Fleet;
 
-public sealed partial class FleetLaunchNames
+public sealed class FleetLaunchNames
 {
     readonly object gate = new();
     readonly Dictionary<Guid, Claim> pending = [];
@@ -37,7 +36,7 @@ public sealed partial class FleetLaunchNames
     {
         if (request.FleetName is not { } name) { return await start(); }
         if (request.Resume is not null || request.Transfer is not null) { return new(LaunchOutcome.Refused, "fleetName is only for a new session"); }
-        if (!Allowed().IsMatch(name)) { return new(LaunchOutcome.Refused, "fleetName is outside the fixed SG name list"); }
+        if (!FleetNames.IsValidName(name) || name != name.Trim()) { return new(LaunchOutcome.Refused, "fleetName must be 1 to 64 of A-Za-z0-9 space _.+()- without surrounding whitespace"); }
         if (!Enabled()) { return new(LaunchOutcome.Refused, "fleetNames.launchRule is off or unreadable; named launches are disabled"); }
         var key = Guid.Parse(request.Request);
         var claim = new Claim(name, peer, source.Snapshot().Select(s => s.Id).ToHashSet(StringComparer.Ordinal));
@@ -114,6 +113,4 @@ public sealed partial class FleetLaunchNames
         return false;
     }
 
-    [GeneratedRegex(@"\ASG (?:Chief of Staff|Engineering Lead|Quality Lead|Product Lead|Creative Lead|Migration Lead|SRE Lead|Reviewer [A-Z]|(?:Builder|Worker) [0-9]{1,4})\z", RegexOptions.CultureInvariant)]
-    private static partial Regex Allowed();
 }

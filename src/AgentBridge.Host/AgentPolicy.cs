@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
@@ -23,6 +24,7 @@ public sealed record AgentPolicy
     public bool LaunchEnabled { get; init; }
     // The fleet launch route (launch:fleet script credentials). Off until the owner sets agents.fleetLaunch.enabled in config.json; never read from a wire request (#2770).
     public bool FleetLaunchEnabled { get; init; }
+    public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
     public string IssueLaunched { get; init; } = ScopeNone;
@@ -33,6 +35,8 @@ public sealed record AgentPolicy
     public AgentInboundPolicy InboundRemote { get; init; } = AgentInboundPolicy.Off;
     public IReadOnlyList<string> ExcludedSessions { get; init; } = [];
     public IReadOnlyList<string> ExcludedWorkspaces { get; init; } = [];
+    // A session is excluded by its id and nothing else: never by a title or a fleet name.
+    public bool Excludes(string session) => ExcludedSessions.Contains(session, StringComparer.OrdinalIgnoreCase);
     // The role names that count as coordinators for resume (#4318), set only by the person; empty means resume is off.
     public IReadOnlyList<string> ResumeRoles { get; init; } = [];
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
@@ -54,6 +58,9 @@ public sealed record AgentPolicy
             switch (p.Name)
             {
                 case "enabled": policy = policy with { Enabled = Bool(p.Value, "agents.enabled", problems) }; break;
+                case "fleetRoleLaunch":
+                    policy = policy with { FleetRoleLaunch = FleetRoleLaunchPolicy.Read(p.Value, problems) };
+                    break;
                 case "fleet":
                     if (!Object(p.Value, "agents.fleet", problems, out var fleet)) { return Denied(problems); }
                     foreach (var f in fleet.EnumerateObject())
@@ -119,7 +126,14 @@ public sealed record AgentPolicy
                             if (!Object(i.Value, "agents.inbound.exclude", problems, out var exclude)) { return Denied(problems); }
                             foreach (var e in exclude.EnumerateObject())
                             {
-                                if (e.Name == "sessions") { policy = policy with { ExcludedSessions = Strings(e.Value, "agents.inbound.exclude.sessions", problems, keep: int.MaxValue) ?? [] }; }
+                                if (e.Name == "sessions")
+                                {
+                                    // Anything but a session id may have been meant to keep a session out of reach and would match
+                                    // none, so the policy is off. The entry itself is not repeated into the log.
+                                    var ids = Strings(e.Value, "agents.inbound.exclude.sessions", problems, keep: int.MaxValue);
+                                    if (ids is null || !ids.All(FleetSessionId.IsCanonical)) { return Denied(problems, "agents.inbound.exclude.sessions holds session ids only (lowercase UUIDs, 8-4-4-4-12)"); }
+                                    policy = policy with { ExcludedSessions = ids };
+                                }
                                 else if (e.Name == "workspaces") { policy = policy with { ExcludedWorkspaces = Strings(e.Value, "agents.inbound.exclude.workspaces", problems, keep: int.MaxValue) ?? [] }; }
                                 else { Unknown($"agents.inbound.exclude.{e.Name}", problems); }
                             }

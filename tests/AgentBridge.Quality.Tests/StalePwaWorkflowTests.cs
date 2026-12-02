@@ -4,7 +4,7 @@ namespace AgentBridge.Quality.Tests;
 
 /// <summary>
 /// stale-pwa.yml (#4369 Fix 3, Part of #4104): the scheduled check that turns a PWA site left behind main into a RED run. It must be what it says: read-only (two GETs,
-/// no secrets, no write token), scheduled and by hand only, run quality/stale-pwa.ps1 on what it read, and never swallow that script's failure.
+/// no secrets, no write token), scheduled and by hand only, run the native stale-pwa command on what it read, and never swallow a build or decision failure.
 /// </summary>
 public class StalePwaWorkflowTests
 {
@@ -61,8 +61,12 @@ public class StalePwaWorkflowTests
         var steps = Steps();
         var decide = steps[^1];
 
-        Assert.Contains("quality/stale-pwa.ps1", Scalar(decide, "run"), StringComparison.Ordinal);
-        Assert.Contains("-ConfigPath \"$env:RUNNER_TEMP/config.js\" -NewestPath \"$env:RUNNER_TEMP/newest.json\"", Scalar(decide, "run"), StringComparison.Ordinal);
+        Assert.Equal("dotnet run --no-build --project tools/AgentBridge.Quality -c Release -- stale-pwa --config-path \"$env:RUNNER_TEMP/config.js\" --newest-path \"$env:RUNNER_TEMP/newest.json\"", Scalar(decide, "run"));
+        var build = steps.Single(s => s.Children.ContainsKey("name") && Scalar(s, "name") == "Build native quality tool");
+        Assert.Equal("bash", Scalar(build, "shell"));
+        Assert.Equal("git sparse-checkout add tools/AgentBridge.Quality\ndotnet build tools/AgentBridge.Quality -c Release\n", Scalar(build, "run"));
+        Assert.True(steps.IndexOf(build) < steps.IndexOf(decide));
+        Assert.False(build.Children.ContainsKey("if"));
         Assert.All(steps, s => Assert.False(s.Children.ContainsKey("continue-on-error")));
         Assert.DoesNotContain("|| true", Raw, StringComparison.Ordinal);
         var checkout = steps.Single(s => s.Children.ContainsKey("uses") && Scalar(s, "uses").StartsWith("actions/checkout@", StringComparison.Ordinal));

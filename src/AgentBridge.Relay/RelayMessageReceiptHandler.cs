@@ -17,6 +17,7 @@ public sealed class RelayMessageReceiptHandler(RelayMessageQueue queue, IRelayMe
     {
         Guid.TryParse(Text(message, "request"), out var request);
         var host = Text(message, "host");
+        host = host is not null && Wire.IsDeviceId(host) ? host.ToLowerInvariant() : null;
         RelayMessageQueue.Receipt? receipt = null;
         string? error = null;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, peer.Disconnected);
@@ -36,7 +37,7 @@ public sealed class RelayMessageReceiptHandler(RelayMessageQueue queue, IRelayMe
         catch (RelayQueueException e) { error = e.Code; }
         catch (ArgumentException) { error = "bad-request"; }
         if (error is not null) { log.LogWarning("Relay receipt lookup refused: {Code}", error); }
-        await peer.SendAsync(new { t = "message-receipt-result", request,
+        await peer.SendAsync(new { t = "message-receipt-result", host, request,
             state = receipt?.State, reason = receipt?.Reason, error }, lifetime.Token);
     }
 
