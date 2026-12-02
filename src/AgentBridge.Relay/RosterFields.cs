@@ -24,8 +24,8 @@ public static class RosterFields
     // a half-open socket is the case this covers.
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
-    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig"];
-    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "startedAt", "sessionId", .. SessionEvidence.Members];
+    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch"];
+    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "startedAt", "sessionId", "sessionRole", "displayRole", .. SessionEvidence.Members];
     static readonly HashSet<string> States = ["working", "waiting", "idle", "ending"];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
@@ -48,6 +48,7 @@ public static class RosterFields
         epoch = e;
         if (!Is(record.GetProperty("seq"), JsonValueKind.Number) || !record.GetProperty("seq").TryGetInt64(out seq) || seq < 1) { return "bad-record"; }
         if (!TryTime(record.GetProperty("at"), out at)) { return "bad-record"; }
+        if (seen.Contains("launch") && !FleetLaunchOffers.Valid(record.GetProperty("launch"))) { return "bad-record"; }
         var truncated = record.GetProperty("truncated");
         if (truncated.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) { return "bad-record"; }
         if (seen.Contains("sig") && (!Is(record.GetProperty("sig"), JsonValueKind.String) || record.GetProperty("sig").GetString() is not { Length: > 0 and <= 256 } sig || !sig.All(IsBase64Url))) { return "bad-record"; }
@@ -75,6 +76,10 @@ public static class RosterFields
             || !node.StartsWith("agent_bridge_", StringComparison.Ordinal) || !IsHex16(node["agent_bridge_".Length..])) { return false; }
         if (seen.Contains("sessionId") && (s.GetProperty("sessionId").ValueKind != JsonValueKind.String
             || !FleetSessionId.IsCanonical(s.GetProperty("sessionId").GetString()))) { return false; }
+        if (seen.Contains("sessionRole") && (s.GetProperty("sessionRole").ValueKind != JsonValueKind.String
+            || SessionRoles.Known(s.GetProperty("sessionRole").GetString()) is null)) { return false; }
+        if (seen.Contains("displayRole") && (s.GetProperty("displayRole").ValueKind != JsonValueKind.String
+            || DisplayRoles.Known(s.GetProperty("displayRole").GetString()) is null)) { return false; }
         if (!Is(s.GetProperty("state"), JsonValueKind.String) || !States.Contains(s.GetProperty("state").GetString()!)) { return false; }
         if (!TryTime(s.GetProperty("since"), out _)) { return false; }
         if (seen.Contains("startedAt") && (s.GetProperty("startedAt").ValueKind != JsonValueKind.String

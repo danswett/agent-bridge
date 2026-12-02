@@ -10,7 +10,8 @@ namespace AgentBridge.Host.Fleet;
 
 // Keep one instance for the host's lifetime, including across relay reconnects.
 public sealed class FleetPublisher(ISessionSource source, string machine, Func<string, string?>? name = null, TimeProvider? time = null,
-    Func<JsonElement, JsonElement>? sign = null)
+    Func<JsonElement, JsonElement>? sign = null, Func<string, SessionProcess?, string?>? sessionRole = null,
+    Func<FleetLaunchOffer>? launchOffers = null, Action<string>? log = null, Func<string, SessionProcess?, string?>? displayRole = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -18,13 +19,14 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
     long sequence;
     long? lastSent;
     string? lastContent;
+    bool invalidOffersReported;
     HashSet<string> lastSessionIds = new(StringComparer.Ordinal);
     public int SkippedInvalidIds { get; private set; }
 
     // Called at least every two seconds; force the first snapshot on each new connection.
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
-        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false)
+        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -40,6 +42,15 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
             // Ended rows must disappear even when ordinary changes are still being coalesced.
             var removed = !lastSessionIds.IsSubsetOf(usable.Select(e => e.Node["agent_bridge_".Length..]));
             if (!force && !removed && elapsed < TimeSpan.FromSeconds(2)) { return false; }
+            JsonElement? launch = share && relaySupportsLaunchOffers && launchOffers is not null
+                ? JsonSerializer.SerializeToElement(launchOffers(), ProtocolJson.Options) : null;
+            if (launch is { } offered && !FleetLaunchOffers.Valid(offered))
+            {
+                if (!invalidOffersReported) { log?.Invoke("fleet launch offers: invalid-or-too-large"); }
+                invalidOffersReported = true;
+                launch = null;
+            }
+            else { invalidOffersReported = false; }
             var ordered = usable.OrderByDescending(e => e.Session.StatusSince).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             (string Id, object Item) Project((Session Session, string Node) entry, string? observedAt)
@@ -52,6 +63,8 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                     {
                         id, node, name = displayName is not null && FleetNames.IsValidName(displayName) ? displayName : null,
                         sessionId = relaySupportsSessionId ? FleetSessionId.ForNode(s.Id, node) : null,
+                        sessionRole = relaySupportsSessionRole ? SessionRoles.Known(sessionRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
+                        displayRole = relaySupportsDisplayRole ? DisplayRoles.Known(displayRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
                         state = s.Status, since = s.StatusSince,
                         startedAt = source.ProcessOf(s.Id) is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
@@ -62,7 +75,7 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
             var sessions = ordered.Select(e => Project(e, null).Item).ToList();
             var truncated = usable.Length > 64;
             int? total = truncated ? usable.Length : null;
-            var content = JsonSerializer.Serialize(new { truncated, total, sessions }, ProtocolJson.Options);
+            var content = JsonSerializer.Serialize(new { truncated, total, sessions, launch }, ProtocolJson.Options);
             if (!force && content == lastContent && elapsed < TimeSpan.FromSeconds(20)) { return false; }
             var seq = ++sequence;
             var at = clock.GetUtcNow();
@@ -73,10 +86,12 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
             {
                 record = JsonSerializer.SerializeToElement(new
                 {
-                    v = 1, machine, epoch, seq, at, truncated, total, sessions = published.Select(p => p.Item).ToList(),
+                    v = 1, machine, epoch, seq, at, truncated, total, sessions = published.Select(p => p.Item).ToList(), launch,
                 }, ProtocolJson.Options);
                 record = sign?.Invoke(record) ?? record;
                 if (Encoding.UTF8.GetByteCount(record.GetRawText()) <= 16 * 1024) { break; }
+                // Session routing takes priority; offers must not evict an otherwise fitting session.
+                if (launch is not null) { log?.Invoke("fleet launch offers: record-limit"); launch = null; continue; }
                 if (published.Count == 0) { throw new InvalidDataException("registry publication exceeds the 16 KiB record limit"); }
                 // Fit the completed signed record, dropping the least-recent state change first.
                 published.RemoveAt(published.Count - 1);

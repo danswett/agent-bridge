@@ -31,23 +31,38 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 
 ## The plain limits
 
-### Queueable relay adapter (source-only, #3574)
+### Queueable relay adapter (Phase 1 wired, default off)
 
 The host-only `LiteDeliver` lane seam uses the existing slice-2b2b
-`DeliveryLaneScheduler.Offer`/`Query` and dispatcher; it is **not enabled** in
-`Program` or `LiteComposition`. The legacy live-path limits below remain unchanged.
+`DeliveryLaneScheduler.Offer`/`Query` and dispatcher. Phase 1 S1-S6 are merged:
+`Program` supplies the shared delivery gate to `LiteComposition`, which creates
+one composition, pump and notice sink, with shutdown wiring for that host run.
+`agentMessaging.laneDelivery` is **default off**; enabling is a separate owner act.
+The lane requires explicit messaging on and `liteKill.On`, rechecked at dispatch;
+an unreadable setting leaves it off. An enabled lane whose journal cannot open
+refuses the send, never falls back to legacy typing.
+With the flag off, the legacy idle-only Copilot path remains unchanged.
 Its contract follows [message-delivery](../message-delivery.md#lanes-and-key-path-slice-2):
-a verified ordinary agent offer to a working session waits in the queueable lane,
+a verified, authorized ordinary Copilot offer to a working session waits in the host's queueable lane,
 without typing or holding ReplyService's claim/typing slot. The authenticated
 sender, resolved target and captured launch/grant/process fence stay bound to it.
 An ended ingress request does not revoke that authority; each dispatch rechecks it.
 
 Without recoverable protected shared payload storage the outcome is `pending`,
 not durable acceptance; this adapter never invents `queued` or `delivered`.
+The current `reply-session.ps1` maps this initial `pending` acknowledgement to
+**exit 6**, just as it maps `queued`: accepted, not yet delivered. Neither permits
+a resend or a Home Assistant fallback. The host waits for a positively idle
+session and empty input box, then makes one fenced, journaled handoff.
+Native Ctrl+Q qualification/submission remains unwired and its capabilities Unknown;
+host `pending` does not mean the CLI's own queue accepted anything.
 The receiver and sender preserve `pending`, `queued` and `unconfirmed` separately.
 Same-ID signed reoffers query existing bound state, never enqueue again or bypass
 channel, signature, body or target checks. Restarted handoffs remain unconfirmed
 without new keys; memory-only pending payloads follow the kernel's restart drop.
+The failed-stop pump limitation in [message-delivery](../message-delivery.md#lanes-and-key-path-slice-2)
+still applies. S5 notices are memory-only and returned on an authenticated same-ID
+reoffer/replay; they do not push an eventual receipt to the sender.
 The canonical frame and sequence come from the flushed pre-key handoff API.
 Leading attachment tokens use `(at)` so journal normalization cannot restore `@`.
 The lane normalizes the canonical body before escaping, including supplementary
@@ -58,25 +73,25 @@ This never resolves a new recipient, renews authority or admits another offer.
 An optional positive-revocation predicate distinguishes an identified PID/start
 stamp or account change from a temporarily false current fence. Proven revocation
 flushes `dropped: revoked authority` before removing the item and notifying through
-the existing notice seam. Busy, questions, holds and missing evidence stay pending.
-This source cut adds no dispatcher, shared store, CLI/helper rollout or live probe.
+the existing notice seam. After admission, busy, questions, holds and missing
+dispatch evidence keep the item pending. Phase 1 adds no shared payload store or live probe.
 
 - ID-first host selection ([#3607](https://github.com/danswett/agent-bridge/issues/3607)): `machine` is an exact present host device ID (32 hex digits; publishers use canonical lowercase and comparisons are exact). Names are display only; names, fragments and a name-reusing successor never retarget. Unknown or offline IDs refuse loudly with the ID, before signing or opening a channel; the host never retries or falls back to HA.
 - Sender boundary: this cut acquires no session roster. The pipe still takes the receiver's exact session node, and the receiver retains its existing full-ID/node resolution and final-effect fences below. No role IDs or claims are introduced.
 - Own machines and own agents only. A message from any other account is never accepted, whatever it carries.
-- Same machine means local delivery through the same signed receiver checks (owner-approved 14:34 PT Nov 21, 2026). A target device id equal to the sending host's own id routes locally, even without relay presence for itself. The host passes the signed envelope through the same receiver, replay/rate limits and reply-target gates, bound to its own device key and current signed-in account; it never opens a remote channel to itself. Unknown other host IDs refuse loudly as `noSuchMachine`. A busy local target is refused as `busy`, not `offline`; queueing is a separate change.
+- Same machine means local delivery through the same signed receiver checks (owner-approved 14:34 PT Nov 21, 2026). A target device id equal to the sending host's own id routes locally, even without relay presence for itself. The host passes the signed envelope through the same receiver, replay/rate limits and reply-target gates, bound to its own device key and current signed-in account; it never opens a remote channel to itself. Unknown other host IDs refuse loudly as `noSuchMachine`. With `laneDelivery` off a busy local Copilot target is refused as `busy`, not `offline`; with it on, an authorized busy Copilot offer follows the host `pending` path above.
 - Every host signed in to the account and present on the relay is trusted; there is no pin, and no per-device approval or
   revocation by the signed roster until the roster lands.
 - Text only, at most 4096 characters. Delivery uses the same typing routine the Home Assistant reply path
-  uses, and text goes only into an idle session (a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words). Delivered text starts with one fixed
-  prefix line naming the sending machine and session.
+  uses, and text goes only into an idle session (a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
+  prefix line naming the sending machine and session on the legacy path; the lane uses its canonical delivery envelope.
 - Allow-all sessions: with explicit `remote: "own-account"`, a session receives only if this host launched it in allow-all mode and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or the owner has enabled `agentMessaging.allowAllLaunchedTargets` on this machine. The new boolean switch defaults false, invalid/non-boolean is false, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
-- Target: the full session id or the node id `agent_bridge_<16 lowercase hex>` the roster and `fleet.find` publish (#3399). A node id is used only when exactly one live session here maps to it and session discovery is not held (a held pass may miss a second one); none or several is refused as `noSuchSession`, and a hold as `sessionResolutionIncomplete` (the session may be live but not listed yet: retry), never guessed. A full session id is not affected by a hold. Gates, the allow-all list, rate and typing all use the resolved full id; the log keeps the target as sent.
+- Target: the full session id or the node id `agent_bridge_<16 lowercase hex>` the roster and `fleet.find` publish (#3399). A node id is used only when exactly one live session here maps to it, discovery does not hold that session's agent (a held pass may miss a second one) and any hold stays the same during the lookup (#3933, [reply-deduplication.md](../design/reply-deduplication.md)). Otherwise it is refused, never guessed: as `sessionResolutionIncomplete` when a hold was seen (the session may be live but not listed yet: retry), else as `noSuchSession`. A full session id is not affected by a hold. Gates, the allow-all list, rate and typing all use the resolved full id; the log keeps the target as sent.
 - Which sessions receive: only sessions this host launched in forced-ask mode, or allow-all mode with the grants above. On `SessionStarted`, the host atomically saves session id, permission mode, pid and exact process start time to device-key-authenticated, same-user-only `lite-launches.bin` beside `config.json`. After discovery at host startup, only entries still matching the live session's pid and process start time count; dead or changed entries are pruned, also during serving. An unreadable, corrupt, tampered or oversized file loads empty (safe); a failed save grants no recorded target. Sessions started by hand never qualify, even if listed. A host restart alone no longer requires relaunching an otherwise live, recorded session.
 - Rate: the receiver allows at most 6 messages a minute and 60 an hour from one sending session to one
   receiving session. The sender side allows 6 a minute per sender-receiver pair, in the messenger script (fleet #56), covering both the relay and Home Assistant routes. Beyond that is refused as `rate`, which is final. **The receiver's budget counts deliveries that may have typed.** A refusal that typed nothing (`busy`, `notReplyTarget`, `composerNotEmpty` and the other plain refusals that carry a code) gives back exactly the hit its own request took, so a sender that retries a `busy` target cannot lock its pair out with `rate` (#1117); `delivered`, `queued`, `pending`, `unconfirmed`, a failed delivery (keys may have gone) and a result with no code stay spent, and a replay query never counts and never refunds. Because a refused send now costs no budget, the rate cap no longer bounds refused work: only the replay table (4,096 request ids, 150 seconds) does. **In place** (slipgates-fleet #1182, merged): the sender side keeps busy retries under the same 6 a minute per pair, with retries spaced at least 10 seconds apart and `reply-session.ps1` sending nothing, before its first attempt, to a pair that already has 6 Slipgates attempts in the last minute in its send log; a `rate` refusal from the receiver already stops the call.
 - The duplicate memory covers the relay route only. The relay and Home Assistant keep separate in-memory stores, so a resend over the other route could deliver the same message twice. That is why there is no Home Assistant fallback after an `unconfirmed` relay send (it is terminal and never resent); the separate stores matter only for the fallbacks that remain (offline, `undeliverable`, and one send after a clean `busy` or `notReplyTarget` refusal). A shared store comes after the cut-over.
-  The duplicate memory is in memory only, so a host restart inside the 2 minute window can also deliver one message twice.
+  Outside the journal-backed lane, the duplicate memory is in memory only, so a host restart inside the 2 minute window can also deliver one message twice.
 - A remote-host device ID absent from presence fails at once as `refused: noSuchMachine`, naming the ID. Nothing is signed or queued, and identity refusals hold without HA fallback.
 - "Delivered" means typed and acknowledged, not read.
 - **Not in the first version; each is required before anyone beyond the owner uses it:** the signed roster, durable duplicate memory, and a full audit log (today delivery outcomes and each evaluated gate's decision and reason are logged without message text).
@@ -120,6 +135,8 @@ first attempt became, and the sender keeps nothing about what it sent.
    and 4,096 bounds; no text, no name. A refusal at the door, before an id is remembered (mode, channel, signature, lifetime), is not
    recorded, and a probe of it answers `unknown`. The journal entry also keeps the signed principal of the original request (the session,
    or a script's identity), so only the same sender on the same peer host can read it, not another session on that host.
+   Once recorded, `delivered` is terminal: an older overlapping delivery or replay result cannot replace that confirmation.
+   Every completion is bound to the admitted entry's generation, so an expired delivery or replay cannot change a fresh entry reusing the same peer/request key.
 2. **A probe that never types.** A lookup is a new signed lite envelope carrying the existing `session.read` action (in the lite profile
    it means only this; `LiteProfile.Check` still accepts only `session.reply`, and the probe check accepts only `session.read`, so
    neither is taken for the other), the original request id in the signed `request` field, and empty data, sealed by the same device
@@ -172,7 +189,7 @@ journal is **memory only, 150 s**: a restart forgets it, and a lookup after one 
 2. Then run `agent-bridge-host agents lite kill [--profile <name>]` (L6) at a machine's own command line; it is
    refused inside an agent session. It turns that machine off at once: it saves a new kill epoch, sets
    `agentMessaging.remote` to `off` and cancels the sends in flight there (they end `unconfirmed`). If the setting
-   cannot be written (another part of `config.json` is invalid), the kill record holds the
+   cannot be written (any section of `config.json` has a problem, `agentMessaging` or a name read as it included), the kill record holds the
    machine off (the command exits 0 when it does; it exits 1 only if messaging is still on afterwards), across restarts, until a start can write the setting off. Within about 5 seconds the running host
    tells each host the relay lists as present on this account, which turns off too; it retries a host that
    answers with an error or has not taken the epoch. A kill is believed only from such a host whose channel key
@@ -201,16 +218,18 @@ Receiver refusals, in the order they are checked:
 | `replay` | this request was already seen |
 | `rate` | the pair went over its limit |
 | `notReplyTarget` | the target is not a session this host can type into. Lite types into Copilot and Claude Code sessions only (**owner-approved CHANGE, ~15:20 PT Nov 22**: Claude was refused before); Codex and unknown agents stay refused, and the lane (`laneDelivery`) still takes Copilot targets only. A Claude session is held to the same gates, idle, rate, signed account and process-incarnation fences as Copilot, and the fence is asked again before the first key and before each Enter pressed again when Claude took the first as part of the paste (a lost grant, kill switch or account stops the keys); its input box is read as the replier reads it (on screen, no `/` or `!` command waiting). Claude shows a suggested prompt in an empty box that a screen read cannot tell from typed words, so only a box that is off screen or holds a command is `composerNotEmpty` for Claude |
-| `busy` | the target is not idle (a working Claude too, unless `agentMessaging.claudeBusyQueue` is on, default off), or the duplicate memory is full |
+| `busy` | on the legacy path the target is not idle (a working Claude too, unless `agentMessaging.claudeBusyQueue` is on, default off), or the duplicate memory is full. With `laneDelivery` on, an authorized working Copilot offer instead becomes `pending`; a refused journal or pending question still refuses |
 | `composerNotEmpty` | someone has typed in the target's input box; nothing was typed |
 | `queueHeld` | a relay message to this session is still held in Claude's own queue (proposed, with `agentMessaging.claudeBusyQueue`); nothing was typed. Final: not retried and never sent over Home Assistant, which `busy` would allow |
 | `statusFull` | the host's status store for busy-Claude sends is full (proposed, same flag); nothing was typed. Final, as `queueHeld` |
 | `noSuchSession` | the target session does not exist, or the target is a node id that no live session or more than one maps to, (discovery held is `sessionResolutionIncomplete`, below). A fresh Copilot session with no `events.jsonl` yet also fails closed at the typing fence (including a full id); retry after its first transcript event |
-| `sessionResolutionIncomplete` | the target is a node id and session discovery is held, so a live session may not be listed yet. Nothing was typed; retry after a few seconds. Final for the sender's HA fallback, as `noSuchSession` is (docs/design/reply-deduplication.md; #1396) |
+| `sessionResolutionIncomplete` | the target is a node id that did not resolve, or stopped resolving before typing, while discovery was held: its session's agent held, the hold changed during the lookup, or no single listed session maps to it, so a live session may not be listed yet. Nothing was typed; retry after a few seconds. Final for the sender's HA fallback, as `noSuchSession` is (docs/design/reply-deduplication.md; #1396) |
 
 What the sender gets, and what the legacy fleet messenger does (report-only, outside this host cut).
 These historical fallback rows describe external scripts, not a host fallback or permission to
 resolve names. The ID-first refusal contract above takes precedence for identity failures.
+For current `reply-session.ps1`, an initial `pending` or `queued` result is exit 6,
+never a resend or HA fallback; the receipt lookup design above is not implemented.
 
 | Outcome | The messenger |
 | --- | --- |
@@ -225,7 +244,10 @@ resolve names. The ID-first refusal contract above takes precedence for identity
 
 ## Acceptance tests (tick before cut-over)
 
-Run on staging, then production, with two approved machines first and the other two joining after.
+**Legacy idle-path checks:** run on staging, then production, with two approved machines first and the other two joining after.
+These legacy checks do not describe Phase 1 host queue admission and are not a new
+live-run grant. With `laneDelivery` on, an authorized busy Copilot offer instead
+returns `pending`/exit 6, waits idle/empty, and has no blind handoff replay.
 
 - [ ] 12 ordered pairs of the four machines, 50 messages each: all delivered once and acknowledged within 30 seconds; fallbacks counted, and more than about 2 percent on a healthy relay fails.
 - [ ] Relay duplicates: the same message id sent twice over the relay inside 2 minutes is delivered once; 20 races from two machines at once lose nothing and duplicate nothing on the relay route. Not tested for once-only across relay and Home Assistant (known limit above).

@@ -6,6 +6,12 @@ never the host itself (design §3.2): closing the app never stops a session's br
 everything the app does goes through the same protocol ops and the same host code as the
 phone.
 
+When a Windows host offers `sessions.window.show`, Details has **Show window**.
+The tray also lists its sessions, including hidden consoles, while the app window is
+closed. Each action goes to that session's own machine; it shows the console there,
+not inside the app. A tray notification or inline status reports refusals and partial
+foreground activation. Disconnected or stale sessions cannot be shown.
+
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
  ┌──────────────────────────────┐   local pipe  ┌───────────────────────────┐
@@ -20,9 +26,16 @@ phone.
 
 A **Get started** list above Settings' **Agents on this machine** section (`#384` slice 1, `SetupGuide` in App.Core) orders what a
 first-time person does: start the bridge, install a CLI, connect its hooks, sign in to the CLI
-(always "Yours to check": the host can't see it until #691), start a new session (Done only once
-a hook has arrived), and an optional phone sign-in. It is read from the same rows, adds no host
-operation, and marks a step Done only on the host's evidence. Slice 2: the installed app (not the demo or a
+(always "Yours to check": opening sign-in is not proof of access), verify selected agents, and optional phone sign-in.
+`SetupReadinessReducer` / `SettingsViewModel.CanFinishSetup` require ALL selected agents' current-host
+correlated launch/discovery/provider/hook tests, each less than ten minutes old. A historical hook,
+installed CLI or another agent's success cannot complete setup. Missing, running, stale, canceled,
+blocked, failed and offline checks remain incomplete; unselected checks are not successes.
+Until the guided shell supplies explicit `SetupChoices`, detected installed agents are selected.
+The reducer persists no success; callers must refresh host status and re-evaluate before Finish.
+Local-only means relay/phone are not selected or verified. Selecting either keeps Finish blocked
+until the separate remote-verification slice supplies round-trip proof; sign-in alone never counts.
+The guide adds no host operation. Slice 2: the installed app (not the demo or a
 development copy) opens on Settings once per profile, the first time the host reports agents and none
 has its hooks connected (`AppPreferences.GuidePending`, `SettingsViewModel.GuideWanted`). It applies
 only to a first install (no settings file existed, so upgraders never see it) and only to a launch that
@@ -363,9 +376,10 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   also covers the launcher, which no pipe reaches between crash restarts or while the host it
   restarted is still starting: Stop writes a marker (`host.stopped` in the profile's folder)
   that the launcher checks after every host exit and every wait before starting the host again.
-  It is written only once the host's usage probes are done, just before the host is asked to
-  stop (or when no host answers), so a host that crashes during that wait, or while the app
-  quits during it, is still started again; the Stop then says the host ended unexpectedly
+  It is written just before the host is asked to stop (or when no host answers). Ordinary
+  Stop and Restart first wait for the host's usage probes; local Restart to update skips that
+  app-side wait. A host that crashes during a probe wait, or while the app quits during it,
+  is still started again; the Stop then says the host ended unexpectedly
   rather than that nothing was stopped, but only when its process has gone and nothing answers
   on its pipe (a host whose process is still there but no longer answers is reported as not
   stopped). Stops run one at a
@@ -476,8 +490,8 @@ controls consume that same contract; this extraction does not disable or remove 
   config, logs), and Velopack deletes its install folder on uninstall.
 * `OnBeforeUpdateFastCallback` (the old version, before files are replaced) stops the host
   over the pipe and waits for its process to exit, so nothing in `current\` is locked. Every
-  update the app starts has stopped the host already, after waiting for its usage probes (below),
-  so the hook finds it stopped and begins nothing. One it finds running (an update the app did
+  update the app starts has stopped the host already, but local Restart to update can skip
+  the app-side usage-probe waits. The hook finds it stopped and begins nothing. One it finds running (an update the app did
   not start) is stopped only if its usage probes are done within 6 s. Velopack gives this hook
   15 s and kills it after that, carrying on with the update
   ([Velopack: App Hooks](https://docs.velopack.io/integrating/hooks)), so the hook waits at most
@@ -485,7 +499,7 @@ controls consume that same contract; this extraction does not disable or remove 
   host is not asked to stop at all, and Velopack ends it with the package, which can cut a Codex
   app-server it started mid-refresh (#238). The app turns off Velopack's own apply of a downloaded
   update when the app starts (`SetAutoApplyOnStartup(false)`), so an update is applied only by
-  the app's own install, which waits for the probes, or by a person: `Update.exe` run by hand,
+  the app's own install (with the probe-wait exception below), or by a person: `Update.exe` run by hand,
   a newer setup run over the app, or an uninstall. If one of those comes while a Codex usage probe
   is running (up to about 10 minutes for one that is slow to answer, usually under a minute) and
   Codex happens to be refreshing its sign-in, the person may have to sign in to Codex again.
@@ -735,9 +749,9 @@ controls consume that same contract; this extraction does not disable or remove 
     (ui.md §9.1 A6). Errors name the next step in one sentence: "The update didn't download.
     *Product* will try again at *time*.", or "The update didn't install because bridge
     profile 'work' host (pid 4242) runs from this installation." Profile blockers name the
-    profile and PID (or explicitly say the profile is unknown); other reasons stay a kind
-    (the installer's error, a newer download, the host not answering), never a path or an error's
-    own words. A failed install is a
+    profile and PID (or explicitly say the profile is unknown); other reasons keep their summary kind.
+    `Details:` adds the exact refusal when it differs, including paths or exception text. Each local
+    Restart to update logs its request and exact refusal/code. A failed install is a
     warning bar whose button reads **Try again**; while restarting, the button shows its progress
     ring, ignores presses, keeps focus and says "Restarting…" to a screen reader, never drawn at
     rest in accent (Creative on #719, 6675195544). There is one restart with one state, whichever
@@ -862,9 +876,9 @@ controls consume that same contract; this extraction does not disable or remove 
     wait and as the stop begins (cheap
     file checks invalidate it if the locked-file set changes); the last check before the host stops,
     after any confirmation or departure, always scans again, since an outside process can take an
-    image the app already holds without changing which files are locked. A last scan runs after the
-    stop's probe and other-profile waits, right before the handoff; a holder found then is named,
-    the host is started again and the install refused.
+    image the app already holds without changing which files are locked. A last scan runs after
+    the host stops and any applicable probe and other-profile waits, right before the handoff;
+    a holder found then is named, the host is started again and the install refused.
     The cheap check opens each file exclusively for an instant, so a lazy assembly load in that
     instant could see a sharing violation; a shared open would miss holders that allow writes.
     Each scan has its own two-minute deadline, independent of the two-minute release wait
@@ -885,17 +899,21 @@ controls consume that same contract; this extraction does not disable or remove 
     Waiting carries no Installing credit; timeout
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
     This path never stops a service or self-elevates; it does not replace the later slot design.
-  * **Usage probes hold the host's stop** (#238): before the host is stopped, for an install or
-    anything else (Settings' Stop, Restart and Restart to update), the app asks it to hold its
+  * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
+    the app asks the host to hold its
     usage probes (`host.probes.hold`) and waits until no Codex app-server it started to read
     Codex's allowance is still answering or in its grace: the app-server's input goes with the
     host, and cutting it mid-refresh can sign Codex out. A host that cannot say, or is still busy
-    after 11 minutes, is neither stopped nor ended; the stop fails and says why. An install going
+    after 11 minutes, is neither stopped nor ended; the stop fails and says why.
+    Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
+    skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
+    seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
+    The delivery/typing stop lease and package/file checks remain. An install going
     ahead by itself (a device's Install, or Install between turns at a gap or at the backstop)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,
     whether it still goes ahead, and the release, as of then), and the host starts no new probe
-    meanwhile. Before an update, every other profile's host running from the package is held and
+    meanwhile. Before a nonlocal update, every other profile's host running from the package is held and
     waited for the same way, since Velopack ends them too, each held again every round and once
     more just before the hand-over, with the package looked at again once they are done (a host
     started meanwhile is held too); one that cannot confirm, or a host of the package no pipe
@@ -1070,7 +1088,7 @@ a merge. The release train never rebuilds; #3769 (merged) is only its commit sel
 package artifacts (the Arm64 jobs may be red). **Proposed, a separate change:** the train installs and self-tests those exact
 bytes before it publishes, and a failure publishes nothing and raises an alert, so a bad installer blocks the release, not a
 merge. `publish` is then the train's, and release order is the train's. Until that is built, what follows is what runs. The speed plan and the main concurrency
-change (one group per commit, nothing cancelled) are in quality/README.md, "CI: speed, runners and what gates main".
+change (one running push plus the latest pending push) are in quality/README.md, "CI: speed, runners and what gates main".
 
 CI's `publish` job (`.github/workflows/ci.yml`) makes every push to `main` whose CI built the
 app a GitHub pre-release, `v0.1.<n>`, of the whole package. A change the app's jobs don't
@@ -1096,8 +1114,8 @@ connector's Install button on a machine the dashboard drives.
   uploads the relay image's scan to code scanning), and runs one at a time (concurrency group
   `publish-prerelease`), and publishes each version once, never one older than any already
   out and never from a commit that doesn't hold the latest release's commit, so release order
-  doesn't rest on the order main's CI runs go in (each push has a group of its
-  own, `ci-main-<sha>`, and GitHub promises no order between them): a run publishes even after `main` has moved on, app changes
+  doesn't rest on the order main's CI runs go in (first attempts share `ci-main`,
+  while reruns keep separate groups): a run publishes even after `main` has moved on, app changes
   or not, as long as its commit is on main's line as `publish` reads it under the lock; main's later run then publishes its own
   higher version over it (#4104: standing aside whenever main had since changed the app left every 40-60 minute run stale while
   merges kept coming). The trade (#938): when GitHub numbered a descendant's run lower, that version is refused once this one is
@@ -1114,7 +1132,7 @@ connector's Install button on a machine the dashboard drives.
   its age read from the API's `published_at` under the publish lock (`build/release-spacing.ps1`). A run inside that, or
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle: every 5
-  minutes `publish-pending.yml` runs `build/publish-pending.ps1`, which takes main's newest finished CI run whose
+  minutes `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO`, which takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,
   its commit follows the latest release's and the window is open, re-runs its `publish` job, at most 4 times. So a release
@@ -1216,7 +1234,14 @@ connector's Install button on a machine the dashboard drives.
   * The shadow ledger records `hostDev` false (`ha shadow` reports it), and `ha status` no
     longer gives the G6 refusal.
 
-  Nothing else reads it: not updates, delivery, migration or the relay.
+  No other runtime behavior reads it: not updates, delivery, migration or the relay.
+
+  The additive offline `agent-bridge-quality host-build-identity --path FILE` command
+  prints `release` or `dev` from PE metadata in a supplied DLL or the exact
+  `lib/app/agent-bridge-host.dll` entry of a nupkg, without loading or executing it.
+  Missing/unreadable inputs and malformed archives/metadata fail visibly with exit 2.
+  This is a build-flavor marker, not signing or publisher verification; existing
+  packaging/publishing callers still use `build/host-identity.ps1`.
 * A pre-release is unsigned until the owner turns signing on (Signing, below), but attested: once `publish` has uploaded it (not on a
   re-run that finds it already out, whose rebuilt SBOMs would not be of it), CI's `attest` job downloads
   the release's packages back (the full and delta packages, `Setup.exe` and `Portable.zip` of
@@ -1265,9 +1290,10 @@ Merging is never to wait for it, and it is never to block a merge. Everything be
 **Why.** Each push to `main` used to cancel the run waiting before it (the shared group `ci-main`), and a
 superseded run that went green published nothing when `main`'s head had since changed the
 app. While merges arrive faster than the app's CI finishes, nothing was released: none was from
-15:36 PT on Nov 22. The train is to publish what was verified, whatever has merged since. Per-commit groups
-(`ci-main-<sha>`, above) stopped the cancelling, and since #4104 `ci.yml`'s `publish` no longer stands aside
-for a later app change either, so a green run publishes its own commit without waiting for the train.
+15:36 PT on Nov 22. The train is to publish what was verified, whatever has merged since. Main now keeps
+one running push and only the latest pending push; a coalesced commit's app changes reach a later run's
+cumulative plan. Since #4104 `ci.yml`'s `publish` no longer stands aside for a later app change,
+so a green run publishes its own commit without waiting for the train.
 
 * **Which commit** (`build/select-release-commit.ps1`, fixtures in
   `build/test-select-release-commit.ps1`). `main`'s push runs, newest first, each as its latest
@@ -1457,7 +1483,7 @@ save failure.
 |---|---|---|
 | Sessions | Panes by window width ([ui.md](design/ui.md) §5.2, #180), at the PWA's breakpoints: from 1280 px the list (320), the session and an inspector (336, hidden and shown from the session's header) with the delegate selected in the strip, or with none the session's Details and Tools; from 760 the list (320) and the session with Conversation, Delegates and Tools tabs; below, one column, the list or the session with Back. A divider between the list and the session, and between the session and the inspector (#297), drags, moves 16 px with Left and Right when focused, and goes back to the default on a double-click: the list 264–480, the inspector 280–560, the session never under 440, the inspector then the list giving way at a narrower window and the widths kept coming back once it widens; kept in `<profile>-panes.json` (`PaneWidths`). The session open is the selected row (`MainViewModel.Selected`), whatever opened it (a row, search, a toast, the tray, a launch), and stays open through every resize; a machine tab that hides its row closes it. **List** (§6.1): one row per live session of every machine on the account (this one's over the pipe, the others' through the relay), with machine tabs (All, then each machine) and, on the title's row, the sort menu (Your order, Most recent, Machine) and New, which opens Launch. A row is two lines: the status glyph aligned to line 1 ([ui.md](design/ui.md) §2.2: the generated glyphs, turning while working or delegating unless Windows has animations off, stopping and starting as that setting changes, the violet diamond while an agent drives), the title, semibold with the 6 px Bridge dot for unread activity or else the age, then at most two facts on one line (#214): the status's first fact in its tone's colour, and the machine once there is more than one, else the repository. Never the model, counts or pid: those are in Details. Rows keep the person's order, kept in `<profile>-order.json` (#164): a new session goes to the top once and an update never moves a row; Alt+Up/Down on a row, its menu (right-click, press and hold, Shift+F10: Move up, Move down, Pin) and a drag by the grip that shows on hover move and pin rows, with "Pinned" and "Sessions" over each group once anything is pinned; a row whose session updated since it was last open has the dot; sessions a host removed while the app ran fold into Ended · N below the rows. **Session** (§6.2, §6.4, §6.5): the title and one meta line (glyph, the whole status, machine, repository), with Pin, Details and the inspector toggle as icon buttons; the conversation at the reading measure (770 px), centred in the pane: your last message, or a prompt you didn't type (a schedule's or an agent's, `activity.userMessageFrom`, #489) as a collapsed line at the column's start in agent colour, a clock and "Scheduled prompt · #4" or the driven diamond and "Sent by an agent", two lines of it and Show prompt (a compact disclosure, as the PWA's: a chevron leading its words, pointing right shut and down open, at the label's size, opening on all of it inside a thin agent rule), a schedule's repeat folded to "same as last time"; the main agent's response (Markdown) with its age, its code blocks wrapped rather than scrolled, left to right with hidden and bidi characters and right-to-left letters drawn as escapes (#220) (an approval's card draws its whole message as one such block, exactly as written, fence markers included; nothing in it is read as Markdown, and it has no Copy; a block says "Contains hidden characters" or "Contains right-to-left text" when it does), and each with Copy, which copies what is drawn (#296), reasoning behind "Show reasoning", the current tool's glyph named for its state with the call in mono; question forms in the stream headed "Main agent asks" or the delegate's name (single and multi choice, Other, boolean, text, number, Copilot permission Approve once / Deny); and the reply box, centred under it, a card with a 2 px Bridge edge (Ctrl+Enter or the icon Send, paste an image, Attach: up to 100 MiB each in chunks over the pipe, `sessions.attach.direct`, or through the relay's blob store to another machine, `sessions.attach.blob`, or 256 KiB where neither is offered, which shrinks a larger image to fit). **Details** (the header's Details and the inspector): the rows of the one table both clients follow ([session-details.json](design/session-details.json), [ui.md](design/ui.md) §6.2, #1087), in its order, and a row with no value left out: Status (the status words only, "Not responding" without its time, which Not responding since carries; "Offline · last seen 5m ago" while the machine is away); In this state ("for 12m", not when the session is idle, and not while the machine is away); Message; Not responding since and Driven by (neither while the machine is away); Agent; Model; Machine; Repository; Branch and Folder (mono; the folder cut in the middle, whole in the tooltip); Started (a clock time, with the date on another day, the full timestamp in the tooltip); Updated ("2m ago"); Background; Turns ("12 turns"); Compactions ("3 compactions", not at none); Process ("pid 4312", mono); ID (mono, with a 32 px "Copy session ID" button after it, the only one in Details: it puts the id on the clipboard, reads "Copied" or "Copy failed" for a moment and raises a polite UI Automation notification, its name unchanged; `DetailCopy`, #1245); then End session with the host's two-press rule. A value wraps to as many lines as it needs, so Status, Message and Background are never cut off; only the Folder is shortened (the self-test checks none is trimmed). `DetailsTableTests` checks them against the table, as the PWA's `details-rows.test.mjs` does. **Tools** (the inspector and the Tools tab): the tool history, loaded as it comes on screen and kept current only while it is. **Delegates** (§6.3, §6.4, #229; the rules are `Attribution`, the PWA's `pwa/js/attribution.js`, case for case): from 1280 px a strip under the header, one item per delegate the main agent started (glyph, name, how long it has run and "N nested"), the selected one in Bridge, the finished folded into "N finished", and "N more delegates not listed" for what the host left out; below 1280 the Delegates tab, every delegate nested under its parent, the finished under "N finished". Every delegate name is its safe label (`DelegateLabel`, §6.3): invisible and bidi characters removed, cut to 60 characters, and "Delegate “…”" for one that reads as the main agent. A delegate opened (from the strip, the tab, a nested list or the conversation) shows in the inspector, or is pushed in the tab: its name under a fixed "Delegate" overline, and its glyph; Status, Model, Kind and ID (mono); its Task, Latest (its own response, fetched with `session.get { id, agent }` while on screen, again every 10 s while it runs) and Reasoning, collapsed; its Tools, mono, a glyph per call with how long each took; and the delegates it started. Its one action, "Ask main agent to stop it", fills the reply box with a message to the main agent naming it by its id alone ("Please stop your delegate *id*.") and sends nothing: replies only ever go to the main agent, and nothing types to a delegate ([subagents.md](design/subagents.md) §6). The conversation has the main agent's own words only, labelled "Main agent" where the host says whose they are, and one meta line for each of its delegates starting ("Started 2 delegates · 17m") and reporting back ("Delegate *name* reported back · 14m"), the name linking to it. Two or more of these lines fold behind one row, closed (#1063, the PWA's D3 fold, [ui.md](design/ui.md) §6.4): a delegate icon and a button that says how many delegates there were and how they ended ("8 delegates · 5 reported back, 1 failed"; failed and ended are counted apart, a count of none is left out), with a chevron inside the button, then "N still working" as a link of its own (a separate target; with more than one it opens the earliest started, and its name says so). The button has the name and the expanded or collapsed state (`DisclosureButton`), Enter and Space work it, and opening shows every line in place with no change to what they say or their order. It is open or closed for each session while the app runs, a session chosen again keeping it, and is never saved. A delegate's question stays in the stream as its own card, so the fold never hides it. A host that lists no delegates (Claude, Codex, an older host: status rule 8) has no strip or list, only the background agents and commands it counts, in the tab and in Details. While a machine's discovery is held, there is no banner (#1064): its Machines row says "Discovery held" once the hold has lasted two minutes, with the host's reason as the line's tooltip and accessible description ([v1-sessions.md](protocol/v1-sessions.md#discovery-held)), and a resume it holds back says "*machine* is still finding its sessions. Try Launch again in a moment." in the launch form, in secondary text. The banner that says what stops the app from its job (the host not running, refusing the app, connecting, or view only) has no close button, shows only after a 3 s grace and stays at least 10 s, and opens and closes by animating its height with the toast motion (instantly under reduced motion). Each other machine's updates (#51, [v1-update.md](protocol/v1-update.md)) are on the Machines page | PWA cards (`pwa/js/ui`), which mirror `agent-bridge-reply-card.js`; the dashboard's `install_update` and `check_updates` buttons |
 | Machines | One row per machine on the account (#180, #213): this one first, then the others connected, then those offline from the relay's roster. A row has the machine icon and the name on line 1 with its status trailing it (This machine, Online, Connecting or Offline), and at most two facts on line 2: the session count, and `View only` for a host that takes no answers, replies or End session from here, with the host's reason as the facts' tooltip rather than on the row. A machine offering updates (#51) has what its app is doing and how the last update ended inside its row, with Check and Install; an offline one has when it was last seen and the two-press Forget; one connected has Show sessions, which picks it in the Sessions page's machine tabs. Its buttons share one style, in one column under the text. Check all, beside the page's title, checks every machine listed and this one | PWA machines (pwa/js/ui/views.js) |
-| Launch | Start or resume a session on any machine on the account that offers it (`sessions.launch`): machine, resume, agent, workspace (a new worktree where the folder is isolated), profile, model, effort, context and permissions as that machine offers them, and a first prompt sent whole. Each press is one launch with its own request id, sent again with the same id after a lost connection, so it starts once; the outcome (started, busy with the reason, refused, failed, unconfirmed) is shown and announced to screen readers, and the new session's card opens when it arrives. Try again sends a launch that could not be sent with the same request, but only to the same host process, never to one that restarted since, and only while the host still remembers the request (9 minutes from the first send). An error from the host says the launch may still have started, and a failure says what Try again would send, since the form may have changed since. A launch the machine reports failed is sent again as a new request. A host that names no run in its hello counts each connection as a new run, so a lost launch to it is reported unconfirmed rather than sent again. What was picked on a machine is kept while it drops out and when another machine is picked. A machine's choices are fetched only while the page is open, since that is costly at the host. A machine waiting on a folder-trust question says it is busy when the page opens or its choices are reloaded. Codex is not launched without a first prompt (nor needs one for a session brought over). Where the machine takes sessions from the account's others (`sessions.transfer`), Resume also lists the ended sessions they hand on (`sessions.transfer.serve`), by machine: picking one copies it over and resumes it as a new session in the workspace picked, with a command the app signs with its own device key, as a person's device (kind `app`), for the machine the session is on ([v1-transfer.md](protocol/v1-transfer.md)); the original stays. A transfer to this machine goes to its host through the relay, as the protocol requires, not the pipe; a transfer waits up to 12 minutes for its outcome and is resent for up to 20; why the form cannot go is said beside the Launch button, apart from the last launch's outcome. A launched agent asking whether to trust its folder ([v1-launch.md](protocol/v1-launch.md#folder-trust)), listed by the machine or named in a launch's outcome (which counts only until the machine's next listing, asked for at once), is shown in full (agent, the whole folder path wrapped and selectable, the repository root it applies to, the agent's own words); where the machine allows it and has approved this app, Trust and Quit answer it with `launch.trust.answer` and a command the app signs as a person's device for that machine, question and choice, through the relay only (this machine's own host through its loopback, never the pipe). Otherwise it says to answer at the machine and why; for this machine, "Allow answering from this app" turns the setting on with this app approved. An answer that may have typed is never offered again; an error offers only that same request again. A machine that takes no launches now (agent-ha-bridge runs there) is still listed, to show such a question read-only | PWA launch view (`pwa/js/ui/launch-view.js`), agent-ha-bridge's launch card |
+| Launch | Start or resume a session on any machine on the account that offers it (`sessions.launch`): machine, resume, agent, workspace (a new worktree where the folder is isolated), profile, model, effort, context and permissions as that machine offers them, and a first prompt sent whole. Each press is one launch with its own request id, sent again with the same id after a lost connection, so it starts once; the outcome (started, busy with the reason, refused, failed, unconfirmed) is shown and announced to screen readers, and the new session's card opens when it arrives. Try again sends a launch that could not be sent with the same request, but only to the same host process, never to one that restarted since, and only while the host still remembers the request (9 minutes from the first send). An error from the host says the launch may still have started, and a failure says what Try again would send, since the form may have changed since. A launch the machine reports failed is sent again as a new request. A host that names no run in its hello counts each connection as a new run, so a lost launch to it is reported unconfirmed rather than sent again. What was picked on a machine is kept while it drops out and when another machine is picked. A machine's choices are fetched only while the page is open, since that is costly at the host. A machine waiting on a folder-trust question says it is busy when the page opens or its choices are reloaded. Codex is not launched without a first prompt (nor needs one for a session brought over). Where the machine takes sessions from the account's others (`sessions.transfer`), Resume also lists the ended sessions they hand on (`sessions.transfer.serve`), by machine: picking one copies it over and resumes it as a new session in the workspace picked, with a command the app signs with its own device key, as a person's device (kind `app`), for the machine the session is on ([v1-transfer.md](protocol/v1-transfer.md)); the original stays. A transfer to this machine goes to its host through the relay, as the protocol requires, not the pipe; a transfer waits up to 12 minutes for its outcome and is resent for up to 20; why the form cannot go is said beside the Launch button, apart from the last launch's outcome. A launched agent asking whether to trust its folder ([v1-launch.md](protocol/v1-launch.md#folder-trust)), listed by the machine or named in a launch's outcome (which counts only until the machine's next listing, asked for at once), is shown in full (agent, the whole folder path wrapped and selectable, the repository root it applies to, the agent's own words); where the machine allows it and has approved this app, Trust and Quit answer it with `launch.trust.answer` and a command the app signs as a person's device for that machine, question and choice, through the relay only (this machine's own host through its loopback, never the pipe). Otherwise it says to answer at the machine and why; for this machine, "Allow answering from this app" turns the setting on with this app approved. An answer that may have typed is never offered again; an error offers only that same request again. A machine that takes no launches now (agent-ha-bridge runs there) is still listed, to show such a question read-only. A launch [left waiting at a question](protocol/v1-launch.md#left-waiting-at-a-question) says so instead, names the machine and when it was asking, and cannot be answered | PWA launch view (`pwa/js/ui/launch-view.js`), agent-ha-bridge's launch card |
 | Usage | Each agent's windows: percent, amber at 75 %, red at 90 %, pace against the window, "resets in" | PWA usage panel |
 | Settings | Host: running, version, profile, pid, start/stop/restart, start at sign-in, log tail; relay: sign in with GitHub (device code shown in the app), machine name, connection state; this machine: approving Copilot permission prompts from other devices (`permissions.remoteApproval`), answering folder-trust questions from devices (`launch.remoteFolderTrust`, applied at once; turned on with this app approved) and which devices may (`launch.remoteFolderTrustDevices`: this app, the account's phones, browsers and apps the relay lists, and any approved that are not connected; changes from here and from the Launch page go one at a time, each made from the list the host has just then, since the host replaces the whole list; a list changed meanwhile by another app or at a terminal is refused by the host and the change made again from it, so a device revoked there stays revoked), signing Copilot in again from a device the account's device roster (#55) pins as a person's here ("Let my devices sign Copilot in on this machine", `permissions.phoneSignIn`, off by default, applied when the host restarts; it says that the machine opens a browser and copies the code while it runs; under it, only while it is on, the read-only list "Devices that can sign Copilot in" from the host's status, `signInDevices`, with no Add or Remove (ui.md §6.9, #972); [host-config.md](host-config.md#phone-sign-in)), agent-ha-bridge state; on a Microsoft Dev Box only, keeping it awake while the host runs (`devBox.keepAwake`, applied at once; [host-config.md](host-config.md#dev-box-keep-awake)), with the last pass and the next, and a failed or blocked pass (no `az login`, say), Dev Box agent settings the host cannot use, or a stand-back with Task Scheduler unreadable in red since the Dev Box may then hibernate; app: show reasoning and tools (the old Detail toggle, kept in the app since every client now gets the full activity), toasts, start the app at sign-in, version and updates | status card, `install.ps1`, `agent-ha-bridge configure` |
 
@@ -1719,6 +1745,14 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   the package (`build/publish-prerelease.ps1
   -DryRun`) and uploads `Setup.exe` and the packages as an artifact, which the `publish` job
   publishes for a push to main.
+  The installer's offline evidence gate is now native:
+  `dotnet tools\AgentBridge.Quality\bin\Release\net10.0\agent-bridge-quality.dll app-self-test-cause --evidence FILE`.
+  It accepts a pass, or a failed run with either stderr plus a matching app-process event and
+  exit code, or exit code 1 plus failed checks; any capture error leaves an evidence gap.
+  It never reruns the app, and a captured cause still requires review. The installer job
+  builds Quality with normal NuGet restore; shipping jobs still do not restore Actions caches.
+  Retiring the production `build/app-self-test.ps1` runner and its parser coverage is a
+  separate follow-up; this slice retires only `build/test-app-self-test-cause.ps1`.
 * Distribution notices (#744): `build/app-notices.ps1` copies the project's `LICENSE` verbatim
   to `LICENSE.txt`, creates `SOURCE.txt` with exact-commit source/archive/build/install links,
   and bundles restored, version-specific NuGet licence/copyright/notice files under
@@ -1746,7 +1780,9 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   CI checks the actual portable and full-package entries, and the silently installed copy,
   byte-for-byte against the notice inventory. `app-self-test-<runtime>` includes
   `installed/distribution-evidence.json`: the installer and archive SHA-256 values, exact archive
-  file lists, installed file hashes and source identity. The SBOM step adds package-declared
+  file lists, installed file hashes and source identity. The native Quality tool's `app-ci-sbom`
+  command scans the existing publish folder with Trivy (no PowerShell child), validates its
+  notice manifest, paths and SHA-256 inventory, then adds package-declared
   SPDX expressions or verbatim declared licence-file text where present, and the project's
   verbatim AGPL text for its published project entries; it retains existing fields and warns
   rather than inventing a licence for an unmatched component.

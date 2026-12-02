@@ -63,13 +63,14 @@ Request `data`: `{}`. Result, what `session.launch` can name on this machine now
 | `agents[].defaults` | What the machine starts it with when a launch does not say: `model`, `effort`, `context`, `profile`. Absent means the agent's own |
 | `agents[].attachments` | The opening prompt can carry attachments (Copilot and Agency, with `sessions.attach`) |
 | `agents[].needsPrompt` | It creates its session only on a first message (Codex), so a launch must carry a prompt |
+| `agents[].oneShot` | `true` only for direct Copilot on a host supporting the opt-in non-interactive mode below. Omitted from local-agent options while that route is held. Absent means unsupported; never infer support from `kind` |
 | `workspaces` | The folders approved at the machine that exist now, at most 64. `label` is what a launch names; `isolate` means each new session starts in a git worktree of its own |
 | `resumable` | Sessions that can be resumed, newest first, at most 50 (12 by default): ended (never live), and only those whose folder is in an approved workspace or a worktree the host made for one. None of an agent whose discovery is held ([below](#while-discovery-is-held)). `launcher` resumes it; `title` is at most 120 characters, unique in the list. Whether a folder is approved is checked one session at a time, newest first, and the whole `launch.options` call has a budget of 60 seconds from its start: a session whose folder was not checked by then is left out, never offered unchecked, so a slow folder check (a stuck `git`) shortens this list rather than holding the answer past a client's deadline. The host logs how many were left out, and says so in `resumableIncomplete` (below). `session.launch` and a restore have no such budget |
 | `resumableIncomplete` | Present only when sessions were left out of `resumable` because their folders were not checked within the budget, so a client can tell a partial list from a full one; absent when every candidate was checked, so existing clients are unaffected. `omitted` is how many (an integer, at least 1; a record with 0 or fewer is read as absent) and `reason` why: `deadline` is the only value v1 sends, and a client treats any value the same. It never carries a title, folder or path. A client shows one quiet line (for example "Some sessions are not shown yet") with a way to reload, never a count of titles |
 | `resumablePending` | `true` only while this host has not yet finished its first scan of Agency's sessions, so `resumable` may be missing Agency's sessions for now: the list a client shows is not the whole list. Absent otherwise. The host answers `launch.options` at once from its last scan and rescans in the background when it starts and when a session registers or ends (never on a timer); a client lists again later. `session.launch` and a restore still wait for a real scan |
 | `defaults` | `agent` and `workspace` a launch gets when it names none, and `permissions`, `ask` or `allowAll` |
 | `busy` | Present when a launch now would be `busy`, saying why, as what the machine is waiting on rather than as a launch turned away: the person reading it may be the one whose launch is waiting. A folder-trust or Bypass Permissions busy lasts at most two minutes from the newest such question (see `session.launch` below), and ends sooner once its agent starts (for Claude and Codex, when its session registers); a client lists again then |
-| `trust` | Present when launched agents are waiting on folder-trust questions: at most 4 [`TrustQuestion`s](#folder-trust), newest first |
+| `trust` | Present when launched agents are waiting on a question: at most 4 folder-trust [`TrustQuestion`s](#folder-trust), newest first, then up to 16 launches [left waiting](#left-waiting-at-a-question) |
 
 The result fits 40 KiB: a host drops the oldest resumable sessions, then the longest model
 lists, until it does.
@@ -98,13 +99,17 @@ Request `data`:
 | `agent` | A launcher `id` from `launch.options`. Absent: the machine's default; for a resume, the launcher the session lists |
 | `workspace` | A workspace `label`. Absent: the machine's default. Not with `resume` |
 | `resume` | A `resumable` session's `id`, to reopen it in its own folder, instead of starting a new one |
-| `fleetName` | Optional exact name from the fixed SG launch list ([Names](../design/fleet-session-registry.md#names)), only for a new host-created session, never `resume` or `transfer`. Outside-list names, live duplicates or a disabled/unreadable launch rule are refused before starting. Names grant no trust or routing authority |
+| `fleetName` | Optional generic display name: 1-64 ASCII letters, digits, space or `_.+()-`, without surrounding whitespace. Only for a new host-created session, never `resume` or `transfer`. Invalid names, live duplicates or a disabled/unreadable launch rule are refused before starting. Saved only after registration; capture failure returns unconfirmed, never silently overwrites a person rename. Names grant no trust or routing authority |
 | `transfer` | With `sessions.transfer`: `{ from, session, command }`, a session from another machine of the account, brought here and resumed under a new id in `workspace`, which it then requires ([v1-transfer.md](v1-transfer.md)). Not with `resume` |
 | `profile` | Agency only: one of its `profiles`. Absent: its default |
 | `model`, `effort`, `context` | One of the agent's values, or `""` for the agent's own default over the machine's. Absent: the machine's default (`agents[].defaults`) |
 | `permissions` | `ask` (permission prompts as usual) or `allowAll` (launched without them: Copilot `--allow-all`, Claude `--dangerously-skip-permissions`, Codex `--ask-for-approval never`). Absent: `defaults.permissions` |
 | `role` | Coordinators only: the job a worker is started for (letters, digits and hyphens, at most 64, matched exactly). With a role, a direct `copilot` launch has every MCP server of the machine owner's own list disabled except those `launch.workerMcp` lists for that role (a role not listed keeps none) and Copilot's built-in servers off unless listed; Agency is already narrowed by its profile and is unchanged. Absent: a person's launch, which keeps their own MCP servers. A role the machine cannot narrow for (its server list cannot be read) is `refused` |
+| `coordinatorRole` | A PERSON's launch only (the app's Role box): the role a coordinator session (a lead, Quality, SRE, the Chief) is recorded with, letters, digits and hyphens, at most 64, for a new session only. It narrows no MCP servers (unlike `role`) and is only recorded in the launch record, which `fleet.resume` reads (docs/design/agent-resume.md). A launch by an agent or a script that carries it is refused. When the machine lists roles in `agents.resume.roles`, a person's launch naming a role not in that list is refused as a typo, saying which roles are allowed; with no list the role is recorded and has no authority |
+| `sessionRole` | Optional, only for a new session (not with `resume` or `transfer`): the one value a launch may say is `one-shot` (a worker that is done after its task); anything else is refused. The fleet roster ([roster.md](roster.md)) publishes `one-shot`, or `lead` for a session whose launch record carries a coordinator role: that comes only from a person's `coordinatorRole` above, and it reads `lead` whatever else is recorded. Separate from `role`: it narrows no MCP server and no host path allows anything because of it. A session never sets or changes its own. Any launcher, an agent included, may record only `one-shot`, on its own new session. A resume, restore or transfer keeps only what this machine's own record already says for that session. **Absent means unknown, and a reader must refuse unknown**; sessions launched before this field stay unknown, unless a person gave one a coordinator role. A forgeable (same-user-writable) field can only BLOCK, never UNLOCK. See the [design](../design/session-role.md). An agent's `session.launch`, a fleet script's launch and a Home Assistant launch request may carry it; grant and remote fleet launches do not yet |
 | `prompt` | The opening prompt, at most **16 KiB** of UTF-8. Optional, except for an agent with `needsPrompt` |
+| `oneShot` | Optional boolean, default off. `true` requires explicit `agent: "copilot"`, a non-empty flattened prompt and a new session (no `resume` or `transfer`); `fleetName` and configured `extraArgs` are refused before starting a process. A completed turn may never be listed for naming. Runs `-p` with `--no-ask-user` instead of `-i`, so the CLI exits after its turn. Send only when that agent advertises `oneShot: true`. This launch mode is separate from the roster's `sessionRole` and grants no ending authority |
+| `displayRole` | Optional explicit launcher claim: `lead`, `builder`, `reviewer` or `helper`, only on a new session (not resume/transfer). Also accepted by native `fleet.launch` grant input. This opts into relay-visible display metadata when fleet sharing is on. Same-session resume/restore keeps agreeing host-recorded metadata; no successor inherits it. Unknown/legacy sessions stay unknown. Separate from `sessionRole`, `role` and `coordinatorRole`: never grants lifecycle, routing, holder or launch authority |
 | `attachments` | Optional, for an agent with `attachments`: files the same device sent with `attachment.start` and `attachment.chunk` first, at most 10, as for a reply ([Attachments](v1-sessions.md#attachments)) |
 
 **The prompt goes whole.** A launch takes the prompt on the agent's command line, in one
@@ -128,7 +133,7 @@ Result: `{ "outcome", "reason", "session", "launched" }`:
 | `outcome` | Meaning | Started? |
 |---|---|---|
 | `started` | The session registered: it is live on the host, and `session` is its `id`. It arrives through `sessions.subscribe` as any other, normally before this result | Yes |
-| `unconfirmed` | The agent's process was started, but the host cannot say its session runs: it had not registered within the host's wait (60 s; a first launch that has to sign in can take longer), or the agent is asking a question in its window that only a person at the machine answers (whether to trust the folder; Codex's hook review). `reason` says which; `session` is set when the id is known in advance (Copilot, Agency, Claude, a resume). Never retried | Yes |
+| `unconfirmed` | The agent's process was started, but the host cannot say its session runs: it had not registered within the host's wait (60 s; a first launch that has to sign in can take longer), or the agent is asking a question in its window that only a person at the machine answers (whether to trust the folder; Codex's hook review). `reason` says which; `session` is set when the id is known in advance (Copilot, Agency, Claude, a resume). Never retried | Only the process: it may be [waiting at a question](#left-waiting-at-a-question) with no session |
 | `failed` | The host tried, and the agent did not run: it could not be started, or its process exited before its session registered | No session |
 | `busy` | A session launched earlier on this machine is waiting for a person to answer whether to trust its folder, or the host's discovery is held ([below](#while-discovery-is-held)). `reason` says which. Nothing was started | No |
 | `refused` | Nothing was started: an invalid request, a value the machine does not offer (`reason` lists what it does), no approved workspace, a session to resume that is not on the list or is running, its folder no longer approved, worktree isolation that failed or is at its cap, a session from another machine that could not be brought (the reason says only that, "the session couldn't be brought from the other machine"; the other machine's own words go to this host's log, #1021), a prompt too long for the command line, attachments the agent cannot take, launching off, agent-ha-bridge active for the user, an elevated host or one not on the desktop, or a platform without launching | No |
@@ -141,6 +146,18 @@ isolated workspace, with `worktree: true`), and `transfer`, for a session brough
 machine, is `{ from, session, bytes }` with `resume` its new id here. A client treats an outcome it does not know as
 `unconfirmed`: something may have started.
 
+For `oneShot: true`, `launched.oneShot` is `true`. A fresh, readable transcript
+showing this session's own activity since process start, with no open question or
+permission request, proves `started` without an interactive composer. This also
+covers a session that completed and exited between discovery passes. `started`
+proves launch, not successful review, exit code or verdict delivery. No activity,
+old activity or an open question is not proof; existing failure/unconfirmed
+handling applies. The live registry is not populated with a synthetic session:
+after exit it can be empty while the retained launch outcome remains `started`.
+Once launch is proved, later missing or blocked transcript evidence does not
+downgrade it. Transcript confirmation does not register a session; a running
+undiscovered launch remains pending for discovery while it is followed.
+
 **Trust is a person's to answer.** An agent may ask, before its session registers, whether to
 trust the folder (Copilot's "Confirm folder trust", Claude's "Do you trust this folder?",
 Codex's "Trust this folder?"). A host reads the agent's window to see it, says so in
@@ -149,7 +166,7 @@ two minutes, while the question shows, other launches on that machine are `busy`
 press is ever taken as its answer and nothing new starts over it, as agent-ha-bridge does.
 Claude's Bypass Permissions warning (Allow all, "No, exit / Yes, I accept") makes launches
 `busy` in the same way, but is not a folder-trust question: the outcome and the busy reason name
-it, it carries no `trust` question, and only a person at the machine answers it. A person answers it at the machine or, where the machine allows it, from
+it, its result carries no `trust` question, and only a person at the machine answers it. A person answers it at the machine or, where the machine allows it, from
 their phone, browser or Windows app ([Folder trust](#folder-trust)); the session then registers
 and appears like any other.
 
@@ -189,9 +206,30 @@ A pending folder-trust question, in `launch.options`' `trust` and a launch resul
 | `root`, `rootNote` | When trusting applies to an enclosing repository instead (Codex): that folder, and the agent's note saying so |
 | `warning` | The agent's own words, from its window (paragraphs separated by `\n`), at most 2 KiB. Absent when its window could not be read in full |
 | `askedAt` | When it was first seen |
+| `wasAskingAt` | Only on a launch [left waiting](#left-waiting-at-a-question): when the host last read the question in its window |
 | `answerable` | Whether `launch.trust.answer` from **this** device can answer it now. When not, `atMachine` says why, and how to change that where a person can: the machine's setting is off (the default), no device or not this one is approved there, this device is not a person's (`host`), the machine is read-only or agent-ha-bridge runs there, an answer was already typed or one is being typed, or its window could not be read in full. Always false on a host's own pipe |
 
 A client that does not know these fields ignores them, as it ignores any; old hosts send none.
+
+### Left waiting at a question
+
+When the host stops following a launch (10 minutes; 30 for a folder-trust question devices may answer)
+whose last readable window showed a folder-trust, Bypass Permissions or Codex hook-review question,
+its process still runs and no session has registered, it stays in `launch.options`' `trust`:
+
+- `wasAskingAt` is set, `answerable` is false and `root`, `rootNote` and `warning` are absent, as the
+  window is no longer read. `atMachine` says "Waiting at a question: answer at the machine <name>",
+  when and what it was asking. A client names the machine, says it "was asking at" that time in the
+  viewer's local time, and offers no answer (an app where an earlier answer failed may still say try again). `launch.trust.answer` for its `id` is `refused`.
+- It goes only when the process exits or the session appears (for Codex, one running in that process
+  or under it), never by age. It is held in memory, so a host restart forgets it.
+- At most 16 are listed, those the host stopped following first, so the list stays inside the 40 KiB.
+  A further one is not dropped: the host's log says it is not listed, naming its process, the last
+  entry's `label` ends "(N more waiting, not listed)", a count with no names, and it is listed once
+  one of the 16 goes. A newer launch never pushes an older one off.
+- It sends no notice. A launch gets at most one notice for a folder-trust question, only while followed (none if it first asks in the last two minutes of that, or passes the cap before its notice went),
+  however often the question's `id` changes; a Bypass Permissions or hooks-review question gets none.
+- It makes no launch `busy`, and is not a session: there is no roster row.
 
 ### `launch.trust.answer`
 

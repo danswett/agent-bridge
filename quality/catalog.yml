@@ -74,6 +74,7 @@ global_triggers:
   # The selector and its tests: a change to them could change its own selection (#487). CI's plan
   # job also runs the whole ring for these, and the paths above, without asking the selector.
   - tools/AgentBridge.Quality/**
+  - src/AgentBridge.Transport/ProfileFolders.cs # linked selector source; cannot select its own tests
   - tests/AgentBridge.Quality.Tests/**
 
 no_test_paths:
@@ -338,7 +339,7 @@ suites:
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests
-    triggers: [tools/measure-ci-waste.ps1, tests/fixtures/ci-waste/runs.json]
+    triggers: [tools/measure-ci-waste.ps1, tests/fixtures/ci-waste/runs.json, ops/queries/relay.kql, infra/modules/monitoring.bicep, infra/main.bicep, ops/alerts.md]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release
     where: ci.yml product
     status: exists
@@ -380,7 +381,7 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [.github/workflows/ci.yml, quality/product-test-retry.ps1, quality/test-product-retry.ps1]
+    triggers: [.github/workflows/ci.yml, quality/product-test-retry.ps1, quality/test-product-retry.ps1, quality/product-test-shards.ps1, quality/test-product-shards.ps1, quality/watchdog.ps1, quality/fixtures/watchdog-logs.ps1]
     command: pwsh -NoProfile -File quality/test-product-retry.ps1
     where: ci.yml light
     status: exists
@@ -399,7 +400,36 @@ suites:
     platforms: [linux-x64]
     runner: hosted
     command: dotnet run --project tools/AgentBridge.Quality -c Release -- check
-    where: ci.yml plan, quality-gate
+    where: ci.yml plan, quality-gate, product-complete
+    status: exists
+
+  - id: silent-revert-guard
+    validation_plan: native
+    kind: static
+    ring: 1
+    select: always
+    # #4465: PR #3968's merge of main silently reverted #4126 (code and tests together) and CI stayed green. On a pull request, for every line the change deletes against its base, this names the
+    # merged pull request that last changed it (git blame at the base, the "(#N)" of the squash subject) and the deleted test methods it can name (a public or internal one, static or not, right after a deleted [Fact] or [Theory] line; a [Theory] with [InlineData] between is not named), in the job summary and as a warning annotation. A warning
+    # only: it never fails the run, and the pull request's own number is left out. Through this command (run.ps1) it compares only HEAD^1 to HEAD and has no --pr. A step of ci.yml's plan job; the step itself has no secrets; Quality applied it, with the bounded fetch of #4490.
+    platforms: [linux-x64]
+    runner: hosted
+    command: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll silent-revert --base HEAD^1 --head HEAD
+    where: ci.yml plan
+    status: exists
+
+  - id: shard-verify
+    validation_plan: native
+    kind: static
+    ring: 1
+    select: affected
+    # A changed plan, test source or test project selects product (quality/** and the tool already select the whole ring). Not "always": docs-only pull requests would build it all.
+    triggers: [quality/test-shards.json, tests/**/*.cs, tests/**/*.csproj]
+    security_sensitive: true  # a CI gate (AGENTS.md rule 5): it decides whether a test can be silently dropped from the shards
+    # S4 (#4104): a metadata-only, fail-closed check in product's unprivileged Linux leg that each test method runs in exactly one shard (quality/README.md, CI speed).
+    platforms: [linux-x64]
+    runner: hosted
+    command: see ci.yml "Verify the test shard plan" (shard-verify over every built tests/*/bin/Release/net10.0/*.Tests.dll)
+    where: ci.yml product
     status: exists
 
   - id: flake-hunt
@@ -672,7 +702,7 @@ suites:
     where: ci.yml light
     status: exists
 
-  - id: host-shards-script
+  - id: host-shards
     validation_plan: native
     kind: unit
     ring: 0
@@ -681,9 +711,10 @@ suites:
     # lost or run twice, the same split every time, balanced by the committed per-class seconds. Offline.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/host-shards.ps1, quality/test-host-shards.ps1, quality/baselines/host-test-class-seconds.json]
-    command: pwsh -NoProfile -File quality/test-host-shards.ps1
-    where: ci.yml light
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/HostShards.cs, tests/AgentBridge.Quality.Tests/HostShardsTests.cs, quality/baselines/host-test-class-seconds.json]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~HostShardsTests"
+    where: ci.yml product
     status: exists
 
   - id: rerun-known-flakes
@@ -794,8 +825,8 @@ suites:
     # projects pack-app.ps1 publishes, and the packaging inputs are. app-package-host adds the
     # host's own closure.
     triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/release-notes.ps1, build/notices/**, LICENSE, design/**]
-    command: see ci.yml app and app-installer jobs
-    where: ci.yml app, app-installer
+    command: see ci.yml app and app-installer jobs; app-full.yml is an uncalled additive definition
+    where: ci.yml app, app-installer; app-full.yml verify, app
     # Arm64 packaging and both installers run after merge (#3208); app (win-x64) blocks.
     tier: post-merge
     tier_jobs: [app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
@@ -1114,8 +1145,8 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
-    triggers: [infra/**, ops/alerts.md, ops/queries/**, ops/tools/test-logcap-alerts.ps1]
-    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-appinsights-wiring.sh; pwsh ops/tools/test-logcap-alerts.ps1
+    triggers: [infra/**, ops/alerts.md, ops/queries/**, tools/AgentBridge.Quality/LogcapAlerts.cs]
+    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-appinsights-wiring.sh; dotnet run --project tools/AgentBridge.Quality -c Release -- logcap-alerts
     where: relay.yml infra
     status: exists
 
@@ -1592,11 +1623,11 @@ suites:
     # version's process start and window, through Velopack's silent apply on a throwaway portable
     # install, five runs, medians in the run's summary. Arm64 only here (Daily has no Arm64
     # machine), by hand (workflow_dispatch), never on a pull request; x64 is measured locally with
-    # the same script. Records, does not gate, as perf.yml: the owner's budget is 8 s.
+    # the same command. Records, does not gate, as perf.yml: the owner's budget is 8 s.
     platforms: [win-arm64]
     runner: hosted
-    triggers: [build/measure-update-gap.ps1, .github/workflows/update-gap.yml]
-    command: see update-gap.yml arm64 (pwsh build/pack-app.ps1 -Runtime win-arm64 -NoPack; pwsh build/measure-update-gap.ps1 -Runtime win-arm64 -RealHooks)
+    triggers: [tools/AgentBridge.Quality/UpdateGap.cs, .github/workflows/update-gap.yml]
+    command: see update-gap.yml arm64 (pwsh build/pack-app.ps1 -Runtime win-arm64 -NoPack; dotnet run --project tools/AgentBridge.Quality -c Release -- measure-update-gap --publish out/app-arm64/publish --work <scratch directory> --runtime win-arm64 --real-hooks)
     where: update-gap.yml arm64
     status: exists
 

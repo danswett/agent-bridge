@@ -50,7 +50,7 @@ public static class LocalApi
             if (data.ValueKind != JsonValueKind.Object || System.Text.Encoding.UTF8.GetByteCount(data.GetRawText()) > LaunchProtocol.MaxRequest
                 || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)
                 || data.EnumerateObject().Any(p => p.Name is not ("request" or "agent" or "workspace" or "permissions"
-                    or "model" or "effort" or "context" or "prompt" or "role" or "fleetName")))
+                    or "model" or "effort" or "context" or "prompt" or "role" or "sessionRole" or "displayRole" or "fleetName")))
             { throw FleetRefusal("fleet launch contains unsupported fields or exceeds its size limit"); }
             LaunchRequest request;
             try { request = data.Deserialize<LaunchRequest>(ProtocolJson.Options) ?? throw new ArgumentException("fleet launch needs a request"); }
@@ -186,6 +186,16 @@ public static class LocalApi
                 AuditScriptAction(scriptPrincipal, op, "accepted", audit);
                 return credentials.Accept(channel, credential);
             }
+            // The credential this connection said hello with, judged again; no data is read and no token is answered.
+            if (op == AgentProtocol.Renew)
+            {
+                if (credentials is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: agent.renew isn't available on this host"); }
+                var caller = (channel as LocalChannel)?.Peer?.Ancestry ?? ProcessAncestry.Unknown;
+                var renewal = credentials.Renew(channel, caller, held => AuditAgentAction(credentials, held, op, credentials.PrincipalOf(held), "attempted", audit));
+                if ((renewal.Renewed || renewal.Refusal is not null) && credentials.PrincipalOn(channel) is { } on) { AuditRenewal(on, renewal.Renewed ? "accepted" : "refused", audit, log); }
+                if (renewal.Credential is not { } extended) { throw new InvalidOperationException($"refused: {renewal.Refusal}"); }
+                return new AgentRenewResult(credentials.PrincipalOf(extended), extended.Scope, extended.ExpiresAt, renewal.Renewed);
+            }
         // Managing a machine from another device (#801) is for the relay alone. Refused here for
         // every caller, the app included, so nothing on this machine, an agent least of all, can
         // reach it, and the #67 guard below stays exactly as it was.
@@ -308,6 +318,12 @@ public static class LocalApi
         {
             throw Refuse(op, reader, "reading a session's history is for the person, from the app or a phone", log);
         }
+        if (op == Ops.SessionGet && data.ValueKind == JsonValueKind.Object
+            && data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "queue"
+            && callers.Classify(channel) is { Kind: CallerKind.Agent } queueReader)
+        {
+            throw Refuse(op, queueReader, "reading pending messages is for the person, from the app or a phone", log);
+        }
         var replyCaller = op == Ops.SessionReply && channel is LocalChannel && credentials?.Of(channel) is null
             ? callers.Classify(channel, fresh: true).Kind : CallerKind.Other;
         ReplyIntent ReplyIntentNow() => replyCaller is (CallerKind.App or CallerKind.HostCli)
@@ -394,6 +410,13 @@ public static class LocalApi
         try { written = audit?.Append(entry) == true; }
         catch (Exception) { throw AgentActionAuditUnavailable(); }
         if (!written) { throw AgentActionAuditUnavailable(); }
+    }
+
+    static void AuditRenewal(string principal, string outcome, AgentAuditLog? audit, Action<string>? log)
+    {
+        try { if (audit?.Append(new("local", Guid.NewGuid().ToString("D"), principal, [], AgentProtocol.Renew, principal, outcome)) == true) { return; } }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+        log?.Invoke($"local pipe: the audit row for agent.renew ({outcome}) for {principal} could not be written");
     }
 
     static void AuditScriptAction(string? principal, string op, string outcome, AgentAuditLog? audit, string? refusal = null)
