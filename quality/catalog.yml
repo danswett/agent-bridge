@@ -1464,10 +1464,10 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
-    triggers: [.github/workflows/**, .github/actions/**, .zizmor.yml, build/actionlint-findings.ps1, build/test-actionlint-findings.ps1]
+    triggers: [.github/workflows/**, .github/actions/**, .zizmor.yml, tools/AgentBridge.Quality/ActionlintFindings.cs, tests/AgentBridge.Quality.Tests/ActionlintFindingsTests.cs, tests/AgentBridge.Quality.Tests/CommandPins/actionlint-findings.json]
     # actionlint, shellcheck (through actionlint) and zizmor all block; zizmor's exceptions are in .zizmor.yml, each with its reason (#1306).
     # Drafts run it too: it's part of the fast ring (quality/README.md §2).
-    command: see workflow-lint.yml (actionlint, its exact queue-key exceptions and pwsh build/test-actionlint-findings.ps1, shellcheck, zizmor)
+    command: see workflow-lint.yml (actionlint, native actionlint-findings exact queue-key exceptions, shellcheck, zizmor); native exception tests run in ci.yml quality-tool
     where: workflow-lint.yml lint
     status: exists
 
