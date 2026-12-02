@@ -848,7 +848,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      read finish, ready groups pass to one serial posting loop without an all-head barrier. Its
      immediate reread uses the finished assessment's slot; replacement assessments start only after
      that post, keeping assessment plus revalidation reads bounded at four. Shared-head combining,
-     incomplete-list failure and main-red widening are unchanged. Main's run answers still stay in
+     incomplete-list failure and serial posting are unchanged. Main's run answers still stay in
      order. The earlier parallel-read change took a roughly 110-PR sweep from 205 s to 70 s for the
      same points and calls (2026-11-23); that is not a measurement of incremental posting.
      `Timing` lines report monotonic milliseconds from command entry: main/list readiness, each head's
@@ -860,10 +860,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
      its source, and built (then saved) only when main changed it. With `FLEET_MERGERULE`
      not `off`, `pull_request_target` admission in `.github/workflows/merge-rule.yml`
-     is per pull request and other scoped events' per head, and any newer run of the same key cancels
-     the one in progress (#2577 for a new head; #4104 for every event since). Main sweeps, cron and
-     dispatch have slots of their own and never cancel (#1922, #2130); skipped events have unique
-     admission keys, so they cancel nothing.
+     is per pull request and other scoped events' per head. Admission never cancels a running
+     evaluation: one runs and the newest pending event retains the dirty wakeup for that key.
+     Main sweeps, cron and dispatch have separate slots; skipped events have unique keys.
      Before joining the writer queue, cron checks for other queued, pending or waiting scoped
      evaluations. It yields only to a positively identified fresh scoped job; a queue at least
      30 minutes old, unreadable/incomplete API data, or an unknown queued job name lets it run
@@ -882,21 +881,21 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      `.github/workflows/weekly-report.yml` and the review relay in
      `.github/workflows/merge-rule-review.yml` also cancel in-progress runs per pull request
      (#2577). The run backlog (#4104: up to 30 runs queued on one head, 23 on main's tip) is cut
-     three ways. Admission cancels in progress for every run about one pull request or head (never a
-     sweep), so only the newest such run survives; the evaluator posts only
-     verdicts, so a cancelled run leaves the last verdict until the newer run of that key posts. CI
+     three ways. Admission replaces pending duplicates, not an active writer that may have promoted
+     itself to recovery; scoped heads are still revalidated after a generation has drained. CI
      starting on main no longer sweeps (main's verdict is its newest completed evidence); finishing
-     still does. A status judges again on any failure, error or pending, but on a success only for
+     still wakes the writer. A status judges again on any failure, error or pending, but on a success only for
      independent-review, independent-review-2, Copilot's and CodeQL's contexts; the accepted
      residual is an unlisted status going pending to success, which waits for the next event or sweep:
      a slower merge, never a wrong verdict.
      Every admitted writer still waits in the shared `merge-rule` job group with
      `cancel-in-progress: false` and `queue: max`, reading main only after taking that lock.
      A scoped event cannot displace a sweep or another
-     head; a newer sweep replaces only a pending sweep, and still judges every open PR. A scoped run that finds main not
-     green judges every open pull request, as `--all` does, so a sweep displaced while main turns
-     red can't leave another pull request's success standing (about 15 points, only while main is
-     red; unchanged verdicts aren't posted again). A scoped run costs about 3 points
+     head. With `--coalesce`, changed main evidence (red or recovered) promotes the next writer
+     to one full sweep; a matching App-authenticated successful generation suppresses duplicate
+     sweeps, never the requested head. Pending generations drain again. Sweeps probe fresh evidence
+     between heads every 20 seconds and at completion; changes drain before releasing the lock.
+     Timer/manual backstops force sweeps. Unchanged verdicts aren't posted again. A scoped run costs about 3 points
      plus one per hundred open pull requests (the light open list, which finds the pull requests
      on the head; those pull requests, each read in full; a re-read before a post); at 15 merges an hour,
      about 3 pushes each, 45 bursts of at most 6 runs is 810 points at the very worst and about
@@ -905,7 +904,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      not a quota guarantee: the Nov 10 repair sweep cost 58 points and 17 REST calls. Retaining
      formerly displaced sweeps adds their existing evaluation cost, with no new job, timer,
      token permission or idle runner minutes. A burst admits at most one writer per active head
-     plus one sweep (and one pending sweep), with no pending duplicate per head.
+     plus the newest pending wakeup per key; the shared writer remains serial.
      GitHub's queue cap is 100 pending jobs: additional jobs are cancelled at that cap, not
      promised recovery. The observed 22 open PRs fit, but bursts spanning many obsolete heads
      can exceed that bound. The cron backstop remains best effort; a reliable fleet tick is a

@@ -1501,6 +1501,76 @@ public class MergeRuleTests
         finally { File.Delete(config); }
     }
 
+    [Fact]
+    public void A_fork_main_workflow_event_stays_scoped_after_the_main_generation_is_drained()
+    {
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "merge-rule.yml"))));
+        var job = (YamlMappingNode)((YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"])["evaluate"];
+        var step = ((YamlSequenceNode)job["steps"]).Cast<YamlMappingNode>().Single(s => s.Children.TryGetValue("name", out var n) && n.ToString() == "Judge and post merge-rule");
+        Assert.Equal("${{ github.event.workflow_run.head_repository.full_name }}", ((YamlMappingNode)step["env"])["RUN_REPOSITORY"].ToString());
+        var script = step["run"].ToString();
+        var start = new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true };
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add(script[..script.IndexOf("echo \"Judging:", StringComparison.Ordinal)] + "printf '%s\\n' \"${scope[@]}\"");
+        foreach (var (key, value) in new Dictionary<string, string> { ["FAST"] = "true", ["EVENT"] = "workflow_run",
+            ["RUN_BRANCH"] = "main", ["RUN_REPOSITORY"] = "someone/fork", ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["RUN_SHA"] = Head })
+            start.Environment[key] = value;
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var scope = process.StandardOutput.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        process.WaitForExit();
+        Assert.Equal(0, process.ExitCode);
+        Assert.Equal(["--sha", Head], scope);
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: MainRuns((5, "completed", "cancelled", 1)));
+        var config = WriteConfig();
+        try
+        {
+            string[] common = ["--config", config, "--post", "--coalesce"];
+            Assert.Equal(0, MergeRuleCommand.Run(["--all", .. common], new StringWriter(), github, OnMain));
+            github.Posted.Clear();
+            Assert.Equal(0, MergeRuleCommand.Run([.. scope, .. common], new StringWriter(), github, OnMain));
+            Assert.StartsWith($"{Head} failure merge-rule Main is red", Assert.Single(github.Posted), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void Non_gating_progress_neither_restarts_a_sweep_nor_invalidates_its_completed_generation()
+    {
+        var folder = Fixture.ScratchFolder();
+        var config = Path.Combine(folder, "merge-rule.yml");
+        File.Move(WriteConfig(), config);
+        File.WriteAllText(Path.Combine(folder, "catalog.yml"), TierCatalog);
+        string Jobs(bool done, string light = "success") => JsonSerializer.Serialize(new { total_count = 6, jobs =
+            new[] { "plan", "light", "app (win-x64)", "app (win-arm64)", "product (ubuntu-latest)", "publish" }.Select((name, id) => new
+            {
+                id, name, status = !done && (name == "app (win-arm64)" || name == "publish") ? "in_progress" : "completed",
+                conclusion = name == "light" ? light : !done && (name == "app (win-arm64)" || name == "publish") ? null : "success", run_attempt = done ? 2 : 1,
+            }) });
+        var jobs = new Dictionary<long, string> { [1] = Jobs(false) };
+        var github = new FakeGitHub(GraphQLPullRequest(Head), jobsByRun: jobs, onPost: sha =>
+        {
+            if (sha == Head) jobs[1] = Jobs(true);
+        });
+        try
+        {
+            string[] args = ["--all", "--config", config, "--post", "--coalesce"];
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            Assert.Equal(3, github.Posted.Count);
+            Assert.Equal("success", github.SweepState!.Value.State);
+            github.Posted.Clear();
+            jobs[1] = Jobs(false);
+            github.CurrentRuns = MainRuns((1, "completed", "success", 2));
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            Assert.Empty(github.Posted);
+            jobs[1] = Jobs(true, "failure");
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            Assert.Contains(github.Posted, p => p.StartsWith($"{Head} failure merge-rule Main is red", StringComparison.Ordinal));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     [Theory]
     [InlineData("pending", "github-actions")]
     [InlineData("success", "impostor")]
@@ -2556,6 +2626,8 @@ public class MergeRuleTests
     [InlineData("workflow_run", "completed", "CI", "main", "workflow_dispatch", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "requested", "CI", "quality/x", "pull_request", "danswett/agent-bridge", null, true)]
     [InlineData("workflow_run", "requested", "CI", "main", "pull_request", "someone/fork", null, true)]
+    [InlineData("workflow_run", "in_progress", "CI", "main", "pull_request", "someone/fork", null, true)]
+    [InlineData("workflow_run", "completed", "CI", "main", "pull_request", "someone/fork", null, true)]
     [InlineData("status", null, null, null, null, null, "merge-rule", false)]
     [InlineData("status", null, null, null, null, null, "merge-rule-generation", false)]
     [InlineData("status", null, null, null, null, null, "independent-review", true)]
@@ -2609,7 +2681,7 @@ public class MergeRuleTests
             github["github.event.check_suite.head_branch"] = branch;
             github["github.event.workflow_run.head_sha"] = eventName == "workflow_run" ? head : null;
             var sweep = eventName == "schedule" ? "backstop" : eventName == "workflow_dispatch" ? "dispatch"
-                : eventName == "workflow_run" && branch == "main" ? "sweep" : null;
+                : eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
             Assert.Equal(!runs ? "run-" + head : sweep ?? head,
                 IfExpression.Value(group[(group.IndexOf("${{", StringComparison.Ordinal) + 3)..^2], github));
             // Admission coalesces only waiting duplicates, never a writer promoted to recovery.
@@ -2676,7 +2748,7 @@ public class MergeRuleTests
             .Where(s => s.Children.ContainsKey("run")).Select(s => s["run"].ToString()));
         Assert.Contains("pull_request_target) [ -n \"$PR_NUMBER\" ] && scope=(--pr \"$PR_NUMBER\")", script, StringComparison.Ordinal);
         Assert.Contains("status) [ -n \"$STATUS_SHA\" ] && scope=(--sha \"$STATUS_SHA\")", script, StringComparison.Ordinal);
-        Assert.Contains("workflow_run) [ -n \"$RUN_SHA\" ] && [ \"$RUN_BRANCH\" != main ] && scope=(--sha \"$RUN_SHA\")", script, StringComparison.Ordinal);
+        Assert.Contains("workflow_run) [ -n \"$RUN_SHA\" ] && { [ \"$RUN_BRANCH\" != main ] || [ \"$RUN_REPOSITORY\" != \"$GITHUB_REPOSITORY\" ]; } && scope=(--sha \"$RUN_SHA\")", script, StringComparison.Ordinal);
         Assert.Contains("check_suite) [ -n \"$SUITE_SHA\" ] && [ \"$SUITE_BRANCH\" != main ] && scope=(--sha \"$SUITE_SHA\")", script, StringComparison.Ordinal);
         Assert.Equal("false", ((YamlMappingNode)document["concurrency"])["cancel-in-progress"].ToString());
         var writer = (YamlMappingNode)evaluate["concurrency"];

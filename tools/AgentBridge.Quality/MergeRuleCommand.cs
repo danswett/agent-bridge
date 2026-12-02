@@ -214,6 +214,7 @@ static class MergeRuleCommand
         public bool Arm64Waiver { get; } = arm64Waiver;
         /// <summary>The catalog's post-merge job names (quality/README.md §4.9): shown, never counted.</summary>
         public IReadOnlySet<string> PostMerge { get; init; } = new HashSet<string>();
+        public HashSet<string> MainEvidence { get; } = [];
         readonly object gate = new();
         public int GraphQLPoints { get; private set; }
         public int? GraphQLRemaining { get; private set; }
@@ -362,8 +363,9 @@ static class MergeRuleCommand
         if (session.Main.State == "error")
             problems++;
 
-        string Generation(string log) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(log)));
-        var generation = Generation(mainLog);
+        string Generation(Session source) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+            JsonSerializer.Serialize(new { source.Main, Evidence = source.MainEvidence.Order(StringComparer.Ordinal) }))));
+        var generation = Generation(session);
         var sweep = coalesce && (options.ContainsKey("force-sweep") || !GenerationCompleted(session, origin.Head, generation, output));
         if (coalesce && options.ContainsKey("all") && !sweep)
         {
@@ -386,9 +388,9 @@ static class MergeRuleCommand
             // A fresh session must not reuse settled REST answers from the generation being drained.
             var fresh = new Session(github, config, slug, session.Arm64Waiver)
                 { Now = session.Now, StartRead = session.StartRead, PostMerge = session.PostMerge };
-            ReadMain(fresh, out var latest);
+            fresh.Main = ReadMain(fresh, out _);
             probedAt = session.Now();
-            return Generation(latest) != generation;
+            return Generation(fresh) != generation;
         }
 
         // The status belongs to a commit, not a pull request, and two open pull requests can share
@@ -929,6 +931,9 @@ static class MergeRuleCommand
                     if (Holds(name, real))
                         held.Add($"{name} (run {evidence.Current.Run.GetProperty("id").GetInt64()})");
                 }
+            session.MainEvidence.Add(JsonSerializer.Serialize(new { Run = id, Sha = sha, Held = held.Order(StringComparer.Ordinal),
+                Jobs = latest.Where(j => j.Key == "plan" || Required(j.Key)).OrderBy(j => j.Key, StringComparer.Ordinal)
+                    .Select(j => new { j.Key, Status = j.Value.GetProperty("status").GetString(), Conclusion = j.Value.GetProperty("conclusion").GetString() }) }));
             log = $"Main: {config.MainGreen.Workflow} run {id} (attempt {attempt}) on {MergeRule.Short(sha!)}; "
                 + (held.Count == 0 ? "named jobs passed." : $"named jobs not green: {string.Join(", ", held)}.")
                 + "\n" + string.Join("\n", latest.OrderBy(j => j.Key, StringComparer.Ordinal).Select(j =>
@@ -975,6 +980,11 @@ static class MergeRuleCommand
     // in the shape, or a second one, is an error.
     static (string? Parent, string? Hold) ReliedParent(Session session, JsonElement run, Dictionary<string, JsonElement> jobs, List<JsonElement> all)
     {
+        (string? Parent, string? Hold) Record(string? parent, string? hold)
+        {
+            session.MainEvidence.Add(JsonSerializer.Serialize(new { Run = run.GetProperty("id").GetInt64(), Parent = parent, Hold = hold }));
+            return (parent, hold);
+        }
         // CompletedMain refuses a job list with no plan job; should one ever reach here, the lookup throws rather than read "relied on nothing".
         var plan = PlanThatRan(jobs["plan"], all);
         // A plan job that has finished has written its annotations for good.
@@ -987,13 +997,13 @@ static class MergeRuleCommand
             var older = from is not null && run.TryGetProperty("created_at", out var created) && created.ValueKind == JsonValueKind.String
                 && DateTimeOffset.TryParse(created.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at)
                 && at < DateTimeOffset.Parse(from, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
-            return (null, from is null || older ? null : $"HOLD, no plan-base record on run {run.GetProperty("id").GetInt64()}; rerun its plan job");
+            return Record(null, from is null || older ? null : $"HOLD, no plan-base record on run {run.GetProperty("id").GetInt64()}; rerun its plan job");
         }
         var text = records[0].TryGetProperty("message", out var message) ? message.GetString() ?? "" : "";
         var match = PlanBase.Match(text);
         // The raw text reaches the log: control characters escaped and the length capped, so it can't add a workflow command or fill a line.
         if (!match.Success) { throw new InvalidOperationException($"unreadable plan-base record '{MergeRule.Printable(text.Length > 80 ? text[..80] + "…" : text)}'"); }
-        return (match.Groups["parent"].Value == "none" ? null : match.Groups["parent"].Value, null);
+        return Record(match.Groups["parent"].Value == "none" ? null : match.Groups["parent"].Value, null);
     }
 
     /// <summary>

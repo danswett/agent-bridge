@@ -32,7 +32,8 @@ Fast event evaluations use `--coalesce` inside the existing, non-cancelling sing
 The next writer promotes changed main evidence into a sweep, ahead of queued duplicate
 scoped work; its own shared head gets one turn first. Main's CI-completion trigger is unchanged.
 An App-authenticated `merge-rule-generation` status on the evaluator's main commit stores
-the evidence-log fingerprint: pending is the durable dirty bit, success means the sweep
+the gate-evidence fingerprint (named gating jobs, plan/reliance, selected runs and alerts,
+not post-merge or publishing progress): pending is the durable dirty bit, success means the sweep
 finished without read/post errors. A cancelled writer leaves pending for its successor.
 Only a matching success from the configured status App suppresses a duplicate sweep;
 scoped heads are always revalidated, including while main remains red.
