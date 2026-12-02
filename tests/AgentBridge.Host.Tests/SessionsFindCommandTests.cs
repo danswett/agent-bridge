@@ -11,8 +11,8 @@ public sealed class SessionsFindCommandTests
     const string Uuid = "12345678-90ab-cdef-1111-111111111111";
     const string Session = """{"node":"agent_bridge_1234567890abcdef","machine":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","machineName":"VM-A","state":"idle","online":true,"trust":"own-account"}""";
 
-    [Theory, InlineData("SG Lead"), InlineData("SG L"), InlineData("agent_bridge_1234567890abcdef")]
-    public async Task Name_selectors_are_refused_without_contacting_the_host(string name)
+    [Theory, InlineData(""), InlineData("SG\nLead"), InlineData("SG|Lead")]
+    public async Task Invalid_name_selectors_are_refused_without_contacting_the_host(string name)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
@@ -23,7 +23,7 @@ public sealed class SessionsFindCommandTests
         Assert.Equal(2, code);
         Assert.Equal(0, calls);
         Assert.Contains("refused:", error.ToString());
-        Assert.Contains(name, error.ToString());
+        Assert.Contains(JsonSerializer.Serialize(name), error.ToString());
     }
 
     [Theory, InlineData("unknown"), InlineData("stale")]
