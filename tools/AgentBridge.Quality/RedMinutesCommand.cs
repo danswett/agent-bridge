@@ -12,7 +12,26 @@ static class RedMinutesCommand
               No GitHub reads, cache updates or Pacific-time text formatter; existing callers unchanged.
         """;
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
-    sealed record Spell(DateTimeOffset From, DateTimeOffset To, string? Sha, string? Url);
+    internal sealed record Spell(DateTimeOffset From, DateTimeOffset To, string? Sha, string? Url);
+
+    internal static IReadOnlyList<Spell> GetSpells(
+        IEnumerable<(DateTimeOffset At, string Conclusion, string? Sha, string? Url)> runs, DateTimeOffset now)
+    {
+        var spells = new List<Spell>();
+        (DateTimeOffset At, string Conclusion, string? Sha, string? Url)? open = null;
+        foreach (var run in runs.OrderBy(r => r.At))
+        {
+            if (run.At > now) continue;
+            if (!string.Equals(run.Conclusion, "success", StringComparison.InvariantCultureIgnoreCase)) open ??= run;
+            else if (open is { } first)
+            {
+                spells.Add(new(first.At, run.At, first.Sha, first.Url));
+                open = null;
+            }
+        }
+        if (open is { } last) spells.Add(new(last.At, now, last.Sha, last.Url));
+        return spells;
+    }
 
     [QualityCommand("red-minutes", Usage, 12)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args.ToArray(), output);
@@ -54,19 +73,7 @@ static class RedMinutesCommand
                     throw new FormatException("Finished red/success runs require updated_at.");
                 done.Add((Clock(at), conclusion, Text(run, "head_sha"), Text(run, "html_url")));
             }
-            var spells = new List<Spell>();
-            (DateTimeOffset At, string Conclusion, string? Sha, string? Url)? open = null;
-            foreach (var run in done.OrderBy(r => r.At))
-            {
-                if (run.At > now) continue;
-                if (run.Conclusion != "success") open ??= run;
-                else if (open is { } first)
-                {
-                    spells.Add(new(first.At, run.At, first.Sha, first.Url));
-                    open = null;
-                }
-            }
-            if (open is { } last) spells.Add(new(last.At, now, last.Sha, last.Url));
+            var spells = GetSpells(done, now);
             var start = now.AddHours(-hours);
             var hourly = new double[hours];
             for (var i = 0; i < hours; i++)
