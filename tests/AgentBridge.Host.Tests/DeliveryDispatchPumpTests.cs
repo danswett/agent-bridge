@@ -97,8 +97,9 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Empty(f.Sent); Assert.True(f.Reads > 0);
         f.Idle = true; f.Sessions.Change();
         await f.Pump.WhenIdleAsync();
-        Assert.Equal(["t", "t"], f.Sent);
-        Assert.Collection(f.SentText, text => Assert.Contains(first.ToString(), text), text => Assert.Contains(second.ToString(), text));
+        Assert.Equal(["t"], f.Sent);
+        var text = Assert.Single(f.SentText);
+        Assert.Contains(first.ToString(), text); Assert.Contains(second.ToString(), text);
         var reads = f.Reads;
         f.Clock.Advance(TimeSpan.FromSeconds(20));
         await f.Pump.WhenIdleAsync();
@@ -119,8 +120,9 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(1, f.Reads); Assert.Empty(f.Sent);
         release.SetResult();
         await f.Pump.WhenIdleAsync();
-        Assert.Equal(["t", "t"], f.Sent);
-        Assert.Collection(f.SentText, text => Assert.Contains(first.ToString(), text), text => Assert.Contains(second.ToString(), text));
+        Assert.Equal(["t"], f.Sent);
+        var text = Assert.Single(f.SentText);
+        Assert.Contains(first.ToString(), text); Assert.Contains(second.ToString(), text);
     }
 
     [Fact]

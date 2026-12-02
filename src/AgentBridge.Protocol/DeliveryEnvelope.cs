@@ -78,6 +78,16 @@ public static class DeliveryEnvelope
             {
                 if (console.Length > 0) { entries.Add(new(console.ToString())); console.Clear(); }
                 entries.Add(new(body, h));
+                // A batch is one terminal-safe line. Only a verified body's exact end may
+                // introduce its next frame; never scan console text or an unverified body.
+                while (end < turn.Length && turn[end] == ' ' &&
+                    TryHeader(turn, end + 1, out var next, out var nextStart) && next.N <= turn.Length - nextStart)
+                {
+                    var nextBody = turn.Substring(nextStart, next.N);
+                    if (verifyHandoff(session, next, nextBody) != true) { break; }
+                    entries.Add(new(nextBody, next));
+                    end = nextStart + next.N;
+                }
             }
             else if (mismatch)
             {

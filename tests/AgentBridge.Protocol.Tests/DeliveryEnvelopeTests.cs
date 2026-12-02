@@ -56,6 +56,22 @@ public sealed class DeliveryEnvelopeTests
     }
 
     [Fact]
+    public void Adjacent_batch_frames_attribute_only_after_a_verified_frame_at_a_turn_boundary()
+    {
+        var first = DeliveryEnvelope.Format(Header, "first");
+        var second = DeliveryEnvelope.Format(Header with { Id = "r-2", Seq = "q2" }, "second");
+        var entries = DeliveryEnvelope.Parse("session", first + " " + second, (_, _, _) => true);
+        Assert.Equal(new[] { "r-1", "r-2" }, entries.Where(e => e.Header is not null).Select(e => e.Header!.Id));
+        Assert.Null(Assert.Single(DeliveryEnvelope.Parse("session", first + " " + second)).Header);
+        Assert.Null(Assert.Single(DeliveryEnvelope.Parse("other", first + " " + second, (s, _, _) => s == "session")).Header);
+        Assert.Null(Assert.Single(DeliveryEnvelope.Parse("session", "prefix " + first + " " + second, (_, _, _) => true)).Header);
+        var partial = DeliveryEnvelope.Parse("session", first + " " + second, (_, h, _) => h.Id == "r-1");
+        Assert.Equal("r-1", partial[0].Header!.Id);
+        Assert.Null(partial[1].Header);
+        Assert.Equal(" " + second, partial[1].Text);
+    }
+
+    [Fact]
     public void Wrong_length_is_flagged_and_never_verified()
     {
         var frame = DeliveryEnvelope.Format(Header, "héllo 👍").Replace("|n=8]", "|n=9]");

@@ -4,7 +4,7 @@ rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 686754007
 
 With the flag on, an authorized busy Copilot send is held in the **host's** memory-only queue as `pending`.
 `reply-session.ps1` returns exit 6: accepted, not yet delivered; never resend or fall back to Home Assistant.
-The host waits for a positively idle session and empty input box, then makes one fenced, journaled handoff.
+The host waits for a positively idle session and empty input box, then makes one fenced, journaled batch handoff.
 This is not a native Ctrl+Q submission or durable `queued` acceptance: all native queue capabilities remain Unknown.
 A restart drops never-handed-off pending payloads; a possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
@@ -15,9 +15,18 @@ offers are not refused or dropped because 50 queueable or 10 urgent items are wa
 Owner/system/granted-agent precedence and queueable FIFO remain; capability expiry
 still demotes agent urgent, without evicting another message. Authorization, journal
 failure and final typing fences still fail closed.
-This first slice changes capacity admission only. Pending payloads remain memory-only,
+Capacity admission is unbounded; this follow-up changes batch dispatch only. Pending payloads remain memory-only,
 so `pending`, restart loss and existing typing-rate limits remain truthful limitations.
-Protected durable payload recovery, batched safe-point draining, per-sender abuse
+Queueable dispatch now takes a FIFO prefix of at most 20 messages and 16 KiB of
+formatted UTF-8 per handoff (a previously accepted larger single item still goes alone).
+One idle boundary therefore hands off a batch, not just one message. Further batches
+wait for the existing idle/empty-input fences; no busy typing or native queue capability
+is enabled. Urgent deliveries remain individual and retain precedence. Every member
+keeps its own authenticated sender, UUID, sequence, authority fence and flushed journal
+handoff. One agent batch spends one target typing-rate slot. Revocation or authority loss in
+any selected member before handoff prevents the whole batch; a reservation failure
+sends no keys and freezes the lane. Unconfirmed members are never replayed.
+Protected durable payload recovery, mid-turn safe-point draining, per-sender abuse
 coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
@@ -134,7 +143,10 @@ and only the agent's clock. Fix without CLI changes: self-describing deliveries,
   skeleton matching is deferred to [#3583](https://github.com/danswett/agent-bridge/issues/3583);
   no look-alike list is substituted.
   **`n`** counts UTF-16 units: `héllo 👍` is `n=8`.
-- **Parser:** a header counts only at the start of a turn or right after `\n\n`. Its body is the next
+- **Parser:** a header counts only at the start of a turn, right after `\n\n`, or after
+  one space at the exact end of a preceding verified frame in a batch. Each batch
+  member independently requires the session's journal verification; unverified
+  frames and arbitrary console prefixes never introduce adjacent headers. Its body is the next
   `n` units (the host types one collapsed line, so `n` is known). The rest, up to the next header, is
   `from=console` text kept verbatim, blank lines included: words typed at the machine, which the
   host never sees. **Change:** the ruling labels those `owner`; the host cannot see who typed them.

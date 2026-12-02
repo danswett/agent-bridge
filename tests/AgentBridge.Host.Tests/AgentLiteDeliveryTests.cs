@@ -171,7 +171,7 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task The_lane_accepts_seven_offers_but_the_pump_types_only_six_until_the_window_reopens()
+    public async Task The_lane_accepts_seven_offers_and_the_pump_drains_them_in_one_handoff()
     {
         var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
         var attempts = 0; f.OnReply = () => attempts++;
@@ -190,14 +190,10 @@ public sealed class AgentLiteDeliveryTests
         Assert.Empty(f.Typed);
         f.Status = SessionStatus.Idle; pump.Wake(Target);
         await pump.WhenIdleAsync();
-        Assert.Equal(LiteDeliver.MaxPerMinute, f.Typed.Count);
-        Assert.Equal(LiteDeliver.MaxPerMinute, attempts);
+        var frame = Assert.Single(f.Typed).Text!;
+        Assert.Equal(LiteDeliver.MaxPerMinute + 1, frame.Split("[ab:from=", StringSplitOptions.None).Length - 1);
+        Assert.Equal(1, attempts);
         Assert.All(f.Typed, r => Assert.True(r.StillCurrent!()));
-        Assert.True(lane.HasPending(Target));
-        f.Clock.Advance(TimeSpan.FromSeconds(59)); await pump.WhenIdleAsync();
-        Assert.Equal(LiteDeliver.MaxPerMinute, f.Typed.Count);
-        f.Clock.Advance(TimeSpan.FromSeconds(1)); await pump.WhenIdleAsync();
-        Assert.Equal(LiteDeliver.MaxPerMinute + 1, f.Typed.Count);
         Assert.False(lane.HasPending(Target));
     }
 
@@ -418,14 +414,14 @@ public sealed class AgentLiteDeliveryTests
         Assert.Empty(f.Typed);
         f.Status = SessionStatus.Idle;
         await r.Lane.DeliverNextAsync(Target); await r.Lane.DeliverNextAsync(Target);
-        var entries = f.Typed.Select(t => Assert.Single(DeliveryEnvelope.Parse(Target, t.Text!, r.Journal.VerifyHandoff))).ToArray();
+        var entries = DeliveryEnvelope.Parse(Target, Assert.Single(f.Typed).Text!, r.Journal.VerifyHandoff);
         Assert.Equal(new[] { "q1", "q2" }, entries.Select(e => e.Header!.Seq));
         Assert.Equal(new[] { "hi", "second" }, entries.Select(e => e.Text));
         Assert.All(entries, e => Assert.Equal(new DeliverySender("SENDER/sess-9").From, e.Header!.From));
         Assert.All(f.Typed, t => Assert.True(t.RequireIdle));
         Assert.Equal(LiteKind.Delivered, (await r.Send()).Outcome);
         Assert.Equal(LiteKind.Refused, (await r.Send("changed")).Outcome);
-        Assert.Equal(2, f.Typed.Count);
+        Assert.Single(f.Typed);
     }
 
     [Theory]
