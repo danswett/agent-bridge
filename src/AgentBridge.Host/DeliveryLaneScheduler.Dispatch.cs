@@ -13,12 +13,14 @@ internal sealed partial class DeliveryLaneScheduler
         Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch);
     readonly Dictionary<(string, string), Authority> fences = [];
     readonly HashSet<string> dispatching = [];
+    readonly HashSet<Guid> recoverable = [];
     sealed class TargetRateHeldException : Exception;
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
+    internal DeliveryQueueStore? QueueStore { private get; init; }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
-        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
-        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null)
+        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
+        DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || string.IsNullOrWhiteSpace(body))
@@ -38,6 +40,9 @@ internal sealed partial class DeliveryLaneScheduler
             bool Revoked() => revokedProof |= revoked?.Invoke() == true;
             if (Dispatch is null || Revoked() || !current())
             { return new(DeliveryOfferState.Refused, $"Target {target}: no dispatcher or revoked authority."); }
+            if (durable is not null && (durable.Request != request || durable.Target != target ||
+                durable.Sender != sender || durable.Body != DeliveryEnvelope.NormalizeBody(body)))
+            { return new(DeliveryOfferState.Refused, $"Target {target}: invalid durable binding."); }
             var header = new DeliveryHeader(sender.From, id, null, time.GetUtcNow(), "normal", 0);
             GrantAudience? granted = null;
             // Owner urgent and plain normal offers keep their existing path with no capability or quota.
@@ -58,8 +63,15 @@ internal sealed partial class DeliveryLaneScheduler
                 header = header with { Priority = decision.Priority };
                 if (decision.Priority == "urgent") { granted = receiver; }
             }
+            LatchJournalUncertainty();
+            if (uncertain) { throw new InvalidOperationException("The delivery journal is uncertain; no offer can be saved."); }
+            if (QueueStore is not null && durable is not null)
+            {
+                if (!QueueStore.Save(durable)) { return new(DeliveryOfferState.Refused, $"Target {target}: queued UUID is unavailable or bound to another offer."); }
+                recoverable.Add(request);
+            }
             fences[(target, id)] = new(sender, current, Revoked, dispatch);
-            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted);
+            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted, preview);
             return Query(request, target, sender);
         }
     }
@@ -83,12 +95,13 @@ internal sealed partial class DeliveryLaneScheduler
                 DeliveryState.Delivered or DeliveryState.Acked => DeliveryOfferState.Delivered,
                 DeliveryState.Handoff or DeliveryState.Typed or DeliveryState.Unconfirmed => DeliveryOfferState.Unconfirmed,
                 DeliveryState.Dropped => DeliveryOfferState.Dropped,
-                _ => DeliveryOfferState.Pending,
+                _ => recoverable.Contains(request) ? DeliveryOfferState.Queued : DeliveryOfferState.Pending,
             };
             var demoted = journal.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
             // The demotion reason sits beside, never instead of, the delivery reason; a demoted record's own reason repeats it.
             var latest = demoted.Length > 0 && record.State == "demoted" ? null : record.Reason;
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
+                state == DeliveryOfferState.Queued ? "Recoverable on this host; awaiting a safe point." :
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
             return new(state, text.Length > 0 ? text : null);
         }

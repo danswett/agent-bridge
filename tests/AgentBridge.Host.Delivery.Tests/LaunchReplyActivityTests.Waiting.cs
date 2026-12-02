@@ -99,8 +99,6 @@ public sealed partial class LaunchReplyActivityTests
         await r.BeginCodexAsync();
         r.Exited.Add(r.LastStartedAt);
         await r.EndCodexFollowingAsync(() => r.Launcher.PendingCodexLaunches().Count == 0);
-        // The line, if any, follows at once on the thread that ended the following.
-        await Task.Delay(200);
         Assert.DoesNotContain(r.Logged, l => l.Contains("is waiting at a question but is not listed", StringComparison.Ordinal));
     }
 

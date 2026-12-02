@@ -17,6 +17,7 @@ static class ReleaseSpacingCommand
     static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     sealed record PublishedRelease(string? Tag, DateTimeOffset At, double AgeSeconds);
 
+    [QualityCommand("release-spacing", Usage, 11)]
     internal static int Run(IReadOnlyList<string> args, TextWriter output)
     {
         if (args.Count == 1 && args[0] is "--help" or "-h")
