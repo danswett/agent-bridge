@@ -980,7 +980,9 @@ connector `act` profile, Q26):
 supersedes the idle-only/`notIdle`/no-queue rule below, §5.3's working-only exclusion,
 and AP1's idle-only exit criterion for authorized agent senders on that path (Q35).
 The other guards still apply to the chosen submit key, Enter or Ctrl+Q.
-Hosts without the capability, and the separate AP5-lite profile, retain the old rule.
+Hosts without the capability retain the old rule. The separate AP5-lite profile
+retains it except for the guarded Copilot background-only wait
+([agent-lite.md](../protocol/agent-lite.md#copilot-background-only-wait)).
 
 1. **Base v1: idle only.** It is delivered only while the target is `idle` with no turn running
    (`status: idle`, no `activity.background`, no question). That is re-checked immediately before
@@ -4149,7 +4151,8 @@ Decisions the reviews of `f3559996` asked to make explicit:
     "nothing queued; working-session reply refused `notIdle`" no longer governs that
     path. The [mode-specific contract](../protocol/v1-sessions.md#sessionreply) applies,
     with every other §5.2 guard retained. Gate holds keep their §5.7 G approval,
-    next-idle delivery and expiry rules. Older hosts and AP5-lite remain idle-only;
+    next-idle delivery and expiry rules.     Older hosts remain idle-only. AP5-lite remains idle-only
+        except for the guarded Copilot [background-only wait](../protocol/agent-lite.md#copilot-background-only-wait);
     this is not a grant to bypass authorization or to answer an approval.
 36. **Q36. Agent launches with `permissions` or `profile` absent.** **Recommended:** refuse.
     `permissions` must be explicit, never filled from the machine's defaults: `ask` for an
