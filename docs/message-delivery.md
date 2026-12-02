@@ -16,7 +16,8 @@ the current host lane: sender display, queued time/age, priority, normalized bod
 size and first-line preview. See [the read contract](protocol/v1-sessions.md#sessionget).
 This is observation only: no dispatch, admission, journal write or authority changes.
 The existing lane must already be built and enabled; otherwise availability is false.
-The read projects pending journal records with loaded authenticated payloads; normal
+The read projects session-indexed pending journal records with loaded authenticated payloads,
+without scanning other sessions or retained terminal history; normal
 startup recovery restores eligible never-handed-off messages, previews and explicit
 full text after restart. `durable` is true only with recoverable protected payloads
 for every pending entry and a certain journal; memory-only offers or unloaded journal

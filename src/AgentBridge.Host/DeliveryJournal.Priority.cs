@@ -205,8 +205,7 @@ public sealed partial class DeliveryJournal
     void UnconfirmedReplay(DeliveryJournalRecord record)
     {
         var id = (record.Session, record.Header.Id);
-        latest[id] = record;
-        laneOrder[id] = ++position;
+        SetLatest(record);
         replayed.Add(id);
         unverified.Add(id);
     }

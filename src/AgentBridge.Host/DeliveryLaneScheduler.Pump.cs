@@ -15,7 +15,7 @@ internal sealed partial class DeliveryLaneScheduler
             { throw new ArgumentException("queueRequest must be a UUID and cannot accompany queueCursor"); }
             var loaded = sessions.TryGetValue(session, out var lanes)
                 ? lanes.Urgent.Concat(lanes.Queueable).ToDictionary(i => i.Header.Id) : [];
-            var pending = journal.PendingRecords().Where(r => r.Session == session).ToArray();
+            var pending = journal.PendingRecords(session);
             var items = pending.Where(r => loaded.ContainsKey(r.Header.Id))
                 .Select(r => loaded[r.Header.Id]).OrderBy(i => i.Header.Priority == "urgent" ? (int)i.Sender : 3).ToArray();
             var count = items.Length;

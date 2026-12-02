@@ -63,7 +63,11 @@ public sealed class SessionQueueReadTests
         await using var source = new SessionSource(f.Options(), f.Processes, f.Time);
         await source.RefreshAsync();
         var writes = 0;
-        using var journal = new DeliveryJournal(new byte[32], _ => writes++, Assert.Fail);
+        var records = new CountingRecords();
+        using var journal = new DeliveryJournal(new byte[32], _ => writes++, Assert.Fail, latestRecords: records);
+        var other = new DeliveryHeader("agent:other", Guid.NewGuid().ToString("D"), null, f.Time.GetUtcNow(), "normal", 0);
+        journal.Write("other", other, "", DeliveryState.Enqueued);
+        journal.Write("history", other, "", DeliveryState.Dropped);
         var lane = new DeliveryLaneScheduler(journal, new DeliveryGate(f.Time), _ => (false, true),
             (_, _, _) => throw new InvalidOperationException("read dispatched"), _ => Assert.Fail("read notified"), f.Time);
         var ids = Enumerable.Range(0, 27).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
@@ -76,6 +80,9 @@ public sealed class SessionQueueReadTests
         { PendingQueue = lane.ReadQueue };
         async Task<JsonElement> Read(object data) => JsonSerializer.SerializeToElement(
             await service.HandleAsync(new ReadChannel(), Ops.SessionGet, JsonSerializer.SerializeToElement(data)), ProtocolJson.Options);
+        var originalPage = await Read(new { id = Id, include = "queue" });
+        journal.Write("other", other, "", DeliveryState.Dropped);
+        Assert.Equal(originalPage.GetRawText(), (await Read(new { id = Id, include = "queue" })).GetRawText());
         var seen = new List<string>(); string? cursor = null, firstCursor = null; var pages = 0;
         do
         {
@@ -107,10 +114,41 @@ public sealed class SessionQueueReadTests
         await Assert.ThrowsAsync<ArgumentException>(() => Read(new { id = Id, include = "queue", queueRequest = ids[0], queueCursor = "invalid" }));
         await Assert.ThrowsAsync<ArgumentException>(() => Read(new { id = Id, include = "queue", queueCursor = 1 }));
         await Assert.ThrowsAsync<ArgumentException>(() => Read(new { id = Id, include = "queue", queueRequest = "" }));
-        Assert.Equal(28, writes);
+        Assert.Equal(31, writes);
         Assert.Null(source.Get(Id)!.Queue);
         Assert.False((await Read(new { id = Id })).TryGetProperty("queue", out _));
         Assert.True((await Read(new { id = Id, agent = "missing", include = "queue", queueCursor = "invalid" })).GetProperty("missing").GetBoolean());
+        Assert.Equal(0, records.GlobalReads);
+    }
+
+    [Fact]
+    public void An_empty_queue_page_does_not_read_other_sessions_or_retained_history()
+    {
+        using var f = new Fixture();
+        var records = new CountingRecords();
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, Assert.Fail, latestRecords: records);
+        var header = new DeliveryHeader("agent:other", Guid.NewGuid().ToString("D"), null, f.Time.GetUtcNow(), "normal", 0);
+        journal.Write("other", header, "", DeliveryState.Enqueued);
+        journal.Write("history", header, "", DeliveryState.Dropped);
+        var lane = new DeliveryLaneScheduler(journal, new DeliveryGate(f.Time), _ => (false, true),
+            (_, _, _) => throw new InvalidOperationException("read dispatched"), _ => Assert.Fail("read notified"), f.Time);
+
+        var page = lane.ReadQueue(Id);
+
+        Assert.Equal(0, page.Count);
+        Assert.Empty(page.Messages);
+        Assert.Null(page.Next);
+        Assert.Equal(0, records.GlobalReads);
+    }
+
+    sealed class CountingRecords : Dictionary<(string, string), DeliveryJournalRecord>,
+        IDictionary<(string, string), DeliveryJournalRecord>
+    {
+        public int GlobalReads { get; private set; }
+        ICollection<DeliveryJournalRecord> IDictionary<(string, string), DeliveryJournalRecord>.Values
+        {
+            get { GlobalReads++; return base.Values; }
+        }
     }
 
     sealed class ReadChannel : IProtocolChannel
