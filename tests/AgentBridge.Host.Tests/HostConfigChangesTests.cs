@@ -85,6 +85,62 @@ public sealed class HostConfigChangesTests : IDisposable
     }
 
     [Theory]
+    [InlineData("policy", false), InlineData("policy", true)]
+    [InlineData("conflict", false), InlineData("conflict", true)]
+    [InlineData("exception", false), InlineData("exception", true)]
+    public void Every_failed_terminal_replays_its_original_outcome_without_writing_config_or_audit(string failure, bool undo)
+    {
+        var change = Guid.NewGuid();
+        if (undo) { Assert.Equal("applied", Apply(change, true).Outcome); }
+        var request = Guid.NewGuid(); var revision = Revision; var calls = 0;
+        string? Authorize()
+        {
+            if (++calls == 1) { return null; }
+            if (failure == "exception") { throw new IOException("fixture"); }
+            if (failure == "conflict") { File.WriteAllText(PathName, """{"name":"later"}"""); return null; }
+            return "read-only";
+        }
+        HostConfigChanges.Result Execute(Func<string?> authorize) => undo
+            ? Open().Undo(request, Device, Payload, revision, change, authorize)
+            : Open().Apply(request, Device, Payload, revision, true, authorize);
+        var original = Execute(Authorize);
+        Assert.Equal("refused", original.Outcome);
+        Assert.Equal(failure switch { "policy" => "read-only", "conflict" => "config-conflict", _ => "config-unavailable" }, original.Problem);
+        var events = Journal().History().Events!;
+        Assert.Equal("failed", events[^1].Phase);
+        var before = File.Exists(PathName) ? File.ReadAllBytes(PathName) : null;
+        var replay = Execute(() => null);
+        Assert.Equal(original.Outcome, replay.Outcome);
+        Assert.Equal(original.Event, replay.Event);
+        Assert.Equal(events, Journal().History().Events!);
+        Assert.Equal(before, File.Exists(PathName) ? File.ReadAllBytes(PathName) : null);
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void Apply_and_undo_refuse_a_commit_time_link_swap_without_touching_its_target(bool undo)
+    {
+        var change = Guid.NewGuid();
+        if (undo) { Assert.Equal("applied", Apply(change, true).Outcome); }
+        else { File.WriteAllText(PathName, "{}"); }
+        var target = Path.Combine(folder, "outside.json");
+        File.WriteAllText(target, "{}");
+        DurableFile.BeforeCommit.Value = _ => { File.Delete(PathName); File.CreateSymbolicLink(PathName, target); };
+        HostConfigChanges.Result result;
+        try
+        {
+            result = undo ? Open().Undo(Guid.NewGuid(), Device, Payload, Revision, change, () => null)
+                : Apply(Guid.NewGuid(), true);
+        }
+        finally { DurableFile.BeforeCommit.Value = null; }
+        Assert.Equal("refused", result.Outcome);
+        Assert.Equal("config-conflict", result.Problem);
+        Assert.Equal("failed", Journal().History().Events![^1].Phase);
+        Assert.Equal("{}", File.ReadAllText(target));
+        Assert.Equal(target, new FileInfo(PathName).LinkTarget);
+    }
+
+    [Theory]
     [InlineData("prepared"), InlineData("unconfirmed")]
     public void A_previously_prepared_or_uncertain_request_is_never_replayed_automatically(string phase)
     {

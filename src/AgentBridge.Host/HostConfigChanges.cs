@@ -43,7 +43,7 @@ internal sealed class HostConfigChanges
                 return prior.Phase switch
                 {
                     "applied" => new("applied", prior),
-                    "failed" => new("failed", prior, "change-failed"),
+                    "failed" => new("refused", prior, "change-failed"),
                     _ => new("unconfirmed", prior, "change-unconfirmed"),
                 };
             }
