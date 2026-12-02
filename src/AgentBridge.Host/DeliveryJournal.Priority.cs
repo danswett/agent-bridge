@@ -11,11 +11,20 @@ public sealed record DeliveryPriorityRequest(
     [property: JsonPropertyName("priority")] string Priority = "normal",
     [property: JsonPropertyName("reason")] string? Reason = null)
 {
+    internal static DeliveryPriorityRequest Read(JsonElement data)
+    {
+        var priority = data.TryGetProperty("priority", out var p) ? p.ValueKind == JsonValueKind.String ? p.GetString() : null : "normal";
+        var reason = data.TryGetProperty("reason", out var r) && r.ValueKind != JsonValueKind.Null
+            ? r.ValueKind == JsonValueKind.String ? r.GetString() : throw new ArgumentException("bad priority reason") : null;
+        Validate(priority, reason);
+        return new(priority!, reason);
+    }
+
     internal static void Validate(string? priority, string? reason)
     {
         if (priority is not ("normal" or "urgent") ||
-            priority == "urgent" && (string.IsNullOrWhiteSpace(reason) || reason.Length > 256))
-        { throw new ArgumentException("priority must be normal or urgent; urgent requires a reason of 1-256 characters"); }
+            (priority == "urgent" ? string.IsNullOrWhiteSpace(reason) || reason.Length > 256 || reason.Any(char.IsControl) : reason is not null))
+        { throw new ArgumentException("refused: badPriority: urgent needs a nonblank reason of at most 256 characters without controls"); }
     }
 }
 internal sealed record PriorityDecision(bool Accepted, string Priority, string? Reason = null);

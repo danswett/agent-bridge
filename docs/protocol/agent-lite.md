@@ -31,6 +31,26 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 
 ## The plain limits
 
+### Product send command (partial urgent slice)
+
+`agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
+[--urgent --reason <text>] [--profile <name>]` uses the caller's existing
+`AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
+It never issues credentials or retries. Its JSON preserves the host's outcome:
+exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments
+or an unconfirmed send (never automatically resend), and 1 is not sent/refused/off.
+An urgent reason is required, nonblank, at most 256 characters, with no controls.
+Use `--text=<text>` or `--reason=<reason>` for literal values (including leading `--`); everything after the first `=` is preserved.
+
+The local pipe and authenticated host-to-host request carry `priority` (`normal`
+by default, or `urgent`) and optional `reason` beside the signed envelope.
+These are requests, not signed authority: the receiver retains the verified
+agent/script principal and the existing journal grants or demotes urgency.
+Capability issuance and receiver-audience binding are described in [Urgent CLI and priority authority](#urgent-cli-and-priority-authority).
+With the lane off or a legacy typing target, an upgraded receiver refuses urgent
+as `urgent-unavailable`. Older hosts ignore these additive fields: urgent
+behavior requires upgraded sending and receiving hosts.
+
 ### Copilot background-only wait
 
 The host may hand off once while Copilot's main turn waits only for background
@@ -46,7 +66,7 @@ means `unconfirmed`, not a second typing attempt. No native Ctrl+Q is authorized
 ### Urgent CLI and priority authority
 
 `agent-bridge-host send --machine <device-id> --session <node-id> --text <text> --urgent --reason <text>` uses the caller's `AGENT_BRIDGE_TOKEN`; normal sends omit both urgent flags. The pipe's `agent.send` and authenticated host-channel request carry `priority` (`normal|urgent`) and `reason`. The receiver validates after envelope verification: channel-authenticated fields request priority, never grant it. The signed principal selects the capability; urgent reasons must be nonblank and at most 256 characters. At the receiving machine, a person runs `agent-bridge-host grants priority issue <principal> <hourly:1-3> <minutes:1-1440> [--profile <name>]` and types the displayed digest in an unredirected console; `grants priority revoke <id>` uses the same confirmation. The principal is exactly `<sender-device-id>/<sender-session-id>` (or the authenticated script principal). Both mutations use the grants person/desktop ancestry guard, refuse credentialed callers, and act on the running host's own priority journal, bound to its account, device and profile. No independent writer or launch grant is created. The journal audits issuance, revocation, requests, consumption and demotion. Limits are at most three urgent sends per rolling hour and 24 hours of capability life; existing overlapping-capability and final-dispatch checks still apply.
-Option A keeps authority/quota within one host run. Priority-only audit files/heads under `priority\<run-id>` never restore authority; restart requires fresh person issuance and resets quota. Delivery history stays in its existing journal, avoiding mixed-history priority quarantine without weakening validation. With lane delivery enabled for Copilot, admitted urgent uses the fenced empty-composer steer path and reaches the next tool boundary rather than turn end; it cannot answer a pending prompt. Missing, expired, exhausted or revoked authority demotes to normal and reports why. An urgent request for a non-lane target returns `urgent-unavailable`, never an idle-path success. Exit 6 means accepted pending/queued, 7 means uncertain; neither allows an automatic resend. This implements the urgent addition to [issue 4877](https://github.com/danswett/agent-bridge/issues/4877#issuecomment-7305076024); the grants guard prerequisite [issue 4875](https://github.com/danswett/agent-bridge/issues/4875) is not bypassed.
+Option A keeps authority/quota within one host run. Priority-only audit files/heads under `priority\<run-id>` never restore authority; restart requires fresh person issuance and resets quota. Delivery history stays in its existing journal, avoiding mixed-history priority quarantine without weakening validation. With lane delivery enabled for Copilot, admitted urgent uses the fenced empty-composer steer path and reaches the next tool boundary rather than turn end; it cannot answer a pending prompt. Missing, expired, exhausted or revoked authority demotes to normal and reports why. An urgent request for a non-lane target returns `urgent-unavailable`, never an idle-path success. Exit codes follow the [product send command contract](#product-send-command-partial-urgent-slice) above. This implements the urgent addition to [issue 4877](https://github.com/danswett/agent-bridge/issues/4877#issuecomment-7305076024); the grants guard prerequisite [issue 4875](https://github.com/danswett/agent-bridge/issues/4875) is not bypassed.
 
 ### Queueable relay adapter (Phase 1 wired, default off)
 
