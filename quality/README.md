@@ -60,6 +60,13 @@ platform trailing newline. This additive command does not read GitHub or change
 
 ### Adding a native Quality command
 
+`ci-waste --runs-file snapshot.json [--limit N]` replaces the offline PowerShell
+CI-waste report; it never calls GitHub. The snapshot contains `workflow_runs` and
+optional per-run `jobs` (the complete list, with name/status/conclusion/started_at)
+and `plan` (`changed_files` and `long_jobs` arrays). Missing evidence stays UNKNOWN.
+It preserves the latest-PR-run window, finish-proxy limitations and separate
+cancelled, superseded and failed-then-replaced signals; no durations are rounded.
+
 `GitPush.Push` is internal child-process support for the native revert-culprit
 command, not a registered command or a caller cutover. It requires the caller's token,
 appends a reset and authorization header to inherited numbered `GIT_CONFIG_*` entries only in

@@ -339,7 +339,7 @@ suites:
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests
-    triggers: [tools/measure-ci-waste.ps1, tests/fixtures/ci-waste/runs.json, ops/queries/relay.kql, infra/modules/monitoring.bicep, infra/main.bicep, ops/alerts.md]
+    triggers: [tools/AgentBridge.Quality/CiWasteCommand.cs, tests/fixtures/ci-waste/runs.json, ops/queries/relay.kql, infra/modules/monitoring.bicep, infra/main.bicep, ops/alerts.md]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release
     where: ci.yml product
     status: exists
