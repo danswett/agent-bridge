@@ -61,7 +61,8 @@ fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the ag
 ## Input shapes
 
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
-fields, enum values and versions exit 2.
+fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
+emits a structured `bad-argument` refusal (exit 2) without contacting the host.
 
 ```json
 {
@@ -89,8 +90,9 @@ fields, enum values and versions exit 2.
   the grant-policy intersection (as the Fleet/Grants evaluator computes it), else it
   refuses `scope`; it never resolves to `allowAll` unless
   [allowAllLaunch](#allowalllaunch) permits it.
-- `name` passes the existing fixed name gate (`FleetLaunchNames`), a format and
-  collision rule, not identity proof. Resume, restore and transfer are out of version 1.
+- `name` passes the generic name gate (`FleetLaunchNames`): 1-64 ASCII `A-Za-z0-9 _.+()-`,
+  no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check), and
+  no pending/live collision. This is not identity proof. Resume, restore and transfer are out of version 1.
 
 `fleet end`:
 
@@ -140,6 +142,11 @@ One JSON object on stdout for every exit, including refusals.
 - `uncertain` is true exactly when `outcome` is `accepted` or `unconfirmed`.
 - `remaining` comes from the receiver's durable counters, never the caller's. It is
   absent when the grant was not resolved.
+- A launch receipt missing `result.outcome`, or supplying incomplete usage counters
+  (`hourly`, `daily`, `live`), is unconfirmed (exit 7), with no `remaining`.
+  Raw peer fields are checked before the sender normalizes a remote receipt.
+  Receipt field names are case-insensitive, but duplicate names differing only in case are rejected in the receipt root, `result` and `usage` objects.
+  Submission may already have acted; the CLI does not retry.
 - Prompt text, tokens, secrets and raw command lines never appear in output or audit.
 
 `grants list --json` returns `{ "version": 1, "grants": [ { "id", "generation",
@@ -172,7 +179,7 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `grant-revoked` | A tombstone exists |
 | `grant-exhausted` | Hourly, daily or live cap (including reservations) would be exceeded |
 | `scope` | Workspace, agent, model, launch profile, effort, context, permission, stop target or action outside the grant or narrowed by host policy |
-| `name-gate` | The fixed name gate refused: invalid or colliding name |
+| `name-gate` | The generic name gate refused: invalid or colliding name |
 | `duplicate-id` | Same request id with a different binding |
 | `duplicate-store-full` | The 4096-id store is full of unexpired bindings |
 | `target-offline` | The target node is unreachable (`fleet launch` and a remote `fleet end`); nothing was sent that could have acted |

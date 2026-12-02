@@ -31,7 +31,7 @@ public sealed class AgentLiteSender(
 {
     public const string OfflineText = "that machine is offline; nothing was queued";
     public const string NoCredential = "credential", NoSigner = "no-sign-key", NotPeer = LiteReceiver.NotPeer, Malformed = LiteReceiver.Malformed, BadMachine = "badMachine", NoSuchMachine = "noSuchMachine";
-    public const int MaxReceiptRecords = 64;
+    public const int MaxReceiptRecords = 64, MaxTotalReceiptRecords = 256;
     public const string TimedOut = "timeout", ModeSwitchedOff = "mode switched off", ChannelLost = "channel lost", BadAck = "unreadable acknowledgement";
 
     readonly TimeProvider time = time ?? TimeProvider.System;
@@ -42,26 +42,22 @@ public sealed class AgentLiteSender(
     static readonly string Zero12 = Codec.Base64Url(new byte[12]);
 
     // What a later receipt lookup needs (#3875): the request id and target of an unconfirmed send while its envelope could still arrive; no text.
-    sealed record Sent(string Request, string Machine, string Session, DateTimeOffset Until);
+    sealed record Sent(string Credential, string Request, string Machine, string Session, DateTimeOffset Until);
     readonly object recordsGate = new();
-    readonly Dictionary<string, List<Sent>> records = new(StringComparer.Ordinal);
+    readonly List<Sent> records = [];
 
-    public async Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
-    {
-        var outcome = await SendCoreAsync(caller, input, ct);
-        if (outcome.Kind == LiteKind.Unconfirmed && outcome.Request.Length > 0) { Remember(caller, outcome.Request, input); }
-        return outcome;
-    }
-
-    void Remember(AgentCredential caller, string request, LiteSendInput input)
+    void Remember(AgentCredential caller, string request, LiteSendInput input, long issuedAt)
     {
         lock (recordsGate)
         {
             var now = time.GetUtcNow();
-            if (!records.TryGetValue(caller.Id, out var list)) { records[caller.Id] = list = []; }
-            list.RemoveAll(s => s.Until <= now);
-            list.Add(new Sent(request, input.Machine, input.Session, now + TimeSpan.FromSeconds(EnvelopeBody.MaxLifetimeSeconds)));
-            while (list.Count > MaxReceiptRecords) { list.RemoveAt(0); }
+            records.RemoveAll(s => s.Until <= now);
+            var until = DateTimeOffset.FromUnixTimeSeconds(issuedAt).AddSeconds(EnvelopeBody.MaxLifetimeSeconds);
+            if (until <= now) { return; }
+            if (records.Count(s => s.Credential == caller.Id) >= MaxReceiptRecords)
+            { records.RemoveAt(records.FindIndex(s => s.Credential == caller.Id)); }
+            if (records.Count >= MaxTotalReceiptRecords) { records.RemoveAt(0); }
+            records.Add(new Sent(caller.Id, request, input.Machine, input.Session, until));
         }
     }
 
@@ -70,15 +66,21 @@ public sealed class AgentLiteSender(
         lock (recordsGate)
         {
             var now = time.GetUtcNow();
-            return records.TryGetValue(caller.Id, out var list) ? list.FirstOrDefault(s => s.Request == request && s.Until > now) : null;
+            records.RemoveAll(s => s.Until <= now);
+            return records.FirstOrDefault(s => s.Credential == caller.Id && s.Request == request);
         }
     }
 
-    async Task<LiteOutcome> SendCoreAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
+    public async Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
     {
         if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
         var request = Guid.NewGuid().ToString("D");
-        LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request);
+        long issuedAt = 0;
+        LiteOutcome Out(LiteKind kind, string? code)
+        {
+            if (kind == LiteKind.Unconfirmed) { Remember(caller, request, input, issuedAt); }
+            return new(kind, code, request);
+        }
 
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
         var data = Encoding.UTF8.GetBytes(input.Text);
@@ -107,7 +109,7 @@ public sealed class AgentLiteSender(
             Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(caller.Id))[..16]), script ? "" : "agent", script ? "" : "agent-bridge",
             script ? "script" : "agent", script ? caller.Principal : null);
         byte[] envelope;
-        var issuedAt = time.GetUtcNow().ToUnixTimeSeconds();
+        issuedAt = time.GetUtcNow().ToUnixTimeSeconds();
         try { envelope = LiteProfile.Seal(from, new LiteTarget(peerId, input.Session, Zero12), request, data, issuedAt, key.Sign); }
         catch (EnvelopeException) { return Out(LiteKind.Refused, Malformed); }
 
@@ -195,6 +197,7 @@ public sealed class AgentLiteSender(
                 case "receipt" when ack.Code is { Length: > 0 } code:
                     var colon = code.IndexOf(':');
                     var outcome = colon < 0 ? code : code[..colon];
+                    if (outcome == "refused" && (colon < 0 || colon == code.Length - 1)) { return Unknown("lookup: " + BadAck); }
                     return ReceiptOutcomes.Contains(outcome) ? new LiteReceiptReply(outcome, colon < 0 ? null : code[(colon + 1)..], request) : Unknown("lookup: " + BadAck);
                 default: return Unknown("lookup: " + BadAck);
             }

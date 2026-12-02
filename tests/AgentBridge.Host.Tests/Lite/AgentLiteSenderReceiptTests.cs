@@ -114,16 +114,58 @@ public partial class AgentLiteSenderTests
         Assert.Equal(opened, r.Link.Opened);
     }
 
+    [Theory, InlineData(10), InlineData(121)]
+    public async Task The_request_record_lasts_as_long_as_the_original_envelope_and_no_longer(int wait)
+    {
+        using var r = new Rig();
+        var time = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000).AddMilliseconds(500));
+        r.Link.Reply = (_, _) => { time.Advance(TimeSpan.FromSeconds(wait)); throw new TimeoutException(); };
+        var (sender, request) = await Unconfirmed(r, time);
+        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("unknown", null, request, 0));
+        if (wait < 120)
+        {
+            time.Advance(TimeSpan.FromSeconds(119 - wait));
+            Assert.NotNull(await sender.ReceiptAsync(Caller, request, default));
+            time.Advance(TimeSpan.FromMilliseconds(500));
+        }
+        Assert.Null(await sender.ReceiptAsync(Caller, request, default));
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Expired_records_from_other_credentials_are_removed_on_lookups_and_sends(bool remember)
+    {
+        using var r = new Rig();
+        var time = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
+        r.Link.Reply = (_, _) => throw new TimeoutException();
+        var (sender, request) = await Unconfirmed(r, time);
+        time.Advance(TimeSpan.FromSeconds(120));
+        var caller = Caller with { Id = "fresh" };
+        if (remember) { await sender.SendAsync(caller, new LiteSendInput(Other, "agent-b2", "hello"), default); }
+        else { Assert.Null(await sender.ReceiptAsync(caller, request, default)); }
+        var records = (System.Collections.ICollection)typeof(AgentLiteSender).GetField("records", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(sender)!;
+        Assert.Equal(remember ? 1 : 0, records.Count);
+    }
+
     [Fact]
-    public async Task The_request_record_lasts_as_long_as_the_original_envelope_and_no_longer()
+    public async Task Credential_churn_is_globally_bounded_and_evicts_the_oldest_record()
+    {
+        using var r = new Rig();
+        r.Link.Reply = (_, _) => throw new TimeoutException();
+        var (sender, request) = await Unconfirmed(r, new FakeTimeProvider());
+        LiteOutcome last = null!;
+        for (var i = 1; i <= 256; i++)
+        { last = await sender.SendAsync(Caller with { Id = "cred-" + i }, new LiteSendInput(Other, "agent-b2", "hello"), default); }
+        Assert.Null(await sender.ReceiptAsync(Caller, request, default));
+        Assert.NotNull(await sender.ReceiptAsync(Caller with { Id = "cred-256" }, last.Request, default));
+    }
+
+    [Theory, InlineData("refused"), InlineData("refused:")]
+    public async Task A_receipt_without_a_nonempty_refusal_code_stays_uncertain(string code)
     {
         using var r = new Rig(); LostAck(r);
-        var time = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
-        var (sender, request) = await Unconfirmed(r, time);
-        time.Advance(TimeSpan.FromSeconds(119));
-        Assert.NotNull(await sender.ReceiptAsync(Caller, request, default));
-        time.Advance(TimeSpan.FromSeconds(2));
-        Assert.Null(await sender.ReceiptAsync(Caller, request, default));
+        var (sender, request) = await Unconfirmed(r, new FakeTimeProvider());
+        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", code, request, 0));
+        Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + AgentLiteSender.BadAck, request), await sender.ReceiptAsync(Caller, request, default));
     }
 
     [Fact]

@@ -48,9 +48,10 @@ without typing or holding ReplyService's claim/typing slot. The authenticated
 sender, resolved target and captured launch/grant/process fence stay bound to it.
 An ended ingress request does not revoke that authority; each dispatch rechecks it.
 
-Without recoverable protected shared payload storage the outcome is `pending`,
-not durable acceptance; this adapter never invents `queued` or `delivered`.
-The current `reply-session.ps1` maps this initial `pending` acknowledgement to
+With a verified process start binding, the host flushes a DPAPI-protected payload and
+its enqueue journal record before returning node-bound durable `queued`. Without
+that binding it returns memory-only `pending`, never invented durability.
+The current `reply-session.ps1` maps either initial acknowledgement to
 **exit 6**, just as it maps `queued`: accepted, not yet delivered. Neither permits
 a resend or a Home Assistant fallback. The host waits for a positively idle
 session and empty input box, then makes one fenced, journaled handoff.
@@ -59,7 +60,9 @@ host `pending` does not mean the CLI's own queue accepted anything.
 The receiver and sender preserve `pending`, `queued` and `unconfirmed` separately.
 Same-ID signed reoffers query existing bound state, never enqueue again or bypass
 channel, signature, body or target checks. Restarted handoffs remain unconfirmed
-without new keys; memory-only pending payloads follow the kernel's restart drop.
+without new keys. Never-handed-off durable payloads recover in journal FIFO after
+current account, exact process and launch/grant fences pass; missing evidence holds.
+Memory-only pending payloads follow the kernel's restart drop.
 The failed-stop pump limitation in [message-delivery](../message-delivery.md#lanes-and-key-path-slice-2)
 still applies. S5 notices are memory-only and returned on an authenticated same-ID
 reoffer/replay; they do not push an eventual receipt to the sender.
@@ -74,7 +77,8 @@ An optional positive-revocation predicate distinguishes an identified PID/start
 stamp or account change from a temporarily false current fence. Proven revocation
 flushes `dropped: revoked authority` before removing the item and notifying through
 the existing notice seam. After admission, busy, questions, holds and missing
-dispatch evidence keep the item pending. Phase 1 adds no shared payload store or live probe.
+dispatch evidence keep the item queued/pending. The queue store is node-bound, not
+shared cross-node storage; no live probe is added.
 
 - ID-first host selection ([#3607](https://github.com/danswett/agent-bridge/issues/3607)): `machine` is an exact present host device ID (32 hex digits; publishers use canonical lowercase and comparisons are exact). Names are display only; names, fragments and a name-reusing successor never retarget. Unknown or offline IDs refuse loudly with the ID, before signing or opening a channel; the host never retries or falls back to HA.
 - Sender boundary: this cut acquires no session roster. The pipe still takes the receiver's exact session node, and the receiver retains its existing full-ID/node resolution and final-effect fences below. No role IDs or claims are introduced.
@@ -83,7 +87,7 @@ dispatch evidence keep the item pending. Phase 1 adds no shared payload store or
 - Every host signed in to the account and present on the relay is trusted; there is no pin, and no per-device approval or
   revocation by the signed roster until the roster lands.
 - Text only, at most 4096 characters. Delivery uses the same typing routine the Home Assistant reply path
-  uses, and text goes only into an idle session (a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words). Delivered text starts with one fixed
+  uses, and text goes only into an idle session (a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
   prefix line naming the sending machine and session on the legacy path; the lane uses its canonical delivery envelope.
 - Allow-all sessions: with explicit `remote: "own-account"`, a session receives only if this host launched it in allow-all mode and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or the owner has enabled `agentMessaging.allowAllLaunchedTargets` on this machine. The new boolean switch defaults false, invalid/non-boolean is false, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
 - Target: the full session id or the node id `agent_bridge_<16 lowercase hex>` the roster and `fleet.find` publish (#3399). A node id is used only when exactly one live session here maps to it, discovery does not hold that session's agent (a held pass may miss a second one) and any hold stays the same during the lookup (#3933, [reply-deduplication.md](../design/reply-deduplication.md)). Otherwise it is refused, never guessed: as `sessionResolutionIncomplete` when a hold was seen (the session may be live but not listed yet: retry), else as `noSuchSession`. A full session id is not affected by a hold. Gates, the allow-all list, rate and typing all use the resolved full id; the log keeps the target as sent.
@@ -135,6 +139,8 @@ first attempt became, and the sender keeps nothing about what it sent.
    and 4,096 bounds; no text, no name. A refusal at the door, before an id is remembered (mode, channel, signature, lifetime), is not
    recorded, and a probe of it answers `unknown`. The journal entry also keeps the signed principal of the original request (the session,
    or a script's identity), so only the same sender on the same peer host can read it, not another session on that host.
+   Once recorded, `delivered` is terminal: an older overlapping delivery or replay result cannot replace that confirmation.
+   Every completion is bound to the admitted entry's generation, so an expired delivery or replay cannot change a fresh entry reusing the same peer/request key.
 2. **A probe that never types.** A lookup is a new signed lite envelope carrying the existing `session.read` action (in the lite profile
    it means only this; `LiteProfile.Check` still accepts only `session.reply`, and the probe check accepts only `session.read`, so
    neither is taken for the other), the original request id in the signed `request` field, and empty data, sealed by the same device
@@ -144,74 +150,13 @@ first attempt became, and the sender keeps nothing about what it sent.
    `lite-action` (case b). A later change to the probe is a different action or answer status, never a silent reinterpretation.
 3. **The answer.** `status: "receipt"` with `code` the recorded outcome (`delivered`, `refused:<code>`, `pending`, `queued`,
    `unconfirmed`, `in-flight`), or `status: "unknown"` with no code; `request` is the asked id. A receipt tells the same sender nothing the
-   original acknowledgement did not already, and exposes no session or text.
+   original acknowledgement did not already, and exposes no session or text. `refused:<code>` requires a nonempty code; bare `refused`
+   or `refused:` is unreadable, so the lookup returns `unknown` with `lookup: unreadable acknowledgement`, never a confirmed refusal.
 4. **Sender keeps a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host keeps the request id, the target
-   machine and the credential in memory until the original envelope would have expired (at most 120 s, at most 64 entries per
-   credential, dropped on expiry or restart) and serves them to a new agent pipe op, `agent.receipt { request }`. Caller rules are
-   `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
-   refused; an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
-   unknown and sent nowhere. Rows for the op go in `agent-operations.md` and `local-pipe.md` when it lands.
-5. **Fleet tool.** After `unconfirmed`, `reply-session` asks `agent.receipt` up to three times, 5 s apart (about 40 s with each ask up to
-   10 s, while it holds its send lock; the whole lookup is capped at 45 s), and prints: delivered (confirmed by receipt); accepted when
-   the receipt is `queued` (exit 6, #3828); not delivered, with the code, only for a receipt `refused:<code>` (a); and for everything else
-   (`in-flight`, `pending`, `unconfirmed`, `unknown`, no answer, any lookup failure, b) uncertain, exit 2, with today's sentence. `unknown`
-   never means not delivered: the original may still arrive inside its 120 s. After 150 s, a host restart or no answer the send stays
-   uncertain and is never resent. This is not an exactly-once guarantee.
-
-**Limits that stay.** The journal is memory only (a restart forgets it, so a lookup after one is `unknown`); beyond the envelope's 120 s
-a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
-the known rare limit above. A lookup is refused when the mode is off or killed.
-
-**Slices** (each at most 400 lines, tests first): (1) receiver journal, the probe check and the answer, with spy tests that a probe never
-reaches delivery, a reply is not accepted as a probe and the reverse, and a tampered action fails the signature (an empty reply is
-also refused by `LiteDeliver`); (2) the sender's request record and `agent.receipt`; (3) `reply-session`.
-
-**Decided (owner; recorded by the Chief on #3875).** (a) A **strict probe**: a lookup only reads the outcome and never types; an
-unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
-journal is **memory only, 150 s**: a restart forgets it, and a lookup after one is `unknown`.
-
-## Receipt lookup for an unconfirmed send (design; slices 1 to 3)
-
-When a send ends `unconfirmed` (no acknowledgement in 10 s, the channel lost, or the mode switched off while waiting) the sender
-cannot say whether the text was typed, and `reply-session` prints "Delivery is uncertain; Receipt lookup is unavailable; do not
-resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). This section is the lookup. It changes
-no behavior until its slices land, and adds no envelope action: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
-
-**What already holds.** The envelope id is the request id. The receiver remembers `peer/request` for 150 s (in memory, at most 4,096
-ids, a restart forgets them), and a same-id offer from the same peer never types a second time: it is refused `replay` (or, with the
-lane, answered from the lane's own same-id query). An envelope lives 120 s. What is missing is an answer: `replay` does not say what the
-first attempt became, and the sender keeps nothing about what it sent.
-
-**Two different things, never mixed (a, b).** A lookup can fail in two ways that look alike and mean opposite things.
-
-* **(a) The journaled outcome of the first attempt.** Only an answered receipt (`status: "receipt"`) carries it, in `code`. If that code
-  is `refused:<code>`, the first attempt really was refused and nothing was typed: this is the only case a sender may call "not delivered".
-* **(b) Anything that goes wrong with the lookup itself.** A `refused` acknowledgement to the probe (`off` or killed, `rate`,
-  `notPeer`, `notSameAccount`, `malformed`, `busy` (the replay memory is full), `peerError`, `lite-action` from a host that does not know the probe, any envelope code), a timeout, a lost
-  channel, an offline host, an unreadable answer, or `status: "unknown"`. Nothing was learned and the text may have been typed: the send
-  stays uncertain. A lookup result never feeds `reply-session`'s busy retry or the Home Assistant fallback, and never invites a resend.
-
-**The design.**
-
-1. **Receiver journal.** Beside the replay id the receiver records what the first attempt became, exactly as it acknowledged it and
-   nothing stronger: `in-flight`, `delivered`, `refused` with its code, or the lane's `pending`/`queued`/`unconfirmed`. If delivery throws
-   or is cancelled after keys may have gone, the journal records `unconfirmed` (code `deliveryFailed`), never `refused`. The same 150 s
-   and 4,096 bounds; no text, no name. A refusal at the door, before an id is remembered (mode, channel, signature, lifetime), is not
-   recorded, and a probe of it answers `unknown`. The journal entry also keeps the signed principal of the original request (the session,
-   or a script's identity), so only the same sender on the same peer host can read it, not another session on that host.
-2. **A probe that never types.** A lookup is a new signed lite envelope carrying the existing `session.read` action (in the lite profile
-   it means only this; `LiteProfile.Check` still accepts only `session.reply`, and the probe check accepts only `session.read`, so
-   neither is taken for the other), the original request id in the signed `request` field, and empty data, sealed by the same device
-   and agent signing key. A probe with text is refused `malformed`. The receiver checks it like any lite envelope, then only looks the
-   id up: it never reaches delivery, and never adds the id to the replay memory (a replayed probe only reads again). Probes have their
-   own budget, 6 a minute per asking peer and request id, apart from the pair's delivery budget. An old host refuses the probe as
-   `lite-action` (case b). A later change to the probe is a different action or answer status, never a silent reinterpretation.
-3. **The answer.** `status: "receipt"` with `code` the recorded outcome (`delivered`, `refused:<code>`, `pending`, `queued`,
-   `unconfirmed`, `in-flight`), or `status: "unknown"` with no code; `request` is the asked id. A receipt tells the same sender nothing the
-   original acknowledgement did not already, and exposes no session or text.
-4. **Sender keeps a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host keeps the request id, the target
-   machine and the credential in memory until the original envelope would have expired (at most 120 s, at most 64 entries per
-   credential, dropped on expiry or restart) and serves them to a new agent pipe op, `agent.receipt { request }`. Caller rules are
+   machine and the credential in memory until the original signed `issuedAt + 120 s`, not 120 s after the acknowledgement wait.
+   There are at most 64 entries per credential and 256 total per sender; either cap drops the oldest remembered entry in its scope.
+   Every record insertion and lookup prunes expired entries across all credentials; restart forgets them all.
+   The host serves these records to a new agent pipe op, `agent.receipt { request }`. Caller rules are
    `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
    refused; an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
    unknown and sent nowhere. Rows for the op go in `agent-operations.md` and `local-pipe.md` when it lands.
@@ -251,7 +196,7 @@ journal is **memory only, 150 s**: a restart forgets it, and a lookup after one 
 2. Then run `agent-bridge-host agents lite kill [--profile <name>]` (L6) at a machine's own command line; it is
    refused inside an agent session. It turns that machine off at once: it saves a new kill epoch, sets
    `agentMessaging.remote` to `off` and cancels the sends in flight there (they end `unconfirmed`). If the setting
-   cannot be written (another part of `config.json` is invalid), the kill record holds the
+   cannot be written (any section of `config.json` has a problem, `agentMessaging` or a name read as it included), the kill record holds the
    machine off (the command exits 0 when it does; it exits 1 only if messaging is still on afterwards), across restarts, until a start can write the setting off. Within about 5 seconds the running host
    tells each host the relay lists as present on this account, which turns off too; it retries a host that
    answers with an error or has not taken the epoch. A kill is believed only from such a host whose channel key

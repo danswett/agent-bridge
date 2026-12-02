@@ -11,7 +11,7 @@ using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-public sealed class FleetFindTests : IDisposable
+public sealed partial class FleetFindTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "abfind-" + Guid.NewGuid().ToString("N")[..8]);
     static readonly DateTimeOffset Started = new(2026, 11, 7, 12, 0, 0, TimeSpan.Zero);
@@ -20,9 +20,11 @@ public sealed class FleetFindTests : IDisposable
     const string Uuid = "12345678-90ab-cdef-1111-111111111111";
     readonly AgentCredentials store;
     readonly List<string> audited = [];
+    readonly Xunit.Abstractions.ITestOutputHelper output;
 
-    public FleetFindTests()
+    public FleetFindTests(Xunit.Abstractions.ITestOutputHelper output)
     {
+        this.output = output;
         Directory.CreateDirectory(root);
         store = new AgentCredentials(root, "machine1");
     }
@@ -70,6 +72,15 @@ public sealed class FleetFindTests : IDisposable
         new(id, online, name is null ? [] : [new FleetSession(Node, name, "working", Started, "s-" + id)], truncated, verified);
 
     static JsonElement Body(object o) => JsonSerializer.SerializeToElement(o);
+
+    static async Task AttachAsync(RelayFleetRoster reader, RelayClient client)
+    {
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Changed() { if (client.RegistrySnapshot is not null) { ready.TrySetResult(); } }
+        client.RegistryChanged += Changed;
+        try { client.StartRegistryStream(); Changed(); await ready.Task.WaitAsync(TimeSpan.FromSeconds(10)); reader.Attach(client); }
+        finally { client.RegistryChanged -= Changed; }
+    }
 
     async Task<JsonElement> Find(FleetList op, object data) =>
         JsonSerializer.SerializeToElement(await op.FindAsync(Hello(AgentProtocol.ScopeRead), Body(data)), Web);
@@ -560,6 +571,57 @@ public sealed class FleetFindTests : IDisposable
         Assert.Null(RosterFields.Check(sent[2], "fixture", out _, out _, out _));
     }
 
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false, "builder", false)]
+    [InlineData(true, "builder", true)]
+    [InlineData(true, "reviewer", true)]
+    [InlineData(true, "lead", true)]
+    [InlineData(true, "helper", true)]
+    [InlineData(true, "boss", false)]
+    public async Task Display_metadata_crosses_the_native_registry_wire_without_weakening_content_or_live_row_gates(bool advertised, string role, bool shown)
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "publisher", "host");
+        Assert.Contains(DisplayRoles.RelayCapability, host.Relay.Capabilities);
+        var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1)] };
+        var publication = new FleetPublication(source, host.Id, share: true, name: _ => "Build api-fix",
+            displayRole: (_, _) => role);
+        var disconnected = new TaskCompletionSource();
+        await publication.RunAsync(async (record, ct) =>
+        {
+            await host.Relay.RegistryPutAsync(record, ct);
+            disconnected.SetResult();
+        }, disconnected.Task, relaySupportsDisplayRole: advertised).WaitAsync(TimeSpan.FromSeconds(10));
+        var machine = Assert.Single(RelayFleetRoster.Parse(await host.Relay.RegistryGetAsync()));
+        Assert.Equal(shown ? role : null, Assert.Single(machine.Sessions).DisplayRole);
+        if (!OperatingSystem.IsWindows()) { return; }
+        var op = Op(machine);
+        foreach (var content in new[] { false, true })
+        {
+            var reply = JsonSerializer.SerializeToElement(await op.HandleAsync(Hello(AgentProtocol.ScopeRead),
+                Body(new { include = content ? "content" : null, page = new { } })), Web);
+            var row = Assert.Single(reply.GetProperty("sessions").EnumerateArray());
+            Assert.Equal(content, row.TryGetProperty("name", out _));
+            Assert.Equal(shown, row.TryGetProperty("displayRole", out _));
+            Assert.False(row.TryGetProperty("sessionRole", out _));
+        }
+        var offline = JsonSerializer.SerializeToElement(await Op(machine with { Online = false }).HandleAsync(
+            Hello(AgentProtocol.ScopeRead), Body(new { include = "content" })), Web);
+        Assert.False(offline.GetProperty("sessions")[0].TryGetProperty("displayRole", out _));
+    }
+
+    [Theory]
+    [InlineData("\"boss\"")]
+    [InlineData("null")]
+    [InlineData("42")]
+    [InlineData("{}")]
+    public void Invalid_display_role_wire_values_are_refused_not_trimmed(string raw)
+    {
+        var record = JsonDocument.Parse($$"""{"v":1,"machine":"fixture","epoch":"0123456789abcdef","seq":1,"at":"2026-12-01T00:00:00Z","truncated":false,"sessions":[{"id":"0123456789abcdef","node":"agent_bridge_0123456789abcdef","state":"idle","since":"2026-12-01T00:00:00Z","displayRole":{{raw}}}]}""").RootElement;
+        Assert.Equal("bad-record", RosterFields.Check(record, "fixture", out _, out _, out _));
+    }
+
     // #4745: as sessionId, sessionRole goes only to a relay that advertised it, and the relay takes only the known words.
     [Theory]
     [InlineData(false)]
@@ -710,7 +772,7 @@ public sealed class FleetFindTests : IDisposable
         await using var app = await relay.ConnectAsync(relay.TokenFor(1, "own"), "own-app", "app");
         await using var foreign = await relay.ConnectAsync(relay.TokenFor(2, "other"), "foreign-host", "host");
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
+        await AttachAsync(roster, own.Relay);
         var op = new FleetList(store, roster, audit: new AgentAuditLog(root));
         var reply = JsonSerializer.SerializeToElement(await op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { })), Web);
         Assert.Empty(reply.GetProperty("sessions").EnumerateArray());
@@ -757,7 +819,7 @@ public sealed class FleetFindTests : IDisposable
             Assert.Equal(Started.AddSeconds(20), metadata.LastSeen);
         }
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
+        await AttachAsync(roster, own.Relay);
         var chan = script ? new Chan() : Hello(AgentProtocol.ScopeRead);
         if (script) { store.Accept(chan, store.MintScript("roster-reader").Credential); }
         var op = new FleetList(store, roster, audit: new AgentAuditLog(root));
@@ -797,7 +859,7 @@ public sealed class FleetFindTests : IDisposable
         await Wait.UntilAsync(() => own.Relay.Known?.Any(k => k.Id == leaving.Id) == true, "the disconnected machine is known");
         var metadata = Assert.Single(own.Relay.Known!, k => k.Id == leaving.Id);
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
+        await AttachAsync(roster, own.Relay);
         var snapshot = await roster.ReadScopedAsync(default);
         Assert.Equal(own.Relay.AccountId, snapshot.FleetScope);
         var gone = Assert.Single(snapshot.Machines, m => m.Id == leaving.Id);
@@ -847,7 +909,7 @@ public sealed class FleetFindTests : IDisposable
             sessions = new[] { new { id = hex, node = "agent_bridge_" + hex, name = "SG Other", state = "idle", since = Started } },
         }));
         var roster = new RelayFleetRoster();
-        roster.Attach(own.Relay);
+        await AttachAsync(roster, own.Relay);
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(new FleetList(store, roster, audit: new AgentAuditLog(root)),
             new { sessionId = "agent_bridge_" + hex, fleetScope = other.Relay.AccountId, account = other.Relay.AccountId }));
         Assert.Contains("agent_bridge_" + hex, refusal.Message);
@@ -932,15 +994,17 @@ public sealed class FleetFindTests : IDisposable
     }
 
     [Fact]
-    public async Task A_truncated_live_machine_makes_the_answer_incomplete_even_with_a_verified_match()
+    public async Task A_truncated_live_machine_does_not_block_a_known_verified_id_elsewhere()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var device = new string('a', 32);
         var op = Op(M(device, true, "SG Quality", verified: true), M("b", true, null, truncated: true));
         var r = await Find(op, new { sessionId = Node });
-        Assert.Equal("incomplete", r.GetProperty("result").GetString());
-        Assert.Equal("b", r.GetProperty("machines")[0].GetString());
+        Assert.Equal("found", r.GetProperty("result").GetString());
+        Assert.Equal(device, r.GetProperty("session").GetProperty("machine").GetString());
         Assert.Equal("found", (await Find(op, new { sessionId = Node, machine = device })).GetProperty("result").GetString());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op,
+            new { sessionId = "agent_bridge_fedcba0987654321", machine = device }));
     }
 
     [Fact]

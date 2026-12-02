@@ -1,0 +1,8 @@
+{"Order":12,"Args":[],"Code":2,"Text":"slice-form-check: invalid arguments;","Usage":[
+  "  slice-form-check --body FILE --size-lines N",
+  "      Offline nine-field form linter. N is a caller-supplied normalized integer",
+  "      estimate (1..400), not cross-checked against the nonblank body size field.",
+  "      JSON missingFields are ordered; exit 0 = complete, 1 = missing/invalid fields,",
+  "      2 = invalid arguments or unreadable input. Non-authoritative: no placement,",
+  "      grant, label authority or verified size of a future PR. No live reads/writes."
+]}
