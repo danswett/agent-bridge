@@ -8,11 +8,13 @@ namespace AgentBridge.Quality.Tests;
 // and app-installer need them. The failure is recorded as a step of its own after them, so the job still ends red.
 public sealed class CiAppJobTests
 {
-    [Fact]
+    [Theory]
+    [InlineData("test-app-ci-checks.ps1")]
+    [InlineData("test-app-full.ps1")]
     [Trait("Category", "Process")]
-    public async Task Extracted_app_checks_preserve_arguments_evidence_and_failures_without_running_the_app_or_scanner()
+    public async Task Extracted_app_checks_preserve_arguments_evidence_and_failures_without_running_the_app_or_scanner(string fixture)
     {
-        var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "build", "test-app-ci-checks.ps1");
+        var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "build", fixture);
         var start = new System.Diagnostics.ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-File", script])
         {
             RedirectStandardOutput = true,
