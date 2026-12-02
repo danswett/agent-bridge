@@ -4,6 +4,84 @@
   "generatedBy": "tests/AgentBridge.Protocol.Tests/ProtocolVectors.cs",
   "contexts": {},
   "records": {
+    "FleetLaunchOffer": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "native-launcher-unavailable",
+          "json": {
+            "v": 1,
+            "launchRequest": false,
+            "agents": [],
+            "workspaces": []
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-v",
+          "json": {
+            "v": "many",
+            "launchRequest": false,
+            "agents": [],
+            "workspaces": []
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "FleetLaunchAgent": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "installed-native-agent",
+          "json": {
+            "id": "copilot",
+            "models": [
+              "gpt-6.1-sol"
+            ],
+            "efforts": [],
+            "contexts": []
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42,
+            "models": [
+              "gpt-6.1-sol"
+            ],
+            "efforts": [],
+            "contexts": []
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "FleetLaunchWorkspace": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "isolated-label-only",
+          "json": {
+            "label": "repo",
+            "isolate": true
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-label",
+          "json": {
+            "label": 42,
+            "isolate": true
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "LaunchRequest": {
       "direction": "client",
       "check": "LaunchProtocol.Check",

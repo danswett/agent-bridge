@@ -274,11 +274,10 @@ The relay's `registry-subscribe` and `registry-changed` (slice 2b) exist. `Fleet
 applies the 60 s `at` rule, `registry-changed` frames and `removed` purges the same way; it is not yet
 wired to `fleet.list`. Signature checks are still to come (#1776).
 
-* Each authenticated connection subscribes before its first snapshot and forces that publication,
-  subject to retained failed-put backoff. Source changes, removals, discovery clear and name/role commits
-  wake one serialized publisher through a bounded signal with a fixed 75 ms coalescing window;
-  later changes never extend that window. The observer drains independently of put I/O, and
-  changes during a put cause a newest-view recheck. Both discovery-held checks remain in place.
+* Each authenticated connection subscribes before forcing its first snapshot, subject to retained
+  failed-put backoff. Source changes, removals, discovery clear and name/role commits wake one serialized
+  publisher through a bounded signal and fixed 75 ms window; later changes never extend it. The observer
+  drains independently of put I/O; changes during a put trigger a newest-view recheck. Both discovery-held checks remain.
   Unchanged content gets a heartbeat every 20 s, with a new `seq` and current `at`; failed puts
   retain exponential backoff across reconnects and retry at its deadline even without source events.
   Timing starts at a source-observed change, not filesystem discovery; deterministic publication

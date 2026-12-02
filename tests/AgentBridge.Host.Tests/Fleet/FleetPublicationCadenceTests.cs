@@ -17,12 +17,12 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     TaskCompletionSource disconnected = new();
     Task? running;
 
-    public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock);
+    public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock, launchOffers: () => new(1, true, [], []));
     public Task InitializeAsync() => Task.CompletedTask;
     void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false)
     {
         disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles);
+        running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true);
     }
     Task Put(JsonElement record, CancellationToken token)
     {
@@ -55,7 +55,7 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
             await Put(record, token);
             if (++calls == 2) { await release.Task.WaitAsync(token); }
         });
-        await Read();
+        Assert.True((await Read()).GetProperty("launch").GetProperty("launchRequest").GetBoolean());
         await heartbeat;
         var coalescing = clock.Expect(75);
         source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
