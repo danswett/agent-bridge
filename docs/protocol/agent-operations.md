@@ -18,12 +18,13 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 
 ```text
 {
-  "sessions": [ { "machine", "machineName"?, "node", "state", "since", "secondsInState", "machineOnline", "name"?, "sessionRole"?, "sessionRoleTrust"? } ],
+  "sessions": [ { "machine", "machineName"?, "node", "state", "since", "secondsInState", "machineOnline", "name"?, "displayRole"?, "sessionRole"?, "sessionRoleTrust"? } ],
   "machines": [ { "machine", "state", "machineName"?, "lastSeen"?, "complete" } ]
 }
 ```
 
 - Only the caller's own account is listed; the relay sends no other account's machines, and the request carries no account or principal.
+- `displayRole` is the explicit host-recorded launcher claim (`lead`, `builder`, `reviewer`, `helper`), only on live rows. It is untrusted display metadata, independent of `sessionRole`, never inferred from names/titles or used as authority. Missing means unknown. Content-inclusive reads (including `Get-FleetList`) also retain native friendly names; neither field is scraped from agent workspaces.
 - Only those fields come back: no prompt or question text, paths or tokens. `name` is a person's text, so it is returned only with `include: "content"`. The additive `machines` field does not change the existing `sessions` projection; older clients may ignore it.
 - Sessions also carry optional observed evidence, following [the canonical contract](https://github.com/danswett/agent-bridge/issues/2688): `stale` (host-threshold boolean), `attention: {kind}`, `openAsks` (count), `unsentLength` (count), `unsentHash`, `observedAt`, `lastReplyAt`, `provenance`, and `senderVerified`.
 - Attention kinds are `none`, `question`, `approval`, `trust`, `permission`, `unknown`. A future kind reads as `unknown`; consumers must refuse action on unknown attention. Ingress rejects unknown kinds as `bad-record`.
@@ -85,7 +86,7 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 - ID-only lookup supersedes #2151/#2574's name lookup ([#3607](https://github.com/danswett/agent-bridge/issues/3607)); offline matches do not create a live duplicate. `model` is carried only when the authenticated roster supplies a string, never inferred from caller data or names. Missing model is omitted, so model-dependent callers fail closed.
 - `found.session.sessionId`, when present, is the full lowercase hyphenated UUID (`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`). The publisher carries the source session ID, only to a relay whose `ready` advertises the `rosterSessionId` capability ([roster.md](roster.md)), and the finding host verifies `node == "agent_bridge_" + sessionId.Replace("-", "")[..16]` before exposing it. Missing, noncanonical or mismatched values are omitted; consumers must refuse an unverified ID, never truncate or prefix-match a caller UUID. Existing 16-hex `id` and `node` are unchanged; no role ID or name-derived value is used.
 - Until #1776's signing and trusted reader integration lands no record is roster-verified. The temporary own-account exception returns `session.trust: "own-account"` (also `trust` on fresh `fleet.list` session rows) for messaging only; it never grants launches, stop or remote manage. Registry account and presence come from one connection snapshot and must still agree with the host's current identity account when the read completes; a switch refuses `notSameAccount`. Actual sends still check the same account and channel key matching the device id. Other unsigned matches remain `unverified`, without a routable node.
-- IDs are exact and untrimmed. A rename or successor reusing a name cannot retarget a lookup; names remain display text. Invalid selectors refuse before auditing or reading the roster. Role-ID routing and claims remain paused.
+- IDs are exact and untrimmed. A rename or successor reusing a name cannot retarget a lookup; names remain display text. Invalid selectors refuse before auditing or reading the roster. The historical role-ID pause is superseded for display-role metadata, canonical successor-stable role-ID/presentation binding and role-addressed routing by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026). Binding and routing remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
 - Same account, scope and refusal rules as `fleet.list`. Each accepted call invokes the same `AuditFleetList` hook.
 
 ### Historical name enrollment and replacement proposal (#2360)

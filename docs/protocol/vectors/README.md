@@ -7,6 +7,10 @@ a limit moved in one of them fails in the others. The specs ([v1-sessions.md](..
 and the other `v1-*.md` files) stay the contract. These files are its worked examples, and they
 are generated.
 
+`PendingMessage` and `SessionQueue` cover the opt-in host queue read. The PWA does
+not request or replay them yet; its Queue view remains deferred to
+https://github.com/danswett/agent-bridge/issues/4891.
+
 **#2468 coverage gap:** `sessions.json` still has the legacy reply vectors. The
 new request/result `mode`, reply `stage` and interim `queued` progress are covered
 by C# `ReplyModeTests`, not new shared vectors or PWA replay coverage. Adding their
@@ -130,7 +134,8 @@ replay until its entry goes.
 
 ## Payload size report
 
-Run `pwsh docs/protocol/vectors/report-payload-sizes.ps1` from the repository root.
+Run `dotnet run --project tools\AgentBridge.Quality -- payload-sizes` from the repository root
+(use `tools/AgentBridge.Quality` on Unix). The command is native .NET; it starts no PowerShell process.
 The read-only report prints each record type's minimum and maximum serialized UTF-8
 bytes and vector count as tab-separated columns, sorted by ordinal record name.
 It measures the compact `json` payloads in both `valid` and `refused`, not the
@@ -139,7 +144,7 @@ relaxed JSON escaping. Non-record fixtures (such as Noise and roster vectors) ar
 not message types and are excluded. Invalid JSON or malformed record vectors fail
 with the file name, before any report is printed.
 
-Use `-VectorPath <folder>` to measure another vector folder. This is measurement
+Use `--vector-path <folder>` to measure another vector folder. This is measurement
 only: there is no byte budget or CI gate.
 
 ## Regenerating

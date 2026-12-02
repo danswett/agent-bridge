@@ -571,6 +571,57 @@ public sealed partial class FleetFindTests : IDisposable
         Assert.Null(RosterFields.Check(sent[2], "fixture", out _, out _, out _));
     }
 
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false, "builder", false)]
+    [InlineData(true, "builder", true)]
+    [InlineData(true, "reviewer", true)]
+    [InlineData(true, "lead", true)]
+    [InlineData(true, "helper", true)]
+    [InlineData(true, "boss", false)]
+    public async Task Display_metadata_crosses_the_native_registry_wire_without_weakening_content_or_live_row_gates(bool advertised, string role, bool shown)
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "publisher", "host");
+        Assert.Contains(DisplayRoles.RelayCapability, host.Relay.Capabilities);
+        var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1)] };
+        var publication = new FleetPublication(source, host.Id, share: true, name: _ => "Build api-fix",
+            displayRole: (_, _) => role);
+        var disconnected = new TaskCompletionSource();
+        await publication.RunAsync(async (record, ct) =>
+        {
+            await host.Relay.RegistryPutAsync(record, ct);
+            disconnected.SetResult();
+        }, disconnected.Task, relaySupportsDisplayRole: advertised).WaitAsync(TimeSpan.FromSeconds(10));
+        var machine = Assert.Single(RelayFleetRoster.Parse(await host.Relay.RegistryGetAsync()));
+        Assert.Equal(shown ? role : null, Assert.Single(machine.Sessions).DisplayRole);
+        if (!OperatingSystem.IsWindows()) { return; }
+        var op = Op(machine);
+        foreach (var content in new[] { false, true })
+        {
+            var reply = JsonSerializer.SerializeToElement(await op.HandleAsync(Hello(AgentProtocol.ScopeRead),
+                Body(new { include = content ? "content" : null, page = new { } })), Web);
+            var row = Assert.Single(reply.GetProperty("sessions").EnumerateArray());
+            Assert.Equal(content, row.TryGetProperty("name", out _));
+            Assert.Equal(shown, row.TryGetProperty("displayRole", out _));
+            Assert.False(row.TryGetProperty("sessionRole", out _));
+        }
+        var offline = JsonSerializer.SerializeToElement(await Op(machine with { Online = false }).HandleAsync(
+            Hello(AgentProtocol.ScopeRead), Body(new { include = "content" })), Web);
+        Assert.False(offline.GetProperty("sessions")[0].TryGetProperty("displayRole", out _));
+    }
+
+    [Theory]
+    [InlineData("\"boss\"")]
+    [InlineData("null")]
+    [InlineData("42")]
+    [InlineData("{}")]
+    public void Invalid_display_role_wire_values_are_refused_not_trimmed(string raw)
+    {
+        var record = JsonDocument.Parse($$"""{"v":1,"machine":"fixture","epoch":"0123456789abcdef","seq":1,"at":"2026-12-01T00:00:00Z","truncated":false,"sessions":[{"id":"0123456789abcdef","node":"agent_bridge_0123456789abcdef","state":"idle","since":"2026-12-01T00:00:00Z","displayRole":{{raw}}}]}""").RootElement;
+        Assert.Equal("bad-record", RosterFields.Check(record, "fixture", out _, out _, out _));
+    }
+
     // #4745: as sessionId, sessionRole goes only to a relay that advertised it, and the relay takes only the known words.
     [Theory]
     [InlineData(false)]

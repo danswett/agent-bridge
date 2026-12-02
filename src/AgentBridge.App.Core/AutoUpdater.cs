@@ -612,7 +612,8 @@ public sealed class AutoUpdater
             field = null;
         }
         Keep();
-        log($"update: asked {outcome.ToString().ToLowerInvariant()}{(reason is null ? "" : $": {reason}")}{(now && code is not null ? $" ({code})" : "")}");
+        log($"update: asked {outcome.ToString().ToLowerInvariant()}{(reason is null ? "" : $": {reason}")}{(now && code is not null ? $" ({code})" : "")}"
+            + (outcome == UpdateOutcome.Refused ? $" (reason={code ?? RefusalCode(reason ?? "")})" : ""));
         Remember(outcome, reason, to, request, now ? code : null, step);
     }
 
@@ -1234,7 +1235,7 @@ public sealed class AutoUpdater
         if (why is not null && (why != lastWhyNot || saidAt is not { } said || now - said >= SayAgainAfter))
         {
             var link = why == HostGone ? $" (the app's link to it: {host.State}{(host.StateDetail is { } d ? $", {d}" : "")})" : "";
-            log($"auto-update: not installing updates: {why}{link}");
+            log($"auto-update: not installing updates: {why}{link} (reason={RefusalCode(why)})");
             saidAt = now;
         }
         // The machine no longer refusing: ReturnGrace before the backstop (ForcedAt).
@@ -1370,6 +1371,38 @@ public sealed class AutoUpdater
     // Null once the release has been handed to Velopack (which ends this process); NotNow if the
     // person chose not to; otherwise why it did not install, still on this version, host back.
     public async Task<string?> RestartToUpdateAsync(Func<string, Task<bool>>? confirm = null)
+    {
+        log("auto-update: manual Restart to update requested");
+        try
+        {
+            var why = await RestartToUpdateCoreAsync(confirm);
+            if (why is not null) { LogManualRefusal(why); }
+            return why;
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            log($"auto-update: manual Restart to update failed reason=exception: {e.Message}");
+            throw;
+        }
+    }
+
+    internal void LogManualRefusal(string why) =>
+        log($"auto-update: manual Restart to update refused reason={RefusalCode(why)}: {why}");
+
+    static string RefusalCode(string why) => why switch
+    {
+        NotNow => ManageReason.Cancelled,
+        NotInstalled or DevelopmentCopy or HostGone or SessionsUnread => ManageReason.Unavailable,
+        SwitchedOff => ManageReason.Disabled,
+        PolicyHold => UpdateCode.PolicyUnreadable,
+        _ when why.Contains("already being installed", StringComparison.Ordinal) => ManageReason.Busy,
+        _ when why.StartsWith("no update has been downloaded", StringComparison.Ordinal) => "not-downloaded",
+        _ when why.StartsWith("bridge profile ", StringComparison.Ordinal) => UpdateCode.OtherProfile,
+        _ when why.StartsWith("the update downloaded", StringComparison.Ordinal) => UpdateCode.ReleaseChanged,
+        _ => "install-refused",
+    };
+
+    async Task<string?> RestartToUpdateCoreAsync(Func<string, Task<bool>>? confirm)
     {
         if (updater.InstalledVersion is null) { return NotInstalled; }
         // One install at a time, this one or a device's from the tick: the loser must neither
@@ -1580,7 +1613,6 @@ public sealed class AutoUpdater
             {
                 fileBudget ??= await WaitForFilesAsync();
                 var nonFileWork = time.GetTimestamp();
-                if (local && host.State == LinkState.Connected) { await manager.WaitForUsageProbesAsync(); }
                 if (!local && await ProbeBusyAsync() is { } probe) { lastProbe = probe; Changed(); return NotNow; }
                 lastProbe = null;
                 var vetted = await VetAsync(asked, local);
@@ -1603,6 +1635,7 @@ public sealed class AutoUpdater
             installing = true;
             Changed();
             log($"auto-update: installing {to}, as {because}");
+            if (local) { log("auto-update: abandoning usage probes for the manual install"); }
             // The same budget, so the entry check reuses the clear scan just made; the last scan
             // runs after the stop's waits, right before the handoff (#2884 review).
             await manager.StopAndApplyAsync(() =>
@@ -1618,7 +1651,7 @@ public sealed class AutoUpdater
                 // release chosen, from the source it was chosen on, is applied (Copilot, r4487830884).
                 if (updater.Ready != to || updater.Source != source) { throw new PackageReplacedException(); }
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
-            }, preflight, waitForFiles: false, fileBudget: fileBudget);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: local);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What
@@ -1651,7 +1684,11 @@ public sealed class AutoUpdater
         catch (InstallRefusedException e)
         {
             installing = false;
-            if (e.Hold) { HoldOver(); Changed(); return NotNow; }
+            if (e.Hold)
+            {
+                log($"auto-update: deferring {to} reason=not-quiet: the install conditions changed before handoff");
+                HoldOver(); Changed(); return NotNow;
+            }
             if (request is null) { Refused(e.Message); }
             else { End(UpdateOutcome.Refused, e.Message, e.Code); }
             HoldOver(); Changed(); return e.Message;
@@ -1685,7 +1722,7 @@ public sealed class AutoUpdater
             if (asked && host.Status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
             if (manager.UpdateUnderWay) { throw new UpdateUnderWayException(); }
             if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow()) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
-            if (local && WaitingOnYou != confirmed) { throw new InstallRefusedException(NotNow); }
+            if (local && WaitingOnYou != confirmed) { throw new InstallRefusedException("the sessions changed after confirmation; choose Restart to update again"); }
             if (updater.Ready != to || updater.Source != source || Stale()) { throw new PackageReplacedException("while validating the install"); }
         }
 
