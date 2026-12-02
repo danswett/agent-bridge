@@ -81,6 +81,10 @@ using AgentBridge.Transport;
 // live in the product's own folder (Identity.DefaultRoot), never agent-ha-bridge's. --relay
 // defaults to AGENT_BRIDGE_RELAY, then to the relay the profile signed in to.
 
+// The dedicated console's bootstrap never opens a profile or starts a serving host.
+if (args is ["--session-console", var consolePipe] && OperatingSystem.IsWindows())
+{ return WindowsAgentStarter.RunConsoleClient(consolePipe); }
+
 // Device names carry characters outside the console's legacy code page ("iPhone · Agent Bridge"),
 // which a redirected log otherwise records as replacement characters.
 Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -1304,7 +1308,9 @@ async Task<int> ServeAsync(HostHandover handover)
 LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, AttachmentStore? attachments, SessionTransfers transfers, DeliveryGate deliveryGate, IRestorePending restore, ILaunchCredentials? credentials, IDiagnosticsJournal journal, string machineName, AgentAuditLog audit, Func<string, bool> hooksNotSetUp)
 {
     foreach (var problem in settings.LaunchProblems) { Log($"config.json: {problem}"); }
-    IAgentStarter starter = OperatingSystem.IsWindows() ? new WindowsAgentStarter() : new UnsupportedPlatformStarter();
+    IAgentStarter starter = OperatingSystem.IsWindows()
+        ? new WindowsAgentStarter(settings.Launch.HiddenConsole)
+        : new UnsupportedPlatformStarter();
     IAgentHaBridgeProbe probe = new ReadOnlyGate(g5, ReadOnlyReason());
     IConsoleInjector injector = OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens();
     // Lives as long as the launcher; the 15 s is the HTTP client's last-resort timeout for the account check.

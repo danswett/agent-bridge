@@ -64,7 +64,18 @@ function Write-Trx([string]$Directory, [string]$Assembly, [string[]]$Outcomes, [
 </TestRun>
 "@ | Set-Content (Join-Path $Directory "$Assembly.trx")
 }
+# Linux PATH entries can expose multiple native dotnet applications.
+function Get-Command([string]$Name, [string]$CommandType) {
+    $applications = @(Microsoft.PowerShell.Core\Get-Command $Name -CommandType $CommandType)
+    $applications
+    $applications[0]
+}
 function dotnet {
+    if ($args -contains 'dotnet-test-command') {
+        if ($script:scenario -eq 'command-error') { $global:LASTEXITCODE = 2; return }
+        & (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source @args
+        return
+    }
     $script:calls.Add(@($args))
     $script:processors.Add([string]$env:DOTNET_PROCESSOR_COUNT)
     $global:LASTEXITCODE = 0
@@ -159,6 +170,8 @@ try {
     }
     '<Solution><Project Path="Example.Tests.csproj" /><Project Path="Other.Tests.csproj" /></Solution>' | Set-Content 'all.slnx'
     '{"solution":{"path":"all.slnx","projects":["Example.Tests.csproj","Other.Tests.csproj"]}}' | Set-Content 'selected.slnf'
+    $r = Run-Case 'command-error'
+    Assert ($r.Code -ne 0 -and -not $r.Calls.Count -and $r.Message -like '*crash-diagnostic test command failed*') 'a failed native command builder never starts coverage or tests'
     $r = Run-Case 'green'
     Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 1 -and -not $r.Summary) 'a successful first attempt never retries'
     $r = Run-Case 'recovered'

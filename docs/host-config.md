@@ -61,6 +61,16 @@ commands, durable request replay checks and actual-config revision/undo conflict
 checks. No receiver uses this seam yet, and no existing config-write or
 agent-session guard changes.
 
+Cooperating config writers take a profile-local exclusive `config.json.lock`
+file lease before reading and keep it through replacement: CLI set/unset and
+workspace changes, local-app patches, and migration/rollback config commits.
+Workspace admission retains its existing named mutex as well. The file lease
+also covers processes in different Windows sessions; contention refuses rather
+than reading an old file and later overwriting another person's choices.
+The future audited laneDelivery writer must hold this same lease across its
+snapshot, journal intent, config commit and terminal fact. This lease supplies
+serialization, not person authority, and does not change any caller guard.
+
 ## What is read at start, and what is read again
 
 A setting is read **once, when `serve` starts**, unless it is listed below. Editing it, breaking `config.json` or deleting
@@ -287,6 +297,7 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `fleet.share` | `true` | Share this host's allow-listed session registry with its own account through the relay. `false` publishes an empty list: online with no sessions. Invalid or unreadable configuration disables sharing and reports a configuration problem. Restart-only; change through the existing `config set fleet.share false` command. Names come only from the host-owned fleet-name setting, never titles, prompts or folders |
 | `fleetNames.launchRule` | `"on"` | `"on"` allows explicit fleet names for new sessions: 1-64 ASCII `A-Za-z0-9 _.+()-` with no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check; [roster-anchor R3a](design/roster-anchor.md#6-implementation-slices-dependency-order)); `"off"` refuses named launches. Absent means on; any other value or an unreadable file fails closed. In the Windows app, Settings > **Allow fleet names for new sessions** saves this same key through the person-only local settings path. Agent sessions cannot change it. Applies to the next launch without restart; existing names, self-rename refusals and trust are unchanged |
 | `launch.enabled` | `true` | Launching from other devices at all. `false` leaves `sessions.launch` out of `hello` |
+| `launch.hiddenConsole` | `true` | Hide host-launched Windows consoles; a person at the machine can select visible consoles with `agent-bridge-host config set launch.hiddenConsole false`. Restart the host to apply; CLI sign-in stays visible |
 | `launch.workspaces` | `[]` | **The approved folders.** A new session starts only in one of these, and a session is resumed only if it ran in one of these folders itself (or in a worktree this host or agent-ha-bridge made for an isolated one), as agent-ha-bridge has it: not in a folder below one. Each is a path, or `{ "path", "label", "isolate" }`. `path` is absolute (`~` is the home folder); `label` defaults to the folder's name, and is what a client names; `isolate: true` starts each new session in a git worktree of its own ([host-launch.md](host-launch.md#isolation)). A folder that does not exist, or a system folder (Windows, Program Files, ProgramData, temp, a drive root), is not offered. At most 64 |
 | `launch.defaultWorkspace` | first | The label a launch gets when it names none |
 | `launch.defaultAgent` | `auto` | `auto` (the first installed of Agency, Copilot, Claude, Codex) or one of `agency`, `copilot`, `claude`, `codex` |

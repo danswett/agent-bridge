@@ -33,6 +33,7 @@ public sealed class DeliveryDispatchPumpTests
         public readonly List<string> Sent = [], Logs = [];
         public readonly List<string> SentText = [];
         public readonly DeliveryGate Gate;
+        public DeliveryJournal? Journal;
         public readonly LaneComposition Lane;
         public DeliveryDispatchPump Pump;
         public bool Idle = true, Flag = true, FailWrite;
@@ -45,7 +46,7 @@ public sealed class DeliveryDispatchPumpTests
             Gate = new(Clock);
             Lane = new(() => { SettingsReads++; return new AgentMessagingSettings { LaneDelivery = Flag }; }, () => true, Gate, this,
                 new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, true); }, Clock),
-                "unused", Logs.Add, Clock, () => { Opens++; return new(new byte[32],
+                "unused", Logs.Add, Clock, () => { Opens++; return Journal = new(new byte[32],
                     _ => { if (FailWrite) { throw new IOException("fake disk"); } }, _ => { }); },
                 () => new(new byte[32], _ => { }, _ => { }),
                 recovery: recovery ? _ => (() => true, () => false) : null);
@@ -110,8 +111,9 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Empty(f.Sent); Assert.True(f.Reads > 0);
         f.Idle = true; f.Sessions.Change();
         await f.Pump.WhenIdleAsync();
-        Assert.Equal(["t", "t"], f.Sent);
-        Assert.Collection(f.SentText, text => Assert.Contains(first.ToString(), text), text => Assert.Contains(second.ToString(), text));
+        Assert.Equal(["t"], f.Sent);
+        Assert.Equal([first.ToString(), second.ToString()], DeliveryEnvelope.Parse("t", Assert.Single(f.SentText), f.Journal!.VerifyHandoff)
+            .Where(e => e.Header is not null).Select(e => e.Header!.Id));
         var reads = f.Reads;
         f.Clock.Advance(TimeSpan.FromSeconds(20));
         await f.Pump.WhenIdleAsync();
@@ -132,8 +134,9 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(1, f.Reads); Assert.Empty(f.Sent);
         release.SetResult();
         await f.Pump.WhenIdleAsync();
-        Assert.Equal(["t", "t"], f.Sent);
-        Assert.Collection(f.SentText, text => Assert.Contains(first.ToString(), text), text => Assert.Contains(second.ToString(), text));
+        Assert.Equal(["t"], f.Sent);
+        Assert.Equal([first.ToString(), second.ToString()], DeliveryEnvelope.Parse("t", Assert.Single(f.SentText), f.Journal!.VerifyHandoff)
+            .Where(e => e.Header is not null).Select(e => e.Header!.Id));
     }
 
     [Fact]

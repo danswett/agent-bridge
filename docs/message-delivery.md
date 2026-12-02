@@ -4,7 +4,7 @@ rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 686754007
 
 With the flag on, an authorized busy Copilot send with a verified process binding is held in the **host's** protected queue as `queued`.
 `reply-session.ps1` returns exit 6: accepted, not yet delivered; never resend or fall back to Home Assistant.
-Normal priority waits for a positively idle session and empty input box, then makes one fenced, journaled handoff.
+Normal priority waits for a positively idle session and empty input box, then makes one fenced, journaled batch handoff.
 The [urgent CLI and capability path](protocol/agent-lite.md#urgent-cli-and-priority-authority) can steer a working Copilot at its next tool boundary, with the same empty-composer and protected-prompt fences.
 This is node-bound durable acceptance, not native Ctrl+Q submission: all native queue capabilities remain Unknown.
 A restart recovers authenticated never-handed-off payloads after rechecking account, process and current launch/grant authority.
@@ -30,8 +30,7 @@ still demotes agent urgent, without evicting another message. Authorization, jou
 failure and final typing fences still fail closed.
 The core group now adds protected durable payload recovery and startup pump resumption.
 Offers without a positive process start stamp remain memory-only `pending`; no recovery guesses a process.
-Batched safe-point draining, per-sender abuse
-coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
+Per-sender abuse coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
 `DeliveryQueueStore` keeps one atomically
@@ -49,7 +48,22 @@ Recovery supplies no receiver capability: recovered agent urgent must pass the e
 Startup dispatch waits until both app Stop checks pass, reply fences are installed and the host serves.
 Recovery preserves latest lane-entry order, latches observed revocation and shares per-agent discovery resolution.
 A discovery event inside the disabled-probe cooldown retains one deferred wake, rather than losing the final transition.
-Draining and per-sender retention/coalescing remain dependent work; this core group stays draft until they are complete.
+Per-sender retention/coalescing remain dependent work; this core group stays draft until they are complete.
+
+At a safe point, production dispatch takes a FIFO prefix of the selected urgent or
+queueable lane, preserving owner/system/agent urgent precedence, into one submission.
+The burst budget is 16 KiB UTF-8 including framing and maximum sequence-stamp space;
+an existing oversized single head still goes alone. This is not an admission cap:
+the remainder stays queued for subsequent safe points. Each member retains its
+original sender, UUID, body, timestamp and sequence, all final authority fences must
+pass, and every handoff reservation flushes before any batch keys go. A partial
+reservation failure types nothing; reserved UUIDs stay conservatively unconfirmed
+and never replay, while never-reserved items remain recoverable.
+One recorded batch prompt confirms its individual members; an uncertain result
+never retries the batch or invents per-item delivery. Inline frames use spaces, not
+terminal control characters: attribution requires a verified exact-length predecessor
+and each member's own session-bound journal MAC. An agent-containing batch spends
+one target handoff slot; a full window never blocks an owner/system-only prefix.
 
 **Queue-before-rate (Nov 30, 2026 PT, Chief-approved policy):** a lane-eligible
 Copilot offer enters the host queue even after six other offers.
@@ -75,24 +89,47 @@ possible retirement growth, so an acknowledgement fits even for tiny capsules.
 Explicit host acknowledgement commits ciphertext retirement; a socket send never does.
 No runtime caller, backend registration or capability advertisement uses it.
 Its document ceiling and retained receipts are foundation bounds, not approved
-production retention or the complete never-full solution. Durable admission,
+production retention or the complete never-full solution. Production admission,
 relay wire/reconnect and durable host-lane integration remain separate slices.
 An optional `messageTtl` (unset by default) expires queued entries on queue operations,
 committing sender-scoped `failed:expired` receipts before returning or forwarding.
 Expiry means no host acknowledgement committed before the TTL transition, not proof
 that the host never wrote the message: an acknowledgement may be late or lost.
 Retries must keep the original request id; never resend an expired message under a new id.
-Receipts are never purged: document bytes still impose a permanent mailbox lifetime
-ceiling. Configurable admission quotas, sender fairness, account ceilings and timed
-receipt retention remain deferred; no production limit or retention policy is activated.
+Optional `RelayMessageBounds` limits queued capsule bytes/count per target-host mailbox
+and per sender host within that mailbox, across principals/sessions. All are unset by
+default; an optional sender share (1-99%) of configured target bounds reserves capacity
+for other senders. A new over-bound offer fails `queue-bound`, never evicting accepted
+entries; retries keep their receipt. Terminal entries free admission quota, not document
+space. Receipts are never purged: account ceilings and timed retention (including a
+distinct expired-retention lookup) remain deferred. No production policy is activated.
 
 `DurableMessageCapsule` is an unwired, independently decryptable encryption-only
 foundation using existing P-256 device agreement, HKDF-SHA256 and AES-256-GCM.
 Versioned AAD binds account, sender host/principal, target host/session/incarnation
 and request. Missing or changed target keys refuse visibly; no resealing occurs.
-Decryption is not sender authentication or delivery authority. The separate durable
-admission profile (sender proof/signature/hash and current account/kill/device/grant
-checks) and host lane adapter remain deferred. No priority,
+Decryption is not sender authentication or delivery authority. `DurableMessageAdmission`
+is a separate unwired, pure agent-message profile; it does not call the lite validator.
+Callers supply the binding used to open the capsule, its claim/body/evidence, and a
+trusted current snapshot (account, both device approvals, kill switches, exact target
+incarnation, applicable unexpired/unrevoked grant and roster-bound sender keys).
+The hostSign signs `Framing.F` of the ASCII label `agent-bridge durable message admission v1`
+and default UTF-8 JSON of `DurableMessageClaim`, in declaration order. The existing
+`Wire.ProofMac` uses a 32-byte HKDF-SHA256 key from sender/target static ECDH,
+with SHA-256 of those framed bytes as salt/nonce. HKDF info is `Framing.F` of
+`agent-bridge durable message device proof v1`, account, sender-host and target-host
+UTF-8 bytes: relay-connect challenges cannot mint this proof. The MAC also binds
+the account. Strict low-S P-256 signatures and SHA-256 bind the
+principal, request, exact target, action and body. These are not lite envelopes.
+Fixed `CapsuleException.Code` refusals are `binding`, `principal`, `action`, `signature`,
+`device-proof`, `body-hash`, `account`, `killed`, `device-approval`, `target-incarnation`
+and `grant`; no refusal returns an admitted message. Device-key agreement failures
+(including an unavailable provider) refuse as `device-proof`. The result carries only a
+copied body and authenticated identities, never a priority/approval/renewal command.
+This is not acceptance storage, lane admission or permission to type: adapters must
+retain acceptance evidence, deduplicate reoffers and recheck current authority and
+no-answering fences. This stateless check itself can admit the same request again.
+Production key discovery/rotation and host lane adapter remain deferred. No priority,
 prompt approval, grant renewal or `agentStoreForwardV1` advertisement is enabled.
 
 `RelayTargetKeyStore` is an inert conditional store, rechecking an authenticated
@@ -210,8 +247,13 @@ and only the agent's clock. Fix without CLI changes: self-describing deliveries,
   skeleton matching is deferred to [#3583](https://github.com/danswett/agent-bridge/issues/3583);
   no look-alike list is substituted.
   **`n`** counts UTF-16 units: `héllo 👍` is `n=8`.
-- **Parser:** a header counts only at the start of a turn or right after `\n\n`. Its body is the next
-  `n` units (the host types one collapsed line, so `n` is known). The rest, up to the next header, is
+- **Parser:** a candidate header starts a turn or follows `\n\n`. An inline batch header may also
+  follow one or more spaces immediately after a verified predecessor's exact `n` body units.
+  An unverified or length-mismatched predecessor cannot introduce this inline boundary.
+  Every member independently needs its own session-bound journal `handoff` verification, including
+  its body MAC, before attribution; a verified predecessor never authenticates the next member.
+  A candidate's body is the next `n` units (the host types one collapsed line, so `n` is known).
+  The rest, up to the next header, is
   `from=console` text kept verbatim, blank lines included: words typed at the machine, which the
   host never sees. **Change:** the ruling labels those `owner`; the host cannot see who typed them.
   If `n` does not match, the body runs to the next `\n\n` and the entry is flagged.
@@ -281,8 +323,10 @@ drop record survives a restart.
 The production scheduler is wired, but native queue qualification/submission remains unwired. All table entries remain
 Unknown: queueable working sessions wait in the host; positively idle/empty sessions may use Enter.
 Worker protocol v2 refuses older key-plan headers; an older worker refuses v2 before any keys.
-- **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one at a time
-  via `DeliveryGate`, by class (owner, system, agent), then arrival. There is no per-target
+- **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one prefix
+  submission at a time via `DeliveryGate`, under the burst budget above. The prefix preserves class
+  precedence (owner, system, agent), then arrival within each class; every selected member's current
+  authority and the whole ordered prefix are fenced again before keys. There is no per-target
   item-count refusal or capacity demotion; owner precedence does not discard other work.
 - Urgent (owner/system or person-capable agent) bypasses `RequireIdle`: session state must be positively known (working or idle)
   AND the input box positively known EMPTY. Unknown state, unknown box or half-typed words = wait, no keys.

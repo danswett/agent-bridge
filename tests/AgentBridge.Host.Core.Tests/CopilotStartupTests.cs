@@ -23,8 +23,10 @@ public sealed class CopilotStartupTests
         }
     }
 
-    [Fact]
-    public async Task A_startup_published_during_the_process_scan_is_seen_in_that_pass()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_startup_published_during_the_process_scan_is_seen_in_that_pass(bool preparing)
     {
         using var f = new Fixture();
         var at = f.Time.GetUtcNow();
@@ -33,8 +35,9 @@ public sealed class CopilotStartupTests
         listing.OnObserve = () =>
         {
             listing.Processes.Add(new("copilot", 100, at, Cli));
-            launches.Add(new(Id, 100, at, at.AddMinutes(10)));
+            launches.Add(new(Id, preparing ? 0 : 100, at, at.AddMinutes(10)));
         };
+        if (preparing) { Fixture.Append(f.CopilotSession(Id, 100, lockWrite: at), Copilot.User("old resume", 1)); }
         await using var source = new SessionSource(f.Options(), listing, f.Time);
         source.PendingCopilotLaunches = () => launches.ToArray();
         await source.RefreshAsync();
