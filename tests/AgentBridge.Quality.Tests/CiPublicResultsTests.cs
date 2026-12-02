@@ -45,8 +45,15 @@ public sealed class CiPublicResultsTests
 
     [Fact, Trait("Category", "Process")]
     public async Task Published_test_results_carry_class_method_outcome_and_times_only()
+        => await RunScript("test-public-results.ps1");
+
+    [Fact, Trait("Category", "Process")]
+    public async Task Product_crash_check_accepts_only_successfully_staged_sanitized_hang_results()
+        => await RunScript("test-product-crash.ps1");
+
+    private static async Task RunScript(string name)
     {
-        var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "test-public-results.ps1");
+        var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", name);
         var start = new ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-File", script]) { RedirectStandardOutput = true, RedirectStandardError = true };
         using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
         var output = process.StandardOutput.ReadToEndAsync();
@@ -56,7 +63,7 @@ public sealed class CiPublicResultsTests
         catch (OperationCanceledException)
         {
             process.Kill(entireProcessTree: true);
-            Assert.Fail("quality/test-public-results.ps1 did not finish in 180 s.");
+            Assert.Fail($"quality/{name} did not finish in 180 s.");
         }
         Assert.True(process.ExitCode == 0, $"{await output}\n{await error}");
     }
