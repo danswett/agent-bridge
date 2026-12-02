@@ -46,8 +46,10 @@ The capsule/profile and key-discovery cut must precede production admission.
 The inert `DurableMessageCapsule` encryption sub-slice is implemented separately
 from Noise: P-256 ephemeral agreement, HKDF-SHA256 and AES-256-GCM, with target
 incarnation additionally bound in AAD. It neither verifies the sender nor admits
-a message. The durable admission profile and authenticated key records remain
-unimplemented; no production caller uses the capsule.
+a message. Inert authenticated key records now use conditional shared storage and
+the current trusted roster's hostSign; record versions advance monotonically and
+stale sender versions fail visibly. ECDH replacement changes host identity and
+remains deferred, as do the durable admission profile and production wiring.
 
 Existing lite envelopes expire after 120 seconds and require a present sender.
 Do not extend or bypass that validator to drain an old queue. Define and review
