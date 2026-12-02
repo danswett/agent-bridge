@@ -63,6 +63,8 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
                     new(e.Request, e.SenderHost, e.Principal, e.Session, e.Capsule!.ToArray()), e.AcceptedAt)).ToArray();
         }, ct);
 
+    internal bool IsExpired(Delivery delivery) => IsExpired(delivery.AcceptedAt, clock.GetUtcNow());
+
     // The host argument must be the acknowledging socket's authenticated device, not message input.
     public Task<Receipt> AcknowledgeAsync(string account, string host, Guid request, CancellationToken ct = default) =>
         AcknowledgeAsync(account, host, request, null, ct);
@@ -103,7 +105,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             foreach (var delivery in heads)
             {
                 ct.ThrowIfCancellationRequested();
-                if (IsExpired(delivery.AcceptedAt, clock.GetUtcNow())) { continue; }
+                if (IsExpired(delivery)) { continue; }
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5), clock);
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
                 try

@@ -9,9 +9,10 @@ namespace AgentBridge.Transport.Tests;
 public class RelayMessageHandlersTests
 {
     const string Host = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Sender = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    static RelayMessageQueue Queue(IRosterStore store) => new(store, NullLogger<RelayMessageQueue>.Instance);
-    static RelayMessageHandlers Handler(IRosterStore store, Peer peer, FakeTimeProvider? clock = null) =>
-        new(Queue(store), peer, NullLogger<RelayMessageHandlers>.Instance, clock);
+    static RelayMessageQueue Queue(IRosterStore store, FakeTimeProvider? clock = null, TimeSpan? ttl = null) =>
+        new(store, NullLogger<RelayMessageQueue>.Instance, clock, messageTtl: ttl);
+    static RelayMessageHandlers Handler(IRosterStore store, Peer peer, FakeTimeProvider? clock = null, TimeSpan? ttl = null) =>
+        new(Queue(store, clock, ttl), peer, NullLogger<RelayMessageHandlers>.Instance, clock);
     static Task Put(RelayMessageHandlers handler, Guid request, string session = "a", string host = Host) =>
         handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-put", request, host,
             session, principal = "principal", capsule = "AQID", account = "8", senderHost = Host }));
@@ -21,6 +22,40 @@ public class RelayMessageHandlersTests
         handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-ack", request, host = Host, session }));
     static string? State(Peer peer) => peer.Replies.Last().GetProperty("state").GetString();
     static string? Error(Peer peer) => peer.Replies.Last().GetProperty("error").GetString();
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Expired_retry_or_ack_reports_the_receipt_reason(bool acknowledge)
+    {
+        var store = new Store(); var clock = new FakeTimeProvider(); var ttl = TimeSpan.FromMinutes(10);
+        var sender = new Peer(Sender); var handler = Handler(store, sender, clock, ttl);
+        var request = Guid.NewGuid(); await Put(handler, request);
+        Assert.False(Assert.Single(sender.Replies).TryGetProperty("reason", out _));
+        clock.Advance(ttl);
+        var peer = acknowledge ? new Peer(Host) : sender;
+        if (acknowledge) { await Ack(Handler(store, peer, clock, ttl), request); }
+        else { await Put(handler, request); }
+        Assert.Equal("failed", State(peer)); Assert.Null(Error(peer));
+        Assert.Equal("expired", peer.Replies.Last().GetProperty("reason").GetString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_head_expiring_during_an_earlier_send_or_approval_is_not_offered(bool duringApproval)
+    {
+        var store = new Store(); var clock = new FakeTimeProvider(); var ttl = TimeSpan.FromSeconds(2);
+        var sender = Handler(store, new Peer(Sender), clock, ttl); var first = Guid.NewGuid();
+        await Put(sender, first); await Put(sender, Guid.NewGuid(), "b");
+        var host = new Peer(Host); var approvals = 0;
+        async Task Expire() { await Task.Yield(); clock.Advance(ttl); }
+        if (duringApproval) { host.OnApproval = () => ++approvals == 4 ? Expire() : Task.CompletedTask; }
+        else { host.OnSend = Expire; }
+        await Subscribe(Handler(store, host, clock, ttl));
+        Assert.Equal(first, Assert.Single(host.Deliveries).GetProperty("request").GetGuid());
+        Assert.Empty(await Queue(store, clock, ttl).PendingAsync("7", Host));
+    }
 
     [Fact]
     public async Task Results_identify_normalized_mailboxes_when_one_request_has_different_outcomes()
@@ -192,8 +227,9 @@ public class RelayMessageHandlersTests
         public CancellationToken Disconnected => Lifetime.Token;
         public readonly List<JsonElement> Replies = [], Deliveries = [];
         public readonly TaskCompletionSource Offered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public Func<Task>? OnSend;
-        public Task<bool> ApprovedAsync(CancellationToken ct) => Task.FromResult(Approved);
+        public Func<Task>? OnSend, OnApproval;
+        public async Task<bool> ApprovedAsync(CancellationToken ct)
+        { if (OnApproval is not null) { await OnApproval(); } return Approved; }
         public async Task SendAsync(object control, CancellationToken ct)
         {
             if (OnSend is not null) { await OnSend(); }
