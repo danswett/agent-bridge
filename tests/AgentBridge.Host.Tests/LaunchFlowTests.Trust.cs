@@ -2,6 +2,7 @@ using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
@@ -75,10 +76,10 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         "╰──────────────────────────╯",
     ];
 
-    FolderTrustAnswers ServeTrust(LaunchConfig config, TimeSpan? trustConfirm = null, TimeSpan? follow = null)
+    FolderTrustAnswers ServeTrust(LaunchConfig config, TimeSpan? trustConfirm = null, TimeSpan? follow = null, RemoteAuthorization? trust = null)
     {
         var launcher = trustLauncher = Launcher(config, trustConfirm: trustConfirm, follow: follow);
-        var answers = new FolderTrustAnswers(host.Key, launcher);
+        var answers = new FolderTrustAnswers(host.Key, launcher) { Trust = trust };
         answers.Attach(host.Relay);
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: launcher) { TrustAnswers = answers }.HandleAsync;
         return answers;
@@ -118,6 +119,68 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         var data = JsonSerializer.SerializeToNode(settings, ProtocolJson.Options)!.AsObject();
         data["request"] = Guid.NewGuid().ToString();
         return await RequestAsync(ch, LaunchProtocol.Launch, data);
+    }
+
+    [Theory]
+    [InlineData(TrustedPeerStore.Person, false, true)]
+    [InlineData(TrustedPeerStore.Person, true, false)]
+    [InlineData(TrustedPeerStore.Host, false, false)]
+    public async Task Default_launch_trust_is_answerable_only_by_a_current_verified_person(string role, bool revoked, bool allowed)
+    {
+        screens.Rows = CopilotAsks();
+        var store = new TrustedPeerStore(Path.Combine(f.Root, "default-trust"), host.Key.Public, () => host.Relay.AccountId);
+        store.Reset();
+        store.Put(client.Key.Public, role, DateTimeOffset.UtcNow.AddHours(1));
+        using var authorization = new RemoteAuthorization(true, store);
+        authorization.Attach(host.Hub);
+        var answers = ServeTrust(Config(), trust: authorization);
+        var ch = await OpenAsync();
+        var launched = await LaunchTrustAsync(ch, new { workspace = "App", prompt = "go" });
+        Assert.Equal("unconfirmed", launched.GetProperty("outcome").GetString());
+        Assert.Single(starter.Specs);
+        if (revoked) { store.Revoke(client.Key.Public); }
+        var service = new SessionService(source, new MachineInfo("host-id", "Test", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers };
+        var q = Assert.Single(Assert.IsType<LaunchOptions>(await service.HandleAsync(ch, LaunchProtocol.Options, JsonSerializer.SerializeToElement(new { }))).Trust!);
+        Assert.Equal(allowed, q.Answerable);
+        screens.OnTyped = _ => screens.Rows = ["❯ ready"];
+        var answer = await answers.AnswerAsync(client.Id, JsonSerializer.SerializeToElement(Answer(ch, q.Id, "trust", client.Key), ProtocolJson.Options));
+        Assert.Equal(allowed ? TrustAnswerOutcome.Started : TrustAnswerOutcome.Refused, answer.Outcome);
+        Assert.Equal(allowed ? 1 : 0, screens.Typed.Count);
+    }
+
+    [Theory]
+    [InlineData(CallerKind.App)]
+    [InlineData(CallerKind.Agent)]
+    [InlineData(CallerKind.HostCli)]
+    [InlineData(CallerKind.Other)]
+    public async Task Only_the_local_app_can_answer_without_relay_or_remote_trust_settings(CallerKind kind)
+    {
+        screens.Rows = CopilotAsks();
+        var launcher = Launcher(Config(c => c with { RemoteFolderTrust = false }));
+        var service = new SessionService(source, new MachineInfo("host-id", "Test", "windows", "0.1.0"), launcher: launcher);
+        var handler = LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(kind, "fixture")));
+        var endpoint = LocalEndpoint.For(Path.Combine(f.Root, "local"));
+        await using var server = LocalServer.Start(endpoint, handler);
+        await using var ch = await LocalClient.ConnectAsync(endpoint, Patience);
+        // Start through the service, so non-app callers can exercise the answer boundary too.
+        await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Workspace = "App", Prompt = "go" }, "fixture");
+        var choices = kind == CallerKind.App ? await ch.CallAsync<LaunchOptions>(LaunchProtocol.Options)
+            : Assert.IsType<LaunchOptions>(await service.HandleAsync(new PipeChannel(), LaunchProtocol.Options, JsonSerializer.SerializeToElement(new { })));
+        var q = Assert.Single(choices.Trust!);
+        Assert.Equal(kind == CallerKind.App, q.Answerable);
+        screens.OnTyped = _ => screens.Rows = ["❯ ready"];
+        var data = new { request = Guid.NewGuid().ToString(), question = q.Id, choice = "trust" };
+        if (kind == CallerKind.App)
+        {
+            Assert.Equal(TrustAnswerOutcome.Started, (await ch.CallAsync<TrustAnswerResult>(TrustProtocol.Answer, data)).Outcome);
+            Assert.Single(screens.Typed);
+        }
+        else
+        {
+            var result = await ch.CallAsync<TrustAnswerResult>(TrustProtocol.Answer, data);
+            Assert.Equal(TrustAnswerOutcome.Refused, result.Outcome);
+            Assert.Empty(screens.Typed);
+        }
     }
 
     [Fact]

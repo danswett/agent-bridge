@@ -489,17 +489,21 @@ public sealed class TrustTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task This_machines_question_offers_Trust_once_the_relay_connects_without_a_reload()
+    public async Task This_machines_question_is_answerable_without_relay_or_pairing()
     {
         localTrust = [Question() with { Workspace = "here" }];
         localHost.On(TrustProtocol.Answer, d => answer(d));
         var page = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => page.TrustQuestions.Count == 1, "the question");
-        // Through the pipe alone: never answerable from here.
-        Assert.False(page.TrustQuestions[0].CanAnswer);
-
-        link.Set(FleetState.Connected, ("host-id", "Test PC"));
-        await Wait.UntilAsync(() => page.TrustQuestions[0].CanAnswer, "Trust offered");
+        var card = Assert.Single(page.TrustQuestions);
+        Assert.True(card.CanAnswer);
+        ui.Post(card.Trust);
+        await Wait.UntilAsync(() => card.State == "started", "trusted locally");
+        var sent = Assert.Single(localHost.Sent(TrustProtocol.Answer));
+        Assert.Equal(("q-1", "trust"), (sent.GetProperty("question").GetString(), sent.GetProperty("choice").GetString()));
+        Assert.True(Guid.TryParse(sent.GetProperty("request").GetString(), out _));
+        Assert.False(sent.TryGetProperty("command", out _));
+        Assert.Empty(link.Trusted);
     }
 
     [Fact]
