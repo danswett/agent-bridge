@@ -276,11 +276,12 @@ The relay's `registry-subscribe` and `registry-changed` (slice 2b) exist. `Fleet
 applies the 60 s `at` rule, `registry-changed` frames and `removed` purges the same way; it is not yet
 wired to `fleet.list`. Signature checks are still to come (#1776).
 
-* A host sends a new snapshot when any listed field changes, debounced to at most one per 2 s
-  (a session that ends is sent at once, never held for the debounce),
-  plus a heartbeat every 20 s even if nothing changed. A heartbeat is a new snapshot: `seq` rises
-  and `at` is the current time. The relay pushes each accepted change at once. Expected lag:
-  under 3 s, with a hard target of 5 s.
+* Connections subscribe before forcing a snapshot, subject to retained failed-put backoff. Source/removal,
+  discovery-clear and committed name/role/launch-offer changes wake a serialized publisher through a bounded,
+  fixed 75 ms window that never slides. Observers drain during put I/O; in-flight changes recheck the newest
+  view with both discovery-held guards. Unchanged content heartbeats every 20 s; backoff survives reconnects
+  and retries quiet sources. State is host-process memory; observers dispose on disconnect/cancel, with existing
+  node-offline semantics. Timing starts at source observation, not filesystem discovery or live network latency.
 * The relay marks a machine's held session record offline when its host socket closes, and sets `online: false`
   after at most 60 s without a heartbeat for half-open sockets. The row then shows offline within
   1 minute.

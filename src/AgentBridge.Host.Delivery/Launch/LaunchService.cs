@@ -195,6 +195,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 {
     public event Action<Guid, string>? RequestRegistered;
     public event Action<Guid>? RequestFailed;
+    // Signal-only handlers: durable provenance commits notify under its gate.
+    public event Action? RegistryMetadataCommitted;
 
     readonly ISessionSource source;
     readonly IAgentHaBridgeProbe probe;
@@ -258,7 +260,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         this.agency = agency;
         this.options = options;
         this.log = log ?? (_ => { });
-        provenance = new LaunchProvenance(options.ProvenanceFile, this.log);
+        provenance = new LaunchProvenance(options.ProvenanceFile, this.log, () => RegistryMetadataCommitted?.Invoke());
         statusLedger = new LaunchStatusLedger(options.StatusFolder, this.log);
         this.attachments = attachments;
         resumable = new ResumableStore(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.Time);
