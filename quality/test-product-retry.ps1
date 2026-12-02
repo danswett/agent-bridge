@@ -103,6 +103,11 @@ function dotnet {
                 (Get-Content $path -Raw).Replace($old, $new) | Set-Content $path
             }
             'coverage-error' { Write-Output 'Error: Failed to collect coverage.' }
+            'assertion-annotation' { Write-Output '  Not found: "::error::"' }
+            'assertion-error-label' { Write-Output '  Expected: error: x' }
+            'github-annotation' { Write-Output '::error::A failed test emitted an annotation.' }
+            'compiler-error' { Write-Output 'x.cs(1,2): error CS0001: y' }
+            'msbuild-error' { Write-Output 'MSBUILD : error MSB1009: Project file does not exist.' }
             'malformed' { Set-Content (Join-Path $script:first 'Other.Tests.trx') '<broken>' }
             'aborted' { Write-Trx $script:first 'Other.Tests' @('Passed') 'Aborted' }
             'run-error' {
@@ -184,6 +189,14 @@ try {
     Assert ($filter -ceq 'FullyQualifiedName=Example.Tests.Theory') 'spaces, quotes and parentheses in theory arguments never enter the retry filter'
     Assert ($r.Summary.Contains([Net.WebUtility]::HtmlEncode($script:cases[0].Name)) -and $r.Summary.Contains('https://github.com/danswett/agent-bridge/issues/3191')) 'the summary names every retry and links its flake ledger'
     Assert (Test-Path (Join-Path $script:first 'Example.Tests.trx')) 'original failure evidence is retained'
+    foreach ($name in 'assertion-annotation', 'assertion-error-label', 'github-annotation') {
+        $r = Run-Case $name
+        Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2) "$name does not prevent a single failed test from recovering on its one retry"
+    }
+    foreach ($name in 'compiler-error', 'msbuild-error') {
+        $r = Run-Case $name
+        Assert ($r.Code -ne 0 -and $r.Calls.Count -eq 1 -and $r.Message -ceq 'Test/coverage command reported a non-test error; refusing recovery.') "$name refuses recovery even with complete failed-test TRX"
+    }
     $script:cases[0].Method = 'Theory(value: "  unfinished (draft)|a&b  ")'
     $r = Run-Case 'theory-rows'
     $retry = $r.Calls[1]
