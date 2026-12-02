@@ -16,10 +16,20 @@ This is the product target for the epic, not a claim that this metadata slice
 delivers the full contract, consumer migration or performance requirement, nor
 permission for a display claim to authorize an action.
 
+**18:42 PT (as relayed by Chief S24): role-addressed routing also unpaused.**
+This scope correction supersedes the routing pause in the 18:40 PT entry below.
+Display-role metadata, canonical successor-stable role-ID/presentation binding
+and role-addressed routing are unpaused under the existing verification rules.
+Agents must be able to reach a role's current holder (Quality, Chief and leads)
+across successors. Holder authority, grants and autonomous succession remain
+paused. Routing is a later slice, not implemented by this display-metadata PR;
+display names and display roles do not become routing or authorization evidence.
+
 **18:40 PT (as relayed by Chief S24): minimal roster identity unpause.**
 The [owner decision on the roster design](https://github.com/danswett/agent-bridge/pull/4979#issuecomment-7333002362)
-unpauses ONLY display-role metadata and canonical successor-stable role-ID/presentation
-binding, under the existing verification rules. Role-ID routing, holder authority,
-grants and autonomous succession remain paused. This first implementation slice
+unpaused ONLY display-role metadata and canonical successor-stable role-ID/presentation
+binding, under the existing verification rules. At that time, role-ID routing,
+holder authority, grants and autonomous succession remained paused; the 18:42 PT
+entry above supersedes the routing pause. This first implementation slice
 publishes explicit launch display metadata only; it introduces no role IDs,
 successor inheritance, authority, rollout or host changes.
