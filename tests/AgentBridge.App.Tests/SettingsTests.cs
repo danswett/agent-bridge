@@ -993,6 +993,100 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.Equal(SetupStepState.Next, settings.SetupSteps.Single(s => s.Id == "account").State);
     }
 
+    async Task<AgentVerificationReport> VerifiedSetup()
+    {
+        await WithAgents([Agent("claude", "Claude", ReadinessState.Working, setup: HookSetupState.Completed)]);
+        var good = new ReadinessCheck(ReadinessState.Working, "Correlated test proof.");
+        var report = VerificationReport("r1", VerificationState.Verified) with { Agent = "claude",
+            Launch = good, Discovery = good, Provider = good, Hooks = good };
+        report = report with { DiscoveredAt = report.StartedAt, ProviderObservedAt = report.StartedAt, HookReceivedAt = report.StartedAt };
+        host.Status = host.Status with { AgentVerifications = [report] };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => settings.CanFinishSetup && connection.Sessions.Complete, "verified setup");
+        return report;
+    }
+
+    [Theory]
+    [InlineData("The verified session exited.")]
+    [InlineData("Discovery is held.")]
+    public async Task Setup_reopens_when_polling_invalidates_verification(string reason)
+    {
+        var report = await VerifiedSetup();
+        host.Status = host.Status with { AgentVerifications = [report with { State = VerificationState.NeedsAction, Detail = reason }] };
+        ui.Hold();
+        try
+        {
+            await host.SendAsync(Events.HelloChanged, new { });
+            await Wait.UntilAsync(() => ui.QueuedCount > 0, "polled status queued");
+        }
+        finally { ui.Release(); }
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        Assert.Equal(reason, Assert.Single(settings.Verifications).Detail);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Setup_ignores_a_polled_verification_overtaken_by_an_event_or_disconnect(bool disconnect)
+    {
+        var report = await VerifiedSetup();
+        var shown = new List<bool>();
+        settings.PropertyChanged += (_, _) => shown.Add(settings.SetupReadiness.Checks.Any(c => c.State == SetupCheckState.Failed));
+        host.Status = host.Status with { AgentVerifications = [report with { State = VerificationState.Failed }] };
+        ui.Hold();
+        try
+        {
+            await host.SendAsync(Events.HelloChanged, new { });
+            await Wait.UntilAsync(() => ui.QueuedCount == 1, "polled status queued");
+            if (disconnect) { await host.StopAsync(); await Wait.UntilAsync(() => connection.HostInstance is null, "connection closed"); }
+            else
+            {
+                await host.SendAsync(HostOps.StatusEvent, host.Status with { AgentVerifications = [report] });
+                await Wait.UntilAsync(() => ui.QueuedCount == 2, "newer status queued");
+            }
+        }
+        finally { ui.Release(); }
+        Assert.DoesNotContain(true, shown);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Setup_expiry_notifies_bindings_on_the_UI_unless_detached(bool detach)
+    {
+        await VerifiedSetup();
+        settings.Detach();
+        var time = new FakeTimeProvider(connection.Status!.AgentVerifications!.Single().CheckedAt);
+        settings = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p,
+            "0.1.0", "https://relay.default", time: time);
+        var changed = new List<string?>();
+        settings.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        time.Advance(TimeSpan.FromMinutes(5));
+        host.Status = host.Status with { AgentVerifications = [host.Status.AgentVerifications!.Single() with { CheckedAt = time.GetUtcNow() }] };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => connection.Status!.AgentVerifications!.Single().CheckedAt == time.GetUtcNow(), "renewed verification");
+        changed.Clear();
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.True(settings.CanFinishSetup);
+        Assert.Empty(changed);
+        time.Advance(TimeSpan.FromMinutes(5) - TimeSpan.FromTicks(1));
+        Assert.True(settings.CanFinishSetup);
+        Assert.Empty(changed);
+        ui.Hold();
+        time.Advance(TimeSpan.FromTicks(1));
+        Assert.Empty(changed);
+        if (detach) { settings.Detach(); }
+        ui.Release();
+        if (detach) { Assert.Empty(changed); return; }
+        foreach (var name in new[] { nameof(settings.SetupReadiness), nameof(settings.CanFinishSetup), nameof(settings.SetupSteps), nameof(settings.ShowSetupSteps) })
+        { Assert.Contains(name, changed); }
+        Assert.False(settings.CanFinishSetup);
+        Assert.True(settings.ShowSetupSteps);
+        Assert.Equal(SetupCheckState.Stale, settings.SetupReadiness.Checks.Single(c => c.Id == "agent:claude").State);
+        settings.Detach();
+    }
+
     [Fact]
     public void A_set_up_agent_the_host_cannot_test_yet_offers_no_verb_and_says_it_is_not_tested_yet()
     {

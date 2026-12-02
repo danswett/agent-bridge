@@ -16,6 +16,8 @@ public sealed record SetupReadiness(IReadOnlyList<SetupReadinessCheck> Checks, b
 // before Finish, including when a previously passed test expires or observation is cancelled.
 public static class SetupReadinessReducer
 {
+    internal static readonly TimeSpan VerificationLifetime = TimeSpan.FromMinutes(10);
+
     public static SetupReadiness Reduce(SetupSelection selection, bool hostRunning, IReadOnlyList<AgentReadinessRow> agents,
         IReadOnlyList<AgentVerificationReport> reports, DateTimeOffset now, string? unavailable = null)
     {
@@ -49,7 +51,7 @@ public static class SetupReadinessReducer
             var report = reports.Where(r => r.Agent == id).OrderByDescending(r => r.StartedAt).ThenByDescending(r => r.CheckedAt).FirstOrDefault();
             if (report is null) { return (SetupCheckState.NeedsAction, "Run a consented new-session verification."); }
             if (report.State is VerificationState.Verified or VerificationState.NeedsAction
-                && (report.CheckedAt > now || report.CheckedAt < report.StartedAt || now - report.CheckedAt >= TimeSpan.FromMinutes(10)))
+                && (report.CheckedAt > now || report.CheckedAt < report.StartedAt || now - report.CheckedAt >= VerificationLifetime))
             {
                 return (SetupCheckState.Stale, "Test evidence expired or its time is invalid. Run a new verification.");
             }

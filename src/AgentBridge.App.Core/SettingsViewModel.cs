@@ -125,6 +125,10 @@ public sealed partial class SettingsViewModel : Observable
     // Done with such a page: it stops following the host.
     public void Detach()
     {
+        detached = true;
+        setupExpiryGeneration++;
+        setupExpiry?.Dispose();
+        setupExpiry = null;
         trust.Changed -= Refresh;
         host.Changed -= Refresh;
     }
@@ -204,6 +208,33 @@ public sealed partial class SettingsViewModel : Observable
         : Agents is { Count: > 0 } rows ? SetupGuide.Steps(true, rows, Status?.Account is not null, Status?.AgentVerifications,
             SetupChoices, clock.GetUtcNow(), VerificationUnavailable) : [];
     public bool ShowSetupSteps => SetupSteps.Count > 0 && !CanFinishSetup;
+    ITimer? setupExpiry;
+    int setupExpiryGeneration;
+    bool detached;
+
+    void ScheduleSetupExpiry()
+    {
+        setupExpiry?.Dispose();
+        setupExpiry = null;
+        var generation = ++setupExpiryGeneration;
+        if (detached || !HostRunning) { return; }
+        var now = clock.GetUtcNow();
+        var left = (Status?.AgentVerifications ?? [])
+            .Where(r => r.State is VerificationState.Verified or VerificationState.NeedsAction && r.CheckedAt <= now)
+            .Select(r => SetupReadinessReducer.VerificationLifetime - (now - r.CheckedAt))
+            .Where(remaining => remaining > TimeSpan.Zero).DefaultIfEmpty(Timeout.InfiniteTimeSpan).Min();
+        if (left == Timeout.InfiniteTimeSpan) { return; }
+        setupExpiry = clock.CreateTimer(_ => host.Ui.Post(() =>
+        {
+            if (detached || generation != setupExpiryGeneration) { return; }
+            ScheduleSetupExpiry();
+            Raise(nameof(SetupReadiness));
+            Raise(nameof(CanFinishSetup));
+            Raise(nameof(SetupSteps));
+            Raise(nameof(ShowSetupSteps));
+        }), null, left, Timeout.InfiniteTimeSpan);
+    }
+
     // Where the app's log is (AppLog in the app).
     public Action<string> LogTo { get; init; } = _ => { };
     readonly HashSet<string> loggedRaw = new(StringComparer.Ordinal);
@@ -871,6 +902,7 @@ public sealed partial class SettingsViewModel : Observable
         if (Volatile.Read(ref pendingEdits) == 0) { trustWanted = null; }
         CaughtUp();
         DrawDevices();
+        ScheduleSetupExpiry();
         RaiseAll();
         OfferGuide();
     }
