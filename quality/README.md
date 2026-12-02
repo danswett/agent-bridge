@@ -359,6 +359,12 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    (`-FastRing`: ring 0, Linux only, §2). Its `tiers` output and the summary's Tier column give
    each gated job's tier, blocking or post-merge, and each post-merge leg by exact name (item 9).
 
+   Native port (caller cutover deferred): `agent-bridge-quality plan --base REF --head REF
+   --jobs product,ha-integration,app,app-installer,light` preserves the wrapper's outputs and
+   summary. Options are `--ring`, `--fast-ring`, `--pull-request`, `--main-push`,
+   `--compare-ring1`, `--narrow` and `--exclude-platform`; output paths default to
+   `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`. The script and CI callers remain unchanged.
+
    **Main: finish the running push, replace only the pending push.** First attempts share
    `ci-main`, with `cancel-in-progress: false` and GitHub's default single pending slot:
    a new push replaces the older pending run, never the running one. This supersedes per-commit

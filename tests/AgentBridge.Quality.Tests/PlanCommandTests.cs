@@ -1,0 +1,185 @@
+using System.Diagnostics;
+
+namespace AgentBridge.Quality.Tests;
+
+public sealed class PlanCommandTests : GitRepoTestBase
+{
+    const string Jobs = "product,ha-integration,app,app-installer,light";
+    const string CatalogYaml = """
+        global_triggers: [.github/workflows/**, .github/actions/**, quality/**, tests/AgentBridge.Quality.Tests/**, '**/Directory.Build.*']
+        no_test_paths: [docs/*.md, .github/CODEOWNERS]
+        suites:
+          - {id: checks, validation_plan: ha-compatibility, kind: unit, ring: 1, select: always, triggers: [docs/protocol/**, docs/fleet-load-limits.json, docs/design/*.json], platforms: [linux-x64, win-x64, win-arm64], runner: hosted, command: see ci.yml, where: 'ci.yml product, ha-integration, light', status: exists}
+          - {id: docs, validation_plan: native, kind: static, ring: 1, select: affected, platforms: [linux-x64], runner: hosted, triggers: [docs/**], command: see ci.yml light, where: ci.yml light, status: exists}
+          - {id: app, validation_plan: native, kind: packaging, ring: 1, select: affected, platforms: [win-x64], runner: hosted, builds: src/AgentBridge.App, triggers: [build/**, docs/protocol/**], command: see ci.yml app, where: ci.yml app, tier: post_merge, status: exists}
+          - {id: app-installer, validation_plan: native, kind: packaging, ring: 1, select: affected, platforms: [win-x64], runner: hosted, builds: src/AgentBridge.App, triggers: [build/**, docs/protocol/**], command: see ci.yml app-installer, where: ci.yml app-installer, tier: post-merge, tier_jobs: [app-installer (win-arm64)], status: exists}
+          - {id: tests, validation_plan: native, kind: unit, ring: 1, select: affected, platforms: [linux-x64], runner: hosted, project: tests/Example.Tests, command: see ci.yml product, where: ci.yml product, status: exists}
+        """;
+
+    public static IEnumerable<object[]> Cases()
+    {
+        foreach (var path in new[] { "docs/nested/guide.md", "docs/nested/diagram.svg", "docs/protocol/contract.md", "docs/protocol/vectors/demo.json",
+            "docs/fleet-load-limits.json", "docs/design/session-details.json", "pwa/README.md", "src/AgentBridge.App/README.md",
+            "tests/Example.Tests/README.md", "quality/README.md", "docs/protocol/examples/demo.json" })
+            yield return ["pull_request", path, path.StartsWith("quality/", StringComparison.Ordinal), "", "", false];
+        foreach (var path in new[] { ".github/workflows/merge-rule.yml", "quality/merge-rule.yml", ".github/workflows/ci.yml",
+            "src/AgentBridge.App/View.cs", "build/pack-app.ps1", "Directory.Build.props", ".github/actions/install-trivy/action.yml" })
+            yield return ["pull_request", path, true, "", "", false];
+        foreach (var path in new[] { "docs/guide.md", ".github/workflows/merge-rule.yml", ".github/CODEOWNERS", "quality/merge-rule.yml",
+            ".github/workflows/ci.yml", "src/AgentBridge.App/View.cs", "build/pack-app.ps1", "Directory.Build.props",
+            ".github/actions/install-trivy/action.yml", "tests/Example.Tests/Test.cs", "tests/Example.Tests/Shared.cs",
+            "tests/AgentBridge.Quality.Tests/Test.cs", "docs/protocol/examples/demo.json", "unknown/input.txt" })
+        {
+            yield return ["push", path, true, "", "", false];
+            yield return ["push", path, false, "", "", false];
+        }
+        yield return ["pull_request", "tests/Example.Tests/Test.cs", false, "", "", false];
+        yield return ["pull_request", "docs/nested/guide.md", false, "src/AgentBridge.App/View.cs", "", false];
+        yield return ["push", "tests/Example.Tests/Test.cs", false, "src/AgentBridge.App/View.cs", "", false];
+        foreach (var path in new[] { "docs/guide.md", "tests/Example.Tests/Test.cs" })
+            yield return ["push", path, false, "", "", true];
+        foreach (var path in new[] { "docs/guide.md", ".github/workflows/merge-rule.yml" })
+            foreach (var unreadable in new[] { "unknown-base", "unreadable-base" })
+                yield return [unreadable, path, true, "", "", true];
+        yield return ["workflow_dispatch", ".github/workflows/merge-rule.yml", true, "", "", false];
+        foreach (var ring in new[] { "0", "1", "2", "3", "4", "fast" })
+            yield return ["pull_request", "src/AgentBridge.App/View.cs", false, "", ring, false];
+    }
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public Task Native_outputs_and_summary_match_the_unchanged_wrapper_byte_for_byte(
+        string eventName, string changed, bool whole, string another, string ringOverride, bool earlier) =>
+        Check(eventName, changed, whole, another, ringOverride, earlier);
+
+    [Theory]
+    [InlineData("arm-only")]
+    [InlineData("lists")]
+    [InlineData("append")]
+    [InlineData("escaped")]
+    [InlineData("rename")]
+    [InlineData("fast")]
+    public Task Edge_modes_preserve_platform_fallback_lists_append_escaping_rename_and_fast_ring(string variant) =>
+        Check("pull_request", "docs/protocol/contract.md", variant == "rename", "", variant == "fast" ? "fast" : "", false, variant);
+
+    async Task Check(string eventName, string changed, bool whole, string another, string ringOverride, bool earlier, string variant = "")
+    {
+        var source = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var catalog = variant == "arm-only" ? CatalogYaml.Replace("platforms: [linux-x64, win-x64, win-arm64]", "platforms: [win-arm64]", StringComparison.Ordinal)
+            : variant == "fast" ? CatalogYaml.Replace("ring: 1", "ring: 0", StringComparison.Ordinal)
+            : variant == "escaped" ? CatalogYaml.Replace("id: checks", "id: 'checks|\"\\\u00e9'", StringComparison.Ordinal) : CatalogYaml;
+        Commit("base", ("quality/catalog.yml", catalog), (".github/actions/install-trivy/action.yml", "rename me"),
+            ("quality/plan.ps1", File.ReadAllText(Path.Combine(source, "quality", "plan.ps1"))),
+            ("src/AgentBridge.App/App.csproj", """<Project><ItemGroup><EmbeddedResource Include="../../docs/protocol/examples/*.json" /><Compile Include="../../tests/Example.Tests/Shared.cs" /></ItemGroup></Project>"""),
+            ("tests/Example.Tests/Tests.csproj", """<Project><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" /></ItemGroup></Project>"""));
+        Git("tag", "base");
+        if (earlier) Commit("earlier app", ("src/AgentBridge.App/Earlier.cs", "unpublished"));
+        if (variant == "rename") { Git("mv", ".github/actions/install-trivy/action.yml", "moved.txt"); Git("commit", "-q", "-m", "rename"); }
+        else Commit("change", (changed, changed.EndsWith(".props", StringComparison.Ordinal) ? "<Project />" : "changed"));
+        if (another.Length > 0) Commit("code", (another, "code"));
+        var tool = Path.Combine("tools", "AgentBridge.Quality", "bin", "Release", "net10.0");
+        Directory.CreateDirectory(Path.Combine(Repo, tool));
+        foreach (var file in Directory.EnumerateFiles(Path.Combine(source, tool)))
+            File.Copy(file, Path.Combine(Repo, tool, Path.GetFileName(file)));
+        var baseRef = earlier && eventName == "push" ? "base" : another.Length > 0 ? "HEAD~2" : "HEAD^1";
+        var ring = ringOverride == "fast" ? "0" : ringOverride.Length > 0 ? ringOverride : whole ? "2" : "1";
+        var jobs = variant == "lists" ? "light, product\tapp app-installer,ha-integration product" : Jobs;
+        var native = new List<string> { "plan", "--repo", Repo, "--base", baseRef, "--head", "HEAD", "--jobs", jobs };
+        var script = new List<string> { "-Base", baseRef, "-Head", "HEAD", "-Jobs", jobs };
+        void Flag(string n, string s) { native.Add(n); script.Add(s); }
+        if (ringOverride == "fast") Flag("--fast-ring", "-FastRing");
+        else { native.AddRange(["--ring", ring]); script.AddRange(["-Ring", ring]); }
+        if (eventName == "pull_request") Flag("--pull-request", "-PullRequest");
+        if (eventName == "push") Flag("--main-push", "-MainPush");
+        if (ring is "2" or "3" or "4") Flag("--compare-ring1", "-CompareRing1");
+        if (eventName is "pull_request" or "push" && ringOverride != "fast")
+        { native.AddRange(["--narrow", "app,app-installer"]); script.AddRange(["-Narrow", "app,app-installer"]); }
+        if (eventName == "pull_request" && ringOverride != "fast")
+        { native.AddRange(["--exclude-platform", "win-arm64"]); script.AddRange(["-ExcludePlatform", "win-arm64"]); }
+        var expected = Path.Combine(Repo, "script-output");
+        var summary = Path.Combine(Repo, "script-summary");
+        var actual = Path.Combine(Repo, "native-output");
+        var actualSummary = Path.Combine(Repo, "native-summary");
+        if (variant == "append")
+            foreach (var file in new[] { expected, summary, actual, actualSummary }) File.WriteAllText(file, "existing\n");
+        var start = new ProcessStartInfo("pwsh") { WorkingDirectory = Repo, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-File", Path.Combine(Repo, "quality", "plan.ps1") }.Concat(script)) start.ArgumentList.Add(arg);
+        start.Environment["GITHUB_OUTPUT"] = expected;
+        start.Environment["GITHUB_STEP_SUMMARY"] = summary;
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, (await stderr) + (await stdout));
+        using var output = new StringWriter();
+        if (variant == "append")
+        {
+            var child = new ProcessStartInfo("dotnet") { WorkingDirectory = Repo, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var arg in new[] { Path.Combine(Repo, tool, "agent-bridge-quality.dll") }.Concat(native)) child.ArgumentList.Add(arg);
+            child.Environment["GITHUB_OUTPUT"] = actual;
+            child.Environment["GITHUB_STEP_SUMMARY"] = actualSummary;
+            using var running = Process.Start(child)!;
+            var childOut = running.StandardOutput.ReadToEndAsync();
+            var childError = running.StandardError.ReadToEndAsync();
+            await running.WaitForExitAsync();
+            Assert.True(running.ExitCode == 0, (await childError) + (await childOut));
+        }
+        else
+        {
+            native.AddRange(["--github-output", actual, "--summary", actualSummary]);
+            Assert.Equal(0, Program.Run(native.ToArray(), output));
+        }
+        Assert.Equal(File.ReadAllBytes(expected), File.ReadAllBytes(actual));
+        Assert.Equal(File.ReadAllBytes(summary), File.ReadAllBytes(actualSummary));
+        Assert.Empty(output.ToString());
+    }
+
+    [Theory]
+    [InlineData("Unknown plan option", "--bogus")]
+    [InlineData("not a ring", "--ring", "5")]
+    [InlineData("not a ring", "--ring", "-1")]
+    [InlineData("not --fast-ring", "--fast-ring", "--compare-ring1")]
+    [InlineData("needs a ring-2", "--compare-ring1")]
+    [InlineData("Duplicate option --base", "--base", "HEAD")]
+    [InlineData("needs a value for --jobs", "--jobs")]
+    [InlineData("needs a value for --jobs", "--jobs", "")]
+    public void Invalid_options_refuse_before_writing_outputs(string refusal, params string[] args)
+    {
+        using var output = new StringWriter();
+        var error = Assert.Throws<ArgumentException>(() => Program.Run(["plan", "--base", "HEAD", "--head", "HEAD", "--jobs", Jobs, .. args], output));
+        Assert.Contains(refusal, error.Message, StringComparison.Ordinal);
+        Assert.Empty(output.ToString());
+    }
+
+    [Theory]
+    [InlineData("--base")]
+    [InlineData("--head")]
+    [InlineData("--jobs")]
+    public void Required_options_cannot_be_omitted(string missing)
+    {
+        var args = new[] { ("--base", "HEAD"), ("--head", "HEAD"), ("--jobs", Jobs) }.Where(p => p.Item1 != missing).SelectMany(p => new[] { p.Item1, p.Item2 });
+        Assert.Contains("plan needs " + missing, Assert.Throws<ArgumentException>(() => Program.Run(["plan", .. args], TextWriter.Null)).Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("bad\nkey", "true")]
+    [InlineData("product", "true\r\napp=false")]
+    public void Output_line_injection_is_refused(string key, string value) =>
+        Assert.Throws<ArgumentException>(() => PlanCommand.OutputLines(new() { [key] = value }));
+
+    [Fact]
+    public void Broken_catalogs_and_unknown_refs_refuse_without_creating_outputs()
+    {
+        Commit("invalid", ("quality/catalog.yml", "suites: [{id: invalid}]"));
+        var path = Path.Combine(Repo, "output");
+        using var output = new StringWriter();
+        string[] args = ["plan", "--repo", Repo, "--base", "HEAD", "--head", "HEAD", "--jobs", Jobs, "--github-output", path, "--summary", path + "-summary"];
+        Assert.Throws<FormatException>(() => Program.Run(args, output));
+        File.WriteAllText(Path.Combine(Repo, "quality", "catalog.yml"),
+            "suites: [{id: probe, kind: static, ring: 0, select: always, validation_plan: native, platforms: [linux-x64], runner: local, status: planned}]");
+        args[6] = "missing-ref";
+        Assert.Throws<InvalidOperationException>(() => Program.Run(args, output));
+        Assert.False(File.Exists(path));
+        Assert.False(File.Exists(path + "-summary"));
+    }
+}
