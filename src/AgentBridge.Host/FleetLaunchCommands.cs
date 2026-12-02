@@ -54,13 +54,13 @@ public static class FleetLaunchCommands
                 stage = "complete";
             }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException
             or HostErrorException or TimeoutException or System.Security.Cryptography.CryptographicException)
         {
             error.WriteLine($"fleet launch: stage={stage} error={e.GetType().Name}");
             if (stage != "complete")
             {
-                var invalid = stage == "arguments" && e is JsonException or FleetLaunchDenied;
+                var invalid = stage == "arguments" && e is JsonException or ArgumentException or FleetLaunchDenied;
                 var caller = !sent && (e is LocalRefusedException || stage == AgentProtocol.Hello && e is HostErrorException);
                 exit = sent ? 7 : invalid ? 2 : caller ? 4 : 6;
                 view = view with { Outcome = sent ? "unconfirmed" : invalid || caller ? "refused" : "failed",
@@ -88,7 +88,7 @@ public static class FleetLaunchCommands
             if (i + 1 >= args.Count) { Invalid(); }
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
-            else if (flag == "--json") { file = value; }
+            else if (flag == "--json") { if (value.Length == 0) { Invalid(); } file = value; }
             else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent"
                 or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt")
             { values.Add(flag == "--launch-profile" ? "launchProfile" : flag[2..], value); }
@@ -119,9 +119,7 @@ public static class FleetLaunchCommands
 
     static (View View, int Exit) Received(FleetLaunchInput input, JsonElement data)
     {
-        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1))
-        { throw new JsonException("invalid receipt"); }
-        var receipt = data.Deserialize<FleetLaunchReceipt>(ProtocolJson.Options);
+        var receipt = ReadReceipt(data);
         if (receipt is null || receipt.Request != input.Request || receipt.Grant != input.Grant || receipt.Result is null
             || !Enum.IsDefined(receipt.Result.Outcome) || receipt.Generation < 0
             || receipt.Permissions is not (null or "ask" or "allowAll")
@@ -150,4 +148,20 @@ public static class FleetLaunchCommands
             confirmed, confirmed ? null : receipt.Reason ?? "policy", uncertain, remaining),
             confirmed ? 0 : uncertain ? 7 : receipt.Reason is "audit-unavailable" or "unavailable" ? 6 : receipt.Reason == "bad-argument" ? 2 : 5);
     }
+
+    internal static FleetLaunchReceipt? ReadReceipt(JsonElement data)
+    {
+        // Check the raw peer fields before normalization can turn missing fields into explicit defaults.
+        if (!HasFields(data, "result") || !HasFields(data.EnumerateObject()
+                .Single(p => p.Name.Equals("result", StringComparison.OrdinalIgnoreCase)).Value, "outcome")
+            || data.EnumerateObject().Any(p => p.Name.Equals("usage", StringComparison.OrdinalIgnoreCase)
+                && p.Value.ValueKind != JsonValueKind.Null && !HasFields(p.Value, "hourly", "daily", "live")))
+        { throw new JsonException("invalid receipt"); }
+        return data.Deserialize<FleetLaunchReceipt>(ProtocolJson.Options);
+    }
+
+    static bool HasFields(JsonElement data, params string[] fields) =>
+        data.ValueKind == JsonValueKind.Object && fields.All(field => data.EnumerateObject()
+            .Any(p => p.Name.Equals(field, StringComparison.OrdinalIgnoreCase)))
+        && !data.EnumerateObject().GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() != 1);
 }

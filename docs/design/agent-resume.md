@@ -22,19 +22,20 @@ narrows that row (and the grant-launch refusal in `FleetLaunchGrant.cs`, which s
 `fleet.resume` is in main (#4325, #4360), but **no caller can use it today and nobody should turn it on**:
 
 - **No session can hold the scope it requires.** It needs a live session credential with `read+reply+launch` scope. A launched
-  session gets `read`, a fleet worker `read+reply`, and a session can be adopted only as `read` or `read+reply`. The
+  session that gets a credential gets `read`, a fleet worker `read+reply`, and a session can be adopted only as `read` or `read+reply`. The
   `agents.issue.launched` setting is read from the file but nothing uses it. So a well-formed request from an agent session is
   refused with `policy` (a script, the app or the CLI gets an error instead; a malformed request gets `bad-argument`).
 - **The owner's "own lane" limit is NOT enforced.** Owner decision, Nov 24 (about 08:15 PT, slipgates-fleet
   `docs/owner-decisions.md`): the owner chose "Leads only (Recommended)". The meaning, as relayed there: the Chief, Engineering and
   Quality leads may resume sessions in their own lane; builders may not. The host checks no lane: a caller that passed every other check could resume any eligible fleet worker.
-- **Not built:** a launch field, app control or tick that makes a coordinator session (open pull requests #4433 and #4460), and a
-  launch path that records a worker's lane (draft #4517 checks a lane but is blocked, since no production launch path records one;
-  merging it alone would not lift the HOLD).
+- **Built since:** a person's launch can name a coordinator role (`coordinatorRole`, the app's Role box, #4433).
+  **Not built:** a field or tick that gives a session the scope (open pull request #4460), and a launch path that records a
+  worker's lane (draft #4517 checks a lane but is blocked, since no production launch path records one; merging it alone
+  would not lift the HOLD).
 - **HOLD** (Chief ruling relayed on #4318, Nov 29): nobody gives the owner a step to set `agents.resume.roles` until a real lane
   source exists. Leave it unset; empty means off.
 
-The older text below about which coordinators may resume (Nov 23) is narrowed by the Nov 24 decision.
+The Nov 23 decision above, on which coordinators may resume, is narrowed by the Nov 24 decision.
 
 ## What it is
 
@@ -47,36 +48,51 @@ a folder-trust question waiting, the folder still approved, one launch at a time
 
 ## Who is a coordinator (by recorded role, never by name)
 
-The host keeps no coordinator marker today: the launch record keeps no launcher principal and no role, and a name is
-display text. This change records, at launch, the launch's `role` (the validated role name the request already carries, in
-`LaunchProvenance`), and adds a person-set host setting `agents.resume.roles` (the role names that count as coordinators on
-this machine). A caller is a coordinator only when its own session's recorded role is in that list. The default is an empty
-list, so resume is off until the person lists the roles (fail closed; setting `agents.resume.roles` is the owner's step, on HOLD, see above); a caller with no recorded role, or one launched by a
-person without a role, is refused. No name, title or fleet-name lookup is ever used.
+The launch record (`LaunchProvenance`) keeps a role only when a PERSON's launch names `coordinatorRole`; the worker `role`
+a launch may carry (which narrows MCP servers) is not recorded. A person-set host setting, `agents.resume.roles`, lists the
+role names that count as coordinators on this machine. A caller is a coordinator only when its own session's launch records
+carry one role and that role is in the list. The default is an empty list, so resume is off until the person lists the roles
+(fail closed; setting `agents.resume.roles` is the owner's step, on HOLD, see above); a caller with no recorded role,
+including one a person launched without `coordinatorRole`, is refused. No name, title or fleet-name lookup is ever used.
 
 A role is recorded only by a PERSON launch. The owner decision above, item 2, says NEW coordinator sessions still need the
-owner's direct approval and only EXISTING sessions may be resumed or restarted, so an agent never records a coordinator
-role on a new child launch (not even a coordinator launching a child with its own role; the launch itself is not refused,
-since workers legitimately name a worker role such as `default`, it just records none). The one way a role survives an
+owner's direct approval and only EXISTING sessions may be resumed or restarted, so a launch by an agent or a script that
+carries `coordinatorRole` is refused, and an agent's launch of a new session records no role. The one way a role survives an
 agent's action is the same session resumed in place, which keeps the role its own earlier record carries (also across a
 reboot restore). A session can never set or raise its own role. Each is a test.
 The roster's `sessionRole` (#4745, [v1-launch.md](../protocol/v1-launch.md)) is a separate field: it reads `lead` for a session
 whose record carries this role, and a launcher may say only `one-shot`. Nothing here reads it, and it makes nobody a coordinator.
 
-**Known limit:** sessions launched before this ships have NO recorded role, so nobody can resume them by this op (fail
-closed) until they are relaunched; the owner resumes those by hand meanwhile.
+A person's Resume from Launch records no role, and the session then has none: its records no longer agree on one.
+
+**Known limit:** the role is checked on the CALLER only. A session with no recorded role cannot resume others. The session
+being resumed needs no role. It can be resumed only if all of these hold: every launch record for it is a fleet launch bound
+to a process; no launch record that rule 1 counts as unfinished stands; the host still holds the settings it was launched
+with; it is not running, not the caller's own and not excluded; its workspace is still approved; and the launcher accepts
+it. The host holds those settings while the session lives and while a restore is owed after a reboot or crash (in memory
+and in its restore record), and otherwise drops them 60 seconds after it sees the session gone
+(`RestoreRecorder.GoneKept`). A host restart reloads the settings of every session in the last restore file, live or owed.
+If the new run never sees that session running, those settings can stay until the next restart, or until the bound on
+launches not yet seen (256) clears them, even once the session is judged ended. If it sees the session running and later
+gone, the usual 60-second drop applies. Where the host holds none, the resume is refused and the owner resumes the session
+by hand.
+**Today no session can call it at all:** the host issues no session the `read+reply+launch` scope it requires.
 
 ## Rules (each is a test)
 
 1. **Provenance, not a name.** Only a session the host's own launch record shows an agent started through the fleet route
    (`LaunchProvenance`, every record for the session `Grant == "fleet"`). Unlike stop, the process is gone, so the record is
-   matched by session id alone (a new `WasFleetLaunched`); an unfinished or unreadable record refuses (fail closed).
+   matched by session id alone (a new `WasFleetLaunched`); an unfinished or unreadable record refuses (fail closed). A
+   record is unfinished from before the process starts until it is bound to it. If the host stops in between, it stays. It
+   also stays, with no host stop, when a started resume never registers its session (a failed launch releases only a new fleet
+   launch's reservation, which a resume does not take). Every later `fleet.resume` of that session is then refused (`scope`). An unfinished record with no session id yet (a new Codex
+   launch) refuses every resume (`policy`), since the caller's role cannot be read either.
 2. **Refused:** an unknown id; a session only a person launched; any session another person's host record names (nothing
    crosses people: this host's record is one person's); a derived (16-hex) id; a session already running (`running`; no
-   force, no kill-and-restart, stop it first); the caller's own session; a kill switch, read-only host, excluded caller, session, fleet name or workspace (the lists fleet.end honours), or a workspace not approved.
-3. **Never wider than the original.** The resume uses the settings the host recorded when the session was launched
-   (agent, profile, model, effort, context, and permissions as launched), never anything the caller supplies, and never
-   wider: a setting the machine no longer offers falls back to its default, and settings that cannot be read refuse the
+   force, no kill-and-restart, stop it first); the caller's own session; a kill switch, read-only host, excluded caller or session (selected by its id) or excluded workspace (the lists fleet.end honours), or a workspace not approved.
+3. **The caller widens nothing; a resume can still be wider than the original (see Known limits).** The resume uses the settings the host recorded when the session was launched
+   (agent, profile, model, effort, context, and permissions as launched), plus the machine's current `extraArgs` (Known
+   limits), never anything the caller supplies. A setting the machine no longer offers falls back to its default, and settings that cannot be read refuse the
    resume. The "Ask permission only" rule in agent-launch-scope.md (lines 29 and 33) is a design-document line for NEW agent
    launches, not an owner decision; the owner decisions run the other way for fleet sessions (Fleet register, Nov 21, 12:47
    PT: "every fleet launch is `Allow all`"; Nov 15: every launched session explicitly uses `Allow all`; pipeline-rules.md
@@ -85,11 +101,16 @@ closed) until they are relaunched; the owner resumes those by hand meanwhile.
 4. **No double launch (live-limit slot NOT built).** A session already running refuses (`running`), the launcher's one-start-per-session guard and
    single-launch gate hold, and one request id resumes once. **Known limit (follow-up):** a resume does not yet take a slot
    under the host's live agent-launch limit; the shared builder cap (26) is the dispatcher's, outside the host.
-5. **Logged and audited (durable intent row NOT built).** One audit row per request under the agent's principal and chain (`fleet.resume`: session,
-   outcome, closed reason code) and a host log line. A repeat of a request id returns the remembered answer and adds no audit
-   row (not after `busy` or a malformed request, which are tried again) and
-   resumes nothing twice; after a host restart the session is simply running, which refuses. (No durable intent row: the
-   resume is not an op the gate audit knows; a follow-up if Quality wants it.)
+5. **Logged and audited (durable intent row NOT built).** An audit row under the agent's principal and chain (`fleet.resume`:
+   session, outcome, closed reason code) is written for each request the handler evaluates. A repeat of a request id returns
+   the remembered first answer (the host keeps the last 256) and writes no new row; each retry after `busy`, and each
+   malformed request, writes one. If the row cannot be written there is none: a refusal is still returned, and any other
+   outcome is first returned as `unconfirmed`, `audit-unavailable`; the repeat then returns the outcome the resume really
+   had, still with no row. The handler writes no log line of its own, not even
+   for that failed write, so for a request it refuses before the launcher the row is the only record, and without it nothing
+   records the refusal (a caller with no live agent session credential is refused earlier, at the pipe, which logs it and writes
+   no such row). A repeat resumes nothing twice while it is remembered; after a host restart a session still running refuses.
+   (No durable intent row: the resume is not an op the gate audit knows; a follow-up if Quality wants it.)
 6. **Receipt.** `{request, outcome: resumed | refused | unconfirmed, reason?, sessionId?}`. Closed reasons reuse the fleet set
    (`scope`, `policy`, `kill-switch`, `bad-argument`, `audit-unavailable`) plus `running` and `busy`; a launcher failure is
    `unconfirmed` / `failed`.
@@ -101,12 +122,18 @@ closed) until they are relaunched; the owner resumes those by hand meanwhile.
   session, one request id resumes once); the shared builder cap (26) is the dispatcher's, outside the host.
 - **A resume is not checked against the fleet launch caps.** The fleet admission check is skipped for a resume, so it can take the
   machine past its live fleet cap. Once registered it counts toward the live and hourly caps for later new launches.
-- **A resumed Copilot worker is not narrowed to its role's `launch.workerMcp` list:** the recorded launch settings do not include
-  the role, so the resumed process gets the MCP servers its profile gives it.
 - **Rule 5's durable intent row.** A repeat of a request id is answered from memory; after a host restart the session is simply
   running, which refuses. Not an op the gate audit knows; a follow-up if Quality wants it.
-- **Sessions launched before this ships have no recorded role,** so nobody can resume them by this op (fail closed) until
-  they are relaunched by a person; the owner resumes those by hand meanwhile.
+- **MCP servers can be wider on a resume.** The recorded settings hold no launch `role` (`RestoreLaunch`), and the resume
+  request carries none, so a direct Copilot worker that was launched with a role is resumed without the
+  `launch.workerMcp` narrowing: the host passes no MCP disable arguments.
+- **Extra arguments can widen a resume.** It passes the machine's current `launch.agents.<id>.extraArgs`. Arguments outside
+  the restore allowlist refuse the resume, but `--add-dir <directory>` passes for Copilot, Claude and Codex, although a
+  fleet-route launch requires `extraArgs` to be empty.
+- **The agent worktree check is not run again.** A resume reuses the session's folder; the check made on a new agent launch's
+  worktree is not repeated.
+- **Sessions with no recorded role cannot call `fleet.resume`.** As targets they need no role (see "Who is a coordinator");
+  no caller exists today.
 - **`agents.resume.roles` is the owner's step, on HOLD (see above):** empty (the default) means resume is off.
 - **No new coordinators:** a coordinator session is only ever started by a person (owner decision, item 2).
 
@@ -121,6 +148,7 @@ closed) until they are relaunched; the owner resumes those by hand meanwhile.
 
 ## Where it runs, what happens when the node leaves, where state lives
 
-The host on the machine that owns the session (one machine; nothing crosses machines). If the host stops, nothing is
-pending: a resume is one request and its intent row is in the host's audit log. State: the launch record and audit log in
-the host's own folder, as for launch and stop.
+The host on the machine that owns the session (one machine; nothing crosses machines). A resume is one request and
+nothing is saved to run it later. It has no durable intent row (rule 5): its audit row is written after the outcome, so a
+request that a host stop interrupts may have none. State: the launch record and audit log in the host's own folder, as
+for launch and stop, and the host's restore record, which holds the settings a resume uses.

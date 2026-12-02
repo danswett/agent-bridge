@@ -196,7 +196,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tools/AgentBridge.Quality/bin/Release/net10.0
-          key: merge-rule-evaluator-${{ runner.os }}-${{ hashFiles('tools/AgentBridge.Quality/**/*.cs', 'tools/AgentBridge.Quality/*.csproj', 'nuget.config', 'global.json') }}
+          key: merge-rule-evaluator-${{ runner.os }}-${{ hashFiles('tools/AgentBridge.Quality/**/*.cs', 'tools/AgentBridge.Quality/*.csproj', 'src/AgentBridge.Transport/ProfileFolders.cs', 'nuget.config', 'global.json') }}
       - name: Build main's evaluator
         if: vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true'
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q

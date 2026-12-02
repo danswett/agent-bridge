@@ -99,7 +99,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         var inbound = settings.Agents.InboundLocal.Launch;
         var agent = context.Offered!.Agents.SingleOrDefault(a => a.Id == input.Agent);
         if (inbound is null || agent is null || !inbound.Agents.Contains(input.Agent)
-            || settings.Agents.ExcludedSessions.Contains(session) || settings.Agents.ExcludedSessions.Contains(input.Name)
+            || settings.Agents.Excludes(session)
             || settings.Agents.ExcludedWorkspaces.Contains(input.Workspace)) { throw new FleetLaunchDenied("scope"); }
         if (input.Target is not null && input.Target != device && input.Target != "agent_bridge_" + device[..16])
         { throw new FleetLaunchDenied("target-offline"); }
