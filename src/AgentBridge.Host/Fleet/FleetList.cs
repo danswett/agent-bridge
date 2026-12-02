@@ -292,6 +292,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         // A fresh name fence needs the latest fully published local stream, never a network get.
         using var fresh = RegistryReads.Scope(IsFresh(data));
         AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("launchOptions", out var target))
+        { return await LaunchOptionsAsync(data, target, caller, ct); }
         return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("page", out var page)
             ? await PageAsync(channel, page, withNames, caller, ct)
             : await ListAsync(withNames, caller, ct);

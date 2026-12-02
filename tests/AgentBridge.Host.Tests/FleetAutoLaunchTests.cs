@@ -1,0 +1,195 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Core.Launch;
+using AgentBridge.Host.Core.Load;
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Lite;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Xunit;
+
+public sealed class FleetAutoLaunchTests
+{
+    static readonly string Self = new('a', 32), Peer = new('b', 32);
+    static FleetPlacementCandidate Candidate(string id, double queue = 0) => new(id,
+        new(1, "", DateTimeOffset.UtcNow, 20, null, 4, null, 1, null, queue, null),
+        new(id, DateTimeOffset.UtcNow, true, true, false, true, true));
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(null, true)]
+    [InlineData("grant-exhausted", false)]
+    [InlineData("grant-revoked", false)]
+    [InlineData("scope", false)]
+    [InlineData("lost", false)]
+    [InlineData("disk", false)]
+    public async Task Placement_records_the_best_exact_target_and_never_retries_a_grant_refusal(string? refusal, bool chooseLocal)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var link = new Link();
+        var requests = LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!;
+        var sends = 0;
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
+            _ => Task.FromResult(Candidate(Self, chooseLocal ? 0 : 2)), (_, sent) =>
+            {
+                sends++;
+                Assert.Equal(chooseLocal ? Self : Peer, sent.Target);
+                if (refusal == "lost") { throw new IOException("lost reply"); }
+                if (refusal == "disk") { Directory.CreateDirectory(Path.Combine(f.Root, LaunchRequestStore.FileName) + ".tmp"); }
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1,
+                    new(refusal is null ? LaunchOutcome.Unconfirmed : LaunchOutcome.Refused), null, false, null, null, refusal));
+            });
+        var receipt = await adapter.RunAsync(caller, input);
+        Assert.Equal(chooseLocal ? Self : Peer, receipt.Target);
+        Assert.Equal(refusal switch { "lost" => "audit-unavailable", "disk" => "audit-unavailable", _ => refusal }, receipt.Reason);
+        if (refusal == "disk") { Assert.Equal(LaunchOutcome.Unconfirmed, receipt.Result.Outcome);
+            Directory.Delete(Path.Combine(f.Root, LaunchRequestStore.FileName) + ".tmp"); }
+        Assert.Contains("Recommendation", receipt.PlacementReason);
+        Assert.Equal(1, sends);
+        Assert.Equal("duplicate-id", (await adapter.RunAsync(caller, input)).Reason);
+        Assert.Equal(1, sends);
+        var rows = File.ReadAllText(Assert.Single(Directory.GetFiles(Path.Combine(f.Root, "audit"), "agents-*.jsonl")));
+        Assert.Contains(receipt.Target!, rows);
+        Assert.Contains(receipt.PlacementReason!, rows);
+        var reopened = LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!;
+        Assert.Contains(reopened.All(), r => r.Id.StartsWith("auto-") && r.Finished);
+        var restarted = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), reopened,
+            _ => throw new Exception("must not observe again"), (_, _) => throw new Exception("must not redispatch"));
+        Assert.Equal("duplicate-id", (await restarted.RunAsync(caller, input)).Reason);
+        for (var i = 0; i < 4; i++) { Assert.Equal("duplicate-id", (await adapter.RunAsync(caller, input)).Reason); }
+        Assert.Equal("policy", (await adapter.RunAsync(caller, input with { Request = Guid.NewGuid() })).Reason);
+        Assert.Single(requests.All());
+        var interrupted = input with { Request = Guid.NewGuid() };
+        var id = "auto-" + AgentPipeLaunch.Key(credentials.PrincipalOf(caller), interrupted.Request.ToString("D"))[5..];
+        requests.Enqueue(id, JsonSerializer.Serialize(interrupted, ProtocolJson.Options));
+        var recovered = LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!;
+        FleetAutoLaunch.Restore(recovered);
+        Assert.All(recovered.All(), r => Assert.True(r.Finished));
+        var afterCrash = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), recovered,
+            _ => throw new Exception("must not re-place"), (_, _) => throw new Exception("must not redispatch"));
+        Assert.Equal("duplicate-id", (await afterCrash.RunAsync(caller, interrupted)).Reason);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_missing_or_lost_authenticated_roster_never_dispatches_even_locally(bool duringRecheck)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var link = new Link { Connected = duringRecheck };
+        var observations = 0;
+        var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root),
+            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!, _ =>
+            {
+                if (++observations == 2) { link.Connected = false; }
+                return Task.FromResult(Candidate(Self));
+            }, (_, _) => throw new Exception("must not dispatch without a current roster"));
+        var receipt = await adapter.RunAsync(caller, new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto"));
+        Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
+        Assert.Equal("target-offline", receipt.Reason);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Only_a_present_authenticated_host_can_probe_placement(bool host)
+    {
+        using var f = new Fixture();
+        using var key = P256KeyPair.Generate();
+        var adapter = new FleetAutoLaunch(new Link(), new(f.Root, Self), new Mode(), new(f.Root), null,
+            _ => Task.FromResult(Candidate(Self)), (_, _) => throw new Exception("must not launch"));
+        var channel = new LiteChannel(Wire.DeviceId(key.Public), host ? "host" : "person", key.Public, Self, "fixture", true);
+        var query = JsonSerializer.SerializeToElement(new FleetPlacementQuery("repo", "claude", null, null, null), ProtocolJson.Options);
+        if (host) { Assert.Equal(Self, (await adapter.ProbeAsync(channel, query)).DeviceId); }
+        else { await Assert.ThrowsAsync<InvalidOperationException>(() => adapter.ProbeAsync(channel, query)); }
+    }
+
+    [Theory]
+    [InlineData("full")]
+    [InlineData("stale")]
+    [InlineData("held")]
+    [InlineData("binding")]
+    [InlineData("recheck")]
+    [InlineData("kill")]
+    [InlineData("audit")]
+    [InlineData("ledger")]
+    [InlineData("offline")]
+    [InlineData("untrusted")]
+    public async Task Unknown_unhealthy_changed_or_unauditable_placement_is_a_closed_refusal(string failure)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var link = new Link { Failure = failure };
+        var mode = new Mode { On = failure != "kill" };
+        if (failure == "audit") { File.WriteAllText(Path.Combine(f.Root, "audit"), "blocked"); }
+        var adapter = new FleetAutoLaunch(link, credentials, mode, new(f.Root),
+            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store,
+            _ =>
+            {
+                if (failure == "ledger") { Directory.CreateDirectory(Path.Combine(f.Root, LaunchRequestStore.FileName) + ".tmp"); }
+                return Task.FromResult(Candidate(Self) with { Load = null });
+            },
+            (_, _) => throw new Exception("must not dispatch"));
+        var result = await adapter.RunAsync(caller, new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto"));
+        Assert.Equal(LaunchOutcome.Refused, result.Result.Outcome);
+        Assert.NotNull(result.Reason);
+        if (failure is "recheck" or "ledger")
+        {
+            using var row = JsonDocument.Parse(File.ReadLines(Assert.Single(Directory.GetFiles(Path.Combine(f.Root, "audit"), "launches-*.jsonl"))).Last());
+            Assert.Equal(failure == "ledger" ? "audit-unavailable" : "policy", row.RootElement.GetProperty("reason").GetString());
+            Assert.Contains("Recommendation", result.PlacementReason);
+        }
+        if (failure == "ledger") { Directory.Delete(Path.Combine(f.Root, LaunchRequestStore.FileName) + ".tmp"); }
+        var recovered = LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!;
+        FleetAutoLaunch.Restore(recovered);
+        Assert.All(recovered.All(), r => Assert.True(r.Finished));
+    }
+
+    sealed class Mode : ILiteMode
+    {
+        public bool On { get; set; } = true;
+        public long KillEpoch => 0;
+        public void TurnOff(string why) => On = false;
+        public void RaiseEpoch(long epoch) { }
+    }
+    sealed class Link : IFleetLaunchLink
+    {
+        public string Self => FleetAutoLaunchTests.Self;
+        public string Account => "fixture-account";
+        public bool Connected { get; set; } = true;
+        readonly PresenceSnapshot snapshot = new([new(Peer, "fixture", "host", DateTimeOffset.UtcNow)], null);
+        public PresenceSnapshot? AuthenticatedPresence => Connected ? snapshot : null;
+        public IReadOnlyList<PresenceEntry> Presence => [new(Peer, "fixture", "host", DateTimeOffset.UtcNow)];
+        public string? Failure { get; init; }
+        int reads;
+        public Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement query, CancellationToken ct)
+        {
+            Assert.Equal(FleetAutoLaunch.Op, op);
+            Assert.False(query.TryGetProperty("prompt", out _));
+            if (Failure == "offline") { throw new LitePeerOfflineException("fixture"); }
+            if (Failure == "untrusted") { throw new LitePeerNotTrustedException("fixture"); }
+            var candidate = Candidate(Peer);
+            reads++;
+            if (Failure == "full" || Failure == "recheck" && reads > 1) { candidate = candidate with { Load = candidate.Load! with { RunQueueAvg = 5 } }; }
+            if (Failure == "stale") { candidate = candidate with { Load = candidate.Load! with { ObservedAt = DateTimeOffset.UtcNow.AddMinutes(-1) } }; }
+            if (Failure == "held") { candidate = candidate with { Eligibility = candidate.Eligibility! with { Held = true } }; }
+            if (Failure == "binding") { candidate = candidate with { DeviceId = Self }; }
+            candidate = candidate with { Load = candidate.Load! with { ObservedAt = candidate.Load.ObservedAt.AddSeconds(3) },
+                Eligibility = candidate.Eligibility! with { ObservedAt = candidate.Eligibility.ObservedAt.AddSeconds(3) } };
+            return Task.FromResult(JsonSerializer.SerializeToElement(candidate, ProtocolJson.Options));
+        }
+    }
+}
