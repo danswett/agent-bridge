@@ -146,6 +146,31 @@ public class RelayTargetKeyStoreTests
         await Code("device-unapproved", () => Keys(store).PublishAsync("7", Host, held, Record()));
     }
 
+    void AddSiblingKeyCollision()
+    {
+        world.Add("P", "G", "P", "G", signWith: "H");
+        Assert.Equal(Verdict.Accepted, Assert.Single(roster.Offer([world.Entry("P")])).Verdict);
+        Assert.True(roster.Serving.TryGetValue(Host, out var add));
+        Assert.True(roster.SignerKeyCollides(add));
+    }
+
+    [Fact]
+    public async Task A_sibling_signer_key_collision_refuses_publication_without_writing()
+    {
+        AddSiblingKeyCollision();
+        await Code("device-unapproved", () => Keys(store).PublishAsync("7", Host, roster, Record()));
+        Assert.Equal(0, store.Inner.Writes);
+    }
+
+    [Fact]
+    public async Task A_sibling_signer_key_collision_refuses_lookup_of_an_already_published_key()
+    {
+        await Keys(store).PublishAsync("7", Host, roster, Record());
+        AddSiblingKeyCollision();
+        await Code("device-unapproved", () => Keys(store).LookupAsync("7", Host, roster));
+        Assert.Equal(1, store.Inner.Writes);
+    }
+
     [Theory]
     [InlineData("version", "record")]
     [InlineData("point", "record")]

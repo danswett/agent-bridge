@@ -89,6 +89,7 @@ Fixed refusals: `record` (invalid shape), `account-mismatch`, `host-mismatch`,
 `generation-mismatch`, `device-unapproved`, `signature`, `version-rollback`,
 and `unavailable` (storage/contended CAS). State is shared through `IRosterStore`;
 reopening needs no local cache. No production trust source or wire handler is added.
+Serving hosts whose signer keys collide also refuse as `device-unapproved`.
 Record-version advances retain the roster ECDH key: replacing it changes host id
 under the capsule contract. Cross-identity key replacement and sender wiring remain deferred.
 

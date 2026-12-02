@@ -100,7 +100,7 @@ public sealed class RelayTargetKeyStore(IRosterStore store, ILogger<RelayTargetK
     {
         if (!Account(account) || !Id(host) || !Id(roster.Generation)) { throw new RelayKeyException("record"); }
         if (roster.Account != account) { throw new RelayKeyException("account-mismatch"); }
-        if (!roster.AcceptHostSign || !roster.Serving.ContainsKey(host) ||
+        if (!roster.AcceptHostSign || !roster.Serving.TryGetValue(host, out var add) || roster.SignerKeyCollides(add) ||
             roster.State.Device(host) is not { Kind: RosterKinds.Host, HostSign: not null } device ||
             !P256.IsPoint(device.HostSign))
         { throw new RelayKeyException("device-unapproved"); }
