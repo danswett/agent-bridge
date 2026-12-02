@@ -199,6 +199,7 @@ public sealed class LabNightlyGateCommandTests : IDisposable
     [InlineData("schedule", "staging", "")]
     [InlineData("workflow_dispatch", "staging", "v0.1.600")]
     [InlineData("workflow_dispatch", "ppe", "")]
+    [Trait("Category", "Process")]
     public async Task The_workflow_propagates_native_refusal_without_publishing_clearance_or_a_run_id(string trigger, string relay, string cut)
     {
         var repo = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
@@ -211,6 +212,9 @@ public sealed class LabNightlyGateCommandTests : IDisposable
         var step = Assert.Single(steps.Children.OfType<YamlMappingNode>(), s =>
             s.Children.TryGetValue(new YamlScalarNode("id"), out var id) && ((YamlScalarNode)id).Value == "gate");
         var body = ((YamlScalarNode)step.Children[new YamlScalarNode("run")]).Value!;
+        // Use this test build's binary; the workflow's Release build is a separate step.
+        body = body.Replace("tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll",
+            "'" + typeof(Program).Assembly.Location.Replace("'", "''") + "'", StringComparison.Ordinal);
         var outputFile = Path.Combine(root, "github-output");
         var start = new ProcessStartInfo("pwsh")
         {
