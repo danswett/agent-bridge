@@ -82,7 +82,7 @@ public sealed partial class LaunchFlowTests
             agents = new { enabled = true, resume = new { roles = new[] { "quality-lead" } } }, launch = new { enabled = true, workspaces = new[] { new { label = "API", path = folder } } },
         }));
         var credentials = new AgentCredentials(folder, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        var caller = credentials.Check(credentials.Mint(session, "person-launch", 100, DateTimeOffset.UtcNow, AgentProtocol.ScopeReadReplyLaunch),
+        var caller = credentials.Check(credentials.Mint(session, "person-launch", 100, DateTimeOffset.UtcNow, AgentProtocol.ScopeReadReplyLaunch, depth: 0),
             new([new PeerProcess(100, DateTimeOffset.UtcNow, "agent.exe")], true)).Accepted!;
         var resumed = new List<ResumeAsk>();
         var handler = new FleetResumeCommands(folder, credentials, launcher.LaunchRole, _ => true, _ => false,

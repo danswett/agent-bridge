@@ -117,6 +117,7 @@ removes that session's credential altogether, not only its launch scope; it does
 `fleet.end` and `fleet.resume`. It does **not** refuse Home Assistant launches (agent presses included), the outbound grant launch above,
 `grants list`, `grants revoke` or `agent.send` (which follows `agentMessaging.*`,
 [host-config.md](../host-config.md)), and it does not make agent connections `read`.
+`agent.renew` also ignores both switches, but refuses any problem in the `agents` policy.
 
 **Proposed, not built:** turning the switch off re-scoping every live `read+reply+launch` credential on that machine to
 `read+reply` at once (agent-principals.md §3.4, "Revocation"); a "Stop this session starting agents" control in the app;
@@ -329,13 +330,31 @@ that. Its scope is the narrowest of: `read`, the machine's `agents.issue.launche
 launcher's scope. It can never launch (`allowAgentLaunchedToLaunch` fixed at `false` in v1,
 [agent-principals.md](agent-principals.md) §5.4 / §5.5).
 
-**Maximum depth: one agent launch step.** The credential records `depth` and `chain`
-(`AgentCredentials`), and a person's launch mints depth 0 (`Prepare`).
+**Maximum depth: one agent launch step.** The credential records `depth` (`AgentCredentials`),
+and so does the host's launch record of each launch (`launch-provenance.json`).
 A person launches a coordinator (depth 0), the coordinator launches a worker (depth 1),
-the worker cannot launch: the gate refuses any launch whose launcher's `depth` is 1 or more, so
-even a mis-set policy cannot make a chain. A child cannot widen its parent's scope:
-the gate computes the child's scope, the request has no say (`agentScope` refused, §3), and a
-resume, which could pick up an old wider credential, is refused.
+the worker cannot launch: the gate refuses any launch whose launcher's `depth` is not 0, as do
+a launch under a grant and `fleet.resume`, so even a mis-set policy cannot make a chain. A child
+cannot widen its parent's scope: the gate computes the child's scope, the request has no say
+(`agentScope` refused, §3), and an agent's launch request that resumes, which could pick up an old
+wider credential, is refused.
+
+Which depth a launch records:
+
+| Launch | Depth |
+|---|---|
+| a new session no agent and no fleet route started (a person's, Home Assistant's included) | 0 |
+| an agent's `session.launch`, a launch under a grant (this machine's or `fleet.launch`), the fleet script route, `fleet.resume` | 1 |
+| any other resume or restore of a session whose every launch record says 0 | 0 |
+| any other resume or restore: no record, or a record with no depth or another value | 1 |
+| a session moved from another machine (a new id, so no record) | 1 |
+
+**Unknown is never 0.** A credential issued without saying its depth gets 1, and a stored
+credential with a missing or null depth makes the whole store unreadable (§2, fail closed).
+Launch records written before the host kept a depth have none, so a session resumed from one gets
+depth 1, a person's included; a resume carries no launch scope either way. A credential already
+issued keeps its stored depth until it is replaced or expires. An adoption's credential still says 0, and it is
+refused as a launcher by its own rule (§1).
 
 Fleet workers launched through the fleet grant (§11) get `read+reply`, so they can report to
 their coordinator; never `launch`. Their reply reach is the same as any agent's (`agent.send`
@@ -345,6 +364,13 @@ running with Allow all does not widen it.
 ## 5. Cap and fairness
 
 **Decision.** Sliding one-hour windows, the agent ones from [agent-principals.md](agent-principals.md) §5.4:
+
+The following numbers are defaults, not hard ceilings. Person configuration permits
+up to 60/origin/hour, 60/machine/hour, 60 live, 120 attempts/origin/hour and 24 idle
+hours; defaults stay 3/10/6/20/2. Invalid values refuse, and changing policy retains
+existing hits. See [the shipped tuning contract](../host-launch.md#tuning-the-limits-2768):
+idle ending described below is not wired, and the shared gate's counts are in memory;
+individual grant usage is durable.
 
 | Limit | Default | Counted per |
 |---|---|---|

@@ -28,17 +28,15 @@ permissions:
 
 # A newer push to a pull request cancels that pull request's older run: only the latest head's
 # result counts, and a superseded run only holds runners other work is queued for. First attempts
-# of pushes to main each have a group of their own, ci-main-<sha>, and are never cancelled: every
-# merge gets its full run, and a merge never cancels another's (one shared group kept one running and
-# one waiting run, a newer waiting push run cancelling the one waiting before it started: 3 of 10 main
-# runs on Nov 22; quality/README.md, "CI: speed, runners and what gates main"). GitHub promises no
+# of pushes to main share ci-main: one running run finishes, while a newer push replaces only
+# the pending run. GitHub promises no
 # order between them, so nothing here relies on one: each run plans from the last commit main's CI
 # passed on and the latest published release, so untested and unpaid app changes reach a later run, merge-rule
 # ignores cancelled or unfinished product evidence (quality/README.md §4.9), and publish's checks keep
 # releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
 # its own too, its run id, never cancelled.
 concurrency:
-  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && format('ci-main-{0}', github.sha) || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'ci-main' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -127,7 +125,7 @@ jobs:
       # gated job and step, on every runner, whatever the selector says. A draft keeps its fast
       # ring; its gate is not the required check. Its own step, so nothing the change runs can
       # write these outputs, the base included.
-      # Main's CI base is the newest commit main's CI passed on (a push run, at any attempt) that is
+      # Main's CI base (release debt and the first-parent shortcut, below, aside) is the newest covered commit main's CI passed on that is
       # an ancestor of this one: a run cancelled before it tested anything proved nothing, and a failed
       # one proved nothing, so their changes are in this diff. A base found but older than
       # needed only tests more. None found, or the runs unreadable, never reads as "no change":
@@ -154,21 +152,49 @@ jobs:
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'
           if ($env:EVENT -eq 'push') {
-            $passed = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100" --jq '.workflow_runs[] | [.id, .head_sha] | @tsv')
+            # First attempts serialize; the shortcut below can still use a parent's separate rerun.
+            # While the first parent's own run is in progress it will test the parent's change (never cancelled by a later
+            # push), so this run may test only its own diff, and then records the parent as what it relied on (the judges then count this run green only if
+            # that parent is). A parent still running after 2 hours is a zombie, not relied on; one that failed or was cancelled carries its change
+            # forward through the passed base below, as before. The parent replaces that base only when the published release is the parent (below).
+            $relied = $null
+            $reliedOn = 'none'
+            $parent = git rev-parse HEAD^1
+            if ($LASTEXITCODE -eq 0 -and $parent -cmatch '^[0-9a-f]{40}$') {
+              $parentRuns = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$parent&per_page=20" --jq '.workflow_runs[] | [.status, .created_at] | @tsv')
+              if ($LASTEXITCODE) {
+                "::warning title=plan::couldn't read the first parent's CI runs, so this run doesn't rely on them"
+              } else {
+                foreach ($row in $parentRuns) {
+                  $state, $created = $row -split "`t"
+                  $at = [datetimeoffset]::MinValue
+                  if ($state -ceq 'in_progress' -and [datetimeoffset]::TryParse($created, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref] $at) -and ([datetimeoffset]::UtcNow - $at) -le [timespan]::FromHours(2)) { $relied = $parent }
+                }
+              }
+            }
+            $passed = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100" --jq '.workflow_runs[] | [.id, .head_sha, .created_at] | @tsv')
             if ($LASTEXITCODE) {
               "::warning title=plan::couldn't read main's passed CI runs, so the whole ring runs"
             } else {
               $runIds = @{}
-              foreach ($row in $passed) { $id, $sha = $row -split "`t"; if ($sha -cmatch '^[0-9a-f]{40}$' -and -not $runIds.ContainsKey($sha)) { $runIds[$sha] = $id } }
-              # The in-flight parent a passed run relied on to test only its own change: its plan job's plan-base notice. $null for none or no record
-              # (a run from before the record), '?' when it can't be read or isn't in the shape.
+              $runCreated = @{}
+              foreach ($row in $passed) { $id, $sha, $created = $row -split "`t"; if ($sha -cmatch '^[0-9a-f]{40}$' -and -not $runIds.ContainsKey($sha)) { $runIds[$sha] = $id; $runCreated[$id] = $created } }
+              # A run with no record relied on nothing only if it is from before main recorded one (quality/merge-rule.yml's
+              # main_green.reliance_record_from). From then on the annotation may not have landed, so it proves nothing: '?'.
+              function Get-Unrecorded([string] $runId) {
+                $at = [datetimeoffset]::MinValue
+                if ([datetimeoffset]::TryParse($runCreated[$runId], [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref] $at) -and $at -lt [datetimeoffset]'2026-11-24T18:34:48Z') { return $null }
+                return '?'
+              }
+              # The in-flight parent a passed run relied on to test only its own change: its plan job's plan-base notice. $null for none, '?' when
+              # it can't be read, isn't in the shape, or is missing from a run that should have it.
               function Get-Relied([string] $runId) {
                 $job = @(gh api "repos/$env:REPO/actions/runs/$runId/jobs?filter=latest&per_page=100" --jq '.jobs[] | select(.name == "plan") | .id')
                 if ($LASTEXITCODE) { return '?' }
-                if ($job.Count -eq 0) { return $null }
+                if ($job.Count -eq 0) { return (Get-Unrecorded $runId) }
                 $note = @(gh api "repos/$env:REPO/check-runs/$($job[0])/annotations?per_page=100" --jq '.[] | select(.title == "plan-base") | .message')
                 if ($LASTEXITCODE) { return '?' }
-                if ($note.Count -eq 0) { return $null }
+                if ($note.Count -eq 0) { return (Get-Unrecorded $runId) }
                 if ($note[0] -cmatch '^base=[0-9a-f]{40} relied-parent=(none|[0-9a-f]{40})$') { if ($Matches[1] -ceq 'none') { return $null } else { return $Matches[1] } }
                 return '?'
               }
@@ -185,7 +211,7 @@ jobs:
                 return $true
               }
               foreach ($row in $passed) {
-                $id, $sha = $row -split "`t"
+                $id, $sha, $created = $row -split "`t"
                 if ($sha -cnotmatch '^[0-9a-f]{40}$') { "::warning title=plan::unreadable run head '$sha', so the whole ring runs"; break }
                 if ($sha -eq $env:SHA) { continue }
                 git merge-base --is-ancestor $sha HEAD
@@ -205,7 +231,10 @@ jobs:
                 git merge-base --is-ancestor $releaseBase HEAD
                 if ($LASTEXITCODE -eq 0) {
                   $releaseKnown = $true
-                  if ($known) {
+                  # The running parent replaces a proven base only when the release is that parent. A release older or newer than it can carry a
+                  # change no passed run proved, so the base is then worked out as without the shortcut.
+                  if ($known -and $relied -and $releaseBase -ceq $relied) { $base = $relied; $reliedOn = $relied }
+                  elseif ($known) {
                     $base = git merge-base $base $releaseBase
                     if ($LASTEXITCODE -ne 0 -or $base -cnotmatch '^[0-9a-f]{40}$') { $known = $false }
                   }
@@ -216,7 +245,7 @@ jobs:
               $known = $false; $base = 'HEAD^1'
               "::warning title=plan::no proven CI/released ancestor for $env:SHA; the whole ring includes app packaging"
             }
-            $said = if ($known) { "Main's change since ``$base``, covering passed CI and published $($latest[0]); unpaid app changes publish from this head." } else { "**No proven CI/released base**, so the whole ring runs." }
+            $said = if ($known) { "Main's change since ``$base``, $(if ($reliedOn -eq 'none') { 'covering passed CI and' } else { 'relying on the running first parent,' }) published $($latest[0]); unpaid app changes publish from this head." } else { "**No proven CI/released base**, so the whole ring runs." }
             $said | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
           }
           $out = git diff -z --name-only --no-renames $base HEAD
@@ -231,11 +260,11 @@ jobs:
           "base-known=$($known.ToString().ToLowerInvariant())" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
           if ($env:EVENT -eq 'push') {
             # What the judges read (merge rule, main_green, the train selector): the commit this run diffed from, and the in-flight parent
-            # run it relied on to test only its own change. None yet: every main run diffs from a passed base. An annotation, because the
+            # run it relied on to test only its own change (none unless that parent replaced the base). An annotation, because the
             # judges already read a plan job's annotations through the API and a job output isn't served.
             $recorded = git rev-parse $base
             if ($LASTEXITCODE -ne 0) { throw "git rev-parse $base failed ($LASTEXITCODE)" }
-            "::notice title=plan-base::base=$recorded relied-parent=none"
+            "::notice title=plan-base::base=$recorded relied-parent=$reliedOn"
           }
           if ($known -and $touched.Count -gt 0) {
             $shown = ($touched | Select-Object -First 10 | ForEach-Object { '`' + ($_ -replace '[\x00-\x1f\x7f`]', '?') + '`' }) -join ', '
@@ -247,6 +276,20 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
+      # #4465: the silent-revert guard. A warning, never a failure: for every line this pull request deletes against its base it names the merged pull request that last changed it (git blame at the
+      # base, which on a pull request is HEAD^1 of the merge commit) and the public or internal test method on the line right after a deleted [Fact] or [Theory] line, static or not (a method whose attribute line the diff keeps, a [Theory] with [InlineData] between, or another attribute between is not named; see quality/README.md). The plan job has no secrets; blame needs history, so the 2-commit checkout is deepened first.
+      - name: Silent-revert guard (a warning only, #4465)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # Blame needs history only for the deleted lines: the base's last 1000 commits, not every branch (git fetch --unshallow origin deepens them all). A fetch that fails or runs over
+          # 60 s is skipped, and the tool then says what it could not check; the tool has its own caps (--max-seconds is checked only between git calls, --max-lines bounds the blame), so this step's 5-minute timeout is the only hard bound and a killed step prints no note.
+          timeout 60 git fetch --no-tags --depth=1000 origin "$(git rev-parse HEAD^1)" || echo "::notice title=silent-revert::history fetch skipped: older lines are not checked"
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll silent-revert --base HEAD^1 --head HEAD --pr "$PR" --summary "$GITHUB_STEP_SUMMARY" --max-seconds 90 --max-lines 20000
       - name: What runs and why
         id: select
         shell: pwsh
@@ -264,12 +307,12 @@ jobs:
         run: |
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
           if ($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true') {
-            ./quality/plan.ps1 -FastRing -Base $env:BASE -Head HEAD -Jobs $jobs
+            ./quality/plan.ps1 -PullRequest -FastRing -Base $env:BASE -Head HEAD -Jobs $jobs
           } elseif ($env:EVENT -eq 'pull_request') {
             # A pull request leaves the windows-11-arm product leg to main; packaging needs
             # an app reason of its own, even in the whole ring.
             $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
-            ./quality/plan.ps1 -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -ExcludePlatform win-arm64 -Jobs $jobs
+            ./quality/plan.ps1 -PullRequest -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Narrow app,app-installer -ExcludePlatform win-arm64 -Jobs $jobs
           } elseif ($env:EVENT -eq 'push' -and $env:BASE_KNOWN -eq 'true') {
             # Main keeps every selected platform; proven docs/ordinary tests need no product run.
             $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
@@ -282,6 +325,7 @@ jobs:
           }
 
   product:
+    name: product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})
     # The product itself (src/, tests/), separate from the spikes. Windows and Linux,
     # since nothing in it may depend on Windows, and Windows on Arm, which the Arm64 package
     # runs on: the injector's console calls and the hook are tried there natively (#222).
@@ -293,9 +337,13 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.plan.outputs.product-os) }}
-    # Windows x64 on the ab-ci pool only for a push or a same-repository pull request with AB_CI_SELF_HOSTED set to 'true';
-    # a fork's pull request, an unset variable and every other leg stay hosted (quality/README.md routing guard, #3824).
-    runs-on: ${{ (matrix.os == 'windows-latest' && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","windows","x64","ab-ci"]') || matrix.os }}
+        shard: [1, 2, 3, 4]
+        exclude:
+          - { os: windows-11-arm, shard: 2 }
+          - { os: windows-11-arm, shard: 3 }
+          - { os: windows-11-arm, shard: 4 }
+    # Main uses ab-ci; same-repo PRs split Windows evenly across hosted (1-2) and ab-ci (3-4).
+    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || matrix.shard == '3' || matrix.shard == '4') && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","windows","x64","ab-ci"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     timeout-minutes: 30
@@ -304,6 +352,8 @@ jobs:
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
       TEST_PROJECTS: ${{ needs.plan.outputs.test-projects }}
       WHOLE_SOLUTION: ${{ needs.plan.outputs.whole-solution }}
+      PRODUCT_OS: ${{ matrix.os }}
+      PRODUCT_SHARD: ${{ matrix.shard }}
       # Ring 0's filter on a draft's fast ring, and nothing anywhere else, whatever the plan said.
       TEST_FILTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && needs.plan.outputs.test-filter || '' }}
     steps:
@@ -386,7 +436,7 @@ jobs:
       # unless each runs in exactly one shard of quality/test-shards.json, so a test that would run in two shards fails the pull request that adds it (a near-miss name that matches only one shard passes: it runs once). Unprivileged: this job has no secrets.
       # No DOTNET_TARGET condition: the whole solution was built above, so every test assembly is here whenever this leg runs.
       - name: Verify the test shard plan
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && matrix.shard == 1
         shell: bash
         run: |
           args=()
@@ -394,7 +444,7 @@ jobs:
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll shard-verify --plan quality/test-shards.json --max-seconds 120 "${args[@]}"
         timeout-minutes: 5
       - name: Save NuGet packages to main's cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true' && matrix.shard == 1
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/nuget-packages
@@ -410,10 +460,7 @@ jobs:
         if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
         shell: pwsh
         run: |
-          . ./quality/dotnet-test-command.ps1
-          $filter = if ($env:TEST_FILTER) { " --filter `"$env:TEST_FILTER`"" } else { '' }
-          $command = Add-DotnetCrashBlame "dotnet test $env:DOTNET_TARGET -c Release --no-build --nologo --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory TestResults --logger trx$filter"
-          dotnet tool run dotnet-coverage collect --nologo -s build/coverage.settings.xml -f cobertura -o TestResults/coverage.cobertura.xml $command
+          ./quality/product-test-shards.ps1 -Target $env:DOTNET_TARGET -Shard $env:PRODUCT_SHARD -Of 4 -Filter $env:TEST_FILTER
         timeout-minutes: 20
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
@@ -421,6 +468,10 @@ jobs:
         if: env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')
         shell: pwsh
         run: |
+          if ($env:PRODUCT_OS -ne 'windows-11-arm') {
+            ./quality/product-test-shards.ps1 -Target $env:DOTNET_TARGET -Shard $env:PRODUCT_SHARD -Of 4 -Filter $env:TEST_FILTER
+            exit $LASTEXITCODE
+          }
           . ./quality/product-test-retry.ps1
           exit (Invoke-ProductTestRetry -Target $env:DOTNET_TARGET -Filter $env:TEST_FILTER)
         timeout-minutes: 20
@@ -442,22 +493,24 @@ jobs:
           pwsh -NoProfile -File build/test-report.ps1 -CoverageSummary TestResults/coverage-report/Summary.json -TestResults TestResults -Title ".NET tests: $env:MATRIX_OS" >> $env:GITHUB_STEP_SUMMARY
       - name: Keep the coverage report and test results
         id: keep-results
-        if: success() || failure()
+        # GitHub-hosted runners only: these files can carry details of the machine they ran on, and this repository's
+        # artifacts are public (quality/README.md §5). An unknown environment uploads nothing.
+        if: (success() || failure()) && runner.environment == 'github-hosted'
         # upload-artifact does not retry a network error (ECONNRESET) itself: one retry below, only if this upload failed.
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-${{ matrix.os }}
+          name: coverage-${{ matrix.os }}-${{ matrix.shard }}
           path: |
             TestResults/coverage-report/
             TestResults/**/*.trx
           if-no-files-found: ignore
           retention-days: 14
       - name: Keep the coverage report and test results (one retry)
-        if: (success() || failure()) && steps.keep-results.outcome == 'failure'
+        if: (success() || failure()) && runner.environment == 'github-hosted' && steps.keep-results.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-${{ matrix.os }}
+          name: coverage-${{ matrix.os }}-${{ matrix.shard }}
           path: |
             TestResults/coverage-report/
             TestResults/**/*.trx
@@ -499,13 +552,13 @@ jobs:
         if: failure() && steps.hang-sequences.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-hang-${{ matrix.os }}
+          name: test-hang-${{ matrix.os }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/public-hang-sequences/sequence-*.xml
           if-no-files-found: ignore
           retention-days: 14
       - name: The NativeAOT injector types into a real console
         # The same integration tests again, against the worker as it ships.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'injector-aot'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'injector-aot'))
         shell: pwsh
         run: |
           $rid = if ($env:RUNNER_ARCH -eq 'ARM64') { 'win-arm64' } else { 'win-x64' }
@@ -515,17 +568,17 @@ jobs:
           dotnet test tests/AgentBridge.Host.Delivery.Tests -c Release --no-build --nologo --filter "FullyQualifiedName~InjectorIntegrationTests"
       - name: The shadow install leaves the previous one running when it fails
         # Against stand-ins for the scheduled tasks, dotnet and the host: nothing is registered.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
         shell: pwsh
         run: pwsh -NoProfile -File build/test-shadow-week.ps1
       - name: Publishing makes one pre-release per version and prunes only old pre-releases
         # Against stand-ins for gh, vpk and dotnet: nothing is uploaded or deleted.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'build-scripts'))
         shell: pwsh
         run: pwsh -NoProfile -File build/test-publish-prerelease.ps1
       - name: The NativeAOT hook replies and spools as an agent runs it
         # The hook every agent waits on, as it ships: NativeAOT, started fresh for each event.
-        if: runner.os == 'Windows' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'hook-aot'))
+        if: runner.os == 'Windows' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'hook-aot'))
         shell: pwsh
         run: |
           $rid = if ($env:RUNNER_ARCH -eq 'ARM64') { 'win-arm64' } else { 'win-x64' }
@@ -537,7 +590,7 @@ jobs:
         # Run as it ships: its own unprivileged user and a read-only file system. The first product
         # image built but crashed at start, which only running it shows. container-scan scans the image
         # this builds, so it needs this step too.
-        if: runner.os == 'Linux' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'relay-container') || contains(fromJSON(env.SUITES), 'container-scan'))
+        if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'relay-container') || contains(fromJSON(env.SUITES), 'container-scan'))
         run: |
           docker build -f src/AgentBridge.Relay/Dockerfile -t agent-bridge-relay .
           docker run -d --name relay --read-only --tmpfs /tmp -p 8080:8080 -e Relay__Version=ci agent-bridge-relay
@@ -550,16 +603,16 @@ jobs:
       # cannot be cleared here, so it is only reported (code scanning, from main). The image had no
       # high or critical finding, fixed or not, when this was added (#433). To accept one for a
       # while, list it in .trivyignore with a reason and an exp: date. The database comes first,
-      # from mirror.gcr.io or else ghcr.io (install-trivy's download-db.ps1); with neither, the
+      # from mirror.gcr.io or else ghcr.io (the quality CLI's trivy-db); with neither, the
       # install fails and nothing is scanned. Both scans use only that database.
       - name: Install Trivy
-        if: runner.os == 'Linux' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
+        if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
         uses: ./.github/actions/install-trivy
         with:
           vulnerability-db: 'true'
       - name: The relay image has no fixable high or critical vulnerability
         id: relay-scan
-        if: runner.os == 'Linux' && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
+        if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
         run: trivy image --scanners vuln --skip-db-update --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 agent-bridge-relay
       - name: The relay image's high and critical vulnerabilities, fixed or not, as SARIF
         # Also after the scan above fails: then most of all. relay-image-sarif sends it to code
@@ -574,10 +627,49 @@ jobs:
           path: ${{ runner.temp }}/relay-image.sarif
           if-no-files-found: ignore
           retention-days: 14
-      - name: Stop this job's build servers
-        # MSBuild's and the compiler's servers would otherwise outlive the job on a reused machine.
+      - name: Stop build servers and record this product leg
         if: always()
-        run: dotnet build-server shutdown
+        shell: pwsh
+        env:
+          PRODUCT_STATUS: ${{ job.status }}
+        run: |
+          dotnet build-server shutdown
+          $shutdown = $LASTEXITCODE
+          $out = New-Item -ItemType Directory "$env:RUNNER_TEMP/product-result"
+          @{ os = $env:PRODUCT_OS; shard = [int]$env:PRODUCT_SHARD; status = $(if ($shutdown) { 'failure' } else { $env:PRODUCT_STATUS })
+             sha = $env:GITHUB_SHA; run = $env:GITHUB_RUN_ID; attempt = $env:GITHUB_RUN_ATTEMPT } |
+            ConvertTo-Json | Set-Content "$out/result.json"
+          exit $shutdown
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: product-result-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/product-result/result.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+  product-complete:
+    needs: [plan, product]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PLAN_RESULT: ${{ needs.plan.result }}
+      PRODUCT_RESULT: ${{ needs.product.result }}
+      PRODUCT_SELECTED: ${{ needs.plan.outputs.product }}
+      PRODUCT_OS: ${{ needs.plan.outputs.product-os }}
+      WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.product.result != 'skipped'
+        with:
+          pattern: product-result-*
+          path: ${{ runner.temp }}/product-results
+      - shell: pwsh
+        run: ./quality/product-shard-gate.ps1 -Results "$env:RUNNER_TEMP/product-results"
   relay-image-sarif:
     # The relay image's scan to code scanning (the Security tab), from main only. A pull request's
     # results would be compared with main's last upload, so a vulnerability published since then
@@ -605,7 +697,7 @@ jobs:
           name: relay-image-sarif
           path: ${{ runner.temp }}/sarif
       - if: steps.sarif.outcome == 'success'
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: ${{ runner.temp }}/sarif/relay-image.sarif
           category: relay-image
@@ -754,7 +846,7 @@ jobs:
         continue-on-error: ${{ matrix.runtime == 'win-arm64' }}
         shell: pwsh
         # build/app-self-test.ps1 says how the app ended when it did not end with 0 (#240).
-        run: ./build/app-self-test.ps1 -Exe ${{ matrix.out }}/publish/AgentBridge.exe -Result "$env:RUNNER_TEMP/selftest/result.json" -TimeoutSeconds 720
+        run: ./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result "$env:RUNNER_TEMP/selftest/result.json"
       - uses: ./.github/actions/arm64-foreground
         if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - name: The published app draws the demo's cards and answers one (win-arm64 retry, #2026)
@@ -764,9 +856,7 @@ jobs:
         # and SBOM are uploaded. An Arm64 leg may be red but is never unpackaged (publish-gate, app-installer need those).
         continue-on-error: true
         shell: pwsh
-        run: |
-          Write-Output "::warning title=app (win-arm64)::the self-test failed once; retrying it once (#2026)"
-          ./build/app-self-test.ps1 -Exe ${{ matrix.out }}/publish/AgentBridge.exe -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -TimeoutSeconds 720
+        run: ./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -Arm64Retry
       - name: The win-arm64 self-test passed on retry (flake notice, #2026)
         if: steps.selftest.outcome == 'failure' && steps.selftest-retry.outcome == 'success'
         shell: pwsh
@@ -804,12 +894,7 @@ jobs:
         uses: ./.github/actions/install-trivy
       - name: SBOM of the published app (CycloneDX)
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/sbom" | Out-Null
-          trivy fs --format cyclonedx --output "$env:RUNNER_TEMP/sbom/agent-bridge-windows-${{ matrix.runtime }}-$env:APP_VERSION.cdx.json" "${{ matrix.out }}/publish"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          . ./build/app-notices.ps1
-          Add-AppSbomLicences -Publish '${{ matrix.out }}/publish' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Sbom "$env:RUNNER_TEMP/sbom/agent-bridge-windows-${{ matrix.runtime }}-$env:APP_VERSION.cdx.json"
+        run: ./build/app-ci-sbom.ps1 -Publish '${{ matrix.out }}/publish' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Out "$env:RUNNER_TEMP/sbom"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom-${{ matrix.runtime }}-${{ env.APP_VERSION }}
@@ -852,7 +937,7 @@ jobs:
             [IO.File]::WriteAllText((Join-Path $out $name), $text, $utf8)
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.selftest-text.outcome == 'success'
+        if: always() && runner.environment == 'github-hosted' && steps.selftest-text.outcome == 'success'
         with:
           name: app-self-test-${{ matrix.runtime }}
           path: |
@@ -978,7 +1063,7 @@ jobs:
             [IO.File]::WriteAllText($target, $text, $utf8)
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.installed-selftest-text.outcome == 'success'
+        if: always() && runner.environment == 'github-hosted' && steps.installed-selftest-text.outcome == 'success'
         with:
           name: app-installer-self-test-${{ matrix.runtime }}
           path: |
@@ -1594,7 +1679,7 @@ jobs:
     # new gate's check only once every job it needs is done; under the same name, the draft's
     # green gate would stand for the whole head until then, and a merge could go through on it.
     name: ${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}
-    needs: [plan, product, ha-integration, app, app-installer, light]
+    needs: [plan, product, product-complete, ha-integration, app, app-installer, light]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1671,7 +1756,7 @@ jobs:
           unknown=$(echo "$NEEDS" | jq -r '
             (.plan.outputs // {}) as $plan
             | if .plan.result != "success" then "" else
-                [("whole-ring", (keys[] | select(. != "plan")))
+                [("whole-ring", (keys[] | select(. != "plan" and . != "product-complete")))
                   | select(($plan[.] // "") as $v | $v != "true" and $v != "false")]
                 | join(", ") end')
           if [ -n "$unknown" ]; then
@@ -1685,7 +1770,7 @@ jobs:
             (.plan.outputs // {}) as $plan
             | ($plan["whole-ring"] == "true") as $all
             | ($off | split(" ")) as $off
-            | [to_entries[] | select(.key == "plan" or ($all and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
+            | [to_entries[] | select(.key == "plan" or .key == "product-complete" or ($all and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
                 | select(.key | IN($off[]) | not)
                 | select(.value.result != "success") | "\(.key) (\(.value.result))"]
             | join(", ")')

@@ -59,7 +59,9 @@ A role is recorded only by a PERSON launch. The owner decision above, item 2, sa
 owner's direct approval and only EXISTING sessions may be resumed or restarted, so a launch by an agent or a script that
 carries `coordinatorRole` is refused, and an agent's launch of a new session records no role. The one way a role survives an
 agent's action is the same session resumed in place, which keeps the role its own earlier record carries (also across a
-reboot restore). A session can never set or raise its own role.
+reboot restore). A session can never set or raise its own role. Each is a test.
+The roster's `sessionRole` (#4745, [v1-launch.md](../protocol/v1-launch.md)) is a separate field: it reads `lead` for a session
+whose record carries this role, and a launcher may say only `one-shot`. Nothing here reads it, and it makes nobody a coordinator.
 
 A person's Resume from Launch records no role, and the session then has none: its records no longer agree on one.
 

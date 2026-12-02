@@ -7,6 +7,10 @@ Part of the fleet-tools-into-Slipgates work (#1232, #1238). Cites
 (no HA fallback, one opt-in flag per tool, a cutover step, no tokens in moved tools).
 **Status: design only.** No code, setting or script changes with this note.
 
+The later [session supervisor proposal](session-supervisor.md) places this
+notification-only work alongside role lifecycle policies, with the dry-run
+reaper first. It grants no automatic-end authority to this watch design.
+
 ## Summary in plain English
 
 Today each coordinator runs its own 5-minute script that sweeps the roster and messages people. When nobody ran one, a lead sat 1 h 45 min

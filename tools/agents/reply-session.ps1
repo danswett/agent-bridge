@@ -1,11 +1,12 @@
 # reply-session.ps1: send one whole message (up to 60 KB) to a bridge session through Home Assistant, as the non-admin agent,
 # and report what the host did with it (#1634).
-# Usage: reply-session.ps1 -Session <full session id | agent_bridge_<16 hex> | session name such as 'SG SRE Lead'> -Text '<message>'
+# Usage: reply-session.ps1 -Session <full session id | agent_bridge_<16 hex>> -Text '<message>'
+# A session's name is not a target: anything but those two exact forms is not sent (exit 1), and nothing is asked of Home Assistant.
 # Needs AGENT_HA_URL (the Home Assistant API address, ending /api) and AGENT_HA_AGENT_TOKEN in the environment.
 # Each message carries a request id (rid). The host acknowledges it in the node's activity attributes (reply_ack), and this script
 # prints 'sent' only once the host says 'delivered' for its own rid. There is one reply slot per node, so a send that is overwritten
 # by another never gets its ack and is reported, never printed as sent. Nothing is queued: a refusal is final until the sender retries.
-# Exit codes: 0 delivered; 1 not delivered (bad input, no token, Home Assistant unreachable); 2 the host could not confirm
+# Exit codes: 0 delivered; 1 not delivered (bad input or target, no token, Home Assistant unreachable); 2 the host could not confirm
 # the typing (it MAY have been delivered: check before resending), or the rid repeats one it already handled; 3 the host refused it or gave no outcome in time (retry);
 # 4 the reply is stuck in the session's input box (#150): the host refused because text is already typed there, or it typed
 # this reply but its Enter never went, so its words are left there. Every later reply is refused until someone sends or
@@ -36,24 +37,13 @@ $u = $env:AGENT_HA_URL.TrimEnd('/')
 function Get-Json($path) { Invoke-RestMethod "$u/$path" -Headers $h -TimeoutSec 20 }
 function Post($path, $body) { Invoke-RestMethod -Method Post "$u/$path" -Headers $h -ContentType 'application/json' -Body ($body | ConvertTo-Json -Compress) -TimeoutSec 20 | Out-Null }
 
-$node = $null
-if ($Session -match '^agent_bridge_[0-9a-f]{16}$') { $node = $Session }
-elseif (($Session -replace '-', '') -match '^[0-9a-fA-F]{16,32}$') { $node = 'agent_bridge_' + ($Session -replace '-', '').Substring(0, 16).ToLower() }
+# The target is a whole session id or node id, never a name (#4745): a name is not an identity, since sessions can share
+# one and it can change. \A and \z, since $ lets a line break through.
+if ($Session -cmatch '\Aagent_bridge_[0-9a-f]{16}\z') { $node = $Session }
+elseif ($Session -match '\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z') { $node = 'agent_bridge_' + ($Session -replace '-', '').Substring(0, 16).ToLower() }
 else {
-  # Resolve a session name through the live status sensors: "Copilot: SG SRE Lead Status" -> its node.
-  $want = ($Session -replace '\s+', ' ').Trim().ToLower()
-  $found = @()
-  foreach ($s in (Get-Json 'states')) {
-    if ($s.entity_id -match '^sensor\.(agent_bridge_[0-9a-f]{16})_status$') {
-      $n = $Matches[1]; $fn = [string]$s.attributes.friendly_name
-      $name = (($fn -replace '^[^:]*:\s*', '') -replace '\s+Status$', '').Trim().ToLower()
-      if ($name -eq $want -or $name -eq "sg $want") { $found += $n }
-    }
-  }
-  $found = @($found | Select-Object -Unique)
-  if ($found.Count -eq 1) { $node = $found[0] }
-  elseif ($found.Count -gt 1) { [Console]::Error.WriteLine("The name '$Session' matches $($found.Count) sessions; use the agent_bridge_<16 hex> node."); exit 1 }
-  else { [Console]::Error.WriteLine("No session named '$Session' was found. Use its full session id or agent_bridge_<16 hex> node."); exit 1 }
+  [Console]::Error.WriteLine("Not sent: '$Session' is not a full session id (8-4-4-4-12 hex) or a node id (agent_bridge_<16 hex>). Names are not looked up.")
+  exit 1
 }
 
 # The session's status sensor as state and last change, or $null when it cannot be read. last_changed moves even when a
