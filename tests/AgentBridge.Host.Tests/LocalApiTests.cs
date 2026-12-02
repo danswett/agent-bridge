@@ -142,6 +142,19 @@ public sealed class LocalApiTests : IAsyncLifetime
         return await ch.Events.ReadAsync(cts.Token);
     }
 
+    [Fact]
+    public async Task Pending_queue_content_is_for_the_person_not_an_agent()
+    {
+        var channel = await ConnectAsync();
+        var person = await channel.CallAsync<Session>(Ops.SessionGet, new { id = Id, include = "queue" });
+        Assert.NotNull(person.Queue);
+        callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture agent"));
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() =>
+            channel.CallAsync(Ops.SessionGet, new { id = Id, include = "queue" }));
+        Assert.Contains("reading pending messages is for the person", refused.Message);
+        Assert.Equal(Id, (await channel.CallAsync<Session>(Ops.SessionGet, new { id = Id })).Id);
+    }
+
     [Theory]
     [InlineData(CallerKind.App, false, "Steer")]
     [InlineData(CallerKind.App, true, "Steer")]

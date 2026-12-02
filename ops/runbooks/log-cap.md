@@ -17,6 +17,15 @@ The usual cause is a reconnect storm or a scan, which is exactly when logs are n
 
 ## Confirm
 
+Check the source wiring offline from the repository root with
+`dotnet run --project tools/AgentBridge.Quality -c Release -- logcap-alerts`
+(or pass `--repo <root>`). This replaces the PowerShell log-cap test: it checks both
+query markers and Bicep loads, the scheduled rules' severity and auto-mitigation,
+runbook references, cap parameter forwarding and the single Built inventory row.
+It prints `A-LOGCAP checks passed` and exits 0, or each `FAIL: ...` line and exits 1.
+Unreadable inputs also fail explicitly (exit 1). Native `LogcapAlertsTests` preserve the checks;
+changes to any of the four checked files select these native tests in CI.
+
 Queries `ingestion` (which table is loud) and `cap-hit` in [queries/relay.kql](../queries/relay.kql), then
 `connections` to see what's logging.
 

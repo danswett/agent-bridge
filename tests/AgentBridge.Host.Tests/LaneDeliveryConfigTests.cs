@@ -61,6 +61,58 @@ public sealed class LaneDeliveryConfigTests : IDisposable
         Assert.Equal(later, File.ReadAllText(PathName));
     }
 
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_link_swapped_in_after_validation_is_refused_without_writing_its_target(bool atCommit)
+    {
+        var profile = Directory.CreateDirectory(Path.Combine(folder, "profile")).FullName;
+        var path = Path.Combine(profile, HostSettings.FileName);
+        File.WriteAllText(path, "{}");
+        var target = Path.Combine(folder, "outside.json");
+        File.WriteAllText(target, "{}");
+        var plan = LaneDeliveryConfig.Prepare(profile, LaneDeliveryConfig.Read(profile).Revision, true);
+        Action<string> swap = _ => { File.Delete(path); File.CreateSymbolicLink(path, target); };
+        if (atCommit) { DurableFile.BeforeCommit.Value = swap; }
+        else { DurableFile.AfterCheck.Value = swap; }
+        try { Assert.Throws<DurableFile.ChangedMeanwhileException>(() => LaneDeliveryConfig.Commit(profile, plan)); }
+        finally { DurableFile.BeforeCommit.Value = null; DurableFile.AfterCheck.Value = null; }
+        Assert.Equal("{}", File.ReadAllText(target));
+        Assert.Equal(target, new FileInfo(path).LinkTarget);
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void An_oversized_racing_save_is_kept_without_allocating_its_contents(bool remove)
+    {
+        File.WriteAllText(PathName, "{}");
+        var plan = LaneDeliveryConfig.Prepare(folder, LaneDeliveryConfig.Read(folder).Revision,
+            remove ? null : true, removeEmptyFile: remove);
+        DurableFile.BeforeCommit.Value = _ => { using var save = File.Create(PathName); save.SetLength(2 * LaneDeliveryConfig.MaxBytes); };
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        try { Assert.Throws<DurableFile.ChangedMeanwhileException>(() => LaneDeliveryConfig.Commit(folder, plan)); }
+        finally { DurableFile.BeforeCommit.Value = null; }
+        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        Assert.Equal(2 * LaneDeliveryConfig.MaxBytes, new FileInfo(PathName).Length);
+        Assert.True(allocated < LaneDeliveryConfig.MaxBytes, $"Commit allocated {allocated} bytes");
+        Assert.Equal(["config.json"], Directory.GetFiles(folder).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public void An_oversized_second_save_during_restoration_is_kept_without_reading_its_contents()
+    {
+        File.WriteAllText(PathName, "{}");
+        var plan = LaneDeliveryConfig.Prepare(folder, LaneDeliveryConfig.Read(folder).Revision, true);
+        DurableFile.BeforeCommit.Value = p => File.WriteAllText(p, """{"name":"first"}""");
+        DurableFile.AfterReplace.Value = p => { using var save = File.Create(p); save.SetLength(2 * LaneDeliveryConfig.MaxBytes); };
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        try { Assert.Throws<IOException>(() => LaneDeliveryConfig.Commit(folder, plan)); }
+        finally { DurableFile.BeforeCommit.Value = null; DurableFile.AfterReplace.Value = null; }
+        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        Assert.Equal("""{"name":"first"}""", File.ReadAllText(PathName));
+        Assert.Equal(2 * LaneDeliveryConfig.MaxBytes, new FileInfo(Assert.Single(Directory.GetFiles(folder, "*.newer"))).Length);
+        Assert.True(allocated < LaneDeliveryConfig.MaxBytes, $"Restoration allocated {allocated} bytes");
+    }
+
     [Fact]
     public void A_stale_revision_cannot_plan_a_write_and_an_unchanged_leaf_does_not_reformat_the_file()
     {

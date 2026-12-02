@@ -6,6 +6,12 @@ never the host itself (design §3.2): closing the app never stops a session's br
 everything the app does goes through the same protocol ops and the same host code as the
 phone.
 
+When a Windows host offers `sessions.window.show`, Details has **Show window**.
+The tray also lists its sessions, including hidden consoles, while the app window is
+closed. Each action goes to that session's own machine; it shows the console there,
+not inside the app. A tray notification or inline status reports refusals and partial
+foreground activation. Disconnected or stale sessions cannot be shown.
+
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
  ┌──────────────────────────────┐   local pipe  ┌───────────────────────────┐
@@ -1070,7 +1076,7 @@ a merge. The release train never rebuilds; #3769 (merged) is only its commit sel
 package artifacts (the Arm64 jobs may be red). **Proposed, a separate change:** the train installs and self-tests those exact
 bytes before it publishes, and a failure publishes nothing and raises an alert, so a bad installer blocks the release, not a
 merge. `publish` is then the train's, and release order is the train's. Until that is built, what follows is what runs. The speed plan and the main concurrency
-change (one group per commit, nothing cancelled) are in quality/README.md, "CI: speed, runners and what gates main".
+change (one running push plus the latest pending push) are in quality/README.md, "CI: speed, runners and what gates main".
 
 CI's `publish` job (`.github/workflows/ci.yml`) makes every push to `main` whose CI built the
 app a GitHub pre-release, `v0.1.<n>`, of the whole package. A change the app's jobs don't
@@ -1096,8 +1102,8 @@ connector's Install button on a machine the dashboard drives.
   uploads the relay image's scan to code scanning), and runs one at a time (concurrency group
   `publish-prerelease`), and publishes each version once, never one older than any already
   out and never from a commit that doesn't hold the latest release's commit, so release order
-  doesn't rest on the order main's CI runs go in (each push has a group of its
-  own, `ci-main-<sha>`, and GitHub promises no order between them): a run publishes even after `main` has moved on, app changes
+  doesn't rest on the order main's CI runs go in (first attempts share `ci-main`,
+  while reruns keep separate groups): a run publishes even after `main` has moved on, app changes
   or not, as long as its commit is on main's line as `publish` reads it under the lock; main's later run then publishes its own
   higher version over it (#4104: standing aside whenever main had since changed the app left every 40-60 minute run stale while
   merges kept coming). The trade (#938): when GitHub numbered a descendant's run lower, that version is refused once this one is
@@ -1216,7 +1222,14 @@ connector's Install button on a machine the dashboard drives.
   * The shadow ledger records `hostDev` false (`ha shadow` reports it), and `ha status` no
     longer gives the G6 refusal.
 
-  Nothing else reads it: not updates, delivery, migration or the relay.
+  No other runtime behavior reads it: not updates, delivery, migration or the relay.
+
+  The additive offline `agent-bridge-quality host-build-identity --path FILE` command
+  prints `release` or `dev` from PE metadata in a supplied DLL or the exact
+  `lib/app/agent-bridge-host.dll` entry of a nupkg, without loading or executing it.
+  Missing/unreadable inputs and malformed archives/metadata fail visibly with exit 2.
+  This is a build-flavor marker, not signing or publisher verification; existing
+  packaging/publishing callers still use `build/host-identity.ps1`.
 * A pre-release is unsigned until the owner turns signing on (Signing, below), but attested: once `publish` has uploaded it (not on a
   re-run that finds it already out, whose rebuilt SBOMs would not be of it), CI's `attest` job downloads
   the release's packages back (the full and delta packages, `Setup.exe` and `Portable.zip` of
@@ -1265,9 +1278,10 @@ Merging is never to wait for it, and it is never to block a merge. Everything be
 **Why.** Each push to `main` used to cancel the run waiting before it (the shared group `ci-main`), and a
 superseded run that went green published nothing when `main`'s head had since changed the
 app. While merges arrive faster than the app's CI finishes, nothing was released: none was from
-15:36 PT on Nov 22. The train is to publish what was verified, whatever has merged since. Per-commit groups
-(`ci-main-<sha>`, above) stopped the cancelling, and since #4104 `ci.yml`'s `publish` no longer stands aside
-for a later app change either, so a green run publishes its own commit without waiting for the train.
+15:36 PT on Nov 22. The train is to publish what was verified, whatever has merged since. Main now keeps
+one running push and only the latest pending push; a coalesced commit's app changes reach a later run's
+cumulative plan. Since #4104 `ci.yml`'s `publish` no longer stands aside for a later app change,
+so a green run publishes its own commit without waiting for the train.
 
 * **Which commit** (`build/select-release-commit.ps1`, fixtures in
   `build/test-select-release-commit.ps1`). `main`'s push runs, newest first, each as its latest
@@ -1719,6 +1733,14 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   the package (`build/publish-prerelease.ps1
   -DryRun`) and uploads `Setup.exe` and the packages as an artifact, which the `publish` job
   publishes for a push to main.
+  The installer's offline evidence gate is now native:
+  `dotnet tools\AgentBridge.Quality\bin\Release\net10.0\agent-bridge-quality.dll app-self-test-cause --evidence FILE`.
+  It accepts a pass, or a failed run with either stderr plus a matching app-process event and
+  exit code, or exit code 1 plus failed checks; any capture error leaves an evidence gap.
+  It never reruns the app, and a captured cause still requires review. The installer job
+  builds Quality with normal NuGet restore; shipping jobs still do not restore Actions caches.
+  Retiring the production `build/app-self-test.ps1` runner and its parser coverage is a
+  separate follow-up; this slice retires only `build/test-app-self-test-cause.ps1`.
 * Distribution notices (#744): `build/app-notices.ps1` copies the project's `LICENSE` verbatim
   to `LICENSE.txt`, creates `SOURCE.txt` with exact-commit source/archive/build/install links,
   and bundles restored, version-specific NuGet licence/copyright/notice files under
@@ -1746,7 +1768,9 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   CI checks the actual portable and full-package entries, and the silently installed copy,
   byte-for-byte against the notice inventory. `app-self-test-<runtime>` includes
   `installed/distribution-evidence.json`: the installer and archive SHA-256 values, exact archive
-  file lists, installed file hashes and source identity. The SBOM step adds package-declared
+  file lists, installed file hashes and source identity. The native Quality tool's `app-ci-sbom`
+  command scans the existing publish folder with Trivy (no PowerShell child), validates its
+  notice manifest, paths and SHA-256 inventory, then adds package-declared
   SPDX expressions or verbatim declared licence-file text where present, and the project's
   verbatim AGPL text for its published project entries; it retains existing fields and warns
   rather than inventing a licence for an unmatched component.

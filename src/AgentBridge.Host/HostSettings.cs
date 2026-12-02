@@ -47,7 +47,7 @@ namespace AgentBridge.Host;
 //
 // agentMessaging (#728): the temporary AP5-lite mode (AgentMessagingSettings). remote "own-account"
 // (the default for an absent key, owner decision Nov 19, 2026) or "off"; allowAllTargets false (the default) or true, with allow-all sessions
-// also requiring an exact id in allowAllTargetSessions; allowAllLaunchedTargets separately grants live host launches; laneDelivery (default false) is the owner-gated lane delivery flag. Invalid values and unreadable files fail closed. Read afresh by
+// also requiring an exact id in allowAllTargetSessions; allowAllLaunchedTargets separately grants live host launches; laneDelivery (default false) is the owner-gated lane delivery flag. Invalid values, unknown keys, a misspelt section name and unreadable files fail closed. Read afresh by
 // CurrentAgentMessaging: no restart needed.
 //
 // agents (#1295): the agents policy (AgentPolicy, docs/host-config.md). Absent means agents are off;
@@ -136,6 +136,7 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public bool Push { get; init; } = true;
     public bool FleetShare { get; init; } = true;
+    public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
     public bool LoadEnabled { get; init; } = true;
     public string LoadStatus => $"relay load sharing is {(LoadEnabled ? "on" : "off")} (load.enabled); machine totals and per-session numbers only";
@@ -216,7 +217,7 @@ public sealed record HostSettings(bool RemoteApproval)
             var (homeAssistant, homeAssistantProblems) = HaSettings.Read(root.TryGetProperty("homeAssistant", out var h) ? h : null);
             var (usage, usageProblems) = UsageSettings.Read(root.TryGetProperty("usage", out var u) ? u : null);
             var (devBox, devBoxProblems) = DevBoxSettings.Read(root.TryGetProperty("devBox", out var d) ? d : null);
-            var (agentMessaging, agentMessagingProblems) = AgentMessagingSettings.Read(root.TryGetProperty("agentMessaging", out var am) ? am : null);
+            var (agentMessaging, agentMessagingProblems) = AgentMessagingSettings.ReadRoot(root);
             var (agents, agentsProblems) = AgentPolicy.Read(root.TryGetProperty("agents", out var ag) ? ag : null);
             var (security, securityProblems) = SecuritySettings.Read(root.TryGetProperty("security", out var sec) ? sec : null);
             var settings = Default with
@@ -305,6 +306,14 @@ public sealed record HostSettings(bool RemoteApproval)
             if (root.TryGetProperty("fleet", out var fleet))
             {
                 if (fleet.ValueKind != JsonValueKind.Object) { throw new JsonException("fleet is not an object"); }
+                if (fleet.TryGetProperty("rosterSnapshot", out var snapshot))
+                {
+                    settings = settings with { FleetRosterSnapshot = snapshot.ValueKind switch
+                    {
+                        JsonValueKind.True => true, JsonValueKind.False => false,
+                        _ => throw new JsonException("fleet.rosterSnapshot is not true or false"),
+                    } };
+                }
                 if (fleet.TryGetProperty("share", out var share))
                 {
                     settings = settings with { FleetShare = share.ValueKind switch

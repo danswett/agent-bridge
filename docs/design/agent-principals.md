@@ -88,8 +88,9 @@ the third-party connector API that Home Assistant is the first client of.
   explicitly `ask` (§5.2, §5.3). The owner's opt-ins (§5.7) add a per-message approval, a
   same-account setting the owner enables knowingly, a time-limited coordination group the owner
   approves with presence, and read-only cross-account access.
-* **G4. Owner control per machine.** Each machine's policy is set at that machine (the app's
-  Settings, or `agent-bridge-host config`, refused inside agent sessions, local-pipe.md:85-141).
+* **G4. Owner control per machine.** Each machine's policy is set at that machine, today by editing its
+  `config.json` (`agent-bridge-host config set` accepts no `agents.*` key; a control in the app's
+  Settings is proposed, not built).
 * **G5. Bounded automation.** Hop limits, conversation budgets and rate limits stop agent loops
   (A → B → A → …) and fan-out (an agent launching agents launching agents).
 * **G6. Federation-ready.** The envelope, policy and display carry an account from day one, so
@@ -1369,6 +1370,11 @@ restart also costs the sender time:
 | `launchesPerOriginPerHour` | 3 | origin session |
 | `launchesPerMachinePerHour` | 10 | target machine, from all agents |
 | reads | 60/min per origin session | `session.read` with a wait counts once per wait |
+
+Launch defaults remain 3/origin/hour and 10/machine/hour; a person can configure
+each up to 60, and the shared live cap from 6 up to 60. Attempts default to 20 and
+can be set up to 120. Invalid agent-launch limits fail closed; existing grants
+remain narrowed by their own caps. See [host tuning](../host-launch.md#tuning-the-limits-2768).
 
 Refusals are `rate-limited` with `retryAfter` seconds. The MCP server surfaces that to the agent
 rather than retrying silently.
