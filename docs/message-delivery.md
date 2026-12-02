@@ -9,6 +9,18 @@ This is not a native Ctrl+Q submission or durable `queued` acceptance: all nativ
 A restart drops never-handed-off pending payloads; a possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
 
+## Native pending-queue read (part of https://github.com/danswett/agent-bridge/issues/4891)
+A person's `session.get { id, include: "queue" }` can observe a bounded snapshot of
+the current host lane: sender display, queued time/age, priority, normalized body
+size and first-line preview. See [the read contract](protocol/v1-sessions.md#sessionget).
+This is observation only: no dispatch, admission, journal write or authority changes.
+The existing lane must already be built and enabled; otherwise availability is false.
+Payloads and previews remain memory-only and disappear on restart. The journal
+still contains metadata, not recoverable queued text; replay is not a pending queue.
+Restart survival and fleet-wide registry propagation remain deferred to
+https://github.com/danswett/agent-bridge/issues/4880 and
+https://github.com/danswett/agent-bridge/issues/4882. No UI or queue actions are added.
+
 ## Never-full lanes (https://github.com/danswett/agent-bridge/issues/4877)
 The lane no longer has a per-target item-count ceiling: normal, fyi, owner and system
 offers are not refused or dropped because 50 queueable or 10 urgent items are waiting.
