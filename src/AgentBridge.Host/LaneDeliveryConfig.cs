@@ -1,9 +1,12 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using AgentBridge.Host.Migration;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host;
 
@@ -60,8 +63,12 @@ internal static class LaneDeliveryConfig
     static bool MatchesPlain(string path, string? revision)
     {
         try { var bytes = ReadBytes(path); return (bytes is null ? null : Hash(bytes)) == revision; }
-        catch (InvalidDataException) { return false; }
+        // A comparison failure must take DurableFile's restoration/retention path, not its cleanup path.
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException) { return false; }
     }
+
+    // For deterministic metadata/open races and comparison failures.
+    internal static readonly AsyncLocal<Action<string>?> BeforeOpen = new();
 
     static byte[]? ReadBytes(string path)
     {
@@ -69,13 +76,57 @@ internal static class LaneDeliveryConfig
         {
             if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
             { throw new InvalidDataException("remote config needs a plain file"); }
-            if (new FileInfo(path).Length > MaxBytes) { throw new InvalidDataException("config exceeds remote limit"); }
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            BeforeOpen.Value?.Invoke(path);
+            using var handle = OpenPlain(path);
+            if ((File.GetAttributes(handle) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+            { throw new InvalidDataException("remote config needs a plain file"); }
+            using var stream = new FileStream(handle, FileAccess.Read);
             return ReadBytes(stream);
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         { return null; }
     }
+
+    static SafeFileHandle OpenPlain(string path)
+    {
+        SafeFileHandle handle;
+        var windows = OperatingSystem.IsWindows();
+        var linux = OperatingSystem.IsLinux();
+        if (windows)
+        {
+            const uint genericRead = 0x80000000, openExisting = 3, openReparsePoint = 0x00200000;
+            var full = Path.GetFullPath(path);
+            if (!full.StartsWith(@"\\?\", StringComparison.Ordinal) && !full.StartsWith(@"\\.\", StringComparison.Ordinal))
+            { full = full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full[2..] : @"\\?\" + full; }
+            handle = OpenWindowsFile(full, genericRead, FileShare.Read | FileShare.Delete, 0,
+                openExisting, openReparsePoint, 0);
+        }
+        else if (linux || OperatingSystem.IsMacOS())
+        {
+            // O_NOFOLLOW rejects a swapped leaf link; O_NONBLOCK also avoids waiting on a swapped FIFO.
+            const int linuxNoFollow = 0x20000, linuxCloseOnExec = 0x80000, linuxNonBlock = 0x800;
+            const int macNoFollow = 0x100, macCloseOnExec = 0x1000000, macNonBlock = 4;
+            var flags = linux ? linuxNoFollow | linuxCloseOnExec | linuxNonBlock : macNoFollow | macCloseOnExec | macNonBlock;
+            handle = new SafeFileHandle((nint)OpenUnixFile(path, flags), ownsHandle: true);
+        }
+        else { throw new PlatformNotSupportedException("plain config reads are not supported on this platform"); }
+        if (!handle.IsInvalid) { return handle; }
+        var error = Marshal.GetLastPInvokeError();
+        handle.Dispose();
+        if (error == 2) { throw new FileNotFoundException("config disappeared before open", path); }
+        if (error == (windows ? 3 : 20)) { throw new DirectoryNotFoundException("config directory disappeared before open"); }
+        if (!windows && error == (linux ? 40 : 62)) { throw new InvalidDataException("remote config needs a plain file"); }
+        if (windows ? error == 5 : error is 1 or 13)
+        { throw new UnauthorizedAccessException("config open was denied", new Win32Exception(error)); }
+        throw new IOException("config open failed", new Win32Exception(error));
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle OpenWindowsFile(string path, uint access, FileShare share,
+        nint security, uint creation, uint flags, nint template);
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    static extern int OpenUnixFile(string path, int flags);
 
     internal static byte[] ReadBytes(Stream stream)
     {

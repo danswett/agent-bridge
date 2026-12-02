@@ -70,6 +70,7 @@ public sealed class LaneDeliveryConfigTests : IDisposable
         File.WriteAllText(path, "{}");
         var target = Path.Combine(folder, "outside.json");
         File.WriteAllText(target, "{}");
+        if (!CanCreateSymbolicLink(target)) { return; }
         var plan = LaneDeliveryConfig.Prepare(profile, LaneDeliveryConfig.Read(profile).Revision, true);
         Action<string> swap = _ => { File.Delete(path); File.CreateSymbolicLink(path, target); };
         if (atCommit) { DurableFile.BeforeCommit.Value = swap; }
@@ -78,6 +79,162 @@ public sealed class LaneDeliveryConfigTests : IDisposable
         finally { DurableFile.BeforeCommit.Value = null; DurableFile.AfterCheck.Value = null; }
         Assert.Equal("{}", File.ReadAllText(target));
         Assert.Equal(target, new FileInfo(path).LinkTarget);
+    }
+
+    bool CanCreateSymbolicLink(string target)
+    {
+        var probe = Path.Combine(folder, "link-probe");
+        try { File.CreateSymbolicLink(probe, target); }
+        catch (Exception e) when (OperatingSystem.IsWindows() && e is UnauthorizedAccessException or IOException) { return false; }
+        File.Delete(probe);
+        return true;
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_link_swapped_between_metadata_and_open_is_refused_by_read_and_prepare(bool prepare)
+    {
+        File.WriteAllText(PathName, "{}");
+        var target = Path.Combine(folder, "outside.json");
+        File.WriteAllText(target, "{}");
+        if (!CanCreateSymbolicLink(target)) { return; }
+        var revision = LaneDeliveryConfig.Read(folder).Revision;
+        LaneDeliveryConfig.BeforeOpen.Value = p => { File.Delete(p); File.CreateSymbolicLink(p, target); };
+        try
+        {
+            Assert.Throws<InvalidDataException>(() =>
+            {
+                if (prepare) { LaneDeliveryConfig.Prepare(folder, revision, true); }
+                else { LaneDeliveryConfig.Read(folder); }
+            });
+        }
+        finally { LaneDeliveryConfig.BeforeOpen.Value = null; }
+        Assert.Equal("{}", File.ReadAllText(target));
+        Assert.Equal(target, new FileInfo(PathName).LinkTarget);
+    }
+
+    static Exception ReadFailure(int kind) => kind switch
+    {
+        0 => new EndOfStreamException("truncated racing save"),
+        1 => new IOException("unreadable racing save"),
+        _ => new UnauthorizedAccessException("inaccessible racing save"),
+    };
+
+    [Theory]
+    [InlineData(false, 0), InlineData(false, 1), InlineData(false, 2)]
+    [InlineData(true, 0), InlineData(true, 1), InlineData(true, 2)]
+    public void An_unreadable_displaced_save_is_restored_for_replace_and_remove(bool remove, int failure)
+    {
+        File.WriteAllText(PathName, "{}");
+        var plan = LaneDeliveryConfig.Prepare(folder, LaneDeliveryConfig.Read(folder).Revision,
+            remove ? null : true, removeEmptyFile: remove);
+        var comparisons = 0;
+        DurableFile.BeforeCommit.Value = p =>
+        {
+            File.WriteAllText(p, """{"name":"first"}""");
+            LaneDeliveryConfig.BeforeOpen.Value = read =>
+            {
+                if (read.EndsWith(".old", StringComparison.Ordinal)) { comparisons++; throw ReadFailure(failure); }
+            };
+        };
+        try { Assert.Throws<DurableFile.ChangedMeanwhileException>(() => LaneDeliveryConfig.Commit(folder, plan)); }
+        finally { DurableFile.BeforeCommit.Value = null; LaneDeliveryConfig.BeforeOpen.Value = null; }
+        Assert.Equal(1, comparisons);
+        Assert.Equal("""{"name":"first"}""", File.ReadAllText(PathName));
+        Assert.Equal(["config.json"], Directory.GetFiles(folder).Select(Path.GetFileName));
+    }
+
+    [Theory]
+    [InlineData(0), InlineData(1), InlineData(2)]
+    public void An_unreadable_second_save_is_retained_and_its_location_reported(int failure)
+    {
+        File.WriteAllText(PathName, "{}");
+        var plan = LaneDeliveryConfig.Prepare(folder, LaneDeliveryConfig.Read(folder).Revision, true);
+        DurableFile.BeforeCommit.Value = p => File.WriteAllText(p, """{"name":"first"}""");
+        var comparisons = 0;
+        DurableFile.AfterReplace.Value = p =>
+        {
+            File.WriteAllText(p, """{"name":"second"}""");
+            LaneDeliveryConfig.BeforeOpen.Value = read =>
+            {
+                if (read.EndsWith(".newer", StringComparison.Ordinal)) { comparisons++; throw ReadFailure(failure); }
+            };
+        };
+        IOException error;
+        try { error = Assert.Throws<IOException>(() => LaneDeliveryConfig.Commit(folder, plan)); }
+        finally
+        {
+            DurableFile.BeforeCommit.Value = null; DurableFile.AfterReplace.Value = null;
+            LaneDeliveryConfig.BeforeOpen.Value = null;
+        }
+        Assert.Equal(1, comparisons);
+        Assert.Equal("""{"name":"first"}""", File.ReadAllText(PathName));
+        var kept = Assert.Single(Directory.GetFiles(folder, "*.newer"));
+        Assert.Equal("""{"name":"second"}""", File.ReadAllText(kept));
+        Assert.Contains(kept, error.Message);
+        Assert.Equal(2, Directory.GetFiles(folder).Length);
+    }
+
+    [Theory]
+    [InlineData(false, false), InlineData(true, false), InlineData(false, true)]
+    public void A_delete_sharing_writer_cannot_lose_a_save_when_comparison_cannot_open_it(bool remove, bool secondSave)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        File.WriteAllText(PathName, "{}");
+        var plan = LaneDeliveryConfig.Prepare(folder, LaneDeliveryConfig.Read(folder).Revision,
+            remove ? null : true, removeEmptyFile: remove);
+        FileStream? writer = null;
+        DurableFile.BeforeCommit.Value = p =>
+        {
+            File.WriteAllText(p, """{"name":"first"}""");
+            if (!secondSave) { writer = new FileStream(p, FileMode.Open, FileAccess.Write, FileShare.Delete); }
+        };
+        DurableFile.AfterReplace.Value = p =>
+        {
+            // ReplaceFile also needs to reopen the first save when restoring it.
+            if (!secondSave) { writer?.Dispose(); writer = null; return; }
+            File.WriteAllText(p, """{"name":"second"}""");
+            writer = new FileStream(p, FileMode.Open, FileAccess.Write, FileShare.Delete);
+        };
+        Exception? error;
+        try { error = Record.Exception(() => LaneDeliveryConfig.Commit(folder, plan)); }
+        finally
+        {
+            writer?.Dispose(); DurableFile.BeforeCommit.Value = null; DurableFile.AfterReplace.Value = null;
+        }
+        Assert.Equal("""{"name":"first"}""", File.ReadAllText(PathName));
+        if (secondSave)
+        {
+            var kept = Assert.Single(Directory.GetFiles(folder, "*.newer"));
+            Assert.Equal("""{"name":"second"}""", File.ReadAllText(kept));
+            Assert.Contains(kept, Assert.IsType<IOException>(error).Message);
+            Assert.Equal(2, Directory.GetFiles(folder).Length);
+        }
+        else
+        {
+            Assert.IsType<DurableFile.ChangedMeanwhileException>(error);
+            Assert.Equal(["config.json"], Directory.GetFiles(folder).Select(Path.GetFileName));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, 0), InlineData(false, 1), InlineData(false, 2)]
+    [InlineData(true, 0), InlineData(true, 1), InlineData(true, 2)]
+    public void Direct_reads_and_planning_still_report_IO_and_access_failures(bool prepare, int failure)
+    {
+        File.WriteAllText(PathName, "{}");
+        var revision = LaneDeliveryConfig.Read(folder).Revision;
+        var error = ReadFailure(failure);
+        LaneDeliveryConfig.BeforeOpen.Value = _ => throw error;
+        try
+        {
+            Assert.Same(error, Record.Exception(() =>
+            {
+                if (prepare) { LaneDeliveryConfig.Prepare(folder, revision, true); }
+                else { LaneDeliveryConfig.Read(folder); }
+            }));
+        }
+        finally { LaneDeliveryConfig.BeforeOpen.Value = null; }
     }
 
     [Theory]
