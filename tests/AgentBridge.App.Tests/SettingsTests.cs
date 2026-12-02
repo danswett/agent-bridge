@@ -2852,6 +2852,19 @@ public sealed class SettingsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_host_the_app_cannot_start_is_asked_to_restart_itself_as_a_persons_request()
+    {
+        await Connected();
+        File.Delete(manager.Layout.HostExe);
+        host.On(HostOps.Restart, _ => new { });
+
+        await settings.RestartHostAsync();
+
+        Assert.Null(settings.Error);
+        Assert.True(Assert.Single(host.Sent(HostOps.Restart)).GetProperty("asked").GetBoolean());
+    }
+
+    [Fact]
     public async Task An_update_stops_the_host_before_the_app_restarts_into_the_new_version()
     {
         await Connected();
