@@ -5,8 +5,9 @@ probe) is in [ops/](../ops/README.md).
 
 The relay runs on Azure Container Apps (Linux, consumption) as one regional **stamp**
 (design §5.8, size `lean`). `infra/` describes the stamp in Bicep; `.github/workflows/relay.yml`
-builds an image per commit, rolls it onto **staging**, smoke-tests it there, and offers it to
-**production**, which waits for a person to approve.
+builds an image per commit, rolls it onto **staging**, smoke-tests it there, and automatically
+deploys it to **production**. Failed production smoke automatically restores the digest it replaced
+and leaves the run failed.
 
 | | Production | Staging |
 |---|---|---|
@@ -17,7 +18,7 @@ builds an image per commit, rolls it onto **staging**, smoke-tests it there, and
 | Identity (ACR pull, Key Vault) | `id-agent-bridge-relay` | `id-agent-bridge-relay-staging` |
 | Key Vault (`token-key`, `vapid-key`) | `kv-abrelay-prod-wus2` | `kv-abrelay-stg-wus2` |
 | Blob store ([below](#blob-store)) | `abblobprodwus2` (made by the first `deploy.ps1 -Production` after it was added) | `abblobstgwus2` |
-| Deploys from | `main`, after approval | `main` and pull requests touching the relay |
+| Deploys from | `main`, after staging smoke passes | `main` and pull requests touching the relay |
 | GitHub environment / OIDC principal | `production` / `agent-bridge-relay-deploy-production` | `staging` / `agent-bridge-relay-deploy-staging` |
 
 Shared in the stamp: the Container Apps environment `cae-agent-bridge-relay-wus2`, the Log
@@ -114,12 +115,21 @@ replicas no stable addresses to forward to, so that step is the `standard` size 
    fetched, checked and deleted the same way. The two-device step also checks the machine
    roster ([protocol/roster.md](protocol/roster.md)): the host that left is listed as offline in
    the app's presence, and the app (kind `app`, a person's device) forgets it.
-6. **production** (`main` only, environment `production`): waits for approval by the
-   required reviewer. `infra/roll-production.sh` refuses an app `infra/` has not adopted,
-   writes the image it replaces to the job summary, rolls the digest, and the smoke test
-   runs again without a token.
+6. **production** (`main` only, environment `production`): automatically follows successful
+   staging. Before changing production, it reads `latestReadyRevisionName`, captures that revision's
+   image digest and validates it with `infra/rollback-target.sh`, retaining its image and version
+   for recovery. A missing ready revision, tag or unavailable/ambiguous production revision fails
+   before rollout. The ready revision matters: after a failed rollout, the app template can name
+   a failed candidate while the previous ready revision still serves production. `infra/roll-production.sh`
+   refuses an app `infra/` has not adopted, writes the app template's image to the job summary,
+   rolls the digest, and RelaySmoke runs again without a token (also on `relay.slipgates.com`
+   when `RELAY_SLIPGATES_LIVE=true`). If either smoke fails after a successful rollout, the same
+   job restores the captured image and version and smoke-tests recovery at the Azure FQDN and
+   the enabled custom domain (even if the FQDN recovery check fails), holding `relay-production`
+   throughout. The original smoke failure keeps the run red even if recovery succeeds; annotations
+   and the job summary call out recovery, including a failed rollback requiring SRE intervention.
 7. **rollback**: run the workflow by hand with `rollback_to=<image digest>` (`sha256:…`); see
-   [Rollback](#rollback). Same approval, same script, same smoke test. Not scanned again: it
+   [Rollback](#rollback). Same production lock, same script, same smoke test. Not scanned again: it
    returns to an image that ran.
 
 Every job that touches Azure (build, staging, production, rollback) signs in with GitHub OIDC
@@ -136,7 +146,8 @@ client secret anywhere. Each environment has its own principal:
 | `agent-bridge-relay-deploy-production` | Contributor on the production app; Managed Identity Operator on its identity; Reader on the resource group |
 
 Each has one federated credential for its environment. GitHub now presents subjects with the owner's and repository's numeric ids, `repo:danswett@3709749/agent-bridge@1436251473:environment:<name>`, so a renamed or recreated repository of the same name cannot sign in; the plain `repo:danswett/agent-bridge:…` form is refused (AADSTS700213). The
-`production` environment allows only `main` and requires `danswett`'s approval. Repository
+`production` environment allows only `main`; its required reviewer was removed following the
+owner's Dec 1, 2026 10:51 PT decision. Repository
 variables `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (the stamp's subscription), and each environment's
 `AZURE_CLIENT_ID`, are ids, not secrets. The repository variable `RELAY_DEPLOY=true` turns
 the Azure jobs on; without it (a fresh clone) the workflow only compiles `infra/`. A fork's
@@ -263,7 +274,7 @@ and PWA already installed) keep working with no re-pairing. Do not put a redirec
 The relay's Content-Security-Policy follows the request's Host, so it needs no change. DNS for
 `relay.slipgates.com` (DNS-only CNAME to the app, `asuid.relay` TXT) is done; `slipgates.com` has no CAA records.
 
-Rollout, staging first, production on the owner's approval, by someone with Azure access:
+Infrastructure rollout, staging first, production by a person with Azure access:
 
 1. `./infra/deploy.ps1 -WhatIf -Production -ProductionImage <running digest> -ProductionVersion <running sha>` and read the diff (production is only included with `-Production`): only the new hostname is added;
    `relay.bad-duck.com`'s binding is unchanged.
@@ -425,23 +436,21 @@ Staging has its own keys in `kv-abrelay-stg-wus2`; rotating them affects only th
 
 ## Who approves a production deploy
 
-The owner decided on Nov 23, typing to Chief: "Deploying never needs me". Production deploys, for example the `production`
-environment approval for `relay.yml`, no longer need the owner. This supersedes any per-deploy owner approval elsewhere on
-this page. The conditions, in Chief's wording as recorded in fleet `docs/owner-decisions.md` (Nov 23):
+The `production` required reviewer was removed per the owner's Dec 1, 2026 10:51 PT decision.
+Image deploys automatically follow staging smoke on `main`, superseding Nov 23's SRE approval, not Quality's merge gates.
+Production smoke/recovery share one serialized job; manual `workflow_dispatch` rollback needs no approval.
 
-> SRE approves them through the per-command danswett route, after the normal gates (the change is merged on main through
-> Quality, the staging deploy and smoke test are green, only the newest run is approved, a health check follows, the runbook
-> rollback is used if the deploy is bad, and SRE reports to Chief).
-
-Where the environment's required reviewer is danswett, the owner answered "OK: SRE approves via my account".
-
-> It does NOT cover turning on enforce flags, kill switches, repository settings or variables, or credentials.
+No enforce-flag, kill-switch, repository-setting, variable or credential changes are authorized; `infra/deploy.ps1` remains person-only, never CI.
 
 ## Rollback
 
-- **A bad build:** run `relay.yml` (Actions, *Relay deploy*, *Run workflow* on `main`) with
-  `rollback_to=<digest>`, the `sha256:…` the production job's summary gives under "roll back"
-  for the image it replaced, and approve the `production` environment as for any deploy.
+- **Failed production smoke:** automatically restore the validated pre-rollout latest-ready digest; RelaySmoke checks its restored version
+  and enabled `relay.slipgates.com`. The run stays failed. Inspect errors/summary; failed rollback/recovery smoke needs SRE.
+  No recursive rollback, timed bake or device-reconnection monitoring ([issue 577](https://github.com/danswett/agent-bridge/issues/577)).
+- **A bad build found later, or a manual recovery:** run `relay.yml` (Actions, *Relay deploy*, *Run workflow* on `main`) with
+  `rollback_to=<digest>`, the `sha256:…` from the pre-rollout validation's "Rollback target"
+  summary. This is the previously ready image; the roll script's "before"/"roll back" summary
+  reflects the app template, which can instead name a failed candidate. No environment approval is required.
   `infra/rollback-target.sh` accepts only a digest that a revision of the production app has
   run, and takes the commit that revision ran as the version the smoke test expects; anything
   else is refused before production is touched. To see what production has run:
@@ -451,7 +460,7 @@ Where the environment's required reviewer is danswett, the owner answered "OK: S
   a tag such as `agent-bridge-relay:<old sha>` can be pushed again by anything that runs as
   staging, a same-repository pull request's build included. Rolling back by a commit's tag
   would then carry that image to production while the approver saw only a familiar SHA. A
-  digest is the image's bytes, and only production's own approved jobs create production
+  digest is the image's bytes, and only production's own deployment jobs create production
   revisions, so neither a re-pushed tag nor an image only staging pushed qualifies.
 
   Limits: Container Apps keeps up to 100 inactive revisions, so only images production ran
@@ -625,7 +634,7 @@ Production needs a person, as any infra change does; the steps after the merge:
 3. **Production infra** (approved): `./infra/deploy.ps1 -WhatIf -Production -ProductionImage <running digest> -ProductionVersion <sha>`,
    then the same without `-WhatIf`. It re-states the image already running, so this step only
    adds the account, the role and the variables (a new revision of the same image).
-4. **Production image** (approved): the `relay.yml` production job, as for any build.
+4. **Production image** (automatic after staging smoke): the `relay.yml` production job, as for any build.
 
 Until step 3, production runs the new image with the roster in memory, which is correct, only
 forgetful across restarts.

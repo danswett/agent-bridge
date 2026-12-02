@@ -49,8 +49,11 @@ incarnation additionally bound in AAD. It neither verifies the sender nor admits
 a message. The separate, inert `DurableMessageAdmission` profile checks sender
 proof/signature/hash, exact binding and caller-supplied current authority, returning
 only a message; it neither persists acceptance evidence nor calls the lite validator.
-Authenticated key records and production adapters remain unimplemented; no production
-caller uses the capsule or profile.
+Inert authenticated key records now use conditional shared storage and
+the current trusted roster's hostSign; record versions advance monotonically and
+stale sender versions fail visibly. ECDH replacement changes host identity and
+remains deferred, as does production wiring. No production caller uses the capsule,
+profile or key store.
 
 Existing lite envelopes expire after 120 seconds and require a present sender.
 Do not extend or bypass that validator to drain an old queue. Define and review
@@ -131,8 +134,13 @@ receipt retention are explicit configuration and must be approved before
 activation. Capacity and expiry never evict a live entry silently. A new
 message beyond an admission bound fails visibly without disturbing accepted
 messages. Expired accepted entries become durable `failed:expired` receipts.
-The foundational queue below has a hard document bound and retains receipts;
-it deliberately has no automatic TTL, garbage collection or runtime caller.
+The foundational queue has a hard document bound and retains receipts.
+Optional `messageTtl`, unset by default, commits `failed:expired` receipts on
+queue operations; it has no timer, garbage collection or runtime caller.
+Expiry records a missing committed host acknowledgement, not proof of no host
+write; late/lost acknowledgements must never prompt a resend with a new id.
+Configurable admission quotas, sender fairness, account ceilings and timed
+receipt retention remain separate work; no production policy is activated.
 Its finite store cannot claim the complete never-full requirement.
 
 Receipt lookup addresses `(authenticated account, target host, request id)` and

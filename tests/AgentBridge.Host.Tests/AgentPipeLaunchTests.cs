@@ -738,9 +738,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
     {
         using var key = P256KeyPair.Generate();
         var (launch, grant, subject) = RemoteGrant(key);
-        var context = await launch.PrepareRemoteAsync(subject, RemoteInput(grant));
+        var context = await launch.PrepareRemoteAsync(subject, RemoteInput(grant) with { DisplayRole = "builder" });
         Assert.Equal(subject, context.Subject);
         Assert.NotNull(context.Request);
+        Assert.Equal("builder", context.Request.DisplayRole);
         Assert.Equal(new GrantCaps(3, 3, 2), context.Caps);
         launch.Admit(context);
         Assert.True(context.Admitted);
