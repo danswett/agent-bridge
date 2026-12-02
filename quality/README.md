@@ -1057,7 +1057,7 @@ filter language would misread, and every filter under 24,000 characters (Windows
 bounded child processes (four hosted, the existing share cap self-hosted), retaining Windows' failed-case retry and Linux's single attempt. Each child
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
 An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Cleanup kills each owned worker's
-whole process tree. The existing offline retry checks also run `quality/test-product-shards.ps1` and the completeness fixtures.
+whole process tree. The existing offline retry checks also run `quality/test-product-shards.ps1`; native `ProductShardGateCommandTests` cover completeness refusals and the exact Arm64 waiver.
 `ci.yml` runs four hosted shards per selected Ubuntu/Windows x64 OS; the exact legacy `product (windows-11-arm)` remains unsharded and keeps only its existing
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
 PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner
