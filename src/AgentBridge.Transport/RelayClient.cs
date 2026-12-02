@@ -462,7 +462,7 @@ public sealed class RelayClient : IAsyncDisposable
         {
             while (ws.State == WebSocketState.Open)
             {
-                var pending = Wire.ReceiveAsync(ws, Wire.MaxFrame, Wire.MaxRosterFrame, default, discardOversizeText: true);
+                var pending = Wire.ReceiveAsync(ws, Wire.MaxFrame, Wire.MaxRosterFrame, default, discardOversizeText: true, recordType: "records.get-result");
                 if (!pending.IsCompleted) { receiving.TrySetResult(); }
                 var frame = await pending;
                 if (frame is null) { break; }
@@ -472,8 +472,8 @@ public sealed class RelayClient : IAsyncDisposable
                     // Empty: a text frame past even the roster's bound, dropped on the way in.
                     if (data.Length == 0) { continue; }
                     var j = JsonDocument.Parse(data).RootElement;
-                    // Only the roster reply may pass the ordinary bound.
-                    if (data.Length > Wire.MaxFrame && j.GetProperty("t").GetString() != "roster") { throw new FrameTooLargeException(); }
+                    // Large sealed records and the roster have separate bounded control frames.
+                    if (data.Length > Wire.MaxFrame && j.GetProperty("t").GetString() is not ("roster" or "records.get-result")) { throw new FrameTooLargeException(); }
                     switch (j.GetProperty("t").GetString())
                     {
                         case "presence": ApplyPresence(j); break;

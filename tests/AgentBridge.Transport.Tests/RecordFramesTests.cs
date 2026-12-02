@@ -1,0 +1,195 @@
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentBridge.Relay;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace AgentBridge.Transport.Tests;
+
+public sealed class RecordFramesTests
+{
+    static P256KeyPair Key(string name)
+    {
+        var k = World.Keys(name).Dh;
+        var d = k.D.ToByteArray(isUnsigned: true, isBigEndian: true);
+        return P256KeyPair.FromParameters([.. new byte[32 - d.Length], .. d], k.Public[1..33], k.Public[33..65]);
+    }
+
+    static JsonObject Get() => new() { ["t"] = "records.get", ["request"] = 17, ["kind"] = "order", ["id"] = "default" };
+    static JsonObject Put(byte[]? body = null, long version = 0)
+    {
+        var m = Get();
+        m["t"] = "records.put";
+        m["expectedVersion"] = version;
+        m["body"] = Convert.ToBase64String(body ?? [0, 255, 128]);
+        return m;
+    }
+
+    static async Task<JsonElement> Ask(Device device, JsonObject message)
+    {
+        var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Receive(JsonElement frame) { if (frame.GetProperty("t").GetString() is "records.get-result" or "records.put-result") { reply.TrySetResult(frame); } }
+        device.Relay.Unhandled += Receive;
+        try
+        {
+            await device.Relay.SendRawAsync(JsonSerializer.SerializeToUtf8Bytes(message), WebSocketMessageType.Text);
+            return await reply.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally { device.Relay.Unhandled -= Receive; }
+    }
+
+    static async Task<World> Seed(TestRelay relay, string account = "1")
+    {
+        var w = new World { AccountId = account };
+        w.Genesis();
+        var roster = relay.App.Services.GetRequiredService<DeviceRoster>();
+        await roster.AppendAsync(account, [w.Entry("G").Canonical()]);
+        Assert.True(await roster.EnforceAsync(account, w.Id("G")));
+        return w;
+    }
+
+    [Fact]
+    public async Task Approved_people_read_opaque_records_and_CAS_conflicts_preserve_the_winner_in_their_own_account()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await Seed(relay);
+        await Seed(relay, "2");
+        var person = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "phone", "phone", Key("G"));
+        var other = await relay.ConnectAsync(relay.TokenFor(2, "other"), "phone", "phone", Key("G"));
+        Assert.Equal("not-found", (await Ask(person, Get())).GetProperty("error").GetString());
+        var put = await Ask(person, Put());
+        Assert.Null(put.GetProperty("error").GetString());
+        Assert.Equal("records.put-result", put.GetProperty("t").GetString());
+        Assert.Equal(17, put.GetProperty("request").GetInt64());
+        Assert.Equal(1, put.GetProperty("version").GetInt64());
+        var conflict = await Ask(person, Put([99]));
+        Assert.Equal("conflict", conflict.GetProperty("error").GetString());
+        Assert.Equal(1, conflict.GetProperty("version").GetInt64());
+        var get = await Ask(person, Get());
+        Assert.Equal(new byte[] { 0, 255, 128 }, get.GetProperty("body").GetBytesFromBase64());
+        Assert.Equal(3, get.GetProperty("size").GetInt32());
+        Assert.True(get.GetProperty("time").TryGetDateTimeOffset(out _));
+        var forged = Get();
+        forged["accountId"] = "1";
+        Assert.Equal("not-found", (await Ask(other, forged)).GetProperty("error").GetString());
+        Assert.Equal(2, (await Ask(person, Put([9], 1))).GetProperty("version").GetInt64());
+    }
+
+    [Theory]
+    [InlineData("off")]
+    [InlineData("observe")]
+    public async Task Records_stay_dark_without_enforce_even_for_a_rostered_person(string mode)
+    {
+        await using var relay = await TestRelay.StartAsync(o => o.Roster.Backend = mode == "off" ? "off" : "memory");
+        var w = new World { AccountId = "1" };
+        w.Genesis();
+        await relay.App.Services.GetRequiredService<DeviceRoster>().AppendAsync("1", [w.Entry("G").Canonical()]);
+        var person = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "phone", "phone", Key("G"));
+        foreach (var m in new[] { Get(), Put() }) { Assert.Equal("needs-device-approval", (await Ask(person, m)).GetProperty("error").GetString()); }
+    }
+
+    [Fact]
+    public async Task Pending_removed_host_and_script_keys_cannot_claim_a_persons_identity_or_read_existing_records()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var w = await Seed(relay);
+        var roster = relay.App.Services.GetRequiredService<DeviceRoster>();
+        w.Add("host", "G", "H", "G", kind: "host");
+        w.Add("person", "G", "B", "host");
+        w.Add("held", "B", "C", "person");
+        await roster.AppendAsync("1", [w.Entry("host").Canonical(), w.Entry("person").Canonical(), w.Entry("held").Canonical()]);
+        var approved = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "phone", "phone", Key("G"));
+        await Ask(approved, Put());
+        foreach (var (key, kind) in new[] { ("X", "app"), ("H", "app"), ("C", "app"), ("G", "host"), ("B", "test") })
+        {
+            var device = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "untrusted", kind, Key(key));
+            foreach (var m in new[] { Get(), Put() })
+            {
+                m["deviceId"] = w.Id("G");
+                Assert.Equal("needs-device-approval", (await Ask(device, m)).GetProperty("error").GetString());
+            }
+        }
+        w.Remove("remove", "G", "person", "person");
+        await roster.AppendAsync("1", [w.Entry("remove").Canonical()]);
+        Assert.False(await relay.App.Services.GetRequiredService<IRecordAdmission>().AdmitAsync("1", w.Id("B"), default));
+    }
+
+    [Theory]
+    [InlineData("text")]
+    [InlineData("binary")]
+    [InlineData("duplicate-type")]
+    public async Task The_record_frame_extension_never_enlarges_binary_or_unrelated_control_frames(string type)
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var device = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "client");
+        var prefix = type == "duplicate-type" ? "{\"t\":\"records.put\",\"t\":\"push\",\"padding\":\"" : "{\"t\":\"push\",\"padding\":\"";
+        var data = type == "binary" ? new byte[Wire.MaxFrame + 1] : Encoding.UTF8.GetBytes(prefix + new string('x', Wire.MaxFrame) + "\"}");
+        await device.Relay.SendRawAsync(data, type == "binary" ? WebSocketMessageType.Binary : WebSocketMessageType.Text);
+        await device.Relay.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(CloseCodes.TooLarge, (int?)device.Relay.CloseStatus);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_full_64_KiB_body_round_trips_but_bad_fields_and_oversize_writes_leave_it_unchanged(bool plusHeavy)
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await Seed(relay);
+        var person = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "phone", "phone", Key("G"));
+        byte[] pattern = plusHeavy ? [0xfb, 0xef, 0xbe] : [255];
+        var body = Enumerable.Range(0, AccountRecordService.MaxBodyBytes).Select(i => pattern[i % pattern.Length]).ToArray();
+        Assert.Null((await Ask(person, Put(body))).GetProperty("error").GetString());
+        var badVersion = Put();
+        badVersion["expectedVersion"] = "0";
+        var badBody = Put();
+        badBody["body"] = "not-base64";
+        var badId = Get();
+        badId["id"] = "../default";
+        foreach (var m in new[] { badVersion, badBody, badId }) { Assert.Equal("bad-request", (await Ask(person, m)).GetProperty("error").GetString()); }
+        Assert.Equal("too-large", (await Ask(person, Put(new byte[65537], 1))).GetProperty("error").GetString());
+        var read = await Ask(person, Get());
+        Assert.Equal(body, read.GetProperty("body").GetBytesFromBase64());
+        Assert.True(Encoding.UTF8.GetByteCount(read.GetRawText()) <= Wire.MaxRecordFrame);
+    }
+
+    [Fact]
+    public async Task Corrupt_unsigned_or_unavailable_rosters_never_admit_records_and_errors_disclose_no_storage_text()
+    {
+        var store = new FaultStore();
+        await using var relay = await TestRelay.StartAsync(o =>
+        {
+            o.TokenKey = Convert.ToBase64String(new byte[32]);
+            o.Roster.DevicesStore = store;
+        });
+        await Seed(relay);
+        var person = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "phone", "phone", Key("G"));
+        var admission = relay.App.Services.GetRequiredService<IRecordAdmission>();
+        var name = Assert.Single(store.Inner.Names);
+        var original = JsonNode.Parse((await store.ReadAsync(name, default))!.Body)!;
+        var entry = original["entries"]![0]!.GetValue<string>();
+        original["entries"]![0] = entry.Replace("\"sig\":\"", "\"sig\":\"AAAA", StringComparison.Ordinal);
+        foreach (var corrupt in new[] { "{}", "not-json", original.ToJsonString() })
+        {
+            var current = (await store.ReadAsync(name, default))!;
+            await store.WriteAsync(name, Encoding.UTF8.GetBytes(corrupt), current.ETag, default);
+            Assert.False(await admission.AdmitAsync("1", Wire.DeviceId(Key("G").Public), default));
+        }
+        store.Broken = true;
+        var result = await Ask(person, Put());
+        Assert.Equal("unavailable", result.GetProperty("error").GetString());
+        Assert.DoesNotContain("private-storage", result.GetRawText());
+        Assert.DoesNotContain(relay.Logs, line => line.Contains("private-storage", StringComparison.Ordinal));
+    }
+
+    sealed class FaultStore : IRosterStore
+    {
+        public readonly MemoryRosterStore Inner = new();
+        public bool Broken;
+        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) => Broken ? throw new IOException("private-storage") : Inner.ReadAsync(name, ct);
+        public Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct) => Inner.WriteAsync(name, body, etag, ct);
+        public Task<bool> DeleteAsync(string name, string etag, CancellationToken ct) => Inner.DeleteAsync(name, etag, ct);
+    }
+}

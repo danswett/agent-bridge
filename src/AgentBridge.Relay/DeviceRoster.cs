@@ -15,7 +15,7 @@ namespace AgentBridge.Relay;
 //
 // Kept apart from MachineRoster (the last-seen list of offline machines): that one is disposable
 // and expires, this one is what an account's trust rests on.
-public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<DeviceRoster> log, IRosterStore? store)
+public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<DeviceRoster> log, IRosterStore? store) : IRecordAdmission
 {
     public const string Observe = "observe";
     public const string Enforce = "enforce";
@@ -288,6 +288,29 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
         var verifier = new RosterVerifier(accountId, s.Generation, () => o.Roster.Time.GetUtcNow() - DateTimeOffset.UnixEpoch);
         verifier.Offer(s.Entries.Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList());
         return verifier;
+    }
+
+    async Task<bool> IRecordAdmission.AdmitAsync(string accountId, string deviceId, CancellationToken ct)
+    {
+        if (store is null) { return false; }
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(o.Roster.StoreTimeout);
+        try
+        {
+            if (Decode(await store.ReadAsync(NameOf(accountId), timeout.Token)) is not { V: 1, Mode: Enforce } s) { return false; }
+            if (s.Entries.Any(string.IsNullOrEmpty)) { throw new InvalidDataException(); }
+            var entries = s.Entries.Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList();
+            var verifier = new RosterVerifier(accountId, s.Generation, () => o.Roster.Time.GetUtcNow() - DateTimeOffset.UnixEpoch);
+            verifier.Offer(entries);
+            return entries.All(e => verifier.Holds(e.Hash))
+                && verifier.Serving.ContainsKey(deviceId)
+                && verifier.State.Device(deviceId)?.IsPerson == true;
+        }
+        catch (Exception e) when (e is RosterFormatException or JsonException or InvalidOperationException)
+        {
+            log.LogWarning("Account record admission refused: invalid-roster");
+            return false;
+        }
     }
 
     // Moves the account to enforce, one way, when the asker is an active person device. False if not, there is no roster, or the
