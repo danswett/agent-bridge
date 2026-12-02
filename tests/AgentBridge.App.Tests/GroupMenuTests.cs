@@ -336,6 +336,45 @@ public sealed class GroupMenuTests
         Assert.True(row.InGroup);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Removing_a_remote_card_while_new_group_is_pending_writes_no_group_or_membership_and_leaves_local_rows_alone(bool removeMachine)
+    {
+        await using var local = Host();
+        await using var remote = Host();
+        var main = Show(local, "a", "b");
+        main.Add(new Machine("remote", remote, new CardContext { Host = remote, Deliveries = new Deliveries(remote, ui), Folds = new FoldStore(null), Capabilities = () => remote.Capabilities }));
+        remote.Sessions.BeginSnapshot();
+        remote.Sessions.Upsert(Make.Session("a"));
+        remote.Sessions.EndSnapshot();
+        var localCard = main.AllCards.Single(c => main.KeyOf(c) == SessionOrder.KeyOf(Machine.LocalKey, "a"));
+        var remoteCard = main.AllCards.Single(c => main.KeyOf(c) == SessionOrder.KeyOf("remote", "a"));
+        var row = remoteCard.Row!;
+        Assert.Null(row.NewGroupProblem("Ideas"));
+        var dialog = new TaskCompletionSource<string>();
+        async Task CreateFromDialog()
+        {
+            var name = await dialog.Task;
+            if (row.NewGroupProblem(name) is null) { row.NewGroup(name); }
+        }
+        var creation = CreateFromDialog();
+        Assert.False(creation.IsCompleted);
+        if (removeMachine) { main.Remove("remote"); }
+        else { remote.Sessions.Remove("a"); }
+        Assert.DoesNotContain(remoteCard, main.AllCards);
+        var localRows = main.Sessions.ToArray();
+        dialog.SetResult("Ideas");
+        await creation;
+        Assert.Null(main.Order.Groups.GroupOf(main.KeyOf(localCard)));
+        Assert.Null(main.Order.Groups.GroupOf(SessionOrder.KeyOf("remote", "a")));
+        Assert.Empty(main.Groups);
+        Assert.Equal(localRows, main.Sessions);
+        Assert.False(string.IsNullOrEmpty(row.NewGroupProblem("Ideas")));
+        Assert.Throws<ArgumentException>(() => row.NewGroup("Ideas"));
+        Assert.Empty(main.Groups);
+    }
+
     [Fact]
     public async Task Remove_from_group_is_offered_only_for_a_grouped_row_and_pin_keeps_the_group()
     {
