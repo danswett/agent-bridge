@@ -86,6 +86,12 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               file, never an argument. Requires an owned, new output file; applies no settings.
               Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
               host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
+          pages-rollback --history FILE
+              Evaluate a local GitHub-shaped {total_count, workflow_runs} snapshot; optional
+              unreadable:true refuses it. No GitHub reads, deployment or catalog loading.
+              JSON: held, fence, reason, loud. Exit 0 is a decision (possibly held);
+              exit 2 is a loud input/history refusal. --help shows this help.
+
         """;
 
     [Theory]
@@ -115,6 +121,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [InlineData("trivy-db", null, "trivy-db needs --cache-dir or TRIVY_CACHE_DIR.")]
     [InlineData("release-spacing", 2, "spacing undetermined")]
     [InlineData("nuget-mirror-config", 2, "nuget-mirror-config: invalid options/source or unreadable input/unwritable new output.")]
+    [InlineData("pages-rollback", 2, "rollback-history-unavailable")]
     public void Every_existing_verb_dispatches_to_its_original_handler(string verb, int? expectedCode, string expectedText)
     {
         Directory.CreateDirectory(Path.Combine(Repo, "quality"));
