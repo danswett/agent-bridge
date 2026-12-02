@@ -61,6 +61,24 @@ public sealed class TestReportTests : IDisposable
         if (corrupt) Assert.Contains("_Not read: bad.trx:", report);
     }
     [Theory]
+    [InlineData("""{"coverage":{"assemblies":{}}}""")]
+    [InlineData("[]")]
+    [InlineData("null")]
+    [InlineData("""{"coverage":[]}""")]
+    [InlineData("""{"coverage":{"assemblies":[42]}}""")]
+    [InlineData("""{"summary":[]}""")]
+    public void Invalid_coverage_shapes_keep_counts_timing_and_slowest_results(string coverage)
+    {
+        Write("summary.json", coverage);
+        Trx("a.trx", "2026-01-01T00:00:00Z", "2026-01-01T00:00:04Z");
+        var (summary, errors) = Run();
+        Assert.Contains("_The coverage summary could not be read:", summary);
+        Assert.Contains("| example.tests | 2 | 1 | 0 | 1 | 4.0 s |", summary);
+        Assert.Contains("| **All** | **2** | **1** | **0** | **1** | **4.0 s** wall |", summary);
+        Assert.Contains("| 2.5 s | Passed | example.tests | Slow\\|test |", summary);
+        Assert.Empty(errors);
+    }
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]

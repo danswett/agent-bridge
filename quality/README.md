@@ -1310,7 +1310,7 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
 
 ## 5. Coverage, timing, flakes and reports
 
-`agent-bridge-quality test-report --results DIR [--coverage-summary FILE] [--title TEXT] [--slowest N]` renders the coverage/timing Markdown and watchdog stderr annotations natively, using the Quality DLL already built by `product`. Missing or malformed result files are reported without failing the report; native `TestReportTests` cover the retired script's report assertions.
+`agent-bridge-quality test-report --results DIR [--coverage-summary FILE] [--title TEXT] [--slowest N]` renders the coverage/timing Markdown and watchdog stderr annotations natively, using the Quality DLL already built by `product`. Missing or malformed result files are reported without failing the report; invalid coverage JSON shapes do not hide readable TRX counts, timings or slowest tests. Native `TestReportTests` cover the retired script's report assertions.
 
 - **Coverage** (collected since #363, no gates yet): the `dotnet-coverage` tool (Cobertura,
   pinned in `.config/dotnet-tools.json`) around `dotnet test` for .NET, with no test project

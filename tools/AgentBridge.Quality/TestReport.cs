@@ -9,6 +9,26 @@ namespace AgentBridge.Quality;
 
 static class TestReport
 {
+    const string Usage = """
+          test-report --results DIR [--coverage-summary FILE] [--title TEXT] [--slowest N] [--repo DIR]
+              Writes coverage, test-project timings, slowest tests and watchdog evidence as Markdown.
+        """;
+    [QualityCommand("test-report", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Count; i++)
+        {
+            var name = args[i];
+            if (name is not ("--results" or "--coverage-summary" or "--title" or "--slowest" or "--repo"))
+                throw new ArgumentException($"Unexpected argument '{name}'.");
+            if (i + 1 >= args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                throw new ArgumentException($"{name} needs a value.");
+            if (!options.TryAdd(name[2..], args[++i]))
+                throw new ArgumentException($"{name} was supplied more than once.");
+        }
+        return Run(options, output, Console.Error);
+    }
     record Suite(string Name, int Total, int Passed, int Failed, int Skipped, DateTimeOffset Start, DateTimeOffset Finish)
     {
         public double Seconds => (Finish - Start).TotalSeconds;
@@ -73,18 +93,15 @@ static class TestReport
         {
             try
             {
-                var json = JsonNode.Parse(File.ReadAllText(coverage));
-                if (json is not null)
-                {
-                    output.WriteLine("| Project | Assembly | Line % | Branch % | Lines covered |\n|---|---|---:|---:|---:|");
-                    string Project(JsonNode? a) => projects.GetValueOrDefault(a?["name"]?.ToString() ?? "") ?? a?["name"]?.ToString() ?? "";
-                    foreach (var a in (json["coverage"]?["assemblies"]?.AsArray() ?? []).OrderBy(Project, StringComparer.CurrentCultureIgnoreCase))
-                        output.WriteLine($"| {Project(a)} | {a?["name"]} | {a?["coverage"]} | {a?["branchcoverage"]?.ToString() ?? "n/a"} | {a?["coveredlines"]} / {a?["coverablelines"]} |");
-                    var s = json["summary"];
-                    output.WriteLine($"| **All** | | **{s?["linecoverage"]}** | **{s?["branchcoverage"]?.ToString() ?? "n/a"}** | {s?["coveredlines"]} / {s?["coverablelines"]} |");
-                }
+                var json = JsonNode.Parse(File.ReadAllText(coverage)) ?? throw new System.Text.Json.JsonException("Expected a coverage object.");
+                output.WriteLine("| Project | Assembly | Line % | Branch % | Lines covered |\n|---|---|---:|---:|---:|");
+                string Project(JsonNode? a) => projects.GetValueOrDefault(a?["name"]?.ToString() ?? "") ?? a?["name"]?.ToString() ?? "";
+                foreach (var a in (json["coverage"]?["assemblies"]?.AsArray() ?? []).OrderBy(Project, StringComparer.CurrentCultureIgnoreCase))
+                    output.WriteLine($"| {Project(a)} | {a?["name"]} | {a?["coverage"]} | {a?["branchcoverage"]?.ToString() ?? "n/a"} | {a?["coveredlines"]} / {a?["coverablelines"]} |");
+                var s = json["summary"];
+                output.WriteLine($"| **All** | | **{s?["linecoverage"]}** | **{s?["branchcoverage"]?.ToString() ?? "n/a"}** | {s?["coveredlines"]} / {s?["coverablelines"]} |");
             }
-            catch (Exception e) when (e is System.Text.Json.JsonException or IOException) { output.WriteLine($"_The coverage summary could not be read: {e.Message}_"); }
+            catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException or IOException) { output.WriteLine($"_The coverage summary could not be read: {e.Message}_"); }
         }
         else output.WriteLine("_No coverage summary: the tests did not get far enough to write one._");
         output.WriteLine("\n### Test projects\n");

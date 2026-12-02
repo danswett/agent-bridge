@@ -77,6 +77,8 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               Exits 0 when spacing is clear (or no published release exists), 1 for an age
               under 15 minutes, 2 for invalid/unreadable input. This spacing-only query
               never grants publish permission and never fetches or publishes anything.
+          test-report --results DIR [--coverage-summary FILE] [--title TEXT] [--slowest N] [--repo DIR]
+              Writes coverage, test-project timings, slowest tests and watchdog evidence as Markdown.
         """;
 
     [Theory]
