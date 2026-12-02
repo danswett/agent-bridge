@@ -1394,7 +1394,7 @@ public sealed class AutoUpdater
         PolicyHold => UpdateCode.PolicyUnreadable,
         _ when why.Contains("already being installed", StringComparison.Ordinal) => ManageReason.Busy,
         _ when why.StartsWith("no update has been downloaded", StringComparison.Ordinal) => "not-downloaded",
-        _ when why.Contains("profile", StringComparison.Ordinal) => UpdateCode.OtherProfile,
+        _ when why.StartsWith("bridge profile ", StringComparison.Ordinal) => UpdateCode.OtherProfile,
         _ when why.StartsWith("the update downloaded", StringComparison.Ordinal) => UpdateCode.ReleaseChanged,
         _ => "install-refused",
     };
