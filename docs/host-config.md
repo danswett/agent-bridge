@@ -705,6 +705,18 @@ The command does not create profiles or load identity, configuration or session 
 It is a metadata read, **not a chain-integrity verdict**. A malformed complete record,
 unsupported major version or read failure returns nonzero with a content-free error;
 earlier output may be partial. An incomplete final JSON prefix is ignored with a warning.
+
+`agent-bridge-host sends list [--since <ISO timestamp with explicit offset or Z>]
+[--json] [--profile <name>]` reports retained `agent.send` records and per-outcome
+counts through the same read-only audit reader. The start time is inclusive.
+Counts are audit records, not unique messages: an attempt and its terminal outcome
+can share a request ID. Records expose only Pacific time, direction, request,
+principal, target and outcome, never message text, reasons or unknown fields.
+Text output shows counts followed by JSON metadata lines; `--json` returns one
+object with `complete`, `counts` and `records`. Missing profiles give empty results
+without creating anything. Malformed files fail without a report; incomplete-log
+warnings mark the report incomplete and return exit 1. This is not a
+chain-integrity verdict or proof of delivery beyond the recorded outcomes.
 Archive, durable chain heads and pruning changes remain separate #1401 A6 slices.
 Optional `gate` metadata is versioned and allow-listed by the same reader. Its host-only
 ids, sequence, route, actor kind and bounded reason code contain no action text or hashes. A person's `session.launch` rows may also carry `coordinatorRole`, the plain role name the person gave the session (agent-resume.md); no other row can.
