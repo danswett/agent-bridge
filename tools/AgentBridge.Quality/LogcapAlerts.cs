@@ -4,6 +4,16 @@ namespace AgentBridge.Quality;
 
 static class LogcapAlerts
 {
+    const string Usage = """
+          logcap-alerts [--repo DIR]
+              Checks the A-LOGCAP queries, Bicep alert wiring and Built alert inventory offline.
+
+        """;
+
+    [QualityCommand("logcap-alerts", Usage, 2)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
+        Run(Program.ParseOptions(args).GetValueOrDefault("repo") ?? ChangedFiles.RepoRoot(Directory.GetCurrentDirectory()), output);
+
     internal static int Run(string root, TextWriter output)
     {
         try

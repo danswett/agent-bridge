@@ -187,6 +187,19 @@ internal static partial class SilentRevert
         return text.ToString().TrimEnd();
     }
 
+    const string Usage = """
+          silent-revert --base REF [--head REF] [--pr N] [--repo DIR] [--summary FILE] [--max-seconds N] [--max-lines N]
+              The silent-revert guard (#4465): for every line this change deletes against its merge base,
+              names the merged pull request that last changed it (git blame, the "(#N)" of the squash
+              subject) and the deleted test methods. A warning only: it exits 0 once its arguments parse (what it could not do is a note; a bad option exits 2). --pr leaves out its own.
+              Bounded: a hard time box (--max-seconds, 90) and line budget (--max-lines, 20000), and lines older
+              than a shallow clone are reported as not checked, not blamed on its boundary commit.
+
+        """;
+
+    [QualityCommand("silent-revert", Usage, 2)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(Program.ParseOptions(args), output);
+
     public static int Run(Dictionary<string, string> options, TextWriter output)
     {
         // Whatever goes wrong is a note, not a crash and not exit 2: the guard only warns, and it must not say "no lines removed" about a change it could not read.
