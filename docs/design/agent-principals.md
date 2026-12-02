@@ -732,12 +732,15 @@ non-disclosing first). Each refusal is audited with its reason:
 
 ### 5.1 The per-machine policy
 
-The policy lives in the machine's `config.json` under `agents`. Like `launch.remoteFolderTrust`,
-it is changed only at the machine: in the app's Settings, or with `agent-bridge-host config`,
-both refused inside agent sessions (local-pipe.md:85-141; v1-launch.md:212-215). A remote device
-can read it (so a client can say why something was refused) but never change it. An unreadable or
-malformed policy denies every agent command, inbound and outbound. A setting someone may have
-meant as off is never read as on (host-config.md:139-141).
+The policy lives in the machine's `config.json` under `agents`. **Today it is changed
+only by a person editing that file at the machine:** `agent-bridge-host config set`
+accepts no `agents.*` key, and neither an agent nor another device can change it.
+The [host-config schema](../host-config.md#schema-version-1) distinguishes implemented
+checks from this design's proposed policy below; several parsed fields are not
+enforced, and `agents.enabled` does not stop `agent.send` or Home Assistant launches.
+The proposed person app editor in §5.1.1 does not change those facts or bypass
+LifecycleGuard. In the full policy design, an unreadable or malformed policy denies
+every agent command, inbound and outbound; never treat an intended off as on.
 
 ```json
 "agents": {
@@ -806,6 +809,147 @@ sessions started by Slipgates ✓, launch in approved folders ✓"). The gate (�
 instead of failing. The own-account setting (O), coordination groups (C) and the link opt-ins
 are listed separately, off, each with its warning. Until a host is in roster
 `enforce` mode, `inbound.remote` is ignored and treated as `none` (decision 4).
+
+#### 5.1.1 Person-confirmed remote app-policy contract (proposed)
+
+**Design/scenario contract only, not a shipped editor, capability or host verb.**
+This is the AP6 Settings extension for
+[issue 4915](https://github.com/danswett/agent-bridge/issues/4915), under the
+[beta fleet exit tracker](https://github.com/danswett/agent-bridge/issues/4859)
+and canonical [AP6 issue 724](https://github.com/danswett/agent-bridge/issues/724).
+It reuses this policy model, not a parallel agent-policy document or generic remote
+JSON setter. The beta goal is a person's app flow instead of hand-editing `agents.*`;
+merging this contract is not that goal's implementation or an exit-criterion pass.
+
+**Field classification.** Display the receiver's actual configured value, effective
+value, validation problems and enforcement status, not this design's sample defaults.
+P = explicitly person-editable in the proposed flow, only after the receiver
+advertises support for that exact field and version. R = displayed/read-only in
+this cut. **Every row is forbidden to agents to write**, including via scripts,
+connectors, agent grants or an app launched from agent ancestry. Parsed does not
+mean enforced or editable; missing support is R, never a fallback to raw JSON.
+Paths below are relative to `agents` and map the existing `AgentPolicy`,
+`AgentInboundPolicy`, `AgentPolicyLimits` and `AgentLaunchLimits` fields.
+
+| Existing field/path | Class | Proposed app constraint and required explanation |
+|---|---|---|
+| `enabled`, `launch.enabled`, `fleetLaunch.enabled` | P | Separate toggles; summarize affected routes. `enabled: false` is not a messaging kill and does not revoke credentials. Enabling fleet launch policy can admit already-authorized script launches; it issues no new grant. |
+| `credentialDays` | P | Whole number 1..7; affects session renewal only today, not initial issue or existing expiry. Editing a policy duration never mints, renews, rotates or revokes a credential. |
+| `fleet.workspaces` | P | Explicit existing workspace labels, also approved and isolated in `launch.workspaces`; never add a folder, trust it or broaden its path. |
+| `inbound.local.launch` (`workspaces`, `permissions`, `agents`, `profiles`, `allowAllLaunch`) | P | `false` or the supported structured selection; `permissions` explicitly `ask`. Show exact approved labels/agent/profile IDs; separately warn and confirm an `allowAllLaunch` change. This sets a ceiling, not a launch or grant. |
+| `inbound.exclude.sessions`, `inbound.exclude.workspaces` | P | Explicit exclusions; validate the entire list, reject over 64 distinct entries rather than silently truncating. Explain that exclusions do not currently constrain messaging, script or HA launches. |
+| `limits.launchesPerOriginPerHour`, `limits.launchesPerMachinePerHour`, `limits.launchAttemptsPerOriginPerHour`, `limits.liveAgentLaunched` | P | Positive whole numbers within existing ceilings 3, 10, 20, 6 respectively. Enabling launch requires the full valid required-limit set, including read-only `limits.agentLaunchedIdleHours`; a missing prerequisite blocks enabling, never auto-populates it. No unlimited interpretation or counter reset. |
+| `limits.fleetPerHour`, `limits.liveFleetWorkers` | P | Positive whole numbers, at most existing hard ceiling 60; show shared route impact, current usage and any temporary raise. No implicit default, clamping or budget reset on save. |
+| `issue.launched`, `issue.adopted`, `outbound.remote`, `outbound.allowAgentLaunchedToLaunch` | R | Parsed but not enforced today. Show actual credential/messaging behavior separately; these values cannot promise to narrow it. |
+| `inbound.local.read/reply/gate/allowAllTargets/coordinationGroups`; all `inbound.remote.*` including `fromMachines` and `launch` | R | Parsed but not read today. Include the nested coordination budgets and launch selections; do not imply remote allowlists, gates or roster enforcement already work. |
+| `resume.roles` | R | Resume remains on HOLD; a role string is not authority. |
+| `limits.maxDepth`, `limits.conversationMessages`, `limits.conversationMinutes`, `limits.perPairPerMinute`, `limits.perTargetPerMinute`, `limits.agentLaunchedIdleHours` | R | Parsed but not enforced by running consumers today. Do not promise loop limits, automatic stopping or rate enforcement from a save. |
+| `limits.raise.fleetPerHour`, `limits.raise.liveFleetWorkers`; derived `HasRaise` and effective expiry | R | Temporary-raise state is inspect-only; expiry is host-stamped, never an app-selected timestamp. |
+| `label`, `links` | R | Label is parsed but not read; links must remain empty in this version. No federation or attribution opt-out is enabled. |
+
+Unknown/future fields, the sample's unimplemented limit keys, and
+`inbound.local.fromMachines` are not new editable paths. Preserve unrelated bytes
+and settings; if the receiver cannot safely preserve them, refuse the transaction.
+The proposed writer rejects duplicate/unknown/wrong-case keys, wrong types,
+out-of-range values and incomplete structured values before commit, even where
+today's file reader falls back, clamps or drops entries. It never uses a fallback
+value as consent to repair a malformed baseline.
+
+**Inspect, draft, review, confirm.** A verified receiver snapshot identifies the
+signed-in account, exact target host device ID and profile, schema/capabilities,
+configured/effective policy, problems, and current full-config revision plus
+monotonic generation. Device names are display only. Do not redirect to a new
+device after re-enrollment or switch profiles behind a draft. The receiver derives
+the baseline from actual stored config, not an app hash or cache; capability,
+authorization and enforcement facts must be verified, not caller-set booleans.
+Drafts run in the person's app, bound to that target/baseline. If that app leaves,
+the draft is discarded or retained privately for explicit reopening and refresh,
+never handed to an agent, another machine or a background sender.
+
+The final confirmation is a host-derived, app-verified summary of exact old/new
+values, effective scope changes, inactive fields, affected routes, enforcement
+gaps, target/account/profile and baseline/generation. It states whether each
+setting applies at the next check or needs a separately approved restart, and
+does not promise to undo actions already admitted. Cancel is selected by default;
+dismissal, timeout and app closure do not submit. Editing any field or changing
+the target/baseline invalidates the summary and requires a fresh confirmation.
+
+**Receiver authority and commit requirements (not implemented here).**
+Reuse the device-signed person-command verification described in
+[person management](../protocol/v1-sessions.md#existing-person-management),
+with the approved roster binding of signer/account/device kind and fresh
+person-presence confirmation over the exact target, old revision/generation,
+bounded patch, summary digest, request ID, expiry and action. Same-account sign-in,
+relay presence, self-declared `kind: app`, an agent envelope or a role label is
+not person proof. Final receiver integration must define and independently
+review that proof/capability binding before any P field becomes writable; this
+note reserves no operation name and accepts no unverified reader.
+
+At commit, recheck current signer authority/revocation, target profile, supported
+field set, person proof/expiry and durable replay binding; re-read actual config
+and compare revision/generation atomically with the write. Revalidate the complete
+candidate with existing policy constraints and applicable remote-management,
+read-only/off/kill and LifecycleGuard boundaries. Never classify an agent as a
+person, weaken a guard, or queue an authority check for later. A refusal leaves
+config unchanged and returns a sanitized reason, not a success-shaped default.
+
+Before mutation, persist an authenticated audit intent with protected old/new
+policy, actor account and signing device ("who"), target device/profile, old/new
+revisions/generations, request/confirmation digest and time. Persist the matching
+terminal outcome after applying/verifying the write and before reporting success.
+Use bounded, replay-safe, crash-reconcilable storage and an independent
+audit witness against whole-store rollback/loss. Missing/full/unverified audit
+refuses; a partial transaction remains visibly unconfirmed and blocks further
+writes until verified reconciliation, never automatic repair or a fresh baseline.
+The receiver owns policy and history in its private profile, not a central VM,
+repository, shared worktree or HA entity; when it leaves, writes stop.
+
+**Completion and undo.** Submission is only pending. Show Applied only after an
+authenticated receiver result binds the request/digest, target, old/new generation,
+durable terminal audit and verified readback of configured/effective values.
+Show remaining enforcement gaps even after Applied. A lost response is
+Unconfirmed, not Failed or Applied; retain the request identity and offer an
+explicit verified history/readback check, never resend with a new ID.
+Offer one-step Undo for a verified applied change, but require a new person
+confirmation of the inverse diff and the current baseline. Undo is another
+audited, guarded transaction, not file restoration, a grant revoke, counter reset
+or credential/trust rollback. If newer edits overlap or the generation changed,
+refuse Undo and preserve its draft for fresh inspection; never overwrite a later
+edit or silently merge. An undo of a narrowing may widen authority and receives
+the same warning/confirmation as any widening.
+
+| Scenario | Required app-visible result and receiver effect |
+|---|---|
+| Supported valid change, exact fresh baseline, current person authority | Explicit confirm; one guarded/audited commit, verified readback, Applied with old/new/who and Undo. No restart, grant or agent action is implied. |
+| Cancel/default, dismissal or confirmation expiry | No submission/write; show Cancelled or keep an unsent draft. Never auto-confirm. |
+| Stale baseline before confirmation/commit | Conflict; no write, retain draft, require explicit refresh/review/reconfirmation. Never rebase consent onto new values. |
+| Device offline before send | Offline, unsent draft retained; no durable remote queue, fallback transport or retry when it reconnects. |
+| Person authority revoked, signer replaced or presence proof expired | Refused; no write. Keep draft only for explicit fresh authorized review; no credential or trust repair. |
+| Capability/version/field unsupported | Read-only with reason; preserve draft if relevant. No legacy setter, shell, file-edit or unverified-reader fallback. |
+| Malformed baseline or candidate, unknown key, oversized list or invalid number | Show validation problem; no write or default/clamp/truncation repair. Keep candidate draft; baseline repair is separate work. |
+| Two people/apps confirm the same generation concurrently | Only one may commit; the loser sees Conflict and retains its draft. No last-writer-wins or silent merge/retry. |
+| Agent/script/connector tries the person path or replays its confirmation | Refused before mutation; no promotion through a grant, app label or cached proof. Exact duplicates never apply twice. |
+| Audit unavailable/full, rollback evidence, crash or disconnect after submission | Refused before intent, otherwise Unconfirmed; preserve evidence and request ID, reconcile explicitly, never infer success or retry the mutation. |
+| Undo after another edit, revocation, offline state or missing before-state | Conflict/refused/offline as appropriate; no restore. Fresh baseline and person confirmation required; unavailable history cannot manufacture an inverse. |
+
+**Non-substitutable boundaries and dependencies.** Editing a policy ceiling is not
+issuing/renewing a grant, accepting workspace/hook/folder trust, changing credentials,
+repairing a kill switch, changing host setup, restarting a host or enabling a rollout.
+Those remain separate authorized flows; no Save button bundles them. This design
+does not enlarge the Phase A No-RDP `agentMessaging.laneDelivery`-only writable
+allowlist in [issue 4834](https://github.com/danswett/agent-bridge/issues/4834);
+that route is also person-only, not an agent-granted policy editor.
+
+The [fleet-grants G7b production verified-reader/adapter integration](fleet-grants.md)
+remains open, with grant UI wiring tracked in
+[PR 3658](https://github.com/danswett/agent-bridge/pull/3658) and
+[PR 3677](https://github.com/danswett/agent-bridge/pull/3677).
+This contract cannot enable **New grant**, satisfy G7 readiness or substitute an
+unverified snapshot/adapter. Live policy editing separately needs accepted
+receiver/person authorization, verified snapshot/capability integration, atomic
+baseline/generation checks, audit/witness/replay and undo implementation, plus
+app scenario tests and independent review. The dormant laneDelivery-only journal
+is prior art, not storage approval for `agents.*` or a shipped policy receiver.
 
 ### 5.2 Allowed actions
 
@@ -1225,6 +1369,11 @@ restart also costs the sender time:
 | `launchesPerOriginPerHour` | 3 | origin session |
 | `launchesPerMachinePerHour` | 10 | target machine, from all agents |
 | reads | 60/min per origin session | `session.read` with a wait counts once per wait |
+
+Launch defaults remain 3/origin/hour and 10/machine/hour; a person can configure
+each up to 60, and the shared live cap from 6 up to 60. Attempts default to 20 and
+can be set up to 120. Invalid agent-launch limits fail closed; existing grants
+remain narrowed by their own caps. See [host tuning](../host-launch.md#tuning-the-limits-2768).
 
 Refusals are `rate-limited` with `retryAfter` seconds. The MCP server surfaces that to the agent
 rather than retrying silently.

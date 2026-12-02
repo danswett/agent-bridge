@@ -12,7 +12,7 @@ public sealed class CiAppJobTests
     [InlineData("test-app-ci-checks.ps1")]
     [InlineData("test-app-full.ps1")]
     [Trait("Category", "Process")]
-    public async Task App_ci_contracts_preserve_evidence_and_failures_without_running_the_app_or_scanner(string fixture)
+    public async Task Extracted_app_checks_preserve_arguments_evidence_and_failures_without_running_the_app_or_scanner(string fixture)
     {
         var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "build", fixture);
         var start = new System.Diagnostics.ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-File", script])
