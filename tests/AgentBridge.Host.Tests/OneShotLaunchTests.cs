@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBridge.Host.Fleet;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using Xunit;
@@ -12,6 +13,66 @@ public sealed class OneShotLaunchTests : LaunchFlowFixture
         {
             request = Guid.NewGuid().ToString(), agent, prompt, resume, oneShot,
         }), ProtocolJson.Options)!;
+
+    [Fact]
+    public async Task One_shot_with_a_fleet_name_is_refused_before_starting_any_process()
+    {
+        var request = Request() with { FleetName = "SG Worker 1829" };
+        starter.Registers = false;
+        starter.ExitsAtOnce = true;
+        var launcher = Launcher(Config(), wait: TimeSpan.FromSeconds(1), follow: TimeSpan.FromSeconds(2));
+        launcher.NamedLaunch = new FleetLaunchNames(launcher, source, new FleetNames(f.Root),
+            new RelayFleetRoster(), f.Root, logged.Enqueue).RunAsync;
+        var result = await launcher.LaunchAsync(request, "fixture").WaitAsync(Patience);
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("fleetName", result.Reason);
+        Assert.Contains("fleetName", LaunchProtocol.Check(request));
+        Assert.Empty(starter.Specs);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_transcript_only_start_keeps_provenance_after_late_discovery_or_exit_and_resume(bool exited)
+    {
+        starter.Registers = false;
+        screens.Rows = [];
+        starter.AfterStart = process =>
+        {
+            var args = starter.Specs[0].Arguments.ToList();
+            var events = f.CopilotSession(args[args.IndexOf("--session-id") + 1], null);
+            Fixture.Append(events, Copilot.User("Review this head", 1).Replace(Copilot.At(1), process.StartedAt.ToString("O")));
+            if (exited) { starter.Exit(process.ProcessId); }
+        };
+        var launcher = Launcher(Config(), wait: TimeSpan.FromSeconds(1), follow: TimeSpan.FromSeconds(2));
+        var first = await launcher.LaunchAsync(Request() with { SessionRole = SessionRoles.OneShot }, "fixture").WaitAsync(Patience);
+        Assert.Equal(LaunchOutcome.Started, first.Outcome);
+        if (!exited)
+        {
+            starter.Register(Assert.Single(starter.Specs));
+            await WaitAsync(async () =>
+            {
+                await source.RefreshAsync();
+                return launcher.SessionRoleOf(first.Session!, source.ProcessOf(first.Session!)) == SessionRoles.OneShot;
+            });
+            starter.Exit(source.ProcessOf(first.Session!)!.Id);
+            starter.Exit(starter.Pids[0]);
+        }
+        await source.RefreshAsync();
+        Resumable(first.Session!, app, "Finished one-shot");
+        starter.AfterStart = null;
+        starter.Registers = true;
+        screens.Rows = CopilotReady;
+        var reopened = Launcher(Config());
+
+        var resumed = await reopened.LaunchAsync(new LaunchRequest
+        { Request = Guid.NewGuid().ToString(), Resume = first.Session }, "fixture").WaitAsync(Patience);
+
+        Assert.Equal(LaunchOutcome.Started, resumed.Outcome);
+        Assert.Equal(SessionRoles.OneShot, reopened.SessionRoleOf(first.Session!, source.ProcessOf(first.Session!)));
+        Assert.Null(reopened.LaunchRole(first.Session!));
+        starter.Exit(starter.Pids[^1]);
+    }
 
     [Theory]
     [InlineData(false)]

@@ -23,8 +23,10 @@ The launch ledger retains used request IDs for 30 days (4096 entries); at capaci
 `session.launch` accepts `oneShot: true` for a new direct Copilot session with a
 prompt, only when `launch.options.agents[].oneShot` advertises support. It selects
 Copilot's non-interactive `-p` mode and `--no-ask-user`; ordinary launches remain
-interactive. Agency, Claude, Codex, resumes, transfers and configured `extraArgs`
-are not supported in this mode. This is not a host stop-on-idle timer: the CLI
+interactive. Agency, Claude, Codex, resumes, transfers, `fleetName` and configured
+`extraArgs` are not supported in this mode; `fleetName` is refused before a process
+starts because a completed turn may never be listed for naming. Local-agent options
+do not advertise this mode while their launch route is held. This is not a host stop-on-idle timer: the CLI
 exits itself when the turn ends.
 
 The launch follower uses fresh unblocked transcript activity instead of an
@@ -33,6 +35,9 @@ exited sessions normally, without a synthetic live registry entry or a stop.
 The retained launch outcome stays `started`; a status read can correctly show
 `registered: false` once the session has exited. This does not certify the work
 or verdict delivery, nor does it suppress actual agent errors.
+Provenance retains the known launched process even without discovery; a running
+launch is still followed for discovery's process binding. An undiscovered exit
+leaves no unfinished record to block an ordinary resume.
 
 Reviewer activation and role defaults remain **held**, pending a separate
 delivery/completion gate and an authorized canary. Neither the fleet wrapper nor

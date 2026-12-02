@@ -88,6 +88,7 @@ public static partial class LaunchProtocol
 
         var prompt = launch.Prompt ?? "";
         if (Encoding.UTF8.GetByteCount(prompt) > MaxPrompt) { return $"the prompt is longer than {MaxPrompt / 1024} KiB; send the rest as an attachment or a reply once it has started"; }
+        if (launch.OneShot == true && launch.FleetName is not null) { return "oneShot does not support fleetName"; }
         if (launch.OneShot == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || Flatten(prompt).Length == 0))
         { return "oneShot requires an explicit new copilot session with a prompt"; }
         // The agent takes the prompt as its first input, so the rules for a reply hold: one

@@ -1683,10 +1683,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             || p.Transcript?.Read().StartedSince(p.Started.StartedAt) != true) { return false; }
         p.RegisteredAt ??= options.Time.GetUtcNow();
         p.LiveId = p.SessionId;
-        p.Ready = true;
-        log($"launch {Short(p.Key)}: {p.Launcher.Label} one-shot turn started as session {Short(p.SessionId)}");
+        var process = source.ProcessOf(p.SessionId);
+        // The transcript proves this assigned id ran. Keep the known launch identity even if
+        // discovery never lists it; follow a running launcher until discovery can refine it.
+        provenance.Bound(p.Key, p.SessionId, process is { StartedAt: not null } ? process : new SessionProcess(p.Started.ProcessId, p.Started.StartedAt));
+        p.Ready = process is { StartedAt: not null };
+        if (p.StartedDecided == 0) { log($"launch {Short(p.Key)}: {p.Launcher.Label} one-shot turn started as session {Short(p.SessionId)}"); }
         Decide(p, new LaunchResult(LaunchOutcome.Started) { Session = p.SessionId, Launched = p.Launched });
-        return true;
+        return p.Ready || !starter.Running(p.Started);
     }
 
     // The session a launch produced, once it is live: by the id it was given, or for Codex, which
