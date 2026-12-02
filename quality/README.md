@@ -12,6 +12,10 @@ it costs. It also holds the plan for growing the tests into a harness we can rep
 developer's inner loop to a release. [catalog.yml](catalog.yml) lists every suite, existing and
 planned, and is the source of truth the tooling below reads.
 
+The manual `update-gap.yml` measurement uses `dotnet run --project tools/AgentBridge.Quality -c Release -- measure-update-gap --publish <app publish> --work <scratch directory>`.
+It packs throwaway 1.0.0/1.0.1 copies, runs five demo-only updates, prints per-run timings and medians, and fails on a missing window, wrong version or updater failure.
+Defaults: `--runtime win-x64`, `--runs 5`, `--vpk vpk`. Hooks are guarded from the host unless `--real-hooks` is set; that option is only for disposable runners. Each run bounds window/updater waits at 120 seconds and process cleanup at 15 seconds; the parent uses `--waitPid`, not the app's parent-wait path.
+
 The native quality CLI retains the host-class weights splitter:
 `dotnet run --project tools/AgentBridge.Quality -- host-shards --shard 1 --of 3`.
 It prints the same inclusion filter for shards 1..N-1 and exclusion filter for the last
