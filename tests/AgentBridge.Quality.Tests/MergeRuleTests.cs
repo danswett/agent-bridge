@@ -2108,10 +2108,11 @@ public class MergeRuleTests
                     return task;
                 });
 
-            var posted = Assert.Single(github.Posted);
-            Assert.Contains(state, posted, StringComparison.Ordinal);
+            Assert.Equal(ageOfRun7 == 40 ? 1 : 2, github.Posted.Count);
+            Assert.Contains(state, github.Posted[0], StringComparison.Ordinal);
+            Assert.Contains(" success merge-rule ", github.Posted[^1], StringComparison.Ordinal);
             Assert.Contains(ageOfRun7 == 40 ? "skipped unreadable run(s) 7" : says, output.ToString(), StringComparison.OrdinalIgnoreCase);
-            Assert.Equal(times + (ageOfRun7 == 40 ? 4 : 0), github.RestPaths.Count(p => p.Contains("/actions/runs/7/jobs?", StringComparison.Ordinal)));
+            Assert.Equal(times + 4, github.RestPaths.Count(p => p.Contains("/actions/runs/7/jobs?", StringComparison.Ordinal)));
         }
         finally
         {
