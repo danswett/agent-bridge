@@ -122,9 +122,7 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
     }
 
     [Theory]
-    [InlineData(TrustedPeerStore.Person, false, true)]
-    [InlineData(TrustedPeerStore.Person, true, false)]
-    [InlineData(TrustedPeerStore.Host, false, false)]
+    [InlineData(TrustedPeerStore.Person, false, true), InlineData(TrustedPeerStore.Person, true, false), InlineData(TrustedPeerStore.Host, false, false)]
     public async Task Default_launch_trust_is_answerable_only_by_a_current_verified_person(string role, bool revoked, bool allowed)
     {
         screens.Rows = CopilotAsks();
@@ -149,10 +147,10 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [InlineData(false), InlineData(true)]
     public async Task The_pinned_roster_person_default_can_be_turned_off_in_Settings(bool off)
     {
+        using var profile = new SocketProfile();
         screens.Rows = CopilotAsks();
         var store = new TrustedPeerStore(Path.Combine(f.Root, "roster-trust"), host.Key.Public, () => host.Relay.AccountId);
         using var authorization = new RemoteAuthorization(false, store);
@@ -168,8 +166,8 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
             SignIn = (_, _, _) => throw new InvalidOperationException(), SignedIn = (_, _) => { }, Stop = () => { }, Restart = () => { },
             ApplyRemoteFolderTrust = value => trustLauncher.RemoteFolderTrust = value,
         });
-        await using var server = LocalServer.Start(LocalEndpoint.For(f.Root), LocalApi.Handler(new SessionService(source, machine), control, new FixedCallerGuard(new Caller(CallerKind.App, "fixture"))));
-        await using var pipe = await LocalClient.ConnectAsync(LocalEndpoint.For(f.Root), Patience);
+        await using var server = LocalServer.Start(profile.Endpoint, LocalApi.Handler(new SessionService(source, machine), control, new FixedCallerGuard(new Caller(CallerKind.App, "fixture"))));
+        await using var pipe = await LocalClient.ConnectAsync(profile.Endpoint, Patience);
         Assert.True((await pipe.CallAsync<HostStatus>(HostOps.Status)).Settings.RemoteFolderTrust);
         if (off)
         {
@@ -182,19 +180,16 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
     }
 
     [Theory]
-    [InlineData(CallerKind.App)]
-    [InlineData(CallerKind.Agent)]
-    [InlineData(CallerKind.HostCli)]
-    [InlineData(CallerKind.Other)]
+    [InlineData(CallerKind.App), InlineData(CallerKind.Agent), InlineData(CallerKind.HostCli), InlineData(CallerKind.Other)]
     public async Task Only_the_local_app_can_answer_without_relay_or_remote_trust_settings(CallerKind kind)
     {
         screens.Rows = CopilotAsks();
         var launcher = Launcher(Config(c => c with { RemoteFolderTrust = false }));
         var service = new SessionService(source, new MachineInfo("host-id", "Test", "windows", "0.1.0"), launcher: launcher);
         var handler = LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(kind, "fixture")));
-        var endpoint = LocalEndpoint.For(Path.Combine(f.Root, "local"));
-        await using var server = LocalServer.Start(endpoint, handler);
-        await using var ch = await LocalClient.ConnectAsync(endpoint, Patience);
+        using var profile = new SocketProfile();
+        await using var server = LocalServer.Start(profile.Endpoint, handler);
+        await using var ch = await LocalClient.ConnectAsync(profile.Endpoint, Patience);
         // Start through the service, so non-app callers can exercise the answer boundary too.
         await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Workspace = "App", Prompt = "go" }, "fixture");
         var choices = kind == CallerKind.App ? await ch.CallAsync<LaunchOptions>(LaunchProtocol.Options)
@@ -210,17 +205,16 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         }
         else
         {
-            var result = await ch.CallAsync<TrustAnswerResult>(TrustProtocol.Answer, data);
-            Assert.Equal(TrustAnswerOutcome.Refused, result.Outcome);
+            Assert.Equal(TrustAnswerOutcome.Refused, (await ch.CallAsync<TrustAnswerResult>(TrustProtocol.Answer, data)).Outcome);
             Assert.Empty(screens.Typed);
         }
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
+    [InlineData(true), InlineData(false)]
     public async Task Person_authority_is_rechecked_after_moving_the_highlight_before_Enter(bool local)
     {
+        using var profile = new SocketProfile();
         locator.Installed["claude"] = @"C:\fake\claude.exe";
         starter.Registers = false;
         screens.Rows = ClaudeAsks();
@@ -233,8 +227,8 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         var kind = CallerKind.App;
         var handler = LocalApi.Handler(new SessionService(source, new MachineInfo("host-id", "Test", "windows", "0.1.0"), launcher: trustLauncher),
             null!, new ChangingCaller(() => kind));
-        await using var server = LocalServer.Start(LocalEndpoint.For(Path.Combine(f.Root, "revoke")), handler);
-        await using var pipe = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(f.Root, "revoke")), Patience);
+        await using var server = LocalServer.Start(profile.Endpoint, handler);
+        await using var pipe = await LocalClient.ConnectAsync(profile.Endpoint, Patience);
         var ch = await OpenAsync();
         var q = (await LaunchTrustAsync(ch, new { agent = "claude", workspace = "App", prompt = "go" })).GetProperty("trust").GetProperty("id").GetString()!;
         screens.OnTyped = _ => { screens.Rows = ClaudeAsks(onYes: true); kind = CallerKind.Agent; store.Revoke(client.Key.Public); };
@@ -251,9 +245,15 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         public Caller Classify(IProtocolChannel channel, bool fresh = false) => new(kind(), "fixture");
     }
 
+    sealed class SocketProfile : IDisposable
+    {
+        public LocalEndpoint Endpoint { get; } = LocalEndpoint.For(Path.Combine(Path.GetTempPath(), "ablt-" + Guid.NewGuid().ToString("N")[..8]));
+        public SocketProfile() => Assert.InRange(Endpoint.Address.Length, 1, 103);
+        public void Dispose() { if (Directory.Exists(Endpoint.Folder)) { Directory.Delete(Endpoint.Folder, true); } }
+    }
+
     [Theory]
-    [InlineData("""{"remoteFolderTrust":false}""")]
-    [InlineData("""{"remoteFolderTrustDevices":[]}""")]
+    [InlineData("""{"remoteFolderTrust":false}"""), InlineData("""{"remoteFolderTrustDevices":[]}""")]
     public async Task An_explicit_remote_policy_is_not_overridden_by_the_verified_person_default(string policy)
     {
         screens.Rows = CopilotAsks();
