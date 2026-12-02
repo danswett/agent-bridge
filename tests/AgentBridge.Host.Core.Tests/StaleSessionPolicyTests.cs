@@ -24,6 +24,65 @@ public sealed class StaleSessionPolicyTests
     [Theory]
     [InlineData(AttentionKind.NotResponding)]
     [InlineData(AttentionKind.Error)]
+    public void Dry_run_plans_are_conditional_and_never_claim_a_probe_mark_or_delivery(AttentionKind kind)
+    {
+        var policy = new StaleSessionPolicy(TimeSpan.FromMinutes(1), clock);
+        var session = Session(kind);
+        Assert.Empty(policy.PlanDryRun([new(session, Process)]));
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var intents = policy.PlanDryRun([new(session, Process)]);
+        Assert.Equal(new[] { "stale-probe", "stale-mark", "notify-session" }, intents.Select(i => i.Operation));
+        Assert.All(intents, i => { Assert.Equal(Process, i.Process); Assert.Equal(session.Id, i.Session); });
+        Assert.Single(intents.Select(i => i.Episode).Distinct());
+        var notice = intents.Single(i => i.Operation == "notify-session");
+        Assert.Null(notice.TargetSession);
+        Assert.Contains("authenticated lead", notice.Reason);
+        Assert.Contains("successor is needed", notice.NoticeText);
+        Assert.StartsWith("[dry-run; not sent; only after failed probe]", notice.NoticeText);
+        Assert.Equal(intents, policy.PlanDryRun([new(session, Process)]));
+        var state = Assert.Single(policy.Roster());
+        Assert.False(state.Marked);
+        Assert.Null(state.ProbeOutcome);
+        Assert.Null(state.NoticeOutcome);
+        if (kind == AttentionKind.NotResponding)
+            Assert.Empty(policy.PlanDryRun([new(session, Process with { StartedAt = T })]));
+    }
+
+    [Fact]
+    public void Dry_run_rotates_its_four_session_budget_without_marking_omitted_sessions()
+    {
+        var policy = new StaleSessionPolicy(TimeSpan.FromSeconds(1), clock);
+        var snapshot = Enumerable.Range(0, 5).Select(i =>
+            new StaleSessionObservation(Session(AttentionKind.Error) with { Id = $"session-{i}" }, Process)).ToArray();
+        policy.PlanDryRun(snapshot);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var first = policy.PlanDryRun(snapshot);
+        var second = policy.PlanDryRun(snapshot);
+        Assert.Equal(12, first.Count);
+        Assert.Equal(12, second.Count);
+        Assert.Equal(5, first.Concat(second).Select(i => i.Session).Distinct().Count());
+        Assert.All(policy.Roster(), state => Assert.False(state.Marked));
+    }
+
+    [Fact]
+    public void Dry_run_needs_a_bound_process_and_does_not_infer_staleness_from_idle_or_questions()
+    {
+        var policy = new StaleSessionPolicy(TimeSpan.FromSeconds(1), clock);
+        foreach (var observation in new StaleSessionObservation[] { new(Session(), null),
+            new(Session() with { WaitingOn = "child" }, Process),
+            new(Session(AttentionKind.SignInNeeded), Process),
+            new(Session() with { Status = SessionStatus.Ending }, Process),
+            new(Session(null) with { Status = SessionStatus.Idle }, Process) })
+        {
+            policy.PlanDryRun([observation]);
+            clock.Advance(TimeSpan.FromMinutes(1));
+            Assert.Empty(policy.PlanDryRun([observation]));
+        }
+    }
+
+    [Theory]
+    [InlineData(AttentionKind.NotResponding)]
+    [InlineData(AttentionKind.Error)]
     public async Task Each_bad_state_is_probed_once_then_marked_and_its_recorded_lead_notified(AttentionKind kind)
     {
         var probes = 0;

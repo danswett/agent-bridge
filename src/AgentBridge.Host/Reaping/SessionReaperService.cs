@@ -1,10 +1,21 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using AgentBridge.Host.Core.Watch;
 
 namespace AgentBridge.Host.Reaping;
 
-public sealed record SessionReaperEvidence(ReaperSnapshot Snapshot, IReadOnlyList<string>? StopIntents);
+public sealed record SessionReaperEvidence(ReaperSnapshot Snapshot, IReadOnlyList<string>? StopIntents,
+    IReadOnlyList<StaleSessionObservation>? StaleSessions = null, long? Revision = null);
 public sealed record SessionReaperReceipt(int Schema, string Id, string Machine, DateTimeOffset At, string Mode,
-    IReadOnlyList<ReaperDecision> Ended, IReadOnlyList<ReaperDecision> Kept, string? Problem = null);
+    IReadOnlyList<ReaperDecision> Ended, IReadOnlyList<ReaperDecision> Kept, string? Problem = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<StaleSessionIntent>? Stale { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? StaleRevision { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StaleProblem { get; init; }
+}
 
 public sealed class SessionReaperService : IAsyncDisposable
 {
@@ -17,6 +28,7 @@ public sealed class SessionReaperService : IAsyncDisposable
     readonly SemaphoreSlim gate = new(1, 1);
     Task<(SessionReaperSettings Config, SessionReaperEvidence Evidence)>? pendingRead;
     Task? loop;
+    StaleSessionPolicy? stalePolicy;
     int started, disposed;
     public event Action<SessionReaperReceipt>? Completed;
 
@@ -65,19 +77,35 @@ public sealed class SessionReaperService : IAsyncDisposable
                 if (snapshot.Machine != machine) { throw new InvalidDataException("wrong machine"); }
                 if (!snapshot.Complete || !SessionReaperPolicy.Fresh(snapshot.At, clock.GetUtcNow()))
                     throw new InvalidDataException("discovery incomplete or stale");
-                snapshot = snapshot with { IsVm = config.MachineId == machine ? config.IsVm : null,
-                    OwnerLaptop = config.MachineId == machine ? config.OwnerLaptop : null };
+                snapshot = snapshot with
+                {
+                    IsVm = config.MachineId == machine ? config.IsVm : null,
+                    OwnerLaptop = config.MachineId == machine ? config.OwnerLaptop : null
+                };
                 receipt = receipt with
                 {
                     Kept = SessionReaperPolicy.Plan(snapshot, clock.GetUtcNow(), config.ProtectedIds, config.ProtectedNames, evidence.StopIntents)
                         .Select(row => row.Eligible ? row with { Eligible = false, Reason = "dry-run: eligible" } : row).ToArray(),
                 };
+                if (!config.StalePolicy) { stalePolicy = null; }
+                else if (evidence.StaleSessions is not { } observations || evidence.Revision is null)
+                {
+                    stalePolicy = null;
+                    receipt = receipt with { StaleProblem = "native stale-policy evidence unavailable" };
+                    log($"session stale policy: {receipt.StaleProblem}; no effects");
+                }
+                else
+                {
+                    stalePolicy ??= new(TimeSpan.FromSeconds(60), clock);
+                    receipt = receipt with { Stale = stalePolicy.PlanDryRun(observations), StaleRevision = evidence.Revision };
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested || stop.IsCancellationRequested) { throw; }
             catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException
                 or InvalidOperationException or OperationCanceledException or TimeoutException
                 or System.ComponentModel.Win32Exception or System.Security.SecurityException or ArgumentException)
             {
+                stalePolicy = null;
                 receipt = receipt with { Problem = $"evidence unavailable ({e.GetType().Name}); all sessions kept" };
                 log($"session reaper: {receipt.Problem}");
             }
@@ -88,6 +116,8 @@ public sealed class SessionReaperService : IAsyncDisposable
                 or NotSupportedException or System.Security.SecurityException)
             { log($"session reaper receipt unavailable ({e.GetType().Name}); no ending permitted"); throw; }
             log($"session reaper dry-run: ended=0 kept={receipt.Kept.Count}; receipt={receipt.Id}.json");
+            if (receipt.Stale is { } intents)
+                log($"session stale policy dry-run: intents={intents.Count}; no effects; receipt={receipt.Id}.json");
             foreach (Action<SessionReaperReceipt> subscriber in Completed?.GetInvocationList() ?? [])
             {
                 try { subscriber(receipt); }

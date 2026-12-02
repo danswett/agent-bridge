@@ -9,6 +9,8 @@ public sealed record StaleSessionNotice(string Request, string Session, string L
 }
 public sealed record SupervisorSessionState(string Session, string State, DateTimeOffset EnteredAt,
     long SecondsInState, bool Marked, string NextAction, string? ProbeOutcome, string? NoticeOutcome);
+public sealed record StaleSessionIntent(string Episode, string Session, SessionProcess Process, string State,
+    string Operation, string Reason, string? TargetSession = null, string? NoticeText = null);
 
 // Called by the common supervisor scheduler, not a second timer. Adapters may only refresh native
 // evidence and use the generic authorized notify-session boundary; no reply, answer or end adapter.
@@ -19,6 +21,7 @@ public sealed class StaleSessionPolicy
     readonly SemaphoreSlim cycle = new(1, 1);
     readonly Lock gate = new();
     readonly Dictionary<string, Episode> episodes = new(StringComparer.Ordinal);
+    long dryRunPass;
     sealed class Episode(StaleSessionObservation observation, string state, DateTimeOffset at, long tick, TimeSpan age)
     {
         public StaleSessionObservation Observation = observation;
@@ -27,6 +30,7 @@ public sealed class StaleSessionPolicy
         public readonly long Tick = tick;
         public readonly TimeSpan InitialAge = age;
         public bool Attempted, Marked;
+        public long DryRunPass;
         public string? ProbeOutcome, NoticeOutcome;
     }
 
@@ -50,6 +54,53 @@ public sealed class StaleSessionPolicy
         }
     }
 
+    public IReadOnlyList<StaleSessionIntent> PlanDryRun(IReadOnlyList<StaleSessionObservation> snapshot)
+    {
+        lock (gate)
+        {
+            var candidates = Observe(snapshot).OrderBy(e => e.DryRunPass).Take(4).ToArray();
+            var pass = ++dryRunPass;
+            foreach (var e in candidates) { e.DryRunPass = pass; }
+            return candidates.SelectMany(e => new StaleSessionIntent[]
+            {
+                new(e.Request, e.Observation.Session.Id, e.Observation.Process!, e.State, "stale-probe",
+                    "dry-run: native probe unavailable"),
+                new(e.Request, e.Observation.Session.Id, e.Observation.Process!, e.State, "stale-mark",
+                    "dry-run: requires failed probe and same-process revalidation"),
+                new(e.Request, e.Observation.Session.Id, e.Observation.Process!, e.State, "notify-session",
+                    "dry-run: requires failed probe, authenticated lead and delivery authority",
+                    NoticeText: "[dry-run; not sent; only after failed probe] "
+                        + new StaleSessionNotice(e.Request, e.Observation.Session.Id, "", e.State).Text),
+            }).ToArray();
+        }
+    }
+
+    Episode[] Observe(IReadOnlyList<StaleSessionObservation> snapshot)
+    {
+        lock (gate)
+        {
+            var ids = snapshot.Select(o => o.Session.Id).ToHashSet(StringComparer.Ordinal);
+            foreach (var id in episodes.Keys.Where(id => !ids.Contains(id)).ToArray()) { episodes.Remove(id); }
+            foreach (var observation in snapshot)
+            {
+                var id = observation.Session.Id;
+                if (!episodes.TryGetValue(id, out var e) || !Same(e, observation))
+                {
+                    var now = time.GetUtcNow();
+                    var state = State(observation.Session);
+                    // NotResponding.Since is the LAST EVENT, not when the unresponsive state began.
+                    var since = state == "unresponsive" ? now : state == "agent-error"
+                        ? observation.Session.Attention!.Since : observation.Session.StatusSince;
+                    if (since > now) { since = now; }
+                    episodes[id] = new(observation, state, since, time.GetTimestamp(), now - since);
+                }
+                else { e.Observation = observation; }
+            }
+            return episodes.Values.Where(e => Bad(e.State) && (!e.Marked || e.NoticeOutcome is null)
+                && e.Observation.Process is { Id: > 0, StartedAt: not null } && Age(e) >= after).ToArray();
+        }
+    }
+
     public async Task CycleAsync(IReadOnlyList<StaleSessionObservation> snapshot, bool held, Func<bool> discoveryHeld,
         Func<string, StaleSessionObservation?> current, Func<string, string?> ownerOf,
         Func<StaleSessionObservation, CancellationToken, Task> probe,
@@ -58,29 +109,7 @@ public sealed class StaleSessionPolicy
         if (held || discoveryHeld() || !await cycle.WaitAsync(0, ct)) { return; }
         try
         {
-            Episode[] candidates;
-            lock (gate)
-            {
-                var ids = snapshot.Select(o => o.Session.Id).ToHashSet(StringComparer.Ordinal);
-                foreach (var id in episodes.Keys.Where(id => !ids.Contains(id)).ToArray()) { episodes.Remove(id); }
-                foreach (var observation in snapshot)
-                {
-                    var id = observation.Session.Id;
-                    if (!episodes.TryGetValue(id, out var e) || !Same(e, observation))
-                    {
-                        var now = time.GetUtcNow();
-                        var state = State(observation.Session);
-                        // NotResponding.Since is the LAST EVENT, not when the unresponsive state began.
-                        var since = state == "unresponsive" ? now : state == "agent-error"
-                            ? observation.Session.Attention!.Since : observation.Session.StatusSince;
-                        if (since > now) { since = now; }
-                        episodes[id] = new(observation, state, since, time.GetTimestamp(), now - since);
-                    }
-                    else { e.Observation = observation; }
-                }
-                candidates = episodes.Values.Where(e => Bad(e.State) && (!e.Marked || e.NoticeOutcome is null)
-                    && e.Observation.Process is { Id: > 0, StartedAt: not null } && Age(e) >= after).Take(4).ToArray();
-            }
+            var candidates = Observe(snapshot).Take(4);
             foreach (var e in candidates)
             {
                 ct.ThrowIfCancellationRequested();

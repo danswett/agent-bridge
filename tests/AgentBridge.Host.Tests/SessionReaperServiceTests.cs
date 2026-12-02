@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Threading.Channels;
+using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Reaping;
 using AgentBridge.Protocol;
@@ -35,19 +36,143 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.Empty(result.Ended);
     }
 
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task Enabled_host_adapter_records_only_nonending_complete_stale_evidence(bool ending, bool complete)
+    {
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{"reaper":{"stalePolicy":true}}""");
+        await using var source = new Source
+        {
+            CompleteTranscript = complete,
+            Ending = ending,
+            Bound = new(42, DateTimeOffset.UtcNow.AddHours(-1))
+        };
+        source.Current = source.Current with
+        {
+            Attention = new()
+            {
+                Kind = AttentionKind.Error,
+                Since = DateTimeOffset.UtcNow.AddMinutes(-3)
+            }
+        };
+        await using var service = SessionReaperHost.Create(folder, "fixture-vm", source, log.Add);
+        var receipt = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Null(receipt.Problem);
+        Assert.Null(receipt.StaleProblem);
+        Assert.Equal(0, receipt.StaleRevision);
+        var count = !ending && complete ? 3 : 0;
+        Assert.Equal(count, receipt.Stale!.Count);
+        Assert.All(receipt.Stale, i => Assert.Equal(source.Bound, i.Process));
+        Assert.Empty(receipt.Ended);
+        Assert.False(Assert.Single(receipt.Kept).Eligible);
+        Assert.Equal(1, source.Reads);
+        Assert.Contains(log, line => line.Contains($"session stale policy dry-run: intents={count}; no effects"));
+        var file = Assert.Single(Directory.GetFiles(Path.Combine(folder, "reaper", "receipts"), "*.json"));
+        using var json = JsonDocument.Parse(File.ReadAllText(file));
+        Assert.Equal(count, json.RootElement.GetProperty("stale").GetArrayLength());
+        if (count > 0)
+            Assert.Equal(JsonValueKind.Null, json.RootElement.GetProperty("stale")[2].GetProperty("targetSession").ValueKind);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Default_off_preserves_reaper_receipts_and_unavailable_stale_evidence_is_explicit(bool enabled)
+    {
+        await using var service = Service(config: () => Settings with { StalePolicy = enabled });
+        var receipt = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Null(receipt.Problem);
+        Assert.Null(receipt.Stale);
+        Assert.Equal(enabled, receipt.StaleProblem is not null);
+        Assert.Equal("dry-run: eligible", Assert.Single(receipt.Kept).Reason);
+        Assert.Empty(receipt.Ended);
+        if (!enabled)
+        {
+            var file = Assert.Single(Directory.GetFiles(Path.Combine(folder, "reaper", "receipts"), "*.json"));
+            using var json = JsonDocument.Parse(File.ReadAllText(file));
+            Assert.False(json.RootElement.TryGetProperty("stale", out _));
+            Assert.False(json.RootElement.TryGetProperty("staleProblem", out _));
+            Assert.False(json.RootElement.TryGetProperty("staleRevision", out _));
+            Assert.DoesNotContain(log, line => line.Contains("session stale policy"));
+        }
+    }
+
+    [Fact]
+    public async Task Disabling_or_losing_discovery_resets_the_stale_observation_episode()
+    {
+        var config = Settings with { StalePolicy = true };
+        var incomplete = false;
+        var process = new SessionProcess(42, clock.GetUtcNow().AddDays(-1));
+        var session = new Session
+        {
+            Id = "fixture-session",
+            Agent = AgentKind.Copilot,
+            Status = SessionStatus.Working,
+            StatusSince = clock.GetUtcNow(),
+            UpdatedAt = clock.GetUtcNow(),
+            Activity = new(),
+            Attention = new() { Kind = AttentionKind.NotResponding, Since = clock.GetUtcNow() }
+        };
+        await using var service = Service(_ => Task.FromResult(Evidence with
+        {
+            Snapshot = Evidence.Snapshot with { At = clock.GetUtcNow(), Complete = !incomplete },
+            StaleSessions = [new(session, process)],
+            Revision = 7,
+        }), () => config);
+        Assert.Empty((await service.CycleAsync())!.Stale!);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(3, (await service.CycleAsync())!.Stale!.Count);
+        config = config with { StalePolicy = false };
+        Assert.Null((await service.CycleAsync())!.Stale);
+        config = config with { StalePolicy = true };
+        Assert.Empty((await service.CycleAsync())!.Stale!);
+        incomplete = true;
+        Assert.NotNull((await service.CycleAsync())!.Problem);
+        incomplete = false;
+        Assert.Empty((await service.CycleAsync())!.Stale!);
+    }
+
+    [Theory]
+    [InlineData("""{}""", false, false)]
+    [InlineData("""{"reaper":{"stalePolicy":true}}""", true, false)]
+    [InlineData("""{"reaper":{"stalePolicy":false}}""", false, false)]
+    [InlineData("""{"reaper":{"stalePolicy":"true"}}""", false, true)]
+    [InlineData("""{"reaper":{"stalePolicy":true,"stalePolicy":false}}""", false, true)]
+    public void Stale_config_is_default_off_and_rejects_invalid_or_ambiguous_values(string text, bool enabled, bool invalid)
+    {
+        var (settings, problem) = HostSettings.Parse(text, "fixture");
+        Assert.Equal(enabled, settings.Reaper.StalePolicy);
+        Assert.Equal(invalid, problem is not null);
+    }
+
     sealed class Source : ISessionSource
     {
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
-        readonly Session session = new()
+        public Session Current { get; set; } = new()
         {
-            Id = SessionReaperPolicyTests.Builder().Id, Title = "SG Builder", Agent = AgentKind.Copilot,
-            Status = SessionStatus.Idle, StatusSince = DateTimeOffset.UtcNow.AddHours(-2),
-            UpdatedAt = DateTimeOffset.UtcNow, Activity = new(),
+            Id = SessionReaperPolicyTests.Builder().Id,
+            Title = "SG Builder",
+            Agent = AgentKind.Copilot,
+            Status = SessionStatus.Idle,
+            StatusSince = DateTimeOffset.UtcNow.AddHours(-2),
+            UpdatedAt = DateTimeOffset.UtcNow,
+            Activity = new(),
         };
-        public IReadOnlyList<Session> Snapshot() => [session];
+        public SessionProcess? Bound { get; init; }
+        public bool CompleteTranscript { get; init; }
+        public bool Ending { get; init; }
+        public int Reads { get; private set; }
+        public IReadOnlyList<Session> Snapshot() => [Ending ? Current with { Status = SessionStatus.Ending } : Current];
         public long? StopSafetyGeneration => 0;
-        public SessionStopSafetySnapshot? CaptureStopSafety() => new(0, null, [new(session, null, false, false)]);
+        public SessionStopSafetySnapshot? CaptureStopSafety()
+        {
+            Reads++;
+            return new(0, null, [new(Current, Bound, CompleteTranscript, CompleteTranscript)]);
+        }
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public Session? Get(string id) => Snapshot().SingleOrDefault(session => session.Id == id);
         public SessionSubscription Subscribe() => throw new NotSupportedException();
@@ -204,8 +329,14 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         var calls = 0;
         await using var service = Service(_ => Interlocked.Increment(ref calls) == 1
             ? throw new System.ComponentModel.Win32Exception("private fixture detail")
-            : Task.FromResult(Evidence with { Snapshot = Evidence.Snapshot with { At = clock.GetUtcNow(),
-                Sessions = [SessionReaperPolicyTests.Builder() with { At = clock.GetUtcNow() }] } }));
+            : Task.FromResult(Evidence with
+            {
+                Snapshot = Evidence.Snapshot with
+                {
+                    At = clock.GetUtcNow(),
+                    Sessions = [SessionReaperPolicyTests.Builder() with { At = clock.GetUtcNow() }]
+                }
+            }));
         service.Completed += receipt => receipts.Writer.TryWrite(receipt);
         service.Start();
         var failed = await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));

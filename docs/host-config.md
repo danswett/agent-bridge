@@ -174,6 +174,21 @@ cancels it. This prototype cadence does not meet the
 [session supervisor](https://github.com/danswett/agent-bridge/issues/4887)'s
 within-minutes target. The 30-minute builder/60-minute reviewer idle thresholds
 and one-local-reviewer reserve are unchanged.
+`reaper.stalePolicy` is a boolean, default false. When enabled it evaluates the
+stale-session policy on this SAME 15-minute tick, not another timer or watcher.
+It rotates through at most four sessions per pass after 60 seconds in an observed
+unresponsive/error episode; this does not meet the within-minutes target.
+The same atomic receipt gains `stale` intents and their `staleRevision`.
+`stale-probe` is blocked without a native probe; `stale-mark` and `notify-session`
+are conditional on a failed probe and revalidation, NOT completed actions.
+The notice records its bounded text but has no target until an authenticated
+lead is known. Missing evidence writes `staleProblem`; invalid config fails closed.
+No probe, mark, delivery, end or launch runs, even with `live: true`.
+The generic `ISessionNotifier` is a contract only, with no production implementation.
+Episode identities/rotation live only in this host run; disabling or failed
+discovery drops them. Restart rebuilds from current evidence (unresponsive age
+starts again; an error retains its verified timestamp). With the setting off,
+receipt fields and reaper decisions are unchanged. No wire projection or ownership resolver is added.
 It ships with the host, without a separate task or machine-specific
 deployment. Config and snapshot acquisition share a two-minute deadline on a
 background worker. A stalled read prevents another read until it finishes;
