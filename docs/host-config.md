@@ -126,6 +126,15 @@ never create the key.
 
 ## Schema, version 1
 
+### Local roster projection
+
+`fleet.rosterSnapshot` is an opt-in boolean, default false, read before each cycle
+and publication. A person edits it in the profile config; `config set` does not
+accept this key yet. Invalid/unreadable config refuses the projection.
+The [native projection lifecycle](design/fleet-session-registry.md#native-local-roster-projection)
+writes `<profile-folder>\roster-snapshot.json`. This adds no live configuration,
+scheduled-task retirement, public publisher identity or rollout permission.
+
 ### Session reaper
 
 The host's compiled reaper uses Fleet's lifecycle policy, with one idle reviewer

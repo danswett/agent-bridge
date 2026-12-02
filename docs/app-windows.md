@@ -1733,6 +1733,14 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   the package (`build/publish-prerelease.ps1
   -DryRun`) and uploads `Setup.exe` and the packages as an artifact, which the `publish` job
   publishes for a push to main.
+  The installer's offline evidence gate is now native:
+  `dotnet tools\AgentBridge.Quality\bin\Release\net10.0\agent-bridge-quality.dll app-self-test-cause --evidence FILE`.
+  It accepts a pass, or a failed run with either stderr plus a matching app-process event and
+  exit code, or exit code 1 plus failed checks; any capture error leaves an evidence gap.
+  It never reruns the app, and a captured cause still requires review. The installer job
+  builds Quality with normal NuGet restore; shipping jobs still do not restore Actions caches.
+  Retiring the production `build/app-self-test.ps1` runner and its parser coverage is a
+  separate follow-up; this slice retires only `build/test-app-self-test-cause.ps1`.
 * Distribution notices (#744): `build/app-notices.ps1` copies the project's `LICENSE` verbatim
   to `LICENSE.txt`, creates `SOURCE.txt` with exact-commit source/archive/build/install links,
   and bundles restored, version-specific NuGet licence/copyright/notice files under
@@ -1760,7 +1768,9 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   CI checks the actual portable and full-package entries, and the silently installed copy,
   byte-for-byte against the notice inventory. `app-self-test-<runtime>` includes
   `installed/distribution-evidence.json`: the installer and archive SHA-256 values, exact archive
-  file lists, installed file hashes and source identity. The SBOM step adds package-declared
+  file lists, installed file hashes and source identity. The native Quality tool's `app-ci-sbom`
+  command scans the existing publish folder with Trivy (no PowerShell child), validates its
+  notice manifest, paths and SHA-256 inventory, then adds package-declared
   SPDX expressions or verbatim declared licence-file text where present, and the project's
   verbatim AGPL text for its published project entries; it retains existing fields and warns
   rather than inventing a licence for an unmatched component.
