@@ -71,10 +71,11 @@ to a process; no launch record that rule 1 counts as unfinished stands; the host
 with; it is not running, not the caller's own and not excluded; its workspace is still approved; and the launcher accepts
 it. The host holds those settings while the session lives and while a restore is owed after a reboot or crash (in memory
 and in its restore record), and otherwise drops them 60 seconds after it sees the session gone
-(`RestoreRecorder.GoneKept`). A host restart changes that: the settings of every session in the restore file the last run
-left, live or owed, are loaded again, and stay until the next restart, or until the bound on launches not yet seen (256)
-clears them, even once the session is judged ended. Where the host holds none, the resume is refused and the owner resumes
-the session by hand.
+(`RestoreRecorder.GoneKept`). A host restart reloads the settings of every session in the last restore file, live or owed.
+If the new run never sees that session running, those settings can stay until the next restart, or until the bound on
+launches not yet seen (256) clears them, even once the session is judged ended. If it sees the session running and later
+gone, the usual 60-second drop applies. Where the host holds none, the resume is refused and the owner resumes the session
+by hand.
 **Today no session can call it at all:** the host issues no session the `read+reply+launch` scope it requires.
 
 ## Rules (each is a test)

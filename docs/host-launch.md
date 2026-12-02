@@ -119,8 +119,9 @@ refuses; a setting the machine no longer offers falls back to its default). It c
 recorded settings hold no launch `role`, so a direct Copilot worker's `launch.workerMcp` narrowing is not applied again; the
 machine's current `extraArgs` are passed (an `--add-dir` gets through, which a fleet-route launch does not allow); and the
 agent worktree check is not repeated. The host holds the recorded settings while the session lives, for 60 seconds
-after it ends, and while a restore is owed; after a host restart, the settings of every session in the last restore file
-stay until the next restart or the bound of 256 launches not yet seen. The launch record keeps one fleet record per session: the resume's
+after it ends, and while a restore is owed. After a host restart, settings reloaded from the last restore file can stay
+until the next restart or the bound of 256 launches not yet seen, if the new run never sees the session running again;
+once it is seen running and then gone, the usual 60-second drop applies. The launch record keeps one fleet record per session: the resume's
 replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
 `busy`; the handler writes an audit row for each request it evaluates (none for a remembered repeat; if the row cannot be written a
 refusal is still answered, and one made before the launcher is then recorded nowhere). Only the caller needs a recorded role. The other conditions on the session resumed are in
