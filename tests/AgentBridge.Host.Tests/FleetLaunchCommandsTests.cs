@@ -40,6 +40,7 @@ public sealed class FleetLaunchCommandsTests
     [InlineData("version")]
     [InlineData("permissions")]
     [InlineData("resume")]
+    [InlineData("displayRole")]
     [InlineData("request")]
     public async Task Strict_json_refuses_quoted_versions_unknown_modes_fields_and_missing_uuid(string field)
     {
@@ -91,7 +92,7 @@ public sealed class FleetLaunchCommandsTests
     public async Task Host_and_launch_profiles_stay_distinct_and_prompt_is_sent_whole()
     {
         const string prompt = "first line\nsecond line";
-        var result = await Run([.. Flags, "--profile", "receiver", "--launch-profile", "default", "--prompt", prompt],
+        var result = await Run([.. Flags, "--profile", "receiver", "--launch-profile", "default", "--prompt", prompt, "--display-role", "builder"],
             (op, data) =>
             {
                 if (op == LaunchProtocol.Launch)
@@ -99,6 +100,7 @@ public sealed class FleetLaunchCommandsTests
                     var sent = Assert.IsType<FleetLaunchInput>(data);
                     Assert.Equal("default", sent.LaunchProfile);
                     Assert.Equal(prompt, sent.Prompt);
+                    Assert.Equal("builder", sent.DisplayRole);
                 }
                 return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch
                     ? (object)Receipt(true) : new { }, ProtocolJson.Options));

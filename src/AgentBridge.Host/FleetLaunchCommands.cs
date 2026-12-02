@@ -90,8 +90,8 @@ public static class FleetLaunchCommands
             if (flag == "--profile") { profile = value; }
             else if (flag == "--json") { file = value; }
             else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent"
-                or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt")
-            { values.Add(flag == "--launch-profile" ? "launchProfile" : flag[2..], value); }
+                or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role")
+            { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
             else { Invalid(); }
         }
         if (!Identity.IsValidProfile(profile) || file is not null && values.Count != 1) { Invalid(); }
