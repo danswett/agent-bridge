@@ -2326,10 +2326,11 @@ public class MergeRuleTests
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), unfinished, OnMain);
 
             Assert.Equal(1, exit);
+            // Independent heads finish in either order; both exact verdicts must still be posted.
             Assert.Equal(
-                [$"{Head} error merge-rule Couldn't read main's CI: gh: HTTP 502 ",
-                 $"{Older} success merge-rule Copilot reviewed 0000000; every check passed; independent review on file; fixes-main tests-only bypass used "],
-                unreadable.Posted);
+                new[] { $"{Head} error merge-rule Couldn't read main's CI: gh: HTTP 502 ",
+                    $"{Older} success merge-rule Copilot reviewed 0000000; every check passed; independent review on file; fixes-main tests-only bypass used " }.Order(StringComparer.Ordinal),
+                unreadable.Posted.Order(StringComparer.Ordinal));
             Assert.Equal([$"{Head} failure merge-rule No completed CI product evidence on main: waiting for one "], unfinished.Posted);
         }
         finally

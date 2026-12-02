@@ -124,6 +124,11 @@ Each suite in the catalog has one `kind`. The plan for each kind follows.
 
 ### 3.1 Functional
 
+`install-trivy` uses the .NET quality CLI's `trivy-db` command: try mirror.gcr.io,
+then ghcr.io after any failed download; require exit zero and `db/trivy.db`.
+Only after both fail may it copy main's saved database with metadata under 48 hours old.
+Native `TrivyDbTests` cover this without PowerShell or registry access.
+
 - **Unit and component** (exists). Keep the house style: names read as sentences, each test
   fails without its change, and no test is ever weakened to get green.
   - Add a `Category` trait only where a project mixes speeds: `Process` for tests that start
@@ -403,8 +408,23 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - `product`'s test projects, tested through a solution filter, still under
      `dotnet-coverage` with TRX, `--blame-crash` and the existing `--blame-hang` watchdog.
      The shared quality command builder also adds crash blame locally. Public crash diagnostics
-     remain execution-sequence XML only; private crash-dump upload is deferred.
-     Windows retries only failed cases once after checking complete TRX evidence.
+     are meant to be execution-sequence XML only; private crash-dump upload is deferred. Today
+     none is uploaded: ci.yml's staging step looks for `*_Sequence.xml`, and VSTest writes
+     `Sequence_<guid>.xml` (a workflow fix, Quality's to push).
+     A test host the watchdog killed says so, since VSTest words it as a crash ("the host process
+     exited unexpectedly"): when the Blame collector's "specified inactivity time" message is in the
+     run, `quality/watchdog.ps1` reports "killed by the inactivity watchdog after 5 minutes: last
+     test running: <name>", as a job annotation and at the top of the test report, on every
+     `product` leg. The name comes from the sequence log that the killed host's own results file
+     (TRX) lists, so another host's log is not named for it. A host killed with no test in progress
+     has no such log, and the name is "unknown". When only the console shows the kill (no readable
+     TRX holds the message), every log with an unfinished test is listed, each marked "not paired".
+     Kills the console shows beyond those the TRX files hold are counted in one more "unknown" line.
+     Only a console line or run message that starts with the collector's message counts. A test
+     that prints it at the start of a console line is read as a kill too: that run stays red and is
+     not retried. If the check itself fails on Windows, the step fails and says so. A hang in the
+     Windows retry gets the annotation and the report line; the step's own failure does not name it.
+     Windows retries only failed cases once after checking complete TRX evidence, never a killed run.
      xUnit's run-level `[FAIL]` error diagnostic is accepted only when its exact name
      matches a failed result with error details; other run errors still fail closed.
      Definitions are indexed by test ID, preserving missing/duplicate identity rejection.
@@ -1337,6 +1357,8 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
 
     A run in which a project leaves no results, or dotnet test fails with no test failed (a
     crash, or a hang that `--blame-hang` ended), also fails the hunt, and is named in its summary.
+    One whose TRX holds the watchdog's message is called "killed by the inactivity watchdog", not a
+    crash; the hunt keeps no sequence log, so it does not name the test.
     No more than 10 new issues are opened in one night;
     more than that is something systemic, read once in the summary. Only the `report` job may
     write issues: it runs on `main` only and executes `quality/publish-flakes.ps1` from `main` on
@@ -1366,6 +1388,8 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
   in the retry run's summary, before posting issue comments. GitHub retains the next attempt
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
   Offline test: `quality/test-rerun-known-flakes.ps1` (catalog suite `rerun-known-flakes`).
+- **A red Windows test leg** is triaged
+  [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):
   `main-red.yml` handles completed CI push runs on main using main's trusted script, with no polling.
   Failure, timeout and startup failure open or update one bot-authored `main-red` issue; success
@@ -1514,6 +1538,41 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
   suite's last result on that build, the lab runs, the soak gate, perf against baseline, open
   `flaky` and `security` issues, and the manual checklists signed off. It's attached to the
   release and linked from docs/status.md.
+
+### Triage a failed Windows test run: killed or crashed?
+
+**Ask this first**, before reading a stack or rerunning. A test host the inactivity watchdog
+killed and one that crashed both end in "Test host process crashed" and "the host process exited
+unexpectedly". Read the failed job's log (drop `--allow-escape-sequences` on a `gh` that does not
+know it):
+
+```powershell
+gh api --allow-escape-sequences repos/danswett/agent-bridge/actions/jobs/<job-id>/logs |
+  Select-String -Pattern "Data collector 'Blame' message: The specified inactivity time", 'Test host process crashed', 'test running when the crash occurred', 'Unhandled exception' -Context 0,3
+```
+
+| The log holds | Answer | Next |
+|---|---|---|
+| The collector's own line, `Data collector 'Blame' message: The specified inactivity time of 5 minutes has elapsed` (not those words inside a failed test's message) | **Killed.** No test in that host started or ended for 5 minutes. | The job's `killed by the inactivity watchdog ... last test running:` line names the test when one was in progress and says `unknown` when none was. With several stopped hosts, a name under `The test running when the crash occurred:` may be another host's. Fix the hang; a rerun only hides it. |
+| `Test host process crashed` and no such line | **Crashed.** | Read `Unhandled exception` and the stack above it. The test named under the crash line was running; it may not be the cause. |
+| Neither | **Neither.** | An ordinary failed test, a build error, or the step ran into its `timeout-minutes`. |
+
+A killed project can still print `Passed!`, counting only the tests it finished. Every test
+project has its own host, so one run can hold both a kill and a crash: account for each
+`Test host process crashed`.
+
+Without the log, ask the results files (`coverage-<os>`, into an empty folder), from a checkout:
+
+```powershell
+gh run download <run-id> -R danswett/agent-bridge -n coverage-windows-latest -D <empty folder>
+. ./quality/watchdog.ps1; Get-WatchdogKill <that folder>
+```
+
+It reads each TRX's run messages and prints a line for each that holds the collector's message,
+with the project when a test there finished; a failed test that quotes the words is not one. No
+output means no readable TRX there holds it. A TRX lists finished tests only, and the blame
+sequence log that names the hung one is not uploaded today (§4, the `product` job's diagnostics),
+so the name reads `unknown`.
 
 ## 6. The lab: disposable machines
 

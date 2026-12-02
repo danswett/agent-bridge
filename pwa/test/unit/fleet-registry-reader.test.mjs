@@ -47,6 +47,19 @@ test('only an active host add in the pinned account and generation verifies a re
   assert.deepEqual(await s.read(s.make(), new FleetRegistryReader(s.options)), []);
 });
 
+test('signed native launch metadata preserves session rows without granting or exposing launch choices', async () => {
+  const s = await setup();
+  const offered = s.make({ launch: { v: 1, launchRequest: true,
+    agents: [{ id: 'copilot', models: ['gpt-6.1-sol'], efforts: [], contexts: [] }],
+    workspaces: [{ label: 'repo', isolate: true }] } });
+  const tampered = structuredClone(offered);
+  tampered.record.launch.workspaces[0].label = 'other';
+  assert.deepEqual(await s.read(tampered), []);
+  assert.deepEqual(await s.read(offered), [{ machine: offered.machine, online: true,
+    sessions: offered.record.sessions, truncated: offered.record.truncated, verified: true }]);
+  assert.deepEqual(await s.read(offered), []);
+});
+
 test('tampering, missing signatures, wrong keys and malformed signed schemas are dropped', async () => {
   const s = await setup();
   const bad = s.make(); bad.record.sessions[0].node = 'agent_bridge_0000000000000002';
