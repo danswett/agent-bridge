@@ -151,4 +151,35 @@ public sealed class GroupEdgeMoveTests : IDisposable
         Assert.Equal(b, again.Groups.GroupOf(K("b")));
         Assert.Equal("a | bcd | e", Screen(again));
     }
+
+    [Theory]
+    [InlineData("b", 1, "Moved to B")]
+    [InlineData("c", -1, "Moved to A")]
+    [InlineData("d", 1, "Removed from B")]
+    [InlineData("e", -1, "Moved to B")]
+    [InlineData("a", 1, "Moved down")]
+    [InlineData("b", -1, "Moved up")]
+    [InlineData("a", -1, null)]
+    [InlineData("e", 1, null)]
+    public async Task Row_moves_announce_the_membership_change_or_direction_once_and_refused_moves_stay_silent(
+        string id, int delta, string? expected)
+    {
+        var ui = new LockedDispatcher();
+        await using var local = new HostConnection(_ => Task.FromException<AgentBridge.Local.LocalChannel>(new InvalidOperationException("Offline test")), ui);
+        var machine = new Machine(Machine.LocalKey, local, new CardContext { Host = local, Deliveries = new Deliveries(local, ui), Folds = new FoldStore(null), Capabilities = () => local.Capabilities });
+        var main = new MainViewModel(machine, new UsageViewModel(), order: new SessionOrder(null));
+        local.Sessions.BeginSnapshot();
+        foreach (var row in Rows) { local.Sessions.Upsert(row.Session); }
+        local.Sessions.EndSnapshot();
+        var a = main.CreateGroup("A");
+        var b = main.CreateGroup("B");
+        foreach (var member in new[] { "d", "c", "b", "a" })
+        {
+            main.MoveToGroup(main.AllCards.Single(c => c.Id == member), member is "a" or "b" ? a : b);
+        }
+        var actions = main.AllCards.Single(c => c.Id == id).Row!;
+        var said = new List<string>();
+        Assert.Equal(expected is not null, delta < 0 ? actions.MoveUp(said.Add) : actions.MoveDown(said.Add));
+        Assert.Equal(expected is null ? [] : new[] { expected }, said);
+    }
 }
