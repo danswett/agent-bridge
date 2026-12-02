@@ -468,7 +468,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      every one of those steps runs;
    - `product`'s test projects, tested through a solution filter, still under
      `dotnet-coverage` with TRX, `--blame-crash` and the existing `--blame-hang` watchdog.
-     The shared quality command builder also adds crash blame locally. Public crash diagnostics
+     The native Quality `dotnet-test-command COMMAND` builder also adds crash blame locally.
+     It returns a JSON string so callers preserve quoting and whitespace, appends the option
+     only to a leading `dotnet test` without an existing standalone `--blame-crash`
+     (case-insensitive), and never executes the command. Build `tools/AgentBridge.Quality`
+     in Release before invoking the product retry or shard scripts directly. Transformer
+     regressions live in `DotnetTestCommandTests`; the retained
+     `quality/test-product-crash.ps1` checks caller integration and public sequence uploads.
+     Public crash diagnostics
      are meant to be execution-sequence XML only; private crash-dump upload is deferred. Today
      none is uploaded: ci.yml's staging step looks for `*_Sequence.xml`, and VSTest writes
      `Sequence_<guid>.xml` (a workflow fix, Quality's to push).
