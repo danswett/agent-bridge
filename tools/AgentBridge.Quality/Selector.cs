@@ -18,6 +18,7 @@ sealed record Selection(
     IReadOnlyList<SkippedSuite> Skipped)
 {
     public bool NonProductOnly { get; init; }
+    public bool DocumentationOnly { get; init; }
 
     /// <summary>The catalog's post-merge ci.yml job names (Catalog.PostMergeJobs), whatever was selected.</summary>
     public IReadOnlyCollection<string> PostMergeJobs { get; init; } = [];
@@ -149,6 +150,15 @@ sealed class Selector(Catalog catalog, ProjectGraph graph)
                 && owners.All(p => p.IsTestProject && graph.ReachersOf(p.Folder).All(f => graph[f]?.IsTestProject == true)));
         return new Selection(ring, platform, mode, files, unclaimed, selected, skipped)
         {
+            DocumentationOnly = files.Count > 0 && files.All(file =>
+                !globalTriggers.Any(g => g.IsMatch(file)) && graph.OwnersOf(file).Count == 0
+                && !file.StartsWith("src/", StringComparison.OrdinalIgnoreCase)
+                && !file.StartsWith("tests/", StringComparison.OrdinalIgnoreCase)
+                && (file.EndsWith(".md", StringComparison.Ordinal)
+                    || (file.StartsWith("docs/", StringComparison.Ordinal) && Path.GetExtension(file) is ".svg" or ".png" or ".jpg" or ".gif"))
+                && !triggers.Any(t => t.Triggers.Any(g => g.IsMatch(file))
+                    && Completeness.ParseWhere(t.Suite.Where ?? "").Any(w => w.File == "ci.yml"
+                        && w.Jobs.Any(j => j is "product" or "app" or "app-installer")))),
             NonProductOnly = files.Count > 0 && mode is ("affected" or "docs-only") && files.All(NonProduct),
             PostMergeJobs = catalog.PostMergeJobs(),
         };

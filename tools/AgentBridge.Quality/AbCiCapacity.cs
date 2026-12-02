@@ -58,6 +58,9 @@ static class AbCiCapacity
         => item.TryGetProperty(property, out var labels) && labels.ValueKind == JsonValueKind.Array
             && labels.EnumerateArray().Any(l => string.Equals(name(l), Label, StringComparison.OrdinalIgnoreCase));
 
+    [QualityCommand("ab-ci-capacity", Usage, 9)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(Program.ParseOptions(args), output);
+
     public static int Run(Dictionary<string, string> options, TextWriter output)
     {
         var runners = options.GetValueOrDefault("runners") ?? throw new ArgumentException("ab-ci-capacity needs --runners FILE.");

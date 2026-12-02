@@ -496,16 +496,17 @@ first-pin requirement. Scope comes from the authenticated connection, never requ
 but production `Verified` remains false. Verified cases are fixtures/future reader inputs,
 not today's roster-verified behavior. Own-account messaging uses the distinct trust exception in these branches; #2360 changes signed replacement selection only after the external reader lands:
 
-1. `incomplete`: any machine that could hold a match (every live machine, or only the one given
-   as `machine`) has `truncated: true`. This applies even when a verified match was seen, because a
-   duplicate could be hidden.
-2. `unverified`: at least one live unverified match without own-account messaging trust, whether or not a verified live match also
+1. `unverified`: at least one live unverified match without own-account messaging trust, whether or not a verified live match also
    exists.
-3. `ambiguous`: two or more roster-verified or own-account messaging live matches, including duplicates on the same machine.
-4. `offline`: matches exist only on offline or stale machines.
-5. `found`: exactly one roster-verified or own-account messaging live match in scope, with or without `machine`.
-   Offline/stale matches do not create a live duplicate.
-6. `notFound`: otherwise.
+2. `ambiguous`: two or more roster-verified or own-account messaging live matches, including duplicates on the same machine.
+3. `found`: exactly one roster-verified or own-account messaging live ID match in scope, with or without `machine`.
+   Offline/stale matches do not create a live duplicate. Truncation does not suppress observed
+   matches: this proves membership, not uniqueness against omitted rows; the send still checks
+   the target machine/channel ([roster scale](roster-scale.md)).
+4. `incomplete`: no live ID match was observed and a live machine in scope has `truncated: true`;
+   absence is unknown. A machine pin restricts this check too.
+5. Otherwise refuse the unknown, stale or offline ID explicitly; legacy `offline`/`notFound`
+   below are historical name-selector responses, not current ID lookup results.
 
 * **Name-only is not identity proof.** A verified same-account machine can claim another
   session's name while the original is offline. Removing the first pin does not solve
@@ -534,7 +535,7 @@ process wins only when the reader can prove one strictly newest signed `startedA
 | Multiple live names, equal/missing/unprovable order or insufficient cross-machine gap | `unverified` | `ambiguous` | Explicit `ambiguous` refusal, no selected session |
 | One live name, offline/stale predecessors | `unverified` | `found` | `found`; predecessors never compete |
 | Any live unverified match beside verified matches | `unverified` | `unverified` | Unchanged; one legacy unsigned same-name machine blocks rollout selection |
-| Live truncated machine in scope | `incomplete` | `incomplete` | Unchanged, before verification/order |
+| No observed live ID match; live truncated machine in scope | `incomplete` | `incomplete` | Page completeness governs absence; see [roster scale](roster-scale.md) |
 | Offline/stale only, or no match | `offline`, or `notFound` | Same | Same |
 
 `startedAt` is a proposed optional session-entry extension, not in today's relay allow-list.

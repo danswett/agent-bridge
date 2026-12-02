@@ -121,17 +121,21 @@ public sealed class LocalFleetRegistryTests
         var block = 0;
         var reader = new RelayFleetRoster(() =>
         {
-            if (Interlocked.Exchange(ref block, 0) == 1) { entered.SetResult(); Assert.True(release.Wait(TimeSpan.FromSeconds(5))); }
+            if (Interlocked.Exchange(ref block, 0) == 1) { entered.SetResult(); release.Wait(); }
             return null;
         }, new FakeTimeProvider(Now));
         var connection = new Connection();
         reader.AttachRegistry(connection);
         block = 1;
-        var writer = Task.Run(reader.Refresh);
+        // A blocked writer must not consume the pool worker needed to resume the reader.
+        var writer = Task.Factory.StartNew(reader.Refresh, CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Single(await reader.ReadAsync(default).WaitAsync(TimeSpan.FromSeconds(1)));
+            var reading = Task.Factory.StartNew(() => reader.ReadAsync(default), CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+            Assert.Single(await reading.WaitAsync(TimeSpan.FromSeconds(1)));
         }
         finally { release.Set(); await writer; }
     }
