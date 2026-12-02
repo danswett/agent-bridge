@@ -10,6 +10,9 @@ public sealed record AgentLaunchLimits
     public int LaunchAttemptsPerOriginPerHour { get; init; } = 20;
     public int LiveAgentLaunched { get; init; } = 6;
     public int AgentLaunchedIdleHours { get; init; } = 2;
+    public const int AgentLaunchCeiling = 60;
+    public const int AgentAttemptCeiling = 120;
+    public const int AgentIdleHoursCeiling = 24;
     // The fleet route (the dispatcher's workers, agents.fleetLaunch): owner-set in config.json only, raisable to a hard ceiling, never unlimited (#2770).
     public const int FleetCeiling = 60;
     public int FleetPerHour { get; init; } = 8;
@@ -24,11 +27,11 @@ public sealed record AgentLaunchLimits
         var d = Default;
         return new()
         {
-            LaunchesPerOriginPerHour = ReadLimit("launchesPerOriginPerHour", d.LaunchesPerOriginPerHour),
-            LaunchesPerMachinePerHour = ReadLimit("launchesPerMachinePerHour", d.LaunchesPerMachinePerHour),
-            LaunchAttemptsPerOriginPerHour = ReadLimit("launchAttemptsPerOriginPerHour", d.LaunchAttemptsPerOriginPerHour, optional: true),
-            LiveAgentLaunched = ReadLimit("liveAgentLaunched", d.LiveAgentLaunched),
-            AgentLaunchedIdleHours = ReadLimit("agentLaunchedIdleHours", d.AgentLaunchedIdleHours),
+            LaunchesPerOriginPerHour = ReadLimit("launchesPerOriginPerHour", d.LaunchesPerOriginPerHour, AgentLaunchCeiling),
+            LaunchesPerMachinePerHour = ReadLimit("launchesPerMachinePerHour", d.LaunchesPerMachinePerHour, AgentLaunchCeiling),
+            LaunchAttemptsPerOriginPerHour = ReadLimit("launchAttemptsPerOriginPerHour", d.LaunchAttemptsPerOriginPerHour, AgentAttemptCeiling, optional: true),
+            LiveAgentLaunched = ReadLimit("liveAgentLaunched", d.LiveAgentLaunched, AgentLaunchCeiling),
+            AgentLaunchedIdleHours = ReadLimit("agentLaunchedIdleHours", d.AgentLaunchedIdleHours, AgentIdleHoursCeiling),
             FleetPerHour = ReadFleet("fleetPerHour", d.FleetPerHour),
             LiveFleetWorkers = ReadFleet("liveFleetWorkers", d.LiveFleetWorkers),
             FleetPerHourRaise = ReadRaise("fleetPerHour"),
@@ -56,7 +59,7 @@ public sealed record AgentLaunchLimits
             return fallback;
         }
 
-        int ReadLimit(string key, int ceiling, bool optional = false)
+        int ReadLimit(string key, int fallback, int ceiling, bool optional = false)
         {
             if (limits is { } section && section.TryGetProperty(key, out var value))
             {
@@ -64,7 +67,7 @@ public sealed record AgentLaunchLimits
                 problems.Add($"agents.limits.{key} must be a whole number from 1 to {ceiling}; agent launch is refused");
             }
             else if (required && !optional) { problems.Add($"agents.limits.{key} is missing; agent launch is refused"); }
-            return ceiling;
+            return fallback;
         }
     }
 }

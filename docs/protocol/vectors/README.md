@@ -14,6 +14,11 @@ shared cases requires changing `ProtocolVectors.cs`, regenerating and replaying 
 implementations; it remains a #2468 follow-up, outside the doc-only correction.
 Do not hand-edit `sessions.json`: the generator-equality test would reject it.
 
+`sessions.json` includes `AgentFailure` and `AutoRecovery` contract vectors, including
+fail-closed unknown values. C# replays them; the PWA explicitly does not yet, because
+the initial classification slice neither populates this attention metadata nor adds
+its client reader or rendering ([#2127](https://github.com/danswett/agent-bridge/issues/2127)).
+
 | File | Records |
 |---|---|
 | `sessions.json` | `hello`, sessions and their parts, `sessions.list`, `sessions.subscribe` and its events (`session.patch` included), answers, replies, `session.stop` |
@@ -22,7 +27,7 @@ Do not hand-edit `sessions.json`: the generator-equality test would reject it.
 | `push.json` | `push.subscribe`, `push.unsubscribe`, `push.list` and the notice a push carries |
 | `launch.json` | `launch.options`, `session.launch`, folder-trust questions and `launch.trust.answer` |
 | `transfer.json` | A launch's `transfer`, the signed command's parts, `session.transfer` (host to host) |
-| `manage.json` | `manage.get`, `manage.state`, `manage.restart` and `manage.hooks.repair` (#801), and the held `manage.config.set` and `manage.haToken.set` |
+| `manage.json` | `manage.get`, `manage.state`, `manage.restart` and `manage.hooks.repair` (#801), the held `manage.config.set` and `manage.haToken.set`, and local parsed `RemoteConfigChange` / `RemoteConfigUndo` helpers ([contract only](../v1-sessions.md#remote-lane-delivery-configuration-contract-only)) |
 | `update.json` | `update.get`, `update.state`, `update.check` and `update.install`, Update now's press, `busy` and codes (#1159) included |
 | `usage.json` | `usage.get`, `usage.update` and shared readings |
 | `machine-load.json` | Numerical `MachineLoad`, `SessionLoad`, CPU, memory and unattributed readings, replayed by C# and the PWA's complete `load-feed.js` readers (#2158) |
@@ -76,6 +81,9 @@ once. For example, the question an answer answers. A vector is named `<Record>/<
 
 `"direction": "local"` covers in-memory delivery helpers, read strictly by C# rather than as
 host channel records. Their JSON examples do not expose `ReplyRequest.Sender` on the wire.
+It also covers the dormant remote-config parser results in `manage.json`, not their signed
+wire arguments: `unset` omits the parsed nullable `value`, while signed arguments require an
+explicit `operation`. No receiver or PWA controls are enabled.
 
 `knownDifferences` lists each place where an implementation does not yet do what a vector says,
 with the issue that decides which side moves:

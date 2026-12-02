@@ -356,6 +356,11 @@ public sealed class RosterFieldsTests
         var plainWire = new Wirer(plain);
         var strangerWire = await SubscribedAsync(stranger);
         var put = new Wirer(host);
+        var baseline = await watcher.Relay.RegistryGetAsync(includeKnown: true);
+        Assert.Contains("registryStreamV1", watcher.Relay.Capabilities);
+        var generation = Assert.Single(baseline).GetProperty("generation").GetString();
+        Assert.Matches("^[0-9a-f]{16}$", generation!);
+        Assert.Equal(0, baseline[0].GetProperty("revision").GetInt64());
 
         Assert.Null(await put.PutAsync(host, Record(host.Id, seq: 1, name: "first")));
         Assert.Equal("stale", await put.PutAsync(host, Record(host.Id, seq: 1, name: "refused")));
@@ -366,6 +371,10 @@ public sealed class RosterFieldsTests
         Assert.Equal(host.Id, first.GetProperty("machine").GetString());
         Assert.True(first.GetProperty("online").GetBoolean());
         Assert.Equal(["first", "second"], new[] { first, second }.Select(f => f.GetProperty("record").GetProperty("sessions")[0].GetProperty("name").GetString()));
+        Assert.Equal(new long[] { 1, 2 }, new[] { first, second }.Select(f => f.GetProperty("revision").GetInt64()));
+        Assert.All(new[] { first, second }, f => Assert.Equal(generation, f.GetProperty("generation").GetString()));
+        var unchanged = await stranger.Relay.RegistryGetAsync(includeKnown: true);
+        Assert.Equal(0, Assert.Single(unchanged).GetProperty("revision").GetInt64());
         await Task.Delay(300);
         Assert.Empty(plainWire.Drain());
         Assert.Empty(strangerWire.Drain());
@@ -397,6 +406,8 @@ public sealed class RosterFieldsTests
             Assert.False(f.GetProperty("online").GetBoolean());
             Assert.Equal(JsonValueKind.Null, f.GetProperty("record").ValueKind);
         });
+        Assert.Equal(new long[] { 3, 4 }, new[] { left, silent }.Select(f => f.GetProperty("revision").GetInt64()));
+        Assert.Equal(left.GetProperty("generation").GetString(), silent.GetProperty("generation").GetString());
     }
 
     // Counts the relay's one-second sweeper timers; every other call goes to the wrapped clock.
@@ -533,6 +544,8 @@ public sealed class RosterFieldsTests
         Assert.Contains(hostA.Id, known);
         Assert.Contains(hostB.Id, known);
         Assert.Equal(4, machines.Values.Sum(m => m.GetProperty("record").GetProperty("sessions").GetArrayLength()));
+        Assert.Single(frames.Select(f => f.GetProperty("generation").GetString()).Distinct());
+        Assert.All(frames, f => Assert.Equal(2, f.GetProperty("revision").GetInt64()));
     }
 
     [Fact]
@@ -553,6 +566,7 @@ public sealed class RosterFieldsTests
         var removed = await heard.ChangedAsync(f => f.TryGetProperty("removed", out _));
         Assert.Equal(host.Id, removed.GetProperty("machine").GetString());
         Assert.True(removed.GetProperty("removed").GetBoolean());
+        Assert.Equal(3, removed.GetProperty("revision").GetInt64());
         await Task.Delay(300);
         Assert.Empty(strangerWire.Drain());
     }
