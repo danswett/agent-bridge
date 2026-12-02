@@ -77,6 +77,11 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               Exits 0 when spacing is clear (or no published release exists), 1 for an age
               under 15 minutes, 2 for invalid/unreadable input. This spacing-only query
               never grants publish permission and never fetches or publishes anything.
+          claude-typing-probe --target-pid PID --injector EXE [--sizes 400,1000,4500]
+                              [--chunk 100] [--pause-ms 40]
+              Manual probe: synthetic text in YOUR OWN disposable Claude/Codex console only.
+              Never submits Enter; reads the screen and clears the box after each probe and on exit.
+              Build the injector first: dotnet build src/AgentBridge.Injector -c Release.
         """;
 
     [Theory]
@@ -104,6 +109,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [InlineData("ab-ci-capacity", null, "ab-ci-capacity needs --runners FILE.")]
     [InlineData("trivy-db", null, "trivy-db needs --cache-dir or TRIVY_CACHE_DIR.")]
     [InlineData("release-spacing", 2, "spacing undetermined")]
+    [InlineData("claude-typing-probe", null, "--target-pid")]
     public void Every_existing_verb_dispatches_to_its_original_handler(string verb, int? expectedCode, string expectedText)
     {
         Directory.CreateDirectory(Path.Combine(Repo, "quality"));
