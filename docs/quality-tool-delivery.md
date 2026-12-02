@@ -6,6 +6,9 @@ Every main push publishes `quality-win-x64-<full commit SHA>` for 90 days when
 app's existing `signing` environment, Azure OIDC identity, account, profile and
 publisher EKU. The official Artifact Signing action signs the single-file tool
 directly rather than using the app's Velopack installer wrapper. No new secrets.
+The bundle uses the runner's preinstalled .NET 10 shared frameworks, not a bundled
+runtime, so metadata scanning can resolve framework DLLs. No SDK is needed to run it.
+The build job smoke-tests `shard-verify` against a framework-dependent test assembly.
 
 On Windows X64, replace tool provisioning with
 `- uses: ./.github/actions/quality-tool`, then run `agent-bridge-quality <command>`.

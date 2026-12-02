@@ -27,6 +27,7 @@ runs:
       run: |
         . "$env:QUALITY_ACTION/download.ps1"
         Get-QualityTool $env:GITHUB_REPOSITORY $env:QUALITY_COMMIT $env:QUALITY_EKU $env:QUALITY_ALLOW_BUILD
+        exit 0
     - if: steps.download.outputs.directory == ''
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:

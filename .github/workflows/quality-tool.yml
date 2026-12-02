@@ -19,9 +19,16 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-      - name: Publish one self-contained executable
+      - name: Publish one framework-dependent executable
         shell: pwsh
-        run: dotnet publish tools/AgentBridge.Quality -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false "-p:InformationalVersion=0.1.0+$env:GITHUB_SHA" -p:IncludeSourceRevisionInInformationalVersion=false -o out/quality
+        run: dotnet publish tools/AgentBridge.Quality -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false "-p:InformationalVersion=0.1.0+$env:GITHUB_SHA" -p:IncludeSourceRevisionInInformationalVersion=false -o out/quality
+      - name: Smoke the published metadata scanner
+        shell: pwsh
+        run: |
+          dotnet build tests/AgentBridge.Quality.Tests -c Release
+          if ($LASTEXITCODE) { throw 'Quality scanner fixture build failed.' }
+          '{"shards":1,"projects":{}}' | Set-Content "$env:RUNNER_TEMP/quality-shards.json"
+          & ./out/quality/agent-bridge-quality.exe shard-verify --plan "$env:RUNNER_TEMP/quality-shards.json" --dll tests/AgentBridge.Quality.Tests/bin/Release/net10.0/AgentBridge.Quality.Tests.dll
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quality-unsigned-${{ github.sha }}
