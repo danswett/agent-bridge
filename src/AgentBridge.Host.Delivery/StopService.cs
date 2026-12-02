@@ -271,8 +271,8 @@ public sealed class StopService : ISessionStopper
         Task? pendingWorker = null;
         // Whether the handle outlives this stop, until every failed worker is proven gone.
         var hold = false;
-        var began = Environment.TickCount64;
-        using var deadline = new CancellationTokenSource(options.Grace);
+        var began = options.Time.GetTimestamp();
+        using var deadline = new CancellationTokenSource(options.Grace, options.Time);
         try
         {
             var typed = false;
@@ -330,7 +330,7 @@ public sealed class StopService : ISessionStopper
             }
             finally { if (ownsTyping && pendingWorker is null) { gate.DoneTyping(); } }
 
-            var remaining = options.Grace - TimeSpan.FromMilliseconds(Environment.TickCount64 - began);
+            var remaining = options.Grace - options.Time.GetElapsedTime(began);
             if (typed && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero))
             {
                 log($"ended {Short(session.Id)}: exited cleanly (pid {pid})");

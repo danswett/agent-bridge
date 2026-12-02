@@ -741,6 +741,8 @@ and the order reversed from a fresh baseline. Exercise communication in both
 directions and keep a non-target work/session witness. Use a predeclared supported
 source-to-target version pair; record missing architecture or client coverage.
 These are acceptance assertions to prove, not claims about today's implementation.
+Apply the role reversal to failure/recovery cases too; fix request IDs and bounded
+observation deadlines in the admitted plan before either direction runs.
 
 | Cell | Action / required proof | Failure or product recovery result |
 |---|---|---|
@@ -756,6 +758,8 @@ These are acceptance assertions to prove, not claims about today's implementatio
 | UR-10 Future engine drain/resume | **Blocked until the named state/lifecycle dependencies exist.** Prove admission closes, accepted work drains or checkpoints, and restart reconciles exact work/custody/reservations/outcomes before authorized resume on either machine. Include abrupt interruption, stale lease and offline peer. | Missing/mismatched state holds the engine without launches, duplicate work or request replay. Require a shipped person-operated inspect/reconcile/resume path; do not infer it from coordinator code, session survival or a preserved directory. |
 | UR-11 Recovery requiring reversal | Establish whether the installed product actually offers a supported recovery/reversal for the observed failure and version pair. If it does, person uses it and rechecks versions, state and unchanged authority on both machines. | No generic downgrade/rollback button is claimed here. If no supported product path exists, keep recovery blocked and file the bounded gap. Manual slot edits, repair scripts, reinstall-with-guessed-state and grant resets cannot pass it. |
 | UR-12 Newer release during apply | A newer offer does not stomp an already-started update. Bind the completed operation to its original target, then evaluate the later release separately through existing controls. | Overlapping installs, dropped deferred releases or relabeling the old attempt as the newer version fail. Existing release spacing and critical-release custody remain unchanged; this plan dispatches nothing. |
+| UR-13 Healthy-peer recovery | From the healthy installed peer, the person inspects the affected machine, version/skew and original request outcome, sees a specific reason and chooses an actually shipped, authorized recovery action. Verify the action and final state on both machines. | No guessed remote capability or button. A missing product action blocks this cell. If both products are unavailable, record recovery unavailable; CLI/JSON edits, repair scripts or hidden operator intervention cannot turn it into a pass. |
+| UR-14 No recurring person maintenance | After the legitimate one-time update/recovery choice, existing authorized work continues through reconnect without periodic grant reissue, flag flips or restarts. | Recurring person maintenance fails the beta criterion. Preserve expiry/revocation checks; this assertion grants no automatic renewal or widened authority. |
 
 ### Evidence and adjudication
 
@@ -767,6 +771,8 @@ Distinguish person versus agent principal, sender versus recipient, grant/policy
 revision and expiry, acceptance versus effect versus observation, and actual
 failure/refusal/unknown from the expected assertion. Link pre/post state comparisons,
 product recovery steps and witness survival; retain failed attempts as well as retries.
+Record Pacific timestamps, the bounded deadline, authorization/prerequisite receipts
+and a named custodian for every blocked or unrun cell.
 
 Use synthetic work and per-run pseudonymous principal/request aliases in shared
 evidence. Never publish tokens, keys, device codes, invitation material, raw
