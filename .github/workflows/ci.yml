@@ -335,6 +335,8 @@ jobs:
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true'
     strategy:
       fail-fast: false
+      # Leave hosted capacity for main and app jobs; every selected shard still runs.
+      max-parallel: ${{ github.event_name == 'pull_request' && 4 || 9 }}
       matrix:
         os: ${{ fromJSON(needs.plan.outputs.product-os) }}
         shard: [1, 2, 3, 4]
