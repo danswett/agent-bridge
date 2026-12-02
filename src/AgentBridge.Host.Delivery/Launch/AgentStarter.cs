@@ -28,7 +28,7 @@ internal static class ConsoleStartup
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem);
         if (client is null) { return null; }
         var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-        var helper = Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe");
+        var helper = caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : SessionConsoleImage.Executable;
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
         return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }
@@ -89,6 +89,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     public Started Start(StartSpec spec)
     {
+        if (caps is not null) { SessionConsoleImage.Prepare(); }
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.Command(spec, name, hidden, out var problem, caps) ?? throw new InvalidOperationException(problem);
         var line = plan.Console;
@@ -133,10 +134,10 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
                 if (!created) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
                 return Finish(client);
             });
-            if (result == 0 && WaitForSingleObject(client.Process, uint.MaxValue) != 0)
-            { Console.Error.WriteLine("session console could not wait for its client"); return 1; }
+            if (result == 0 && job is not null) { SessionConsole.WaitForSession(job.ActiveProcesses, () => Thread.Sleep(250)); }
             return result;
         }
+        catch (Win32Exception) { Console.Error.WriteLine("session console could not wait for its job"); return 1; }
         finally
         {
             if (client.Thread != 0) { CloseHandle(client.Thread); CloseHandle(client.Process); }
@@ -293,9 +294,6 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateProcessW(string? application, StringBuilder commandLine, nint processAttributes, nint threadAttributes, bool inheritHandles,
         uint flags, nint environment, string? currentDirectory, ref StartupInfoEx startupInfo, out ProcessInformation processInformation);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern uint WaitForSingleObject(nint handle, uint milliseconds);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateProcessW(string? application, StringBuilder commandLine, nint processAttributes, nint threadAttributes, bool inheritHandles,

@@ -7,8 +7,8 @@ namespace AgentBridge.Host.Delivery.Launch;
 
 public sealed record SessionJobCaps(int CpuPercent = 0, int MemoryMiB = 0);
 
-// Held by the console bootstrap until its client exits. No inherited job handle or breakaway:
-// closing the console or ending its root client also ends detached descendants.
+// Held outside the package until the job empties, including launcher handoffs. No inherited
+// handle or breakaway: closing the console also ends detached descendants.
 [SupportedOSPlatform("windows")]
 internal sealed class SessionJob : IDisposable
 {
@@ -49,6 +49,13 @@ internal sealed class SessionJob : IDisposable
         return new() { Basic = new() { Flags = 0x2000u | (caps.MemoryMiB > 0 ? 0x200u : 0u) }, JobMemory = checked((nuint)(caps.MemoryMiB * 1024L * 1024)) };
     }
 
+    public uint ActiveProcesses()
+    {
+        if (!QueryInformationJobObject(handle, 1, out var accounting, (uint)Marshal.SizeOf<Accounting>(), out _))
+        { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        return accounting.ActiveProcesses;
+    }
+
     public void Dispose()
     {
         var released = Interlocked.Exchange(ref storage, 0);
@@ -72,12 +79,20 @@ internal sealed class SessionJob : IDisposable
     internal struct Limits { public BasicLimits Basic; public IoCounters Io; public nuint ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory; }
     [StructLayout(LayoutKind.Sequential)]
     struct CpuRate { public uint Flags, Rate; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Accounting
+    {
+        public long UserTime, KernelTime, PeriodUserTime, PeriodKernelTime;
+        public uint PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses;
+    }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateJobObjectW(nint attributes, string? name);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool SetInformationJobObject(SafeFileHandle job, int informationClass, ref Limits information, uint length);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool SetInformationJobObject(SafeFileHandle job, int informationClass, ref CpuRate information, uint length);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(SafeFileHandle job, int informationClass, out Accounting information, uint length, out uint returned);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool InitializeProcThreadAttributeList(nint list, int count, int flags, ref nuint size);
     [DllImport("kernel32.dll", SetLastError = true)]

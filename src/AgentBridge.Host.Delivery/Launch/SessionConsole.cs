@@ -13,6 +13,11 @@ internal static class SessionConsole
     public const string PreflightPipe = "AgentBridge.SessionConsole.00000000000000000000000000000000";
     sealed record Client(string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps);
 
+    internal static void WaitForSession(Func<uint> activeProcesses, Action pause)
+    {
+        while (activeProcesses() != 0) { pause(); }
+    }
+
     public static NamedPipeServerStream Server(out string name)
     {
         name = "AgentBridge.SessionConsole." + Guid.NewGuid().ToString("N");
@@ -46,7 +51,7 @@ internal static class SessionConsole
     static async Task<int> RunAsync(string name, Func<string, string, bool, SessionJobCaps?, Started> start)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+        using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         await pipe.ConnectAsync(deadline.Token);
         using var reader = new StreamReader(pipe, leaveOpen: true);
         using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };

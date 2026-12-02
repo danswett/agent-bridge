@@ -47,8 +47,16 @@ in that console with the selected working directory and environment, and reports
 the actual client PID and creation time. No prompt or credential is written to a
 temporary script. Batch quoting and command-length limits are unchanged. The console
 keeps the original executable's initial title; the agent can update its title as before.
-The bootstrap holds an unnamed, non-inheritable kill-on-close job until its root client
-exits; closing the console or ending that client also kills detached descendants.
+The bootstrap holds an unnamed, non-inheritable kill-on-close job until its entire job
+empties, not merely until its launcher exits: Agency/Copilot may hand off to a child.
+Closing the console or terminating its bootstrap kills all members, including detached
+descendants. The existing guarded `session.stop` still targets the agent process alone.
+The session-long bootstrap runs from a content-addressed runtime copy under the user's
+local `Slipgates/session-console` cache, outside the installed package. The app updater
+neither holds nor ends this copy; existing package-process guards are not bypassed.
+Runtime copies contain no launch prompts or credentials and are retained across updates.
+The job and its accounting live only in that machine's bootstrap: a host restart leaves
+it running; losing the machine ends it. No machine is a fleet-wide state owner.
 Membership is atomic at process creation, with no breakaway. Per-machine
 `launch.sessionCaps` accepts `cpuPercent` (0-100) and `memoryMiB` (0-2147483647);
 0/omitted means no cap, the default until measured. CPU is a job-wide hard cap and

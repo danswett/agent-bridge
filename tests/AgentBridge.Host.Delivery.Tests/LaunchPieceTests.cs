@@ -391,6 +391,47 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((nuint)(memoryMiB * 1024L * 1024), limits.JobMemory);
     }
 
+    [WindowsFact]
+    public void A_handed_off_session_keeps_its_job_until_the_last_descendant_exits()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var counts = new Queue<uint>([2, 1, 1, 0]);
+        var pauses = 0;
+        SessionConsole.WaitForSession(() => counts.Dequeue(), () => pauses++);
+        Assert.Empty(counts);
+        Assert.Equal(3, pauses);
+    }
+
+    [Fact]
+    public void A_session_long_bootstrap_never_locks_an_image_in_the_updatable_package()
+    {
+        var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root),
+            "fixture-pipe", true, out _, new SessionJobCaps())!;
+        Assert.DoesNotContain(AppContext.BaseDirectory, plan.Console.CommandLine, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void The_console_runtime_is_a_complete_versioned_copy_that_survives_package_replacement()
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, "package")).FullName;
+        var cache = Path.Combine(root, "cache");
+        var manifest = """{"runtimeTarget":{"name":"fixture"},"targets":{"fixture":{"host/1":{"runtime":{"lib/agent.dll":{}},"native":{"runtimes/win-x64/native/hostfxr.dll":{}}}}}}""";
+        foreach (var file in new[] { "agent-bridge-host.exe", "agent-bridge-host.dll", "agent-bridge-host.runtimeconfig.json", "agent.dll", "hostfxr.dll" })
+        { File.WriteAllText(Path.Combine(source, file), file); }
+        File.WriteAllText(Path.Combine(source, "agent-bridge-host.deps.json"), manifest);
+        var image = SessionConsoleImage.Describe(source, cache);
+        SessionConsoleImage.Prepare(image);
+        SessionConsoleImage.Prepare(image);
+        Assert.StartsWith(cache + Path.DirectorySeparatorChar, image.Executable);
+        File.WriteAllText(Path.Combine(source, "agent.dll"), "updated");
+        Assert.NotEqual(image.Folder, SessionConsoleImage.Describe(source, cache).Folder);
+        foreach (var file in image.Files) { File.Delete(Path.Combine(source, file)); }
+        Assert.Equal("agent.dll", File.ReadAllText(Path.Combine(image.Folder, "agent.dll")));
+        Assert.Equal(manifest, File.ReadAllText(Path.Combine(image.Folder, "agent-bridge-host.deps.json")));
+        Assert.Equal("hostfxr.dll", File.ReadAllText(Path.Combine(image.Folder, "hostfxr.dll")));
+        Assert.Throws<IOException>(() => SessionConsoleImage.Describe(source, Path.Combine(source, "nested")));
+    }
+
     [Fact]
     public void Isolation_still_refuses_client_lines_that_exceed_the_shell_limit()
     {
