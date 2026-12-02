@@ -4,6 +4,45 @@ using Xunit;
 
 public sealed partial class SettingsTests
 {
+    [Theory]
+    [InlineData('\u202E')]
+    [InlineData('\u200B')]
+    [InlineData('\n')]
+    [InlineData('\u2028')]
+    [InlineData('\u2029')]
+    [InlineData('\uE000')]
+    public async Task Workspace_approval_refuses_paths_that_cannot_be_read_safely(char hidden)
+    {
+        await Connected();
+        var path = @"C:\projects\repo" + hidden + "x";
+        Assert.False(settings.ValidateWorkspaceApprovalPath(path));
+        await settings.ApproveWorkspaceAsync(path, "Project");
+        Assert.Equal(AddFolderTexts.Unshowable, settings.WorkspaceApprovalStatus);
+        Assert.Empty(host.Sent(HostOps.WorkspaceAdd));
+    }
+
+    [Theory]
+    [InlineData(1024, true)]
+    [InlineData(1025, false)]
+    public async Task Workspace_approval_limits_the_path_to_what_the_confirmation_can_show(int length, bool allowed)
+    {
+        await Connected();
+        host.On(HostOps.WorkspaceAdd, _ => new { result = "added", restartRequired = true });
+        var path = @"C:\projects\".PadRight(length, 'x');
+        Assert.Equal(allowed, settings.ValidateWorkspaceApprovalPath(path));
+        await settings.ApproveWorkspaceAsync(path, "Project");
+        if (allowed)
+        {
+            Assert.StartsWith("Folder approval saved.", settings.WorkspaceApprovalStatus);
+            Assert.Single(host.Sent(HostOps.WorkspaceAdd));
+        }
+        else
+        {
+            Assert.Equal(AddFolderTexts.Unshowable, settings.WorkspaceApprovalStatus);
+            Assert.Empty(host.Sent(HostOps.WorkspaceAdd));
+        }
+    }
+
     [Fact]
     public async Task Workspace_approval_sends_only_the_confirmed_folder_and_label_without_restarting_or_trusting()
     {

@@ -20,7 +20,7 @@ public sealed partial class SettingsView
             WinRT.Interop.InitializeWithWindow.Initialize(picker, MainWindow.CurrentHandle);
             picker.FileTypeFilter.Add("*");
             var folder = await picker.PickSingleFolderAsync();
-            if (folder is null) { return; }
+            if (folder is null || !v.ValidateWorkspaceApprovalPath(folder.Path)) { return; }
             var label = new TextBox { Header = "Label", Text = folder.Name, MaxLength = AgentBridge.Protocol.LaunchProtocol.MaxLabel };
             AutomationProperties.SetAutomationId(label, "WorkspaceLabel");
             var content = new StackPanel { Spacing = 12 };
@@ -39,10 +39,10 @@ public sealed partial class SettingsView
                 await v.ApproveWorkspaceAsync(folder.Path, label.Text);
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Runtime.InteropServices.COMException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Runtime.InteropServices.COMException)
         {
-            v.LogTo($"workspace picker failed: {ex.GetType().Name} ({ex.HResult})");
-            v.WorkspacePickerFailed();
+            v.LogTo($"workspace picker or approval dialog failed: {ex.GetType().Name} ({ex.HResult})");
+            v.WorkspaceApprovalFailed();
         }
         finally { choosingWorkspace = false; }
     }

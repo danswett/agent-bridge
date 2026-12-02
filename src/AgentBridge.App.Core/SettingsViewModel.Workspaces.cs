@@ -22,7 +22,14 @@ public sealed partial class SettingsViewModel
     public const string WorkspaceApprovalScope = $"Approve only this exact folder for {Product.Name} to start sessions in. Subfolders are not included. This does not grant CLI folder trust, hook trust, Allow all permissions, or permission to answer trust prompts from another device.";
     public const string WorkspaceRestartGuidance = "Restart the host using Restart under Host on this machine when it is safe, then reload launch choices. Existing sessions are not restarted. Complete any CLI trust or permission prompts yourself.";
 
-    public void WorkspacePickerFailed() => WorkspaceApprovalStatus = "The folder picker could not open. Try again on this machine.";
+    public void WorkspaceApprovalFailed() => WorkspaceApprovalStatus = "The folder picker or approval dialog could not open. Close other dialogs and try again on this machine.";
+
+    public bool ValidateWorkspaceApprovalPath(string path)
+    {
+        if (WorkspacePathDisplay.CanShow(path)) { return true; }
+        WorkspaceApprovalStatus = AddFolderTexts.Unshowable;
+        return false;
+    }
 
     void RefreshWorkspaceApproval()
     {
@@ -42,6 +49,7 @@ public sealed partial class SettingsViewModel
             WorkspaceApprovalStatus = "Folder approval is unavailable. Use the local Windows app with a connected, writable host that supports project folders.";
             return Task.CompletedTask;
         }
+        if (!ValidateWorkspaceApprovalPath(path)) { return Task.CompletedTask; }
         return RunAsync(async () =>
         {
             var run = Status?.StartedAt;

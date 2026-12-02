@@ -116,7 +116,9 @@ their bubble or viewer is loaded. Preview reads are limited to 32 MiB and 16 mil
 
 Settings > **Project folders > Add folder...** opens this machine's folder picker. Review the
 full path, optional label and exact-folder scope, then choose **Approve folder** (Cancel is
-the default). Only this person's local Windows app calls the existing `host.workspace.add`;
+the default). Paths over 1024 characters or containing hidden or line-changing characters
+cannot be shown safely and are not offered for approval. Only this person's local Windows
+app calls the existing `host.workspace.add`;
 there is no terminal step, relay approval or config writer in the app. A disconnected,
 read-only or older host cannot offer approval. Refusals are shown without claiming success.
 If the host rejects the folder details, replace the optional label with a simple name.
