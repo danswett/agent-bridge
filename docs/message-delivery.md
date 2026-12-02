@@ -72,9 +72,13 @@ committing sender-scoped `failed:expired` receipts before returning or forwardin
 Expiry means no host acknowledgement committed before the TTL transition, not proof
 that the host never wrote the message: an acknowledgement may be late or lost.
 Retries must keep the original request id; never resend an expired message under a new id.
-Receipts are never purged: document bytes still impose a permanent mailbox lifetime
-ceiling. Configurable admission quotas, sender fairness, account ceilings and timed
-receipt retention remain deferred; no production limit or retention policy is activated.
+Optional `RelayMessageBounds` limits queued capsule bytes/count per target-host mailbox
+and per sender host within that mailbox, across principals/sessions. All are unset by
+default; an optional sender share (1-99%) of configured target bounds reserves capacity
+for other senders. A new over-bound offer fails `queue-bound`, never evicting accepted
+entries; retries keep their receipt. Terminal entries free admission quota, not document
+space. Receipts are never purged: account ceilings and timed retention (including a
+distinct expired-retention lookup) remain deferred. No production policy is activated.
 
 `DurableMessageCapsule` is an unwired, independently decryptable encryption-only
 foundation using existing P-256 device agreement, HKDF-SHA256 and AES-256-GCM.

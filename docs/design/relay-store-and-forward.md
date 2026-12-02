@@ -135,8 +135,13 @@ Optional `messageTtl`, unset by default, commits `failed:expired` receipts on
 queue operations; it has no timer, garbage collection or runtime caller.
 Expiry records a missing committed host acknowledgement, not proof of no host
 write; late/lost acknowledgements must never prompt a resend with a new id.
-Configurable admission quotas, sender fairness, account ceilings and timed
-receipt retention remain separate work; no production policy is activated.
+Inert optional `RelayMessageBounds` now bounds queued capsule bytes/count per
+target-host mailbox and per sender host within it (across principals/sessions).
+All limits default unset; optional sender share (1-99%) caps that host's use of
+configured target bounds, rounded down, reserving room for other senders.
+Terminal receipts do not consume these quotas but still consume document space.
+Account ceilings and timed receipt retention, including distinct expired-retention
+lookup, remain separate work; no production policy is activated.
 Its finite store cannot claim the complete never-full requirement.
 
 Receipt lookup addresses `(authenticated account, target host, request id)` and
