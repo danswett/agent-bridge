@@ -616,18 +616,6 @@ suites:
     where: ci.yml light
     status: exists
 
-  - id: wake-watch-script
-    validation_plan: native
-    kind: unit
-    ring: 0
-    select: affected
-    platforms: [win-x64, linux-x64]
-    runner: local
-    triggers: [tools/agents/wake-watch.ps1, tools/agents/wake-watch.Tests.ps1, tools/agents/test-wake-watch.ps1]
-    command: pwsh -NoProfile -File tools/agents/test-wake-watch.ps1
-    where: ci.yml light
-    status: exists
-
   - id: reply-session-script
     validation_plan: native
     kind: unit

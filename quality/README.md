@@ -1446,7 +1446,7 @@ This is non-authoritative local lint, not placement, a grant, label authority or
 future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
 the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
 
-### Native wake watcher (additive retirement stage)
+### Native wake watcher (legacy test retirement stage)
 
 `agent-bridge-quality wake-watch --team TEAM [--prs 1,2] [--since ISO-TIMESTAMP]
 [--ignore-ids 1,2] [--comment-seconds 60] [--ci-seconds 180] [--max-minutes 120]
@@ -1461,9 +1461,11 @@ version-1 per-team file under `~/.copilot/wake-watch`; an explicit `--since`
 replays history. Unreadable state is left untouched, and failed saves warn once
 and continue in memory. Wakes are announced before progress is saved.
 
-This stage adds the command and native tests only: the PowerShell scripts,
-workflow/catalog callers and PR-event-relay design references remain unchanged
-until the removal stage. No installed watcher or registration is changed.
+Native `WakeWatchTests` in `AgentBridge.Quality.Tests` cover this behavior through
+the existing `quality-tool` suite in CI's `product` job. The legacy Pester tests
+and their workflow/catalog wiring are retired. The PowerShell watcher and
+PR-event-relay design references remain unchanged until the script-removal stage.
+No installed watcher or registration is changed.
 This is not permission to start a watcher or bypass the no-polling rule.
 An event-driven replacement is follow-up design, not behavior retired by this port.
 

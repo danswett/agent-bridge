@@ -1457,10 +1457,6 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'post-receipt-script')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-post-receipt.ps1
-      - name: The wake watcher resumes comments across restarts
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'wake-watch-script')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File tools/agents/test-wake-watch.ps1
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script')) }}
         with:
