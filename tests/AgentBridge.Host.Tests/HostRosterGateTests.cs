@@ -39,6 +39,29 @@ public sealed class HostRosterGateTests
     }
 
     [Fact]
+    public async Task An_authorization_waits_for_a_roster_refresh_and_observes_its_removal()
+    {
+        var verifier = w.Verifier();
+        using var entered = new ManualResetEventSlim();
+        using var completed = new ManualResetEventSlim();
+        var gate = new HostRosterGate(() => { entered.Set(); return verifier; });
+        var peer = w.Id("B");
+        Task<bool> check;
+        bool completedDuringRefresh;
+        lock (verifier)
+        {
+            check = Task.Run(() => { var result = gate.Allows(peer, "sessions.list"); completed.Set(); return result; });
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            completedDuringRefresh = completed.Wait(TimeSpan.FromMilliseconds(100));
+            w.Remove("R", "G", "B", "B");
+            Assert.Equal(Verdict.Accepted, Assert.Single(w.Feed(verifier, "R")).Verdict);
+        }
+        var allowed = await check.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(completedDuringRefresh, "authorization read the verifier while a roster refresh held its lock");
+        Assert.False(allowed);
+    }
+
+    [Fact]
     public void A_device_on_probation_is_refused_an_op_that_needs_a_senior_device_and_served_the_rest()
     {
         var verifier = w.Verifier("G", "B");  // its clock is w.Now, read as each question is asked

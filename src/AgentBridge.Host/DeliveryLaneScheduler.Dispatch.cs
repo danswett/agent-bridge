@@ -15,7 +15,7 @@ internal sealed partial class DeliveryLaneScheduler
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
-        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null)
+        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || string.IsNullOrWhiteSpace(body))
@@ -48,7 +48,7 @@ internal sealed partial class DeliveryLaneScheduler
                 try
                 {
                     decision = journal.DecidePriority(request, target, sender, body, priority, receiver, header.At,
-                        effective => HasRoom(target, effective));
+                        _ => true);
                 }
                 finally { LatchJournalUncertainty(); }
                 if (!decision.Accepted) { return new(DeliveryOfferState.Refused, $"Target {target}: priority {decision.Reason}."); }
@@ -56,8 +56,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (decision.Priority == "urgent") { granted = receiver; }
             }
             fences[(target, id)] = (sender, current, Revoked);
-            if (!Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted))
-            { fences.Remove((target, id)); return new(DeliveryOfferState.Refused, $"Target {target}: lane full."); }
+            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted, preview);
             return Query(request, target, sender);
         }
     }
@@ -90,13 +89,6 @@ internal sealed partial class DeliveryLaneScheduler
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
             return new(state, text.Length > 0 ? text : null);
         }
-    }
-
-    bool HasRoom(string session, string priority)
-    {
-        sessions.TryGetValue(session, out var lanes);
-        return priority == "urgent" ? (lanes?.Urgent.Count ?? 0) < 10 :
-            (lanes?.Queueable.Count ?? 0) < 50 || lanes!.Queueable.Any(i => i.Header.Priority == "fyi");
     }
 
     // A grant that lapsed (revoked, expired, journal doubt) fails closed: the item may only wait as normal.

@@ -343,6 +343,36 @@ advertising `registryStreamV1` must be deployed before host activation. Without 
 `fleet.list`/`fleet.find`, Lite roster reads and registry-dependent named sends
 refuse with `unsupported`; there is no per-query registry-get fallback.
 
+## Native local roster projection
+
+Preparatory slice for [4951](https://github.com/danswett/agent-bridge/issues/4951)
+and [4959](https://github.com/danswett/agent-bridge/issues/4959):
+`fleet.rosterSnapshot` opts a serving host into a compiled, CI-agnostic job.
+It runs at startup and once per minute, single-flight, with a 30-second read
+deadline and host-stop cancellation. A reader ignoring cancellation blocks
+further reads until it completes; its late result is never published.
+Each tick is one attempt, without immediate retries. This job can only replace
+an idempotent local projection; it is not a retry engine for uncertain effects.
+
+The current host's account/membership-fenced registry supplies the rows, without
+network reads or PowerShell. A same-folder flushed temporary file atomically
+replaces the profile's `roster-snapshot.json` only after the completion fence,
+cancellation and enable checks pass. `FLEET_BOARD=off` or the adjacent
+`roster-snapshot.off` prevents reads and publication. Empty, invalid or over-budget
+views preserve the old file: at most 1024 rows and 512 KiB, never silent truncation.
+The legacy board allow-list is retained: short ID, sanitized role name, state,
+since, minutes/idle minutes, sanitized machine label, null model/compactions;
+only `captured_at` and `rows` appear at the root. Offline rows say `unknown`,
+never live idle/working. Attempts, published/refused/unconfirmed writes, overlap
+and cleanup failures use the host log, without row contents or exception text.
+
+It may run on any opted-in host; when that host leaves, its local file ages out
+under the board's existing two-minute freshness rule. Registry authority remains
+in the relay; the file is a disposable local cache, not a second registry.
+Consumer path migration, authorized disposable-Azure-VM parity evidence and
+explicit task/retained-state retirement are later slices. No existing task or
+publisher is disabled or replaced operationally by this preparatory change.
+
 ## Offline machines and the cache
 
 The host's fleet reader keeps this cache in memory only (#2643), cleared on each new relay connection.
@@ -466,16 +496,17 @@ first-pin requirement. Scope comes from the authenticated connection, never requ
 but production `Verified` remains false. Verified cases are fixtures/future reader inputs,
 not today's roster-verified behavior. Own-account messaging uses the distinct trust exception in these branches; #2360 changes signed replacement selection only after the external reader lands:
 
-1. `incomplete`: any machine that could hold a match (every live machine, or only the one given
-   as `machine`) has `truncated: true`. This applies even when a verified match was seen, because a
-   duplicate could be hidden.
-2. `unverified`: at least one live unverified match without own-account messaging trust, whether or not a verified live match also
+1. `unverified`: at least one live unverified match without own-account messaging trust, whether or not a verified live match also
    exists.
-3. `ambiguous`: two or more roster-verified or own-account messaging live matches, including duplicates on the same machine.
-4. `offline`: matches exist only on offline or stale machines.
-5. `found`: exactly one roster-verified or own-account messaging live match in scope, with or without `machine`.
-   Offline/stale matches do not create a live duplicate.
-6. `notFound`: otherwise.
+2. `ambiguous`: two or more roster-verified or own-account messaging live matches, including duplicates on the same machine.
+3. `found`: exactly one roster-verified or own-account messaging live ID match in scope, with or without `machine`.
+   Offline/stale matches do not create a live duplicate. Truncation does not suppress observed
+   matches: this proves membership, not uniqueness against omitted rows; the send still checks
+   the target machine/channel ([roster scale](roster-scale.md)).
+4. `incomplete`: no live ID match was observed and a live machine in scope has `truncated: true`;
+   absence is unknown. A machine pin restricts this check too.
+5. Otherwise refuse the unknown, stale or offline ID explicitly; legacy `offline`/`notFound`
+   below are historical name-selector responses, not current ID lookup results.
 
 * **Name-only is not identity proof.** A verified same-account machine can claim another
   session's name while the original is offline. Removing the first pin does not solve
@@ -504,7 +535,7 @@ process wins only when the reader can prove one strictly newest signed `startedA
 | Multiple live names, equal/missing/unprovable order or insufficient cross-machine gap | `unverified` | `ambiguous` | Explicit `ambiguous` refusal, no selected session |
 | One live name, offline/stale predecessors | `unverified` | `found` | `found`; predecessors never compete |
 | Any live unverified match beside verified matches | `unverified` | `unverified` | Unchanged; one legacy unsigned same-name machine blocks rollout selection |
-| Live truncated machine in scope | `incomplete` | `incomplete` | Unchanged, before verification/order |
+| No observed live ID match; live truncated machine in scope | `incomplete` | `incomplete` | Page completeness governs absence; see [roster scale](roster-scale.md) |
 | Offline/stale only, or no match | `offline`, or `notFound` | Same | Same |
 
 `startedAt` is a proposed optional session-entry extension, not in today's relay allow-list.

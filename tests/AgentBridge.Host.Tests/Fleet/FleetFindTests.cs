@@ -11,7 +11,7 @@ using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-public sealed class FleetFindTests : IDisposable
+public sealed partial class FleetFindTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "abfind-" + Guid.NewGuid().ToString("N")[..8]);
     static readonly DateTimeOffset Started = new(2026, 11, 7, 12, 0, 0, TimeSpan.Zero);
@@ -20,9 +20,11 @@ public sealed class FleetFindTests : IDisposable
     const string Uuid = "12345678-90ab-cdef-1111-111111111111";
     readonly AgentCredentials store;
     readonly List<string> audited = [];
+    readonly Xunit.Abstractions.ITestOutputHelper output;
 
-    public FleetFindTests()
+    public FleetFindTests(Xunit.Abstractions.ITestOutputHelper output)
     {
+        this.output = output;
         Directory.CreateDirectory(root);
         store = new AgentCredentials(root, "machine1");
     }
@@ -571,6 +573,57 @@ public sealed class FleetFindTests : IDisposable
 
     // #4745: as sessionId, sessionRole goes only to a relay that advertised it, and the relay takes only the known words.
     [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false, "builder", false)]
+    [InlineData(true, "builder", true)]
+    [InlineData(true, "reviewer", true)]
+    [InlineData(true, "lead", true)]
+    [InlineData(true, "helper", true)]
+    [InlineData(true, "boss", false)]
+    public async Task Display_metadata_crosses_the_native_registry_wire_without_weakening_content_or_live_row_gates(bool advertised, string role, bool shown)
+    {
+        await using var relay = await TestRelay.StartAsync();
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "publisher", "host");
+        Assert.Contains(DisplayRoles.RelayCapability, host.Relay.Capabilities);
+        var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1)] };
+        var publication = new FleetPublication(source, host.Id, share: true, name: _ => "Build api-fix",
+            displayRole: (_, _) => role);
+        var disconnected = new TaskCompletionSource();
+        await publication.RunAsync(async (record, ct) =>
+        {
+            await host.Relay.RegistryPutAsync(record, ct);
+            disconnected.SetResult();
+        }, disconnected.Task, relaySupportsDisplayRole: advertised).WaitAsync(TimeSpan.FromSeconds(10));
+        var machine = Assert.Single(RelayFleetRoster.Parse(await host.Relay.RegistryGetAsync()));
+        Assert.Equal(shown ? role : null, Assert.Single(machine.Sessions).DisplayRole);
+        if (!OperatingSystem.IsWindows()) { return; }
+        var op = Op(machine);
+        foreach (var content in new[] { false, true })
+        {
+            var reply = JsonSerializer.SerializeToElement(await op.HandleAsync(Hello(AgentProtocol.ScopeRead),
+                Body(new { include = content ? "content" : null, page = new { } })), Web);
+            var row = Assert.Single(reply.GetProperty("sessions").EnumerateArray());
+            Assert.Equal(content, row.TryGetProperty("name", out _));
+            Assert.Equal(shown, row.TryGetProperty("displayRole", out _));
+            Assert.False(row.TryGetProperty("sessionRole", out _));
+        }
+        var offline = JsonSerializer.SerializeToElement(await Op(machine with { Online = false }).HandleAsync(
+            Hello(AgentProtocol.ScopeRead), Body(new { include = "content" })), Web);
+        Assert.False(offline.GetProperty("sessions")[0].TryGetProperty("displayRole", out _));
+    }
+
+    [Theory]
+    [InlineData("\"boss\"")]
+    [InlineData("null")]
+    [InlineData("42")]
+    [InlineData("{}")]
+    public void Invalid_display_role_wire_values_are_refused_not_trimmed(string raw)
+    {
+        var record = JsonDocument.Parse($$"""{"v":1,"machine":"fixture","epoch":"0123456789abcdef","seq":1,"at":"2026-12-01T00:00:00Z","truncated":false,"sessions":[{"id":"0123456789abcdef","node":"agent_bridge_0123456789abcdef","state":"idle","since":"2026-12-01T00:00:00Z","displayRole":{{raw}}}]}""").RootElement;
+        Assert.Equal("bad-record", RosterFields.Check(record, "fixture", out _, out _, out _));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task A_session_role_goes_only_to_a_relay_that_advertised_it_and_the_relay_takes_only_known_words(bool advertised)
@@ -941,15 +994,17 @@ public sealed class FleetFindTests : IDisposable
     }
 
     [Fact]
-    public async Task A_truncated_live_machine_makes_the_answer_incomplete_even_with_a_verified_match()
+    public async Task A_truncated_live_machine_does_not_block_a_known_verified_id_elsewhere()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var device = new string('a', 32);
         var op = Op(M(device, true, "SG Quality", verified: true), M("b", true, null, truncated: true));
         var r = await Find(op, new { sessionId = Node });
-        Assert.Equal("incomplete", r.GetProperty("result").GetString());
-        Assert.Equal("b", r.GetProperty("machines")[0].GetString());
+        Assert.Equal("found", r.GetProperty("result").GetString());
+        Assert.Equal(device, r.GetProperty("session").GetProperty("machine").GetString());
         Assert.Equal("found", (await Find(op, new { sessionId = Node, machine = device })).GetProperty("result").GetString());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op,
+            new { sessionId = "agent_bridge_fedcba0987654321", machine = device }));
     }
 
     [Fact]
