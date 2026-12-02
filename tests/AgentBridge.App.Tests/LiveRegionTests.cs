@@ -36,7 +36,7 @@ public class LiveRegionTests
         XNamespace ui = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
         XNamespace local = "using:AgentBridge.App";
         var details = XDocument.Load(Path.Combine(Root, "src", "AgentBridge.App", "SessionDetails.xaml"));
-        var status = Assert.Single(details.Descendants(ui + "TextBlock").Where(e => (string?)e.Attribute("Text") == "{x:Bind Card.Window.StatusText, Mode=OneWay}"));
+        var status = Assert.Single(details.Descendants(ui + "TextBlock"), e => (string?)e.Attribute("Text") == "{x:Bind Card.Window.StatusText, Mode=OneWay}");
         Assert.Equal("{x:Bind Card.Window.Announcement, Mode=OneWay}", (string?)status.Attribute(local + "ReceiptMarkView.Announcement"));
         Assert.Equal("{x:Bind Card.Window.AnnouncementUrgent, Mode=OneWay}", (string?)status.Attribute(local + "ReceiptMarkView.Urgent"));
     }
