@@ -1545,6 +1545,42 @@ public class MergeRuleTests
         finally { File.Delete(config); }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_hold_added_during_the_main_probe_blocks_a_shared_heads_success(bool initiallyHeld) =>
+        ChangedPrDuringMainProbe(failedReceipt: false, initiallyHeld);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_receipt_failed_during_the_main_probe_blocks_a_shared_heads_success(bool initiallyHeld) =>
+        ChangedPrDuringMainProbe(failedReceipt: true, initiallyHeld);
+
+    static void ChangedPrDuringMainProbe(bool failedReceipt, bool initiallyHeld)
+    {
+        var a = GraphQLPullRequest(Head, number: 42);
+        var b = GraphQLPullRequest(Head, number: 7, labels: initiallyHeld ? ["hold"] : []);
+        var changed = failedReceipt
+            ? GraphQLPullRequest(Head, number: 7, extraStatuses: [new { context = "independent-review", state = "FAILURE",
+                description = "review failed", createdAt = "2026-11-03T20:02:00Z", creator = new { login = "danswett" } }])
+            : GraphQLPullRequest(Head, number: 7, labels: ["hold"]);
+        var prs = new Dictionary<int, string> { [42] = a, [7] = GraphQLPullRequest(Head, number: 7) };
+        var probes = 0;
+        var github = new FakeGitHub(a, listed: [a, b], byNumber: prs, beforeRest: path =>
+        {
+            if (path.Contains("/actions/workflows/", StringComparison.Ordinal) && ++probes == 2) prs[7] = changed;
+        });
+        var config = WriteConfig();
+        try
+        {
+            Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain));
+            Assert.True(probes >= 2);
+            Assert.Contains($"{Head} failure merge-rule #7:", Assert.Single(github.Posted), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
     [Fact]
     public void Changed_main_still_restarts_and_revokes_heads_after_an_earlier_post_failed()
     {

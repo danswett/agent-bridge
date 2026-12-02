@@ -479,19 +479,27 @@ static class MergeRuleCommand
             var combined = MergeRule.Combine(judged);
             if (post && !Unchanged(config, judged[0].Pr, combined))
             {
-                // The facts were read up front; a hold label, a failed receipt or a red check may
-                // have landed since. So read each pull request again just before posting, rather
-                // than overwrite a newer verdict with a stale one. One that has moved to another
-                // head is that head's business: its push starts a run of its own.
-                var reread = judged.Select(j => Reread(session, j.Pr)).ToList();
-                drained &= reread.All(f => f.Verdict is not null && SameSha(f.Pr.HeadSha, sha));
-                judged = Judged(reread, sha);
+                // Probe main before final PR revalidation, so late holds/receipts aren't overwritten.
+                // If revalidation first enables success, probe and revalidate once more.
+                var probed = false;
+                do
+                {
+                    if (combined.State == "success" && invalidated && !probed)
+                    {
+                        if (EvidenceChanged()) { dirty = true; break; }
+                        probed = true;
+                    }
+                    var reread = judged.Select(j => Reread(session, j.Pr)).ToList();
+                    drained &= reread.All(f => f.Verdict is not null && SameSha(f.Pr.HeadSha, sha));
+                    judged = Judged(reread, sha);
+                    if (judged.Count > 0) combined = MergeRule.Combine(judged);
+                } while (judged.Count > 0 && combined.State == "success" && invalidated && !probed);
+                if (dirty) break;
                 if (judged.Count == 0)
                 {
                     Timing("head moved or no longer judged");
                     continue;
                 }
-                combined = MergeRule.Combine(judged);
             }
             if (judged.Any(j => j.Verdict.State == "error"))
                 problems++;
@@ -501,11 +509,6 @@ static class MergeRuleCommand
             {
                 if (combined.State == "success" && !invalidated)
                     action = "NOT posted: generation checkpoint not invalidated";
-                else if (combined.State == "success" && EvidenceChanged())
-                {
-                    dirty = true;
-                    break;
-                }
                 else try
                 {
                     github.PostStatus(slug, judged[0].Pr.HeadSha, combined.State, MergeRule.StatusContext, combined.Description, options.GetValueOrDefault("target-url"));

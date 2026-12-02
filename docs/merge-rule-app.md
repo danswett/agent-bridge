@@ -28,7 +28,7 @@ request's workflow can reach the key.
   It also posts `merge-rule-generation` pending/success checkpoints on origin/main's commit,
   even under `--allow-non-main`. Pending retires the previous completed generation before head
   successes; if that post fails, only failure/error revocations may be posted. A fresh main
-  probe immediately precedes each head success and completes each full drain even after errors;
+  probe precedes final PR revalidation for each head success and completes each full drain even after errors;
   changed evidence restarts it without narrowing an already widened scope. Only a complete,
   error-free full drain records success. The fingerprint includes
   gating facts, not diagnostic logs or non-gating progress; probe costs appear in `API` output.
