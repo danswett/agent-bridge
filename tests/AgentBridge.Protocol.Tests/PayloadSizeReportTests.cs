@@ -1,9 +1,9 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Protocol;
+using AgentBridge.Quality;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -60,11 +60,11 @@ public sealed class PayloadSizeReportTests(ITestOutputHelper output)
                 sampleCounts[name] = count;
             }
         }
-        // Measure the full corpus in C#; PowerShell needs only its real extrema, not every refusal variant.
+        // The extrema sample must agree with the full corpus without replaying every refusal variant.
         corpus.Write("non-record.json", """{"handshake":{}}""");
         var result = await RunAsync(corpus.Path);
         Assert.True(result.ExitCode == 0, result.Error);
-        output.WriteLine("Full corpus: {0} payloads; PowerShell sample: {1}.",
+        output.WriteLine("Full corpus: {0} payloads; report sample: {1}.",
             expected.Values.Sum(sizes => sizes.Count), sampleCounts.Values.Sum());
         output.WriteLine(result.Text);
         var rows = Rows(result.Text);
@@ -73,6 +73,14 @@ public sealed class PayloadSizeReportTests(ITestOutputHelper output)
         foreach (var (name, sizes) in expected)
         {
             Assert.Equal((sizes.Min(), sizes.Max(), sampleCounts[name]), rows[name]);
+        }
+        var full = await RunAsync(VectorFiles.Folder);
+        Assert.True(full.ExitCode == 0, full.Error);
+        var fullRows = Rows(full.Text);
+        Assert.Equal(expected.Keys.Order(StringComparer.Ordinal), fullRows.Keys);
+        foreach (var (name, sizes) in expected)
+        {
+            Assert.Equal((sizes.Min(), sizes.Max(), sizes.Count), fullRows[name]);
         }
 
         using var sample = new VectorFolder();
@@ -88,7 +96,7 @@ public sealed class PayloadSizeReportTests(ITestOutputHelper output)
         Assert.Equal((2, 17, 3), Rows(measured.Text)["Example"]);
     }
 
-    [Fact(Skip = "Quarantined: https://github.com/danswett/agent-bridge/issues/3142, expires 2026-11-19 04:30 PT")]
+    [Fact]
     public async Task Report_is_deterministic_for_the_same_vectors()
     {
         using var sample = new VectorFolder();
@@ -107,11 +115,13 @@ public sealed class PayloadSizeReportTests(ITestOutputHelper output)
         Assert.Equal((13, 13, 1), Rows(first.Text)["Alpha"]);
     }
 
-    [Fact(Skip = "Quarantined: hosted 30s post-READY timeout; owner Payload R3 builder; tracking issue https://github.com/danswett/agent-bridge/issues/3065; fix deadline 2026-11-18 12:00 PT")]
+    [Fact]
     public async Task Report_fails_clearly_on_a_vector_that_cannot_be_parsed()
     {
         using var sample = new VectorFolder();
-        foreach (var malformed in new[] { "{broken", """{"records":{"Broken":{"valid":[{}],"refused":[]}}}""" })
+        sample.Write("a-good.json", """{"records":{"Good":{"valid":[{"json":null}],"refused":[]}}}""");
+        foreach (var malformed in new[] { "{broken", """{"records":{"Broken":{"valid":[{}],"refused":[]}}}""",
+            """{"records":{"Broken":{"valid":[],"refused":[]}}}""" })
         {
             sample.Write("broken.json", malformed);
             var result = await RunAsync(sample.Path);
@@ -123,36 +133,21 @@ public sealed class PayloadSizeReportTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task The_report_deadline_starts_after_PowerShell_is_ready_and_still_bounds_a_stalled_report()
+    public async Task The_report_refuses_folders_without_JSON_or_record_vectors()
     {
-        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var armed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var deadline = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var waiting = WaitForReportAsync(ready.Task, exited.Task, task =>
-        {
-            Assert.Same(exited.Task, task);
-            armed.SetResult();
-            return deadline.Task;
-        });
-        try
-        {
-            Assert.False(armed.Task.IsCompleted);
-            Assert.False(waiting.IsCompleted);
-            ready.SetResult();
-            await armed.Task;
-            Assert.False(waiting.IsCompleted);
-
-            deadline.SetException(new TimeoutException("stalled report"));
-            var error = await Assert.ThrowsAsync<TimeoutException>(() => waiting);
-            Assert.Equal("stalled report", error.Message);
-            Assert.False(exited.Task.IsCompleted);
-        }
-        finally
-        {
-            ready.TrySetResult();
-            deadline.TrySetResult();
-        }
+        using var sample = new VectorFolder();
+        var hidden = System.IO.Path.Combine(sample.Path, ".hidden.json");
+        File.WriteAllText(hidden, "{broken");
+        if (OperatingSystem.IsWindows()) { File.SetAttributes(hidden, FileAttributes.Hidden); }
+        var empty = await RunAsync(sample.Path);
+        Assert.NotEqual(0, empty.ExitCode);
+        Assert.Contains("No JSON vector files found", empty.Error);
+        Assert.Empty(empty.Text);
+        sample.Write("non-record.json", """{"handshake":{}}""");
+        var nonRecord = await RunAsync(sample.Path);
+        Assert.NotEqual(0, nonRecord.ExitCode);
+        Assert.Contains("No record payload vectors found", nonRecord.Error);
+        Assert.Empty(nonRecord.Text);
     }
 
     static JsonObject ReportSample(JsonObject records)
@@ -187,52 +182,18 @@ public sealed class PayloadSizeReportTests(ITestOutputHelper output)
             StringComparer.Ordinal);
     }
 
-    static async Task<(int ExitCode, string Text, string Error)> RunAsync(string folder)
+    static Task<(int ExitCode, string Text, string Error)> RunAsync(string folder)
     {
-        var start = new ProcessStartInfo("pwsh")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-            UseShellExecute = false,
-        };
-        start.Environment["PAYLOAD_REPORT_SCRIPT"] = System.IO.Path.Combine(VectorFiles.Folder, "report-payload-sizes.ps1");
-        start.Environment["PAYLOAD_REPORT_VECTORS"] = folder;
-        foreach (var arg in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-            "[Console]::Out.WriteLine('payload-report-ready'); & $env:PAYLOAD_REPORT_SCRIPT -VectorPath $env:PAYLOAD_REPORT_VECTORS" })
-        {
-            start.ArgumentList.Add(arg);
-        }
-        using var process = Process.Start(start)!;
-        var ready = process.StandardOutput.ReadLineAsync();
-        var text = ReadTextAsync();
-        var error = process.StandardError.ReadToEndAsync();
+        using var text = new StringWriter(CultureInfo.InvariantCulture);
         try
         {
-            await WaitForReportAsync(ready, process.WaitForExitAsync(),
-                exited => exited.WaitAsync(TimeSpan.FromSeconds(30)));
+            PayloadSizeReport.Write(folder, text);
+            return Task.FromResult((0, text.ToString(), ""));
         }
-        catch (TimeoutException)
+        catch (Exception error) when (error is IOException or InvalidOperationException)
         {
-            if (!process.HasExited) { process.Kill(entireProcessTree: true); }
-            await process.WaitForExitAsync();
-            throw new TimeoutException("Payload size report did not exit within 30 seconds after PowerShell became ready.");
+            return Task.FromResult((2, text.ToString(), error.Message));
         }
-        return (process.ExitCode, await text, await error);
-
-        async Task<string> ReadTextAsync()
-        {
-            Assert.Equal("payload-report-ready", await ready);
-            return await process.StandardOutput.ReadToEndAsync();
-        }
-    }
-
-    static async Task WaitForReportAsync(Task ready, Task exited, Func<Task, Task> withinBudget)
-    {
-        // Hosted process startup is not report work; the test runner owns the outer hang bound.
-        await ready;
-        await withinBudget(exited);
     }
 
     sealed class VectorFolder : IDisposable

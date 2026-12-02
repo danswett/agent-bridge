@@ -30,9 +30,10 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Re-run the deferred publish of main's newest run that passed, once the window opens
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-        run: pwsh -NoProfile -File build/publish-pending.ps1 -Repository $env:REPOSITORY
+        run: dotnet run --no-build --project tools/AgentBridge.Quality -c Release -- publish-pending --repository $env:REPOSITORY

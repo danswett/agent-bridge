@@ -22,7 +22,11 @@ Results stay visible, including incomplete setup; successful setup requests fres
 evidence. A scan failure remains a separate visible error without erasing the setup outcome.
 Neither action restarts the host, signs in to a CLI, approves a workspace, or accepts trust.
 Restart is explicitly requested after setup is attempted, conservatively including failures
-that might have changed part of the registration. Start new sessions after restarting.
+that might have changed part of the registration. A successful Codex-only Set up / Repair on a
+completed migration uses its existing intake and does not newly require a host restart;
+any earlier pending restart remains pending. Remove connection and failed or interrupted
+setup keep the conservative restart requirement. Start new sessions after setup (and after
+restarting when requested).
 Older hosts disable setup until updated; non-Windows hosts do not advertise this capability.
 
 Run these commands from a terminal you opened yourself, not inside an agent session (#67).

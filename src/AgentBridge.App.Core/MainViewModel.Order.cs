@@ -273,8 +273,18 @@ public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
     public bool CanMoveUp => main.CanMove(card, -1);
     public bool CanMoveDown => main.CanMove(card, 1);
     public bool CanDrag => main.Order.Sort == SessionSort.Yours;
-    public bool MoveUp() => main.Move(card, -1);
-    public bool MoveDown() => main.Move(card, 1);
+    public bool MoveUp(Action<string>? announce = null) => Move(-1, announce);
+    public bool MoveDown(Action<string>? announce = null) => Move(1, announce);
+    bool Move(int delta, Action<string>? announce)
+    {
+        var before = main.Groups.FirstOrDefault(g => g.Id == main.Order.Groups.GroupOf(Key));
+        if (!main.Move(card, delta)) { return false; }
+        var after = main.Groups.FirstOrDefault(g => g.Id == main.Order.Groups.GroupOf(Key));
+        announce?.Invoke(before?.Id != after?.Id
+            ? after is not null ? $"Moved to {after.Name}" : $"Removed from {before!.Name}"
+            : delta < 0 ? "Moved up" : "Moved down");
+        return true;
+    }
     public void TogglePin() => main.SetPinned(card, !card.Pinned);
     public bool Drop(string dragged, bool after) => main.Place(dragged, card, after);
 }
