@@ -306,12 +306,15 @@ connection that checks its credential): the answer is then `refused: no live cre
 bound session process the host only cannot read is refused `...: the session's process could not be read` and the record kept.
 
 A script credential (`kind` `script`) refuses an agent in its caller's ancestry. Unbound, it needs
-that ancestry read in full, so a scheduled task (SYSTEM service host) is refused. Minted with
-`--task`, it needs the Scheduler-reported engine of a running instance of that task (same pid and
-start) among the ancestors, read in full up to it, and the task and files unchanged and writable
-only elevated; that chain is read again at `agent.hello`, not taken from connect
+that ancestry read in full, so a scheduled task (SYSTEM service host) is refused. The app's
+confirmed `scripts.add` press can bind one with `task`, `files` and `shown`, as above; the host
+command line cannot bind a task. The Windows host uses `WindowsScriptTaskReader` to pin an
+administratively locked, `InteractiveToken` task and its files, refusing if the pinned list
+differs from what the person was shown. A bound credential is accepted only with the
+Scheduler-reported engine of a running instance of that task (same pid and start) among the
+ancestors, read in full up to it, and the task and files unchanged and writable only elevated.
+Those checks and the ancestry read run again at `agent.hello`, not just at connect
 ([design/script-credentials.md §6](../design/script-credentials.md#6-limits-and-what-holds-them), rule 3).
-Until the Windows Scheduler reader and `--task` land, every bound credential is refused.
 
 This is a safety rail, not a boundary: a same-user process that spoofs its parent or joins the
 session's Job object gets through (design/agent-principals.md §3.4). A new credential for a
