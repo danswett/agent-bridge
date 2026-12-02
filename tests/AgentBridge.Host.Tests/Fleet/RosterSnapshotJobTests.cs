@@ -251,7 +251,11 @@ public sealed class RosterSnapshotJobTests : IDisposable
             Returned.TrySetResult();
             return Pending?.Task ?? Task.FromResult(new FleetRosterSnapshot("fixture-account", Machines)
             {
-                Completion = build => RefuseCompletion ? throw new InvalidOperationException("connection changed") : build(),
+                Completion = build =>
+                {
+                    Assert.True(RegistryReads.FreshRequested);
+                    return RefuseCompletion ? throw new InvalidOperationException("connection changed") : build();
+                },
             });
         }
     }

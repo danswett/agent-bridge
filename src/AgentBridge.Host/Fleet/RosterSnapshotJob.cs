@@ -36,11 +36,8 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
             if (!Allowed()) { return; }
             log("roster snapshot: attempted");
             if (pendingRead is { IsCompleted: false }) { throw new InvalidOperationException("previous read pending"); }
-            pendingRead = Task.Run(async () =>
-            {
-                using var fresh = RegistryReads.Scope(true);
-                return await roster.ReadScopedAsync(token);
-            }, token);
+            using var fresh = RegistryReads.Scope(true);
+            pendingRead = Task.Run(() => roster.ReadScopedAsync(token), token);
             _ = pendingRead.ContinueWith(task => { _ = task.Exception; }, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             var snapshot = await pendingRead.WaitAsync(token);
