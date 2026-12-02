@@ -95,6 +95,7 @@ No runtime caller, backend registration or capability advertisement uses it.
 Its document ceiling and retained receipts are foundation bounds, not approved
 production retention or the complete never-full solution. Production admission,
 relay wire/reconnect and durable host-lane integration remain separate slices.
+The document ceiling is account-wide; durable queue admission remains unwired.
 An optional `messageTtl` (unset by default) expires queued entries on queue operations,
 committing sender-scoped `failed:expired` receipts before returning or forwarding.
 Expiry means no host acknowledgement committed before the TTL transition, not proof
@@ -104,9 +105,24 @@ Optional `RelayMessageBounds` limits queued capsule bytes/count per target-host 
 and per sender host within that mailbox, across principals/sessions. All are unset by
 default; an optional sender share (1-99%) of configured target bounds reserves capacity
 for other senders. A new over-bound offer fails `queue-bound`, never evicting accepted
-entries; retries keep their receipt. Terminal entries free admission quota, not document
-space. Receipts are never purged: account ceilings and timed retention (including a
-distinct expired-retention lookup) remain deferred. No production policy is activated.
+entries; retries keep their receipt. Optional `AccountCount`/`AccountBytes`, also unset
+by default, bound queued capsules across all target mailboxes of an account; exceeding
+either refuses only the new offer with `account-bound`. The inert v2 store puts all
+account mailboxes in one ETag-CAS document, preventing cross-mailbox admission races.
+The hard 192 KiB document ceiling now covers the whole account, including terminal
+receipts; 1024 entries remains a per-target bound. Acknowledgement or committed
+account-wide TTL expiry frees quota, not document space. Sender lookup authorization
+and per-mailbox request-id scope are unchanged.
+V1 custody is not automatically migrated: an addressed v1 mailbox refuses
+`migration-required`, never unknown. A fresh queue store or complete account migration
+is required before runtime activation; mixed v1/v2 storage is unsupported.
+Optional `receiptRetention` defaults unset (terminal receipts kept forever).
+When set, existing queue operations replace receipts after that duration from
+host-ack/observed TTL commit with permanent binding/digest tombstones. Authorized
+lookup and same-id retries return distinct `expired-retention`, never unknown or
+proof of non-delivery; never resend with a new id. There is no timer or GC thread.
+Tombstones still consume document/entry capacity. Compaction, scalable account
+storage, production policy, durable admission and runtime wiring remain deferred.
 
 `DurableMessageCapsule` is an unwired, independently decryptable encryption-only
 foundation using existing P-256 device agreement, HKDF-SHA256 and AES-256-GCM.
