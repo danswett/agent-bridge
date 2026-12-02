@@ -133,6 +133,13 @@ static partial class SelfTest
             // The owner's wheel (#4243): real OS notches (120 each; Windows animates every one) at the transcript centre, the pointer over it, in
             // the shapes a hand makes: three within a frame, a quick run, a slow run past the 250 ms the wheel's start window lasts. Once with the
             // transcript idle, once with turns arriving while it spins. Never back up, and at the end once it stops.
+            var retaken = 0;
+            // A runner's terminal can take the foreground mid-phase (CI 46928939217 arm64: WindowsTerminal, wsl.exe) and with it the wheel: taken back first.
+            void RealNotches(int count)
+            {
+                if (GetForegroundWindow() != window.Handle) { retaken++; try { PrepareNativeInput(window.Handle); } catch (InvalidOperationException) { } }
+                SendWheelNotches(-120, count);
+            }
             if (RealWheelSkip() is { } skipped) { check(true, $"real wheel down to the end: skipped ({skipped})"); }
             else
             {
@@ -159,13 +166,13 @@ static partial class SelfTest
                         var heardBefore = view.WheelsHeard;
                         for (var i = 0; i < bursts.Length; i++)
                         {
-                            SendWheelNotches(-120, bursts[i].Item1);
+                            RealNotches(bursts[i].Item1);
                             if (growing && i < 10 && i % 3 == 0) { stored.AddLive(MixedTurn(next++)); }
                             await Pause(bursts[i].Item2);
                         }
                         // The offset alone overstates the reach while older history draws above (CI 46928939217: 23624 to 54068 with no notch heard).
                         var under = WindowFromPoint(at);
-                        var heard = $"the app heard {view.WheelsHeard - heardBefore} of {bursts.Sum(b => b.Item1)} real notches; under the cursor {ClassOf(under)}, the app's: {under != 0 && GetAncestor(under, 2) == window.Handle}";
+                        var heard = $"the app heard {view.WheelsHeard - heardBefore} of {bursts.Sum(b => b.Item1)} real notches (foreground taken back {retaken} times so far); under the cursor {ClassOf(under)}, the app's: {under != 0 && GetAncestor(under, 2) == window.Handle}";
                         check(peak - start > notch, $"real wheel reaches the transcript ({(growing ? "turns arriving" : "idle")}; from {start:0.#} to {peak:0.#}; {heard}; this thread took {wheelTaken} wheel messages)");
                         var arrive = new ScrollSettle(peak, fall);
                         var arriveBy = clock.Elapsed + TimeSpan.FromSeconds(90);
@@ -190,7 +197,7 @@ static partial class SelfTest
                 {
                     var response = card.Response + $"\n\nStreamed line {step} of the reply at the end.";
                     await demo.PutAsync(fixture with { Activity = fixture.Activity with { Response = response } });
-                    if (wheel) { SendWheelNotches(-120, 1); }
+                    if (wheel) { RealNotches(1); }
                     for (var n = 0; n < 180 && (n < 8 || card.Response != response); n++)
                     {
                         var seen = await Frame();

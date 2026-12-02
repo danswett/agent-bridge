@@ -35,7 +35,7 @@ public sealed partial class SessionView
     {
         if (ConversationList.ItemsPanelRoot is not ItemsStackPanel panel) { return; }
         // IsIntermediate also belongs to SDK layout, not just reader input.
-        var mode = pinEnd && !follow.Held && !panning && keyTarget is null
+        var mode = pinEnd && !follow.Gripped && !panning && keyTarget is null
             && scrollbarPointers.Count == 0 && navigationPending is null && ConversationList.IsLoaded
             ? ItemsUpdatingScrollMode.KeepLastItemInView : ItemsUpdatingScrollMode.KeepItemsInView;
         if (panel.ItemsUpdatingScrollMode != mode)
@@ -254,7 +254,7 @@ public sealed partial class SessionView
     {
         if (ConversationScroll is { } still) { RememberStillExtent(still); }
         SyncConversationAnchoring();
-        if (follow.Held && !pinCoerced && !endLost || scrollbarPointers.Count > 0 || panning || ReaderScrolling && anchoring is null || keyTarget is not null || !ConversationList.IsLoaded || ConversationScroll is not { } scroll) { return; }
+        if (follow.Gripped && !pinCoerced && !endLost || scrollbarPointers.Count > 0 || panning || ReaderScrolling && anchoring is null || keyTarget is not null || !ConversationList.IsLoaded || ConversationScroll is not { } scroll) { return; }
         if (ConversationEndPin.Correction(pinEnd || endLost, scroll.VerticalOffset, scroll.ScrollableHeight, anchoring) is { } to) { Anchoring(scroll, to); }
     }
 
