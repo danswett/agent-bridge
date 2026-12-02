@@ -71,8 +71,10 @@ never completes the request ([v1-sessions.md, Progress](v1-sessions.md#progress)
 The first request must be `hello`. Every v1 op and event works as on a relay channel,
 served by the same `SessionService` and `UsageService`, except `push.*`: Web Push is for
 devices that reach the host through the relay (`push` is not in hello's capabilities
-here). Hello's capabilities on the pipe add `host.manage` for the app, and are cut to
-reading for a process inside an agent session ([below](#who-may-manage-the-host)).
+here). Hello's capabilities on the pipe add `host.manage` for the app. An agent process
+gets session reads and usage, plus `agent.send` on Windows hosts with agent credentials.
+This remote-agent capability never grants person-only `session.reply`; dispatch still
+requires an accepted `agent.hello` principal ([below](#who-may-manage-the-host)).
 
 `load.get` `{}` answers only what launch admission reads (#2982): `state`, `ageMs`, `runQueueAvg` and `staleAfterMs` ([MachineLoadFigures](v1-machine-load.md#the-local-pipes-load)). No session list, nothing per session, no CPU or memory totals and no sample time: the full [MachineLoad](v1-machine-load.md#machineload) stays on the relay, where the owner cleared it (#1150). A stale or unavailable sample has no `runQueueAvg`, never a 0. It is read-only, like `sessions.list`, and is served only when `load.enabled` is on. Every caller the pipe admits gets exactly these figures (the app, the host's command line, a process inside an agent session, and anything else of the user's); a script credential is refused it, as it is every op but `fleet.list`, `fleet.find`, `agent.send` and the fleet launch. `load.subscribe`,
 `load.unsubscribe`, `load.update` and the `load` capability remain relay-only.
@@ -466,6 +468,10 @@ sender, which answers
 | `unconfirmed` | sent, but no acknowledgement; it may or may not have arrived, and a queued prompt may still be taken later | terminal: never resent, no Home Assistant fallback (docs/message-delivery.md, "Busy sends to Claude") |
 | `off` | the mode is off, killed, or no sender is wired; no channel was opened | legacy fallback to Home Assistant |
 
+A sender exception or cancellation after dispatch writes an `unconfirmed` terminal audit
+and returns `unconfirmed` with code `senderError` and an empty request (no relay receipt
+was obtained), never a pre-send refusal. Do not retry or resend.
+
 A script's credential is checked against the host's stable machine ID even while the
 relay is detached. A live, correctly bound script sending to a pinned peer then receives
 `undeliverable`, not `refused/credential`; expired, revoked or misbound credentials remain refused.
@@ -511,7 +517,9 @@ The .NET stdio server (`agent-bridge-host mcp`) also resolves a non-local
 `reply_to_agent_session` ID through `fleet.find`, then sends once through `agent.send`
 on the same authenticated agent connection. Only one live, matching own-account
 target is accepted; names, ambiguous, incomplete, unverified and offline matches
-never send. The host enforces C3 same-person scope and writes the calling credential's
+never send. The `agent.send` hello capability exposes this remote path without granting
+`sessions.reply`; local person-only replies remain refused for agents.
+The host enforces C3 same-person scope and writes the calling credential's
 attempt and terminal audit records. Remote text keeps `agent.send`'s 4096-character
 limit. Replies return its `delivered`, `refused`, `undeliverable`, `unconfirmed` or
 `off` outcome plus `code` and `request` when present; `pending`/`queued` are reported

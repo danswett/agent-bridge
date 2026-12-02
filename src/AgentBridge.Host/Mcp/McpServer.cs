@@ -66,7 +66,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
     }
 
     static bool Allowed(IMcpConnection conn, (string Name, string Needs, bool Unattributed, string Description, string Schema) tool) =>
-        conn.Has(tool.Needs) && (conn.Principal is not null || tool.Unattributed);
+        (conn.Has(tool.Needs) || tool.Name == "reply_to_agent_session" && conn.Has(Lite.LiteAgentSend.Op))
+        && (conn.Principal is not null || tool.Unattributed);
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken ct = default)
     {

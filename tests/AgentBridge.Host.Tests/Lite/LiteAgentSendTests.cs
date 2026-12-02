@@ -189,7 +189,7 @@ public sealed class LiteAgentSendTests : IDisposable
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public async Task Sender_faults_and_cancellation_are_audited_before_rethrow_unless_the_terminal_write_fails(bool cancelled, bool? appendThrows)
+    public async Task Sender_faults_and_cancellation_return_unconfirmed_unless_the_terminal_write_fails(bool cancelled, bool? appendThrows)
     {
         var failure = new IOException("private sender failure");
         sender.Pending = cancelled ? Task.FromCanceled<LiteOutcome>(new CancellationToken(true)) : Task.FromException<LiteOutcome>(failure);
@@ -201,8 +201,9 @@ public sealed class LiteAgentSendTests : IDisposable
             if (appendThrows == true) { throw new IOException("private audit failure"); }
             return false;
         }
-        var error = await Record.ExceptionAsync(() =>
-            LiteAgentSend.HandleAsync(store, sender, hello, Json(), windows: true, appendAttempt: Append));
+        object? result = null;
+        var error = await Record.ExceptionAsync(async () =>
+            result = await LiteAgentSend.HandleAsync(store, sender, hello, Json(), windows: true, appendAttempt: Append));
 
         Assert.Equal(2, calls);
         Assert.Single(sender.Calls);
@@ -215,8 +216,9 @@ public sealed class LiteAgentSendTests : IDisposable
             Assert.Single(entries);
             return;
         }
-        if (cancelled) { Assert.IsAssignableFrom<OperationCanceledException>(error); }
-        else { Assert.Same(failure, error); }
+        Assert.Null(error);
+        var reply = Assert.IsType<LiteSendReply>(result);
+        Assert.Equal(("unconfirmed", "senderError", ""), (reply.Outcome, reply.Code, reply.Request));
         Assert.Equal(2, entries.Length);
         Assert.Equal("unconfirmed", entries[1].GetProperty("outcome").GetString());
         foreach (var field in new[] { "request", "principal", "chain", "direction", "action", "target", "dataSha256", "textLength" })
