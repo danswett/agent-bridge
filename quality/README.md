@@ -1171,6 +1171,13 @@ start within about a minute; a queue that grows is the signal to add runners or 
   whole solution's test step comes too close to its 20 minute limit. Nothing has to be set on a machine;
   `AB_TEST_THREADS` (1 to 999) overrides N, and any other value fails the step. Hosted runs are unchanged, and no other
   step of the job is capped by this.
+
+`ProductTrx.Read` in `tools/AgentBridge.Quality` is the reusable native reader/classifier
+for the staged product-retry port. It preserves the script's counters, identities,
+backed xUnit diagnostics and `AllowEmpty` marker; `ProductTrxTests` uses synthetic
+adapter evidence only. It has no production caller yet: retry/shard orchestration,
+command registration, workflow cutover and PowerShell retirement are separate steps.
+
 * **NuGet on an ab-ci leg goes through the runner's mirror, and only nuget.org's signed bytes.** The ab-ci machines
   can't reach nuget.org. Each runner's `.env` names `AGENT_BRIDGE_NUGET_SOURCE=https://packagefeedproxy.microsoft.io/nuget/v3/index.json`
   (set, with the PATH the jobs need, by the owner's `setup/fix-abci-env.ps1`, #4104). On a self-hosted leg only,
