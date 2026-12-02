@@ -40,6 +40,16 @@ public static class Program
         {
             return UnpushedWorkWithBusyThreadPool(work);
         }
+        if (args is ["unpushed-work-filter-child", var pipeName])
+        {
+            var input = Console.In.ReadToEnd();
+            using var pipe = new System.IO.Pipes.NamedPipeClientStream(".", pipeName, System.IO.Pipes.PipeDirection.InOut);
+            pipe.Connect();
+            pipe.WriteByte(1);
+            if (pipe.ReadByte() != 1) { return 1; }
+            Console.Out.Write(input);
+            return 0;
+        }
         if (args.Length == 3 && args[0] == "host-sign-open" && OperatingSystem.IsWindows())
         {
             using var hostSign = HostSignKey.LoadOrCreate(args[1]);
@@ -73,11 +83,11 @@ public static class Program
         try
         {
             if (!entered.Wait(TimeSpan.FromSeconds(5))) { return 1; }
-            var elapsed = System.Diagnostics.Stopwatch.StartNew();
-            var pending = UnpushedWork.Pending(work);
-            if (!pending || elapsed.Elapsed >= TimeSpan.FromSeconds(9))
+            var expired = false;
+            var pending = UnpushedWork.Pending(work, null, deadlineExpired: () => expired = true);
+            if (!pending || !expired || finished.IsSet)
             {
-                Console.Error.WriteLine($"The git deadline waited for the occupied pool: {elapsed.Elapsed}.");
+                Console.Error.WriteLine("The git deadline did not refuse while the pool worker was held.");
                 return 1;
             }
             try
