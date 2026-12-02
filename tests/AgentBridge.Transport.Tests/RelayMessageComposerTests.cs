@@ -63,6 +63,43 @@ public class RelayMessageComposerTests
             binding with { TargetSession = "another-session" }, target));
     }
 
+    [Fact]
+    public async Task The_largest_plaintext_seals_to_a_full_sized_capsule()
+    {
+        await Publish();
+        var body = new byte[DurableMessageCapsule.MaxPlaintextBytes];
+        var result = await composer.ComposeAsync("7", binding.TargetHost, roster, binding, body);
+        Assert.Equal(DurableMessageCapsule.MaxBytes, result.Capsule.Length);
+        var key = World.Keys("H").Dh;
+        using var target = P256KeyPair.FromParameters(TestKey.Bytes(key.D), key.Public[1..33], key.Public[33..]);
+        Assert.Equal(body, DurableMessageCapsule.Open(result.Capsule, binding, target));
+    }
+
+    [Theory]
+    [InlineData("available")]
+    [InlineData("missing")]
+    [InlineData("unavailable")]
+    public async Task One_byte_over_the_plaintext_limit_refuses_before_key_lookup(string kind)
+    {
+        if (kind != "missing") { await Publish(); }
+        store.Fail = kind == "unavailable";
+        var reads = store.Reads;
+        await Refuses("size", () => composer.ComposeAsync("7", binding.TargetHost, roster, binding,
+            new byte[DurableMessageCapsule.MaxPlaintextBytes + 1]));
+        Assert.Equal(reads, store.Reads);
+    }
+
+    [Fact]
+    public async Task One_byte_over_the_plaintext_limit_refuses_before_original_retry_handling()
+    {
+        await Publish();
+        var original = await Compose();
+        store.Fail = true; var reads = store.Reads;
+        await Refuses("size", () => composer.ComposeAsync("7", binding.TargetHost, roster, binding,
+            new byte[DurableMessageCapsule.MaxPlaintextBytes + 1], original: original));
+        Assert.Equal(reads, store.Reads);
+    }
+
     [Theory]
     [InlineData("missing")]
     [InlineData("stale-version")]

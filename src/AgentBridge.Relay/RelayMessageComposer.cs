@@ -31,7 +31,7 @@ public sealed class RelayMessageComposer(RelayTargetKeyStore keys, TimeProvider 
         ct.ThrowIfCancellationRequested();
         if (binding is null || binding.Account != authenticatedAccount || binding.TargetHost != targetHost)
         { throw new CapsuleException("binding"); }
-        if (message.Length is < 1 or > DurableMessageCapsule.MaxBytes) { throw new CapsuleException("size"); }
+        if (message.Length is < 1 or > DurableMessageCapsule.MaxPlaintextBytes) { throw new CapsuleException("size"); }
         var body = message.ToArray();
         try
         {
