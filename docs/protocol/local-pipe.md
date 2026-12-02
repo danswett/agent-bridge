@@ -505,8 +505,19 @@ Windows, as above from the user's SID and the profile folder (`AGENT_BRIDGE_ROOT
 answers, so an agent falls back to whatever else it has. A reply or launch the host refuses is
 returned as `outcome: "refused"` with the host's reason. Without an `agent.hello` principal (no
 token) it offers and dispatches the read tools only. Every request has a 15 s timeout; arguments
-are checked (types, 16 KiB text) before any pipe call. This machine only: `machine` arguments
-are ignored.
+are checked (types, 16 KiB text) before any pipe call. `machine` arguments are ignored.
+
+The .NET stdio server (`agent-bridge-host mcp`) also resolves a non-local
+`reply_to_agent_session` ID through `fleet.find`, then sends once through `agent.send`
+on the same authenticated agent connection. Only one live, matching own-account
+target is accepted; names, ambiguous, incomplete, unverified and offline matches
+never send. The host enforces C3 same-person scope and writes the calling credential's
+attempt and terminal audit records. Remote text keeps `agent.send`'s 4096-character
+limit. Replies return its `delivered`, `refused`, `undeliverable`, `unconfirmed` or
+`off` outcome plus `code` and `request` when present; `pending`/`queued` are reported
+as `unconfirmed`, never as delivery. A lost send response is also `unconfirmed`:
+never resend or fall back. Remote replies carry no local turn marker (`since`).
+Local replies, reads, launches and stops are unchanged; the Node server stays local.
 
 
 Local only: a relay channel answers each of these with `unknown op`. All but `host.status`

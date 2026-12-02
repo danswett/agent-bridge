@@ -2,8 +2,11 @@ using System.IO.Pipelines;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.Host.Lite;
 using AgentBridge.Host.Mcp;
 using AgentBridge.Local;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -15,6 +18,8 @@ public sealed class McpServerTests
     sealed class Conn(string? principal, params string[] caps) : IMcpConnection
     {
         public readonly List<string> Ops = [];
+        public readonly List<JsonNode?> Data = [];
+        public Func<string, JsonNode?, Task<JsonElement>>? Handle;
         public bool Open = true;
         public Func<string, JsonNode?> Answer = op => op == "session.get" ? new JsonObject { ["status"] = "idle", ["activity"] = new JsonObject { ["response"] = "r" } } : new JsonObject { ["sessions"] = new JsonArray(), ["outcome"] = "delivered", ["session"] = "s9" };
         public string? Principal => principal;
@@ -23,6 +28,9 @@ public sealed class McpServerTests
         public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
         {
             Ops.Add(op);
+            var node = JsonSerializer.SerializeToNode(data);
+            Data.Add(node);
+            if (Handle is not null) { return Handle(op, node); }
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op)));
         }
     }
@@ -189,5 +197,185 @@ public sealed class McpServerTests
             Call(4, "launch_agent_session", "{}"), Call(5, "get_launch_options"), Call(6, "read_agent_usage"), Call(7, "host.stop"), Call(8, "session.stop"), Call(9, "read_agent_session", """{"session_id":"host.stop"}"""), Call(10, "end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111"}"""));
         string[] allowed = ["sessions.list", "session.get", "session.reply", "session.launch", "launch.options", "usage.get", "fleet.end"];
         Assert.All(conn.Ops, op => Assert.Contains(op, allowed));
+    }
+
+    const string Remote = "agent_bridge_0123456789abcdef";
+    const string Device = "33333333333333333333333333333333";
+    static JsonObject Found() => new()
+    {
+        ["result"] = "found", ["fleetScope"] = "own-account",
+        ["session"] = new JsonObject { ["node"] = Remote, ["machine"] = Device, ["state"] = "idle", ["online"] = true, ["trust"] = "own-account" },
+    };
+    static Conn RemoteHost() => new("agent:m/s", "sessions.reply")
+    {
+        Answer = op => op switch
+        {
+            "session.get" => new JsonObject { ["missing"] = true },
+            "fleet.find" => Found(),
+            _ => new JsonObject { ["outcome"] = "delivered", ["request"] = "relay-request" },
+        },
+    };
+
+    [Theory]
+    [InlineData("delivered", "delivered")]
+    [InlineData("refused", "refused")]
+    [InlineData("undeliverable", "undeliverable")]
+    [InlineData("unconfirmed", "unconfirmed")]
+    [InlineData("off", "off")]
+    [InlineData("pending", "unconfirmed")]
+    [InlineData("queued", "unconfirmed")]
+    [InlineData("unexpected", "unconfirmed")]
+    public async Task A_nonlocal_reply_resolves_the_exact_id_and_sends_once_on_the_same_agent_connection(string outcome, string expected)
+    {
+        var conn = RemoteHost();
+        conn.Answer = op => op == "session.get" ? new JsonObject { ["missing"] = true } : op == "fleet.find" ? Found()
+            : new JsonObject { ["outcome"] = outcome, ["request"] = "relay-request", ["code"] = "receiver-code" };
+        var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"{{Remote}}","text":"hello","principal":"person"}"""));
+        var result = replies.Single()["result"]!["structuredContent"]!;
+        Assert.Equal(expected, (string?)result["outcome"]);
+        Assert.Equal("relay-request", (string?)result["request"]);
+        Assert.Equal("receiver-code", (string?)result["code"]);
+        Assert.Null(result["since"]);
+        Assert.Equal(["session.get", "fleet.find", "agent.send"], conn.Ops);
+        Assert.Equal(Remote, (string?)conn.Data[1]!["sessionId"]);
+        Assert.Equal(Device, (string?)conn.Data[2]!["machine"]);
+        Assert.Equal(Remote, (string?)conn.Data[2]!["session"]);
+        Assert.Equal("hello", (string?)conn.Data[2]!["text"]);
+        Assert.Null(conn.Data[2]!["principal"]);
+    }
+
+    [Fact]
+    public async Task A_local_reply_keeps_its_turn_marker_and_does_not_consult_the_fleet()
+    {
+        var conn = new Conn("agent:m/s", "sessions.reply");
+        var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", """{"session_id":"s","text":"hello"}"""));
+        var result = replies.Single()["result"]!["structuredContent"]!;
+        Assert.Equal("delivered", (string?)result["outcome"]);
+        Assert.NotNull(result["since"]);
+        Assert.Equal(["session.get", "session.reply"], conn.Ops);
+    }
+
+    [Theory]
+    [InlineData("0123456789abcdef")]
+    [InlineData("01234567-89ab-cdef-0123-456789abcdef")]
+    public async Task Remote_short_and_full_session_ids_send_only_to_the_matching_registry_node(string id)
+    {
+        var conn = RemoteHost();
+        var found = Found();
+        found["session"]!["sessionId"] = "01234567-89ab-cdef-0123-456789abcdef";
+        conn.Answer = op => op == "session.get" ? new JsonObject { ["missing"] = true } : op == "fleet.find" ? found
+            : new JsonObject { ["outcome"] = "delivered" };
+        var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"{{id}}","text":"hi"}"""));
+        Assert.Equal("delivered", (string?)replies.Single()["result"]!["structuredContent"]!["outcome"]);
+        Assert.Equal(id, (string?)conn.Data[1]!["sessionId"]);
+        Assert.Equal(Remote, (string?)conn.Data[2]!["session"]);
+    }
+
+    [Theory]
+    [InlineData("ambiguous")]
+    [InlineData("incomplete")]
+    [InlineData("unverified")]
+    [InlineData("wrong-node")]
+    [InlineData("wrong-trust")]
+    [InlineData("offline")]
+    [InlineData("bad-machine")]
+    public async Task A_remote_lookup_must_be_one_live_matching_own_account_target_or_nothing_is_sent(string failure)
+    {
+        var conn = RemoteHost();
+        var found = Found();
+        if (failure == "wrong-node") { found["session"]!["node"] = "agent_bridge_ffffffffffffffff"; }
+        else if (failure == "wrong-trust") { found["session"]!["trust"] = "unverified"; }
+        else if (failure == "offline") { found["session"]!["online"] = false; }
+        else if (failure == "bad-machine") { found["session"]!["machine"] = "display-name"; }
+        else { found["result"] = failure; }
+        conn.Answer = op => op == "session.get" ? new JsonObject { ["missing"] = true } : found;
+        var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"{{Remote}}","text":"hi"}"""));
+        Assert.Equal("refused", (string?)replies.Single()["result"]!["structuredContent"]!["outcome"]);
+        Assert.Equal(["session.get", "fleet.find"], conn.Ops);
+    }
+
+    [Theory]
+    [InlineData("fleet.find", McpFailure.Refused, "refused")]
+    [InlineData("fleet.find", McpFailure.Unavailable, "undeliverable")]
+    [InlineData("agent.send", McpFailure.Refused, "refused")]
+    [InlineData("agent.send", McpFailure.Unavailable, "unconfirmed")]
+    [InlineData("agent.send", McpFailure.Error, "unconfirmed")]
+    public async Task Remote_failures_keep_the_reason_and_never_retry_or_fall_back(string failingOp, McpFailure failure, string expected)
+    {
+        var conn = RemoteHost();
+        var answer = conn.Answer;
+        conn.Answer = op => op == failingOp ? throw new McpToolException("host reason", failure) : answer(op);
+        var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"{{Remote}}","text":"hi"}"""));
+        var result = replies.Single()["result"]!["structuredContent"]!;
+        Assert.Equal(expected, (string?)result["outcome"]);
+        Assert.Equal("host reason", (string?)result["reason"]);
+        Assert.Equal(failingOp == "agent.send" ? 3 : 2, conn.Ops.Count);
+    }
+
+    [Fact]
+    public async Task A_terminal_audit_failure_never_claims_that_the_remote_send_was_refused_before_delivery()
+    {
+        var conn = RemoteHost();
+        var answer = conn.Answer;
+        conn.Answer = op => op == "agent.send" ? throw new McpToolException(
+            "refused: auditUnwritable: the terminal agent audit outcome could not be written; the message may have been sent", McpFailure.Refused) : answer(op);
+        var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"{{Remote}}","text":"hi"}"""));
+        Assert.Equal("unconfirmed", (string?)replies.Single()["result"]!["structuredContent"]!["outcome"]);
+        Assert.Equal(["session.get", "fleet.find", "agent.send"], conn.Ops);
+    }
+
+    [Fact]
+    public async Task The_remote_send_is_audited_by_the_existing_handler_with_the_connections_credential_not_the_body()
+    {
+        var root = Directory.CreateTempSubdirectory("mcp-send-").FullName;
+        try
+        {
+            var store = new AgentCredentials(root, "test-machine");
+            var audit = new AgentAuditLog(root);
+            var channel = new AuditChannel();
+            var started = DateTimeOffset.UtcNow;
+            var token = store.Mint("caller", "launch", 100, started, AgentProtocol.ScopeRead);
+            var credential = store.Check(token, new ProcessAncestry([new PeerProcess(100, started, "agent.exe")], true)).Accepted!;
+            var principal = store.Accept(channel, credential).Principal;
+            var sender = new AuditSender();
+            var conn = RemoteHost();
+            var answer = conn.Answer;
+            conn.Handle = async (op, data) => op == "agent.send"
+                ? JsonSerializer.SerializeToElement(await LiteAgentSend.HandleAsync(store, sender, channel, JsonSerializer.SerializeToElement(data), windows: true, appendAttempt: audit.Append), ProtocolJson.Options)
+                : JsonSerializer.SerializeToElement(answer(op));
+            var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"{{Remote}}","text":"private message","principal":"person"}"""));
+            Assert.Equal("delivered", (string?)replies.Single()["result"]!["structuredContent"]!["outcome"]);
+            Assert.Same(credential, sender.Caller);
+            var lines = Directory.GetFiles(Path.Combine(root, AgentAuditLog.FolderName), "*.jsonl").SelectMany(File.ReadAllLines)
+                .Select(line => JsonSerializer.Deserialize<JsonElement>(line)).Where(line => line.TryGetProperty("action", out _)).ToArray();
+            Assert.Equal(["attempted", "delivered"], lines.Select(line => line.GetProperty("outcome").GetString()));
+            Assert.All(lines, line =>
+            {
+                Assert.Equal(principal, line.GetProperty("principal").GetString());
+                Assert.Equal("agent.send", line.GetProperty("action").GetString());
+                Assert.DoesNotContain("private message", line.GetRawText());
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    sealed class AuditSender : ILiteSender
+    {
+        public AgentCredential? Caller;
+        public Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
+        {
+            Caller = caller;
+            return Task.FromResult(new LiteOutcome(LiteKind.Delivered, null, "relay-request"));
+        }
+    }
+
+    sealed class AuditChannel : IProtocolChannel
+    {
+        public string PeerId => "fixture";
+        public string PeerName => "fixture";
+        public string PeerKind => "fixture";
+        public bool IsOpen => true;
+        public Task Closed => Task.Delay(Timeout.Infinite);
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
     }
 }
