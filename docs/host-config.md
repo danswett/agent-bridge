@@ -61,6 +61,16 @@ commands, durable request replay checks and actual-config revision/undo conflict
 checks. No receiver uses this seam yet, and no existing config-write or
 agent-session guard changes.
 
+Cooperating config writers take a profile-local exclusive `config.json.lock`
+file lease before reading and keep it through replacement: CLI set/unset and
+workspace changes, local-app patches, and migration/rollback config commits.
+Workspace admission retains its existing named mutex as well. The file lease
+also covers processes in different Windows sessions; contention refuses rather
+than reading an old file and later overwriting another person's choices.
+The future audited laneDelivery writer must hold this same lease across its
+snapshot, journal intent, config commit and terminal fact. This lease supplies
+serialization, not person authority, and does not change any caller guard.
+
 ## What is read at start, and what is read again
 
 A setting is read **once, when `serve` starts**, unless it is listed below. Editing it, breaking `config.json` or deleting
