@@ -13,6 +13,9 @@ internal static class HostBuildIdentityCommand
               the assembly; does not verify signing or publisher identity.
         """;
 
+    [QualityCommand("host-build-identity", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run([.. args], output);
+
     public static int Run(string[] args, TextWriter output)
     {
         if (args is ["--help"] or ["-h"])
