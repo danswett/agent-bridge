@@ -112,7 +112,9 @@ the change on this device, shows "Not fully synced", and drops nothing else. Row
 the order: fractional key, then device tag, then row key) live only on this device. A writer checks what
 it writes with the reader's rules (§6) and sends nothing a reader would refuse. A row left out of an object is not deleted: it is not a tombstone, and a device that
 holds it keeps it. A writer's ended rows and their day are its own input; which sessions are ended is
-a client's knowledge, never in the record. The code and vectors for this section are the next piece.
+a client's knowledge, never in the record. Writer vectors (`writer` and `marker.fit`) are in
+[vectors/order-records.json](vectors/order-records.json), replayed by `order-record.test.mjs`
+and `marker-record.test.mjs`.
 
 ## 6. A reader refuses
 
