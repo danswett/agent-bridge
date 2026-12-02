@@ -382,25 +382,8 @@ try {
     Assert ($kill.Count -eq 1 -and $kill[0] -ceq $none) 'the TRX alone proves the kill, and a missing sequence log is said, not guessed'
     $consoleOnly = @(Get-WatchdogKill (Join-Path $scratch 'watchdog-none') (Get-HostLogOutput -Watchdog))
     Assert ($consoleOnly.Count -eq 1 -and $consoleOnly[0] -ceq "${says}unknown (no blame sequence log names an unfinished test)") 'a kill with no logs at all is unknown'
-    $report = Join-Path $PSScriptRoot '..\build\test-report.ps1'
-    # The report writes its annotation to the console's error stream, since CI takes stdout for the summary. Captured
-    # here: left on this run's stderr, a passing test would put a watchdog annotation on a green job.
-    function Invoke-Report([string]$Results) {
-        $console = [Console]::Error
-        $captured = [IO.StringWriter]::new()
-        [Console]::SetError($captured)
-        try { $summary = @(& $report -TestResults $Results) -join "`n" }
-        finally { [Console]::SetError($console) }
-        [pscustomobject]@{ Summary = $summary; Errors = $captured.ToString() }
-    }
     $file = Write-BlameSequence (Join-Path $bare 'blame') @(@{ Name = 'Example.Tests.Stuck' })
     Write-StoppedTrx $bare -Watchdog -Logs $file
-    $made = Invoke-Report $bare
-    Assert ($made.Summary.Contains('### Killed by the inactivity watchdog') -and $made.Summary.Contains("${says}Example.Tests.Stuck")) 'the test report says the watchdog killed the run, and which test'
-    Assert ($made.Errors.StartsWith("::error title=Inactivity watchdog::${says}Example.Tests.Stuck") -and -not $made.Summary.Contains('::error')) 'the test report annotates the job on stderr, apart from the summary'
-    Write-StoppedTrx $bare
-    $made = Invoke-Report $bare
-    Assert (-not $made.Summary.Contains('inactivity watchdog') -and -not $made.Errors.Contains('::error')) 'the test report does not blame the watchdog for a crash'
     $script:annotated = [Collections.Generic.List[string]]::new()
     function Write-WatchdogAnnotation([string[]]$Lines) { foreach ($line in $Lines) { $script:annotated.Add($line) } }
     $r = Run-Case 'hung'

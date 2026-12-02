@@ -24,15 +24,20 @@ sealed unsafe partial class TrayIcon : IDisposable
     readonly Action open;
     readonly Action feedback;
     readonly Action quit;
+    readonly Func<IReadOnlyList<SessionWindowViewModel>> sessions;
+    readonly Action<SessionWindowViewModel> show;
     string tip = MainViewModel.TrayTip(0);
     bool added;
 
-    public TrayIcon(nint hwnd, string iconPath, Action open, Action feedback, Action quit)
+    public TrayIcon(nint hwnd, string iconPath, Action open, Action feedback, Action quit,
+        Func<IReadOnlyList<SessionWindowViewModel>>? sessions = null, Action<SessionWindowViewModel>? show = null)
     {
         this.hwnd = hwnd;
         this.open = open;
         this.feedback = feedback;
         this.quit = quit;
+        this.sessions = sessions ?? (() => []);
+        this.show = show ?? (_ => { });
         icon = LoadImageW(0, iconPath, 1, GetSystemMetrics(49), GetSystemMetrics(50), 0x10);
         taskbarCreated = RegisterWindowMessageW("TaskbarCreated");
         current = this;
@@ -86,8 +91,16 @@ sealed unsafe partial class TrayIcon : IDisposable
     void Menu()
     {
         var menu = CreatePopupMenu();
+        var windows = sessions();
         AppendMenuW(menu, MfString, CmdOpen, $"Open {Product.Name}");
         AppendMenuW(menu, MfString, CmdFeedback, "Send feedback");
+        if (windows.Count > 0) { AppendMenuW(menu, MfSeparator, 0, null); }
+        for (var i = 0; i < windows.Count; i++)
+        {
+            var window = windows[i];
+            var label = $"Show window: {window.Title} on {window.MachineName}".Replace("&", "&&", StringComparison.Ordinal);
+            AppendMenuW(menu, window.CanPress ? MfString : MfString | 1, (nuint)(100 + i), label);
+        }
         AppendMenuW(menu, MfSeparator, 0, null);
         AppendMenuW(menu, MfString, CmdQuit, "Quit (the host keeps running)");
         GetCursorPos(out var at);
@@ -95,7 +108,18 @@ sealed unsafe partial class TrayIcon : IDisposable
         SetForegroundWindow(hwnd);
         var cmd = TrackPopupMenu(menu, TpmReturnCmd | TpmRightButton, at.X, at.Y, 0, hwnd, 0);
         DestroyMenu(menu);
-        Run(cmd, open, feedback, quit);
+        if (cmd >= 100 && cmd - 100 < windows.Count) { show(windows[cmd - 100]); }
+        else { Run(cmd, open, feedback, quit); }
+    }
+
+    public void ShowInfo(string text)
+    {
+        var data = Data(0x10);
+        const string title = "Show window";
+        for (var i = 0; i < title.Length; i++) { data.InfoTitle[i] = title[i]; }
+        for (var i = 0; i < Math.Min(text.Length, 255); i++) { data.Info[i] = text[i]; }
+        data.InfoFlags = 1;
+        if (!Shell_NotifyIconW(NimModify, ref data)) { AppLog.Write("show window tray notification could not be displayed"); }
     }
 
     // The menu's choice to its action, apart from the Win32 menu so the self-test can run the

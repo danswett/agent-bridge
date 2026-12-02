@@ -1,6 +1,6 @@
 # The owner's release spacing (docs/app-windows.md, "Spacing"): a release goes out only once the
-# newest published release is 15 minutes old. Dot-sourced by publish-prerelease.ps1 and
-# publish-pending.ps1, which read the releases, published_at included, from GitHub's API.
+# newest published release is 15 minutes old. Dot-sourced by publish-prerelease.ps1, which
+# reads the releases, published_at included, from GitHub's API.
 $ReleaseSpacing = [TimeSpan]::FromMinutes(15)
 
 function Get-NewestRelease([object[]]$Releases, [DateTimeOffset]$Now) {

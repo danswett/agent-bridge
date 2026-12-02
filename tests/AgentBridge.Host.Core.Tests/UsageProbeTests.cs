@@ -1005,8 +1005,10 @@ public sealed class UsageProbeTests : IDisposable
         Assert.Equal(CodexProbeKind.Reading, (await RunToEnd(run)).Kind);
     }
 
-    [Fact]
-    public async Task Stopping_the_host_waits_for_a_Codex_probes_answers_and_its_grace_before_its_input_goes_with_it()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stopping_the_host_waits_for_a_Codex_probe_unless_it_is_an_update(bool update)
     {
         CodexUsed();
         var release = new TaskCompletionSource();
@@ -1016,19 +1018,22 @@ public sealed class UsageProbeTests : IDisposable
         await monitor.PassAsync();
         await Until(() => server.Received.Any(r => r.Method == "account/rateLimits/read"));
 
+        if (update) { monitor.AbandonProbesForUpdate(); }
         var stopping = monitor.DisposeAsync().AsTask();
+        time.Advance(TimeSpan.FromSeconds(11));
         await Task.Delay(100);
-        Assert.False(stopping.IsCompleted);
-        Assert.Contains(log, l => l.Contains("waiting up to 90 s for Codex's app-server", StringComparison.Ordinal));
+        Assert.False(codex.Running.IsCompleted);
+        Assert.Equal(update, stopping.IsCompleted);
+        if (!update) { Assert.Contains(log, l => l.Contains("waiting up to 90 s for Codex's app-server", StringComparison.Ordinal)); }
 
         release.SetResult();
         await Until(() => server.Answered == 4);
         var answeredAt = server.LastAnsweredAt;
         await AdvanceUntil(time, () => false, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(25));
-        // Answered, but still within the grace: the host has not gone, and the input is open.
-        Assert.False(stopping.IsCompleted);
+        // Ordinary shutdown still waits; the probe's input remains open in either mode.
+        Assert.Equal(update, stopping.IsCompleted);
         Assert.Null(launcher.Started.Single().InputClosedAt);
-        await AdvanceUntil(time, () => stopping.IsCompleted, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10));
+        await AdvanceUntil(time, () => launcher.Started.Single().InputClosedAt is not null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10));
         await stopping.WaitAsync(TimeSpan.FromSeconds(10));
         var probe = launcher.Started.Single();
         Assert.True(probe.InputClosedAt - answeredAt >= TimeSpan.FromSeconds(30), $"input closed {probe.InputClosedAt - answeredAt} after the last answer");
