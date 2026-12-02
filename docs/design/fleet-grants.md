@@ -1,5 +1,13 @@
 # Person-issued fleet launch and stop grants
 
+**Superseded fleet design direction, December 1, 2026, 21:35 PT:**
+[5054](https://github.com/danswett/agent-bridge/issues/5054) replaces per-process
+fleet grants with default-off standing lead-role permission. The 21:40 amendment
+adds fenced lead successors; see [the replacement plan](fleet-launch-by-role.md).
+The contract below is historical design and a reference for existing enforcement,
+not the new issuance workflow. Until replacement admission is wired and tested,
+old host/wire checks remain binding; this notice authorizes no bypass or rollout.
+
 **Status: design contract; implementation in progress, brief 246, updated November 21, 2026 (Pacific Time).**
 No code, grant issuance, policy change, rollout or tool retirement is authorized
 by this document. Implementation needs separately assigned briefs and review.
