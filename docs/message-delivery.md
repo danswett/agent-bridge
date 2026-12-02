@@ -82,8 +82,22 @@ Versioned AAD binds account, sender host/principal, target host/session/incarnat
 and request. Missing or changed target keys refuse visibly; no resealing occurs.
 Decryption is not sender authentication or delivery authority. The separate durable
 admission profile (sender proof/signature/hash and current account/kill/device/grant
-checks), key discovery/rotation and host lane adapter remain deferred. No priority,
+checks) and host lane adapter remain deferred. No priority,
 prompt approval, grant renewal or `agentStoreForwardV1` advertisement is enabled.
+
+`RelayTargetKeyStore` is an inert conditional store, rechecking an authenticated
+caller's current trusted roster on publish/lookup. Its hostSign low-S DER signature
+uses roster `Framing.F` over the v1 label, account, generation, host, invariant decimal
+key version and public ECDH point, in that order. Versions increase within that binding;
+same-version publication is idempotent. Missing keys return `key-unavailable`;
+a pinned version mismatch returns `key-changed`, never resealing an existing capsule.
+Fixed refusals: `record` (invalid shape), `account-mismatch`, `host-mismatch`,
+`generation-mismatch`, `device-unapproved`, `signature`, `version-rollback`,
+and `unavailable` (storage/contended CAS). State is shared through `IRosterStore`;
+reopening needs no local cache. No production trust source or wire handler is added.
+Serving hosts whose signer keys collide also refuse as `device-unapproved`.
+Record-version advances retain the roster ECDH key: replacing it changes host id
+under the capsule contract. Cross-identity key replacement and sender wiring remain deferred.
 
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
