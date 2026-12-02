@@ -1,0 +1,170 @@
+using System.Text.Json;
+using AgentBridge.Relay;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+namespace AgentBridge.Transport.Tests;
+
+public class RelayMessageHandlersTests
+{
+    const string Host = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Sender = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    static RelayMessageQueue Queue(IRosterStore store) => new(store, NullLogger<RelayMessageQueue>.Instance);
+    static RelayMessageHandlers Handler(IRosterStore store, Peer peer, FakeTimeProvider? clock = null) =>
+        new(Queue(store), peer, NullLogger<RelayMessageHandlers>.Instance, clock);
+    static Task Put(RelayMessageHandlers handler, Guid request, string session = "a") =>
+        handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-put", request, host = Host,
+            session, principal = "principal", capsule = "AQID", account = "8", senderHost = Host }));
+    static Task Subscribe(RelayMessageHandlers handler) =>
+        handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-subscribe" }));
+    static Task Ack(RelayMessageHandlers handler, Guid request, string session = "a") =>
+        handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-ack", request, host = Host, session }));
+    static string? State(Peer peer) => peer.Replies.Last().GetProperty("state").GetString();
+    static string? Error(Peer peer) => peer.Replies.Last().GetProperty("error").GetString();
+
+    [Fact]
+    public async Task Accept_is_committed_before_result_and_reopened_subscription_recovers_authenticated_binding()
+    {
+        var store = new Store(); var sender = new Peer(Sender); var request = Guid.NewGuid();
+        sender.OnSend = async () => Assert.Single(await Queue(store).PendingAsync("7", Host));
+        await Put(Handler(store, sender), request);
+        Assert.Equal("queued", State(sender));
+        Assert.NotNull(await Queue(store).LookupAsync("7", Host, Sender, "principal", request));
+        Assert.Null(await Queue(store).LookupAsync("8", Host, Host, "principal", request));
+        var host = new Peer(Host); await Subscribe(Handler(store, host));
+        Assert.Equal(request, Assert.Single(host.Deliveries).GetProperty("request").GetGuid());
+        Assert.Equal("AQID", host.Deliveries[0].GetProperty("capsule").GetString());
+    }
+
+    [Fact]
+    public async Task Failed_commit_never_accepts_and_identical_retry_keeps_one_receipt()
+    {
+        var store = new Store { Fail = true }; var peer = new Peer(Sender); var handler = Handler(store, peer);
+        var request = Guid.NewGuid(); await Put(handler, request);
+        Assert.Equal("unavailable", Error(peer)); Assert.Null(State(peer));
+        store.Fail = false; await Put(handler, request); await Put(handler, request);
+        Assert.Equal("queued", State(peer)); Assert.Equal(1, store.Inner.Writes);
+        await Put(handler, request, "changed");
+        Assert.Equal("request-conflict", Error(peer));
+    }
+
+    [Fact]
+    public async Task Racing_puts_keep_both_accepts_and_exhausted_CAS_never_accepts()
+    {
+        var store = new Store { Race = true }; var a = new Peer(Sender); var b = new Peer(Sender);
+        await Task.WhenAll(Put(Handler(store, a), Guid.NewGuid(), "a"), Put(Handler(store, b), Guid.NewGuid(), "b"));
+        Assert.Equal("queued", State(a)); Assert.Equal("queued", State(b));
+        Assert.Equal(2, (await Queue(store).PendingAsync("7", Host)).Count);
+        store.Conflict = true; await Put(Handler(store, a), Guid.NewGuid());
+        Assert.Equal("unavailable", Error(a)); Assert.Null(State(a));
+    }
+
+    [Fact]
+    public async Task Lost_ack_reoffers_with_bounded_backoff_and_FIFO_does_not_block_another_session()
+    {
+        var store = new Store(); var sender = Handler(store, new Peer(Sender)); var clock = new FakeTimeProvider();
+        var first = Guid.NewGuid(); var second = Guid.NewGuid(); var other = Guid.NewGuid();
+        await Put(sender, first); await Put(sender, second); await Put(sender, other, "b");
+        var host = new Peer(Host); var handler = Handler(store, host, clock); await Subscribe(handler);
+        Assert.Equal(new[] { first, other }, host.Deliveries.Select(d => d.GetProperty("request").GetGuid()));
+        clock.Advance(TimeSpan.FromSeconds(2)); await handler.ReconcileAsync();
+        Assert.Equal(4, host.Deliveries.Count);
+        clock.Advance(TimeSpan.FromSeconds(2)); await handler.ReconcileAsync();
+        Assert.Equal(4, host.Deliveries.Count);
+        await Ack(handler, other, "b"); await Ack(handler, first);
+        await handler.ReconcileAsync();
+        Assert.Equal(second, host.Deliveries.Last().GetProperty("request").GetGuid());
+        for (var i = 0; i < 6; i++) { clock.Advance(TimeSpan.FromSeconds(30)); await handler.ReconcileAsync(); }
+        Assert.Equal(7, host.Deliveries.Count(d => d.GetProperty("request").GetGuid() == second));
+        var reconnect = new Peer(Host); await Subscribe(Handler(store, reconnect, clock));
+        Assert.Equal(second, Assert.Single(reconnect.Deliveries).GetProperty("request").GetGuid());
+    }
+
+    [Fact]
+    public async Task Connected_replica_B_periodically_discovers_replica_A_accept_without_notification_or_reconnect()
+    {
+        var store = new Store(); var clock = new FakeTimeProvider(); var host = new Peer(Host);
+        using var lifetime = new CancellationTokenSource();
+        var b = Handler(store, host, clock); await Subscribe(b);
+        var worker = b.RunAsync(lifetime.Token);
+        try
+        {
+            Assert.False(worker.IsCompleted);
+            var request = Guid.NewGuid(); await Put(Handler(store, new Peer(Sender)), request);
+            Assert.Empty(host.Deliveries);
+            clock.Advance(TimeSpan.FromSeconds(2));
+            await host.Offered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(request, Assert.Single(host.Deliveries).GetProperty("request").GetGuid());
+        }
+        finally { lifetime.Cancel(); await worker; }
+    }
+
+    [Fact]
+    public async Task Only_approved_target_socket_can_ack_exact_session_and_failed_ack_commit_keeps_ciphertext()
+    {
+        var store = new Store(); var request = Guid.NewGuid();
+        await Put(Handler(store, new Peer(Sender)), request);
+        foreach (var peer in new[] { new Peer(Sender), new Peer(Host) { Kind = "app" }, new Peer(Host) { Approved = false } })
+        { await Ack(Handler(store, peer), request); Assert.NotNull(Error(peer)); }
+        var host = new Peer(Host); var handler = Handler(store, host);
+        await Ack(handler, request, "wrong"); Assert.Equal("request-conflict", Error(host));
+        store.Fail = true; await Ack(handler, request); Assert.Equal("unavailable", Error(host));
+        Assert.Equal("AQID", Convert.ToBase64String(Assert.Single(await Queue(store).PendingAsync("7", Host)).Message.Capsule));
+        store.Fail = false; await Ack(handler, request); await Ack(handler, request);
+        Assert.Equal("delivered-to-host", State(host)); Assert.Empty(await Queue(store).PendingAsync("7", Host));
+        await Put(Handler(store, new Peer(Sender)), request);
+        Assert.Equal(2, store.Inner.Writes);
+    }
+
+    [Fact]
+    public async Task Approval_is_rechecked_before_forwarding_and_disconnect_stops_periodic_reconciliation()
+    {
+        var store = new Store(); var host = new Peer(Host); var handler = Handler(store, host, new FakeTimeProvider());
+        await Subscribe(handler); Assert.Empty(host.Deliveries);
+        await Put(Handler(store, new Peer(Sender)), Guid.NewGuid());
+        host.Approved = false; await handler.ReconcileAsync(); Assert.Empty(host.Deliveries);
+        await Subscribe(handler); Assert.Equal("not-approved", Error(host));
+        var worker = handler.RunAsync(); Assert.False(worker.IsCompleted);
+        host.Lifetime.Cancel(); await worker;
+        host.Approved = true; await handler.ReconcileAsync(); Assert.Empty(host.Deliveries);
+    }
+
+    sealed class Peer(string device) : IRelayMessagePeer
+    {
+        public string Account => "7";
+        public string Device => device;
+        public string Kind { get; init; } = "host";
+        public bool Approved = true;
+        public readonly CancellationTokenSource Lifetime = new();
+        public CancellationToken Disconnected => Lifetime.Token;
+        public readonly List<JsonElement> Replies = [], Deliveries = [];
+        public readonly TaskCompletionSource Offered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Func<Task>? OnSend;
+        public Task<bool> ApprovedAsync(CancellationToken ct) => Task.FromResult(Approved);
+        public async Task SendAsync(object control, CancellationToken ct)
+        {
+            if (OnSend is not null) { await OnSend(); }
+            var json = JsonSerializer.SerializeToElement(control);
+            if (json.GetProperty("t").GetString() == "message-deliver") { Deliveries.Add(json); Offered.TrySetResult(); }
+            else { Replies.Add(json); }
+        }
+    }
+
+    sealed class Store : IRosterStore
+    {
+        public readonly MemoryRosterStore Inner = new();
+        public bool Fail, Conflict, Race;
+        int reads;
+        readonly TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<StoredRoster?> ReadAsync(string name, CancellationToken ct)
+        {
+            var snapshot = await Inner.ReadAsync(name, ct);
+            if (Race && Interlocked.Increment(ref reads) <= 2)
+            { if (reads == 2) { release.TrySetResult(); } await release.Task.WaitAsync(ct); }
+            return snapshot;
+        }
+        public Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct) =>
+            Fail ? throw new IOException() : Conflict ? Task.FromResult<string?>(null) : Inner.WriteAsync(name, body, etag, ct);
+        public Task<bool> DeleteAsync(string name, string etag, CancellationToken ct) => throw new NotSupportedException();
+    }
+}

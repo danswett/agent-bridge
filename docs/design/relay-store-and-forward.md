@@ -152,6 +152,9 @@ relay control handlers and subscription/reconnect reconciliation worker;
 host adapter above the landed durable lane; sender/key discovery and receipt
 lookup; then TTL/bounds, roster/ended-seat handling and rollout. Each PR stays
 below 400 whole lines.
+The inert `RelayMessageQueue` and per-socket `RelayMessageHandlers` cores are
+implemented, including periodic shared-store reconciliation and bounded retry.
+Production socket/admission adapters and worker lifecycle wiring remain deferred.
 Do not advertise the capability until all required production pieces exist.
 Mixed versions explicitly report unsupported; never downgrade an accepted
 durable message to legacy immediate typing or ask the sender to resend a new id.

@@ -64,11 +64,15 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
 
     // The host argument must be the acknowledging socket's authenticated device, not message input.
     public Task<Receipt> AcknowledgeAsync(string account, string host, Guid request, CancellationToken ct = default) =>
+        AcknowledgeAsync(account, host, request, null, ct);
+
+    public Task<Receipt> AcknowledgeAsync(string account, string host, Guid request, string? session, CancellationToken ct = default) =>
         ChangeAsync(account, host, entries =>
         {
             var index = entries.FindIndex(e => e.Request == request);
             if (index < 0) { throw new RelayQueueException("not-found"); }
             var entry = entries[index];
+            if (session is not null && entry.Session != session) { throw new RelayQueueException("request-conflict"); }
             if (entry.State == DeliveredToHost) { return (new Receipt(request, entry.State), false); }
             // Preserve the digest and binding after retirement so an old UUID cannot acquire new text.
             entries[index] = entry with { Capsule = null, State = DeliveredToHost };

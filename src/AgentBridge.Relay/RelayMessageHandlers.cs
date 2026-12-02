@@ -1,0 +1,126 @@
+using System.Net.WebSockets;
+using System.Text.Json;
+
+namespace AgentBridge.Relay;
+
+// Implemented only by an authenticated relay socket adapter, never deserialized from controls.
+public interface IRelayMessagePeer
+{
+    string Account { get; }
+    string Device { get; }
+    string Kind { get; }
+    CancellationToken Disconnected { get; }
+    Task<bool> ApprovedAsync(CancellationToken ct);
+    Task SendAsync(object control, CancellationToken ct);
+}
+
+// Inert per-socket core: no startup registration, backend, capability advertisement or wire caller.
+public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessagePeer peer,
+    ILogger<RelayMessageHandlers> log, TimeProvider? time = null)
+{
+    readonly TimeProvider clock = time ?? TimeProvider.System;
+    readonly SemaphoreSlim reconcile = new(1, 1);
+    readonly Dictionary<Guid, (long At, int Seconds)> retries = [];
+    volatile bool subscribed;
+
+    public async Task HandleAsync(JsonElement message, CancellationToken ct = default)
+    {
+        Guid.TryParse(Text(message, "request"), out var request);
+        string? state = null, error = null;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, peer.Disconnected);
+        try
+        {
+            await RequireApprovalAsync(lifetime.Token);
+            var type = Text(message, "t");
+            if (type == "message-subscribe")
+            {
+                subscribed = true;
+                await ReconcileAsync(lifetime.Token);
+            }
+            else
+            {
+                var host = Text(message, "host"); var session = Text(message, "session");
+                if (request == Guid.Empty || host is null || !Wire.IsDeviceId(host) || string.IsNullOrWhiteSpace(session))
+                { throw new RelayQueueException("bad-request"); }
+                if (type == "message-put")
+                {
+                    var capsule = Text(message, "capsule"); var principal = Text(message, "principal");
+                    if (string.IsNullOrWhiteSpace(principal) || capsule is null ||
+                        capsule.Length > 4 * ((RelayMessageQueue.MaxCapsuleBytes + 2) / 3))
+                    { throw new RelayQueueException("bad-request"); }
+                    var offer = new RelayMessageQueue.Offer(request, peer.Device, principal,
+                        session, Convert.FromBase64String(capsule));
+                    state = (await queue.AcceptAsync(peer.Account, host, offer, lifetime.Token)).State;
+                }
+                else if (type == "message-ack")
+                {
+                    if (!string.Equals(host, peer.Device, StringComparison.OrdinalIgnoreCase))
+                    { throw new RelayQueueException("not-target"); }
+                    state = (await queue.AcknowledgeAsync(peer.Account, peer.Device, request, session, lifetime.Token)).State;
+                }
+                else { throw new RelayQueueException("bad-request"); }
+            }
+        }
+        catch (RelayQueueException e) { error = e.Code; }
+        catch (Exception e) when (e is ArgumentException or FormatException) { error = "bad-request"; }
+        if (error is not null) { log.LogWarning("Relay message control refused: {Code}", error); }
+        await peer.SendAsync(new { t = "message-result", request, state, error }, lifetime.Token);
+    }
+
+    async Task RequireApprovalAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (peer.Kind != "host" || !await peer.ApprovedAsync(ct)) { throw new RelayQueueException("not-approved"); }
+    }
+
+    public async Task ReconcileAsync(CancellationToken ct = default)
+    {
+        if (!subscribed || peer.Disconnected.IsCancellationRequested) { return; }
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, peer.Disconnected);
+        await reconcile.WaitAsync(lifetime.Token);
+        try
+        {
+            await RequireApprovalAsync(lifetime.Token);
+            var heads = await queue.PendingAsync(peer.Account, peer.Device, lifetime.Token);
+            var live = heads.Select(d => d.Message.Request).ToHashSet();
+            foreach (var id in retries.Keys.Where(id => !live.Contains(id)).ToArray()) { retries.Remove(id); }
+            foreach (var delivery in heads)
+            {
+                var offer = delivery.Message;
+                var prior = retries.GetValueOrDefault(offer.Request);
+                if (prior.Seconds > 0 && clock.GetElapsedTime(prior.At) < TimeSpan.FromSeconds(prior.Seconds)) { continue; }
+                retries[offer.Request] = (clock.GetTimestamp(), prior.Seconds == 0 ? 2 : Math.Min(30, prior.Seconds * 2));
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5), clock);
+                using var send = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, timeout.Token);
+                try
+                {
+                    await RequireApprovalAsync(send.Token);
+                    await peer.SendAsync(new { t = "message-deliver", request = offer.Request, host = peer.Device,
+                        session = offer.Session, senderHost = offer.SenderHost, principal = offer.Principal,
+                        capsule = Convert.ToBase64String(offer.Capsule) }, send.Token).WaitAsync(send.Token);
+                }
+                catch (Exception e) when (e is WebSocketException or IOException or TimeoutException ||
+                    e is OperationCanceledException && !lifetime.IsCancellationRequested)
+                { log.LogWarning("Relay message offer unconfirmed"); }
+            }
+        }
+        catch (RelayQueueException e) { log.LogWarning("Relay message reconciliation refused: {Code}", e.Code); }
+        finally { reconcile.Release(); }
+    }
+
+    // The future socket adapter owns this task and awaits it on disconnect; no fire-and-forget timer.
+    public async Task RunAsync(CancellationToken ct = default)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, peer.Disconnected);
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2), clock);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(lifetime.Token)) { await ReconcileAsync(lifetime.Token); }
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+    }
+
+    static string? Text(JsonElement message, string name) =>
+        message.ValueKind == JsonValueKind.Object && message.TryGetProperty(name, out var value) &&
+        value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+}

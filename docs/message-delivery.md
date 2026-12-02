@@ -67,6 +67,11 @@ No runtime caller, backend registration or capability advertisement uses it.
 Its document ceiling and retained receipts are foundation bounds, not approved
 production retention or the complete never-full solution. Capsule/profile,
 relay wire/reconnect and durable host-lane integration remain separate slices.
+The unwired `RelayMessageHandlers` core now handles put/subscribe/ack controls on
+an authenticated-socket seam, with per-session offers and two-second shared-store
+reconciliation while connected. Missing acks back off to thirty seconds; only an
+approved target socket's exact-session ack commits retirement. The production
+socket adapter/worker lifecycle wiring, capsule/profile and host adapter remain deferred.
 Receipts are never purged: document bytes impose a permanent mailbox lifetime
 ceiling, often below 1024 entries. Production admission also requires receipt GC.
 
