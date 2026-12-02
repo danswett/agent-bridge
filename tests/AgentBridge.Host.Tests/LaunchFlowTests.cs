@@ -1798,6 +1798,7 @@ public abstract partial class LaunchFlowFixture
         public Exception? Throws;
         public Action? BeforeStart;
         public Action<StartSpec>? Connecting;
+        public Action<Started>? AfterStart;
         // The launcher hands its session to a process of its own (its pid + 3000) and exits.
         public bool HandsOn;
         public readonly string CodexId = "66666666-6666-4666-8666-666666666666";
@@ -1826,6 +1827,7 @@ public abstract partial class LaunchFlowFixture
             lock (Specs) { Specs.Add(spec); pid = ++next; Pids.Add(pid); if (!ExitsAtOnce) { running.Add(pid); } if (HandsOn) { running.Add(pid + 3000); } }
             if (Registers) { Register(spec, HandsOn ? pid + 3000 : pid); }
             var started = new Started(pid, DateTimeOffset.UtcNow);
+            AfterStart?.Invoke(started);
             return started;
         }
 

@@ -349,7 +349,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    workspace gets its worktree (below), a resume in one of this host's worktrees reuses it;
    either is locked until the session registers. Attachments are staged. The command line is
    built and checked for length (`refused`). The agent is started (`failed` if Windows will
-   not): a new console in a normal window (Width, above), the workspace as working directory, the host's environment.
+   not): a dedicated conhost with visibility from `launch.hiddenConsole` (hidden by default;
+   see [Terminal process isolation](#terminal-process-isolation)), the workspace as working directory, the host's environment.
 7. The launch is followed: every 500 ms, a discovery pass (during the first 60 s) and a look
    for its session; its window read every second for a startup question; its process checked.
    Registered: `started`, except for Copilot, which registers (its `inuse.<pid>.lock`) before
