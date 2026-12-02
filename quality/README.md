@@ -1161,6 +1161,16 @@ start within about a minute; a queue that grows is the signal to add runners or 
   member and variable forms that reach around them. It catches accidents and plain-text edits; it does not claim to stop
   deliberately obfuscated PowerShell by an author who can also edit the pin (review does). This lint passing is a precondition of setting
   `AB_CI_SELF_HOSTED` to `true`.
+
+  **Native capacity check:** build with `dotnet build tools/AgentBridge.Quality -c Release`, then run
+  `dotnet run --project tools/AgentBridge.Quality -c Release --no-build -- ab-ci-capacity --live`.
+  This read-only command uses gh's existing login (repository administration read), defaults to
+  `--repository danswett/agent-bridge --runs 30`, and reads at most that many queued and in-progress
+  runs per status. `--max-queued 0 --max-wait 60 --min-online 1` are the capacity defaults.
+  Exit 0 means the pool keeps up, 1 means capacity failed, 2 means it could not read;
+  more than 100 runners or jobs in a run is refused rather than trusting a truncated page.
+  Offline checks still accept `--runners FILE --jobs DIR` and optional `--now ISO-8601`.
+
   **The one alternative to the guard: a run by hand on main.** `(<guard>) || github.event_name == 'workflow_dispatch' &&
   github.ref == 'refs/heads/main' && inputs.use_ab_ci` may also reach the pool, to try it before `AB_CI_SELF_HOSTED` flips.
   `use_ab_ci` must be declared as a **boolean** `workflow_dispatch` input (`type: boolean, default: false`); the lint
