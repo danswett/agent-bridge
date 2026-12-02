@@ -11,21 +11,24 @@ static class ClaudeTypingProbe
           claude-typing-probe --target-pid PID --injector EXE [--sizes 400,1000,4500]
                               [--chunk 100] [--pause-ms 40]
               Manual probe: synthetic text in YOUR OWN disposable Claude/Codex console only.
-              Never submits Enter; reads the screen and clears the box after each probe and on exit.
+              Never submits Enter; reads the screen and clears the box after each probe and on normal exit.
               Build the injector first: dotnet build src/AgentBridge.Injector -c Release.
         """;
 
     [QualityCommand("claude-typing-probe", Usage, 12)]
-    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args.ToArray(), output);
+    internal static int Run(IReadOnlyList<string> args, TextWriter output) =>
+        Run(args, output, Console.Error, (injector, pid, script, screen, failure) =>
+            InjectAsync(injector, pid, script, screen, failure).GetAwaiter().GetResult(), Thread.Sleep);
 
-    internal static int Run(string[] args, TextWriter output)
+    internal static int Run(IReadOnlyList<string> args, TextWriter output, TextWriter error,
+        Func<string, int, string, bool, Action<int>, IReadOnlyList<string>> inject, Action<int> sleep)
     {
         if (args is ["--help"] or ["-h"]) { output.WriteLine(Usage); return 0; }
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (var i = 0; i < args.Length; i++)
+        for (var i = 0; i < args.Count; i++)
         {
             if (args[i] is not ("--target-pid" or "--injector" or "--sizes" or "--chunk" or "--pause-ms")
-                || i + 1 == args.Length || !options.TryAdd(args[i], args[++i]))
+                || i + 1 == args.Count || !options.TryAdd(args[i], args[++i]))
                 throw new ArgumentException(Usage);
         }
         int Number(string value, int minimum) =>
@@ -38,11 +41,11 @@ static class ClaudeTypingProbe
         var chunk = Number(options.GetValueOrDefault("--chunk") ?? "100", 1);
         var pause = Number(options.GetValueOrDefault("--pause-ms") ?? "40", 0);
         var failed = false;
-        Execute(sizes, chunk, pause, output, (script, screen) => InjectAsync(injector, pid, script, screen, code =>
+        Execute(sizes, chunk, pause, output, (script, screen) => inject(injector, pid, script, screen, code =>
         {
-            Console.Error.WriteLine($"claude-typing-probe: the injector failed (exit {code}); continuing probes and clearing");
+            error.WriteLine($"claude-typing-probe: the injector failed (exit {code}); continuing probes and clearing");
             failed = true;
-        }).GetAwaiter().GetResult(), Thread.Sleep);
+        }), sleep);
         return failed ? 1 : 0;
     }
 
@@ -94,7 +97,8 @@ static class ClaudeTypingProbe
         {
             if (rows[r].Contains("Pasted text #", StringComparison.OrdinalIgnoreCase)) { placeholder = true; continue; }
             if (!Regex.IsMatch(rows[r], @"^(>|\s)\s?[\[\]0-9-]+$|^>\s*$")) break;
-            joined = rows[r][2..] + joined;
+            var row = rows[r];
+            joined = (row.Length > 2 ? row[2..] : "") + joined;
         }
         var markers = Regex.Matches(joined, @"\[(\d{4})\]").Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).ToArray();
         return string.Format(CultureInfo.InvariantCulture, "{0,-14} placeholder={1,-5} first={2,4} last={3,4} markers={4}",

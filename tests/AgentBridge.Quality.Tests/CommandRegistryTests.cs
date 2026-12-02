@@ -80,7 +80,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
           claude-typing-probe --target-pid PID --injector EXE [--sizes 400,1000,4500]
                               [--chunk 100] [--pause-ms 40]
               Manual probe: synthetic text in YOUR OWN disposable Claude/Codex console only.
-              Never submits Enter; reads the screen and clears the box after each probe and on exit.
+              Never submits Enter; reads the screen and clears the box after each probe and on normal exit.
               Build the injector first: dotnet build src/AgentBridge.Injector -c Release.
         """;
 

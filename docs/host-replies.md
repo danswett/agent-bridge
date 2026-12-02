@@ -327,7 +327,10 @@ detection depends on timing, so a machine that still folds a chunked reply shows
 Build the injector first with `dotnet build src/AgentBridge.Injector -c Release`.
 Defaults are `--sizes 400,1000,4500 --chunk 100 --pause-ms 40`: each size runs as one
 burst and then paced chunks, waits 800 ms, reports placeholders and visible markers,
-and clears the box (also on failure). The native command launches the injector directly,
+and attempts to clear the box after each probe and on ordinary failures. Forced
+termination or Ctrl+C can leave synthetic text behind; inspect the disposable console.
+Trimmed empty prompt rows are reported as zero markers rather than aborting later probes.
+The native command launches the injector directly,
 with a 120-second deadline per call; it does not launch PowerShell. Offline regression
 tests exercise the plans and screen reader without touching a console.
 Nonzero injector exits are reported on stderr without skipping the remaining probes

@@ -37,8 +37,58 @@ public sealed class ClaudeTypingProbeTests
     public void Screen_uses_last_rule_joins_wrapped_markers_and_detects_paste_placeholder()
     {
         var result = ClaudeTypingProbe.Summarize("sample",
-            ["  [9999]", new string('\u2500', 10), "not input", "  [000", "  7]-", "  [Pasted text #1]", "> ", new string('\u2500', 10)]);
+            ["  [9999]", new string('\u2500', 10), "not input", "  [000", "  7]-", "  [Pasted text #1]", ">", new string('\u2500', 10)]);
         Assert.Equal("sample         placeholder=True  first=   7 last=   7 markers=1", result);
+    }
+
+    [Theory]
+    [InlineData(">")]
+    [InlineData("> ")]
+    public void Empty_prompt_with_or_without_trimmed_space_reports_zero_markers(string prompt)
+    {
+        Assert.Equal("empty          placeholder=False first=     last=     markers=0",
+            ClaudeTypingProbe.Summarize("empty", [prompt, new string('\u2500', 10)]));
+    }
+
+    [Fact]
+    public void Trimmed_empty_prompt_does_not_abort_remaining_probe_sizes()
+    {
+        using var output = new StringWriter();
+        ClaudeTypingProbe.Execute([1, 15], 10, 40, output, (_, screen) =>
+            screen ? ["row " + B64(">"), "row " + B64(new string('\u2500', 10))] : [], _ => { });
+        var summaries = output.ToString().Split('\n').Where(line => line.Contains("markers=", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(4, summaries.Length);
+        Assert.All(summaries, line => Assert.Contains("markers=0", line));
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void Nonzero_injector_exit_reports_failure_without_skipping_probes_or_clear_passes(int failureCall)
+    {
+        var calls = new List<(string Script, bool Screen)>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = ClaudeTypingProbe.Run(["--target-pid", "123", "--injector", "unused", "--sizes", "1,15"],
+            output, error, (injector, pid, script, screen, failure) =>
+            {
+                Assert.Equal("unused", injector);
+                Assert.Equal(123, pid);
+                calls.Add((script, screen));
+                if (calls.Count - 1 == failureCall) failure(23);
+                return screen ? ["row " + B64(">"), "row " + B64(new string('\u2500', 10))] : [];
+            }, _ => { });
+        Assert.Equal(failureCall < 0 ? 0 : 1, exit);
+        Assert.Equal(failureCall < 0 ? "" :
+            "claude-typing-probe: the injector failed (exit 23); continuing probes and clearing\n",
+            error.ToString().ReplaceLineEndings("\n"));
+        Assert.Equal(28, calls.Count);
+        Assert.Equal(4, calls.Count(call => call.Screen));
+        var clear = "agent-bridge-keys 2\n" + string.Concat(Enumerable.Repeat("send " + B64(new string('\u0015', 4)) + " 0 0 80\n", 40));
+        Assert.Equal(20, calls.Count(call => call.Script == clear && !call.Screen));
+        Assert.Equal(4, output.ToString().Split('\n').Count(line => line.Contains("markers=0", StringComparison.Ordinal)));
     }
 
     [Fact]
