@@ -23,10 +23,15 @@ interface IGitHub
 /// statuses but not read checks (docs/merge-rule-app.md).
 /// </summary>
 /// <param name="exec">Runs gh: its exit code, stdout and stderr. A test hands in its own; the default starts the gh process.</param>
-sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, string Err)>? exec = null) : IGitHub
+/// <param name="delay">Waits between transient read attempts; injectable so tests do not sleep.</param>
+/// <param name="log">Logs a recovered read's attempt count.</param>
+sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, string Err)>? exec = null,
+    Action<TimeSpan>? delay = null, Action<string>? log = null) : IGitHub
 {
     public static readonly GhCli Instance = new();
     readonly Func<IReadOnlyList<string>, string?, (int Exit, string Out, string Err)> run = exec ?? RunProcess;
+    readonly Action<TimeSpan> wait = delay ?? Thread.Sleep;
+    readonly Action<string> write = log ?? Console.Error.WriteLine;
 
     public JsonDocument GraphQL(string query, IReadOnlyDictionary<string, object> variables)
     {
@@ -74,6 +79,25 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
         exit != 0 ? stderr.Contains("unexpected end of JSON input", StringComparison.OrdinalIgnoreCase) || stderr.Contains("unexpected EOF", StringComparison.OrdinalIgnoreCase)
             : body && string.IsNullOrWhiteSpace(stdout);
 
+    static readonly Regex PermanentHttp = new(@"\bHTTP (?!(?:50[0-4]|429)\b)[0-9]{3}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    static readonly Regex Transient = new(@"\bHTTP (?:50[0-4]|429)\b|\bconnection reset\b|\btimeout\b|\btimed out\b|\bEOF\b|TLS handshake|tls: handshake|context deadline exceeded|secondary rate limit",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    static readonly Regex RetryAfter = new(@"(?:^|\n)\s*Retry-After:\s*([^\r\n]+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
+    static TimeSpan Backoff(string stderr, int attempt)
+    {
+        var fallback = TimeSpan.FromSeconds(attempt == 1 ? 2 : 5);
+        var header = RetryAfter.Match(stderr);
+        if (!header.Success)
+            return fallback;
+        var value = header.Groups[1].Value.Trim();
+        if (double.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var seconds) && seconds >= 0)
+            return TimeSpan.FromSeconds(Math.Min(seconds, 30));
+        if (DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at))
+            return TimeSpan.FromSeconds(Math.Clamp((at - DateTimeOffset.UtcNow).TotalSeconds, 0, 30));
+        return fallback;
+    }
+
     // body: a read whose answer is JSON, so an empty one is a failure. A POST (a status) is never asked for again: it may have gone.
     string Run(IEnumerable<string> args, string? token = null, bool body = false)
     {
@@ -86,9 +110,19 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
             var (exit, stdout, stderr) = run(list, token);
             var label = $"gh {string.Join(' ', list.Take(4))}";
             if (exit == 0 && !(body && string.IsNullOrWhiteSpace(stdout)))
+            {
+                if (attempts > 1)
+                    write($"gh body read succeeded after {attempts} attempts");
                 return stdout;
-            if (retry && attempts == 1 && Truncated(exit, stdout, stderr, body))
+            }
+            var truncated = Truncated(exit, stdout, stderr, body);
+            if (retry && attempts < 3 && !PermanentHttp.IsMatch(stderr)
+                && (truncated ? attempts == 1 : exit != 0 && Transient.IsMatch(stderr)))
+            {
+                if (!truncated || RetryAfter.IsMatch(stderr))
+                    wait(Backoff(stderr, attempts));
                 continue;
+            }
             var after = attempts > 1 ? $" after {attempts} attempts" : "";
             throw new InvalidOperationException(exit == 0
                 ? $"{label} returned an empty response{after}"

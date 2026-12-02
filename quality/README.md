@@ -709,7 +709,12 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      between evaluations, so a run unreadable on both reads of one evaluation is skipped even if the outage was brief: that is the limit.
      A run with no creation time is never skipped. The newest readable run is then judged, so a newer readable failed run still blocks.
      The gh call itself asks once more when gh reports a truncated response ("unexpected end of JSON input") or an empty body, and a
-     failure says what gh said and how often it was asked; a 404 or other clean status, and every status post, are asked once.
+     failure says what gh said and how often it was asked. Other transient body-read failures (HTTP 500-504/429,
+     secondary rate limits, connection resets, timeouts, EOF or TLS handshakes) get at most three total attempts,
+     waiting 2 then 5 seconds; Retry-After seconds or dates override that wait, capped at 30 seconds.
+     A recovered read logs its attempt count. HTTP 401/403/404/422, other permanent errors and every status post
+     are never retried, even when their message also mentions a transient failure. The truncated-body retry
+     remains limited to one immediate retry, within the same three-attempt overall bound.
      **A run that relied on a parent is green only if that parent is (#2454, item A).** A main run's plan job records `plan-base: base=<sha>
      relied-parent=<sha|none>`; a run whose record names an in-flight parent counts green only if that parent, and the parent it relied on, back
      to a run that relied on none, is green by this same rule. A parent that failed, was cancelled, was skipped, has no CI run, or is still
