@@ -198,6 +198,8 @@ The host's exact-prompt driver arm supplies trusted sender metadata to live and
 history clients; neither header text nor an unverified journal-looking prefix
 can promote a person's prompt. The envelope kernel below remains an audit/parser
 contract, not the production agent UI frame or an independently wired UI verifier.
+Restart-recovered durable offers retain that kernel frame without restoring the
+memory-only driver arm; clients do not promote them to trusted agent prompts from text.
 
 `[ab:from=<sender>|id=<id>|seq=<lane><n>|at=<time>|pri=<urgent|normal|fyi>|n=<chars>] <text>`, one line. No target field: delivery is to the session the host already resolved by ID.
 - **Audit formatter and parser** in `AgentBridge.Protocol` (`DeliveryEnvelope`).
