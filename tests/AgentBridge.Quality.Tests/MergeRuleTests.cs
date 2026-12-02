@@ -1502,15 +1502,45 @@ public class MergeRuleTests
         finally { File.Delete(config); }
     }
 
+    [Fact]
+    public void An_unchanged_drain_uses_no_status_slots_after_the_last_pending_success_pair()
+    {
+        var used = 998;
+        var pr = GraphQLPullRequest(Head);
+        var current = new Dictionary<int, string> { [42] = pr };
+        var github = new FakeGitHub(pr, byNumber: current, onPost: sha =>
+        {
+            if (sha == MainCommit && used++ >= 1000) throw new InvalidOperationException("status limit");
+            if (sha == Head) current[42] = GraphQLPullRequest(Head, mergeRule:
+                ("success", "Copilot reviewed abcdef0; every check passed; independent review on file"));
+        });
+        var config = WriteConfig();
+        try
+        {
+            string[] args = ["--all", "--config", config, "--post"];
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            Assert.Equal(1000, used);
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            Assert.Equal(1000, used);
+            Assert.Single(github.Posted);
+        }
+        finally { File.Delete(config); }
+    }
+
     [Theory]
+    [InlineData(-1)]
     [InlineData(0)]
     [InlineData(1)]
-    public void A_failed_checkpoint_post_withholds_success_until_invalidation_is_durable(int failPost)
+    public void A_failed_checkpoint_read_or_post_withholds_success_until_invalidation_is_durable(int failPost)
     {
         var checkpoint = 0;
         var github = new FakeGitHub(GraphQLPullRequest(Head), onPost: sha =>
         {
             if (sha == MainCommit && checkpoint++ == failPost) throw new InvalidOperationException("checkpoint unavailable");
+        }, beforeRest: path =>
+        {
+            if (failPost == -1 && path.Contains($"/commits/{MainCommit}/statuses", StringComparison.Ordinal))
+                throw new JsonException("checkpoint unreadable");
         });
         var config = WriteConfig();
         try
@@ -1540,7 +1570,7 @@ public class MergeRuleTests
             Assert.Equal(0, MergeRuleCommand.Run([.. scope, "--config", config, "--post"], new StringWriter(), github, OnMain));
             Assert.DoesNotContain(github.Posted, p => p.Contains(" success merge-rule ", StringComparison.Ordinal));
             Assert.Contains(github.Posted, p => p.StartsWith($"{Head} failure merge-rule Main is red", StringComparison.Ordinal));
-            Assert.Equal("success", github.Checkpoints.Last().State);
+            Assert.Equal(scoped ? [] : ["pending", "pending", "success"], github.Checkpoints.Select(c => c.State));
         }
         finally { File.Delete(config); }
     }
@@ -1663,7 +1693,7 @@ public class MergeRuleTests
             Assert.Equal(0, MergeRuleCommand.Run([scope, value, "--config", config, "--post"], new StringWriter(), github, OnMain));
             Assert.Equal(2, github.Posted.Count(p => p.Contains(" failure merge-rule Main is red", StringComparison.Ordinal)));
             Assert.Equal(2, github.Posted.Count(p => p.Contains(" success merge-rule ", StringComparison.Ordinal)));
-            Assert.Equal("success", github.Checkpoints.Last().State);
+            Assert.Empty(github.Checkpoints);
         }
         finally { File.Delete(config); }
     }
@@ -1710,7 +1740,7 @@ public class MergeRuleTests
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void Dry_runs_never_checkpoint_and_scoped_or_unfetched_main_drains_never_complete(bool post, bool unfetched)
+    public void Scoped_runs_never_checkpoint_even_when_main_is_unfetched(bool post, bool unfetched)
     {
         var github = new FakeGitHub(GraphQLPullRequest(Head));
         var config = WriteConfig();
@@ -1718,10 +1748,9 @@ public class MergeRuleTests
         {
             string[] args = ["--sha", Head, "--config", config, "--allow-non-main", .. post ? new[] { "--post" } : []];
             MergeRuleCommand.CheckoutFacts Checkout(string _) => new(Older, unfetched ? null : MainCommit, false);
-            Assert.Equal(post && unfetched ? 1 : 0, MergeRuleCommand.Run(args, new StringWriter(), github, Checkout));
-            Assert.DoesNotContain(github.Checkpoints, c => c.State == "success");
-            Assert.Equal(post && !unfetched ? 1 : 0, github.Checkpoints.Count);
-            Assert.Equal(post && !unfetched ? 1 : 0, github.Posted.Count);
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, Checkout));
+            Assert.Empty(github.Checkpoints);
+            Assert.Equal(post ? 1 : 0, github.Posted.Count);
         }
         finally { File.Delete(config); }
     }
@@ -4657,6 +4686,9 @@ public class MergeRuleTests
                     return JsonDocument.Parse(JsonSerializer.Serialize(new[] { new { title = "plan-base", message = record, annotation_level = "notice" } }));
                 return JsonDocument.Parse(annotations);
             }
+            if (path.Contains($"/commits/{MainCommit}/statuses", StringComparison.Ordinal))
+                return JsonDocument.Parse(JsonSerializer.Serialize(Checkpoints.AsEnumerable().Reverse().Select(c =>
+                    new { context = "merge-rule-generation", state = c.State, description = c.Generation, creator = new { login = "github-actions[bot]" } })));
             if (failStatuses && path.Contains("/statuses", StringComparison.Ordinal))
                 throw new InvalidOperationException("gh: HTTP 502");
             return JsonDocument.Parse(path.Contains("/statuses", StringComparison.Ordinal)

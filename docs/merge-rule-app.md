@@ -25,12 +25,12 @@ request's workflow can reach the key.
 - No webhook, no user authorization, installed on this account's `agent-bridge` only.
 - Reading pull requests, checks, workflow runs and labels stays with the workflow's own
   read-only `GITHUB_TOKEN`; the App's token is used only to post (`MERGE_RULE_POST_TOKEN`).
-  It also posts `merge-rule-generation` pending/success checkpoints on origin/main's commit,
-  even under `--allow-non-main`. Pending retires the previous completed generation before head
-  successes; if that post fails, only failure/error revocations may be posted. A fresh main
+  An `--all` writer reuses unchanged authorized `merge-rule-generation` pending/success checkpoints,
+  otherwise posts pending on origin/main, even under `--allow-non-main`; scoped runs post none, even widened.
+  Unreadable/failed invalidation withholds head successes but permits failure/error revocations. A fresh main
   probe precedes final PR revalidation for each head success and completes each full drain even after errors;
   changed evidence restarts it without narrowing an already widened scope. Only a complete,
-  error-free full drain records success. The fingerprint includes
+  error-free `--all` drain records success, without reposting an identical success. The fingerprint includes
   gating facts, not diagnostic logs or non-gating progress; probe costs appear in `API` output.
   Checkpoint events are ignored by the workflow; admission and sweep scheduling are unchanged.
 

@@ -390,17 +390,23 @@ static class MergeRuleCommand
             try
             {
                 if (origin.BaseCommit is null) throw new InvalidOperationException("main's commit is not fetched");
+                var current = RestPages(session, $"repos/{slug}/commits/{origin.BaseCommit}/statuses")
+                    .FirstOrDefault(s => s.GetProperty("context").GetString() == "merge-rule-generation"
+                        && Login(s.GetProperty("creator")) == config.StatusPoster);
+                if (current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
+                    && current.GetProperty("state").GetString() is "pending" or "success"
+                    && (state == "pending" || current.GetProperty("state").GetString() == state)) return true;
                 github.PostStatus(slug, origin.BaseCommit, state, "merge-rule-generation", generation, options.GetValueOrDefault("target-url"));
                 return true;
             }
-            catch (InvalidOperationException e)
+            catch (Exception e) when (IsReadFailure(e))
             {
                 problems++;
                 output.WriteLine($"::warning::merge-rule: generation checkpoint not posted ({e.Message}); heads are still judged.");
                 return false;
             }
         }
-        var invalidated = !post || Checkpoint("pending");
+        var invalidated = !post || !options.ContainsKey("all") || Checkpoint("pending");
         bool EvidenceChanged()
         {
             // A probe cannot reuse settled answers from the generation being drained.
@@ -534,7 +540,7 @@ static class MergeRuleCommand
         if (post && (options.ContainsKey("all") || widened))
         {
             dirty = dirty || EvidenceChanged();
-            if (!dirty && drained && problems == 0) Checkpoint("success");
+            if (!dirty && drained && problems == 0 && options.ContainsKey("all")) Checkpoint("success");
             if (dirty) output.WriteLine("Main evidence changed during the drain; judging again before releasing the writer.");
         }
         if (prs.Count == 0 && !(options.ContainsKey("pr") && !widened))
