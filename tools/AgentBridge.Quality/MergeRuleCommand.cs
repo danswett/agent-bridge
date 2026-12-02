@@ -330,14 +330,15 @@ static class MergeRuleCommand
         Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead = null)
     {
         var result = 0;
+        var widened = false;
         bool dirty;
-        do { result |= RunPass(args, output, github, checkout, utcNow, variable, startRead, out dirty); } while (dirty);
+        do { result |= RunPass(args, output, github, checkout, utcNow, variable, startRead, ref widened, out dirty); } while (dirty);
         return result;
     }
 
     static int RunPass(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout,
         Func<DateTimeOffset>? utcNow, Func<string, string?>? variable,
-        Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead, out bool dirty)
+        Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead, ref bool widened, out bool dirty)
     {
         dirty = false;
         var clock = Stopwatch.StartNew();
@@ -417,9 +418,10 @@ static class MergeRuleCommand
         // run for another pull request or head may have been displaced (GitHub keeps one waiting
         // run per concurrency group), and its success, posted while main was green, mustn't stand
         // while main is red. Posts that wouldn't change a verdict are skipped, so this is cheap.
-        var widened = (options.ContainsKey("pr") || options.ContainsKey("sha")) && session.Main.State != "success";
+        widened |= (options.ContainsKey("pr") || options.ContainsKey("sha")) && session.Main.State != "success";
         if (widened)
-            output.WriteLine($"Main isn't green ({session.Main.State}): judging every open pull request, not only the one asked for.");
+            output.WriteLine(session.Main.State == "success" ? "Retaining full-drain scope after main recovered."
+                : $"Main isn't green ({session.Main.State}): judging every open pull request, not only the one asked for.");
         List<PullRequestFacts> prs;
         string? listCut = null;
         if (!widened && options.TryGetValue("pr", out var number))

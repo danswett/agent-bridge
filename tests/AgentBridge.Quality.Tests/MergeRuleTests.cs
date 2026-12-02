@@ -1608,6 +1608,30 @@ public class MergeRuleTests
         finally { release.Set(); File.Delete(config); }
     }
 
+    [Theory]
+    [InlineData("--sha", Head)]
+    [InlineData("--pr", "42")]
+    public void A_widened_scoped_pass_keeps_draining_every_head_after_main_recovers(string scope, string value)
+    {
+        var a = GraphQLPullRequest(Head, number: 42);
+        var b = GraphQLPullRequest(Older, number: 7);
+        FakeGitHub? github = null;
+        github = new FakeGitHub(a, listed: [a, b], byNumber: new Dictionary<int, string> { [42] = a, [7] = b },
+            mainRuns: MainRuns((5, "completed", "failure", 1)), onPost: sha =>
+            {
+                if (sha != MainCommit) github!.CurrentRuns = MainRuns((5, "completed", "success", 2));
+            });
+        var config = WriteConfig();
+        try
+        {
+            Assert.Equal(0, MergeRuleCommand.Run([scope, value, "--config", config, "--post"], new StringWriter(), github, OnMain));
+            Assert.Equal(2, github.Posted.Count(p => p.Contains(" failure merge-rule Main is red", StringComparison.Ordinal)));
+            Assert.Equal(2, github.Posted.Count(p => p.Contains(" success merge-rule ", StringComparison.Ordinal)));
+            Assert.Equal("success", github.Checkpoints.Last().State);
+        }
+        finally { File.Delete(config); }
+    }
+
     [Fact]
     public void Only_gate_relevant_changes_invalidate_the_completed_generation()
     {
