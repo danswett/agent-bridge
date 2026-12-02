@@ -1,11 +1,8 @@
 namespace AgentBridge.Host.Fleet;
 
-// One read shared by every local caller (docs/design/fleet-session-registry.md "One registry read for
-// every local caller", #1396). A host has one relay connection and the relay answers one registry read
-// at a time per socket's budget, so readers that arrive while a read is in flight wait for it, and a
-// result younger than `freshness` (monotonic clock) answers the next reader. A failed read is never kept,
-// and a different connection never sees another's answer. A caller's cancellation stops only its own wait.
-// `fresh` readers (the name fence, name-uniqueness checks) never share: they start their own read.
+// Legacy single-flight helper, retained with its tests but no longer used by RelayFleetRoster.
+// Its `fresh` bypass and monotonic reuse window are not the current fleet-read contract;
+// connection-local publication freshness is documented in docs/design/local-fleet-registry.md.
 sealed class SharedRead<T>(TimeProvider clock, TimeSpan freshness)
 {
     readonly object gate = new();

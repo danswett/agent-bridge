@@ -48,6 +48,7 @@ public sealed class AgentLiteDeliveryTests
         public readonly List<KeyPlan> Plans = [];
         int reads;
         public readonly List<ReplyRequest> Typed = []; public readonly List<string> Log = [];
+        public ReplyRequest? LastReply;
         public readonly FakeTimeProvider Clock = new(); public readonly LiteLaunchLog Launches;
         public DateTimeOffset ProcessAt = DateTimeOffset.UnixEpoch;
         public SessionDrivers? Drivers;
@@ -57,7 +58,7 @@ public sealed class AgentLiteDeliveryTests
         BusyQueueStore? busyStore;
         public BusyQueueStore Store => busyStore ??= new(Clock);
         public Fixture() => Launches = new(id => id == Target && Exists ? new SessionProcess(ProcessId, ProcessAt) : null);
-        public LiteDeliver Build(DeliveryLaneScheduler? lane = null, LaneComposition? composition = null) => new([
+        public LiteDeliver Build(DeliveryLaneScheduler? lane = null, LaneComposition? composition = null, LaneNoticeSink? notices = null) => new([
             new ForcedAskGate(Launches),
             new AllowlistedAllTargetsGate(Launches, () => new AgentMessagingSettings
             {
@@ -70,7 +71,7 @@ public sealed class AgentLiteDeliveryTests
             var launch = Launches.Capture(id);
             return () => FenceCurrent && launch is not null && Launches.Capture(id) == launch;
         },
-            account: lane is null && composition is null ? null : () => Account) { Lane = lane, Composition = composition, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null };
+            account: lane is null && composition is null ? null : () => Account) { Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
         public long Revision => 0; public SessionList List(string? cursor = null) => new([], 0);
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
@@ -96,6 +97,7 @@ public sealed class AgentLiteDeliveryTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask; public bool Available => true;
         public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken ct = default, DeliveryWatch? watch = null)
         {
+            LastReply = request;
             // As ReplyService: the fence is run once the typing slot is held, and a stale one types nothing.
             OnReply?.Invoke();
             OnWait?.Invoke(request.Text!);
@@ -131,6 +133,26 @@ public sealed class AgentLiteDeliveryTests
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flagNow?.Invoke() ?? flag }, () => true,
         new DeliveryGate(), f, new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
         "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)));
+
+    [Theory]
+    [InlineData("first line\nsecond line", "first line")]
+    [InlineData("@file\r\nsecond line", "(at)file")]
+    [InlineData("\nsecond line", "")]
+    public async Task Lane_queue_previews_keep_the_first_line_without_changing_the_escaped_delivery(string text, string preview)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var result = await f.Build(composition: lane).DeliverAsync(Envelope(text), text, default);
+        Assert.Equal(LiteKind.Pending, result.Outcome);
+        Assert.Equal(preview, Assert.Single(lane.ReadQueue(Target).Messages).Preview);
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        var delivered = Assert.Single(f.Typed).Text!;
+        Assert.Contains("second line", delivered);
+        Assert.DoesNotContain("\n", delivered);
+        Assert.DoesNotContain("\r", delivered);
+        Assert.DoesNotContain("@file", delivered);
+    }
 
     [Fact]
     public async Task With_the_lane_flag_off_a_Copilot_send_types_through_the_legacy_path()
@@ -169,18 +191,108 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task With_the_lane_flag_on_one_delivery_writes_exactly_one_lite_deliver_row_and_the_rate_cap_holds()
+    public async Task The_lane_accepts_seven_offers_but_the_pump_types_only_six_until_the_window_reopens()
+    {
+        var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+        var attempts = 0; f.OnReply = () => attempts++;
+        using var lane = Composition(f);
+        await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
+        var deliver = f.Build(composition: lane);
+        var first = Guid.NewGuid().ToString("D");
+        for (var i = 0; i < LiteDeliver.MaxPerMinute + 1; i++)
+        {
+            var request = i == 0 ? first : Guid.NewGuid().ToString("D");
+            Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi", request, sender: "sender" + i % 2), "hi", default)).Outcome);
+        }
+        Assert.Equal(LiteDeliver.MaxPerMinute + 1, f.Log.Count(l => l.StartsWith("lite deliver: from", StringComparison.Ordinal)));
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi", first, sender: "sender0"), "hi", default)).Outcome);
+        await pump.WhenIdleAsync();
+        Assert.Empty(f.Typed);
+        f.Status = SessionStatus.Idle; pump.Wake(Target);
+        await pump.WhenIdleAsync();
+        Assert.Equal(LiteDeliver.MaxPerMinute, f.Typed.Count);
+        Assert.Equal(LiteDeliver.MaxPerMinute, attempts);
+        Assert.All(f.Typed, r => Assert.True(r.StillCurrent!()));
+        Assert.True(lane.HasPending(Target));
+        f.Clock.Advance(TimeSpan.FromSeconds(59)); await pump.WhenIdleAsync();
+        Assert.Equal(LiteDeliver.MaxPerMinute, f.Typed.Count);
+        f.Clock.Advance(TimeSpan.FromSeconds(1)); await pump.WhenIdleAsync();
+        Assert.Equal(LiteDeliver.MaxPerMinute + 1, f.Typed.Count);
+        Assert.False(lane.HasPending(Target));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Changing_the_lane_flag_does_not_reset_the_targets_typing_window(bool laneFirst)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var flag = laneFirst;
+        using var lane = Composition(f, flagNow: () => flag);
+        var deliver = f.Build(composition: lane);
+        await lane.Screens.RefreshAsync(Target);
+        for (var i = 0; i < LiteDeliver.MaxPerMinute; i++)
+        {
+            var answer = await deliver.DeliverAsync(Envelope("hi", Guid.NewGuid().ToString("D")), "hi", default);
+            if (laneFirst) { Assert.Equal(LiteKind.Pending, answer.Outcome); await lane.Resolve().Scheduler!.DeliverNextAsync(Target); }
+            else { Assert.True(answer.Typed); }
+        }
+        flag = !laneFirst;
+        var next = await deliver.DeliverAsync(Envelope("hi"), "hi", default);
+        if (flag)
+        {
+            Assert.Equal(LiteKind.Pending, next.Outcome);
+            Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        }
+        else { Assert.Equal(LiteCodes.Busy, next.Code); }
+        Assert.Equal(LiteDeliver.MaxPerMinute, f.Typed.Count);
+    }
+
+    [Fact]
+    public async Task Capacity_spent_while_awaiting_the_typing_slot_keeps_the_offer_pending_without_keys()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f);
-        var deliver = f.Build(composition: lane);
-        var results = new List<LiteDelivery>();
-        for (var i = 0; i < LiteDeliver.MaxPerMinute + 1; i++)
-        { var r = Guid.NewGuid().ToString("D"); results.Add(await deliver.DeliverAsync(Envelope("hi", request: r), "hi", default)); }
-        // Six accepted (pending in the lane), the seventh in the same minute refused busy; one outcome row ("lite deliver: from") per delivery either way.
-        Assert.Equal(LiteDeliver.MaxPerMinute, results.Count(r => r.Outcome == LiteKind.Pending));
-        Assert.Equal(LiteCodes.Busy, results[^1].Code);
-        Assert.Equal(LiteDeliver.MaxPerMinute + 1, f.Log.Count(l => l.StartsWith("lite deliver: from", StringComparison.Ordinal)));
+        Assert.Equal(LiteKind.Pending, (await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        f.OnWait = _ =>
+        {
+            for (var i = 0; i < LiteDeliver.MaxPerMinute; i++) { Assert.True(lane.TypingRate.Allows(Target, spend: true)); }
+        };
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.False(f.LastReply!.StillCurrent!());
+        Assert.Empty(f.Typed);
+        Assert.True(lane.HasPending(Target));
+        f.OnWait = null; f.Clock.Advance(TimeSpan.FromMinutes(1));
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.Single(f.Typed);
+    }
+
+    [Theory]
+    [InlineData(SessionStatus.Waiting, false, "State")]
+    [InlineData(SessionStatus.Idle, true, "Question")]
+    public async Task The_lane_logs_state_and_question_refusals_separately(SessionStatus status, bool asking, string cause)
+    {
+        var f = new Fixture { Status = status, Asking = asking }; f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        Assert.Equal(LiteCodes.Busy, (await f.Build(composition: lane).DeliverAsync(Envelope("private body"), "private body", default)).Code);
+        Assert.Contains(f.Log, l => l.EndsWith("cause=" + cause, StringComparison.Ordinal) && l.Contains(Req));
+        Assert.DoesNotContain(f.Log, l => l.Contains("private body"));
+        Assert.Empty(f.Typed);
+    }
+
+    [Fact]
+    public async Task Fifty_one_pending_offers_and_reoffers_are_accepted_without_keys()
+    {
+        var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+        using var r = new LaneRig(f);
+        for (var i = 0; i < 50; i++)
+        { Assert.Equal(LiteKind.Pending, (await r.Send(request: i == 0 ? Req : Guid.NewGuid().ToString("D"))).Outcome); }
+        Assert.Equal(LiteKind.Pending, (await r.Send(request: Guid.NewGuid().ToString("D"))).Outcome);
+        Assert.Equal(LiteKind.Pending, (await r.Send()).Outcome);
+        Assert.DoesNotContain(f.Log, l => l.EndsWith("cause=Lane", StringComparison.Ordinal));
+        Assert.Empty(f.Typed);
     }
 
     [Theory]
@@ -234,6 +346,52 @@ public sealed class AgentLiteDeliveryTests
         var result = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
         Assert.False(result.Typed);
         Assert.Equal(LiteCodes.Busy, result.Code);
+        Assert.Contains(f.Log, l => l.EndsWith("cause=Journal", StringComparison.Ordinal));
+        Assert.Empty(f.Typed);
+    }
+    [Fact]
+    public async Task A_sender_who_asks_again_is_told_what_the_lane_did_with_a_dropped_message()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        using var sink = new LaneNoticeSink(lane);
+        var heard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lane.Notices += _ => heard.TrySetResult(); // after the sink's own handler
+        var deliver = f.Build(composition: lane, notices: sink);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        f.ProcessAt = DateTimeOffset.UnixEpoch.AddMinutes(1); // a new incarnation: the offer's authority is revoked
+        await lane.Resolve().Scheduler!.DeliverNextAsync(Target);
+        await heard.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var again = await ((ILiteReplayQuery)deliver).QueryAsync(Envelope("hi"), "hi", default);
+        Assert.Equal($"dropped id={Req} reason=revoked authority", again.Code);
+        Assert.Empty(f.Typed);
+    }
+    [Theory]
+    [InlineData("OTHER", "sess-9", "hi")]
+    [InlineData("SENDER", "sess-10", "hi")]
+    [InlineData("SENDER", "sess-9", "changed")]
+    public async Task A_refused_reuse_of_a_dropped_id_is_never_given_the_first_messages_notice(string machine, string session, string text)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        using var sink = new LaneNoticeSink(lane);
+        var heard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lane.Notices += _ => heard.TrySetResult(); // after the sink's own handler
+        var deliver = f.Build(composition: lane, notices: sink);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        f.ProcessAt = DateTimeOffset.UnixEpoch.AddMinutes(1);
+        await lane.Resolve().Scheduler!.DeliverNextAsync(Target);
+        await heard.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        f.Launch(LaunchProtocol.Ask); // the new incarnation is allowed, so a fresh send reaches the lane
+        var other = Envelope(text, sender: machine, session: session);
+        var replayed = await ((ILiteReplayQuery)deliver).QueryAsync(other, text, default);
+        var sent = await deliver.DeliverAsync(other, text, default);
+        Assert.All([replayed, sent], answer =>
+        {
+            Assert.Equal(LiteKind.Refused, answer.Outcome);
+            Assert.DoesNotContain("dropped id=", answer.Code);
+        });
+        Assert.Contains("UUID belongs", sent.Code);
         Assert.Empty(f.Typed);
     }
     sealed class LaneRig : IDisposable
@@ -547,6 +705,29 @@ public sealed class AgentLiteDeliveryTests
     // A held pass may not list a live sibling with the same node id (#3401 review).
     static DiscoveryHeld Hold => new("a live session could not be read", [AgentKind.Copilot]);
 
+    [Fact]
+    public async Task A_known_Copilot_startup_does_not_refuse_a_node_id_send_to_an_existing_session()
+    {
+        using var files = new global::Fixture();
+        global::Fixture.Append(files.CopilotSession(Target, 42), Copilot.User("hi", 1), Copilot.Assistant("done", 2), Copilot.TurnEnd(3));
+        files.Processes.Run(AgentKind.Copilot, 42, "copilot", global::Fixture.T0.AddMinutes(-1));
+        var at = files.Time.GetUtcNow();
+        files.Processes.Run(AgentKind.Copilot, 43, "copilot", at);
+        await using var source = files.Source();
+        source.PendingCopilotLaunches = () => [new(Req, 43, at, at.AddMinutes(10))];
+        await source.RefreshAsync();
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var deliver = new LiteDeliver([new ForcedAskGate(f.Launches)], source, f, f, f.Log.Add, f.Clock);
+        var envelope = Envelope("hi", target: Node);
+        Assert.Equal(new LiteDelivery(true, null), await deliver.DeliverAsync(envelope, "hi", default));
+        Assert.Equal(Target, Assert.Single(f.Typed).Id);
+
+        source.PendingCopilotLaunches = () => [];
+        await source.RefreshAsync();
+        Assert.Equal(new LiteDelivery(false, "sessionResolutionIncomplete"), await deliver.DeliverAsync(envelope, "hi", default));
+        Assert.Single(f.Typed);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -822,6 +1003,19 @@ public sealed class AgentLiteDeliveryTests
         var f = new Fixture { Agent = AgentKind.Claude, Rows = [ClaudeBox[0], "> Try \"fix lint errors\"", .. ClaudeBox.Skip(2)] }; f.Launch(LaunchProtocol.Ask);
         Assert.True((await Send(f)).Typed);
         Assert.False(Assert.Single(f.Typed).RequireEmptyBox);
+    }
+    // #4791: with the flag off too, words under a labeled rule are refused. This is also the check that the real profile's config files are untouched.
+    [Fact]
+    public async Task A_claude_box_under_a_labeled_rule_is_typed_only_while_empty_and_the_real_profile_is_left_alone()
+    {
+        var real = HostProcessIsolation.RealConfigSnapshot();
+        string[] Under(string row) => ["─────── fix the login bug ─", row, .. ClaudeBox.Skip(2)];
+        var empty = new Fixture { Agent = AgentKind.Claude, Rows = Under("> ") }; empty.Launch(LaunchProtocol.Ask);
+        Assert.True((await Send(empty)).Typed);
+        var draft = new Fixture { Agent = AgentKind.Claude, Rows = Under("> half a thought") }; draft.Launch(LaunchProtocol.Ask);
+        Assert.Equal(new LiteDelivery(false, "composerNotEmpty"), await Send(draft));
+        Assert.Empty(draft.Typed);
+        Assert.Equal(real, HostProcessIsolation.RealConfigSnapshot());
     }
     // D2a (#3828, #3856): an Unconfirmed replier result is not Delivered. Keys went but nothing was recorded, so the sender must be told unconfirmed.
     [Theory]
@@ -1175,6 +1369,8 @@ public sealed class AgentLiteDeliveryTests
     {
         var f = new Fixture { Outcome = outcome, Refusal = refusal }; f.Launch(LaunchProtocol.Ask);
         Assert.Equal(new LiteDelivery(false, code), await Send(f));
+        if (code == LiteCodes.Busy)
+        { Assert.Contains(f.Log, l => l.EndsWith("cause=" + (refusal == ReplyRefusal.Asking ? "Question" : "State"), StringComparison.Ordinal)); }
     }
     [Fact]
     public async Task A_seventh_message_inside_a_minute_is_refused_and_the_window_then_reopens()
@@ -1183,6 +1379,7 @@ public sealed class AgentLiteDeliveryTests
         var deliver = f.Build();
         for (var i = 0; i < LiteDeliver.MaxPerMinute; i++) { Assert.True((await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Typed); }
         Assert.False((await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Typed);
+        Assert.Contains(f.Log, l => l.EndsWith("cause=TargetCap", StringComparison.Ordinal));
         f.Clock.Advance(TimeSpan.FromSeconds(61));
         Assert.True((await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Typed);
     }

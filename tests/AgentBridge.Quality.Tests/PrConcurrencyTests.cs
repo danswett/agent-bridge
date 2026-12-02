@@ -5,6 +5,23 @@ namespace AgentBridge.Quality.Tests;
 
 public class PrConcurrencyTests
 {
+    [Fact]
+    public void Main_pushes_replace_only_the_pending_slot_and_reruns_keep_their_own_group()
+    {
+        var concurrency = Load("ci.yml");
+        var context = Context("push", "");
+        context["github.run_attempt"] = "1";
+        context["github.sha"] = "first";
+        var first = Group(concurrency, context);
+        context["github.sha"] = "second";
+        context["github.run_id"] = "new-run";
+        Assert.Equal(first, Group(concurrency, context));
+        Assert.False(Cancels(concurrency, context));
+        Assert.False(concurrency.Children.ContainsKey("queue"));
+        context["github.run_attempt"] = "2";
+        Assert.NotEqual(first, Group(concurrency, context));
+    }
+
     [Theory]
     [InlineData("pull_request_target", "synchronize", "", true)]
     [InlineData("pull_request_target", "synchronize", "off", false)]

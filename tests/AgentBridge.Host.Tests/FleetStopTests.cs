@@ -23,6 +23,8 @@ public sealed class FleetStopTests : IDisposable
     readonly Control control;
     readonly Injector injector;
     readonly StopService stops;
+    readonly DeliveryGate deliveryGate = new();
+    readonly Probe probe = new();
     readonly GrantStore store;
     GrantDocument grant;
     readonly GrantCounters counters;
@@ -44,10 +46,10 @@ public sealed class FleetStopTests : IDisposable
         source.Binding = _ => new(700, started);
         f.Processes.Run(AgentKind.Copilot, 700, startedAt: started);
         credentials = new(Folder, Device);
-        var token = credentials.Mint(Guid.NewGuid().ToString(), "person-launch", 100, started, AgentProtocol.ScopeReadReplyLaunch);
+        var token = credentials.Mint(Guid.NewGuid().ToString(), "person-launch", 100, started, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
         caller = credentials.Check(token, new([new PeerProcess(100, started, "agent.exe")], true)).Accepted!;
         control = new(); injector = new(control);
-        stops = new(new DeliveryGate(), source, f.Processes, new Probe(), injector, control,
+        stops = new(deliveryGate, source, f.Processes, probe, injector, control,
             new() { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = TimeSpan.FromMilliseconds(10) });
         sessions = new(source, new(Device, "fixture", "windows", "1"), stops: stops);
         var scope = new GrantScope([Device], ["repo"], ["copilot"], ["small"], ["default"], ["medium"], ["default"], ["ask"]);
@@ -275,7 +277,7 @@ public sealed class FleetStopTests : IDisposable
         Assert.Equal(0, injector.Calls);
     }
     [Fact]
-    public async Task Held_stops_do_not_arm_and_graceful_timeout_never_terminates()
+    public async Task Held_stops_and_agent_confirmation_tokens_are_refused_without_typing()
     {
         Own();
         stops.LaunchHeld = _ => "startup question";
@@ -290,13 +292,111 @@ public sealed class FleetStopTests : IDisposable
         source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Idle };
         var confirmed = await stops.StopAuditedAsync(new() { Id = id, Request = Guid.NewGuid().ToString(), Confirm = "fake" }, null, personConfirmation: false);
         Assert.Equal(StopOutcome.Refused, confirmed.Outcome);
+        Assert.Equal(0, control.Terminations);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_idle_or_agent_error_session_that_ignores_exit_is_terminated_once_and_releases_capacity(bool agentError)
+    {
+        Own();
+        if (agentError)
+        {
+            source.Sessions[0] = source.Sessions[0] with
+            { Attention = new Attention { Kind = AttentionKind.Error, Since = started, Agent = AgentKind.Copilot } };
+        }
         control.ExitOnTyping = false;
         var request = Guid.NewGuid();
         var first = await End(request: request);
-        Assert.Equal("still-running", first.Reason);
-        Assert.Equal(first.Outcome, (await End(request: request)).Outcome);
+        Assert.Equal(("ended", null), (first.Outcome, first.Reason));
+        Assert.Equal("ended", (await End(request: request)).Outcome);
         Assert.Equal(1, injector.Calls);
+        Assert.Equal(1, control.Terminations);
+        Assert.Equal(new GrantUsage(1, 1, 0), counters.Read(grant.Id, 1).Usage);
+        Assert.Single(GateAuditProjection.Load(Folder).Rows,
+            row => row.Action == Ops.SessionStop && row.Gate?.Phase == "terminal" && row.Outcome == "ended");
+    }
+    [Theory]
+    [InlineData("working")]
+    [InlineData("question")]
+    [InlineData("background")]
+    [InlineData("prompt")]
+    [InlineData("held")]
+    [InlineData("pid")]
+    [InlineData("revoke")]
+    [InlineData("policy")]
+    [InlineData("workspace")]
+    public async Task A_change_during_grace_refuses_agent_termination(string change)
+    {
+        Own();
+        control.ExitOnTyping = false;
+        control.BeforeWait = () =>
+        {
+            switch (change)
+            {
+                case "working": source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working }; break;
+                case "question": Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"), Copilot.ToolStart("q9", "ask_user", new { message = "Which?" }, 5)); break;
+                case "background": source.Sessions[0] = source.Sessions[0] with { BackgroundUnaged = new Background { Shells = 1 } }; break;
+                case "prompt": stops.LaunchHeld = _ => "startup question"; break;
+                case "held": source.Held = new("unknown", [AgentKind.Copilot]); break;
+                case "pid": source.Binding = _ => new(700, started.AddSeconds(1)); break;
+                case "revoke": Assert.True(store.Revoke(grant.Id, 1).Usable); break;
+                case "policy": File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), """{"agents":{"enabled":false}}"""); break;
+                case "workspace": Settings("other"); break;
+            }
+        };
+        var result = await End();
+        Assert.Equal("refused", result.Outcome);
+        Assert.Equal(0, control.Terminations);
+        Assert.Equal(1, injector.Calls);
+        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, row => row.Outcome == "ended");
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Agent_termination_failure_or_unproven_exit_never_reports_ended(bool failure)
+    {
+        Own();
+        control.ExitOnTyping = false;
+        control.ExitOnTermination = false;
+        control.TerminationFailure = failure ? "fixture termination refused" : null;
+        Assert.Equal("unconfirmed", (await End()).Outcome);
+        Assert.Equal(1, control.Terminations);
         Assert.Equal(new GrantUsage(1, 1, 1), counters.Read(grant.Id, 1).Usage);
+        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, row => row.Outcome == "ended");
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_legacy_bridge_or_unproven_worker_during_grace_prevents_agent_termination(bool legacyBridge)
+    {
+        Own();
+        control.ExitOnTyping = false;
+        control.BeforeWait = () =>
+        {
+            if (legacyBridge) { probe.Running = true; }
+            else { deliveryGate.MarkWorkerUncertain(null); }
+        };
+        Assert.Equal("unconfirmed", (await End()).Outcome);
+        Assert.Equal(0, control.Terminations);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_protected_state_change_in_the_last_authorization_check_prevents_agent_termination(bool question)
+    {
+        Own();
+        control.ExitOnTyping = false;
+        var changed = false;
+        control.BeforeWait = () => source.BeforeGet = () =>
+        {
+            source.BeforeGet = null;
+            changed = true;
+            if (question) { stops.LaunchHeld = _ => "startup question"; }
+            else { source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working }; }
+        };
+        Assert.Equal("refused", (await End()).Outcome);
+        Assert.True(changed);
         Assert.Equal(0, control.Terminations);
     }
     [Fact]
@@ -511,6 +611,17 @@ public sealed class FleetStopTests : IDisposable
             "--session", id], "unused", output, new StringWriter(), "fixture", exchange);
         using var parsed = JsonDocument.Parse(output.ToString());
         return (exit, parsed.RootElement.Clone());
+    }
+    // G10: a remote end can be refused by the sending host before anything is sent, with the two reasons only a remote target has.
+    [Theory]
+    [InlineData("target-offline")]
+    [InlineData("peer-not-trusted")]
+    public async Task A_remote_end_refusal_made_by_the_sender_is_an_ordinary_exit_5_refusal(string reason)
+    {
+        var (exit, json) = await Cli((op, data) => Task.FromResult(op is Ops.Hello or AgentProtocol.Hello ? JsonSerializer.SerializeToElement(new { })
+            : JsonSerializer.SerializeToElement(new FleetStopReceipt(((FleetStopInput)data!).Request, ((FleetStopInput)data).Grant, 0, "refused", reason), ProtocolJson.Options)));
+        Assert.Equal(5, exit);
+        Assert.Equal(("refused", reason), (json.GetProperty("outcome").GetString(), json.GetProperty("reason").GetString()));
     }
     // A stop request id is remembered from the audit, so a host restart (a fresh StopService, an empty
     // memory) never dispatches it again (fleet-grants.md, stop replay and audit).
@@ -773,6 +884,20 @@ public sealed class FleetStopTests : IDisposable
         Assert.Equal("scope", (await EndByRecord(Provenance((_, _) => throw new InvalidOperationException("refused: launch provenance is unavailable")))).Reason);
         Assert.Equal(0, injector.Calls);
     }
+    // #4745: A forgeable (same-user-writable) field can only BLOCK, never UNLOCK.
+    [Theory]
+    [InlineData("one-shot")]   // a forged worker role
+    [InlineData("lead")]
+    public async Task A_forged_session_role_in_the_launch_record_never_unlocks_an_end_the_record_refuses(string forged)
+    {
+        var file = Path.Combine(f.Root, "forged-provenance.json");
+        File.WriteAllText(file, JsonSerializer.Serialize(new Dictionary<Guid, object>
+        { [Guid.NewGuid()] = new { session = id, process = new { id = 700, startedAt = started }, sessionRole = forged } }, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        var record = new LaunchProvenance(file, _ => { });
+        Assert.Equal(forged, record.SessionRoleOf(id, new(700, started)));   // the forgery is read as written
+        var receipt = await EndByRecord(Provenance(record.IsFleetWorker));
+        Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
     [Fact]
     public async Task An_agent_cannot_end_its_own_session_by_the_record_path()
     {
@@ -814,7 +939,11 @@ public sealed class FleetStopTests : IDisposable
         public Task Closed => Task.Delay(Timeout.Infinite);
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
     }
-    sealed class Probe : IAgentHaBridgeProbe { public string? Active() => null; }
+    sealed class Probe : IAgentHaBridgeProbe
+    {
+        public bool Running;
+        public string? Active() => Running ? "fixture legacy bridge active" : null;
+    }
     sealed class Source : ISessionSource
     {
         public List<Session> Sessions = [];
@@ -842,9 +971,10 @@ public sealed class FleetStopTests : IDisposable
     }
     sealed class Control : IProcessControl
     {
-        public bool Exited, GoneOnSecond, ExitOnTyping = true;
+        public bool Exited, GoneOnSecond, ExitOnTyping = true, ExitOnTermination = true;
         public int Terminations, Opens;
-        public Action? Before;
+        public Action? Before, BeforeWait;
+        public string? TerminationFailure;
         public HeldOpen Open(int pid, DateTimeOffset at)
         {
             Opens++; Before?.Invoke();
@@ -854,8 +984,14 @@ public sealed class FleetStopTests : IDisposable
         sealed class Held(Control owner, int pid) : IHeldProcess
         {
             public int Id => pid;
-            public Task<bool> WaitForExitAsync(TimeSpan timeout) => Task.FromResult(owner.Exited);
-            public string? Terminate() { owner.Terminations++; return null; }
+            public Task<bool> WaitForExitAsync(TimeSpan timeout)
+            { owner.BeforeWait?.Invoke(); return Task.FromResult(owner.Exited); }
+            public string? Terminate()
+            {
+                owner.Terminations++;
+                if (owner.TerminationFailure is null && owner.ExitOnTermination) { owner.Exited = true; }
+                return owner.TerminationFailure;
+            }
             public void Dispose() { }
         }
     }
