@@ -79,7 +79,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               never grants publish permission and never fetches or publishes anything.
           relay-probe [--target production|production-slipgates|production-names|staging|old|all | --url URL]
                       [--expect-version SHA] [--json]
-              Anonymous relay health, readiness, version, push key, CORS, TLS and public DNS.
+              Anonymous relay health, readiness, version, push key and CORS. TLS/DNS not run.
               Exits 0 for pass, 1 for failures, 2 for warnings only.
         """;
 
