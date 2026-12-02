@@ -1,0 +1,151 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace AgentBridge.Quality;
+
+static class RerunKnownFlakesCommand
+{
+    const string Usage = """
+          rerun-known-flakes --run-id N [--repository OWNER/REPO] [--dry-run]
+              Re-run failed jobs of main's first red CI attempt only for filed flakes
+              or Windows timeouts; dry run makes no writes. Also accepts -RunId/-Repository/-DryRun.
+        """;
+    internal sealed record Match(string Job, string Test, int Issue);
+    internal sealed record Decision(bool Rerun, string? Reason, IReadOnlyList<Match> Matched);
+
+    [QualityCommand("rerun-known-flakes", Usage)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
+        Run(args, output, ExecuteGh, Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY"));
+
+    internal static string[] FailedTests(string log)
+    {
+        log = Regex.Replace(log, @"\x1b\[[0-9;]*[A-Za-z]", "");
+        if (log.Contains('\x1b')) return [];
+        return Regex.Matches(log, @"(?m)^(?:\S+Z)?[ \t]*Failed[ \t]+(?<n>[A-Za-z_][\w+]*(?:\.[\w+]+)+)")
+            .Select(m => m.Groups["n"].Value)
+            .Concat(Regex.Matches(log, @"(?m)^(?:\S+Z)?[ \t]*\d+\) \[[^\]\r\n]+\] › (?<f>[^\s:]+):(?<l>\d+)")
+                .Select(m => $"{m.Groups["f"].Value}:{m.Groups["l"].Value}"))
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+    }
+
+    internal static OpenIssue? FindIssue(string test, IReadOnlyList<OpenIssue> issues)
+    {
+        var trust = new FlakeContext("", "", DateTimeOffset.UtcNow, "danswett");
+        var pattern = @"(?<![\w.:/])(?<!\w-)" + Regex.Escape(test) + @"(?!\w|[-/]\w|\.\w)";
+        return issues.FirstOrDefault(issue => (trust.Trusts(issue.Author.ToLowerInvariant()) ||
+            string.Equals(issue.Author, "github-actions", StringComparison.OrdinalIgnoreCase)) &&
+            Regex.IsMatch(issue.Title + "\n" + issue.Body, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+    }
+
+    internal static Decision Decide(IReadOnlyDictionary<string, string[]> failed, IReadOnlyList<OpenIssue> issues)
+    {
+        var matched = new List<Match>();
+        string? why = failed.Count == 0 ? "no failed job" : null;
+        foreach (var (job, tests) in failed)
+        {
+            if (tests.Length == 0) why = $"job '{job}' failed with no failed test in its log";
+            foreach (var test in tests)
+                if (FindIssue(test, issues) is { } issue) matched.Add(new(job, test, issue.Number));
+                else why = $"'{test}' (job '{job}') has no open flake issue";
+        }
+        return new(why is null, why, matched);
+    }
+
+    internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, string> gh,
+        string? summaryPath = null)
+    {
+        if (args is ["--help"] or ["-h"]) { output.WriteLine(Usage); return 0; }
+        try
+        {
+            var options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < args.Count; i++)
+            {
+                var name = args[i].ToLowerInvariant() switch
+                { "-runid" => "--run-id", "-repository" => "--repository", "-dryrun" => "--dry-run", _ => args[i] };
+                if (name is not ("--run-id" or "--repository" or "--dry-run") ||
+                    !options.TryAdd(name, name == "--dry-run" ? "" :
+                        ++i < args.Count ? args[i] : throw new ArgumentException("Missing option value.")))
+                    throw new ArgumentException("Invalid or duplicate option.");
+            }
+            if (!long.TryParse(options.GetValueOrDefault("--run-id"), out var runId) || runId <= 0)
+                throw new ArgumentException("Give --run-id and --repository (or GITHUB_REPOSITORY).");
+            var repository = options.GetValueOrDefault("--repository") ?? Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") ?? "";
+            if (!Regex.IsMatch(repository, @"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z"))
+                throw new ArgumentException("Give --run-id and --repository (or GITHUB_REPOSITORY).");
+            var dryRun = options.ContainsKey("--dry-run");
+            JsonElement Read(params string[] arguments)
+            { using var doc = JsonDocument.Parse(gh(arguments)); return doc.RootElement.Clone(); }
+            string Text(JsonElement item, string key) => item.GetProperty(key).GetString() ?? "";
+            var prefix = $"repos/{repository}";
+            var run = Read("api", $"{prefix}/actions/runs/{runId}");
+            Decision Leave(string reason) => new(false, reason, []);
+            Decision Evaluate()
+            {
+                if (Text(run, "path") != ".github/workflows/ci.yml" || Text(run, "event") != "push" ||
+                    Text(run, "head_branch") != "main" || Text(run.GetProperty("head_repository"), "full_name") != repository)
+                    return Leave("not a push run of ci.yml on main");
+                if (Text(run, "conclusion") is not ("failure" or "timed_out")) return Leave("not failure or timed_out");
+                if (run.GetProperty("run_attempt").GetInt32() != 1) return Leave("a run is re-run once");
+                var newer = Read("api", $"{prefix}/actions/runs?branch=main&event=push&per_page=10").GetProperty("workflow_runs");
+                if (newer.EnumerateArray().Any(r => Text(r, "path") == ".github/workflows/ci.yml" &&
+                    r.GetProperty("id").GetInt64() != runId && r.GetProperty("created_at").GetDateTimeOffset() >
+                    run.GetProperty("created_at").GetDateTimeOffset())) return Leave("a newer push run of ci.yml exists on main");
+                var jobs = Read("api", $"{prefix}/actions/runs/{runId}/jobs?per_page=100").GetProperty("jobs").EnumerateArray().ToArray();
+                if (jobs.Any(j => Text(j, "conclusion") == "cancelled")) return Leave("a job was cancelled");
+                var timeouts = jobs.Where(j => Text(j, "conclusion") == "timed_out").ToArray();
+                if (timeouts.Any(j => !j.GetProperty("labels").EnumerateArray().Any(l => l.GetString() is "windows-latest" or "windows-11-arm")))
+                    return Leave("a non-Windows job timed out");
+                var gates = new HashSet<string> { "quality-gate" };
+                if (jobs.Any(j => Regex.IsMatch(Text(j, "name"), @"^product(?: \(|$)") &&
+                    Text(j, "conclusion") is "failure" or "timed_out")) gates.Add("product-complete");
+                var failed = new Dictionary<string, string[]>();
+                foreach (var job in jobs.Where(j => Text(j, "conclusion") == "failure" && !gates.Contains(Text(j, "name"))))
+                    failed.Add(Text(job, "name"), FailedTests(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"])));
+                var issues = OpenIssue.Parse(gh(["issue", "list", "--repo", repository, "--label", FlakeReport.FlakyLabel,
+                    "--state", "open", "--limit", "200", "--json", "number,title,body,author"]));
+                var decision = timeouts.Length > 0 && failed.Count == 0 ? new(true, null, Array.Empty<Match>()) : Decide(failed, issues);
+                if (!decision.Rerun || dryRun) return decision;
+                gh(["run", "rerun", runId.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--failed"]);
+                var evidence = new List<string> { $"Re-ran failed jobs of run {runId} once from attempt=1; GitHub records the next attempt. A repeated failure stays red." };
+                foreach (var job in jobs.Where(j => Text(j, "conclusion") is "failure" or "timed_out" && !gates.Contains(Text(j, "name"))))
+                {
+                    var name = Text(job, "name");
+                    var reason = Text(job, "conclusion") == "timed_out" ? "Windows timeout" :
+                        "known flake: " + string.Join("; ", decision.Matched.Where(m => m.Job == name).Select(m => $"{m.Test} (issue #{m.Issue})"));
+                    evidence.Add($"job={job.GetProperty("id")} name={name} attempt=1 reason={reason}");
+                }
+                Emit(string.Join("\n", evidence), true);
+                var when = TimeZoneInfo.ConvertTimeBySystemTimeZoneId(DateTime.UtcNow, "America/Los_Angeles").ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " PT";
+                foreach (var group in decision.Matched.GroupBy(m => m.Issue))
+                {
+                    var lines = group.Select(m => $"rerun-known-flakes: test={m.Test} run={runId} attempt=1 job={m.Job}");
+                    var body = $"Main's CI run {Text(run, "html_url")} (`{Text(run, "head_sha")[..8]}`) failed on this known flake at {when}. " +
+                        "Its failed jobs were re-run once, automatically (agent-bridge-quality rerun-known-flakes). A real failure would have stayed red.\n\n" + string.Join("\n", lines);
+                    gh(["issue", "comment", group.Key.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--body", body]);
+                }
+                return decision;
+            }
+            void Emit(string text, bool writeSummary)
+            {
+                output.WriteLine(text);
+                if (writeSummary && !string.IsNullOrEmpty(summaryPath)) File.AppendAllText(summaryPath, text + Environment.NewLine);
+            }
+            var result = Evaluate();
+            Emit(result.Rerun ? $"Covered failures: re-run the failed jobs of run {runId} once. " +
+                string.Join("; ", result.Matched.Select(m => $"{m.Test} (issue #{m.Issue})")) +
+                (dryRun ? " (dry run: nothing re-run)" : "") : $"Left as it is: {result.Reason}.", !dryRun);
+            return 0;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or JsonException or KeyNotFoundException
+            or IOException or UnauthorizedAccessException or FormatException or System.ComponentModel.Win32Exception)
+        { output.WriteLine($"rerun-known-flakes: {e.Message}"); return 2; }
+    }
+
+    static string ExecuteGh(IReadOnlyList<string> args)
+    {
+        var result = GhCli.RunProcess(args, null);
+        if (result.Exit != 0) throw new InvalidOperationException($"gh {args[0]} failed ({result.Exit}); no retry was attempted.");
+        return result.Out;
+    }
+}
