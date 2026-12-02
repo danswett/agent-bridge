@@ -28,7 +28,10 @@ public class CiWasteTests
                 run["jobs"] = new JsonArray();
                 run["plan"] = JsonNode.Parse("""{"changed_files":["docs/example.md"],"long_jobs":[]}""");
                 if (run["id"]!.GetValue<long>() == 43586721146)
+                {
                     run["plan"] = JsonNode.Parse("""{"changed_files":["app/example.cs"],"long_jobs":["app"]}""");
+                    run["jobs"] = new JsonArray(Job(run, "app"));
+                }
                 if (run["id"]!.GetValue<long>() == 43553451372)
                     run["jobs"] = new JsonArray(
                         Job(run, "pwa-ui (chromium 1/3)"), Job(run, "pwa-ui (chromium 2/3)"),
@@ -99,6 +102,18 @@ public class CiWasteTests
     }
 
     [Fact]
+    public async Task Successful_runs_replaced_at_finish_are_not_failed_runs()
+    {
+        var runs = Snapshot()["workflow_runs"]!.AsArray();
+        var older = runs.Single(r => r!["id"]!.GetValue<long>() == 43547869768)!.DeepClone();
+        var newer = runs.Single(r => r!["id"]!.GetValue<long>() == 43549544866)!.DeepClone();
+        older["conclusion"] = "success";
+        older["updated_at"] = newer["created_at"]!.DeepClone();
+        var result = await Report(new JsonObject { ["workflow_runs"] = new JsonArray(older, newer) });
+        Assert.Equal(0, result["waste"]!["failedThenReplacedObserved"]!.GetValue<int>());
+    }
+
+    [Fact]
     public async Task The_window_uses_the_latest_sixty_pr_runs_not_input_order_or_other_events()
     {
         var snapshot = Snapshot();
@@ -131,8 +146,10 @@ public class CiWasteTests
     [InlineData("head_sha", "\" \"")]
     [InlineData("status", "null")]
     [InlineData("updated_at", "\"invalid\"")]
+    [InlineData("pull_requests", "{}")]
     [InlineData("pull_requests", "[0]")]
     [InlineData("jobs", "{}")]
+    [InlineData("jobs", "[null]")]
     [InlineData("jobs", "[{}]")]
     [InlineData("jobs", """[{"name":"unrelated","status":"queued","conclusion":null}]""")]
     [InlineData("jobs", """[{"name":"unrelated","status":"queued","started_at":null}]""")]
@@ -140,6 +157,7 @@ public class CiWasteTests
     [InlineData("jobs", """[{"status":"queued","conclusion":null,"started_at":null}]""")]
     [InlineData("jobs", """[{"name":"app","status":"completed","conclusion":"success","started_at":"invalid"}]""")]
     [InlineData("plan", """{"changed_files":[],"long_jobs":"app"}""")]
+    [InlineData("plan", "[]")]
     public async Task Malformed_run_or_incomplete_job_evidence_is_refused(string field, string json)
     {
         var run = Snapshot()["workflow_runs"]![0]!.DeepClone();
@@ -156,6 +174,32 @@ public class CiWasteTests
         using var output = new StringWriter();
         Assert.Throws<ArgumentException>(() => Program.Run(["ci-waste", "--runs-file", "unused", "--limit", limit], output));
         Assert.Equal("", output.ToString());
+    }
+
+    [Theory]
+    [InlineData("--runs-file")]
+    [InlineData("--limit")]
+    public void Missing_or_unknown_options_are_refused(string option)
+    {
+        using var output = new StringWriter();
+        Assert.Contains("--runs-file is required.", Assert.Throws<ArgumentException>(() => Program.Run(["ci-waste"], output)).Message);
+        Assert.Throws<ArgumentException>(() => Program.Run(["ci-waste", option], output));
+        Assert.Throws<ArgumentException>(() => Program.Run(["ci-waste", option, "unused", "--unknown", "value"], output));
+        Assert.Equal("", output.ToString());
+    }
+
+    [Fact]
+    public async Task Malformed_json_is_refused_without_partial_output()
+    {
+        var fixture = Path.Combine(Path.GetTempPath(), $"ci-waste-{Guid.NewGuid():N}.json");
+        try
+        {
+            await File.WriteAllTextAsync(fixture, "{");
+            using var output = new StringWriter();
+            Assert.Throws<FormatException>(() => Program.Run(["ci-waste", "--runs-file", fixture], output));
+            Assert.Equal("", output.ToString());
+        }
+        finally { File.Delete(fixture); }
     }
 
     [Fact]
