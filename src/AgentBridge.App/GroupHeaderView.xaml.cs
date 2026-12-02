@@ -44,13 +44,13 @@ public sealed partial class GroupHeaderView : UserControl
 
     void TakeFocus()
     {
-        if (!IsLoaded || Header is not { Focus: { } say, Actions: { } actions } h) { return; }
+        if (!IsLoaded || Header is not { Focus: not null, Actions: { } actions } h) { return; }
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!IsLoaded || !ReferenceEquals(Header, h) || !Disclosure.Focus(FocusState.Keyboard)) { return; }
-            actions.TookFocus();
+            if (!IsLoaded || !ReferenceEquals(Header, h) || !actions.FocusRequested || !Disclosure.Focus(FocusState.Keyboard)) { return; }
+            var say = actions.TookFocus();
             Disclosure.StartBringIntoView();
-            if (say.Length > 0) { Say(say); }
+            if (say is { Length: > 0 }) { Say(say); }
         });
     }
 

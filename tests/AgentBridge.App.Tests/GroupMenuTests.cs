@@ -67,6 +67,28 @@ public sealed class GroupMenuTests
     }
 
     [Fact]
+    public async Task A_stale_header_snapshot_cannot_request_focus_after_focus_leaves_without_a_redraw()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b");
+        var work = main.CreateGroup("Work");
+        main.SetGroupCollapsed(work, true);
+        var a = Card(main, "a");
+        a.WantsRowFocus = true;
+        a.Row!.MoveToGroup(work);
+        var snapshot = Header(main, work);
+        var actions = snapshot.Actions!;
+        Assert.True(actions.FocusRequested);
+        Assert.Equal("Moved to Work", actions.TookFocus());
+        Assert.Equal("", actions.TookFocus());  // queued again from the same snapshot: no repeated announcement
+        actions.LostFocus();
+        Assert.Same(snapshot, Header(main, work));  // a recycled view still holds this record
+        Assert.NotNull(snapshot.Focus);
+        Assert.False(actions.FocusRequested);
+        Assert.Null(actions.TookFocus());
+    }
+
+    [Fact]
     public async Task Rename_from_the_header_uses_the_new_group_rules_and_allows_its_own_name()
     {
         await using var local = Host();

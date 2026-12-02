@@ -23,10 +23,11 @@ public sealed record GroupHeader(string Id, string Name, int Count, int Needs, b
 // What a header's menu and focus do to its group (G6).
 public sealed record GroupActions(MainViewModel Main, string Id)
 {
+    public bool FocusRequested => Main.HeaderFocusRequested(Id);
     public string? RenameProblem(string name) => Main.GroupNameProblem(name, Id);
     public void Rename(string name) { Main.RenameGroup(Id, name); Main.FocusHeader(Id, ""); }
     // Deletes the group and says what happened; focus goes where the view model says (DeleteGroupAndFocus).
     public string Delete() => Main.DeleteGroupAndFocus(Id);
-    public void TookFocus() => Main.HeaderTookFocus(Id);
+    public string? TookFocus() => Main.HeaderTookFocus(Id);
     public void LostFocus() => Main.HeaderLostFocus(Id);
 }

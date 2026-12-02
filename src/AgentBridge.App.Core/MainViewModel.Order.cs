@@ -99,7 +99,14 @@ public sealed partial class MainViewModel
     // The row whose header is to take focus: the list draws it, if far off, so the header can.
     public SessionCardViewModel? HeaderFocusRow => headerFocus is { } f ? Sessions.FirstOrDefault(c => c.GroupHeaders.Any(h => h.Id == f.Id)) : null;
 
-    public void HeaderTookFocus(string id) { if (headerFocus?.Id == id) { headerFocus = (id, ""); } }
+    internal bool HeaderFocusRequested(string id) => headerFocus?.Id == id;
+
+    public string? HeaderTookFocus(string id)
+    {
+        if (headerFocus is not { } focus || focus.Id != id) { return null; }
+        headerFocus = (id, "");
+        return focus.Say;
+    }
 
     public void HeaderLostFocus(string id) { if (headerFocus?.Id == id) { headerFocus = null; } }
 

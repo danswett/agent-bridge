@@ -907,7 +907,8 @@ launch lineage may come later, on top of this, once hosts report it.
   the group, focus goes to the first of the moved rows (or, with none, the next header or row,
   else the one before it, else New), and it is announced politely ("*name* deleted. 3 sessions
   moved to Sessions"). An empty group stays until it is deleted.
-  *Windows (#1618 G6):* built as above; Rename group re-labels the header and keeps focus on it.
+  *Windows (#1618 G6):* built as above; Rename group re-labels the header and keeps focus on it. Post-delete row targets
+  are scrolled into view, with New as the empty-list fallback; stale header snapshots cannot reclaim focus after it leaves.
 - **Kept and roaming:** groups are kept with your order (above). Their names, their order and
   which sessions are in them roam with your order and pins once #759 lands: keyed by
   machine id + session id, last writer wins per change, in the same record as the order and
