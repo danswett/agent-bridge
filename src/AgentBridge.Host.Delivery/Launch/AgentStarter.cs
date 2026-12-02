@@ -113,6 +113,8 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
     {
         SessionJob? job = null;
         ProcessInformation client = default;
+        ConsoleCancelEventHandler keepAlive = (_, e) => e.Cancel = true;
+        Console.CancelKeyPress += keepAlive;
         try
         {
             var result = SessionConsole.Run(pipe, (application, commandLine, hidden, limits) =>
@@ -135,7 +137,12 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
             { Console.Error.WriteLine("session console could not wait for its client"); return 1; }
             return result;
         }
-        finally { if (client.Thread != 0) { CloseHandle(client.Thread); CloseHandle(client.Process); } job?.Dispose(); }
+        finally
+        {
+            if (client.Thread != 0) { CloseHandle(client.Thread); CloseHandle(client.Process); }
+            job?.Dispose();
+            Console.CancelKeyPress -= keepAlive;
+        }
     }
 
     // This process's environment with extra over it, as CreateProcess takes one: name=value
