@@ -82,6 +82,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               file, never an argument. Requires an owned, new output file; applies no settings.
               Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
               host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
+          arm64-waiver --needs FILE --jobs FILE --out FILE [--summary FILE] [--setting VALUE] [--now ISO-8601]
         """;
 
     [Theory]
