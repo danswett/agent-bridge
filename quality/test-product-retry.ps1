@@ -70,6 +70,8 @@ function Get-Command([string]$Name, [string]$CommandType) {
     $applications
     $applications[0]
 }
+# Tee-Object still captures stand-in output; do not emit its fake workflow commands in CI.
+function Out-Host { process {} }
 function dotnet {
     if ($args -contains 'dotnet-test-command') {
         if ($script:scenario -eq 'command-error') { $global:LASTEXITCODE = 2; return }
@@ -108,6 +110,7 @@ function dotnet {
             'github-annotation' { Write-Output '::error::A failed test emitted an annotation.' }
             'compiler-error' { Write-Output 'x.cs(1,2): error CS0001: y' }
             'msbuild-error' { Write-Output 'MSBUILD : error MSB1009: Project file does not exist.' }
+            'alphanumeric-build-error' { Write-Output 'project.csproj : error A1B2: A custom target failed.' }
             'uncoded-build-error' { Write-Output 'project.csproj : error : A custom target failed.' }
             'malformed' { Set-Content (Join-Path $script:first 'Other.Tests.trx') '<broken>' }
             'aborted' { Write-Trx $script:first 'Other.Tests' @('Passed') 'Aborted' }
@@ -194,7 +197,7 @@ try {
         $r = Run-Case $name
         Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2) "$name does not prevent a single failed test from recovering on its one retry"
     }
-    foreach ($name in 'compiler-error', 'msbuild-error', 'uncoded-build-error') {
+    foreach ($name in 'compiler-error', 'msbuild-error', 'alphanumeric-build-error', 'uncoded-build-error') {
         $r = Run-Case $name
         Assert ($r.Code -ne 0 -and $r.Calls.Count -eq 1 -and $r.Message -ceq 'Test/coverage command reported a non-test error; refusing recovery.') "$name refuses recovery even with complete failed-test TRX"
     }
