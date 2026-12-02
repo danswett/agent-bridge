@@ -29,14 +29,15 @@ public sealed class DeliveryLaneSchedulerTests
         public DeliverySender? LastSender;
         public bool LastRequireIdle;
         public ReplyResult DispatchResult = new(AnswerOutcome.Delivered);
-        public Fake(IEnumerable<DeliveryJournalRecord>? reservations = null, bool dispatch = false)
+        public Fake(IEnumerable<DeliveryJournalRecord>? reservations = null, bool dispatch = false,
+            IPriorityAnchor? anchor = null, DeliveryQueueStore? store = null)
         {
             Gate = new(Clock);
             Journal = new(new byte[32], b =>
             {
                 if (FailWrite) { throw new IOException("full"); }
                 Disk.Add(b);
-            }, _ => { }, reservations);
+            }, _ => { }, reservations, anchor);
             Scheduler = new(Journal, Gate, _ => Screen, async (_, header, _) =>
             {
                 Assert.Equal(DeliveryState.Handoff, Journal.State("target", header.Id) ??
@@ -45,6 +46,7 @@ public sealed class DeliveryLaneSchedulerTests
                 Sent.Add(header);
             }, n => { Assert.Equal("system", n.From); Notices.Add((n.Item.Id, n.Reason)); Causes.Add((n.Item.Id, n.Cause)); Noticing?.Invoke(); }, Clock)
             {
+                QueueStore = store,
                 Dispatch = dispatch ? async (request, cancellation) =>
                 {
                     var attempt = Guid.Parse(request.Request);
@@ -375,6 +377,68 @@ public sealed class DeliveryLaneSchedulerTests
 
     static DeliveryQueueItem Saved(Guid id, string body, DeliverySender sender) =>
         new(id, "target", "target", sender, body, "account", new(42, DateTimeOffset.UnixEpoch), DateTimeOffset.UnixEpoch);
+
+    [Fact]
+    public async Task Quarantined_handoff_followed_by_authentic_enqueue_never_restores_or_submits_again()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-quarantined-handoff-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new DeliveryQueueStore(folder);
+            using var original = new Fake(dispatch: true, store: store);
+            var saved = Saved(Guid.NewGuid(), "protected payload", new("user"));
+            Assert.Equal(DeliveryOfferState.Queued, original.Scheduler.Offer(saved.Request, saved.Target, saved.Sender,
+                saved.Body, () => true, durable: saved).State);
+            original.Grant();
+            Assert.Equal(LaneResult.HandedOff, await original.Next());
+            Assert.Single(original.Sent);
+            var enqueue = Assert.Single(original.Records, r => r.State == "enqueued");
+            var fact = Assert.Single(original.Records, r => r.State == "priority");
+            var handoff = Assert.Single(original.Records, r => r.State == "handoff") with { PriorityReason = "damaged" };
+            using var restarted = new Fake([enqueue, fact, handoff, enqueue], dispatch: true);
+            restarted.Scheduler.Restore(new DeliveryQueueStore(folder).ReadAll(Assert.Fail), _ => (() => true, () => false));
+            Assert.Empty(restarted.Scheduler.PendingTargets());
+            Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(saved.Request, saved.Target, saved.Sender).State);
+            Assert.Equal(LaneResult.Waiting, await restarted.Next());
+            Assert.Empty(restarted.Sent);
+            Assert.DoesNotContain(restarted.Records, r => r.State == "handoff");
+            Assert.Throws<InvalidOperationException>(() =>
+                restarted.Journal.ReserveHandoff(saved.Target, enqueue.Header, saved.Body, 'q'));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    sealed class FailingResealAnchor(string tail) : IPriorityAnchor
+    {
+        public byte[]? Load() => JsonSerializer.SerializeToUtf8Bytes(new { n = 1, tail });
+        public void Store(byte[] head) => throw new IOException("seal unavailable");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Failed_startup_reseal_refuses_normal_and_owner_durable_offers_before_storage(bool owner)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-uncertain-offer-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var original = new Fake(); original.Grant(); original.Grant();
+            var store = new DeliveryQueueStore(folder);
+            using var restarted = new Fake(original.Records, dispatch: true,
+                anchor: new FailingResealAnchor(original.Records[0].Hmac), store: store);
+            Assert.True(restarted.Journal.Uncertain);
+            var saved = Saved(Guid.NewGuid(), "body", new("user", Owner: owner));
+            Assert.Throws<InvalidOperationException>(() => restarted.Scheduler.Offer(saved.Request, saved.Target,
+                saved.Sender, saved.Body, () => true, durable: saved));
+            Assert.Empty(store.ReadAll(Assert.Fail)); Assert.Empty(restarted.Records);
+            Assert.Empty(restarted.Scheduler.PendingTargets()); Assert.Empty(restarted.Sent);
+            Assert.Null(restarted.Gate.TryExclude(TimeSpan.FromSeconds(5), out var blocker));
+            Assert.Equal(DeliveryGate.Blocker.JournalUncertain, blocker);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
 
     [Theory]
     [InlineData(false)]

@@ -32,7 +32,7 @@ public sealed partial class DeliveryJournal
         {
             header = null;
             var key = (session, request.ToString("D"));
-            if (Uncertain || unavailablePayloads.Contains(request) || handoffs.ContainsKey(key) || droppedHistory.Contains(key) ||
+            if (Uncertain || unavailablePayloads.Contains(request) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) || droppedHistory.Contains(key) ||
                 !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted") ||
                 unverified.Contains(key) && record.Header.N == 0 ||
                 record.Capability is not null || record.PriorityReason is not null ||

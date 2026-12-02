@@ -61,6 +61,7 @@ internal sealed partial class DeliveryLaneScheduler
                 header = header with { Priority = decision.Priority };
                 if (decision.Priority == "urgent") { granted = receiver; }
             }
+            LatchJournalUncertainty();
             if (uncertain) { throw new InvalidOperationException("The delivery journal is uncertain; no offer can be saved."); }
             if (QueueStore is not null && durable is not null)
             {
