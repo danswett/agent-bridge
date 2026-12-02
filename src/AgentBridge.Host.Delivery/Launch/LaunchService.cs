@@ -213,7 +213,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly OutcomeMemory<LaunchResult> requests;
     readonly OutcomeMemory<TrustAnswerResult> trustAnswers;
     readonly SemaphoreSlim starting = new(1, 1);
+    readonly SemaphoreSlim processCreation = new(1, 1);
     readonly Lock pendingGate = new();
+    PendingCopilotLaunch? creatingConsole;
     // Sessions whose launch here was never seen ready, with whether the agent it started still runs
     // (HeldForReply). Under pendingGate; dropped once that agent has gone, or its own transcript
     // shows activity after its process started (Copilot), or,
@@ -1182,7 +1184,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     async Task<LaunchResult> StartAsync(Plan plan, Claim? claim, Guid key, string principal, StrongBox<bool> handed, FetchedBundle? fetched, CancellationToken ct = default, bool restoring = false, string? agentPrincipal = null,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null)
     {
-        Pending follow;
+        Pending follow = null!;
         Pending? preparing = null;
         LaunchedWith launched;
         await starting.WaitAsync(ct);
@@ -1416,15 +1418,20 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Started started;
             try
             {
-                // Discovery's snapshot waits until a newly visible process has its startup record.
-                lock (pendingGate)
+                lock (pendingGate) { creatingConsole = plan.Launcher.Kind == AgentKind.Copilot ? new(sessionId, 0, options.Time.GetUtcNow(), DateTimeOffset.MaxValue) : null; }
+                // The bootstrap waits for registration before resuming the suspended client.
+                started = await starter.StartAsync(spec, identity =>
                 {
-                    started = starter.Start(spec); created = null;
-                    follow = new Pending(key, plan.Launcher, sessionId, started, plan.Where, options.Time.GetUtcNow(), codexBefore, reserved, reservation, launched)
-                    { Transcript = TranscriptOf(plan.Launcher, sessionId, started.StartedAt), AuditRegistered = auditRegistered, Principal = principal };
-                    pending.Add(follow);
-                    preparing = follow;
-                }
+                    lock (pendingGate)
+                    {
+                        creatingConsole = null;
+                        follow = new Pending(key, plan.Launcher, sessionId, identity, plan.Where, options.Time.GetUtcNow(), codexBefore, reserved, reservation, launched)
+                        { Transcript = TranscriptOf(plan.Launcher, sessionId, identity.StartedAt), AuditRegistered = auditRegistered, Principal = principal };
+                        pending.Add(follow);
+                        preparing = follow;
+                    }
+                }, plan.Launcher.Kind == AgentKind.Copilot ? processCreation : null);
+                created = null;
             }
             catch (Exception e)
             {
@@ -1447,7 +1454,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         finally
         {
-            if (preparing is not null) { lock (pendingGate) { pending.Remove(preparing); } }
+            lock (pendingGate) { creatingConsole = null; if (preparing is not null) { pending.Remove(preparing); } }
             if (reservation is not null && reserved is not null) { Worktrees.Release(reserved, reservation); }
             if (created is not null && await DiscardWorktreeAsync(created, key) is { } retained)
             { log($"launch {Short(key)}: the unstarted worktree was retained: {retained}"); }
@@ -1747,13 +1754,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public IReadOnlyList<PendingCopilotLaunch> PendingCopilotLaunches()
     {
-        lock (pendingGate)
+        processCreation.Wait();
+        try
         {
-            return [.. pending.Where(p => p.Launcher.Kind == AgentKind.Copilot && !p.Closed && p.RegisteredAt is null && starter.Running(p.Started))
-                .Select(p => new PendingCopilotLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt,
-                    p.At + ((RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
-                        ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor)))];
+            lock (pendingGate)
+            {
+                return [.. creatingConsole is { } creating ? new[] { creating } : [], .. pending.Where(p => p.Launcher.Kind == AgentKind.Copilot && !p.Closed && p.RegisteredAt is null && starter.Running(p.Started))
+                    .Select(p => new PendingCopilotLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt,
+                        p.At + ((RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
+                            ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor)))];
+            }
         }
+        finally { processCreation.Release(); }
     }
 
     // Whether a Codex session is new to a launch: not there when it started, and started after.

@@ -167,7 +167,9 @@ public sealed class AgentLiteDeliveryTests
             var path = Path.Combine(folder, LiteLaunchLog.FileName); var evidence = File.ReadAllBytes(path);
             if (restart) { f = new Fixture(folder, key, processKnown: false); }
             f.ProcessKnown = false; f.Status = SessionStatus.Idle;
-            using var reopened = DurableComposition(f, folder);
+            DeliveryJournal? witness = null;
+            using var reopened = DurableComposition(f, folder, open: () =>
+                witness = new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add));
             await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
             f.DiscoveryChanged(); await pump.WhenIdleAsync();
             Assert.Null(f.Launches.Capture(Target));
@@ -176,7 +178,9 @@ public sealed class AgentLiteDeliveryTests
             Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Queued, reopened.Status(id, Target, new("SENDER/sess-9"))!.State));
             f.ProcessKnown = true; f.DiscoveryChanged(); await pump.WhenIdleAsync();
             f.Clock.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync();
-            Assert.Equal(ids.Select(id => id.ToString()), f.Typed.Select(r => r.Text!.Split("|id=")[1].Split('|')[0]));
+            Assert.Equal(ids.Select(id => id.ToString()), DeliveryEnvelope.Parse(Target,
+                InjectableText.Collapse(Assert.Single(f.Typed).Text!), witness!.VerifyHandoff)
+                .Where(e => e.Header is not null).Select(e => e.Header!.Id));
             Assert.False(reopened.HasPending(Target));
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
@@ -277,14 +281,17 @@ public sealed class AgentLiteDeliveryTests
                 Assert.Empty(f.Typed);
             }
             f.Status = SessionStatus.Idle;
+            f.AfterKeys = () => f.Status = SessionStatus.Working;
+            DeliveryJournal? witness = null;
             var enabled = false;
-            using var reopened = DurableComposition(f, folder, enabled: () => enabled);
+            using var reopened = DurableComposition(f, folder, open: () =>
+                witness = new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add), enabled: () => enabled);
             await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
             enabled = true; reopened.Resolve();
             await pump.WhenIdleAsync();
-            for (var i = 0; reopened.HasPending(Target) && i < 9; i++)
-            { f.Clock.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync(); }
-            Assert.Equal(ids.Select(id => id.ToString()), f.Typed.Select(r => r.Text!.Split("|id=")[1].Split('|')[0]));
+            var turn = InjectableText.Collapse(Assert.Single(f.Typed).Text!);
+            var entries = DeliveryEnvelope.Parse(Target, turn, witness!.VerifyHandoff).Where(e => e.Header is not null).ToArray();
+            Assert.Equal(ids.Select(id => id.ToString()), entries.Select(e => e.Header!.Id));
             Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Delivered, reopened.Status(id, Target, sender)!.State));
             Assert.False(reopened.HasPending(Target));
         }
@@ -434,28 +441,30 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task The_lane_accepts_seven_offers_but_the_pump_types_only_six_until_the_window_reopens()
+    public async Task The_pump_limits_handoffs_not_admission_when_offers_require_separate_batches()
     {
         var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
         var attempts = 0; f.OnReply = () => attempts++;
+        f.AfterKeys = () => Assert.True(f.LastReply!.StillCurrent!());
         using var lane = Composition(f);
         await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
         var deliver = f.Build(composition: lane);
         var first = Guid.NewGuid().ToString("D");
+        // Three UTF-8 bytes per character exceed half a burst within Lite's character limit.
+        var body = new string('\u4E00', LiteDeliver.MaxChars);
         for (var i = 0; i < LiteDeliver.MaxPerMinute + 1; i++)
         {
             var request = i == 0 ? first : Guid.NewGuid().ToString("D");
-            Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi", request, sender: "sender" + i % 2), "hi", default)).Outcome);
+            Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope(body, request, sender: "sender" + i % 2), body, default)).Outcome);
         }
         Assert.Equal(LiteDeliver.MaxPerMinute + 1, f.Log.Count(l => l.StartsWith("lite deliver: from", StringComparison.Ordinal)));
-        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi", first, sender: "sender0"), "hi", default)).Outcome);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope(body, first, sender: "sender0"), body, default)).Outcome);
         await pump.WhenIdleAsync();
         Assert.Empty(f.Typed);
         f.Status = SessionStatus.Idle; pump.Wake(Target);
         await pump.WhenIdleAsync();
         Assert.Equal(LiteDeliver.MaxPerMinute, f.Typed.Count);
         Assert.Equal(LiteDeliver.MaxPerMinute, attempts);
-        Assert.All(f.Typed, r => Assert.True(r.StillCurrent!()));
         Assert.True(lane.HasPending(Target));
         f.Clock.Advance(TimeSpan.FromSeconds(59)); await pump.WhenIdleAsync();
         Assert.Equal(LiteDeliver.MaxPerMinute, f.Typed.Count);
