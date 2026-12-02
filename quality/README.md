@@ -1244,12 +1244,14 @@ the CI builder's: it must have the whole shape above, which `RunnerRouting` chec
 `build/app-ci-self-test.ps1 -Publish <folder> -Result <json> [-Arm64Retry]` runs one
 existing published-app check with the same 720-second timeout and exit status; the retry
 switch only records the existing warning. CI still owns retry conditions and waiver reporting.
-`build/app-ci-sbom.ps1 -Publish <folder> -Version <version> -Runtime <rid> -Out <folder>`
-scans the existing bytes and enriches the same versioned CycloneDX file with licences.
+`dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom`
+with `--publish <folder> --version <version> --runtime <rid> --out <folder>` scans the
+existing bytes and enriches the same versioned CycloneDX file with verified licences.
 FAST's job graph, packing, uploads and failure policy stay unchanged. Build-only FAST
 activation is A3; FULL/release/Pages migration and merge-rule wiring remain A3/B.
-No CI-minutes saving is claimed by this extraction. The offline fixtures use stand-ins,
-never a real app or scanner; `CiAppJobTests` runs them in the Quality test suite.
+No CI-minutes saving is claimed by this extraction. Native `AppCiSbomTests` uses scanner
+stand-ins; `CiAppJobTests` retains the fake-app self-test fixtures. Neither runs a real
+app or scanner. The self-test/desktop/crash-diagnostics port remains a separate cut.
 
 **A3a: additive FULL graph, not complete.** `app-full.yml` is a callable-only,
 currently uncalled x64 build/pack, strict self-test and SBOM definition using the

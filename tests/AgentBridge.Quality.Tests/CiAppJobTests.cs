@@ -47,7 +47,7 @@ public sealed class CiAppJobTests
         Assert.Equal("./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result \"$env:RUNNER_TEMP/selftest/result.json\"", first);
         Assert.Equal("./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result \"$env:RUNNER_TEMP/selftest-retry/result.json\" -Arm64Retry", retry?.TrimEnd());
         var sbom = Field(steps.Single(s => Field(s, "name") == "SBOM of the published app (CycloneDX)"), "run");
-        Assert.Equal("./build/app-ci-sbom.ps1 -Publish '${{ matrix.out }}/publish' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Out \"$env:RUNNER_TEMP/sbom\"", sbom?.TrimEnd());
+        Assert.Equal("dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom --publish '${{ matrix.out }}/publish' --version $env:APP_VERSION --runtime '${{ matrix.runtime }}' --out \"$env:RUNNER_TEMP/sbom\"", sbom?.TrimEnd());
     }
 
     [Fact]
