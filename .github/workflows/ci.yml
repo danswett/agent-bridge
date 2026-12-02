@@ -603,7 +603,7 @@ jobs:
       # cannot be cleared here, so it is only reported (code scanning, from main). The image had no
       # high or critical finding, fixed or not, when this was added (#433). To accept one for a
       # while, list it in .trivyignore with a reason and an exp: date. The database comes first,
-      # from mirror.gcr.io or else ghcr.io (install-trivy's download-db.ps1); with neither, the
+      # from mirror.gcr.io or else ghcr.io (the quality CLI's trivy-db); with neither, the
       # install fails and nothing is scanned. Both scans use only that database.
       - name: Install Trivy
         if: runner.os == 'Linux' && matrix.shard == 1 && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'container-scan'))
