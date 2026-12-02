@@ -1,5 +1,12 @@
 # How the host launches sessions
 
+## Hidden-console delivery coverage
+
+The Process-category `InjectorIntegrationTests` covers the real
+`WindowsAgentStarter(hidden: true)` path using only the tests' console echo fixture.
+It verifies that WorkerInjector delivers the whole line and Enter while the console
+stays hidden. This native CI coverage never starts an agent CLI.
+
 ## Host CLI: read launch status
 
 `agent-bridge-host launches status --request <guid> [--json] [--profile <name>]` reads
