@@ -809,7 +809,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var rosterObserve = new HostRosterObserve(hostRoster, () => settings.Security.Roster, HostRoster.Now, Log);
     var fleetTrust = new AgentBridge.Host.Fleet.FleetTrust(hostRoster, identity.Folder, () => identity.Account?.AccountId);
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
-        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers);
+        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf);
     var loadService = new LoadService(source, () => load.Current, () => settings.LoadEnabled, Log);
     var service = new SessionService(source, machine, Log, answers, replies, push, attachments, stops, usageMonitor is null ? null : new UsageService(usageMonitor, Log, peerUsage), launcher, transfers)
     {
@@ -1185,7 +1185,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsSessionId: relay.Capabilities.Contains(FleetSessionId.RelayCapability),
                 relaySupportsEvidence: relay.Capabilities.Contains(SessionEvidence.RelayCapability),
                 relaySupportsSessionRole: relay.Capabilities.Contains(SessionRoles.RelayCapability),
-                relaySupportsLaunchOffers: relay.Capabilities.Contains(FleetLaunchOffers.RelayCapability)));
+                relaySupportsLaunchOffers: relay.Capabilities.Contains(FleetLaunchOffers.RelayCapability),
+                relaySupportsDisplayRole: relay.Capabilities.Contains(DisplayRoles.RelayCapability)));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);
             diagnosticsJournal.Record(JournalEvents.RelayClosed(endedWith, since.Elapsed, HostVersion()));
             Log($"connection ended after {since.Elapsed.TotalMinutes:F1} min: {(int?)relay.CloseStatus} {relay.CloseReason}");

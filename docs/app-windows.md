@@ -26,9 +26,16 @@ foreground activation. Disconnected or stale sessions cannot be shown.
 
 A **Get started** list above Settings' **Agents on this machine** section (`#384` slice 1, `SetupGuide` in App.Core) orders what a
 first-time person does: start the bridge, install a CLI, connect its hooks, sign in to the CLI
-(always "Yours to check": the host can't see it until #691), start a new session (Done only once
-a hook has arrived), and an optional phone sign-in. It is read from the same rows, adds no host
-operation, and marks a step Done only on the host's evidence. Slice 2: the installed app (not the demo or a
+(always "Yours to check": opening sign-in is not proof of access), verify selected agents, and optional phone sign-in.
+`SetupReadinessReducer` / `SettingsViewModel.CanFinishSetup` require ALL selected agents' current-host
+correlated launch/discovery/provider/hook tests, each less than ten minutes old. A historical hook,
+installed CLI or another agent's success cannot complete setup. Missing, running, stale, canceled,
+blocked, failed and offline checks remain incomplete; unselected checks are not successes.
+Until the guided shell supplies explicit `SetupChoices`, detected installed agents are selected.
+The reducer persists no success; callers must refresh host status and re-evaluate before Finish.
+Local-only means relay/phone are not selected or verified. Selecting either keeps Finish blocked
+until the separate remote-verification slice supplies round-trip proof; sign-in alone never counts.
+The guide adds no host operation. Slice 2: the installed app (not the demo or a
 development copy) opens on Settings once per profile, the first time the host reports agents and none
 has its hooks connected (`AppPreferences.GuidePending`, `SettingsViewModel.GuideWanted`). It applies
 only to a first install (no settings file existed, so upgraders never see it) and only to a launch that
@@ -1125,7 +1132,7 @@ connector's Install button on a machine the dashboard drives.
   its age read from the API's `published_at` under the publish lock (`build/release-spacing.ps1`). A run inside that, or
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle: every 5
-  minutes `publish-pending.yml` runs `build/publish-pending.ps1`, which takes main's newest finished CI run whose
+  minutes `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO`, which takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,
   its commit follows the latest release's and the window is open, re-runs its `publish` job, at most 4 times. So a release

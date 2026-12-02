@@ -128,8 +128,13 @@ receipt retention are explicit configuration and must be approved before
 activation. Capacity and expiry never evict a live entry silently. A new
 message beyond an admission bound fails visibly without disturbing accepted
 messages. Expired accepted entries become durable `failed:expired` receipts.
-The foundational queue below has a hard document bound and retains receipts;
-it deliberately has no automatic TTL, garbage collection or runtime caller.
+The foundational queue has a hard document bound and retains receipts.
+Optional `messageTtl`, unset by default, commits `failed:expired` receipts on
+queue operations; it has no timer, garbage collection or runtime caller.
+Expiry records a missing committed host acknowledgement, not proof of no host
+write; late/lost acknowledgements must never prompt a resend with a new id.
+Configurable admission quotas, sender fairness, account ceilings and timed
+receipt retention remain separate work; no production policy is activated.
 Its finite store cannot claim the complete never-full requirement.
 
 Receipt lookup addresses `(authenticated account, target host, request id)` and
