@@ -921,17 +921,23 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      held results, reliance and alerts, not logs, non-gating progress or irrelevant attempt counters.
      A fresh main probe immediately precedes each success post and finishes every full drain,
      even after errors; changed evidence restarts the drain without narrowing a widened scope.
-     Only a complete, error-free `--all` drain marks the generation successful, without reposting success.
-     Scoped runs, even widened ones, post no checkpoints. Probe reads count in `API`.
-     Checkpoints do not suppress duplicate sweeps or change admission, widening or head ordering.
+     Only a complete, error-free full drain marks the generation successful, without reposting success.
+     Legacy scoped runs, even widened ones, post no checkpoints. Probe reads count in `API`.
+     Fast writers use `--coalesce`: only a matching success from the configured status App suppresses
+     duplicate sweeps; scoped heads are still judged while main stays red. Changed, pending, forged or
+     unreadable checkpoints promote the next writer to a full drain, giving its own shared head one
+     turn first. Promoted drains use the same pending/success and failed-invalidation safeguards.
+     Between heads, a 20-second probe detects changed main evidence; moved heads drain again.
+     Timer/manual writers add `--force-sweep`, retaining unconditional drains and recovery probes.
+     Recovery targets sub-minute fresh verdicts; runner/API latency is not a hosted guarantee.
      The workflow ignores both checkpoint states to avoid self-triggering.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
      its source, and built (then saved) only when main changed it. With `FLEET_MERGERULE`
      not `off`, `pull_request_target` admission in `.github/workflows/merge-rule.yml`
-     is per pull request and other scoped events' per head, and any newer run of the same key cancels
-     the one in progress (#2577 for a new head; #4104 for every event since). Main sweeps, cron and
+     is per pull request and other scoped events' per head, retaining the active run plus the newest
+     waiting run without cancelling a writer that may promote itself to recovery. Main sweeps, cron and
      dispatch have slots of their own and never cancel (#1922, #2130); skipped events have unique
      admission keys, so they cancel nothing.
      Before joining the writer queue, cron checks for other queued, pending or waiting scoped
@@ -952,9 +958,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      `.github/workflows/weekly-report.yml` and the review relay in
      `.github/workflows/merge-rule-review.yml` also cancel in-progress runs per pull request
      (#2577). The run backlog (#4104: up to 30 runs queued on one head, 23 on main's tip) is cut
-     three ways. Admission cancels in progress for every run about one pull request or head (never a
-     sweep), so only the newest such run survives; the evaluator posts only
-     verdicts, so a cancelled run leaves the last verdict until the newer run of that key posts. CI
+     three ways. Admission coalesces waiting duplicates without cancelling active runs; the evaluator's
+     generation checkpoint coalesces duplicate sweeps and promotes recovery in the next writer. CI
      starting on main no longer sweeps (main's verdict is its newest completed evidence); finishing
      still does. A status judges again on any failure, error or pending, but on a success only for
      independent-review, independent-review-2, Copilot's and CodeQL's contexts; the accepted
