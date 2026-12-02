@@ -584,6 +584,8 @@ Both operations require `enforce` and an active, served person device in the rel
 verified signed roster, checked anew per request. `off`, `observe`, missing or invalid
 rosters, held devices, hosts (even claiming a person kind), and agent/script keys
 cannot read or write. Nothing here changes the account's mode or enables client sync.
+The relay retains authenticated acceptance history per account and generation on a
+monotonic running clock; requests do not restart probation, but a relay restart does.
 
 ```json
 {"t":"records.get","request":1,"kind":"order","id":"default"}

@@ -11,14 +11,49 @@ namespace AgentBridge.Transport.Tests;
 // entries that are valid against its own copy, and never decides who may connect.
 public class DeviceRosterTests
 {
-    static DeviceRoster Make(World w, IRosterStore? store = null)
+    static DeviceRoster Make(World w, IRosterStore? store = null, TimeProvider? time = null)
     {
         store ??= new MemoryRosterStore();
-        var time = new FakeTimeProvider(DateTimeOffset.UnixEpoch + w.Now);
+        time ??= new FakeTimeProvider(DateTimeOffset.UnixEpoch + w.Now);
         var options = new RelayOptions { TokenKey = Convert.ToBase64String(new byte[32]), Roster = { Time = time } };
         using var meters = new ServiceCollection().AddMetrics().BuildServiceProvider();
         var metrics = new RelayMetrics(meters.GetRequiredService<System.Diagnostics.Metrics.IMeterFactory>(), () => 0);
         return new DeviceRoster(options, metrics, NullLogger<DeviceRoster>.Instance, store);
+    }
+
+    sealed class RosterClock : TimeProvider
+    {
+        public TimeSpan Running;
+        public DateTimeOffset Utc = DateTimeOffset.UnixEpoch;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Running.Ticks;
+        public override DateTimeOffset GetUtcNow() => Utc;
+    }
+
+    [Fact]
+    public async Task Record_admission_remembers_verified_probation_on_running_time_and_rechecks_removal()
+    {
+        var w = new World();
+        w.Genesis();
+        w.Add("+A", "G", "A", "G");
+        w.Add("+C", "A", "C", "+A");
+        var time = new RosterClock();
+        var store = new MemoryRosterStore();
+        var roster = Make(w, store, time);
+        await roster.AppendAsync(w.AccountId, w.Labels.Select(l => Wire(w, l)).ToList());
+        Assert.True(await roster.EnforceAsync(w.AccountId, w.Id("G")));
+        var admission = (IRecordAdmission)roster;
+        Assert.False(await admission.AdmitAsync(w.AccountId, w.Id("C"), default));
+        time.Utc = time.Utc.AddYears(1);
+        Assert.False(await admission.AdmitAsync(w.AccountId, w.Id("C"), default));
+        time.Running = TimeSpan.FromHours(71);
+        Assert.False(await admission.AdmitAsync(w.AccountId, w.Id("C"), default));
+        time.Running = TimeSpan.FromHours(72);
+        Assert.True(await admission.AdmitAsync(w.AccountId, w.Id("C"), default));
+        Assert.False(await ((IRecordAdmission)Make(w, store, time)).AdmitAsync(w.AccountId, w.Id("C"), default));
+        w.Remove("remove", "G", "+A", "+C");
+        await roster.AppendAsync(w.AccountId, [Wire(w, "remove")]);
+        Assert.False(await admission.AdmitAsync(w.AccountId, w.Id("C"), default));
     }
 
     static string Wire(World w, string label) => w.Entry(label).Canonical();

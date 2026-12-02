@@ -37,6 +37,8 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
 
     readonly ConcurrentDictionary<string, Gate> locks = new();
     readonly byte[] nameKey = DeriveKey(o, store);
+    readonly long started = o.Roster.Time.GetTimestamp();
+    readonly ConcurrentDictionary<(string Account, string Generation, string Hash), TimeSpan> firstAccepted = new();
 
     public bool Enabled => store is not null;
 
@@ -155,6 +157,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
                     var written = await store.WriteAsync(name, body, read?.ETag, cts.Token);
                     if (written is not null)
                     {
+                        Replay(accountId, next);
                         metrics.Roster("devices-append", "ok");
                         return results;
                     }
@@ -285,8 +288,17 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
 
     RosterVerifier Replay(string accountId, Stored s)
     {
-        var verifier = new RosterVerifier(accountId, s.Generation, () => o.Roster.Time.GetUtcNow() - DateTimeOffset.UnixEpoch);
-        verifier.Offer(s.Entries.Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList());
+        if (s.V != 1 || s.Entries.Any(string.IsNullOrEmpty)) { throw new InvalidOperationException("stored device roster is malformed"); }
+        var entries = s.Entries.Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList();
+        var verifier = new RosterVerifier(accountId, s.Generation, () => o.Roster.Time.GetElapsedTime(started));
+        verifier.Offer(entries);
+        if (entries.Any(e => !verifier.Holds(e.Hash))) { throw new InvalidOperationException("stored device roster does not reconstruct"); }
+        // Revalidate the store each time; only locally authenticated acceptance times survive replay.
+        foreach (var e in entries)
+        {
+            if (verifier.FirstAccepted(e.Hash) is not { } at) { continue; }
+            verifier.AdoptFirstAccepted(e.Hash, firstAccepted.GetOrAdd((accountId, s.Generation, Codec.Base64Url(e.Hash)), at));
+        }
         return verifier;
     }
 
@@ -298,12 +310,8 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
         try
         {
             if (Decode(await store.ReadAsync(NameOf(accountId), timeout.Token)) is not { V: 1, Mode: Enforce } s) { return false; }
-            if (s.Entries.Any(string.IsNullOrEmpty)) { throw new InvalidDataException(); }
-            var entries = s.Entries.Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList();
-            var verifier = new RosterVerifier(accountId, s.Generation, () => o.Roster.Time.GetUtcNow() - DateTimeOffset.UnixEpoch);
-            verifier.Offer(entries);
-            return entries.All(e => verifier.Holds(e.Hash))
-                && verifier.Serving.ContainsKey(deviceId)
+            var verifier = Replay(accountId, s);
+            return verifier.Serving.ContainsKey(deviceId)
                 && verifier.State.Device(deviceId)?.IsPerson == true;
         }
         catch (Exception e) when (e is RosterFormatException or JsonException or InvalidOperationException)
