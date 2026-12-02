@@ -19,6 +19,24 @@ internal static class ShardVerify
     public static string? Violation(string project, string method, IReadOnlyCollection<int> shards) =>
         shards.Count == 1 ? null : $"{project}: {method} would run in shards [{string.Join(", ", shards)}], not exactly one";
 
+    const string Usage = """
+          shard-verify --plan FILE --dll TESTS.dll [--dll ...] [--max-seconds N]
+              The verify-only CI gate for the shards: reads each built test assembly's methods from
+              metadata alone (no test code runs) and fails unless every one runs in exactly one shard
+              under VSTest's containment rule; also fails on an unreadable plan or assembly, an assembly
+              with no tests, or none given. Names the offending methods.
+
+        """;
+
+    [QualityCommand("shard-verify", Usage, 5)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        var options = Program.ParseOptions(args);
+        return Run(options.GetValueOrDefault("plan") ?? throw new ArgumentException("shard-verify needs --plan."),
+            (options.GetValueOrDefault("dll") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries), output,
+            TimeSpan.FromSeconds(int.Parse(options.GetValueOrDefault("max-seconds") ?? "120", System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
     public static int Run(string planFile, IReadOnlyList<string> dlls, TextWriter output, TimeSpan timeout)
     {
         var clock = Stopwatch.StartNew();
