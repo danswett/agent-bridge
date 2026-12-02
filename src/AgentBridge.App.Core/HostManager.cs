@@ -802,14 +802,14 @@ public sealed class HostManager
                 }
             }
             // A stop on purpose: the launcher must not start the host again after it (#106). Only
-            // once its probes are done, though: the wait for them may last minutes with the host
+            // once its probes are done, unless abandoned: their wait may last minutes with the host
             // running, and a marker left then (the app ending, or the host crashing meanwhile) kept
             // a crashed host down (#238 review). Still before the stop, so a host that crashes while
             // stopping is not started again.
             MarkStopped();
             try
             {
-                await ch.CallAsync(HostOps.Stop, timeout: TimeSpan.FromSeconds(25), ct: ct);
+                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null), timeout: TimeSpan.FromSeconds(25), ct: ct);
                 stopPossiblyAccepted = true;
             }
             catch (HostErrorException e) { throw new HostRefusedException(e.Message); }
