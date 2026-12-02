@@ -12,8 +12,8 @@ public class RelayMessageHandlersTests
     static RelayMessageQueue Queue(IRosterStore store) => new(store, NullLogger<RelayMessageQueue>.Instance);
     static RelayMessageHandlers Handler(IRosterStore store, Peer peer, FakeTimeProvider? clock = null) =>
         new(Queue(store), peer, NullLogger<RelayMessageHandlers>.Instance, clock);
-    static Task Put(RelayMessageHandlers handler, Guid request, string session = "a") =>
-        handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-put", request, host = Host,
+    static Task Put(RelayMessageHandlers handler, Guid request, string session = "a", string host = Host) =>
+        handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-put", request, host,
             session, principal = "principal", capsule = "AQID", account = "8", senderHost = Host }));
     static Task Subscribe(RelayMessageHandlers handler) =>
         handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-subscribe" }));
@@ -21,6 +21,59 @@ public class RelayMessageHandlersTests
         handler.HandleAsync(JsonSerializer.SerializeToElement(new { t = "message-ack", request, host = Host, session }));
     static string? State(Peer peer) => peer.Replies.Last().GetProperty("state").GetString();
     static string? Error(Peer peer) => peer.Replies.Last().GetProperty("error").GetString();
+
+    [Fact]
+    public async Task Results_identify_normalized_mailboxes_when_one_request_has_different_outcomes()
+    {
+        var store = new Store(); var peer = new Peer(Sender); var handler = Handler(store, peer);
+        var request = Guid.NewGuid();
+        await Put(handler, request, host: Host.ToUpperInvariant());
+        await Put(handler, request, host: Sender.ToUpperInvariant());
+        await Queue(store).AcknowledgeAsync("7", Host, request);
+        await Put(handler, request, host: Host.ToUpperInvariant());
+        await Put(handler, request, "changed", Sender.ToUpperInvariant());
+        store.FailRead = true; await Put(handler, request, host: Host.ToUpperInvariant());
+        Assert.All(peer.Replies, reply => Assert.Equal(request, reply.GetProperty("request").GetGuid()));
+        Assert.Equal(new (string?, string?, string?)[]
+        {
+            (Host, "queued", null), (Sender, "queued", null), (Host, "delivered-to-host", null),
+            (Sender, null, "request-conflict"), (Host, null, "unavailable")
+        }, peer.Replies.Select(reply => (reply.GetProperty("host").GetString(),
+            reply.GetProperty("state").GetString(), reply.GetProperty("error").GetString())));
+    }
+
+    [Theory]
+    [InlineData("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "!", true, Host, "bad-request")]
+    [InlineData("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "AQID", false, Host, "not-approved")]
+    [InlineData("not-a-host", "AQID", true, null, "bad-request")]
+    [InlineData(null, "AQID", true, null, "bad-request")]
+    public async Task Failed_results_only_echo_validated_normalized_target_hosts(
+        string? host, string capsule, bool approved, string? expectedHost, string error)
+    {
+        var store = new Store(); var peer = new Peer(Sender) { Approved = approved }; var request = Guid.NewGuid();
+        await Handler(store, peer).HandleAsync(JsonSerializer.SerializeToElement(new
+            { t = "message-put", request, host, session = "a", principal = "principal", capsule }));
+        var reply = Assert.Single(peer.Replies);
+        Assert.Equal(expectedHost, reply.GetProperty("host").GetString());
+        Assert.Equal(request, reply.GetProperty("request").GetGuid());
+        Assert.Equal(error, Error(peer)); Assert.Null(State(peer)); Assert.Empty(store.Inner.Names);
+    }
+
+    [Theory]
+    [InlineData("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", Host, "delivered-to-host", null)]
+    [InlineData("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", Sender, null, "not-target")]
+    public async Task Ack_results_identify_the_normalized_target_on_success_and_refusal(
+        string host, string expectedHost, string? state, string? error)
+    {
+        var store = new Store(); var request = Guid.NewGuid();
+        await Put(Handler(store, new Peer(Sender)), request);
+        var peer = new Peer(Host);
+        await Handler(store, peer).HandleAsync(JsonSerializer.SerializeToElement(new
+            { t = "message-ack", request, host, session = "a" }));
+        Assert.Equal(expectedHost, Assert.Single(peer.Replies).GetProperty("host").GetString());
+        Assert.Equal(request, peer.Replies[0].GetProperty("request").GetGuid());
+        Assert.Equal(state, State(peer)); Assert.Equal(error, Error(peer));
+    }
 
     [Fact]
     public async Task Accept_is_committed_before_result_and_reopened_subscription_recovers_authenticated_binding()
@@ -153,11 +206,12 @@ public class RelayMessageHandlersTests
     sealed class Store : IRosterStore
     {
         public readonly MemoryRosterStore Inner = new();
-        public bool Fail, Conflict, Race;
+        public bool Fail, FailRead, Conflict, Race;
         int reads;
         readonly TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public async Task<StoredRoster?> ReadAsync(string name, CancellationToken ct)
         {
+            if (FailRead) { throw new IOException(); }
             var snapshot = await Inner.ReadAsync(name, ct);
             if (Race && Interlocked.Increment(ref reads) <= 2)
             { if (reads == 2) { release.TrySetResult(); } await release.Task.WaitAsync(ct); }

@@ -64,6 +64,9 @@ and lite operations retain their contracts.
 1. Sender submits `message-put` with request id, exact target host/session and
    capsule. After the conditional storage commit, `message-result` says
    `queued`. Retrying an identical request returns its existing receipt.
+   Success and refusal results include the validated, lowercase target `host`
+   and `request`, so equal UUIDs in different mailboxes remain distinguishable.
+   A missing or invalid target produces a null `host`, never an unchecked echo.
 2. A capable host subscribes after its durable lane adapter is attached.
    The replica holding that subscription reads the shared mailbox immediately
    and reconciles it periodically while the host stays connected, at a bounded
