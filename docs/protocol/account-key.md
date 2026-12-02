@@ -58,8 +58,9 @@ if retention or atomic publication cannot fit, refuse publication, never prune h
 Persist the accepted manifest hash/chain, roster frontier and generation durably.
 Accept only the current verified frontier and a chain extending the pinned manifest;
 same body is idempotent, a rollback, fork or different genesis refuses. A new device
-gets the current manifest hash from its approving peer over their authenticated
-enrollment channel; the relay alone cannot choose its first trust anchor.
+gets the current manifest hash from an approving peer that is a current key holder
+over their authenticated enrollment channel; otherwise use section 2.1 after approval.
+The relay alone cannot choose its first trust anchor.
 Before accepting a newer manifest, walk its `previous` links through the immutable
 history records until the exact pinned body hash is reached. Derive each predecessor's
 locator from the decoded `previous` hash as above, check its FULL SHA-256 body hash
@@ -75,6 +76,30 @@ After a roster change, reconcile its verified history and authorize a successor 
 at the new frontier. Additions may retain the key/id; ANY removal requires section 5.
 Relay versions/timestamps alone prove neither authenticity nor freshness. Withholding
 or an unprovable frontier keeps the cache/pending edits and shows "Not fully synced".
+
+### 2.1 Post-enrollment first pin
+
+An already-approved person device without an accepted manifest pin (including a
+pre-sync device or a losing initial creator) obtains its FIRST pin from a current
+ACTIVE person key holder, not by re-enrollment. Its protected pin state must be
+readable and confirm no pin for this account/generation; unreadable state is not absence.
+Open a fresh end-to-end Noise channel. Each side verifies the other's handshake
+static `dh` against its exact ACTIVE person admission in the independently verified
+signed roster, never a relay-supplied key or self-declared holder. Bind the exchange
+to the handshake hash, account, generation, both device ids/add-entry hashes and the
+same current verified roster frontier; any mismatch or unverifiable admission refuses.
+
+The holder sends its durably accepted current manifest wrapper and full body hash
+over that channel, and supplies the recipient's section 4 wrap for that manifest.
+The recipient verifies the hash, manifest signature/presence and current frontier
+under section 2, then the wrap and key commitment under section 4. Only after all
+checks pass, atomically persist the first pin, frontier/generation and key, conditional
+on the pin STILL being absent. An existing or concurrently installed pin is NEVER
+replaced: use the normal pinned-chain checks instead. A relay record, a valid wrap
+alone or a replay from another channel cannot establish a pin. No available holder:
+keep local edits and "Waiting for another of your devices"; invalid or unprovable
+state keeps "Not fully synced". This exchange and its durable no-replacement guard
+are activation prerequisites, not implemented or proved by the primitive vectors.
 
 ## 3. Record keys
 
