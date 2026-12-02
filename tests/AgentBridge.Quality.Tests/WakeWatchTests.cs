@@ -19,7 +19,7 @@ public sealed class WakeWatchTests
     sealed class Fixture : WakeWatchEnvironment
     {
         public DateTimeOffset Clock = DateTimeOffset.Parse(Start, CultureInfo.InvariantCulture);
-        public override DateTimeOffset Now { get { Clock = Clock.AddSeconds(10); return Clock; } }
+        public override DateTimeOffset Now => Clock;
         public override string Home => Path.GetTempPath();
         public List<Comment> Comments = [];
         public List<(string Path, string? ETag)> Calls = [];
@@ -30,7 +30,7 @@ public sealed class WakeWatchTests
         public Func<string, string?, string>? Api;
         public int FailPage, SaveCalls, ReadCalls;
         public bool BlockSave;
-        public override void Sleep(int seconds) => Sleeps.Add(seconds);
+        public override void Sleep(int seconds) { Sleeps.Add(seconds); Clock = Clock.AddSeconds(seconds); }
         public override string? ReadState(string path) { ReadCalls++; return Read is null ? Files.GetValueOrDefault(path) : Read(path); }
         public override void SaveState(string path, string json)
         {
@@ -38,7 +38,7 @@ public sealed class WakeWatchTests
             if (Save is not null) Save(path, json);
             else Files[path] = json;
         }
-        public override string ReadApi(string path, string? etag)
+        public override string ReadApi(string path, string? etag, TimeSpan remaining)
         {
             Calls.Add((path, etag));
             if (Api is not null) return Api(path, etag);
@@ -56,7 +56,7 @@ public sealed class WakeWatchTests
         public string Watch(params string[] args)
         {
             using var output = new StringWriter();
-            Assert.Equal(0, WakeWatchCommand.Run(["--team", "watch-test", "--max-minutes", "1", "--comment-seconds", "0", .. args], output, this));
+            Assert.Equal(0, WakeWatchCommand.Run(["--team", "watch-test", "--max-minutes", "1", "--comment-seconds", "10", .. args], output, this));
             return output.ToString();
         }
         public void Later() => Clock = Clock.AddMinutes(5);
@@ -238,6 +238,44 @@ public sealed class WakeWatchTests
         Assert.Contains("WAKE timeout after 1 min", output, StringComparison.Ordinal);
         Assert.Contains("not async", output, StringComparison.Ordinal);
         Assert.True(f.Calls.Count < 40);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Blocking_comment_and_failed_read_sleeps_end_within_one_minute(bool failed)
+    {
+        var f = new Fixture { Api = (_, _) => failed ? "HTTP/2 500\n\n{}" : "HTTP/2 200\n\n[]" };
+        var start = f.Clock;
+        Assert.Contains("WAKE timeout after 1 min", f.Watch("--max-minutes", "120", "--comment-seconds", "180"), StringComparison.Ordinal);
+        Assert.Equal(TimeSpan.FromMinutes(1), f.Clock - start);
+        Assert.Equal([60], f.Sleeps);
+        Assert.Single(f.Calls);
+    }
+
+    [Fact]
+    public void Startup_retries_share_the_deadline_and_start_no_reads_after_it()
+    {
+        var f = new Fixture();
+        f.Api = (_, _) => { f.Clock = f.Clock.AddSeconds(55); return "HTTP/2 500\n\n{}"; };
+        var start = f.Clock;
+        Assert.Contains("WAKE timeout after 1 min", f.Watch("--prs", "12,13"), StringComparison.Ordinal);
+        Assert.Equal(TimeSpan.FromMinutes(1), f.Clock - start);
+        Assert.Equal([5], f.Sleeps);
+        Assert.Single(f.Calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Starts_no_more_pages_or_ci_reads_when_a_read_uses_the_deadline(bool pages)
+    {
+        var f = new Fixture();
+        f.Api = (_, _) => { f.Clock = f.Clock.AddMinutes(1); return "HTTP/2 200\n\n" + (pages
+            ? JsonSerializer.Serialize(Enumerable.Range(1, 100).Select(i => new Comment(i, Start, "unrelated")))
+            : """{"head":{"sha":"aaaaaaaa"},"state":"open","merged":false}"""); };
+        Assert.Contains("WAKE timeout", f.Watch(pages ? [] : ["--prs", "12"]), StringComparison.Ordinal);
+        Assert.Single(f.Calls);
     }
 
     [Fact]

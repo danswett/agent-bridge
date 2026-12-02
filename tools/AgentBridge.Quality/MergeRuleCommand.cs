@@ -46,10 +46,10 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
 
     public JsonDocument Rest(string path) => JsonDocument.Parse(Run(["api", path], body: true));
 
-    internal string RestHeaders(string path, string? etag)
+    internal string RestHeaders(string path, string? etag, TimeSpan? timeout = null)
     {
-        var (exit, stdout, stderr) = run(etag is null
-            ? ["api", "-i", path] : ["api", "-i", path, "-H", $"If-None-Match: {etag}"], null);
+        string[] args = etag is null ? ["api", "-i", path] : ["api", "-i", path, "-H", $"If-None-Match: {etag}"];
+        var (exit, stdout, stderr) = exec is null && timeout is not null ? RunProcess(args, null, timeout) : run(args, null);
         // The watcher judges HTTP status itself, including gh versions that exit nonzero for 304.
         if (exit != 0 && !Regex.IsMatch(stdout, @"\AHTTP/\S+\s+\d{3}\b", RegexOptions.CultureInvariant))
             throw new InvalidOperationException($"gh api {path} failed ({exit}): {stderr.Trim()}");
@@ -107,7 +107,11 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
     }
 
     static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token)
+        => RunProcess(args, token, null);
+
+    static (int Exit, string Out, string Err) RunProcess(IReadOnlyList<string> args, string? token, TimeSpan? timeout)
     {
+        var elapsed = Stopwatch.StartNew();
         var start = new ProcessStartInfo("gh") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         if (token is not null)
             start.Environment["GH_TOKEN"] = token;
@@ -115,9 +119,13 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
             start.ArgumentList.Add(arg);
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Couldn't start gh.");
         var stderr = process.StandardError.ReadToEndAsync();
-        var stdout = process.StandardOutput.ReadToEnd();
-        process.WaitForExit();
-        return (process.ExitCode, stdout, stderr.Result);
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        if (!Task.WhenAll(stdout, stderr, process.WaitForExitAsync()).Wait(timeout is null ? Timeout.Infinite : (int)Math.Clamp(timeout.Value.TotalMilliseconds - elapsed.Elapsed.TotalMilliseconds, 0, int.MaxValue)))
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            throw new TimeoutException("GitHub read exceeded wake-watch deadline.");
+        }
+        return (process.ExitCode, stdout.Result, stderr.Result);
     }
 }
 

@@ -11,7 +11,7 @@ class WakeWatchEnvironment
     public virtual DateTimeOffset Now => DateTimeOffset.UtcNow;
     public virtual string Home => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     public virtual void Sleep(int seconds) => Thread.Sleep(TimeSpan.FromSeconds(seconds));
-    public virtual string ReadApi(string path, string? etag) => GhCli.Instance.RestHeaders(path, etag);
+    public virtual string ReadApi(string path, string? etag, TimeSpan remaining) => GhCli.Instance.RestHeaders(path, etag, remaining);
     public virtual string? ReadState(string path)
     {
         try { return File.ReadAllText(path); }
@@ -36,8 +36,9 @@ static class WakeWatchCommand
               Native port of tools/agents/wake-watch.ps1. Exits 0 on a tagged comment,
               PR close/merge/head move, running CI finishing, or timeout. State schema
               and default ~/.copilot/wake-watch location are shared with the script.
-              Without --async the run is capped at one minute. Reads GitHub through gh;
-              this command does not grant permission to start a polling watcher.
+              Without --async polling is capped at one minute, including startup retries,
+              sleeps and gh reads; each uses the remaining deadline budget.
+              This command does not grant permission to start a polling watcher.
         """;
     const string Repo = "danswett/agent-bridge";
     static readonly HashSet<string> Valued = ["team", "prs", "since", "ignore-ids", "comment-seconds", "ci-seconds", "max-minutes", "state-path"];
@@ -89,15 +90,27 @@ static class WakeWatchCommand
         Dictionary<string, string> handled = [];
         string since = "", statePath = "";
         bool stateWritable = true;
+        DateTimeOffset deadline;
 
         public int Run()
         {
             var capped = !async && maxMinutes > 1;
             if (capped)
             {
-                output.WriteLine($"wake-watch: no --async, so this run is capped at 1 minute (a blocking call holds the session); run me async with --async to wait up to {maxMinutes} min");
+                output.WriteLine($"wake-watch: no --async, so polling is capped at 1 minute, including startup retries, sleeps and gh reads; each uses the remaining deadline budget; run me async with --async to wait up to {maxMinutes} min");
                 maxMinutes = 1;
             }
+            deadline = env.Now.AddMinutes(maxMinutes);
+            try { return Poll(); }
+            catch (TimeoutException)
+            {
+                output.WriteLine($"WAKE timeout after {maxMinutes} min (restart the watcher){(capped ? "; not async, so capped: run it with --async" : "")}");
+                return 0;
+            }
+        }
+
+        int Poll()
+        {
             since = Stamp(options.GetValueOrDefault("since") ?? Stamp(env.Now));
             var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{Repo}/{team}"))).ToLowerInvariant();
             statePath = Path.GetFullPath(options.GetValueOrDefault("state-path") ?? Path.Combine(env.Home, ".copilot", "wake-watch", $"{key}.json"));
@@ -138,7 +151,6 @@ static class WakeWatchCommand
                     heads.TryAdd(p, null); running[p] = false;
                 }
             }
-            var deadline = env.Now.AddMinutes(maxMinutes);
             var nextCi = env.Now;
             while (env.Now < deadline)
             {
@@ -182,12 +194,23 @@ static class WakeWatchCommand
                 catch (Exception e) when (ReadError(e))
                 {
                     output.WriteLine($"watch error (continuing): {e.Message}");
-                    env.Sleep(60);
+                    Sleep(60);
                 }
-                env.Sleep(commentSeconds);
+                Sleep(commentSeconds);
             }
-            output.WriteLine($"WAKE timeout after {maxMinutes} min (restart the watcher){(capped ? "; not async, so capped: run it with --async" : "")}");
-            return 0;
+            throw new TimeoutException();
+        }
+
+        TimeSpan Remaining()
+        {
+            var remaining = deadline - env.Now;
+            return remaining > TimeSpan.Zero ? remaining : throw new TimeoutException();
+        }
+        void Sleep(int seconds)
+        {
+            var remaining = (int)Math.Min(int.MaxValue, Remaining().TotalSeconds);
+            if (remaining == 0) throw new TimeoutException();
+            env.Sleep(Math.Min(seconds, remaining));
         }
 
         static string Id(JsonElement comment) => comment.GetProperty("id").GetInt64().ToString(CultureInfo.InvariantCulture);
@@ -204,7 +227,7 @@ static class WakeWatchCommand
         JsonElement Api(string path)
         {
             var cached = cache.GetValueOrDefault(path);
-            var raw = env.ReadApi(path, cached.ETag);
+            var raw = env.ReadApi(path, cached.ETag, Remaining());
             var status = Regex.Match(raw, @"^HTTP/\S+\s+(\d{3})", RegexOptions.CultureInvariant);
             var code = status.Success ? int.Parse(status.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
             if (code == 304 && cached.ETag is not null) return cached.Body;
@@ -233,7 +256,7 @@ static class WakeWatchCommand
                 try { return read(); }
                 catch (Exception e) when (ReadError(e) && i < 3)
                 {
-                    output.WriteLine($"start-up read failed (retrying): {e.Message}"); env.Sleep(5);
+                    output.WriteLine($"start-up read failed (retrying): {e.Message}"); Sleep(5);
                 }
         }
         Pr GetPr(int p)

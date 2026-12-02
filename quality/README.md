@@ -1332,8 +1332,9 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
 `agent-bridge-quality wake-watch --team TEAM [--prs 1,2] [--since ISO-TIMESTAMP]
 [--ignore-ids 1,2] [--comment-seconds 60] [--ci-seconds 180] [--max-minutes 120]
 [--async] [--state-path FILE]` is the native repo-side port of the wake watcher.
-It reads through `gh`, never a PowerShell child process. Without `--async` it caps
-the requested duration at one minute. A tagged comment, PR close/merge/head move,
+It reads through `gh`, never a PowerShell child process. Without `--async` polling
+is capped at one minute, including startup retries, sleeps and gh reads; each uses
+the remaining deadline budget. A tagged comment, PR close/merge/head move,
 running CI finishing, or timeout exits 0; invalid arguments exit 2. Read failures
 are logged and retried, not mistaken for changes. Each comment page retains its
 ETag and the run's fixed inclusive `since` URL. Restart state uses the existing

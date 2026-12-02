@@ -92,8 +92,9 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               Native port of tools/agents/wake-watch.ps1. Exits 0 on a tagged comment,
               PR close/merge/head move, running CI finishing, or timeout. State schema
               and default ~/.copilot/wake-watch location are shared with the script.
-              Without --async the run is capped at one minute. Reads GitHub through gh;
-              this command does not grant permission to start a polling watcher.
+              Without --async polling is capped at one minute, including startup retries,
+              sleeps and gh reads; each uses the remaining deadline budget.
+              This command does not grant permission to start a polling watcher.
         """;
 
     [Theory]
