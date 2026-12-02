@@ -4,7 +4,7 @@ rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 686754007
 
 With the flag on, an authorized busy Copilot send with a verified process binding is held in the **host's** protected queue as `queued`.
 `reply-session.ps1` returns exit 6: accepted, not yet delivered; never resend or fall back to Home Assistant.
-The host waits for a positively idle session and empty input box, then makes one fenced, journaled handoff.
+The host waits for a positively idle session and empty input box, then makes one fenced, journaled batch handoff.
 This is node-bound durable acceptance, not native Ctrl+Q submission: all native queue capabilities remain Unknown.
 A restart recovers authenticated never-handed-off payloads after rechecking account, process and current launch/grant authority.
 A possibly handed-off item stays `unconfirmed` unless verified delivered,
@@ -29,8 +29,7 @@ still demotes agent urgent, without evicting another message. Authorization, jou
 failure and final typing fences still fail closed.
 The core group now adds protected durable payload recovery and startup pump resumption.
 Offers without a positive process start stamp remain memory-only `pending`; no recovery guesses a process.
-Batched safe-point draining, per-sender abuse
-coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
+Per-sender abuse coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
 `DeliveryQueueStore` keeps one atomically
@@ -48,7 +47,22 @@ Recovery supplies no receiver capability: recovered agent urgent must pass the e
 Startup dispatch waits until both app Stop checks pass, reply fences are installed and the host serves.
 Recovery preserves latest lane-entry order, latches observed revocation and shares per-agent discovery resolution.
 A discovery event inside the disabled-probe cooldown retains one deferred wake, rather than losing the final transition.
-Draining and per-sender retention/coalescing remain dependent work; this core group stays draft until they are complete.
+Per-sender retention/coalescing remain dependent work; this core group stays draft until they are complete.
+
+At a safe point, production dispatch takes a FIFO prefix of the selected urgent or
+queueable lane, preserving owner/system/agent urgent precedence, into one submission.
+The burst budget is 16 KiB UTF-8 including framing and maximum sequence-stamp space;
+an existing oversized single head still goes alone. This is not an admission cap:
+the remainder stays queued for subsequent safe points. Each member retains its
+original sender, UUID, body, timestamp and sequence, all final authority fences must
+pass, and every handoff reservation flushes before any batch keys go. A partial
+reservation failure types nothing; reserved UUIDs stay conservatively unconfirmed
+and never replay, while never-reserved items remain recoverable.
+One recorded batch prompt confirms its individual members; an uncertain result
+never retries the batch or invents per-item delivery. Inline frames use spaces, not
+terminal control characters: attribution requires a verified exact-length predecessor
+and each member's own session-bound journal MAC. An agent-containing batch spends
+one target handoff slot; a full window never blocks an owner/system-only prefix.
 
 **Queue-before-rate (Nov 30, 2026 PT, Chief-approved policy):** a lane-eligible
 Copilot offer enters the host queue even after six other offers.
@@ -213,8 +227,13 @@ and only the agent's clock. Fix without CLI changes: self-describing deliveries,
   skeleton matching is deferred to [#3583](https://github.com/danswett/agent-bridge/issues/3583);
   no look-alike list is substituted.
   **`n`** counts UTF-16 units: `héllo 👍` is `n=8`.
-- **Parser:** a header counts only at the start of a turn or right after `\n\n`. Its body is the next
-  `n` units (the host types one collapsed line, so `n` is known). The rest, up to the next header, is
+- **Parser:** a candidate header starts a turn or follows `\n\n`. An inline batch header may also
+  follow one or more spaces immediately after a verified predecessor's exact `n` body units.
+  An unverified or length-mismatched predecessor cannot introduce this inline boundary.
+  Every member independently needs its own session-bound journal `handoff` verification, including
+  its body MAC, before attribution; a verified predecessor never authenticates the next member.
+  A candidate's body is the next `n` units (the host types one collapsed line, so `n` is known).
+  The rest, up to the next header, is
   `from=console` text kept verbatim, blank lines included: words typed at the machine, which the
   host never sees. **Change:** the ruling labels those `owner`; the host cannot see who typed them.
   If `n` does not match, the body runs to the next `\n\n` and the entry is flagged.
@@ -284,8 +303,10 @@ drop record survives a restart.
 The production scheduler is wired, but native queue qualification/submission remains unwired. All table entries remain
 Unknown: queueable working sessions wait in the host; positively idle/empty sessions may use Enter.
 Worker protocol v2 refuses older key-plan headers; an older worker refuses v2 before any keys.
-- **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one at a time
-  via `DeliveryGate`, by class (owner, system, agent), then arrival. There is no per-target
+- **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one prefix
+  submission at a time via `DeliveryGate`, under the burst budget above. The prefix preserves class
+  precedence (owner, system, agent), then arrival within each class; every selected member's current
+  authority and the whole ordered prefix are fenced again before keys. There is no per-target
   item-count refusal or capacity demotion; owner precedence does not discard other work.
 - Urgent (owner/system) bypasses `RequireIdle`: session state must be positively known (working or idle)
   AND the input box positively known EMPTY. Unknown state, unknown box or half-typed words = wait, no keys.
