@@ -1,16 +1,19 @@
 # Efficiency baseline: process-only slice (#2294)
 
-Run in PowerShell 7.4+ on a VM or laptop; no administrator rights, debugger,
+Run with the .NET 10 SDK on an approved disposable VM; no administrator rights, debugger,
 process writes, restarts or installed tools are needed:
 
 ```powershell
-pwsh quality/efficiency-baseline.ps1 -DurationSeconds 30 -SampleIntervalSeconds 2 -OutputPath out/baseline.json
+dotnet run --project tools/AgentBridge.Quality -c Release -- efficiency-baseline --duration-seconds 30 --sample-interval-seconds 2 --output-path out/baseline.json
 ```
 
 The host (`agent-bridge-host`) and desktop (`AgentBridge`) are discovered by process
-name. Override with `-HostProcessId` / `-DesktopProcessId`; ambiguous, missing or
+name. Override with `--host-process-id` / `--desktop-process-id`; ambiguous, missing or
 inaccessible targets report `unavailable.process` with an explicit-ID hint, while
-other targets continue. `out/` is already ignored. Results can contain machine
+other targets continue. The original single-dash parameter names remain accepted
+as case-insensitive aliases; recovery hints use the native double-dash options.
+A following option is rejected as a missing value, never used as an output filename. `out/` is already
+ignored. Results can contain machine
 names and executable versions: review before publishing; do not commit captures.
 
 Schema: [efficiency-baseline.schema.json](efficiency-baseline.schema.json), version 1.
@@ -36,11 +39,13 @@ There is no background component or persistent measurement state: it runs wherev
 invoked, stops with that invocation, and writes only the requested JSON artifact.
 
 Tests: `dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~EfficiencyBaselineTests`.
-The same dependency-free fixture assertions can run directly with
-`pwsh quality/efficiency-baseline.Tests.ps1 -Scenario elapsed` (also `exit`,
-`replacement`, `readonly`, `no-survivors`, `partial`, `ambiguous`, `metric-values`, `entrypoint`).
-Only `entrypoint` uses a real 10 ms window; injected tests never sleep. The AST guard rejects named mutation commands,
-`Invoke-Expression` and dynamic call operators; it is a guard, not a proof.
+The native fixtures preserve `elapsed`, `exit`, `replacement`, `readonly`,
+`no-survivors`, `partial`, `ambiguous`, `metric-values` and `entrypoint`.
+Only `entrypoint` uses a real 10 ms window against nonexistent PIDs; injected tests
+never sleep, and no test starts child processes. A source guard rejects process
+mutation and process-launch APIs; it is a guard, not a proof. The command validates
+the artifact against the embedded version of the schema before writing it and
+rejects an unwritable or directory output path before discovery or sampling.
 
 ## Active-session driver (#2758)
 

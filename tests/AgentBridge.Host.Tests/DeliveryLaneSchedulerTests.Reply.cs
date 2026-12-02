@@ -52,7 +52,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get,
             (_, _, _) => throw new InvalidOperationException(), _ => { }, fixture.Time)
-        { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
+        { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct), BatchDispatch = true };
         var sender = new DeliverySender("agent", Owner: beforeEnter.StartsWith("narrow", StringComparison.Ordinal)
             || beforeEnter.StartsWith("urgent", StringComparison.Ordinal));
         var ids = sender.Owner ? new[] { Guid.NewGuid() } : new[] { Guid.NewGuid(), Guid.NewGuid() };
@@ -82,7 +82,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (success)
         {
             Assert.Equal(ids.Select(i => i.ToString()), DeliveryEnvelope.Parse(id, console.Text, journal.VerifyHandoff)
-                .Select(e => e.Header!.Id));
+                .Where(e => e.Header is not null).Select(e => e.Header!.Id));
             Assert.False(scheduler.HasPending(id));
         }
     }

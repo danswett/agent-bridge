@@ -470,7 +470,8 @@ public sealed partial class ReplyService : ISessionReplier
             var now = source.Get(session.Id);
             if (now is null) { return Done(Stale("the session has ended")); }
             if (now.Question is { } asking) { return Done(Asking(asking)); }
-            if (requireIdle && now.Status != SessionStatus.Idle)
+            bool MayWait(Session live) => requireIdle && request.AllowBackgroundWait && CopilotDeliveryState.BackgroundWaitCandidate(live);
+            if (requireIdle && now.Status != SessionStatus.Idle && !MayWait(now))
             {
                 return Done(Refused("the session is no longer idle, so the agent message was not typed") with { Refusal = ReplyRefusal.Busy });
             }
@@ -523,6 +524,8 @@ public sealed partial class ReplyService : ISessionReplier
                 (box, problem, clearFence) = await ClearComposerAsync(session, pid, process, input, request, state, rememberClear, Freshness);
                 if (box is null) { return Done(retryChanged ? Stale(retryChangedReason) : Unverified(request, problem!)); }
             }
+            if (requireIdle && request.AllowBackgroundWait && !CopilotDeliveryState.Ready(now, state))
+            { return Done(Refused("the session is generating or its background wait is not positively verified") with { Refusal = ReplyRefusal.Busy }); }
             // Both are held to the footer's mode too, in the same read: the box's rows read the same
             // empty, in vim's normal mode, or in shell mode holding only a space ('!' then a space),
             // and only the footer under them says which. The footer must still be there, and show
@@ -544,6 +547,10 @@ public sealed partial class ReplyService : ISessionReplier
                 // real ones (a draft in them, or a dialog in their place); with only the box and
                 // footer rows held, a screen that grew that under them passed (#843 review).
                 new(footer + 1, ScreenCheck.BlankFrom, []),
+                .. requireIdle && request.AllowBackgroundWait
+                    ? state?.BackgroundWait == true ? CopilotInputBoxReader.BackgroundWaitChecks(footer)
+                        : [new ScreenRowCheck(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)]
+                    : Array.Empty<ScreenRowCheck>(),
             ];
             keys = new KeyPlan(
             [
@@ -557,7 +564,8 @@ public sealed partial class ReplyService : ISessionReplier
                     if (probe.Active() is not null || LaunchHeld?.Invoke(session.Id) is not null || guard.Refuse(pid) is not null)
                         return Changed();
                     if (source.Get(session.Id) is not { Agent: AgentKind.Copilot, Question: null } live
-                        || (request.HandoffText is null || requireIdle) && live.Status != SessionStatus.Idle
+                        || (request.HandoffText is null || requireIdle) && live.Status != SessionStatus.Idle && !MayWait(live)
+                        || requireIdle && request.AllowBackgroundWait && !CopilotDeliveryState.Ready(live, state)
                         || live.Status is not (SessionStatus.Idle or SessionStatus.Working)
                         || live.ProcessId != pid || process is not { StartedAt: not null } || source.ProcessOf(session.Id) != process
                         || !processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == pid && p.StartedAt == process.StartedAt))
@@ -591,7 +599,8 @@ public sealed partial class ReplyService : ISessionReplier
             try
             {
                 request.KeysGoing?.Invoke();
-                result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) : await InjectHandoffAsync(pid, keys, words, requireIdle);
+                result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) :
+                    await InjectHandoffAsync(pid, keys, words, requireIdle, request.AllowBackgroundWait && state?.BackgroundWait == true);
             }
             catch (Exception e)
             {

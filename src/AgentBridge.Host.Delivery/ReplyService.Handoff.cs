@@ -5,14 +5,14 @@ namespace AgentBridge.Host.Delivery;
 
 public sealed partial class ReplyService
 {
-    async Task<InjectionResult> InjectHandoffAsync(int pid, KeyPlan keys, string words, bool requireIdle)
+    async Task<InjectionResult> InjectHandoffAsync(int pid, KeyPlan keys, string words, bool requireIdle, bool backgroundWait)
     {
         var pasted = await injector.InjectAsync(pid, keys with { Sends = [keys.Sends[0]] });
         if (pasted.Status != InjectionStatus.Typed) { return pasted; }
         var (_, _, _, box) = await InputBoxAsync(pid);
-        var noTurn = requireIdle || box is not null && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content));
+        var noTurn = requireIdle && !backgroundWait || box is not null && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content));
         if (box is not { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal }
-            || noTurn && box.Working || !Holds(box.Content, words))
+            || noTurn && box.Working || requireIdle && box.Working && !(backgroundWait && box.BackgroundWait) || !Holds(box.Content, words))
         { return new(InjectionStatus.Interrupted, WorkerInjector.ScreenChangedPartway); }
 
         var footerShift = box.Rows[^1].Row - keys.Sends[0].Expect![^1].Row;

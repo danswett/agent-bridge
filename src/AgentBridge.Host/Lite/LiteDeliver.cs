@@ -162,7 +162,8 @@ public sealed class LiteDeliver(
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
-        if (!await ComposerEmptyAsync(session.Agent, pid, busyQueue, ct)) { return Refused(LiteCodes.ComposerNotEmpty); }
+        if (!await ComposerEmptyAsync(session, pid, busyQueue, ct))
+        { return Refused(session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty); }
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.
         // A node id is resolved again: a sibling or a hold that appeared while the composer was read
         // makes it ambiguous now, whatever it named a moment ago.
@@ -202,6 +203,7 @@ public sealed class LiteDeliver(
         DriverArm? armed = null;
         var keysWent = false;
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = framed, RequireIdle = !busyQueue, RequireEmptyBox = busyQueue,
+            AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             StillCurrent = byNode || stillAllowed is not null || account is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
             KeysGoing = () =>
@@ -347,7 +349,8 @@ public sealed class LiteDeliver(
         store.Settle(held.Request, BusyQueueStore.Delivered, null, held: false, principal: held.Principal);
         return true;
     }
-    static bool Ready(Session s, bool busyQueue) => s.Question is null && (s.Status == SessionStatus.Idle || busyQueue && s.Status == SessionStatus.Working);
+    static bool Ready(Session s, bool busyQueue) => s.Question is null && (s.Status == SessionStatus.Idle ||
+        busyQueue && s.Status == SessionStatus.Working || CopilotDeliveryState.BackgroundWaitCandidate(s));
 
     bool BusyQueueOn()
     {
@@ -360,14 +363,14 @@ public sealed class LiteDeliver(
     // Claude's box is found by its rules; it shows a suggested prompt in an empty box that a screen read
     // cannot tell from typed words, so it is held to what the replier checks: on screen, no command waiting.
     // Under a labeled top rule (#4791), as with strictClaude, it must be empty.
-    async Task<bool> ComposerEmptyAsync(AgentKind agent, int pid, bool strictClaude, CancellationToken ct)
+    async Task<bool> ComposerEmptyAsync(Session session, int pid, bool strictClaude, CancellationToken ct)
     {
         try
         {
             var screen = await injector.ReadScreenAsync(pid, ct);
-            return screen.Rows is { } rows && (agent == AgentKind.Claude
+            return screen.Rows is { } rows && (session.Agent == AgentKind.Claude
                 ? ClaudeComposer.Find(rows) is { } box && (strictClaude || box.Labeled ? box.Empty : !box.Content.StartsWith('/') && !box.Content.StartsWith('!'))
-                : CopilotInputBoxReader.Read(rows).Box is not null);
+                : CopilotInputBoxReader.Read(rows) is { Box: not null } read && CopilotDeliveryState.Ready(session, read.State));
         }
         catch (Exception e) when (e is not OperationCanceledException) { return false; }
     }
