@@ -98,6 +98,56 @@ public sealed class GroupMenuTests
     }
 
     [Fact]
+    public async Task Deleting_a_collapsed_group_publishes_its_moved_row_for_scrolling_and_consumes_focus_once_taken()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b", "c");
+        var work = main.CreateGroup("Work");
+        var other = main.CreateGroup("Other");
+        var a = Card(main, "a");
+        main.MoveToGroup(a, work);
+        main.MoveToGroup(Card(main, "b"), other);
+        main.SetGroupCollapsed(work, true);
+        Assert.DoesNotContain(a, main.Sessions);
+        SessionCardViewModel? requested = null;
+        main.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(main.RowFocusRow)) { requested = main.RowFocusRow; } };
+        Header(main, work).Actions!.Delete();
+        Assert.Equal(["b", "a", "c"], main.Sessions.Select(c => c.Id));
+        Assert.Same(a, requested);
+        Assert.Same(a, main.RowFocusRow);
+        a.WantsRowFocus = false;  // the realized row took focus
+        Assert.Null(main.RowFocusRow);
+        local.Sessions.Upsert(Make.Session("c", response: "news"));
+        Assert.Null(main.RowFocusRow);
+        Assert.False(a.WantsRowFocus);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_post_delete_focus_request_is_dropped_when_its_row_leaves_the_list(bool filtered)
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b");
+        var work = main.CreateGroup("Work");
+        var a = Card(main, "a");
+        main.MoveToGroup(a, work);
+        Header(main, work).Actions!.Delete();
+        Assert.True(a.WantsRowFocus);
+        if (filtered) { main.NeedsYouFilter = true; }
+        else
+        {
+            local.Sessions.BeginSnapshot();
+            local.Sessions.Upsert(Make.Session("b"));
+            local.Sessions.EndSnapshot();
+        }
+        Assert.Null(main.RowFocusRow);
+        Assert.False(a.WantsRowFocus);
+        main.NeedsYouFilter = false;
+        Assert.False(a.WantsRowFocus);
+    }
+
+    [Fact]
     public async Task Deleting_an_empty_group_gives_focus_to_the_next_header()
     {
         await using var local = Host();

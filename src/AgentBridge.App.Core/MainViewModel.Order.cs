@@ -51,12 +51,32 @@ public sealed partial class MainViewModel
         if (at < 0) { return ""; }
         var members = byId.Values.Where(c => Order.Groups.GroupOf(KeyOf(c)) == id && !Order.IsPinned(KeyOf(c))).ToHashSet();
         DeleteGroup(id);
-        if (Sessions.FirstOrDefault(members.Contains) is { } moved) { moved.WantsRowFocus = true; }
+        if (Sessions.FirstOrDefault(members.Contains) is { } moved) { FocusRow(moved); }
         else if (at + 1 < groups.Count) { FocusHeader(groups[at + 1].Id, ""); }
-        else if (Sessions.FirstOrDefault() is { } first) { first.WantsRowFocus = true; }
+        else if (Sessions.FirstOrDefault() is { } first) { FocusRow(first); }
         else if (at > 0) { FocusHeader(groups[at - 1].Id, ""); }
         var name = groups[at].Name;
         return members.Count == 0 ? $"{name} deleted" : $"{name} deleted. {members.Count} {(members.Count == 1 ? "session" : "sessions")} moved to Sessions";
+    }
+
+    SessionCardViewModel? rowFocus;
+    // Unlike a row-level flag alone, the page can realize this target even when it was folded away.
+    public SessionCardViewModel? RowFocusRow => rowFocus;
+
+    void FocusRow(SessionCardViewModel card)
+    {
+        ClearRowFocus();
+        rowFocus = card;
+        card.WantsRowFocus = true;
+        Raise(nameof(RowFocusRow));
+    }
+
+    void ClearRowFocus()
+    {
+        if (rowFocus is not { } card) { return; }
+        rowFocus = null;
+        card.WantsRowFocus = false;
+        Raise(nameof(RowFocusRow));
     }
 
     // A header to take keyboard focus and what it is to say (G6): until the person next changes the list or moves focus off it. Once
@@ -217,6 +237,7 @@ public sealed partial class MainViewModel
         // Its question asked, answered or rebuilt for new capabilities (Settings too): the lane follows.
         card.PropertyChanged += (_, e) =>
         {
+            if (e.PropertyName == nameof(SessionCardViewModel.WantsRowFocus) && card == rowFocus && !card.WantsRowFocus) { ClearRowFocus(); }
             if (e.PropertyName == nameof(SessionCardViewModel.Question) && owner.ContainsKey(card)) { SyncNeedsYou(); }
             if (e.PropertyName == nameof(SessionCardViewModel.Editing) && !card.Editing && owner.ContainsKey(card)) { Release(); }
         };
@@ -234,6 +255,7 @@ public sealed partial class MainViewModel
     // updates move rows). chosen: the person moved, pinned, grouped or sorted, which moves rows anyway.
     void Rearrange(bool chosen = false)
     {
+        if (chosen) { ClearRowFocus(); }
         if (chosen && !focusing) { headerFocus = null; }
         var sort = Order.Sort;
         // In Most recent the batches decide what moves while someone types: a row that arrives still does.
@@ -241,6 +263,7 @@ public sealed partial class MainViewModel
         var a = recent.Arrange(Arranged(), sort, Held, fresh: chosen);
         recentDue = recent.Wait is { } wait ? Time.GetUtcNow() + wait : null;
         var (want, waiting) = Sectioned(a);
+        if (rowFocus is { } target && !want.Contains(target)) { ClearRowFocus(); }
         var hold = !chosen && sort != SessionSort.Recent && Sessions.Any(c => c.Editing);
         foreach (var gone in Sessions.Except(want).ToList()) { Sessions.Remove(gone); }
         for (var i = 0; i < want.Count; i++)

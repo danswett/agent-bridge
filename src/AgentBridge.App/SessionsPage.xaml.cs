@@ -140,6 +140,7 @@ public sealed partial class SessionsPage : UserControl
         if (e.PropertyName is nameof(MainViewModel.SelectedMachine) or "" or null) { SyncMachineTab(); }
         // A header to take focus sits on a row: one far off is drawn, and its header takes focus as it loads (G6).
         if (e.PropertyName == nameof(MainViewModel.HeaderFocusRow) && viewModel?.HeaderFocusRow is { } row && List.ContainerFromItem(row) is null) { List.ScrollIntoView(row); }
+        if (e.PropertyName == nameof(MainViewModel.RowFocusRow) && viewModel?.RowFocusRow is { } target) { List.ScrollIntoView(target); }
     }
 
     // The list shows MainViewModel.Selected, whoever chose it: a row, search, a toast or Back.
