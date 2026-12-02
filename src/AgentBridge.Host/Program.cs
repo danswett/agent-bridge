@@ -830,6 +830,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Load = loadService,
         ShowSessionWindow = OperatingSystem.IsWindows() ? new SessionWindowControl(Log).ShowAsync : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
+        QueueAction = laneComposition is null ? null : laneComposition.ActOnQueue,
         Drivers = drivers,
         ClientOf = channel => PersonDevices.Client(personRoster, channel),
         FleetNames = fleetNames,

@@ -69,6 +69,28 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(true, TrustedPeerStore.Person, "app", true)]
+    [InlineData(true, TrustedPeerStore.Service, "app", false)]
+    [InlineData(true, TrustedPeerStore.Host, "host", false)]
+    [InlineData(false, TrustedPeerStore.Service, "app", true)]
+    [InlineData(false, TrustedPeerStore.Host, "host", true)]
+    public async Task Queue_actions_share_the_queue_read_role_and_legacy_gates(bool enabled, string role, string kind, bool allowed)
+    {
+        using var policy = new RemoteAuthorization(enabled, store, time);
+        policy.Attach(host.Hub); host.Hub.Handler = policy.Handler(service);
+        var peer = await PeerAsync(kind); Pin(peer, role);
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+        foreach (var action in new[] { "discard", "promote", "deliverNow" })
+        {
+            var response = await channel.RequestAsync(SessionQueueActions.Op,
+                new { id = SessionId, request = Guid.NewGuid().ToString("D"), action, reason = "duplicate" }, Patience);
+            Assert.Equal(allowed, response.GetProperty("ok").GetBoolean());
+            if (allowed) { Assert.Equal("unavailable", Result(response).GetProperty("outcome").GetString()); }
+            else { Assert.Equal("the peer role does not allow this operation", response.GetProperty("error").GetString()); }
+        }
+    }
+
+    [Theory]
     [InlineData(true, TrustedPeerStore.Person, true)]
     [InlineData(true, TrustedPeerStore.Service, false)]
     [InlineData(true, TrustedPeerStore.Host, false)]

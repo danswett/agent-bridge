@@ -390,7 +390,7 @@ still describes the complete pending list. Missing/nonpending UUIDs and full tex
 whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
 `queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
 Text is never included in queue pages, lists, subscriptions or ordinary gets.
-No actions or push updates are offered.
+Queue reads offer no push updates.
 An older host ignores `include`; absent `queue` means unsupported, not empty.
 Hosts predating paging/full-text ignore those options: clients must not infer completeness
 without `next`/`truncated`, or treat a preview without `text` as the full message.
@@ -404,6 +404,26 @@ kept, `responseTruncated` set when cut), `reasoning` (at most 4 KiB) and `histor
 gone or has no sub-agent by that id. Lists never carry these fields. A host before
 sub-agents ignores `agent` and returns the session, so a client asks only of a host whose
 sessions carry `subagents`.
+
+### `session.queue.action`
+
+Request: `{ "id": "<session id>", "request": "<queued UUID>", "action":
+"discard|promote|deliverNow", "reason": "<reason>" }`, at most 2 KiB JSON.
+Unknown/duplicate fields, invalid UUIDs/actions and reasons over 256 characters fail;
+discard requires a nonblank reason. It has exactly the queue read's local-agent,
+trusted-person and enforcement-off legacy gates. Older hosts refuse the unknown
+operation; clients must not fall back to a fresh send.
+Only one loaded, durably recoverable pending message is changed. Discard removes
+it, durably audits the person/reason and gives its authenticated sender a `discarded`
+lane outcome on replay. Promote and deliver-now move it to urgent, using existing
+urgent dispatch at the next safe tool boundary; deliver-now returns `queued`, not
+proof of delivery. Existing composer, authority and typing fences still apply.
+Results have `outcome` and optional `reason`: `discarded`, `promoted`, `queued`,
+`alreadyHandedOff`, `alreadyDelivered`, `missing` or `unavailable`.
+The journal commits before success; the action and idempotent repeats survive
+restart. Other messages keep their relative order. No handed-off text is retried.
+Disabled/unbuilt lanes, uncertain journals and memory-only payloads are unavailable.
+Queue reads remain bounded as above. No batch action or App UI is added.
 
 ### `sessions.subscribe`
 

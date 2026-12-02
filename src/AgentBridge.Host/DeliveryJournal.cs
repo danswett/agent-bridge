@@ -5,7 +5,7 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-public enum DeliveryState { Enqueued, Handoff, Typed, Delivered, Acked, Dropped, Unconfirmed, Demoted, Priority }
+public enum DeliveryState { Enqueued, Handoff, Typed, Delivered, Acked, Dropped, Unconfirmed, Demoted, Priority, Promoted, Discarded }
 public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header, string State,
     DateTimeOffset RecordedAt, string Hmac, int? InjectorResult = null, bool? BoxClear = null, string? Reason = null)
 {
@@ -13,6 +13,9 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
     public string? PriorityReason { get; init; }
     public string? PriorityPrevious { get; init; }
     public string? PriorityBinding { get; init; }
+    public string? QueueActor { get; init; }
+    public string? QueueAction { get; init; }
+    public string? QueueBinding { get; init; }
 }
 
 // Node-bound evidence only: replay metadata, never payloads or key sends.
@@ -62,13 +65,17 @@ public sealed partial class DeliveryJournal : IDisposable
             if (validState && state == DeliveryState.Priority) { ReplayPriority(r, facts); continue; }
             var refused = RefusePriorityChain(r, facts);
             if (!validState || r.Capability is not null || r.PriorityReason is not null || r.PriorityPrevious is not null ||
-                r.PriorityBinding is not null || r.Header.N == 0 && !Matches(r, ""))
+                r.PriorityBinding is not null || (state is DeliveryState.Promoted or DeliveryState.Discarded
+                    ? r.QueueActor is not { Length: > 0 and <= 256 } ||
+                        (state == DeliveryState.Discarded ? r.QueueAction != "discard" : r.QueueAction is not ("promote" or "deliverNow")) ||
+                        r.QueueBinding is null || !Matches(r, "")
+                    : r.QueueActor is not null || r.QueueAction is not null || r.QueueBinding is not null || r.Header.N == 0 && !Matches(r, "")))
             {
                 if (refused) { UnconfirmedReplay(r); continue; }
                 throw new InvalidDataException("Delivery journal evidence cannot enter legacy replay.");
             }
-            if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
-            if (r.Header.N != 0 && (refused || state is not (DeliveryState.Enqueued or DeliveryState.Demoted)))
+            if (state is DeliveryState.Dropped or DeliveryState.Discarded) { droppedHistory.Add(id); }
+            if (r.Header.N != 0 && (refused || state is not (DeliveryState.Enqueued or DeliveryState.Demoted or DeliveryState.Promoted or DeliveryState.Discarded)))
             { unverified.Add(id); log("delivery journal body unavailable; replay is unconfirmed and inert for authority"); }
             // A MAC-valid zero-body record linked to refused priority evidence is still inert history, never Dropped.
             else if (refused) { unverified.Add(id); }
@@ -109,7 +116,8 @@ public sealed partial class DeliveryJournal : IDisposable
         lock (gate)
         {
             var key = (session, id);
-            return replayed.Contains(key) ? unverified.Contains(key) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) ? DeliveryState.Unconfirmed : DeliveryState.Dropped :
+            return replayed.Contains(key) ? unverified.Contains(key) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) ? DeliveryState.Unconfirmed :
+                latest[key].State == "discarded" ? DeliveryState.Discarded : DeliveryState.Dropped :
                 latest.TryGetValue(key, out var r) ? Enum.Parse<DeliveryState>(r.State, true) : null;
         }
     }
@@ -129,7 +137,7 @@ public sealed partial class DeliveryJournal : IDisposable
     }
 
     public DeliveryState Write(string session, DeliveryHeader header, string body, DeliveryState state,
-        int? injectorResult = null, bool? boxClear = null, string? reason = null)
+        int? injectorResult = null, bool? boxClear = null, string? reason = null, string? queueActor = null, string? queueAction = null)
     {
         lock (gate)
         {
@@ -137,8 +145,14 @@ public sealed partial class DeliveryJournal : IDisposable
             _ = DeliveryEnvelope.Format(header with { Seq = header.Seq ?? "q1" }, body);
             var id = (session, header.Id);
             latest.TryGetValue(id, out var prior);
+            var edit = state is DeliveryState.Promoted or DeliveryState.Discarded;
             if (!Enum.IsDefined(state) || state == DeliveryState.Priority || state == DeliveryState.Enqueued && prior is not null ||
-                state == DeliveryState.Handoff && (header.Seq is null || prior?.State is not ("enqueued" or "demoted") ||
+                (edit ? Uncertain || queueActor is not { Length: > 0 and <= 256 } || header.Seq is not null ||
+                    (state == DeliveryState.Discarded ? queueAction != "discard" : queueAction is not ("promote" or "deliverNow")) ||
+                    prior?.State is not ("enqueued" or "demoted" or "promoted") ||
+                    prior.Header != header with { Priority = prior.Header.Priority } || !Matches(prior, body)
+                    : queueActor is not null || queueAction is not null) ||
+                state == DeliveryState.Handoff && (header.Seq is null || prior?.State is not ("enqueued" or "demoted" or "promoted") ||
                     prior.Header != header with { Seq = prior.Header.Seq } || !Matches(prior, body)) ||
                 state == DeliveryState.Demoted && (prior?.State != "enqueued" || reason is null ||
                     prior.Header != header with { Priority = prior.Header.Priority } || !Matches(prior, body)) ||
@@ -149,8 +163,9 @@ public sealed partial class DeliveryJournal : IDisposable
                 throw new InvalidOperationException("Delivery journal transition lacks durable evidence.");
             }
             var record = new DeliveryJournalRecord(session, header, state.ToString().ToLowerInvariant(),
-                DateTimeOffset.UtcNow, "", injectorResult, boxClear, reason);
-            record = record with { Hmac = Convert.ToBase64String(Mac(record, body)) };
+                DateTimeOffset.UtcNow, "", injectorResult, boxClear, reason)
+                { QueueActor = queueActor, QueueAction = queueAction, QueueBinding = edit ? QueueBodyBinding(session, header, body) : null };
+            record = record with { Hmac = Convert.ToBase64String(Mac(record, edit ? "" : body)) };
             try { append(JsonSerializer.SerializeToUtf8Bytes(record, ProtocolJson.Options)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
             {
@@ -161,7 +176,7 @@ public sealed partial class DeliveryJournal : IDisposable
                 return DeliveryState.Unconfirmed;
             }
             SetLatest(record);
-            if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
+            if (state is DeliveryState.Dropped or DeliveryState.Discarded) { droppedHistory.Add(id); }
             replayed.Remove(id);
             unverified.Remove(id);
             if (state == DeliveryState.Handoff)
@@ -195,7 +210,8 @@ public sealed partial class DeliveryJournal : IDisposable
         }
         try
         {
-            return CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(record.Hmac), Mac(record with { Hmac = "" }, body));
+            return (record.QueueActor is null || body.Length == 0 || record.QueueBinding == QueueBodyBinding(record.Session, record.Header, body)) &&
+                CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(record.Hmac), Mac(record with { Hmac = "" }, record.QueueActor is null ? body : ""));
         }
         catch (EncoderFallbackException)
         {
@@ -208,6 +224,9 @@ public sealed partial class DeliveryJournal : IDisposable
 
     byte[] Mac(DeliveryJournalRecord record, string body) =>
         hmac.ComputeHash(StrictUtf8.GetBytes(JsonSerializer.Serialize(record, ProtocolJson.Options) + "\n" + body));
+
+    string QueueBodyBinding(string session, DeliveryHeader header, string body) =>
+        Binding(session, new DeliverySender(header.From), null, body);
 
     static void Append(string file, byte[] bytes)
     {

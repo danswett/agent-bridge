@@ -26,7 +26,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (!sessions.TryGetValue(saved.Target, out var lanes)) { sessions[saved.Target] = lanes = new(); }
                 var sender = saved.Sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent;
                 (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender,
-                    Preview: AgentBridge.Protocol.Limits.KeepStart(saved.Body, 160)!));
+                    Preview: AgentBridge.Protocol.Limits.KeepStart(saved.Body, 160)!, PersonUrgent: record.State == "promoted"));
                 recoverable.Add(id);
             }
         }

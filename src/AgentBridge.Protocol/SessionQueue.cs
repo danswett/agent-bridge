@@ -1,5 +1,11 @@
 namespace AgentBridge.Protocol;
 
+public static class SessionQueueActions
+{
+    public const string Op = "session.queue.action";
+}
+public sealed record QueueActionResult(string Outcome, string? Reason = null);
+
 public sealed record PendingMessage(
     [property: Strict(Strictness.Identity)] string Request,
     [property: Strict(Strictness.Security)] string Sender,

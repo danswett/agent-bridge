@@ -619,6 +619,7 @@ public class LiteReceiverTests
     [InlineData(LiteKind.Pending)]
     [InlineData(LiteKind.Queued)]
     [InlineData(LiteKind.Unconfirmed)]
+    [InlineData(LiteKind.Discarded)]
     public async Task A_probe_of_a_lane_request_answers_its_state_without_a_delivery_detail_suffix(LiteKind kind)
     {
         using var r = new Rig(new LiteDelivery(false, "detail") { Outcome = kind });

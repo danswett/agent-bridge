@@ -11,7 +11,7 @@ public sealed partial class DeliveryJournal
 
     internal DeliveryJournalRecord[] PendingRecords()
     {
-        lock (gate) { return latest.Values.Where(record => record.State is "enqueued" or "demoted")
+        lock (gate) { return latest.Values.Where(record => record.State is "enqueued" or "demoted" or "promoted")
             .OrderBy(record => laneOrder[(record.Session, record.Header.Id)]).ToArray(); }
     }
 
@@ -24,14 +24,16 @@ public sealed partial class DeliveryJournal
     void SetLatest(DeliveryJournalRecord record)
     {
         var id = (record.Session, record.Header.Id);
+        var order = record.State == "promoted" && latest.TryGetValue(id, out var prior) && prior.Header.Priority == "urgent"
+            ? laneOrder[id] : ++position;
         if (pendingBySession.TryGetValue(record.Session, out var pending) && laneOrder.TryGetValue(id, out var previous))
         { pending.Remove(previous); }
         latest[id] = record;
-        laneOrder[id] = ++position;
-        if (record.State is "enqueued" or "demoted")
+        laneOrder[id] = order;
+        if (record.State is "enqueued" or "demoted" or "promoted")
         {
             if (pending is null) { pendingBySession[record.Session] = pending = []; }
-            pending.Add(position, record);
+            pending.Add(order, record);
         }
         else if (pending is { Count: 0 }) { pendingBySession.Remove(record.Session); }
     }
@@ -55,7 +57,7 @@ public sealed partial class DeliveryJournal
             header = null;
             var key = (session, request.ToString("D"));
             if (Uncertain || unavailablePayloads.Contains(request) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) || droppedHistory.Contains(key) ||
-                !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted") ||
+                !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted" or "promoted") ||
                 unverified.Contains(key) && record.Header.N == 0 ||
                 record.Capability is not null || record.PriorityReason is not null ||
                 record.PriorityPrevious is not null || record.PriorityBinding is not null ||

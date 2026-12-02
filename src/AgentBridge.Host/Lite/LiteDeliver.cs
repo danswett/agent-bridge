@@ -270,6 +270,7 @@ public sealed class LiteDeliver(
             DeliveryOfferState.Queued => LiteKind.Queued,
             DeliveryOfferState.Unconfirmed => LiteKind.Unconfirmed,
             DeliveryOfferState.Delivered => LiteKind.Delivered,
+            DeliveryOfferState.Discarded => LiteKind.Discarded,
             _ => LiteKind.Refused,
         },
     };

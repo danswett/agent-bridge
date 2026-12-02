@@ -145,6 +145,20 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("discard")]
+    [InlineData("promote")]
+    [InlineData("deliverNow")]
+    public async Task Queue_actions_use_the_same_local_person_gate_as_queue_reads(string action)
+    {
+        var channel = await ConnectAsync();
+        var data = new { id = Id, request = Guid.NewGuid().ToString("D"), action, reason = "duplicate" };
+        Assert.Equal("unavailable", (await channel.CallAsync<QueueActionResult>(SessionQueueActions.Op, data)).Outcome);
+        callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture agent"));
+        Assert.Contains("for the person", (await Assert.ThrowsAsync<HostErrorException>(() =>
+            channel.CallAsync(SessionQueueActions.Op, data))).Message);
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("88888888-8888-4888-8888-888888888888")]
     public async Task Pending_queue_content_is_for_the_person_not_an_agent(string? queueRequest)
