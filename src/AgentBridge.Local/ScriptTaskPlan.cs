@@ -53,8 +53,8 @@ public sealed record ScriptTaskPlan(string Name, string Task, string UserSid, st
         { return "A script name is 1 to 64 letters, digits, dots, dashes or underscores."; }
         if (!Sid.IsMatch(userSid ?? "")) { return "The Windows user could not be identified."; }
         if (!Intervals.Contains(every)) { return "Choose one of the listed repeat intervals."; }
-        if (!Interpreters.Contains(System.IO.Path.GetFileName(interpreter ?? "").ToLowerInvariant())) { return "The program must be PowerShell (pwsh.exe or powershell.exe)."; }
         if (!Pinnable(launcher) || !Pinnable(interpreter)) { return "The launcher or PowerShell is not a full path the task pin can read."; }
+        if (!Interpreters.Contains(interpreter[(interpreter.LastIndexOfAny(['\\', '/']) + 1)..].ToLowerInvariant())) { return "The program must be PowerShell (pwsh.exe or powershell.exe)."; }
         if (!Pinnable(script) || !script.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase)) { return "The script must be a full path to a .ps1 file, with no variables or relative parts."; }
         if (extra.Count > MaxExtra) { return $"At most {MaxExtra} extra files can be pinned."; }
         if (extra.Any(e => !Pinnable(e))) { return "Every extra file must be a full path with no variables or relative parts."; }
