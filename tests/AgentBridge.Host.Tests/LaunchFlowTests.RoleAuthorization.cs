@@ -17,7 +17,8 @@ public sealed partial class LaunchFlowTests
             prompt = "go", coordinatorRole = hasRole ? "Quality" : null });
         var process = source.ProcessOf(session)!;
         const string device = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        var credentials = new AgentCredentials(Path.Combine(f.Root, "role-auth"), device);
+        var folder = Directory.CreateDirectory(Path.Combine(f.Root, "role-auth")).FullName;
+        var credentials = new AgentCredentials(folder, device);
         var token = credentials.Mint(session, "person-launch", process.Id, process.StartedAt!.Value,
             AgentProtocol.ScopeReadReplyLaunch, depth: depth);
         var caller = credentials.Check(token, new([new PeerProcess(process.Id, process.StartedAt.Value, "agent.exe")], true)).Accepted!;
