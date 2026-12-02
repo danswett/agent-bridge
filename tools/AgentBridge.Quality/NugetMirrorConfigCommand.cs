@@ -19,6 +19,9 @@ static class NugetMirrorConfigCommand
         "5A2901D6ADA3D18260B9C6DFE2133C95D74B9EEF6AE0E5DC334C8454D1477DF4",
         "0E5F38F57DC1BCC806D8494F4F90FBCEDD988B46760709CBEEC6F4219AA6157D"];
 
+    [QualityCommand("nuget-mirror-config", Usage, 12)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
+
     internal static int Run(IReadOnlyList<string> args, TextWriter output, TextReader? input = null)
     {
         try
