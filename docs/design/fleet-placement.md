@@ -35,7 +35,9 @@ questions exclude a host before ranking. Probes include the requested profile
 and permissions; Agency profiles must intersect offered and inbound profiles,
 and `allowAll` requires inbound permission. Final grant admission is authoritative.
 Capability queries skip resumable-session discovery and honor the probe's
-30-second cancellation deadline, including for local observation. Disabled load sharing
+30-second cancellation deadline, including for local observation. Local probes run off
+the caller so synchronous launcher or workspace lookups cannot hold up the deadline.
+Disabled load sharing
 means unknown load. The adapter rechecks the chosen exact ID before dispatch
 with a 15-second freshness window. Peer sample age uses its own clock plus the
 full round trip on the source clock. Missing evidence refuses closed.

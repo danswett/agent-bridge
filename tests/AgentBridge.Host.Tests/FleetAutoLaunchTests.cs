@@ -239,6 +239,87 @@ public sealed class FleetAutoLaunchTests
         Assert.Equal("unavailable", receipt.Reason);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_synchronously_blocked_local_probe_times_out_during_selection_or_recheck(bool recheck)
+    {
+        using var f = new Fixture();
+        using var gate = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var time = new FakeTimeProvider(now);
+        var observations = 0;
+        var adapter = new FleetAutoLaunch(new Link(), credentials, new Mode(), new(f.Root),
+            LaunchRequestStore.Open(f.Root, time).Store!, (_, _) =>
+            {
+                if (Interlocked.Increment(ref observations) == (recheck ? 2 : 1))
+                {
+                    entered.SetResult();
+                    try { gate.Wait(); }
+                    finally { exited.SetResult(); }
+                }
+                var candidate = Candidate(Self);
+                return Task.FromResult(candidate with { Load = candidate.Load! with { ObservedAt = time.GetUtcNow() },
+                    Eligibility = candidate.Eligibility! with { ObservedAt = time.GetUtcNow() } });
+            }, (_, _) => throw new Exception("must not dispatch"), clock: time);
+        var pending = Task.Run(() => adapter.RunAsync(caller,
+            new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto")));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            time.Advance(TimeSpan.FromSeconds(31));
+            var receipt = await pending.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
+            Assert.Equal("unavailable", receipt.Reason);
+            Assert.Equal(recheck ? Self : null, receipt.Target);
+            Assert.Equal(recheck ? 2 : 1, observations);
+        }
+        finally
+        {
+            gate.Set();
+            await pending.WaitAsync(TimeSpan.FromSeconds(5));
+            await exited.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task An_incoming_probe_deadline_cancels_a_synchronously_blocked_local_probe()
+    {
+        using var f = new Fixture();
+        using var key = P256KeyPair.Generate();
+        using var gate = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var adapter = new FleetAutoLaunch(new Link(), new(f.Root, Self), new Mode(), new(f.Root), null, (_, _) =>
+        {
+            entered.SetResult();
+            try { gate.Wait(); }
+            finally { exited.SetResult(); }
+            return Task.FromResult(Candidate(Self));
+        }, (_, _) => throw new Exception("must not launch"), clock: time);
+        var channel = new LiteChannel(Wire.DeviceId(key.Public), "host", key.Public, Self, "fixture", true);
+        var query = JsonSerializer.SerializeToElement(new FleetPlacementQuery("repo", "claude", null, null, null), ProtocolJson.Options);
+        var pending = Task.Run(() => adapter.ProbeAsync(channel, query));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            time.Advance(TimeSpan.FromSeconds(31));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(2)));
+        }
+        finally
+        {
+            gate.Set();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+            await exited.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
     sealed class Mode : ILiteMode
     {
         public bool On { get; set; } = true;

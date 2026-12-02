@@ -39,6 +39,9 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
         foreach (var row in requests?.All().Where(r => !r.Finished) ?? []) { requests!.Fail(row.Id, "unconfirmed"); }
     }
 
+    Task<FleetPlacementCandidate> ProbeLocalAsync(FleetPlacementQuery query, CancellationToken ct) =>
+        Task.Run(() => local(query, ct), ct).WaitAsync(ct);
+
     public async Task<FleetPlacementCandidate> ProbeAsync(LiteChannel channel, JsonElement data, CancellationToken ct = default)
     {
         if (!mode.On || channel.Untrusted is not null || !probes.CheckRead(channel.PeerId).Allowed)
@@ -48,7 +51,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
         { throw new ArgumentException("invalid placement query"); }
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
-        var candidate = await local(query, linked.Token).WaitAsync(linked.Token);
+        var candidate = await ProbeLocalAsync(query, linked.Token);
         linked.Token.ThrowIfCancellationRequested();
         return candidate;
     }
@@ -95,7 +98,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             {
                 deadline.Token.ThrowIfCancellationRequested();
                 var started = time.GetUtcNow();
-                var candidate = id == self ? await local(query, deadline.Token).WaitAsync(deadline.Token) : (await link.RequestAsync(id, account, Op,
+                var candidate = id == self ? await ProbeLocalAsync(query, deadline.Token) : (await link.RequestAsync(id, account, Op,
                     JsonSerializer.SerializeToElement(query, ProtocolJson.Options), deadline.Token))
                     .Deserialize<FleetPlacementCandidate>(ProtocolJson.Options) ?? throw new JsonException("missing placement evidence");
                 deadline.Token.ThrowIfCancellationRequested();
