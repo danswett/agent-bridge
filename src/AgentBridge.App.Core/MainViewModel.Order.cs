@@ -311,6 +311,7 @@ public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
     // Why a new group can't be made with this name, in words for the dialog; null when it can.
     public string? NewGroupProblem(string name)
     {
+        if (!main.AllCards.Contains(card)) { return "This session is no longer available."; }
         if (main.Groups.Count >= 32) { return "At most 32 groups can be kept."; }
         try { main.Order.Groups.ValidateName(name); return null; }
         catch (ArgumentException e) { return e.Message; }
