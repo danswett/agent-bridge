@@ -119,6 +119,8 @@ public sealed class IssueReconcileCommandTests
     [InlineData("- [ ] https://github.com/danswett/agent-bridge/issues/2", true)]
     [InlineData("- [ ] https://github.com/other/repo/issues/2", false)]
     [InlineData("- [ ] [#2](https://github.com/other/repo/issues/2)", false)]
+    [InlineData("- [ ] [#2](https://example.com/tickets/2)", false)]
+    [InlineData("- [ ] [#2][ref]\n\n[ref]: https://example.com/tickets/2", false)]
     [InlineData("-  [ ] child #2", true)] [InlineData("1. [ ] child #2", true)]
     [InlineData("- [ ] `child #2`", false)] [InlineData("```\n- [ ] child #2\n```", false)]
     [InlineData("`code\n- [ ] child #2\nend`", false)]
@@ -127,7 +129,6 @@ public sealed class IssueReconcileCommandTests
     [InlineData("    - [ ] child #2", false)] [InlineData("- [ ] child #20", false)]
     public void Checklist_references_ignore_code_other_repositories_and_number_prefixes(string body, bool tick) =>
         Assert.Equal(tick, Has(Fixture(Input(parent: Target(body))), "tick-line"));
-
     [Fact]
     public void Indented_unfinished_acceptance_blocks_closure_and_custom_bot_is_honoured()
     {
@@ -143,25 +144,24 @@ public sealed class IssueReconcileCommandTests
     [InlineData("-  [ ] unfinished")] [InlineData("1. [ ] unfinished")] [InlineData("- [ ]")]
     public void Every_task_shape_blocks_premature_close(string row) =>
         Assert.False(Has(Fixture(Input("Part of #10", Target(AutoClose + "\n" + row))), "close-parent"));
-
     [Theory]
     [InlineData("- - [ ] child #2")] [InlineData("> - [ ] child #2")] [InlineData("> > 1. [ ] child #2")]
     [InlineData("+ > 2) * [ ] child #2")] [InlineData(">- [ ] child #2")]
+    [InlineData("  - [ ] child #2")] [InlineData("   - [ ] child #2")]
     public void Container_tasks_count_but_are_never_rewritten(string row)
     {
         var plan = Fixture(Input("Part of #10\nDelivers #10: child #2", Target(AutoClose + "\n- [x] done\n" + row)));
         Assert.False(Has(plan, "tick-line"));
         Assert.False(Has(plan, "close-parent"));
     }
-
     [Theory]
     [InlineData("- [x] a\r- [ ] b")] [InlineData("- [x] a\r\n- [ ] b")]
     [InlineData("- [x] a\n``` not `a` fence\n- [ ] b")]
     [InlineData("- a\n  ```\n  code\n- [ ] b")] [InlineData("- a\n  ```\n  code\n> - [ ] b")]
+    [InlineData("- a\n  ```\n  code\ndedented prose\n  - [ ] unfinished")]
     [InlineData("the ` char\n- [x] done [ ] unfinished")]
     public void Prose_tasks_survive_line_endings_and_invalid_fences(string body) =>
         Assert.False(Has(Fixture(Input("Part of #10", Target(AutoClose + "\n" + body))), "close-parent"));
-
     [Theory]
     [InlineData("prose [ ] unfinished")] [InlineData("- [x] done [ ] unfinished")]
     [InlineData("- [ ] child #2 [ ] unfinished")]
@@ -177,7 +177,6 @@ public sealed class IssueReconcileCommandTests
         Assert.True(Has(Fixture(Input("Part of #10", Target(AutoClose +
             "\n- - [x] done\n> - [X] done\n> > 1. [x] done\n+ > 2) * [x] done") with { SubIssues = [] })
             with { ClosingIssuesReferences = [] }), "close-parent"));
-
     [Theory]
     [InlineData("\r\n")] [InlineData("\r")] [InlineData("\n")]
     public void Ticking_preserves_every_original_line_ending(string ending)
@@ -186,11 +185,14 @@ public sealed class IssueReconcileCommandTests
         Assert.Equal("- [x] child #2" + ending + "- [x] done" + ending,
             Assert.Single(plan.Operations, o => o.Kind == "tick-line").Value);
     }
-
     [Theory]
     [InlineData("``` text\n- [ ] sample\n```")] [InlineData("text `[ ] sample`")]
     public void Unchecked_boxes_in_unambiguous_code_do_not_block_closure(string code) =>
         Assert.True(Has(Fixture(Input("Part of #10", Target(AutoClose + "\n- [x] done\n" + code))), "close-parent"));
+    [Theory]
+    [InlineData("```" + AutoClose + "```")] [InlineData(AutoClose + " `sample`")]
+    public void Backticks_never_opt_in_to_closure(string marker) =>
+        Assert.False(Has(Fixture(Input("Part of #10", Target(marker + "\n- [x] done"))), "close-parent"));
 
     [Fact]
     public void Malformed_trusted_marker_reports_without_losing_other_parent_operations()
@@ -202,13 +204,19 @@ public sealed class IssueReconcileCommandTests
         Assert.DoesNotContain(plan.Operations, o => o.Number == 10 && o.Kind == "upsert-progress");
     }
 
-    [Fact]
-    public void Whole_input_cap_and_offline_cli_are_enforced()
+    [Theory]
+    [InlineData("")] [InlineData(AutoClose + "\n")]
+    public void Whole_input_cap_and_offline_cli_are_enforced(string prefix)
     {
-        var s = Input("Part of #10") with { Parents = Enumerable.Range(10, 30).Select(n => Target() with { Number = n }).ToArray() };
+        var s = Input("Part of #10") with { Parents = Enumerable.Range(10, 30).Select(n => Target(prefix + "- [ ] child #2") with { Number = n }).ToArray() };
         var plan = Fixture(s);
         Assert.Equal(25, plan.Operations.Length);
         Assert.Contains(plan.Reports, r => r.Contains("cap deferred tick-line", StringComparison.Ordinal));
+        var tick = plan.Operations.Last(o => o.Kind == "tick-line");
+        Assert.Equal(prefix.Length == 0 ? 22 : 18, tick.Number);
+        var replan = Fixture(s with { Parents = [s.Parents.Single(p => p.Number == tick.Number) with { Body = tick.Value! }] });
+        Assert.Contains(replan.Operations, o => o.Number == tick.Number && o.Kind == "upsert-progress");
+        if (prefix.Length > 0) Assert.Contains(replan.Operations, o => o.Number == tick.Number && o.Kind == "close-parent");
         var path = Path.GetTempFileName();
         try
         {

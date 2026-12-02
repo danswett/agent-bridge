@@ -11,11 +11,8 @@ static class IssueReconcileCommand
         """;
     internal const string Marker = "<!-- issue-reconcile:v1 -->";
     internal const string AutoClose = "<!-- issue-reconcile:auto-close -->";
-    static readonly JsonSerializerOptions Json = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase, RespectRequiredConstructorParameters = true,
-        AllowDuplicateProperties = false
-    };
+    static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        RespectRequiredConstructorParameters = true, AllowDuplicateProperties = false };
     // Snapshot JSON uses camelCase for these records. Arrays are explicit, not nullable.
     // One merged PR per snapshot; repo is owner/name. Parent is the singular native parent.
     // Acquisition supplies complete candidate parents (search discovery is best-effort),
@@ -30,7 +27,6 @@ static class IssueReconcileCommand
         Parent[] Parents, string BotAuthor = "github-actions[bot]");
     internal sealed record Operation(string Kind, string Repo, int Number, string? Value, string? CommentId, string UpdatedAt);
     internal sealed record Plan(Operation[] Operations, string[] Reports);
-
     [QualityCommand("issue-reconcile", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output)
     {
@@ -70,13 +66,11 @@ static class IssueReconcileCommand
                 p.SubIssues.Any(l => l is null || l.Number <= 0 || l.Repo is null || l.State is null)) ||
             s.Parents.GroupBy(p => (p.Repo.ToUpperInvariant(), p.Number)).Any(g => g.Count() > 1))
             throw new FormatException("Snapshot fields must be explicit, valid and unambiguous.");
-        var ops = new List<Operation>();
-        var reports = new List<string>();
+        var ops = new List<Operation>(); var reports = new List<string>();
         var delivered = s.ClosingIssuesReferences.Where(Completed).ToArray();
         foreach (var leaf in s.ClosingIssuesReferences.Where(l => !Completed(l)))
             reports.Add($"{leaf.Repo}#{leaf.Number}: {(leaf.State == "OPEN" ? "pending" : "not completed")}");
-        var prLines = Prose(s.Body);
-        var mappings = Lines(s.Body).Select((l, i) => Regex.Match(
+        var prLines = Prose(s.Body, out _); var mappings = Lines(s.Body).Select((l, i) => Regex.Match(
             prLines[i].StartsWith("Delivers #", StringComparison.Ordinal) ? l.TrimEnd('\r') : "",
             @"^Delivers #([1-9]\d*): (.+)$")).Where(m => m.Success).ToArray();
         foreach (var map in mappings.Where(m => !s.Parents.Any(p => SameRepo(p.Repo, s.Repo) &&
@@ -89,18 +83,16 @@ static class IssueReconcileCommand
                 IssueReconcileDenyList.Contains(p.Repo, p.Number) ? "deny-list" : p.Locked ? "locked" :
                 p.State != "OPEN" ? "closed/not-planned" : null;
             if (reason is not null) { reports.Add($"{target}: skipped: {reason}"); continue; }
-            var lines = Lines(p.Body);
-            var visible = Prose(p.Body);
-            var acceptance = Prose(p.Body, includeIndented: true);
+            var lines = Lines(p.Body); var visible = Prose(p.Body, out _);
+            var acceptance = Prose(p.Body, out var ambiguous, includeIndented: true);
             var boxes = lines.Select((line, i) => (Match: Regex.Match(line, @"^((?:\s*>|\s*(?:[-*+]|\d+[.)])\s+)+\s*\[)([ xX])(\][ \t]?)(.*?)$", RegexOptions.NonBacktracking), Index: i))
                 .Where(row => row.Match.Success && acceptance[row.Index].Length > 0).ToArray();
-            var rewritable = boxes.Where(row => Regex.IsMatch(visible[row.Index], @"^\s*(?:[-*+]|\d+[.)])\s+\[")).ToArray();
+            var rewritable = boxes.Where(row => Regex.IsMatch(visible[row.Index], @"^(?:[-*+]|\d+[.)])\s+\[")).ToArray();
             var unaccounted = acceptance.Where((line, i) => Regex.Matches(line, @"\[ \]").Count >
                 (boxes.Any(row => row.Index == i && row.Match.Groups[2].Value == " ") ? 1 : 0)).Any();
-            var selected = new HashSet<int>();
-            foreach (var row in rewritable.Where(row => row.Match.Groups[2].Value == " "))
-                if (delivered.Any(l => SameRepo(l.Repo, p.Repo) && References(visible[row.Index], l.Repo, l.Number)))
-                    selected.Add(row.Index);
+            var referenced = rewritable.Where(row => delivered.Any(l =>
+                SameRepo(l.Repo, p.Repo) && References(visible[row.Index], l.Repo, l.Number))).ToArray();
+            var selected = referenced.Where(row => row.Match.Groups[2].Value == " ").Select(row => row.Index).ToHashSet();
             var maps = mappings.Where(m => m.Groups[1].Value == p.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray();
             foreach (var map in maps)
             {
@@ -109,11 +101,12 @@ static class IssueReconcileCommand
                     reports.Add($"{target}: ambiguous or missing mapping");
                 else if (matches[0].Match.Groups[2].Value == " ") selected.Add(matches[0].Index);
             }
-            var relevant = selected.Count > 0 || maps.Length > 0 ||
+            var relevant = referenced.Length > 0 || maps.Length > 0 ||
                 delivered.Any(l => l.Parent is { } parent && SameRepo(parent.Repo, p.Repo) && parent.Number == p.Number) ||
                 prLines.Any(l => Regex.IsMatch(l, $@"^Part[ -]of #{p.Number}(?!\d)[.]?$", RegexOptions.IgnoreCase));
             if (!relevant) continue;
-            if (unaccounted) reports.Add($"{target}: unaccounted task row");
+            if (unaccounted || ambiguous)
+            { reports.Add($"{target}: unaccounted task row or ambiguous fence"); selected.Clear(); }
             var original = Regex.Split(p.Body, @"(\r\n|\r|\n)");
             foreach (var i in selected)
             {
@@ -137,7 +130,7 @@ static class IssueReconcileCommand
             try { body = Progress(comment?.Body, s.PrNumber, evidence); }
             catch (FormatException) { reports.Add($"{target}: malformed progress marker; no upsert or closure"); continue; }
             if (body != comment?.Body) ops.Add(new("upsert-progress", p.Repo, p.Number, body, comment?.Id, p.UpdatedAt));
-            if (!unaccounted && visible.Any(l => l.Contains(AutoClose, StringComparison.Ordinal)) &&
+            if (!unaccounted && !ambiguous && lines.Where((l, i) => !l.Contains('`') && visible[i].Contains(AutoClose, StringComparison.Ordinal)).Any() &&
                 p.SubIssues.All(Completed) && boxes.All(row => row.Match.Groups[2].Value != " " || selected.Contains(row.Index)) &&
                 (p.SubIssues.Length > 0 || boxes.Length > 0))
                 ops.Add(new("close-parent", p.Repo, p.Number, null, null, p.UpdatedAt));
@@ -150,17 +143,20 @@ static class IssueReconcileCommand
     static string[] Lines(string body) => body.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
     static bool SameRepo(string a, string b) => a.Equals(b, StringComparison.OrdinalIgnoreCase);
     static bool References(string line, string repo, int number) => Regex.IsMatch(
-        Regex.Replace(line, @"\[[^\]]*\]\((https://github\.com/[^)]+)\)", "$1"),
+        Regex.Replace(line, @"\[[^\]]*\]", ""),
         $@"(?<![\w/#])#{number}(?!\d)|https://github\.com/{Regex.Escape(repo)}/issues/{number}(?![\w/])");
-
-    static string[] Prose(string body, bool includeIndented = false)
+    static string[] Prose(string body, out bool ambiguous, bool includeIndented = false)
     {
-        var lines = Lines(body);
+        var lines = Lines(body); ambiguous = false;
         char fence = '\0'; int width = 0, indent = 0, inline = 0;
         for (var i = 0; i < lines.Length; i++)
         {
             var line = lines[i].TrimEnd('\r');
             if (string.IsNullOrWhiteSpace(line)) inline = 0;
+            // Once a list fence may have ended, no later indentation can safely hide acceptance.
+            if (includeIndented && (ambiguous || fence != '\0' && !string.IsNullOrWhiteSpace(line) &&
+                line.Length - line.TrimStart(' ').Length < indent))
+            { ambiguous = true; lines[i] = line; continue; }
             var edge = Regex.Match(line, @"^ {0,3}(`{3,}|~{3,})(.*)$");
             // Invalid backtick info strings must not hide later tasks as an open code span either.
             if (fence == '\0' && inline == 0 && edge.Success && edge.Groups[1].Value[0] == '`' && edge.Groups[2].Value.Contains('`'))
@@ -172,9 +168,6 @@ static class IssueReconcileCommand
                 else fence = '\0';
                 lines[i] = ""; continue;
             }
-            // Dedented prose may have left a list's fence; count it conservatively, never rewrite it.
-            if (includeIndented && fence != '\0' && line.Length - line.TrimStart(' ').Length < indent)
-            { lines[i] = line; continue; }
             if (fence != '\0' || (!includeIndented && (line.StartsWith("    ", StringComparison.Ordinal) || line.StartsWith('\t'))))
             { lines[i] = ""; continue; }
             if (!includeIndented)
@@ -189,7 +182,6 @@ static class IssueReconcileCommand
         }
         return lines;
     }
-
     static string Progress(string? old, int pr, string evidence)
     {
         var entries = new SortedDictionary<int, string>();
