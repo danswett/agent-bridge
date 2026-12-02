@@ -115,7 +115,7 @@ internal sealed class LaneComposition : IDisposable
     }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
-        Func<bool>? revoked = null, string? preview = null, DeliveryQueueItem? durable = null)
+        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, string? preview = null, DeliveryQueueItem? durable = null)
     {
         var resolved = Resolve();
         if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
@@ -131,7 +131,7 @@ internal sealed class LaneComposition : IDisposable
             return !stopped;
         }
         // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.
-        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked,
+        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority,
             preview: preview, durable: durable, admitting: Admit);
         if (stopped && status.State == DeliveryOfferState.Refused)
         { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted.", LiteCodes.LaneStopped); }

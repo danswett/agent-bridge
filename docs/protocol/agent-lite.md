@@ -31,6 +31,29 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 
 ## The plain limits
 
+### Product send command (partial urgent slice)
+
+`agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
+[--urgent --reason <text>] [--profile <name>]` uses the caller's existing
+`AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
+It never issues credentials or retries. Its JSON preserves the host's outcome:
+exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments
+or an unconfirmed send (never automatically resend), and 1 is not sent/refused/off.
+An urgent reason is required, nonblank, at most 256 characters, with no controls.
+Use `--text=<text>` or `--reason=<reason>` for literal values (including leading `--`); everything after the first `=` is preserved.
+
+The local pipe and authenticated host-to-host request carry `priority` (`normal`
+by default, or `urgent`) and optional `reason` beside the signed envelope.
+These are requests, not signed authority: the receiver retains the verified
+agent/script principal and the existing journal grants or demotes urgency.
+No priority capability is issued by this slice; the current adapter supplies no
+capability audience, so agent urgency is demoted to normal with `no-capability`.
+With the lane off or a legacy typing target, an upgraded receiver refuses urgent
+as `priorityUnavailable`. Older hosts ignore these additive fields: urgent
+behavior requires upgraded sending and receiving hosts. Capability issuance,
+audience binding and mid-turn safe-point delivery remain separate work on
+[the parent issue](https://github.com/danswett/agent-bridge/issues/4877).
+
 ### Copilot background-only wait
 
 The host may hand off once while Copilot's main turn waits only for background

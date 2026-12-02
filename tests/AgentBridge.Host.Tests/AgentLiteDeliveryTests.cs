@@ -444,6 +444,28 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Fact]
+    public async Task An_urgent_agent_offer_without_a_capability_is_demoted_by_the_existing_journal()
+    {
+        var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var envelope = Envelope("hi") with { RequestedPriority = "urgent", PriorityReason = "release blocked" };
+        var result = await f.Build(composition: lane).DeliverAsync(envelope, "hi", default);
+        Assert.Equal(LiteKind.Pending, result.Outcome);
+        Assert.Contains("no-capability", result.Code);
+        Assert.Empty(f.Typed);
+    }
+
+    [Fact]
+    public async Task Urgent_cannot_silently_use_legacy_typing_when_the_lane_is_off()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var result = await f.Build().DeliverAsync(Envelope("hi") with
+            { RequestedPriority = "urgent", PriorityReason = "release blocked" }, "hi", default);
+        Assert.Equal("priorityUnavailable", result.Code);
+        Assert.Empty(f.Typed);
+    }
+
+    [Fact]
     public async Task With_the_lane_flag_off_a_Copilot_send_types_through_the_legacy_path()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
