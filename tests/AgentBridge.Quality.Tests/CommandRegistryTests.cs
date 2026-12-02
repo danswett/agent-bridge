@@ -86,6 +86,10 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               file, never an argument. Requires an owned, new output file; applies no settings.
               Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
               host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
+          relay-probe [--target production|production-slipgates|production-names|staging|old|all | --url URL]
+                      [--expect-version SHA] [--json]
+              Anonymous relay HTTP, CORS, TLS and public DNS checks. Exits 0 for pass,
+              1 for failures, 2 for warnings only. Existing callers stay unchanged.
         """;
 
     [Theory]
