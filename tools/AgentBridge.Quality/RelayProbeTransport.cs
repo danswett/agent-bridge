@@ -50,7 +50,8 @@ sealed class RelayProbeTransport : IRelayProbeTransport, IDisposable
                 return new((int)response.StatusCode, "", new Dictionary<string, string>(), watch.ElapsedMilliseconds, $"HTTP {(int)response.StatusCode}: redirect refused.");
             var body = response.Content.ReadAsStringAsync(cancel.Token).GetAwaiter().GetResult();
             var fields = response.Headers.Concat(response.Content.Headers)
-                .ToDictionary(h => h.Key, h => h.Value.FirstOrDefault() ?? "", StringComparer.OrdinalIgnoreCase);
+                .ToDictionary(h => h.Key, h => h.Key.Equals("Access-Control-Allow-Headers", StringComparison.OrdinalIgnoreCase)
+                    ? string.Join(", ", h.Value) : h.Value.FirstOrDefault() ?? "", StringComparer.OrdinalIgnoreCase);
             return new((int)response.StatusCode, body, fields, watch.ElapsedMilliseconds);
         }
         catch (Exception e) when (IsNetworkError(e) || e is InvalidOperationException) { return new(0, "", new Dictionary<string, string>(), watch.ElapsedMilliseconds, e.Message); }

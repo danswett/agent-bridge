@@ -409,6 +409,7 @@ public sealed class RelayProbeTests
             Assert.Equal("https://app.slipgates.com", Assert.Single(request.Headers.GetValues("Origin")));
             var response = new HttpResponseMessage((HttpStatusCode)status) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("caf\u00e9")) };
             response.Headers.TryAddWithoutValidation("X-Multiple", new[] { "first", "second" });
+            response.Headers.TryAddWithoutValidation("Access-Control-Allow-Headers", new[] { "x-other", "CONTENT-TYPE" });
             if (redirect) response.Headers.Location = new("https://example.invalid/private?secret=hidden");
             return Task.FromResult(response);
         }));
@@ -416,6 +417,7 @@ public sealed class RelayProbeTests
         Assert.Equal(status, result.Status);
         Assert.Equal(redirect ? "" : "caf\u00e9", result.Body);
         Assert.Equal(redirect ? null : "first", result.Header("x-multiple"));
+        Assert.Equal(redirect ? null : "x-other, CONTENT-TYPE", result.Header("Access-Control-Allow-Headers"));
         Assert.Equal(redirect ? $"HTTP {status}: redirect refused." : null, result.Error);
         Assert.Equal(1, requests);
         Assert.Null(result.Header("Location"));
