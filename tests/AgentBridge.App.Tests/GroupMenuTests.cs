@@ -194,6 +194,30 @@ public sealed class GroupMenuTests
     }
 
     [Fact]
+    public async Task Deleting_the_last_empty_group_focuses_the_adjacent_row_or_header_not_an_earlier_pin()
+    {
+        await using var local = Host();
+        var main = Show(local, "p", "a", "b", "u");
+        var first = main.CreateGroup("First");
+        var last = main.CreateGroup("Last");
+        main.SetPinned(Card(main, "p"), true);
+        main.MoveToGroup(Card(main, "a"), first);
+        main.MoveToGroup(Card(main, "b"), first);
+        Header(main, last).Actions!.Delete();
+        Assert.Same(Card(main, "u"), main.RowFocusRow);
+        last = main.CreateGroup("Last");
+        main.MoveToGroup(Card(main, "u"), first);
+        Header(main, last).Actions!.Delete();
+        Assert.Same(Card(main, "a"), main.RowFocusRow);
+        last = main.CreateGroup("Last");
+        main.SetGroupCollapsed(first, true);
+        Header(main, last).Actions!.Delete();
+        Assert.NotNull(Header(main, first).Focus);
+        Assert.Null(main.RowFocusRow);
+        Assert.True(Card(main, "p").Pinned);
+    }
+
+    [Fact]
     public async Task Deleting_an_empty_group_gives_focus_to_the_next_header()
     {
         await using var local = Host();

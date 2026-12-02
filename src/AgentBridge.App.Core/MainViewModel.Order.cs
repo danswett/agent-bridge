@@ -43,20 +43,28 @@ public sealed partial class MainViewModel
     }
 
     // The header's Delete group (G6): its rows return to Sessions, pins kept, and the first of them takes focus; with none, the
-    // next group's header, else the first row, else the header before, else New. Says what happened.
+    // next visible header or row, else the one before, else New. Says what happened.
     public string DeleteGroupAndFocus(string id)
     {
-        var groups = Groups.ToList();
-        var at = groups.FindIndex(g => g.Id == id);
-        if (at < 0) { return ""; }
+        var group = Groups.FirstOrDefault(g => g.Id == id);
+        if (group is null) { return ""; }
+        List<(string? Header, SessionCardViewModel? Row)> targets = [];
+        foreach (var card in Sessions)
+        {
+            foreach (var h in card.GroupHeaders) { targets.Add((h.Id, null)); }
+            targets.Add((null, card));
+        }
+        foreach (var h in TrailingGroupHeaders) { targets.Add((h.Id, null)); }
+        var at = targets.FindIndex(t => t.Header == id);
+        var adjacent = at >= 0 && at + 1 < targets.Count ? targets[at + 1]
+            : at > 0 ? targets[at - 1] : targets.FirstOrDefault(t => t.Header != id);
         var members = byId.Values.Where(c => Order.Groups.GroupOf(KeyOf(c)) == id && !Order.IsPinned(KeyOf(c))).ToHashSet();
         DeleteGroup(id);
         if (Sessions.FirstOrDefault(members.Contains) is { } moved) { FocusRow(moved); }
-        else if (at + 1 < groups.Count) { FocusHeader(groups[at + 1].Id, ""); }
-        else if (Sessions.FirstOrDefault() is { } first) { FocusRow(first); }
-        else if (at > 0) { FocusHeader(groups[at - 1].Id, ""); }
+        else if (adjacent.Header is { } header) { FocusHeader(header, ""); }
+        else if (adjacent.Row is { } row) { FocusRow(row); }
         else { WantsNewFocus = true; }
-        var name = groups[at].Name;
+        var name = group.Name;
         return members.Count == 0 ? $"{name} deleted" : $"{name} deleted. {members.Count} {(members.Count == 1 ? "session" : "sessions")} moved to Sessions";
     }
 
