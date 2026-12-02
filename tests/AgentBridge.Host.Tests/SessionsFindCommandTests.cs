@@ -126,6 +126,39 @@ public sealed class SessionsFindCommandTests
         Assert.Contains("ambiguous", error.ToString());
     }
 
+    [Theory, InlineData(0), InlineData(1), InlineData(2)]
+    public async Task A_profile_option_used_as_a_name_is_not_a_profile_flag(int arrangement)
+    {
+        var args = new[]
+        {
+            new[] { "sessions", "find", "--name", "--profile" },
+            ["sessions", "find", "--name", "--profile", "--profile", "work"],
+            ["sessions", "find", "--profile", "work", "--name", "--profile"]
+        }[arrangement];
+        using var output = new StringWriter(); using var error = new StringWriter();
+        LocalEndpoint? endpoint = null;
+        var root = Path.Combine(Path.GetTempPath(), "find-profile-fixture");
+        var code = await SessionsFindCommands.RunAsync(args, root, output, error, value =>
+        {
+            endpoint = value;
+            throw new HostNotRunningException("fixture connect");
+        });
+        Assert.Equal(6, code);
+        Assert.Equal(LocalEndpoint.For(Path.Combine(root, args.Length == 4 ? "default" : "work")), endpoint);
+        Assert.Contains("fixture connect", error.ToString());
+    }
+
+    [Theory]
+    [InlineData("--profile"), InlineData("--profile", "work", "--profile", "other")]
+    [InlineData("--profile", "../invalid")]
+    public async Task Invalid_profile_options_are_refused_before_connecting(params string[] options)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        Assert.Equal(2, await SessionsFindCommands.RunAsync(["sessions", "find", "--name", "--profile", .. options],
+            Path.GetTempPath(), output, error, _ => throw new Exception("must not connect")));
+        Assert.Contains("usage:", error.ToString());
+    }
+
     [Fact]
     public async Task An_unreachable_pipe_reports_connect_and_the_underlying_reason()
     {

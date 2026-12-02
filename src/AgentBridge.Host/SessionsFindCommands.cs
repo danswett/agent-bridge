@@ -15,9 +15,16 @@ public static class SessionsFindCommands
         Func<LocalEndpoint, Task<LocalChannel>>? connect = null)
     {
         var rest = args.ToList();
-        var p = rest.IndexOf("--profile");
+        var p = -1;
+        for (var i = 0; i < rest.Count; i++)
+        {
+            if (rest[i] is "--session-id" or "--name" or "--machine") { i++; continue; }
+            if (rest[i] != "--profile") { continue; }
+            if (p >= 0) { error.WriteLine("usage: " + Usage); return 2; }
+            p = i++;
+        }
         var profile = p < 0 ? "default" : rest.ElementAtOrDefault(p + 1);
-        if (profile is null || !Identity.IsValidProfile(profile) || p >= 0 && rest.LastIndexOf("--profile") != p)
+        if (profile is null || !Identity.IsValidProfile(profile))
         { error.WriteLine("usage: " + Usage); return 2; }
         if (p >= 0) { rest.RemoveRange(p, 2); }
         if (Parse(rest) is null) { return InvalidSelector(rest, error); }
