@@ -12,10 +12,10 @@ check has found it, what its app is doing about it, and how the last update ende
 
 The Windows app on that machine does the work, as it does its own background updates
 ([app-windows.md](../app-windows.md#updates-velopack-one-version-for-app-and-host)): it finds the release on the machine's own
-update feed (never agent-ha-bridge's, design G2), downloads it, waits until no session there has
-had a turn running or a question waiting for two minutes, however long that takes (#516; before,
-it went ahead after six hours whatever they were doing), then stops the host and restarts both on
-the new release. The host only carries what its app
+update feed (never agent-ha-bridge's, design G2) and downloads it. By default it installs immediately;
+only a legacy unsigned Install press waits for two idle minutes (#516). Explicit manual mode
+waits for a press, and holds and safety refusals still apply. The install stops the host and restarts
+both on the new release. The host only carries what its app
 reports to the devices, and their presses to its app. It decides who may press. Test vectors for
 the records are in [`vectors/update.json`](vectors/README.md); [v1-sessions.md](v1-sessions.md#test-vectors)
 says how to regenerate them.
@@ -36,8 +36,8 @@ gap, backstop or recovery-window wait. The persisted `installBetweenTurns` choic
 semantics. Explicit manual "Restart to update", off and Hold choices remain; halt policy, failed-install
 backoff and package/profile/file safety still apply. Recovery hours limit only host-only recovery. A press (Restart to update,
 Install, Update now) is never held by the window.
-Being asked stands in for that switch, for that release: an asked install goes ahead with the
-switch off. However long ago the release was found, it waits until no session there has been busy
+Being asked stands in for the automatic-download switch, for that release: an asked install goes ahead with the
+switch off. A legacy unsigned Install, however long ago the release was found, waits until no session there has been busy
 for two minutes; nobody at the machine was warned, so a busy session always holds it.
 
 An app from before #516 still installs by itself, and goes ahead six hours after it found the

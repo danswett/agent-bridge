@@ -877,10 +877,10 @@ controls consume that same contract; this extraction does not disable or remove 
     installation files, and respect host delivery/typing refusals. An unreachable or replaced
     package host refuses the update; skipping a usage hold skips none of these checks.
     A host already stopped for an update is still started again if the install fails or the app quits.
-  * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
+  * **No Velopack auto-apply at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
-    package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for
-    Restart to update instead.
+    package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the app's own updater
+    installs immediately by default, subject to the explicit manual choice, holds and safety refusals.
   * **A failed download** is tried again in the background, without asking the feed again, ten
     minutes after it failed, then after twice as long each time it fails again in a row, up to
     four hours (`ObservedUpdater.HoldAfter`); the app keeps running throughout, and a check finding
@@ -973,10 +973,9 @@ controls consume that same contract; this extraction does not disable or remove 
     stopping for an update, or stopped and not yet updated, waits for the stop to finish, applies
     nothing, and starts the host on the way out; and an app killed meanwhile starts it at its next
     start, as every start does, with the host's logon task at sign-in behind that.
-  * Only the app's own timer checks and downloads, and only a person's press installs (Restart to
-    update here, or Install on another of their devices, below), unless When an update is ready is
-    Install between turns, so nothing an agent can reach does. A development copy and the demo
-    never update.
+  * The app's own timer checks and downloads, then installs immediately by default. In explicit
+    manual mode, a person's press installs (Restart to update here, or Install on another of their
+    devices, below); agents gain no update operation. A development copy and the demo never update.
 * **From another device** (#51, [v1-update.md](protocol/v1-update.md)): the PWA and the app on
   another machine show this machine's updates and ask for a check, or for the latest release to
   be installed now. The app here does it, through the same `AutoUpdater` (`UpdateReporter`
@@ -1043,10 +1042,12 @@ change (one running push plus the latest pending push) are in quality/README.md,
 CI's `publish` job (`.github/workflows/ci.yml`) makes every push to `main` whose CI built the
 app a GitHub pre-release, `v0.1.<n>`, of the whole package. A change the app's jobs don't
 select (docs only, say) builds and publishes nothing. Installed copies include pre-releases by
-default and download them in the background, then wait for the person's **Restart to update**
-(Updates in the background, above); Settings, **Check for updates** and **Restart to update**,
-downloads and installs at once, as does the Home Assistant
-connector's Install button on a machine the dashboard drives.
+default and download them in the background, then install immediately by default, however busy
+the sessions are (Updates in the background, above). Waiting for the person's **Restart to update**
+applies to the explicit manual choice or an update held by Hold, failed-install backoff or a refusal;
+a press never bypasses package/profile/file safety. Settings, **Check for updates** then **Restart to
+update**, and the Home Assistant connector's Install button on a machine the dashboard drives,
+remain explicit ways to update.
 
 * **Version** `0.1.<CI run number>`. The number is the CI workflow's own count, shared by pull
   requests and pushes, so main's versions only rise, with gaps; a re-run keeps its number.
@@ -1219,8 +1220,9 @@ gh release download $tag -R danswett/agent-bridge -p $setup
 
 (`gh release download` without a tag takes the latest full release, and there is none yet.)
 From then on it downloads the newest pre-release by itself ("Download updates automatically") and
-offers **Restart to update**, or Settings, **Check for updates**, then **Restart to update**,
-takes it there at once; turning off "Include
+installs immediately by default. The explicit manual choice, holds and refusals leave **Restart to
+update** offered; Settings, **Check for updates**, then **Restart to update** remains an explicit
+way to update. Turning off "Include
 pre-releases" in Settings stops it finding them until there are full releases.
 
 ### The release train (#2225)
