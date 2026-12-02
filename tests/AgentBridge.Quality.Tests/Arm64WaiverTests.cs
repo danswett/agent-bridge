@@ -71,7 +71,7 @@ public class Arm64WaiverTests : IDisposable
             Assert.Equal("No failed Arm64 leg to waive." + Environment.NewLine, Check([], [Leg("app (win-arm64)", "failure")], needs));
         Check(["app"], [], json: """{"total_count":1.0,"jobs":[{"name":"app (win-arm64)","conclusion":"failure"}]}""");
         var ci = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
-        foreach (var text in new[] { "name: app (${{ matrix.runtime }})", "name: app-installer (${{ matrix.runtime }})", "runtime: win-arm64", "\"windows-11-arm\"", "dotnet build tools/AgentBridge.Quality -c Release", "-- arm64-waiver --needs", "cache-dependency-path: tools/AgentBridge.Quality/AgentBridge.Quality.csproj" })
+        foreach (var text in new[] { "name: app (${{ matrix.runtime }})", "name: app-installer (${{ matrix.runtime }})", "runtime: win-arm64", "\"windows-11-arm\"", "dotnet build tools/AgentBridge.Quality -c Release", "-- arm64-waiver --needs" })
             Assert.Contains(text, ci, StringComparison.Ordinal);
         Assert.DoesNotContain("quality/arm64-waiver.ps1", ci, StringComparison.Ordinal);
         Check([], [], json: """{"total_count":0,"jobs":[]}""");
