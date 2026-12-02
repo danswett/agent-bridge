@@ -104,6 +104,7 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
         var list = args.ToList();
         var retry = body && !list.Contains("-X", StringComparer.Ordinal);
         var attempts = 0;
+        var truncatedRetryUsed = false;
         while (true)
         {
             attempts++;
@@ -117,8 +118,10 @@ sealed class GhCli(Func<IReadOnlyList<string>, string?, (int Exit, string Out, s
             }
             var truncated = Truncated(exit, stdout, stderr, body);
             if (retry && attempts < 3 && !PermanentHttp.IsMatch(stderr)
-                && (truncated ? attempts == 1 : exit != 0 && Transient.IsMatch(stderr)))
+                && (truncated ? !truncatedRetryUsed : exit != 0 && Transient.IsMatch(stderr)))
             {
+                if (truncated)
+                    truncatedRetryUsed = true;
                 if (!truncated || RetryAfter.IsMatch(stderr))
                     wait(Backoff(stderr, attempts));
                 continue;

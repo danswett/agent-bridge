@@ -76,6 +76,39 @@ public class MergeRuleTests
     }
 
     [Theory]
+    [InlineData(0, "", "")]
+    [InlineData(0, " \t", "")]
+    [InlineData(1, "", "unexpected EOF")]
+    [InlineData(1, "", "unexpected end of JSON input")]
+    public void The_third_answer_can_recover_after_a_transient_error_and_a_truncated_answer(int exit, string stdout, string stderr)
+    {
+        var (client, calls, delays, log) = ScriptedRead((1, "", "gh: HTTP 503"), (exit, stdout, stderr), (0, """{"total_count":1}""", ""));
+
+        using var doc = client.Rest("repos/o/r/actions/workflows/ci.yml/runs");
+
+        Assert.Equal(1, doc.RootElement.GetProperty("total_count").GetInt32());
+        Assert.Equal(3, calls.Count);
+        Assert.Equal([TimeSpan.FromSeconds(2)], delays);
+        Assert.Contains("after 3 attempts", Assert.Single(log), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(0, "", "")]
+    [InlineData(1, "", "unexpected EOF")]
+    public void A_truncated_third_answer_does_not_extend_the_overall_attempt_cap(int exit, string stdout, string stderr)
+    {
+        var (client, calls, delays, log) = ScriptedRead(
+            (1, "", "gh: HTTP 503"), (1, "", "gh: HTTP 503"), (exit, stdout, stderr), (0, "{}", ""));
+
+        var error = Assert.Throws<InvalidOperationException>(() => client.Rest("repos/o/r/actions/workflows/ci.yml/runs"));
+
+        Assert.Contains("after 3 attempts", error.Message, StringComparison.Ordinal);
+        Assert.Equal(3, calls.Count);
+        Assert.Equal([TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5)], delays);
+        Assert.Empty(log);
+    }
+
+    [Theory]
     [InlineData("gh: HTTP 401")]
     [InlineData("gh: HTTP 403: secondary rate limit")]
     [InlineData("gh: HTTP 404: unexpected EOF")]
