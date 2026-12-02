@@ -15,7 +15,51 @@ and exit 2, with no profile read or written. The app does not make that check (#
 
 Until the app has a settings screen, it is edited with the host's own commands, at the
 machine (below), or by hand. The app will edit the same file; this page is the schema both
-follow.
+follow. For `agents.*` specifically, today's commands accept no key: a person edits
+the file at the machine. The proposed remote app flow below is not available.
+
+## Person-confirmed remote agent policy (proposed, not enabled)
+
+The canonical [AP6 person app-policy contract](design/agent-principals.md#511-person-confirmed-remote-app-policy-contract-proposed)
+specifies field classes, person proof, target/profile and baseline/generation binding,
+old/new/who audit, explicit confirmation (Cancel by default), verified completion,
+Undo and refusal scenarios. It is a design-only beta-exit cut for
+[issue 4915](https://github.com/danswett/agent-bridge/issues/4915), not a command,
+capability, endpoint, app feature or config change. The schema below remains the
+source for what is actually enforced today; parsed-but-unenforced fields must not
+be presented as working controls.
+
+No agent may invoke that person path, and no `agents.*` key is added to the Phase A
+No-RDP laneDelivery-only allowlist. LifecycleGuard and existing local/remote
+refusals remain unchanged. Live editing needs separately accepted receiver/person
+authorization, verified reads and atomic baseline/audit/undo integration.
+Policy editing does not issue grants, accept workspace/hook trust, manage credentials
+or repair kill switches. G7b production verified-reader/adapter integration is still
+open: this proposal neither enables **New grant** nor supplies an unverified reader
+in its place ([grant contract](design/fleet-grants.md)).
+
+## Remote-change journal foundation (not enabled)
+
+`HostConfigJournal` is a dormant laneDelivery-only storage seam, not a remote
+config endpoint or authorization service. In the profile's `host-config-changes`
+folder it keeps private, device-MACed `journal.bin` and `head.bin` files, with
+atomic flushed writes, bounded history, request/payload/person binding, explicit
+prepared/applied/failed/unconfirmed phases and protected before-state for undo.
+An unresolved intent, unverifiable file, partial write or mismatched journal/head
+refuses further changes; evidence is never silently truncated to make room.
+The pair detects corruption, missing sides and rollback of either side alone;
+it cannot alone detect restoration or deletion of the entire matching pair.
+The production constructor therefore requires a separate private, device-MACed
+`host-config-audit\witness.bin` ledger. Each snapshot is reserved there before its
+files change and recorded there afterward; preparation succeeds only after all
+three files are durable. Missing, stale, corrupt or unresolved witness evidence
+refuses further operations, and unwitnessed snapshots are never adopted.
+This catches loss or rollback of the complete snapshot pair, or of the witness
+alone; it does not prove against restoration or deletion of all matching profile
+evidence together. Receiver integration still requires authenticated person
+commands, durable request replay checks and actual-config revision/undo conflict
+checks. No receiver uses this seam yet, and no existing config-write or
+agent-session guard changes.
 
 ## Finding a live session
 
@@ -77,14 +121,26 @@ Builders require clean, unstashed, non-operation git state and HEAD contained in
 the fresh same-name origin branch; no tracking upstream is required. Reviewers
 need explicit CLEAN, or NOT CLEAN at least 60 minutes old, and 60 idle minutes.
 The host runs one dry-run cycle when serving, then every 15 minutes; shutdown
-cancels it. It ships with the host, without a separate task or machine-specific
+cancels it. This prototype cadence does not meet the
+[session supervisor](https://github.com/danswett/agent-bridge/issues/4887)'s
+within-minutes target. The 30-minute builder/60-minute reviewer idle thresholds
+and one-local-reviewer reserve are unchanged.
+It ships with the host, without a separate task or machine-specific
 deployment. Config and snapshot acquisition share a two-minute deadline on a
 background worker. A stalled read prevents another read until it finishes;
 late results are discarded, and shutdown never awaits that reader.
 Each completed cycle atomically writes `<profile>/reaper/receipts/<run-id>.json`
 with schema 1, run ID, machine, UTC time, mode, `ended`, and `kept` with reasons.
 Unavailable evidence writes a sanitized `problem`, not an empty success.
-Receipt I/O failures are logged and do not report a successful cycle.
+Filesystem receipt failures are logged, do not report a successful cycle, and
+do not fault later timer ticks or host shutdown.
+GUID-named receipts are retained for seven days, capped at 256 files and 16 MiB,
+including the next receipt. Oldest unpinned receipts go first; unrelated files
+and links are not pruned. `approvedReceipt` pins its receipt by run ID, filename
+or path, even beyond the age limit. If evidence acquisition cannot establish
+the approval setting, nothing is pruned. A full budget (including pinned bytes)
+refuses new receipts with a logged failure rather than deleting approval
+evidence or growing without limit; later timer ticks still run.
 Receipts live in that host's private profile; no central scheduler or durable
 fleet ownership is introduced. If the host leaves, its cycles stop.
 This slice has no stop adapter: even `live: true` remains dry-run, and `ended`
@@ -246,11 +302,11 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `agents.resume.roles` | `[]` | **Leave unset: resume is on HOLD** ([agent-resume.md](design/agent-resume.md)). Role names (letters, digits and hyphens, up to 64) whose recorded launch role may call `fleet.resume`; empty means off. No session can hold the scope that operation needs today, and the owner's own-lane limit is not enforced. A non-empty list also refuses a person's launch that names a `coordinatorRole` not on it |
 | `agents.inbound.exclude` | `{ "sessions": [], "workspaces": [] }` | Session ids and workspace labels no agent may reach. **Read only by** agent grant launches, `grants issue`, `fleet.end` and `fleet.resume`. `agent.send`, an agent's `launch.options`, script launches and Home Assistant launches do not read it, so an excluded session can still be sent messages. Each list keeps only its first 64 entries: later ones are dropped with nothing said and are not excluded (see below the table) |
 | `agents.limits.*` | `maxDepth` 3, `conversationMessages` 20, `conversationMinutes` 60, `perPairPerMinute` 6, `perTargetPerMinute` 12 | Each can only be lowered: the default is also the ceiling, and zero, a negative, or a larger number is read as the default and said. **Not read yet:** no valid value changes anything, but zero, a negative or a larger number is a section problem, which refuses what the `agents.enabled` row lists |
-| `agents.limits.launchesPerOriginPerHour`, `launchesPerMachinePerHour`, `liveAgentLaunched`, `agentLaunchedIdleHours` | `3`, `10`, `6`, `2` | Whole numbers from 1 to their respective default ceilings. All four must be stated when `agents.launch.enabled` is true. Invalid, null or missing required values are reported at load and refuse what the `agents.enabled` row lists; they are never read as unlimited. Changes apply on the next gate check without restarting the agent or clearing existing hits. **The hourly caps and `liveAgentLaunched` apply to agent grant launches only,** local or received. Home Assistant launches, agent presses included, and script fleet launches are neither counted against them nor refused by them. The launch gate counts in memory. It refuses before the grant reserves a slot, so a launch the gate refuses takes no hourly or live slot and nothing from the grant's counts below, but a live-limit or hourly refusal spends one launch attempt (`launchAttemptsPerOriginPerHour`, 20 an hour by default). A launch refused or failed after the grant's reservation still counts against the grant's hourly and daily limits. The caller of a launch the gate refuses is told `policy` (or `audit-unavailable`), not the gate's reason: `rate-limited` with its retry seconds, and `live-limit`, appear on the gate's audit row. The gate's counts reset on restart. Each grant also keeps its own counts on disk, capped at no more than these values (hourly: the lower of the two hourly caps; live: `liveAgentLaunched`) and refused as `grant-exhausted`; they count per grant, not across the machine. `agentLaunchedIdleHours` is not read by anything that runs: nothing ends an idle agent-launched session (an invalid value is still a section problem). Time-boxed overrides of these four are a later slice |
+| `agents.limits.launchesPerOriginPerHour`, `launchesPerMachinePerHour`, `liveAgentLaunched`, `agentLaunchedIdleHours` | `3`, `10`, `6`, `2` | Person-set whole numbers from 1 to respective hard ceilings `60`, `60`, `60`, `24`; defaults unchanged. All four must be stated when `agents.launch.enabled` is true. Invalid, null or missing required values are reported at load and refuse what the `agents.enabled` row lists; they are never read as unlimited. Changes apply on the next gate check without restarting the agent or clearing existing hits. **The hourly caps and `liveAgentLaunched` apply to agent grant launches only,** local or received. Home Assistant launches, agent presses included, and script fleet launches are neither counted against them nor refused by them. The launch gate counts in memory. It refuses before the grant reserves a slot, so a launch the gate refuses takes no hourly or live slot and nothing from the grant's counts below, but a live-limit or hourly refusal spends one launch attempt (`launchAttemptsPerOriginPerHour`, 20 an hour by default). A launch refused or failed after the grant's reservation still counts against the grant's hourly and daily limits. The caller of a launch the gate refuses is told `policy` (or `audit-unavailable`), not the gate's reason: `rate-limited` with its retry seconds, and `live-limit`, appear on the gate's audit row. The gate's counts reset on restart. Each grant also keeps its own counts on disk, capped at no more than these values (hourly: the lower of the two hourly caps; live: `liveAgentLaunched`) and refused as `grant-exhausted`; they count per grant, not across the machine. Raising host policy never widens existing grants. `agentLaunchedIdleHours` is not read by anything that runs: nothing ends an idle agent-launched session (an invalid value is still a section problem). Time-boxed overrides of these four are a later slice |
 | `agents.fleet.workspaces` | `[]` | Workspace labels script fleet launches may use. Each must also be in `launch.workspaces` with `isolate: true`. Read by script fleet launches, afresh for each |
 | `agents.fleetLaunch.enabled` | `false` | The fleet route (a script credential with the `launch:fleet` grant, the F7 dispatcher's way to start workers). Off until the owner sets it here; never read from a wire request, and no operation an agent can call writes it. See [host-launch.md](host-launch.md), "Fleet launch caps". |
 | `agents.limits.fleetPerHour`, `liveFleetWorkers` | `8`, `6` | Fleet launches an hour and fleet workers running at once on this machine. The owner can raise them; a number above the hard ceiling of 60 is read as 60 (one too large for a 32-bit integer is read as the default), and zero, a negative or a non-number is read as the default, never unlimited. Read afresh for each launch. |
-| `agents.limits.launchAttemptsPerOriginPerHour` | `20` | Applies to agent grant launches only. Optional: absent means 20, never read as unlimited. Whole numbers from 1 to 20; malformed, null, non-integer or out-of-range values fail closed at load. Read afresh each gate check. Distinct requests that reach the launch gate spend this separate hourly attempt budget, live-limit and hourly refusals included. A grant launch that reuses a request id with different content does not reach the gate: it answers `duplicate-id` (once the grant holds a reservation for that id) or `policy`, and spends no attempt and no launch cap. For one hour, the same principal, request id and hash returns `Duplicate` without launch permission or either counter hit. Request memory and counters are in process only and reset on restart |
+| `agents.limits.launchAttemptsPerOriginPerHour` | `20` | Applies to agent grant launches only. Optional: absent means 20, never read as unlimited. Person-set whole numbers from 1 to 120; malformed, null, non-integer or out-of-range values fail closed at load. Raise explicitly when more than 20 launches per origin per hour are intended. Read afresh each gate check. Distinct requests that reach the launch gate spend this separate hourly attempt budget, live-limit and hourly refusals included. A grant launch that reuses a request id with different content does not reach the gate: it answers `duplicate-id` (once the grant holds a reservation for that id) or `policy`, and spends no attempt and no launch cap. For one hour, the same principal, request id and hash returns `Duplicate` without launch permission or either counter hit. Request memory and counters are in process only and reset on restart |
 | `agents.label` | `prefix` | `prefix` or `none`. **Not read yet** |
 | `agents.links` | `[]` | Must be empty in this version |
 
