@@ -62,7 +62,7 @@ public sealed class MachineUpdateViewModel : Observable
     {
         UpdateOutcome.Updated => l.To is { } to ? $"Updated to {to}." : "Updated.",
         UpdateOutcome.Current => "Already up to date.",
-        _ => UpdateNowWords.NotUpdated(l.Code, State?.UpdateNowAt, failed: l.Outcome == UpdateOutcome.Failed),
+        _ => UpdateNowWords.NotUpdated(l.Code, State?.UpdateNowAt, failed: l.Outcome == UpdateOutcome.Failed, reason: l.Reason),
     } : l.Outcome switch
     {
         UpdateOutcome.Updated => $"Updated from {l.From} to {l.To} {Words.Ago(l.At, time.GetUtcNow())}.",
