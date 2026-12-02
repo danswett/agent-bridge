@@ -340,6 +340,8 @@ public sealed class StopService : ISessionStopper
             {
                 return Failed($"{started}, so the host stopped short of terminating the session; check at the machine");
             }
+            // An agent cannot confirm interrupting work that began during the graceful wait.
+            if (!personConfirmation && CheckAgent() is { } terminationRefusal) { return terminationRefusal; }
             // A failed injector worker, this stop's or an earlier delivery's, may still be typing:
             // terminating would let the id pass to another process it could type into.
             if (pendingWorker is not null || gate.WorkerProof() is not null)
@@ -348,7 +350,6 @@ public sealed class StopService : ISessionStopper
                 log($"end of {Short(session.Id)} (pid {pid}) not terminated: an injector worker is not proven gone");
                 return Failed("a typing attempt may still be running, so the host kept the session's process held and did not end it; check at the machine");
             }
-            if (!personConfirmation) { return Failed("still-running"); }
             var refused = held.Terminate();
             if (refused is not null) { log($"end of {Short(session.Id)} (pid {pid}) could not terminate: {refused}"); }
             if (await held.WaitForExitAsync(options.TerminateWait))
@@ -356,6 +357,7 @@ public sealed class StopService : ISessionStopper
                 log($"ended {Short(session.Id)}: {(typed ? $"did not exit within {options.Grace.TotalSeconds:0} s; " : "")}terminated pid {pid}");
                 return Ended(true);
             }
+            if (!personConfirmation) { return Failed("still-running"); }
             return Failed(refused is not null
                 ? "the machine couldn't end the session"
                 : "the session's process was terminated but has not exited; check at the machine");
