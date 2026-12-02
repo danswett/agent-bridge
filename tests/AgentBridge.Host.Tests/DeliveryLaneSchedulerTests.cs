@@ -325,13 +325,21 @@ public sealed class DeliveryLaneSchedulerTests
         Assert.DoesNotContain(f.Records, r => r.State == "handoff");
     }
 
-    [Fact]
-    public async Task Explicit_revocation_seen_in_the_final_fence_cannot_renew_and_a_new_offer_proceeds()
+    static DeliveryQueueItem Saved(Guid id, string body, DeliverySender sender) =>
+        new(id, "target", "target", sender, body, "account", new(42, DateTimeOffset.UnixEpoch), DateTimeOffset.UnixEpoch);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Explicit_revocation_seen_in_the_final_fence_cannot_renew_and_a_new_offer_proceeds(bool restored)
     {
-        using var f = new Fake(dispatch: true);
         var old = Guid.NewGuid(); var next = Guid.NewGuid(); var sender = new DeliverySender("user");
         var revoked = false;
-        f.Scheduler.Offer(old, "target", sender, "old", () => true, () => revoked);
+        using var original = new Fake(dispatch: true);
+        original.Scheduler.Offer(old, "target", sender, "old", () => true);
+        using var f = new Fake(restored ? original.Records : null, dispatch: true);
+        if (restored) { f.Scheduler.Restore([Saved(old, "old", sender)], _ => (() => true, () => revoked)); }
+        else { f.Scheduler.Offer(old, "target", sender, "old", () => true, () => revoked); }
         await f.Gate.WaitToTypeAsync();
         var waiting = f.Next();
         revoked = true; f.Gate.DoneTyping();
@@ -343,6 +351,48 @@ public sealed class DeliveryLaneSchedulerTests
         f.Scheduler.Offer(next, "target", sender, "new", () => true);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Equal(next.ToString(), Assert.Single(f.Sent).Id);
+    }
+
+    [Fact]
+    public async Task Restart_restores_latest_lane_entry_order_when_receipt_timestamps_tie()
+    {
+        using var original = new Fake(dispatch: true);
+        var urgent = Guid.NewGuid(); var normal = Guid.NewGuid(); var sender = new DeliverySender("user");
+        original.Scheduler.Offer(urgent, "target", Person, "first", () => true);
+        original.Scheduler.Offer(normal, "target", sender, "second", () => true);
+        var header = original.Records[0].Header with { Priority = "normal" };
+        original.Journal.Write("target", header, "first", DeliveryState.Demoted, reason: "lapsed");
+        Assert.Single(original.Records.Select(r => r.Header.At).Distinct());
+        using var f = new Fake(original.Records, dispatch: true);
+        f.Scheduler.Restore([Saved(urgent, "first", Person), Saved(normal, "second", sender)], _ => (() => true, () => false));
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal([normal.ToString(), urgent.ToString()], f.Sent.Select(h => h.Id));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Mixed_priority_restart_recovers_normal_work_and_demotes_agent_urgent_without_restoring_its_grant(bool demoted)
+    {
+        using var original = new Fake(dispatch: true); original.Grant();
+        var normal = Guid.NewGuid(); var urgent = Guid.NewGuid(); var sender = new DeliverySender("agent");
+        original.Urgent(urgent);
+        original.Scheduler.Offer(normal, "target", sender, "body", () => true);
+        if (demoted)
+        {
+            original.Journal.RevokePriority(original.Records[0].Capability!.Id, Person, Receiver, () => true, original.Clock.GetUtcNow());
+            Assert.Equal(LaneResult.Waiting, await original.Next());
+        }
+        using var f = new Fake(original.Records, dispatch: true);
+        f.Scheduler.Restore([Saved(urgent, "body", sender), Saved(normal, "body", sender)], _ => (() => true, () => false));
+        Assert.Equal(DeliveryOfferState.Queued, f.Scheduler.Query(normal, "target", sender).State);
+        if (!demoted) { Assert.Equal(LaneResult.Waiting, await f.Next()); }
+        Assert.Empty(f.Sent);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal([normal.ToString(), urgent.ToString()], f.Sent.Select(h => h.Id));
+        Assert.All(f.Sent, h => Assert.Equal("normal", h.Priority));
     }
 
     [Fact]

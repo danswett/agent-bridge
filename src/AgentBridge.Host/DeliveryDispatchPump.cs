@@ -27,9 +27,9 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     readonly ISessionSource source;
     readonly Action<string> log;
     readonly Dictionary<string, Slot> slots = new(StringComparer.Ordinal);
-    bool stopping;
+    bool stopping, started;
 
-    public DeliveryDispatchPump(LaneComposition lane, ISessionSource source, Action<string> log)
+    public DeliveryDispatchPump(LaneComposition lane, ISessionSource source, Action<string> log, bool startHeld = false)
     {
         this.lane = lane; this.source = source; this.log = log;
         run = runs.GetValue(source, _ => new());
@@ -39,13 +39,23 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
             run.Owner = this;
         }
         lane.Offered += Wake; lane.Notices += Notice; source.Changed += Changed;
+        if (!startHeld) { Start(); }
+    }
+
+    internal void Start()
+    {
+        lock (run.Sync)
+        {
+            if (started || stopping) { return; }
+            started = true;
+        }
         foreach (var target in lane.RecoverTargets()) { Wake(target); }
     }
 
     bool Available()
     {
         if (lane.Uncertain || lane.JournalUncertain) { Stop(true); return false; }
-        lock (run.Sync) { return !stopping && !run.Uncertain; }
+        lock (run.Sync) { return started && !stopping && !run.Uncertain; }
     }
     bool Current(string session, Slot slot)
     {
@@ -68,6 +78,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     {
         lock (run.Sync)
         {
+            if (!started || stopping) { return; }
             if (slots.TryGetValue(change.Id, out var slot))
             {
                 slot.Removed = change.Kind == SessionChangeKind.Removed;

@@ -69,6 +69,7 @@ public sealed partial class DeliveryJournal : IDisposable
             else if (refused) { unverified.Add(id); }
             else { unverified.Remove(id); }
             latest[id] = r;
+            laneOrder[id] = ++position;
             replayed.Add(id);
             if (state != DeliveryState.Handoff || refused && r.Header.Seq is null) { continue; }
             _ = DeliveryEnvelope.Format(r.Header, "");
@@ -156,6 +157,7 @@ public sealed partial class DeliveryJournal : IDisposable
                 return DeliveryState.Unconfirmed;
             }
             latest[id] = record;
+            laneOrder[id] = ++position;
             if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
             replayed.Remove(id);
             unverified.Remove(id);

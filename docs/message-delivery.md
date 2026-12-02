@@ -34,6 +34,9 @@ Unknown evidence holds; positive account/incarnation revocation drops through th
 An unreadable payload is logged and its UUID held unconfirmed, without blocking unrelated queue files.
 While disabled, discovery-triggered recovery probes read settings at most every 30 seconds; ingress still reads afresh.
 Recovery supplies no receiver capability: recovered agent urgent must pass the existing lapse/demotion path.
+Startup dispatch waits until both app Stop checks pass, reply fences are installed and the host serves.
+Recovery preserves latest lane-entry order, latches observed revocation and shares per-agent discovery resolution.
+A discovery event inside the disabled-probe cooldown retains one deferred wake, rather than losing the final transition.
 Draining and per-sender retention/coalescing remain dependent work; this core group stays draft until they are complete.
 
 **Queue-before-rate (Nov 30, 2026 PT, Chief-approved policy):** a lane-eligible

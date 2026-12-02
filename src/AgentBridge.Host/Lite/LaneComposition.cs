@@ -32,6 +32,8 @@ internal sealed class LaneComposition : IDisposable
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
     DeliveryJournal? journal;
     long? recoveryProbe;
+    ITimer? recoveryWake;
+    bool disposed;
     DeliveryLaneScheduler? scheduler;
     string? refusal;
     int draining;
@@ -79,6 +81,7 @@ internal sealed class LaneComposition : IDisposable
         DeliveryLaneScheduler ready;
         lock (sync)
         {
+            if (disposed) { return new(LaneStatus.Refused, null, "lane delivery is disposed"); }
             if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
             if (scheduler is not null) { return new(LaneStatus.Ready, scheduler); }
             try
@@ -124,9 +127,21 @@ internal sealed class LaneComposition : IDisposable
         if (recovery is null) { return []; }
         lock (sync)
         {
+            if (disposed) { return []; }
             var now = Time.GetTimestamp();
-            if (scheduler is null && recoveryProbe is { } at && Time.GetElapsedTime(at, now) < TimeSpan.FromSeconds(30)) { return []; }
+            if (scheduler is null && recoveryProbe is { } at && Time.GetElapsedTime(at, now) < TimeSpan.FromSeconds(30))
+            {
+                recoveryWake ??= Time.CreateTimer(_ => RecoverLater(), null,
+                    TimeSpan.FromSeconds(30) - Time.GetElapsedTime(at, now), Timeout.InfiniteTimeSpan);
+                return [];
+            }
+            recoveryWake?.Dispose(); recoveryWake = null;
             recoveryProbe = now;
+        }
+        void RecoverLater()
+        {
+            lock (sync) { recoveryWake?.Dispose(); recoveryWake = null; }
+            foreach (var target in RecoverTargets()) { Raise(Offered, target); }
         }
         return Resolve().Scheduler?.PendingTargets() ?? [];
     }
@@ -179,5 +194,5 @@ internal sealed class LaneComposition : IDisposable
         catch (Exception e) when (e is not OutOfMemoryException) { log($"lane subscriber failed ({e.GetType().Name}); delivery is unaffected"); }
     }
 
-    public void Dispose() { lock (sync) { journal?.Dispose(); } }
+    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; journal?.Dispose(); } }
 }

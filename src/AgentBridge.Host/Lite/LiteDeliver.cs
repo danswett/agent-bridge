@@ -303,7 +303,9 @@ public sealed class LiteDeliver(
     string? FromNodeId(string target) => FromNodeId(target, out _);
 
     // sawHold: discovery was held at either read, so a refusal is "retry", even if the hold has ended since.
-    string? FromNodeId(string target, out bool sawHold)
+    string? FromNodeId(string target, out bool sawHold) => FromNodeId(source, target, out sawHold);
+
+    internal static string? FromNodeId(ISessionSource source, string target, out bool sawHold)
     {
         sawHold = false;
         const string prefix = "agent_bridge_";

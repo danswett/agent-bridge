@@ -141,6 +141,76 @@ public sealed class AgentLiteDeliveryTests
             LiteComposition.TargetFence(f.Launches, () => new AgentMessagingSettings { Remote = f.Remote }, () => true),
             () => f.Account));
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Recovered_node_addresses_reuse_stable_per_agent_discovery_holds(bool targetHeld, bool changes)
+    {
+        var f = new Fixture { Held = HoldOf(targetHeld ? AgentKind.Copilot : AgentKind.Claude) };
+        if (changes) { f.OnSnapshot = () => f.Held = HoldOf(AgentKind.Codex); }
+        var saved = new DeliveryQueueItem(Guid.Parse(Req), Target, Node, new("sender"), "hi", f.Account,
+            new(f.ProcessId, f.ProcessAt), f.Clock.GetUtcNow());
+        var fence = LiteComposition.RecoveryFence(f, _ => () => true, () => f.Account)(saved);
+        Assert.Equal(!targetHeld && !changes, fence.Current());
+    }
+
+    [Fact]
+    public async Task The_last_discovery_event_during_cooldown_defers_recovery_without_another_event()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-deferred-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+            using (var first = DurableComposition(f, folder))
+            { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
+            var enabled = false;
+            using var reopened = DurableComposition(f, folder, enabled: () => enabled);
+            await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
+            f.Clock.Advance(TimeSpan.FromSeconds(1)); enabled = true; f.Status = SessionStatus.Idle;
+            Assert.Empty(reopened.RecoverTargets());
+            f.Clock.Advance(TimeSpan.FromSeconds(29));
+            await pump.WhenIdleAsync();
+            Assert.Single(f.Typed);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    [Theory]
+    [InlineData("before")]
+    [InlineData("during")]
+    [InlineData("serve")]
+    public async Task Recovered_backlog_waits_for_serving_and_never_types_when_Stop_precedes_or_interrupts_startup(string stop)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-start-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+            using (var first = DurableComposition(f, folder))
+            { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
+            await HostHandover.RunAsync(async handover =>
+            {
+                var marker = Path.Combine(folder, AgentBridge.Local.HostLauncherContract.StopMarker);
+                if (stop == "before") { File.WriteAllText(marker, ""); }
+                f.Status = SessionStatus.Idle;
+                using var reopened = DurableComposition(f, folder);
+                await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add, startHeld: true);
+                reopened.Resolve(); pump.Wake(Target); await pump.WhenIdleAsync();
+                Assert.Empty(f.Typed);
+                if (handover.StoppedFromTheApp(folder)) { return 0; }
+                if (stop == "during") { File.WriteAllText(marker, ""); }
+                if (handover.StoppedFromTheApp(folder)) { return 0; }
+                new HostStartGate(handover, folder).Serving();
+                pump.Start(); await pump.WhenIdleAsync();
+                return 0;
+            }, _ => { }, supervised: true, checkStop: false);
+            Assert.Equal(stop == "serve" ? 1 : 0, f.Typed.Count);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     [Fact]
     public async Task Restart_keeps_fifty_one_durable_offers_and_the_pump_resumes_without_a_sender_retry()
     {
