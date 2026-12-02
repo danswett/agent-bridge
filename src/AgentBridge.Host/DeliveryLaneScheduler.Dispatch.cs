@@ -15,7 +15,7 @@ internal sealed partial class DeliveryLaneScheduler
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
-        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null)
+        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || string.IsNullOrWhiteSpace(body))
@@ -56,7 +56,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (decision.Priority == "urgent") { granted = receiver; }
             }
             fences[(target, id)] = (sender, current, Revoked);
-            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted);
+            Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted, preview);
             return Query(request, target, sender);
         }
     }

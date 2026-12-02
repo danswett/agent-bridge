@@ -216,6 +216,32 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Single(console.Plans);
     }
 
+    // #4791: a top rule that carries a label. Such a box is typed into only while it is positively empty, flag or no flag.
+    const string LabeledRule = "─────── fix the login bug ─";
+
+    [Fact]
+    public async Task A_Claude_reply_is_typed_into_an_empty_box_under_a_labeled_rule_held_to_that_rule()
+    {
+        console.Rows = [.. ClaudeIdle().Take(4), LabeledRule, .. ClaudeIdle().Skip(5)];
+        console.OnInject = plan => Fixture.Append(claude, ClaudePrompt(Typed(plan)));
+
+        Assert.Equal(AnswerOutcome.Delivered, (await ReplyAsync(ClaudeId, "Ship it")).Outcome);
+        Assert.Equal([(4, LabeledRule), (5, ">"), (6, Rule)], Assert.Single(console.Plans).Plan.Sends[0].Expect!.Select(r => (r.Row, r.Text)));
+    }
+
+    [Theory]
+    [InlineData("> half a thought")]
+    [InlineData("> Try \"fix lint errors\"")]
+    public async Task A_Claude_reply_never_types_into_a_box_with_words_under_a_labeled_rule(string row)
+    {
+        console.Rows = [.. ClaudeIdle().Take(4), LabeledRule, row, .. ClaudeIdle().Skip(6)];
+
+        var result = await ReplyAsync(ClaudeId, "Ship it");
+
+        Assert.Equal((AnswerOutcome.Refused, ReplyRefusal.Occupied), (result.Outcome, result.Refusal));
+        Assert.Empty(console.Plans);
+    }
+
     // D2b (#3828, #3856): a Claude reply confirmed by its queue entry is accepted into Claude's queue, not yet taken; one recorded as a prompt is not marked queued.
     [Fact]
     public async Task A_Claude_reply_confirmed_by_its_queue_entry_reports_the_queued_stage()

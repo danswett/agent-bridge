@@ -12,6 +12,31 @@ it costs. It also holds the plan for growing the tests into a harness we can rep
 developer's inner loop to a release. [catalog.yml](catalog.yml) lists every suite, existing and
 planned, and is the source of truth the tooling below reads.
 
+The manual `update-gap.yml` measurement uses `dotnet run --project tools/AgentBridge.Quality -c Release -- measure-update-gap --publish <app publish> --work <scratch directory>`.
+It packs throwaway 1.0.0/1.0.1 copies, runs five demo-only updates, prints per-run timings and medians, and fails on a missing window, wrong version or updater failure.
+Defaults: `--runtime win-x64`, `--runs 5`, `--vpk vpk`. Hooks are guarded from the host unless `--real-hooks` is set; that option is only for disposable runners. Each run bounds window/updater waits at 120 seconds and process cleanup at 15 seconds; the parent uses `--waitPid`, not the app's parent-wait path.
+
+The native quality CLI retains the host-class weights splitter:
+`dotnet run --project tools/AgentBridge.Quality -- host-shards --shard 1 --of 3`.
+It prints the same inclusion filter for shards 1..N-1 and exclusion filter for the last
+shard; unlisted classes always reach the last shard and suffix collisions stay together.
+`--weights FILE` overrides `quality/baselines/host-test-class-seconds.json`; `--of` defaults
+to 3. One shard prints an empty line; invalid numbers or an empty multi-shard filter fail.
+`HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
+to the existing quality-tool product tests, without a PowerShell process or workflow change.
+
+### Offline package release notes
+
+`agent-bridge-quality release-notes render --snapshot input.json --commit COMMIT --out notes.md [--most N]`
+renders the package Markdown locally (default: 15 bullets). The JSON object requires
+`latestTag` (string or null) and `compareSubjects` (string array in GitHub's oldest-first
+order, or null); `commitSubject` is an optional string or null. Use null explicitly for
+unavailable sources. Empty/unavailable compares fall back to the commit subject, then
+`Built from COMMIT.`, with a visible `degraded` diagnostic. Invalid input/I/O exits 2.
+Only the supplied output is written, in UTF-8 without BOM, with LF between bullets and a
+platform trailing newline. This additive command does not read GitHub or change
+`build/release-notes.ps1`, packaging callers, publishing or retirement status.
+
 | Read | For |
 |---|---|
 | [catalog.yml](catalog.yml) | Every suite: kind, ring, platforms, runner, triggers, command, baseline, status |
@@ -24,6 +49,25 @@ planned, and is the source of truth the tooling below reads.
 | §7 | Release channels and promotion |
 | §8 | The plan, in phases |
 | §9 | Decisions for the owner |
+
+### Adding a native Quality command
+
+In the command's own file, annotate a static `int` handler taking
+`IReadOnlyList<string> args, TextWriter output` with
+`[QualityCommand("verb", Usage)]`, where `Usage` is its constant help text.
+The registry discovers handlers once at startup and supplies arguments without the verb.
+Parse new options in that file; do not edit `Program.cs` or its legacy shared option lists.
+Help order is the attribute's optional numeric order (default 100), then verb ordinally;
+existing commands keep their historical order. Duplicate verbs or invalid signatures fail startup.
+Add focused command tests and a NEW `tests/AgentBridge.Quality.Tests/CommandPins/<verb>.json`;
+do not edit a shared help snapshot, dispatch list or argument switch.
+Each pin has `Order` (the command's numeric order, pinned against accidental reordering),
+`Args` (use `$REPO` for the throwaway repository), `Code` (null means
+`ArgumentException`), `Text` (an ordinal expected substring), and `Usage` (exact help
+lines, including indentation; a final empty string pins a trailing source newline).
+The registry tests discover every pin, reject missing/orphan pins, dispatch with
+`MemberData`, and compare the complete help exactly in registry order. Only source
+checkout line endings are adapted; LF block separators and the final newline stay pinned.
 
 ## 1. Where we are (2026-11-02)
 
@@ -123,6 +167,11 @@ Escalations within ring 1:
 Each suite in the catalog has one `kind`. The plan for each kind follows.
 
 ### 3.1 Functional
+
+`install-trivy` uses the .NET quality CLI's `trivy-db` command: try mirror.gcr.io,
+then ghcr.io after any failed download; require exit zero and `db/trivy.db`.
+Only after both fail may it copy main's saved database with metadata under 48 hours old.
+Native `TrivyDbTests` cover this without PowerShell or registry access.
 
 - **Unit and component** (exists). Keep the house style: names read as sentences, each test
   fails without its change, and no test is ever weakened to get green.
@@ -282,10 +331,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    (`-FastRing`: ring 0, Linux only, §2). Its `tiers` output and the summary's Tier column give
    each gated job's tier, blocking or post-merge, and each post-merge leg by exact name (item 9).
 
-   **Main: every push runs, nothing is cancelled.** Each push to `main` has the concurrency group
-   `ci-main-<sha>`, which never cancels a run in progress, so every merge gets its full run (a single
-   shared group kept one running and one waiting run, and a newer push cancelled the one waiting:
-   3 of 10 main runs on Nov 22). A re-run (attempt 2 on) gets its own run-id group, like a run by hand,
+   **Main: finish the running push, replace only the pending push.** First attempts share
+   `ci-main`, with `cancel-in-progress: false` and GitHub's default single pending slot:
+   a new push replaces the older pending run, never the running one. This supersedes per-commit
+   main groups; queued runs need not each consume runners. A re-run (attempt 2 on) gets its own run-id group, like a run by hand,
    so it runs beside the first attempt and can't take its place (#938's review). GitHub promises no
    order between push runs: the merge rule inspects cancelled runs' job steps, passes over a run
    still going that isn't product evidence, holds main on a finished run that failed or lacks
@@ -309,18 +358,26 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    referenced by shipped projects, embedded protocol examples, whole-ring inputs (including the
    selector's tests), and unclassifiable paths still run product. PRs still test changed tests;
    unknown-base main runs keep the whole ring. There are no push-trigger path filters.
+   Documentation-only PRs (Markdown outside `src/` and `tests/`, or images under `docs/**`) skip
+   product and app/installer shards through the existing plan outputs, not trigger filters:
+   `product-complete` and `quality-gate` still finish successfully for planned skips.
+   Selection/build roots (including `quality/README.md`), mixed code changes, runtime data,
+   files owned by a project (including embedded protocol examples), and paths whose catalog
+   triggers select product or packaging (including protocol contracts) keep their existing
+   selection; this shortcut never removes their tests.
 
    **A main run records what it relied on (#2454).** Its plan job emits the notice annotation
    `plan-base: base=<sha> relied-parent=<sha|none>`: the commit the run diffed from, and the in-flight
    parent run it counted on to test only its own change. The merge rule's main_green, the planner and the release train's
    selector (`build/select-release-commit.ps1`) read it, so a run counts green only if what it relied on is green
    too. A run with no proven base (the whole ring runs) records the first parent it diffed from without vouching for it.
-   **The first-parent shortcut.** On main the base is the first parent, recorded as `relied-parent`, only when all three hold: that
-   parent's own run is still going (queued, in progress or waiting, for under 2 hours), the latest published release is that parent,
-   and a passed base is proven. A main commit's run is never cancelled by a later push, so it will test the parent's change, and this
+   **The first-parent shortcut.** Normal first-attempt pushes now serialize, so this applies
+   only when a parent's separate rerun is still running. On main the base is the first parent, recorded as `relied-parent`, only when all three hold: that
+   parent's own run is in progress (for under 2 hours), the latest published release is that parent,
+   and a passed base is proven. A running main commit's run is never cancelled by a later push, so it will test the parent's change, and this
    run tests only its own diff. Otherwise the base is the common ancestor of the passed commit and the release (the whole ring if
    either is unknown) and the run relies on nothing (`relied-parent=none`): a parent that failed, was cancelled, ran past 2 hours (a
-   zombie) or whose runs can't be read is not relied on, so its change carries forward. **Release debt is unchanged**, so the shortcut
+   zombie), is queued/waiting, or whose runs can't be read is not relied on, so its change carries forward. **Release debt is unchanged**, so the shortcut
    only pays once releases keep up (or the release debt is narrowed to the app jobs, a separate decision). The record came first,
    the judges next, and this shortcut last: it is armed only after the guard has a green run on main.
    The planner honours it too: a passed run is a base for the next run's diff only if every parent it relied on, back to a run that
@@ -403,8 +460,23 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - `product`'s test projects, tested through a solution filter, still under
      `dotnet-coverage` with TRX, `--blame-crash` and the existing `--blame-hang` watchdog.
      The shared quality command builder also adds crash blame locally. Public crash diagnostics
-     remain execution-sequence XML only; private crash-dump upload is deferred.
-     Windows retries only failed cases once after checking complete TRX evidence.
+     are meant to be execution-sequence XML only; private crash-dump upload is deferred. Today
+     none is uploaded: ci.yml's staging step looks for `*_Sequence.xml`, and VSTest writes
+     `Sequence_<guid>.xml` (a workflow fix, Quality's to push).
+     A test host the watchdog killed says so, since VSTest words it as a crash ("the host process
+     exited unexpectedly"): when the Blame collector's "specified inactivity time" message is in the
+     run, `quality/watchdog.ps1` reports "killed by the inactivity watchdog after 5 minutes: last
+     test running: <name>", as a job annotation and at the top of the test report, on every
+     `product` leg. The name comes from the sequence log that the killed host's own results file
+     (TRX) lists, so another host's log is not named for it. A host killed with no test in progress
+     has no such log, and the name is "unknown". When only the console shows the kill (no readable
+     TRX holds the message), every log with an unfinished test is listed, each marked "not paired".
+     Kills the console shows beyond those the TRX files hold are counted in one more "unknown" line.
+     Only a console line or run message that starts with the collector's message counts. A test
+     that prints it at the start of a console line is read as a kill too: that run stays red and is
+     not retried. If the check itself fails on Windows, the step fails and says so. A hang in the
+     Windows retry gets the annotation and the report line; the step's own failure does not name it.
+     Windows retries only failed cases once after checking complete TRX evidence, never a killed run.
      xUnit's run-level `[FAIL]` error diagnostic is accepted only when its exact name
      matches a failed result with error details; other run errors still fail closed.
      Definitions are indexed by test ID, preserving missing/duplicate identity rejection.
@@ -535,8 +607,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      review; CodeQL, Dependencies, Workflow lint and Apple clients each cancel a superseded run
      of the same pull request, as ci.yml does. Only pull requests: these workflows group each
      push run on `main` by its own run id, so none is cancelled. ci.yml's push runs on `main`
-     never cancel a run in progress either, and none is replaced: each has its own group
-     `ci-main-<sha>` (item 7). A named test job cancelled after its tests or build started holds
+     never cancel a run in progress either; only the pending first-attempt push is replaced in
+     `ci-main` (item 7). A named test job cancelled after its tests or build started holds
      merge-rule's main_green check until it succeeds; one cancelled earlier is infra-only (item 9).
 
    A final `quality-gate` job (`if: always()`) needs all of them. It fails if any failed or was
@@ -620,7 +692,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      share a head get the worst of their verdicts, since a status belongs to the commit.
    - Main must be green, since auto-merge doesn't pause while main's CI is red and would keep
      landing pull requests on a broken main, which makes the breakage hard to untangle. Each run
-     walks main's `ci.yml` push runs newest first, across up to 100 runs.
+     walks main's `ci.yml` push runs newest first, across up to 100 runs. It does not demand
+     a separate finished run for every merged commit: the newest finished usable product
+     evidence decides, subject to the finished-run holds and reliance checks below. A
+     replaced pending run with no jobs proves nothing and is passed over; cumulative
+     planning carries its untested changes and unpublished app changes into a later run.
      **A run whose jobs cannot be read is passed over only after 15 minutes, and only if it is not a failure.** The API can answer 404, a 5xx,
      or an empty or cut-short body for a main run's jobs (a zombie run it never serves took every pull request's merge-rule to `error` for as
      long as it sat newest). Such a run is skipped, and the status says `skipped unreadable run <id>` (first among the alerts, and in the
@@ -664,6 +740,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      light and app (`spikes`, `spikes-linux`, `pwa-ui` and `pwa-e2e` left it with S2 pieces 4, 5b and 5c: they are the FULL lane's), including every static shard and runtime. Product is a
      dynamic family: at least one entry must exist and every present instance must pass; runners
      omitted by the plan are not required. Entirely absent families still hold.
+     Product names pin the Ubuntu/Windows shards `1/4` through `4/4` and the exact
+     `product (windows-11-arm)` waiver identity; unknown legs hold. Its unevaluated name
+     retains the family prefix. Only the exact legacy conditional is mapped back to
+     `product`. Known pending placeholders are not evidence; a completed placeholder
+     must be skipped and cannot replace older tested product evidence.
      Optional `main_green.leg_families` adds lists of exact alternative check names to
      the universal `jobs`: exactly one complete family must be present and successful.
      Missing, mixed, extra or skipped legs cannot substitute for that family. An absent
@@ -690,7 +771,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      started, and a step that failed before it is judged like any other; a never-assigned runner
      also needs a nonempty step manifest. Cancelled runs are
      inspected rather than hiding a test failure behind older green evidence; a cancelled run
-     with no jobs (cancelled before it started: only runs from before per-commit groups) is passed over.
+     with no jobs (cancelled before it started, including a replaced pending push) is passed over.
      An infra-only failure never holds. On a first attempt it adds `ALERT infra-only` to the
      merge-rule description (after any blocking reason, compacted) and to the detailed log;
      [S2](https://github.com/danswett/agent-bridge/pull/3079) is not on main: flag `rerun needed
@@ -895,6 +976,16 @@ reads the mirror. Overriding only the package sources (`--source`) isn't enough:
 tries nuget.org from `nuget.config`, and its NU1900 warning is an error here. Unset, nothing
 changes, and the committed `nuget.config`, which CI uses, keeps nuget.org.
 
+**Additive offline native generator:** `agent-bridge-quality nuget-mirror-config --out FILE
+[--mode generic|ab-ci] [--source-file FILE]` reads source text verbatim from stdin or a
+fixture file, never a source-valued argument. It writes only a new, explicitly supplied
+owned output, refusing overwrite; it does not apply settings or restore packages.
+Generic mode preserves the raw absolute URI/folder as the sole package and audit source.
+`ab-ci` permits only HTTPS `packagefeedproxy.microsoft.io` without userinfo, any explicit
+port (including `:443`), query or fragment; it writes the normalized URI, requires the
+three committed nuget.org SHA256 certificates and clears fallback folders. Errors/status
+never echo input. Existing PowerShell builders, tests, callers and CI wiring remain active.
+
 ### CI: speed, runners and what gates main
 
 Owner decisions of Nov 22 and 23, 2026 (recorded on #2454 by the Chief; Part of #2454 and #2225). The target is a pull
@@ -912,7 +1003,7 @@ request and a main push **green in about 5 to 6 minutes**. The numbers below are
 | Runs cancelled | 3 of 10 pull-request runs (a newer push to the same PR: by design) | **3 of 10 main runs**: a merge replaces the queued run in the one `ci-main` group |
 
 **Status.** *Decided* (owner, relayed by Chief and Eng R8, Nov 22 and 23): the 5 to 6 minute target; main green on build and
-test only; per-commit main concurrency; the `ab-ci` labels behind `AB_CI_SELF_HOSTED` with the fork guard; Linux, Arm64 and
+test only; running-plus-latest-pending main concurrency; the `ab-ci` labels behind `AB_CI_SELF_HOSTED` with the fork guard; Linux, Arm64 and
 the app UI self-test jobs hosted. *Proposed* (not yet recorded as decisions, marked below): the cache policy, the shards, the
 path-filter extension, the reused-machine rules, the cost figures and the order of work.
 
@@ -941,6 +1032,10 @@ An empty ring/shard intersection is accepted only with complete zero-result TRX;
 whole process tree. The existing offline retry checks also run `quality/test-product-shards.ps1` and the completeness fixtures.
 `ci.yml` runs four hosted shards per selected Ubuntu/Windows x64 OS; the exact legacy `product (windows-11-arm)` remains unsharded and keeps only its existing
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
+PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner
+contention alongside main and app jobs. This is a per-run cap, not reserved capacity or a repository-wide limit:
+all selected shards still run, potentially in two waves. Main and critical-release dispatches retain all nine
+possible product legs in parallel (four per x64 OS plus Arm64); their cancellation and publish rules are unchanged.
 `product-complete`, required by both `quality-gate` and `main_green`, matches typed result records to every planned OS/shard and the current run/SHA.
 Missing, duplicate, cancelled or failed blocking legs fail closed. Successful records from earlier attempts of the same run/SHA support failed-only reruns.
 Each leg records its status after build-server cleanup and preserves cleanup failures; only artifact uploads may follow that final script.
@@ -1012,25 +1107,28 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   (Arm64 pack, SBOMs, `full-gate`, `head_sha`) and this wording; (3) the catalog's `lane` and the validators reading both workflows, done: a suite's `lane` is `fast` (the default; its `where` names `ci.yml` jobs) or `full` (its `where` names `full.yml` jobs), `check` reports a mismatch, and once `full.yml` exists it is checked too (it may trigger only on `workflow_run`, `schedule` and `workflow_dispatch`; its `full-gate` must need every other job, run `if: always()` and read `toJSON(needs)`); (4) `spikes` and `spikes-linux` to
   `full.yml`, done (`full.yml` now exists: a `trigger` job, the two spikes jobs and `full-gate`; the spikes also left `main_green`); (5) `pwa-ui` and `pwa-e2e`, in three parts: 5a Pages waits for FULL, done (`pages-candidate.ps1` reads the PWA jobs from either lane); 5b `pwa-e2e` to `full.yml`, done (and `pages.yml` watches `Full` and passes the FULL lookup); 5c `pwa-ui`, done: its six legs are in `full.yml`, the apt-fallback proof has no trigger until the follow-up (#4508) gives `full.yml`'s dispatch its one boolean `force-apt-fallback` (`ci.yml` keeps its `workflow_dispatch` for Quality's critical release only: `critical-release` and `critical-reason`, no `force-apt-fallback`), and the pull-request-only repeat-changed-specs step is dropped (owner decision A: flakes surface in FULL; `tools/repeat-changed-specs.mjs` stays); (6) the `app` job split into the FAST build and the FULL self-test, pack and installers, with `full-gate`;
   (7) `full-red.yml`, `main_green` and `main-red` on the FAST names, done. Quality alone pushes `ci.yml`, `full.yml` and the merge rule: from (4) on, a piece is a patch.
-**Main's concurrency: one group per commit, nothing cancelled.** Main pushes use the group `ci-main-<sha>` with
-`cancel-in-progress: false`, so every merge gets its full run and a merge never cancels another's. (Today's single
-`ci-main` group holds one running and one waiting run, and a newer arrival replaces the waiting one: that is how 3 of 10
-were cancelled.) Pull requests keep one group per PR with `cancel-in-progress: true`. A re-run keeps its own group, as
+**Main's concurrency: finish one, keep only the latest pending push.** First attempts share `ci-main` with
+`cancel-in-progress: false`: a newer arrival replaces the pending run, never the running run. Untested and
+unpublished changes carry into the next run's cumulative plan (section 4, item 7); the merge rule judges the
+newest usable finished product evidence, not a run per commit. Pull requests keep one group per PR with `cancel-in-progress: true`. A re-run keeps its own group, as
 now. Release order no longer rests on `ci.yml`: the release train orders releases.
 
-**Where jobs run.** The Windows x64 build-and-test jobs (`product (windows-latest, N/4)`, and the `app` job's build) can run on
+**Where jobs run.** The Windows x64 product build-and-test jobs (`product (windows-latest, N/4)`) can run on
 the **`ab-ci` pool**, labels `[self-hosted, windows, x64, ab-ci]`, ephemeral repo-level runners that SRE R4 registers on
 SRE-owned machines (tools: git, pwsh 7, the .NET SDK from `global.json`, Node 20, Visual Studio Build Tools and the
-Windows SDK). **Stay on GitHub-hosted runners:** Linux (until a WSL2 plan), Windows on Arm, and the app's UI self-test jobs
-(they need a desktop).
+Windows SDK). **Use both Windows pools:** with `AB_CI_SELF_HOSTED=true`, main push
+product legs use `ab-ci`; same-repository PR Windows product shards 1-2 use hosted
+`windows-latest`, and shards 3-4 use `ab-ci`. Fork PRs use hosted runners for all shards.
+Linux, Windows on Arm and the entire `app` job stay hosted.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
   `push` or a pull request whose head is this repository:
   `vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)`,
   and falls back to the hosted label otherwise. A fork pull request, and anything run by `pull_request_target`, never
   reaches a self-hosted runner (the owner also set fork-PR approval to every external contributor). The repository
-  variable `AB_CI_SELF_HOSTED` flips the whole pool back to hosted runners without a workflow change. **Capacity first
-(proposed):** with a run per commit on main (item 4), every merge runs in full, about 101 job-minutes today and about 55 once
+  variable `AB_CI_SELF_HOSTED` flips every leg back to hosted runners when not `true`, without a
+  workflow change. The routing lint pins the hybrid shard split as well as the fork guard. **Capacity first
+(proposed):** even after pending main runs are coalesced, a selected full run costs about 101 job-minutes today and about 55 once
 pack, installer and `sign` are off the gate, and the pool is first-come first-served. Before `AB_CI_SELF_HOSTED` is set to
 `true`, SRE R4 checks the pool's queue (runners registered against the jobs a busy hour sends it) and sets it only while jobs
 start within about a minute; a queue that grows is the signal to add runners or flip it back.
@@ -1146,12 +1244,27 @@ the CI builder's: it must have the whole shape above, which `RunnerRouting` chec
 `build/app-ci-self-test.ps1 -Publish <folder> -Result <json> [-Arm64Retry]` runs one
 existing published-app check with the same 720-second timeout and exit status; the retry
 switch only records the existing warning. CI still owns retry conditions and waiver reporting.
-`build/app-ci-sbom.ps1 -Publish <folder> -Version <version> -Runtime <rid> -Out <folder>`
-scans the existing bytes and enriches the same versioned CycloneDX file with licences.
+`dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom`
+with `--publish <folder> --version <version> --runtime <rid> --out <folder>` scans the
+existing bytes and enriches the same versioned CycloneDX file with verified licences.
 FAST's job graph, packing, uploads and failure policy stay unchanged. Build-only FAST
 activation is A3; FULL/release/Pages migration and merge-rule wiring remain A3/B.
-No CI-minutes saving is claimed by this extraction. The offline fixtures use stand-ins,
-never a real app or scanner; `CiAppJobTests` runs them in the Quality test suite.
+No CI-minutes saving is claimed by this extraction. Native `AppCiSbomTests` uses scanner
+stand-ins; `CiAppJobTests` retains the fake-app self-test fixtures. Neither runs a real
+app or scanner. The self-test/desktop/crash-diagnostics port remains a separate cut.
+
+**A3a: additive FULL graph, not complete.** `app-full.yml` is a callable-only,
+currently uncalled x64 build/pack, strict self-test and SBOM definition using the
+A2 helpers. It revalidates the successful main-push FAST run's exact SHA and
+version counter before checkout; its artifacts have separate `full-` names.
+It snapshots the published bytes before running the app and grants no signing
+or release writes. Its caller must grant `actions: read` and `contents: read`.
+Both preparatory jobs are cataloged alongside the existing FAST app entries;
+FAST, `full-gate`, release and Pages contracts are unchanged.
+Installer/signing/provenance (A3b), publication and
+attestation (A3c), and activation/FAST removal/gate migration (B) remain pending;
+the existing three-stage self-test/join activation is not implemented by A3a.
+`pwsh build/test-app-full.ps1` exercises only its guard with fake metadata.
 
 ### Independent review depth
 
@@ -1248,6 +1361,16 @@ each reader posts its own receipt comment (naming its model family) and sets its
 per-command route. Quality spot-checks them and alone gates, arms and merges.
 To roll back, revoke the App's key or suspend it in GitHub settings; nothing else depends on it.
 
+The additive native publisher is `dotnet run --project tools/AgentBridge.Quality --
+post-receipt --pr <N> --head <40-lowercase-hex> --comment-url <PR-comment-URL>
+--receipt independent-review=<model>,independent-review-2=<model> --key-path <pinned-file>`.
+`AGENT_BRIDGE_RECEIPTS_KEY_PATH` can supply the pin; `--dry-run` signs offline without
+network access. It records approved evidence, not review or merge authorization.
+Effects are never retried automatically; a transport failure is unconfirmed.
+Failed token revocation fails the command even when posting succeeded.
+The existing PowerShell publisher and CI script tests remain until the separate
+caller-migration/deletion cut; native fake-HTTP tests live in `AgentBridge.Quality.Tests`.
+
 ### The silent-revert guard (#4465)
 
 PR #3968's merge of main silently reverted #4126, its code and its four tests together, and CI stayed green because the tests went with the code. `agent-bridge-quality silent-revert --base REF
@@ -1257,7 +1380,20 @@ subject, the change's own number left out. It names the deleted test methods (a 
 `git diff main...HEAD --stat` and confirm it removes nothing that is not yours); this is the automatic backstop. It is **bounded** (#4490): the step fetches only the base's last 1000 commits, a line older than that
 is reported as not checked (never blamed on the shallow boundary), and a 90 s time box (read before each blame call of at most 500 lines; a git call itself has no timeout; the deleted tests are then named with one more git call, skipped with a note if the box is spent) and a 20,000-line budget stop it and say what it left (the clock is read only between blame calls and before the grep, so the only hard bound is the 5-minute step timeout, and a killed step prints no note). A local `blame.showRoot`, `diff.noprefix`, `diff.external` or `GIT_EXTERNAL_DIFF` cannot change what it reads (it passes `--no-root --no-ext-diff --no-textconv --inter-hunk-context=0` and fixed prefixes; `GIT_DIFF_OPTS` is not neutralised). On a pull request it runs as a step of `ci.yml`'s plan job (so on a draft too); through the catalog's command (`run.ps1`, Linux, ring 1) it compares only `HEAD^1` to `HEAD`, without `--pr`.
 
+### Offline slice-form lint
+
+`agent-bridge-quality slice-form-check --body FILE --size-lines N` checks the nine
+required slice fields and returns an ordered JSON `missingFields` list. Exit 0 means
+complete, 1 means missing/invalid fields, and 2 means invalid arguments/unreadable input.
+N is a **caller-supplied normalized estimate**, bounded to 1..400; the body's size field
+must be nonblank, but its free text is deliberately not cross-checked or normalized.
+This is non-authoritative local lint, not placement, a grant, label authority or verified
+future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
+the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
+
 ## 5. Coverage, timing, flakes and reports
+
+`agent-bridge-quality test-report --results DIR [--coverage-summary FILE] [--title TEXT] [--slowest N]` renders the coverage/timing Markdown and watchdog stderr annotations natively, using the Quality DLL already built by `product`. Missing or malformed result files are reported without failing the report; invalid coverage JSON shapes do not hide readable TRX counts, timings or slowest tests. Native `TestReportTests` cover the retired script's report assertions.
 
 - **Coverage** (collected since #363, no gates yet): the `dotnet-coverage` tool (Cobertura,
   pinned in `.config/dotnet-tools.json`) around `dotnet test` for .NET, with no test project
@@ -1337,6 +1473,8 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
 
     A run in which a project leaves no results, or dotnet test fails with no test failed (a
     crash, or a hang that `--blame-hang` ended), also fails the hunt, and is named in its summary.
+    One whose TRX holds the watchdog's message is called "killed by the inactivity watchdog", not a
+    crash; the hunt keeps no sequence log, so it does not name the test.
     No more than 10 new issues are opened in one night;
     more than that is something systemic, read once in the summary. Only the `report` job may
     write issues: it runs on `main` only and executes `quality/publish-flakes.ps1` from `main` on
@@ -1366,6 +1504,8 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
   in the retry run's summary, before posting issue comments. GitHub retains the next attempt
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
   Offline test: `quality/test-rerun-known-flakes.ps1` (catalog suite `rerun-known-flakes`).
+- **A red Windows test leg** is triaged
+  [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):
   `main-red.yml` handles completed CI push runs on main using main's trusted script, with no polling.
   Failure, timeout and startup failure open or update one bot-authored `main-red` issue; success
@@ -1514,6 +1654,41 @@ is reported as not checked (never blamed on the shallow boundary), and a 90 s ti
   suite's last result on that build, the lab runs, the soak gate, perf against baseline, open
   `flaky` and `security` issues, and the manual checklists signed off. It's attached to the
   release and linked from docs/status.md.
+
+### Triage a failed Windows test run: killed or crashed?
+
+**Ask this first**, before reading a stack or rerunning. A test host the inactivity watchdog
+killed and one that crashed both end in "Test host process crashed" and "the host process exited
+unexpectedly". Read the failed job's log (drop `--allow-escape-sequences` on a `gh` that does not
+know it):
+
+```powershell
+gh api --allow-escape-sequences repos/danswett/agent-bridge/actions/jobs/<job-id>/logs |
+  Select-String -Pattern "Data collector 'Blame' message: The specified inactivity time", 'Test host process crashed', 'test running when the crash occurred', 'Unhandled exception' -Context 0,3
+```
+
+| The log holds | Answer | Next |
+|---|---|---|
+| The collector's own line, `Data collector 'Blame' message: The specified inactivity time of 5 minutes has elapsed` (not those words inside a failed test's message) | **Killed.** No test in that host started or ended for 5 minutes. | The job's `killed by the inactivity watchdog ... last test running:` line names the test when one was in progress and says `unknown` when none was. With several stopped hosts, a name under `The test running when the crash occurred:` may be another host's. Fix the hang; a rerun only hides it. |
+| `Test host process crashed` and no such line | **Crashed.** | Read `Unhandled exception` and the stack above it. The test named under the crash line was running; it may not be the cause. |
+| Neither | **Neither.** | An ordinary failed test, a build error, or the step ran into its `timeout-minutes`. |
+
+A killed project can still print `Passed!`, counting only the tests it finished. Every test
+project has its own host, so one run can hold both a kill and a crash: account for each
+`Test host process crashed`.
+
+Without the log, ask the results files (`coverage-<os>`, into an empty folder), from a checkout:
+
+```powershell
+gh run download <run-id> -R danswett/agent-bridge -n coverage-windows-latest -D <empty folder>
+. ./quality/watchdog.ps1; Get-WatchdogKill <that folder>
+```
+
+It reads each TRX's run messages and prints a line for each that holds the collector's message,
+with the project when a test there finished; a failed test that quotes the words is not one. No
+output means no readable TRX there holds it. A TRX lists finished tests only, and the blame
+sequence log that names the hung one is not uploaded today (§4, the `product` job's diagnostics),
+so the name reads `unknown`.
 
 ## 6. The lab: disposable machines
 

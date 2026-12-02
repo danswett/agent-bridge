@@ -8,11 +8,13 @@ namespace AgentBridge.Quality.Tests;
 // and app-installer need them. The failure is recorded as a step of its own after them, so the job still ends red.
 public sealed class CiAppJobTests
 {
-    [Fact]
+    [Theory]
+    [InlineData("test-app-ci-checks.ps1")]
+    [InlineData("test-app-full.ps1")]
     [Trait("Category", "Process")]
-    public async Task Extracted_app_checks_preserve_arguments_evidence_and_failures_without_running_the_app_or_scanner()
+    public async Task Extracted_app_checks_preserve_arguments_evidence_and_failures_without_running_the_app_or_scanner(string fixture)
     {
-        var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "build", "test-app-ci-checks.ps1");
+        var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "build", fixture);
         var start = new System.Diagnostics.ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-File", script])
         {
             RedirectStandardOutput = true,
@@ -37,6 +39,22 @@ public sealed class CiAppJobTests
     static string? Field(YamlMappingNode step, string key) => step.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : null;
 
     [Fact]
+    public void Installer_builds_the_native_evidence_judge_before_using_it_even_after_a_failed_self_test()
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode).Children[new YamlScalarNode("jobs")];
+        var installer = (YamlMappingNode)jobs.Children[new YamlScalarNode("app-installer")];
+        var steps = ((YamlSequenceNode)installer.Children[new YamlScalarNode("steps")]).Children.Cast<YamlMappingNode>().ToList();
+        var build = steps.FindIndex(s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
+        var judge = steps.FindIndex(s => Field(s, "run")?.Contains(" app-self-test-cause --evidence ", StringComparison.Ordinal) == true);
+        Assert.True(build >= 0 && judge > build);
+        Assert.Equal("${{ !cancelled() }}", Field(steps[judge], "if"));
+        Assert.Contains("$env:RUNNER_TEMP/selftest/installed/app-exit-cause.json", Field(steps[judge], "run"));
+        Assert.DoesNotContain("test-app-self-test-cause.ps1", Field(steps[judge], "run"));
+    }
+
+    [Fact]
     public void App_calls_the_shared_checks_with_the_same_publish_folder_and_separate_retry_evidence()
     {
         var steps = AppSteps();
@@ -45,7 +63,7 @@ public sealed class CiAppJobTests
         Assert.Equal("./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result \"$env:RUNNER_TEMP/selftest/result.json\"", first);
         Assert.Equal("./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result \"$env:RUNNER_TEMP/selftest-retry/result.json\" -Arm64Retry", retry?.TrimEnd());
         var sbom = Field(steps.Single(s => Field(s, "name") == "SBOM of the published app (CycloneDX)"), "run");
-        Assert.Equal("./build/app-ci-sbom.ps1 -Publish '${{ matrix.out }}/publish' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Out \"$env:RUNNER_TEMP/sbom\"", sbom?.TrimEnd());
+        Assert.Equal("dotnet run --project tools/AgentBridge.Quality -c Release -- app-ci-sbom --publish '${{ matrix.out }}/publish' --version $env:APP_VERSION --runtime '${{ matrix.runtime }}' --out \"$env:RUNNER_TEMP/sbom\"", sbom?.TrimEnd());
     }
 
     [Fact]

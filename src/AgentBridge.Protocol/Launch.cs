@@ -88,6 +88,9 @@ public static partial class LaunchProtocol
 
         var prompt = launch.Prompt ?? "";
         if (Encoding.UTF8.GetByteCount(prompt) > MaxPrompt) { return $"the prompt is longer than {MaxPrompt / 1024} KiB; send the rest as an attachment or a reply once it has started"; }
+        if (launch.OneShot == true && launch.FleetName is not null) { return "oneShot does not support fleetName"; }
+        if (launch.OneShot == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || Flatten(prompt).Length == 0))
+        { return "oneShot requires an explicit new copilot session with a prompt"; }
         // The agent takes the prompt as its first input, so the rules for a reply hold: one
         // beginning with / or ! would run as a command on the machine, however many invisible
         // characters come first (Invisible).
@@ -131,6 +134,7 @@ public static partial class LaunchProtocol
 public sealed record LaunchRequest
 {
     public required string Request { get; init; }
+    public bool? OneShot { get; init; }
     public string? Agent { get; init; }
     public string? Workspace { get; init; }
     public string? Resume { get; init; }
@@ -175,6 +179,7 @@ public enum LaunchOutcome { Started, Unconfirmed, Busy, Refused, Failed }
 public sealed record LaunchedWith
 {
     public required string Agent { get; init; }
+    public bool? OneShot { get; init; }
     public string? Workspace { get; init; }
     public string? Resume { get; init; }
     public string? Cwd { get; init; }
@@ -261,6 +266,7 @@ sealed class ResumableIncompleteConverter : JsonConverter<ResumableIncomplete>
 // agent's own default, which a client offers as well and sends as "".
 public sealed record LaunchAgent
 {
+    public bool? OneShot { get; init; }
     [Strict(Strictness.Identity)]
     public required string Id { get; init; }
     public required string Label { get; init; }
