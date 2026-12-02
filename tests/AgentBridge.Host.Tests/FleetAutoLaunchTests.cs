@@ -77,6 +77,18 @@ public sealed class FleetAutoLaunchTests
     }
 
     [Theory]
+    [InlineData(true, null, true)]
+    [InlineData(false, null, false)]
+    [InlineData(true, "pending trust", false)]
+    [InlineData(true, "pending permissions", false)]
+    public void Only_an_available_launcher_without_a_pending_question_is_eligible(bool available, string? busy, bool eligible)
+    {
+        var offered = new LaunchOptions { Defaults = new() { Permissions = "ask" }, Busy = busy,
+            Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }] };
+        Assert.Equal(eligible, FleetAutoLaunch.Offers(new("repo", "claude", null, null, null), offered, available));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task A_missing_or_lost_authenticated_roster_never_dispatches_even_locally(bool duringRecheck)

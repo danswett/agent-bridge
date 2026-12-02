@@ -20,6 +20,15 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
     readonly LocalApi.RefusalAudits refusals = new(clock ?? TimeProvider.System);
     static readonly FleetLoadLimits Limits = new(100, 0, 1, 15, true);
 
+    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available)
+    {
+        var agent = offered.Agents.SingleOrDefault(a => a.Id == query.Agent);
+        return available && offered.Busy is null && agent is not null
+            && (query.Model is null || agent.Models.Contains(query.Model))
+            && (query.Effort is null || agent.Efforts.Contains(query.Effort))
+            && (query.Context is null || agent.Contexts.Contains(query.Context));
+    }
+
     internal static void Restore(LaunchRequestStore? requests)
     {
         foreach (var row in requests?.All().Where(r => !r.Finished) ?? []) { requests!.Fail(row.Id, "unconfirmed"); }

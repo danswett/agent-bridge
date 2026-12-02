@@ -1068,15 +1068,11 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             var (current, problem) = HostSettings.Load(identity.Folder);
             var offered = await launcher.OptionsAsync();
-            var agent = offered.Agents.SingleOrDefault(a => a.Id == query.Agent);
             var inbound = current.Agents.InboundLocal.Launch;
             var eligible = problem is null && !current.SectionProblems.Any() && !current.ReadOnly
                 && current.Launch.Enabled && current.Agents.Enabled && current.Agents.LaunchEnabled
                 && grantCredentials.FleetGrant.Disk.Refusal() is null
-                && inbound?.Agents.Contains(query.Agent) == true && agent is not null
-                && (query.Model is null || agent.Models.Contains(query.Model))
-                && (query.Effort is null || agent.Efforts.Contains(query.Effort))
-                && (query.Context is null || agent.Contexts.Contains(query.Context));
+                && inbound?.Agents.Contains(query.Agent) == true && FleetAutoLaunch.Offers(query, offered, launcher.Available);
             var workspace = offered.Workspaces.Any(w => w.Label == query.Workspace && w.Isolate == true)
                 && !current.Agents.ExcludedWorkspaces.Contains(query.Workspace)
                 && inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace));
