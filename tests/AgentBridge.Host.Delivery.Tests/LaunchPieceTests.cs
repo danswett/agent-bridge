@@ -518,15 +518,16 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Theory]
-    [InlineData("""{"hiddenConsole":true}""", true)]
-    [InlineData("""{"hiddenConsole":"true"}""", false)]
-    public void Console_settings_are_opt_in_and_invalid_visibility_refuses_launching(string json, bool valid)
+    [InlineData("""{}""", true, true)]
+    [InlineData("""{"hiddenConsole":true}""", true, true)]
+    [InlineData("""{"hiddenConsole":false}""", true, false)]
+    [InlineData("""{"hiddenConsole":"true"}""", false, true)]
+    public void Console_settings_default_to_hidden_allow_explicit_visibility_and_refuse_invalid_values(string json, bool valid, bool hidden)
     {
         using var document = JsonDocument.Parse(json);
         var (config, problems) = LaunchConfig.Read(document.RootElement);
         Assert.Equal((valid, valid), (config.Enabled, problems.Count == 0));
-        Assert.Equal(valid, config.HiddenConsole);
-        Assert.False(LaunchConfig.Default.HiddenConsole);
+        Assert.Equal(hidden, config.HiddenConsole);
     }
 
     [WindowsFact]

@@ -1798,6 +1798,7 @@ public abstract partial class LaunchFlowFixture
         // Starting the agent fails with this.
         public Exception? Throws;
         public Action? BeforeStart;
+        public Action<StartSpec>? Connecting;
         public Action<Started>? AfterStart;
         // The launcher hands its session to a process of its own (its pid + 3000) and exits.
         public bool HandsOn;
@@ -1810,6 +1811,14 @@ public abstract partial class LaunchFlowFixture
         public string? Unavailable() => Unavailable_;
 
         public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "fixture-pipe", false, out problem, ConsoleRuntime is null ? null : new SessionJobCaps(), ConsoleRuntime)?.Console.CommandLine;
+
+        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+        {
+            Connecting?.Invoke(spec);
+            creation?.Wait();
+            try { var started = Start(spec); register(started); return Task.FromResult(started); }
+            finally { creation?.Release(); }
+        }
 
         public Started Start(StartSpec spec)
         {

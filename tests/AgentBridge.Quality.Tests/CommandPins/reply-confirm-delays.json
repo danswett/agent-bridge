@@ -1,0 +1,4 @@
+{"Order":12,"Args":["--unexpected"],"Code":null,"Text":"Unexpected argument '--unexpected'.","Usage":[
+  "  reply-confirm-delays [--path FILE ...] [--as-json]",
+  "      Read host.log and host.log.1 in every profile by default; report reply recording delays."
+]}
