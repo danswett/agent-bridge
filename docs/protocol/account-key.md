@@ -50,8 +50,10 @@ Create history records only if absent; an existing record must verify and have t
 same full body hash, otherwise refuse, never overwrite. The shortened id is a locator,
 not the authenticated hash. Retain all predecessors for the life of the account key,
 including history across key rotations; ordinary record aging/eviction cannot remove
-them. Initial publication and every section 5 cutover MUST atomically retain the
-signed history record alongside the singleton, wraps and replacement records.
+them. Initial publication and EVERY successor (addition or removal) MUST atomically
+retain the signed history record alongside the singleton, wraps and any replacement
+records, using section 5's staging/cutover contract. This grants no quota exemption:
+if retention or atomic publication cannot fit, refuse publication, never prune history.
 
 Persist the accepted manifest hash/chain, roster frontier and generation durably.
 Accept only the current verified frontier and a chain extending the pinned manifest;
