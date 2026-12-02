@@ -6,6 +6,12 @@ never the host itself (design §3.2): closing the app never stops a session's br
 everything the app does goes through the same protocol ops and the same host code as the
 phone.
 
+When a Windows host offers `sessions.window.show`, Details has **Show window**.
+The tray also lists its sessions, including hidden consoles, while the app window is
+closed. Each action goes to that session's own machine; it shows the console there,
+not inside the app. A tray notification or inline status reports refusals and partial
+foreground activation. Disconnected or stale sessions cannot be shown.
+
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
  ┌──────────────────────────────┐   local pipe  ┌───────────────────────────┐

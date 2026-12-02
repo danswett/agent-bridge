@@ -30,6 +30,11 @@ once, and shows each machine's updates with Check, Install and Check all, per
 [v1-update.md](../docs/protocol/v1-update.md).
 Larger files come next.
 
+On hosts offering `sessions.window.show`, a session's Details includes **Show window**.
+It shows that console on its host machine, not in the browser; stale sessions cannot
+be acted on. The status reports connection failures, refusals and windows that became
+visible but could not take foreground focus. No terminal output is streamed.
+
 The app was called Agent Bridge before it became Slipgates (#538). The app shows the new name
 as soon as it updates, and an installed app takes the new name and icon too, except that an
 installed iPhone/iPad app keeps its old icon until you choose to reinstall it, with the name
