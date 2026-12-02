@@ -125,10 +125,7 @@ public sealed class FoldStore
     }
 }
 
-// When an update is ready on this machine (owner decision on #689, 6674007815; Product's names,
-// 6674016765). Restart to update, for a machine a person uses: it waits for their press (#516).
-// Install between turns, for a machine agents use: it installs by itself at the first moment no
-// session there has a turn running or a question waiting (AutoUpdater).
+// InstallBetweenTurns is the legacy persisted name for immediate automatic installs (#2869).
 [UnknownAs(RestartToUpdate)]
 public enum UpdateWhenReady { RestartToUpdate, InstallBetweenTurns }
 
@@ -149,7 +146,7 @@ public sealed record AppPreferences
     // DefaultWhenReady, so a later default (Product's, for agent machines) reaches every machine
     // nobody set.
     public UpdateWhenReady? WhenUpdateReady { get; init; }
-    public static UpdateWhenReady DefaultWhenReady => UpdateWhenReady.RestartToUpdate;
+    public static UpdateWhenReady DefaultWhenReady => UpdateWhenReady.InstallBetweenTurns;
     [JsonIgnore]
     public UpdateWhenReady WhenReady => WhenUpdateReady ?? DefaultWhenReady;
     // The host-only recovery window (HH:mm in this time zone). Downloaded updates never wait

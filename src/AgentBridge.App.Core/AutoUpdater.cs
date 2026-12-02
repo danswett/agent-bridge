@@ -4,31 +4,18 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
 
-// Downloads updates in the background, and installs them as Settings' "When an update is ready"
-// says, per machine and profile (owner decision on #689, 6674007815; Product, 6674016765):
-// * Restart to update (the default, for a machine a person uses; #516): only when a person asks.
-//   The release waits, ready (Ready), for as long as it takes: the app's banner and Settings offer
-//   Restart to update. Before #516 the app installed by itself once the host had been idle for two
-//   minutes, or after six hours whatever it was doing, and so exited under the person without a
-//   word.
-// * Install between turns (for a machine agents use): by itself, at the first moment no session
-//   here has a turn running or a question waiting, over a snapshot settled for SettleFor (not
-//   IdleFor's two minutes, which a machine of busy agents never reaches). A machine that never
-//   goes quiet installs anyway after WaitAtMost (and ReturnGrace after the machine last stopped
-//   refusing), over a turn running, but never while a question waits or whether one does cannot
-//   be told: the update stops the host, and the question must not be stranded (Product's rule).
-//   It says "Needs you" instead. Downloaded updates do not wait for the host recovery window;
-//   the person's explicit hold still applies.
+// Downloads in the background and, by default, installs as soon as the download is ready
+// (#2869, owner Dec 1). No session count, busy/unknown snapshot, gap, probe or recovery window
+// delays an automatic install. Explicit off, manual mode and Hold remain the person's choices;
+// package/profile/file safety, halt policy and failed-install backoff still apply.
 // "Download updates automatically", on by default, per profile beside "Include pre-releases",
 // checks on start and every half hour; a release it finds is downloaded at once. A download that fails is tried again in the background, more rarely each time
 // (ObservedUpdater.HoldAfter), and never ends the app. A release that has waited longer than
 // WaitAtMost, kept from the person by the machine (the host gone, another profile running from
 // here, its status unreadable) or downloaded and simply not restarted into, is told to the owner
-// as "Needs you" (#800), at most daily: a reminder, never an install. Set to Install between
-// turns, only what keeps it from installing is told so: the machine refusing, a download failing,
-// or a question waiting at the backstop.
+// as "Needs you" (#800), at most daily: a reminder, never an install.
 //
-// Installing takes a person's press, unless When an update is ready is Install between turns
+// Installing takes a person's press, unless When an update is ready is Install immediately
 // (above), by the same path every way: the host stopped over the pipe,
 // then Update.exe handed the checked copy of the package (PackageHandoff, #984), whose new version
 // starts the host again; its first start
@@ -48,7 +35,7 @@ namespace AgentBridge.App.Core;
 // installation (Velopack stops every process in the package, busy or not, and restarts only this
 // profile). A device's press also waits while the host cannot say what its sessions are doing (not
 // running, or its sessions not yet read in full). Only this app's timer checks and downloads, and
-// only a person's press installs, unless When an update is ready is Install between turns:
+// only a person's press installs, unless When an update is ready is Install immediately:
 // nothing an agent can reach does.
 //
 // Asked (#51, docs/protocol/v1-update.md): another of the person's devices pressed Check or
@@ -96,14 +83,8 @@ public sealed class AutoUpdater
     // (sessions.subscribe again after a gap), whose upserts arrive within seconds even if an
     // earlier sessions.synced closed it early.
     public static readonly TimeSpan IdleFor = TimeSpan.FromMinutes(2);
-    // Set to Install between turns: how long no session here may have a turn running or a
-    // question waiting, over a whole snapshot, before the update installs. Only for the snapshot
-    // to settle (a reconnect's upserts arrive within seconds of its sessions.synced).
+    // Host-only recovery still waits for a whole quiet snapshot to settle.
     public static readonly TimeSpan SettleFor = TimeSpan.FromSeconds(5);
-    // After the machine stops refusing an update held past WaitAtMost (the link back, say), Install
-    // between turns still waits this long for a gap before the backstop installs: devices see
-    // "Needs you" for more than a minute, and a turn under way gets the chance to end (#800 review).
-    public static readonly TimeSpan ReturnGrace = TimeSpan.FromMinutes(20);
     // Set to Install between turns, an install that failed is not tried by itself again for a
     // while that doubles with each failure up to this (UpdateBackoff, kept in the preferences, as a
     // failed update restarts the app): every gap would otherwise stop the host for it again (the
@@ -178,8 +159,6 @@ public sealed class AutoUpdater
     // When the refusal in force was last logged, and the owner last told of an update it holds.
     DateTimeOffset? saidAt;
     DateTimeOffset? neededYouAt;
-    // When the machine last stopped refusing (ReturnGrace runs from it).
-    DateTimeOffset? returnedAt;
     // Set to Install between turns: the tick due once a gap has settled (SettleFor), rather than
     // at the next minute's, which a short gap between turns would not last to.
     readonly object settleGate = new();
@@ -368,7 +347,7 @@ public sealed class AutoUpdater
             // or because this machine installs between turns. One downloaded and waiting for
             // Restart to update is plain Idle with it Available: a device's Install is then what
             // installs it.
-            var waiting = now == UpdatePhase.Idle && Pending is not null && installed is not null && (installRequest is not null || (BetweenTurns && prefs().AutoUpdate));
+            var waiting = now == UpdatePhase.Idle && Pending is not null && installed is not null && (installRequest is not null || (AutomaticInstall && prefs().AutoUpdate));
             // What the last check found, from here or from Settings: still there when its download
             // failed, and gone when a later one found nothing newer.
             // A release an earlier run downloaded is available too, before any check, and while
@@ -403,7 +382,7 @@ public sealed class AutoUpdater
                 // Installs without being asked only when set to Install between turns (#689): the
                 // devices see which this machine does without a field of its own. The switch only
                 // downloads (#516).
-                Automatic = BetweenTurns && prefs().AutoUpdate,
+                Automatic = AutomaticInstall && prefs().AutoUpdate,
                 Last = prefs().LastUpdate,
             });
         }
@@ -423,7 +402,7 @@ public sealed class AutoUpdater
         var now = time.GetUtcNow();
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
         // the backstop's time while every look waited on the probe.
-        return Skipping(now) ?? NeedsYou(now) ?? lastWhyNot ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
+        return NeedsYou(now) ?? lastWhyNot ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
 
     // The update line while the backstop skips for a question waiting: Creative's words on #719
@@ -432,58 +411,26 @@ public sealed class AutoUpdater
     // Unasked, an install holds while bad-release protection here is stale or unreadable (#3307).
     public const string PolicyHold = "bad-release protection could not be checked on this machine; it installs once it can be";
 
-    string? Skipping(DateTimeOffset now) =>
-        BetweenTurns && Asked(UpdateAskKind.Install) is null && Ready is not null && lastWhyNot is null && foundAt is not null
-            && now >= ForcedAt(now) && !prefs().InstallHold && BackstopHeld() == QuestionWaits ? QuestionLine : null;
-
     string Busyness()
     {
-        if (installRequest is not null || !BetweenTurns)
+        if (installRequest is not null || !AutomaticInstall)
         {
             return Idle ? $"no session has been busy for {IdleFor.TotalMinutes:0} minutes yet"
                 : "a session on this machine has a turn running or a question waiting";
         }
-        // Install between turns: the update window, the gap settling, or the backstop's time.
         var now = time.GetUtcNow();
         if (prefs().InstallHold) { return "updates are held on this machine; it waits for your press"; }
         if (FailedRetryAt(now) is not null) { return "update failed; trying again soon, or at Restart to update"; }
         if (PolicyUnchecked) { return PolicyHold; }
-        var at = ForcedAt(now);
-        var until = at > now ? $"; it installs anyway at {at.ToLocalTime():g} unless a question is waiting then" : "";
-        return Idle ? "it installs between turns, as soon as this machine's sessions are read and still idle"
-            : $"it installs between turns, and a session on this machine has a turn running or a question waiting{until}";
+        return "a downloaded update installs immediately";
     }
 
-    // Set to Install between turns (Settings' "When an update is ready").
-    bool BetweenTurns => prefs().WhenReady == UpdateWhenReady.InstallBetweenTurns;
+    // Keep the persisted enum name compatible with existing preferences.
+    bool AutomaticInstall => prefs().WhenReady == UpdateWhenReady.InstallBetweenTurns;
 
     // The window limits host-only version recovery, never a downloaded update (#2869).
     InstallWindow Window => InstallWindow.Of(prefs());
     bool InUpdateWindow(DateTimeOffset now) => Window.IsOpen(now);
-
-    // When the backstop may install over a turn running: WaitAtMost from WaitFrom, and no sooner
-    // than ReturnGrace after the machine last stopped refusing it.
-    DateTimeOffset ForcedAt(DateTimeOffset now)
-    {
-        var at = WaitFrom(now) + WaitAtMost;
-        return returnedAt is { } back && back + ReturnGrace > at ? back + ReturnGrace : at;
-    }
-
-    // Why the backstop may not install now, or null when it may: a question waiting, or not being
-    // able to tell whether one is (the snapshot not read in full, or a session in it not read).
-    // Installing stops the host (HostManager.StopAndApplyAsync), and the app cannot establish
-    // that a question waiting stays answerable from the person's other devices through that: its
-    // own warning says it may then have to be answered at the machine (RestartWarning). Product's
-    // rule on #719 (6674016765, 6674052423): an update never strands a waiting question, and
-    // can't-tell skips.
-    string? BackstopHeld()
-    {
-        if (host.State != LinkState.Connected || !host.Sessions.Complete || host.Sessions.Unsure) { return CannotTellQuestions; }
-        return host.Sessions.All.Any(s => s.Question is not null || s.Status == SessionStatus.Waiting) ? QuestionWaits : null;
-    }
-
-    public const string QuestionWaits = "a question is waiting on this machine, and installing stops its host, which could leave the question answerable only at the machine";
-    public const string CannotTellQuestions = "whether a question is waiting on this machine cannot be told, and installing stops its host";
 
     // The person's own choice: anything else that refuses is the machine holding the update.
     static bool Chosen(string why) => why is SwitchedOff or DevelopmentCopy;
@@ -515,9 +462,7 @@ public sealed class AutoUpdater
             // A device's Install held past it by a usage probe on the host (#238) says so, not the
             // sessions it no longer waits for.
             if (Asked(UpdateAskKind.Install) is not null) { return lastProbe ?? Busyness(); }
-            // Install between turns: only the backstop held by a question (or not knowing) keeps
-            // it; until then it installs at the first gap, or at ForcedAt.
-            if (BetweenTurns) { return now >= ForcedAt(now) && !prefs().InstallHold ? BackstopHeld() : null; }
+            if (AutomaticInstall) { return !prefs().InstallHold && PolicyUnchecked ? PolicyHold : null; }
             return WaitsForRestart;
         }
         // Not offered: a newer release found since, whose download keeps failing, is the reason,
@@ -691,10 +636,8 @@ public sealed class AutoUpdater
         return host.Sessions.Complete && idleSince is { } since && now - since >= span;
     }
 
-    // Why the update goes ahead now, or null while it waits: an Update now at once, or at the next
-    // quiet moment once the host sent it back; an Install a device pressed, once the
-    // host has been idle for IdleFor; or, unasked and set to Install between turns, a gap settled
-    // for SettleFor, else the backstop at ForcedAt with no question waiting (BackstopHeld).
+    // Signed Update now and automatic installs go immediately; legacy unsigned Install keeps
+    // its two-minute idle rule. Deliberate holds and automatic retry/policy guards still apply.
     string? GoAhead(bool asked, DateTimeOffset now)
     {
         if (Pending is null) { return null; }
@@ -711,13 +654,10 @@ public sealed class AutoUpdater
         }
         // A device's Install keeps its own rule whatever the mode: nobody at the machine was warned,
         // so the host idle for IdleFor, never a settled gap or the backstop (Copilot, r4488279902).
-        // Install between turns governs only what installs unasked.
+        // Immediate automatic mode governs only what installs unasked.
         if (asked) { return Due(now) ? $"another device asked for it and no session has been busy for {IdleFor.TotalMinutes:0} minutes" : null; }
-        if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || prefs().InstallHold) { return null; }
-        if (IdleSince(now, SettleFor)) { return "it installs between turns and no session here has a turn running or a question waiting"; }
-        if (now >= ForcedAt(now) && BackstopHeld() is null) { return $"it installs between turns and has waited {WaitAtMost.TotalHours:0} hours with a turn always running"; }
-        if (idleSince is not null) { Arm(now); }
-        return null;
+        if (!AutomaticInstall || InstallFailedLately(now) || PolicyUnchecked || prefs().InstallHold) { return null; }
+        return "a downloaded update is ready for immediate install";
     }
 
     bool InstallFailedLately(DateTimeOffset now) => FailedRetryAt(now) is not null;
@@ -740,7 +680,7 @@ public sealed class AutoUpdater
     // is due once it has settled.
     void Gap()
     {
-        if (Pending is null || !(BetweenTurns || (NowPress && nowWaitsForQuiet)) || !Idle) { return; }
+        if (Pending is null || !(NowPress && nowWaitsForQuiet) || !Idle) { return; }
         var now = time.GetUtcNow();
         idleSince ??= now;
         Arm(now);
@@ -1192,8 +1132,6 @@ public sealed class AutoUpdater
             log($"auto-update: not installing updates: {why}{link} (reason={RefusalCode(why)})");
             saidAt = now;
         }
-        // The machine no longer refusing: ReturnGrace before the backstop (ForcedAt).
-        if (why is null && lastWhyNot is { } before && !Chosen(before)) { returnedAt = now; }
         lastWhyNot = why;
         if (why is null) { saidAt = null; }
         if (why != HostGone) { (reattachAt, reattachWait) = (null, ReattachFirst); }

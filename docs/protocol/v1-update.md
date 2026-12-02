@@ -12,10 +12,10 @@ check has found it, what its app is doing about it, and how the last update ende
 
 The Windows app on that machine does the work, as it does its own background updates
 ([app-windows.md](../app-windows.md#updates-velopack-one-version-for-app-and-host)): it finds the release on the machine's own
-update feed (never agent-ha-bridge's, design G2), downloads it, waits until no session there has
-had a turn running or a question waiting for two minutes, however long that takes (#516; before,
-it went ahead after six hours whatever they were doing), then stops the host and restarts both on
-the new release. The host only carries what its app
+update feed (never agent-ha-bridge's, design G2) and downloads it. By default it installs immediately;
+only a legacy unsigned Install press waits for two idle minutes (#516). Explicit manual mode
+waits for a press, and holds and safety refusals still apply. The install stops the host and restarts
+both on the new release. The host only carries what its app
 reports to the devices, and their presses to its app. It decides who may press. Test vectors for
 the records are in [`vectors/update.json`](vectors/README.md); [v1-sessions.md](v1-sessions.md#test-vectors)
 says how to regenerate them.
@@ -30,17 +30,14 @@ says how to regenerate them.
 | Not while another profile's app or host runs from the same installation | Velopack stops every process in the package, busy or not, and restarts only the profile that installed. The app refuses at once, before anything is downloaded, and again just before it stops the host |
 | Not when the app is not running, or cannot update (a build folder rather than an installed copy) | Nothing would carry it out |
 
-Set to "Restart to update" (the default), the app never installs a release by itself (#516): it
-downloads it in the background ("Download updates automatically") and waits for a person, Restart
-to update at the machine or Install here. Set to "Install between turns" (#689, a machine agents
-use), it installs at the first gap with no turn running and no question waiting, or at a six-hour
-backstop that never installs while a question waits; its state says so (`automatic` true, phase
-`waiting`), and while the backstop skips for a question `waiting` reads "Update ready · waiting for
-a question to be answered". Downloaded updates never wait for the recovery window (#2869);
-its hours limit only host-only version recovery. An explicit hold still stops unasked work. A press (Restart to update,
+The default is "Install immediately" (#2869, owner Dec 1): as soon as its download is ready,
+even with busy sessions, questions, unknown snapshots or probes in flight, with no session-count,
+gap, backstop or recovery-window wait. The persisted `installBetweenTurns` choice has these new
+semantics. Explicit manual "Restart to update", off and Hold choices remain; halt policy, failed-install
+backoff and package/profile/file safety still apply. Recovery hours limit only host-only recovery. A press (Restart to update,
 Install, Update now) is never held by the window.
-Being asked stands in for that switch, for that release: an asked install goes ahead with the
-switch off. However long ago the release was found, it waits until no session there has been busy
+Being asked stands in for the automatic-download switch, for that release: an asked install goes ahead with the
+switch off. A legacy unsigned Install, however long ago the release was found, waits until no session there has been busy
 for two minutes; nobody at the machine was warned, so a busy session always holds it.
 
 An app from before #516 still installs by itself, and goes ahead six hours after it found the
@@ -247,7 +244,6 @@ update path with #819 (fleet convergence) and #801 (remote host management).
 **What it is.** Install, without the app's wait for a quiet machine. It skips:
 
 * the two-minute idle wait (`AutoUpdater.IdleFor`) a device's Install waits for, however long;
-* Install between turns' six-hour backstop, which skips while a question waits;
 * the "Restart to update now?" dialog at the machine: nobody is there, and the phone's
   confirmation stands in for it.
 

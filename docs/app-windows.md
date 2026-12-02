@@ -650,30 +650,16 @@ controls consume that same contract; this extraction does not disable or remove 
   full refusal beside the summary, so a failed press cannot silently do nothing (#2869).
   All installs, including signed Update now, abandon in-flight usage probes. Ordinary host
   Stop still waits; package identity, file-lock and host delivery refusals remain enforced.
-  * **Restart to update** (*For a machine you use*), the default for a new install and any
-    machine not set: it waits, for as long as it takes, for the person's Restart to update:
-    **nothing installs because the host is idle, or because it has waited long enough**. Before
-    #516 the app installed by itself once the host had been idle for two minutes, or six hours
-    after it found the release whatever the sessions were doing, and so exited under the person
-    without a word.
-  * **Install between turns** (*For a machine agents use*; the owner sets it on dev boxes and VMs
-    until a machine role exists, #384): it installs by itself, through the same path as Restart
-    to update, at the first moment no session on this machine has a turn running or a question
-    waiting, over a whole snapshot read in full and settled for five seconds (`SettleFor`), with
-    no two-minute wait: a session going idle sets a tick for then, rather than the next minute's.
-    A machine that never goes quiet installs at the **six-hour backstop** (`WaitAtMost`, and no
-    sooner than 20 minutes after the machine last stopped refusing, `ReturnGrace`), over a turn
-    running. **An update never strands a waiting question:** installing stops the host
-    (`HostManager.StopAndApplyAsync`), and the app can't establish that a question waiting stays
-    answerable from the person's other devices through that (its own restart warning says it may
-    then have to be answered at the machine), so while a question waits, or whether one does
-    can't be told (the host's link down, its sessions not read in full, or one read past a
-    field), the backstop skips. The update state's `waiting` then reads exactly "Update ready ·
-    waiting for a question to be answered" (for the question; "Needs you: …" for not knowing), its
-    phase `waiting` and `automatic` true, and the log says "Needs you: …" at most daily. The PWA's
-    update line and the app's machine rows show that line as it is. An Install pressed on another
-    device keeps its own rule in either mode (the host idle for two minutes). Changing the setting takes
-    effect at once (the app looks again). Setting it from the phone is #801's.
+  * **Install immediately** is the default for a new install or an unset machine (#2869, owner
+    Dec 1). A download installs through the same package-safe path as Restart to update as soon
+    as it is ready, with no between-turns, busy-session, question, session-count, usage-probe,
+    snapshot-settle or recovery-window wait. The old persisted `installBetweenTurns` choice now
+    has these immediate semantics; it does not retain the old gap or six-hour backstop.
+    Explicit update Hold, off, stale halt policy, failed-install backoff and real safety refusals remain.
+  * **Restart to update** is an explicit manual choice, retained if the person selected it:
+    the download waits for their press. Legacy unsigned Install from another device still waits
+    for two idle minutes; signed Update now installs immediately or reports its exact refusal.
+    Changing the setting takes effect at once. Setting it from the phone is #801's.
   * **The host restarted onto its installed files** (#2869; owner decision, 2026-11-23, "Yes, at a quiet
     moment": it changes G2's "banner only" for this one case): an update can leave the app on a new
     release with its own host still running the old one (four test machines ran app 0.1.7845 over hosts on
@@ -683,7 +669,7 @@ controls consume that same contract; this extraction does not disable or remove 
     release is waiting to install, the halt policy allows it (a stale policy, or the app's release halted,
     holds it), "Download updates automatically" is on (off, nothing happens unasked), and the machine is
     quiet (no turn running and no question or approval waiting, over a whole snapshot settled for
-    `SettleFor`, 5 seconds, as for Install between turns), and inside the update window (#4468, as above), the app asks the
+    `SettleFor`, 5 seconds), and inside the recovery window (#4468, as above), the app asks the
     host to restart (`host.restart`: it ends with code 75 once fully stopped, and the launcher starts the
     replacement from `current\`). **Not an install,** and in either mode: nothing is downloaded, and
     Restart to update is unchanged. Only this machine's own host, over its own pipe, is ever restarted,
@@ -891,10 +877,10 @@ controls consume that same contract; this extraction does not disable or remove 
     installation files, and respect host delivery/typing refusals. An unreachable or replaced
     package host refuses the update; skipping a usage hold skips none of these checks.
     A host already stopped for an update is still started again if the install fails or the app quits.
-  * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
+  * **No Velopack auto-apply at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
-    package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for
-    Restart to update instead.
+    package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the app's own updater
+    installs immediately by default, subject to the explicit manual choice, holds and safety refusals.
   * **A failed download** is tried again in the background, without asking the feed again, ten
     minutes after it failed, then after twice as long each time it fails again in a row, up to
     four hours (`ObservedUpdater.HoldAfter`); the app keeps running throughout, and a check finding
@@ -928,12 +914,10 @@ controls consume that same contract; this extraction does not disable or remove 
     profile running from here, which is asked once it is that old, the host's status unreadable,
     its sessions unread), it is downloaded and simply not restarted into, or a newer one found since keeps failing to download. The update state the
     devices see carries `waiting` "Needs you: the update to X has waited since T because Y", and
-    the app logs that line at most daily. It is a reminder only: nothing installs because of it,
-    the phase stays `idle` so the devices keep their Install, and there is no forced install
-    after six hours, nor #923's 20-minute grace, since #516 waits for the person's Restart. Set
-    to Install between turns, Needs you is said only for what keeps the update from installing:
-    the machine refusing, a download failing, or the backstop unable to tell whether a question
-    waits (above).
+    the app logs that line at most daily. It is a reminder only. In explicit manual mode the phase
+    stays `idle`, keeping the devices' Install, with no forced install after six hours.
+    In immediate mode it names machine refusals, download failures or stale halt policy, never
+    a busy-session backstop. Explicit Hold and failed-install backoff still apply.
     The PWA's update line and the app's rows for other machines show a `waiting` that starts
     with "Needs you" in any phase, in the host's words; acting on it from the phone (Restart to
     update) is #801's.
@@ -989,10 +973,9 @@ controls consume that same contract; this extraction does not disable or remove 
     stopping for an update, or stopped and not yet updated, waits for the stop to finish, applies
     nothing, and starts the host on the way out; and an app killed meanwhile starts it at its next
     start, as every start does, with the host's logon task at sign-in behind that.
-  * Only the app's own timer checks and downloads, and only a person's press installs (Restart to
-    update here, or Install on another of their devices, below), unless When an update is ready is
-    Install between turns, so nothing an agent can reach does. A development copy and the demo
-    never update.
+  * The app's own timer checks and downloads, then installs immediately by default. In explicit
+    manual mode, a person's press installs (Restart to update here, or Install on another of their
+    devices, below); agents gain no update operation. A development copy and the demo never update.
 * **From another device** (#51, [v1-update.md](protocol/v1-update.md)): the PWA and the app on
   another machine show this machine's updates and ask for a check, or for the latest release to
   be installed now. The app here does it, through the same `AutoUpdater` (`UpdateReporter`
@@ -1059,10 +1042,12 @@ change (one running push plus the latest pending push) are in quality/README.md,
 CI's `publish` job (`.github/workflows/ci.yml`) makes every push to `main` whose CI built the
 app a GitHub pre-release, `v0.1.<n>`, of the whole package. A change the app's jobs don't
 select (docs only, say) builds and publishes nothing. Installed copies include pre-releases by
-default and download them in the background, then wait for the person's **Restart to update**
-(Updates in the background, above); Settings, **Check for updates** and **Restart to update**,
-downloads and installs at once, as does the Home Assistant
-connector's Install button on a machine the dashboard drives.
+default and download them in the background, then install immediately by default, however busy
+the sessions are (Updates in the background, above). Waiting for the person's **Restart to update**
+applies to the explicit manual choice or an update held by Hold, failed-install backoff or a refusal;
+a press never bypasses package/profile/file safety. Settings, **Check for updates** then **Restart to
+update**, and the Home Assistant connector's Install button on a machine the dashboard drives,
+remain explicit ways to update.
 
 * **Version** `0.1.<CI run number>`. The number is the CI workflow's own count, shared by pull
   requests and pushes, so main's versions only rise, with gaps; a re-run keeps its number.
@@ -1235,8 +1220,9 @@ gh release download $tag -R danswett/agent-bridge -p $setup
 
 (`gh release download` without a tag takes the latest full release, and there is none yet.)
 From then on it downloads the newest pre-release by itself ("Download updates automatically") and
-offers **Restart to update**, or Settings, **Check for updates**, then **Restart to update**,
-takes it there at once; turning off "Include
+installs immediately by default. The explicit manual choice, holds and refusals leave **Restart to
+update** offered; Settings, **Check for updates**, then **Restart to update** remains an explicit
+way to update. Turning off "Include
 pre-releases" in Settings stops it finding them until there are full releases.
 
 ### The release train (#2225)
