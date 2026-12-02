@@ -77,6 +77,21 @@ public class RelayMessageQueueTests
     }
 
     [Fact]
+    public async Task Earlier_mailbox_custody_is_a_migration_refusal_never_unknown_or_reaccepted()
+    {
+        var store = new Store(); var offer = Offer();
+        var legacy = "messages/v1/" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("7\n" + Host)));
+        await store.Inner.WriteAsync(legacy, [1], null, default);
+        var queue = Queue(store);
+        await Code("migration-required", () => queue.LookupAsync("7", Host, Sender, "principal", offer.Request));
+        await Code("migration-required", () => queue.PendingAsync("7", Host));
+        await Code("migration-required", () => queue.AcceptAsync("7", Host, offer));
+        await Code("migration-required", () => queue.AcknowledgeAsync("7", Host, offer.Request));
+        Assert.Equal(1, store.Inner.Writes);
+    }
+
+    [Fact]
     public async Task Failed_accept_and_corrupt_storage_never_return_acceptance_or_overwrite_custody()
     {
         var store = new Store { FailWrite = true }; var offer = Offer();
@@ -120,7 +135,8 @@ public class RelayMessageQueueTests
         Assert.Equal(code, (await Assert.ThrowsAsync<RelayQueueException>(operation)).Code);
 
     [Theory]
-    [InlineData("\"Version\":1", "\"Version\":2")]
+    [InlineData("\"Version\":2", "\"Version\":3")]
+    [InlineData("\"TargetHost\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "\"TargetHost\":\"invalid\"")]
     [InlineData("\"State\":\"queued\"", "\"State\":\"unknown\"")]
     [InlineData("\"Capsule\":\"AQID\"", "\"Capsule\":\"AQQD\"")]
     [InlineData("\"Entries\":[", "\"Entries\":[null,")]
@@ -216,7 +232,8 @@ public class RelayMessageQueueTests
     [InlineData(3)]
     public async Task Near_limit_admission_reserves_small_capsule_retirement_growth(int capsuleBytes)
     {
-        var store = new Store(); var queue = new RelayMessageQueue(store, NullLogger<RelayMessageQueue>.Instance, new FakeTimeProvider());
+        var store = new Store(); var clock = new FakeTimeProvider();
+        var queue = new RelayMessageQueue(store, NullLogger<RelayMessageQueue>.Instance, clock);
         var small = Offer() with { Capsule = new byte[capsuleBytes] };
         await queue.AcceptAsync("7", Host, small);
         var name = Assert.Single(store.Inner.Names); var initial = (await store.ReadAsync(name, default))!.Body.Length;
@@ -226,8 +243,11 @@ public class RelayMessageQueueTests
         var entryBytes = (length - initial) / 8;
         filler = filler with { Capsule = new byte[3 * ((RelayMessageQueue.MaxDocumentBytes - length - entryBytes + Convert.ToBase64String(filler.Capsule).Length) / 4)] };
         await Code("queue-bound", () => queue.AcceptAsync("7", Host, filler));
-        filler = filler with { Capsule = new byte[filler.Capsule.Length - 9] };
+        var noTimestampRoom = filler with { Capsule = new byte[filler.Capsule.Length - 9] };
+        await Code("queue-bound", () => queue.AcceptAsync("7", Host, noTimestampRoom));
+        filler = filler with { Capsule = new byte[filler.Capsule.Length - 33] };
         await queue.AcceptAsync("7", Host, filler);
+        clock.Advance(TimeSpan.FromTicks(1));
         Assert.Equal("delivered-to-host", (await queue.AcknowledgeAsync("7", Host, small.Request)).State);
         Assert.True((await store.ReadAsync(name, default))!.Body.Length <= RelayMessageQueue.MaxDocumentBytes);
     }
