@@ -22,17 +22,19 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
     }
 
     [Theory]
-    [InlineData("AgentBridgeRelease", "true", "release")]
-    [InlineData("agentbridgerelease", "TRUE", "release")]
-    [InlineData("AgentBridgeRelease", "false", "dev")]
-    [InlineData("AgentBridgeRelease", null, "dev")]
-    [InlineData("AgentBridgeRelease", " true", "dev")]
-    [InlineData("OtherMetadata", "true", "dev")]
-    [InlineData(null, null, "dev")]
-    public void Reads_build_flavor_from_metadata_in_a_DLL_and_the_exact_package_entry(string? key, string? value, string expected)
+    [InlineData("AgentBridgeRelease", "true", "release", false)]
+    [InlineData("agentbridgerelease", "TRUE", "release", false)]
+    [InlineData("AgentBridgeRelease", "false", "dev", false)]
+    [InlineData("AgentBridgeRelease", null, "dev", false)]
+    [InlineData("AgentBridgeRelease", " true", "dev", false)]
+    [InlineData("OtherMetadata", "true", "dev", false)]
+    [InlineData(null, null, "dev", false)]
+    [InlineData("AgentBridgeRelease", "false", "release", true)]
+    public void Reads_build_flavor_from_metadata_in_a_DLL_and_the_exact_package_entry(
+        string? key, string? value, string expected, bool precedingRelease)
     {
         var dll = Path.Combine(root, "host,fixture.dll");
-        File.WriteAllBytes(dll, Assembly(key, value));
+        File.WriteAllBytes(dll, Assembly(key, value, precedingRelease: precedingRelease));
         var package = Path.Combine(root, "fixture.NUPKG");
         using (var zip = ZipFile.Open(package, ZipArchiveMode.Create))
         {
@@ -77,12 +79,14 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
     }
 
     [Theory]
-    [InlineData("after-key")]
-    [InlineData("after-value")]
-    [InlineData("partial-count")]
-    [InlineData("nonzero-count")]
-    [InlineData("trailing-data")]
-    public void Incomplete_or_invalid_metadata_tails_report_an_error_in_DLLs_and_packages(string corruption)
+    [InlineData("after-key", false)]
+    [InlineData("after-value", false)]
+    [InlineData("partial-count", false)]
+    [InlineData("nonzero-count", false)]
+    [InlineData("trailing-data", false)]
+    [InlineData("after-value", true)]
+    public void Incomplete_or_invalid_metadata_tails_report_an_error_in_DLLs_and_packages(
+        string corruption, bool precedingRelease)
     {
         var image = Assembly("AgentBridgeRelease", "true", writeMetadata: blob =>
         {
@@ -98,7 +102,7 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
             }
             blob.WriteUInt16(corruption == "nonzero-count" ? (ushort)1 : (ushort)0);
             if (corruption == "trailing-data") blob.WriteByte(0);
-        });
+        }, precedingRelease: precedingRelease);
         File.WriteAllBytes("malformed.dll", image);
         using (var zip = ZipFile.Open("malformed.nupkg", ZipArchiveMode.Create))
         using (var entry = zip.CreateEntry("lib/app/agent-bridge-host.dll").Open())
@@ -153,7 +157,8 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
     }
 
     static byte[] Assembly(string? key, string? value, bool malformed = false,
-        Action<BlobBuilder>? writeMetadata = null, string attributeNamespace = "System.Reflection")
+        Action<BlobBuilder>? writeMetadata = null, string attributeNamespace = "System.Reflection",
+        bool precedingRelease = false)
     {
         var md = new MetadataBuilder();
         md.AddModule(0, md.GetOrAddString("fixture.dll"), md.GetOrAddGuid(Guid.NewGuid()), default, default);
@@ -164,13 +169,13 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
         var signature = new BlobBuilder();
         new BlobEncoder(signature).MethodSignature(isInstanceMethod: true).Parameters(2,
             r => r.Void(), p => { p.AddParameter().Type().String(); p.AddParameter().Type().String(); });
-        void Attribute(string name, string? first, string? second)
+        void Attribute(string name, string? first, string? second, Action<BlobBuilder>? write = null)
         {
             var type = md.AddTypeReference(runtime, md.GetOrAddString(attributeNamespace), md.GetOrAddString(name));
             var ctor = md.AddMemberReference(type, md.GetOrAddString(".ctor"), md.GetOrAddBlob(signature));
             var blob = new BlobBuilder();
-            if (name == "AssemblyMetadataAttribute" && writeMetadata is not null)
-                writeMetadata(blob);
+            if (write is not null)
+                write(blob);
             else
             {
                 blob.WriteUInt16(malformed ? (ushort)0 : (ushort)1);
@@ -181,7 +186,8 @@ public sealed class HostBuildIdentityCommandTests : IDisposable
             md.AddCustomAttribute(assembly, ctor, md.GetOrAddBlob(blob));
         }
         Attribute("UnrelatedAttribute", "AgentBridgeRelease", "true");
-        if (key is not null) Attribute("AssemblyMetadataAttribute", key, value);
+        if (precedingRelease) Attribute("AssemblyMetadataAttribute", "AgentBridgeRelease", "true");
+        if (key is not null) Attribute("AssemblyMetadataAttribute", key, value, writeMetadata);
         var image = new BlobBuilder();
         new ManagedPEBuilder(new PEHeaderBuilder(imageCharacteristics: Characteristics.Dll),
             new MetadataRootBuilder(md), new BlobBuilder()).Serialize(image);

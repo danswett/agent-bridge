@@ -63,6 +63,7 @@ internal static class HostBuildIdentityCommand
     {
         using var pe = new PEReader(stream);
         var md = pe.GetMetadataReader();
+        var release = false;
         foreach (var handle in md.GetAssemblyDefinition().GetCustomAttributes())
         {
             var attribute = md.GetCustomAttribute(handle);
@@ -79,10 +80,9 @@ internal static class HostBuildIdentityCommand
             var value = blob.ReadSerializedString();
             // AssemblyMetadataAttribute has no settable named arguments.
             if (blob.ReadUInt16() != 0 || blob.RemainingBytes != 0) throw new BadImageFormatException();
-            if (string.Equals(key, "AgentBridgeRelease", StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(value, "true", StringComparison.OrdinalIgnoreCase))
-                return "release";
+            release |= string.Equals(key, "AgentBridgeRelease", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
         }
-        return "dev";
+        return release ? "release" : "dev";
     }
 }

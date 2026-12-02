@@ -1216,7 +1216,8 @@ connector's Install button on a machine the dashboard drives.
   * The shadow ledger records `hostDev` false (`ha shadow` reports it), and `ha status` no
     longer gives the G6 refusal.
 
-  Nothing else reads it: not updates, delivery, migration or the relay.
+  No other runtime behavior reads it: not updates, delivery, migration or the relay.
+
   The additive offline `agent-bridge-quality host-build-identity --path FILE` command
   prints `release` or `dev` from PE metadata in a supplied DLL or the exact
   `lib/app/agent-bridge-host.dll` entry of a nupkg, without loading or executing it.
