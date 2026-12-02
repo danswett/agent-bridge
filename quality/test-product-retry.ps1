@@ -108,6 +108,7 @@ function dotnet {
             'github-annotation' { Write-Output '::error::A failed test emitted an annotation.' }
             'compiler-error' { Write-Output 'x.cs(1,2): error CS0001: y' }
             'msbuild-error' { Write-Output 'MSBUILD : error MSB1009: Project file does not exist.' }
+            'uncoded-build-error' { Write-Output 'project.csproj : error : A custom target failed.' }
             'malformed' { Set-Content (Join-Path $script:first 'Other.Tests.trx') '<broken>' }
             'aborted' { Write-Trx $script:first 'Other.Tests' @('Passed') 'Aborted' }
             'run-error' {
@@ -193,7 +194,7 @@ try {
         $r = Run-Case $name
         Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2) "$name does not prevent a single failed test from recovering on its one retry"
     }
-    foreach ($name in 'compiler-error', 'msbuild-error') {
+    foreach ($name in 'compiler-error', 'msbuild-error', 'uncoded-build-error') {
         $r = Run-Case $name
         Assert ($r.Code -ne 0 -and $r.Calls.Count -eq 1 -and $r.Message -ceq 'Test/coverage command reported a non-test error; refusing recovery.') "$name refuses recovery even with complete failed-test TRX"
     }

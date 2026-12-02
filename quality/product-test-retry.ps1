@@ -182,8 +182,8 @@ function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$R
         throw "$($kill -join "`n")`nNot retried."
     }
     if ($firstExit -ne 1) { throw "Test/coverage command failed with exit $firstExit; not a retryable test exit." }
-    # Coded build diagnostics are errors; assertion text quoting "error:" or "::error::" is not.
-    if (($firstOutput -join "`n") -match '(?im)^\s*(Error:|.*:[ \t]+error[ \t]+[a-z]+[0-9]+[ \t]*:|Test Run Aborted)') {
+    # Build diagnostics separate "error" from their code/colon; quoted "error:" and "::error::" do not.
+    if (($firstOutput -join "`n") -match '(?im)^\s*(Error:|.*:[ \t]+error[ \t]+(?:[a-z]+[0-9]+[ \t]*)?:|Test Run Aborted)') {
         throw 'Test/coverage command reported a non-test error; refusing recovery.'
     }
     $rows = @(Read-ProductTrx $ResultsDirectory)
