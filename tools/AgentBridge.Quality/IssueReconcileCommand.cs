@@ -76,7 +76,7 @@ static class IssueReconcileCommand
         foreach (var leaf in s.ClosingIssuesReferences.Where(l => !Completed(l)))
             reports.Add($"{leaf.Repo}#{leaf.Number}: {(leaf.State == "OPEN" ? "pending" : "not completed")}");
         var prLines = Prose(s.Body);
-        var mappings = s.Body.Split('\n').Select((l, i) => Regex.Match(
+        var mappings = Lines(s.Body).Select((l, i) => Regex.Match(
             prLines[i].StartsWith("Delivers #", StringComparison.Ordinal) ? l.TrimEnd('\r') : "",
             @"^Delivers #([1-9]\d*): (.+)$")).Where(m => m.Success).ToArray();
         foreach (var map in mappings.Where(m => !s.Parents.Any(p => SameRepo(p.Repo, s.Repo) &&
@@ -89,19 +89,22 @@ static class IssueReconcileCommand
                 IssueReconcileDenyList.Contains(p.Repo, p.Number) ? "deny-list" : p.Locked ? "locked" :
                 p.State != "OPEN" ? "closed/not-planned" : null;
             if (reason is not null) { reports.Add($"{target}: skipped: {reason}"); continue; }
-            var lines = p.Body.Split('\n');
+            var lines = Lines(p.Body);
             var visible = Prose(p.Body);
             var acceptance = Prose(p.Body, includeIndented: true);
-            var boxes = lines.Select((line, i) => (Match: Regex.Match(line, @"^(\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\][ \t]?)(.*?)\r?$"), Index: i))
+            var boxes = lines.Select((line, i) => (Match: Regex.Match(line, @"^((?:\s*>|\s*(?:[-*+]|\d+[.)])\s+)+\s*\[)([ xX])(\][ \t]?)(.*?)$", RegexOptions.NonBacktracking), Index: i))
                 .Where(row => row.Match.Success && acceptance[row.Index].Length > 0).ToArray();
+            var rewritable = boxes.Where(row => Regex.IsMatch(visible[row.Index], @"^\s*(?:[-*+]|\d+[.)])\s+\[")).ToArray();
+            var unaccounted = acceptance.Where((line, i) => Regex.Matches(line, @"\[ \]").Count >
+                (boxes.Any(row => row.Index == i && row.Match.Groups[2].Value == " ") ? 1 : 0)).Any();
             var selected = new HashSet<int>();
-            foreach (var row in boxes.Where(row => row.Match.Groups[2].Value == " "))
+            foreach (var row in rewritable.Where(row => row.Match.Groups[2].Value == " "))
                 if (delivered.Any(l => SameRepo(l.Repo, p.Repo) && References(visible[row.Index], l.Repo, l.Number)))
                     selected.Add(row.Index);
             var maps = mappings.Where(m => m.Groups[1].Value == p.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray();
             foreach (var map in maps)
             {
-                var matches = boxes.Where(row => visible[row.Index].Length > 0 && row.Match.Groups[4].Value == map.Groups[2].Value).ToArray();
+                var matches = rewritable.Where(row => row.Match.Groups[4].Value == map.Groups[2].Value).ToArray();
                 if (matches.Length != 1 || maps.Count(m => m.Groups[2].Value == map.Groups[2].Value) != 1)
                     reports.Add($"{target}: ambiguous or missing mapping");
                 else if (matches[0].Match.Groups[2].Value == " ") selected.Add(matches[0].Index);
@@ -110,12 +113,14 @@ static class IssueReconcileCommand
                 delivered.Any(l => l.Parent is { } parent && SameRepo(parent.Repo, p.Repo) && parent.Number == p.Number) ||
                 prLines.Any(l => Regex.IsMatch(l, $@"^Part[ -]of #{p.Number}(?!\d)[.]?$", RegexOptions.IgnoreCase));
             if (!relevant) continue;
+            if (unaccounted) reports.Add($"{target}: unaccounted task row");
+            var original = Regex.Split(p.Body, @"(\r\n|\r|\n)");
             foreach (var i in selected)
             {
-                var pos = lines[i].IndexOf("[ ]", StringComparison.Ordinal);
-                lines[i] = lines[i].Remove(pos + 1, 1).Insert(pos + 1, "x");
+                var pos = original[2 * i].IndexOf("[ ]", StringComparison.Ordinal);
+                original[2 * i] = original[2 * i].Remove(pos + 1, 1).Insert(pos + 1, "x");
             }
-            if (selected.Count > 0) ops.Add(new("tick-line", p.Repo, p.Number, string.Join('\n', lines), null, p.UpdatedAt));
+            if (selected.Count > 0) ops.Add(new("tick-line", p.Repo, p.Number, string.Concat(original), null, p.UpdatedAt));
             if (!p.CommentsComplete || !p.SubIssuesComplete)
             {
                 reports.Add($"{target}: incomplete comments/sub-issues; no marker choice or closure");
@@ -123,19 +128,16 @@ static class IssueReconcileCommand
             }
             var marked = p.Comments.Where(c => c.Body.Contains(Marker, StringComparison.Ordinal)).ToArray();
             if (marked.Length > 1 || marked.Any(c => c.Author != s.BotAuthor))
-                reports.Add($"{target}: duplicate or untrusted marker");
-            else
-            {
-                var comment = marked.SingleOrDefault();
-                var evidence = $"- PR #{s.PrNumber}: merged; delivered " +
-                    string.Join(',', delivered.Select(l => $"{l.Repo}#{l.Number}").Order(StringComparer.Ordinal)) +
-                    (maps.Length == 0 ? "; evidence only (no acceptance mapping)." : "; explicit acceptance mapping.");
-                string body;
-                try { body = Progress(comment?.Body, s.PrNumber, evidence); }
-                catch (FormatException) { reports.Add($"{target}: malformed progress marker; no upsert or closure"); continue; }
-                if (body != comment?.Body) ops.Add(new("upsert-progress", p.Repo, p.Number, body, comment?.Id, p.UpdatedAt));
-            }
-            if (visible.Any(l => l.Contains(AutoClose, StringComparison.Ordinal)) &&
+            { reports.Add($"{target}: duplicate or untrusted marker; no upsert or closure"); continue; }
+            var comment = marked.SingleOrDefault();
+            var evidence = $"- PR #{s.PrNumber}: merged; delivered " +
+                string.Join(',', delivered.Select(l => $"{l.Repo}#{l.Number}").Order(StringComparer.Ordinal)) +
+                (maps.Length == 0 ? "; evidence only (no acceptance mapping)." : "; explicit acceptance mapping.");
+            string body;
+            try { body = Progress(comment?.Body, s.PrNumber, evidence); }
+            catch (FormatException) { reports.Add($"{target}: malformed progress marker; no upsert or closure"); continue; }
+            if (body != comment?.Body) ops.Add(new("upsert-progress", p.Repo, p.Number, body, comment?.Id, p.UpdatedAt));
+            if (!unaccounted && visible.Any(l => l.Contains(AutoClose, StringComparison.Ordinal)) &&
                 p.SubIssues.All(Completed) && boxes.All(row => row.Match.Groups[2].Value != " " || selected.Contains(row.Index)) &&
                 (p.SubIssues.Length > 0 || boxes.Length > 0))
                 ops.Add(new("close-parent", p.Repo, p.Number, null, null, p.UpdatedAt));
@@ -145,6 +147,7 @@ static class IssueReconcileCommand
     }
 
     static bool Completed(Leaf leaf) => leaf.State == "CLOSED" && leaf.StateReason == "COMPLETED";
+    static string[] Lines(string body) => body.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
     static bool SameRepo(string a, string b) => a.Equals(b, StringComparison.OrdinalIgnoreCase);
     static bool References(string line, string repo, int number) => Regex.IsMatch(
         Regex.Replace(line, @"\[[^\]]*\]\((https://github\.com/[^)]+)\)", "$1"),
@@ -152,31 +155,37 @@ static class IssueReconcileCommand
 
     static string[] Prose(string body, bool includeIndented = false)
     {
-        var lines = body.Split('\n');
-        char fence = '\0'; int width = 0, inline = 0;
+        var lines = Lines(body);
+        char fence = '\0'; int width = 0, indent = 0, inline = 0;
         for (var i = 0; i < lines.Length; i++)
         {
             var line = lines[i].TrimEnd('\r');
+            if (string.IsNullOrWhiteSpace(line)) inline = 0;
             var edge = Regex.Match(line, @"^ {0,3}(`{3,}|~{3,})(.*)$");
+            // Invalid backtick info strings must not hide later tasks as an open code span either.
+            if (fence == '\0' && inline == 0 && edge.Success && edge.Groups[1].Value[0] == '`' && edge.Groups[2].Value.Contains('`'))
+            { lines[i] = line; continue; }
             if (edge.Success && inline == 0 && (fence == '\0' ||
                 (edge.Groups[1].Value[0] == fence && edge.Groups[1].Length >= width && edge.Groups[2].Value.Trim().Length == 0)))
             {
-                if (fence == '\0') { fence = edge.Groups[1].Value[0]; width = edge.Groups[1].Length; }
+                if (fence == '\0') { fence = edge.Groups[1].Value[0]; width = edge.Groups[1].Length; indent = line.Length - line.TrimStart(' ').Length; }
                 else fence = '\0';
                 lines[i] = ""; continue;
             }
+            // Dedented prose may have left a list's fence; count it conservatively, never rewrite it.
+            if (includeIndented && fence != '\0' && line.Length - line.TrimStart(' ').Length < indent)
+            { lines[i] = line; continue; }
             if (fence != '\0' || (!includeIndented && (line.StartsWith("    ", StringComparison.Ordinal) || line.StartsWith('\t'))))
             { lines[i] = ""; continue; }
-            var chars = line.ToCharArray();
-            for (var j = 0; j < chars.Length;)
+            if (!includeIndented)
             {
-                if (chars[j] != '`') { if (inline > 0) chars[j] = ' '; j++; continue; }
-                var end = j; while (end < chars.Length && chars[end] == '`') end++;
-                var run = end - j;
-                inline = inline == 0 ? run : inline == run ? 0 : inline;
-                Array.Fill(chars, ' ', j, run); j = end;
+                var wasInline = inline != 0;
+                foreach (Match run in Regex.Matches(line, "`+"))
+                    inline = inline == 0 ? run.Length : inline == run.Length ? 0 : inline;
+                if (wasInline || inline != 0) { lines[i] = ""; continue; }
             }
-            lines[i] = new string(chars);
+            // Ambiguous multiline spans stay visible rather than hiding unfinished acceptance.
+            lines[i] = Regex.Replace(line, @"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", m => new string(' ', m.Length));
         }
         return lines;
     }

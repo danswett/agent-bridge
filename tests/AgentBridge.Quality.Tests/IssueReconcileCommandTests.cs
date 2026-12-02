@@ -80,8 +80,9 @@ public sealed class IssueReconcileCommandTests
     public void Untrusted_or_duplicate_marker_is_not_selected(bool trusted, bool duplicate)
     {
         var c = new Comment("id", trusted ? "github-actions[bot]" : "human", Marker);
-        var plan = Fixture(Input(parent: Target() with { Comments = duplicate ? [c, c] : [c] }));
+        var plan = Fixture(Input(parent: Target(AutoClose + "\n- [x] done") with { Comments = duplicate ? [c, c] : [c] }));
         Assert.False(Has(plan, "upsert-progress"));
+        Assert.False(Has(plan, "close-parent"));
         Assert.Contains(plan.Reports, r => r.Contains("marker", StringComparison.Ordinal));
     }
 
@@ -120,6 +121,9 @@ public sealed class IssueReconcileCommandTests
     [InlineData("- [ ] [#2](https://github.com/other/repo/issues/2)", false)]
     [InlineData("-  [ ] child #2", true)] [InlineData("1. [ ] child #2", true)]
     [InlineData("- [ ] `child #2`", false)] [InlineData("```\n- [ ] child #2\n```", false)]
+    [InlineData("`code\n- [ ] child #2\nend`", false)]
+    [InlineData("a ` b\n\n- [ ] child #2", true)]
+    [InlineData("a ` b\n\n`code\n- [ ] child #2\nend`", false)]
     [InlineData("    - [ ] child #2", false)] [InlineData("- [ ] child #20", false)]
     public void Checklist_references_ignore_code_other_repositories_and_number_prefixes(string body, bool tick) =>
         Assert.Equal(tick, Has(Fixture(Input(parent: Target(body))), "tick-line"));
@@ -140,6 +144,54 @@ public sealed class IssueReconcileCommandTests
     public void Every_task_shape_blocks_premature_close(string row) =>
         Assert.False(Has(Fixture(Input("Part of #10", Target(AutoClose + "\n" + row))), "close-parent"));
 
+    [Theory]
+    [InlineData("- - [ ] child #2")] [InlineData("> - [ ] child #2")] [InlineData("> > 1. [ ] child #2")]
+    [InlineData("+ > 2) * [ ] child #2")] [InlineData(">- [ ] child #2")]
+    public void Container_tasks_count_but_are_never_rewritten(string row)
+    {
+        var plan = Fixture(Input("Part of #10\nDelivers #10: child #2", Target(AutoClose + "\n- [x] done\n" + row)));
+        Assert.False(Has(plan, "tick-line"));
+        Assert.False(Has(plan, "close-parent"));
+    }
+
+    [Theory]
+    [InlineData("- [x] a\r- [ ] b")] [InlineData("- [x] a\r\n- [ ] b")]
+    [InlineData("- [x] a\n``` not `a` fence\n- [ ] b")]
+    [InlineData("- a\n  ```\n  code\n- [ ] b")] [InlineData("- a\n  ```\n  code\n> - [ ] b")]
+    [InlineData("the ` char\n- [x] done [ ] unfinished")]
+    public void Prose_tasks_survive_line_endings_and_invalid_fences(string body) =>
+        Assert.False(Has(Fixture(Input("Part of #10", Target(AutoClose + "\n" + body))), "close-parent"));
+
+    [Theory]
+    [InlineData("prose [ ] unfinished")] [InlineData("- [x] done [ ] unfinished")]
+    [InlineData("- [ ] child #2 [ ] unfinished")]
+    public void Unaccounted_visible_boxes_block_closure_with_a_reason(string row)
+    {
+        var plan = Fixture(Input("Part of #10", Target(AutoClose + "\n- [x] done\n" + row)));
+        Assert.False(Has(plan, "close-parent"));
+        Assert.Contains(plan.Reports, r => r.Contains("unaccounted task row", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void All_checked_container_tasks_allow_nonvacuous_closure() =>
+        Assert.True(Has(Fixture(Input("Part of #10", Target(AutoClose +
+            "\n- - [x] done\n> - [X] done\n> > 1. [x] done\n+ > 2) * [x] done") with { SubIssues = [] })
+            with { ClosingIssuesReferences = [] }), "close-parent"));
+
+    [Theory]
+    [InlineData("\r\n")] [InlineData("\r")] [InlineData("\n")]
+    public void Ticking_preserves_every_original_line_ending(string ending)
+    {
+        var plan = Fixture(Input(parent: Target("- [ ] child #2" + ending + "- [x] done" + ending)));
+        Assert.Equal("- [x] child #2" + ending + "- [x] done" + ending,
+            Assert.Single(plan.Operations, o => o.Kind == "tick-line").Value);
+    }
+
+    [Theory]
+    [InlineData("``` text\n- [ ] sample\n```")] [InlineData("text `[ ] sample`")]
+    public void Unchecked_boxes_in_unambiguous_code_do_not_block_closure(string code) =>
+        Assert.True(Has(Fixture(Input("Part of #10", Target(AutoClose + "\n- [x] done\n" + code))), "close-parent"));
+
     [Fact]
     public void Malformed_trusted_marker_reports_without_losing_other_parent_operations()
     {
@@ -156,7 +208,7 @@ public sealed class IssueReconcileCommandTests
         var s = Input("Part of #10") with { Parents = Enumerable.Range(10, 30).Select(n => Target() with { Number = n }).ToArray() };
         var plan = Fixture(s);
         Assert.Equal(25, plan.Operations.Length);
-        Assert.Contains(plan.Reports, r => r.Contains("cap deferred", StringComparison.Ordinal));
+        Assert.Contains(plan.Reports, r => r.Contains("cap deferred tick-line", StringComparison.Ordinal));
         var path = Path.GetTempFileName();
         try
         {
