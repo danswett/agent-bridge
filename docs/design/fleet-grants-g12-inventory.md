@@ -40,7 +40,7 @@ E2's waived launch comparison is not slice 11 and does not stand in for it or wa
 fleet tool's HA press (section A) need the gate named in the row. Every row that removes the HA
 connector's launch surface (sections B and C) needs **E4**, whole, never a part of it.
 
-**Nothing is deleted before E4, all of (a) to (f).** HA stays the rollback (design.md P7; fleet `ha-retirement.md` section 3: turn HA back on until removal is approved). E1 to E3 only allow the *switch* to the Host path (default flip, dispatcher, G11 wrappers) while the HA code remains selectable. Every row in section A, the `-Transport HA` value, and every row in B and C therefore needs E4 to be deleted. A deletion PR cites the receipt, not this doc.
+**Nothing is deleted before E4, all of (a) to (f).** HA stays the rollback (design.md P7; fleet `ha-retirement.md` section 3: turn HA back on until removal is approved). E1 to E3 only allow the *switch* to the Host path (default flip, G11 wrappers) while the HA code remains selectable; the dispatcher needs the separate qualification in A7. Every row in section A, the `-Transport HA` value, and every row in B and C therefore needs E4 to be deleted. A deletion PR cites the receipt, not this doc.
 
 ## Inventory
 
@@ -55,7 +55,7 @@ connector's launch surface (sections B and C) needs **E4**, whole, never a part 
 | A3 | (fleet repo) `launch-remote.ps1` HA end path: the `button.<node>_stop` press and its observe-after-press loop | Ends an idle session by one press | `fleet end` (G10, G11 B) | **E4** (switch at E3; HA code stays) |
 | A4 | (fleet repo) `end-sessions.ps1`: its `button/press` of `button.<target>_stop` and its `AGENT_HA_AGENT_TOKEN` read. `end-one.ps1`, `end-many.ps1` and `end-remote.ps1` are already thin wrappers with no HA press of their own; they change only in G11 B | Ending press over HA | One `fleet end` per session (G10, G11 B) | **E4** (switch at E3; HA code stays) |
 | A6 | (fleet repo) The launch mutex/duplicate/counter logic inside `launch-remote.ps1` (not the `FleetLaunchLedger.psm1` module, see "not retired") | Fleet-side duplicate and counter bookkeeping | Receiver durable counters and request dedupe (G5) | **E4**, and only after A3 has stopped reading the ledger |
-| A7 | (fleet repo) The Fleet dispatcher's `FleetLaunch` and its three HA calls | Dispatch a launch through HA | The host verb (cutover row 2 in fleet-grants.md) | **E4** (the dispatcher switches to the host verb at E2; the HA calls stay for rollback) |
+| A7 | (fleet repo) The Fleet dispatcher's `FleetLaunch` and its three HA calls | Dispatch a launch through HA | The host verb (cutover row 2 in fleet-grants.md) | **E4** (the dispatcher switch requires its own separate qualification, not yet defined; it stays unswitched until that qualification is defined and met. Neither the wrapper canary nor its waived HA comparison substitutes; the HA calls stay until E4) |
 | A8 | (fleet repo) `launch-remote.ps1 -Transport` value `HA` and its default | Selects HA | Default `Host` first (cutover row 1); the `HA` value is removed last | Default flip: E1. Value removed: E4, before or with B2/B4/B5. The `-Transport` default `HA` of `end-one.ps1`, `end-many.ps1`, `end-remote.ps1` and `end-sessions.ps1` flips with G11 B; the HA-only modes `-List`, `-Options`, `-Resolve`, `-EndWhenIdle` need a replacement first |
 
 Other allowlisted HA call sites that touch launch but are **not** retired by the G9 to G11 stack. They
@@ -122,7 +122,9 @@ These stay. A deletion PR that touches one is wrong.
 ## Deletion order
 
 1. **Default flip (a switch, no deletion)** (A8, value left in place): after E1, in its own small Fleet PR.
-2. **Dispatcher switch** (A7): after E2 it calls the host verb; its HA calls are deleted only at E4.
+2. **Dispatcher switch** (A7): only after its own separate qualification is defined and met.
+   That qualification is not yet defined, so the dispatcher stays unswitched; neither the wrapper
+   canary nor E2's waived HA comparison substitutes. Its HA calls are deleted only at E4.
 3. **Wrapper switch** (A1, A2): after E2, replaced by the G11 A thin wrapper.
 4. **End path switch** (A3, A4): after E3, replaced by the G11 B thin wrappers.
 5. **Launch bookkeeping** (A6): its deletion is E4 and only after A3 no longer reads the ledger.
