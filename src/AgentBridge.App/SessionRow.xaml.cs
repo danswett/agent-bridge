@@ -217,15 +217,14 @@ public sealed partial class SessionRow : UserControl
     void OnMoveUp(object sender, RoutedEventArgs e) => MoveBy(-1);
     void OnMoveDown(object sender, RoutedEventArgs e) => MoveBy(1);
 
-    // Alt+Up and Alt+Down on the list item (SessionsPage), and the menu: within the row's group (#164).
+    // Alt+Up and Alt+Down on the list item (SessionsPage), and the menu: within or across groups (#1617).
     internal void MoveBy(int delta)
     {
         if (Card is not { Row: { } row } c) { return; }
         var from = Place();
         c.WantsRowFocus = true;
-        if (!(delta < 0 ? row.MoveUp() : row.MoveDown())) { c.WantsRowFocus = false; return; }
+        if (!(delta < 0 ? row.MoveUp(Say) : row.MoveDown(Say))) { c.WantsRowFocus = false; return; }
         SlideFrom(c, from);
-        Say(delta < 0 ? "Moved up" : "Moved down");
     }
 
     // Where this row's glyph sits in its list's panel, which scrolling does not move: the glyph,

@@ -293,6 +293,19 @@ that space trimmed away, every Claude reply read as a box that had changed and w
   from what it is given and leaves the rest in its box unsent, so a reply `"\u3164/"`
   could leave a bare `/` there ([#448](https://github.com/danswett/agent-bridge/issues/448)).
   A box holding one is refused ("holds a command that a reply would run").
+- Claude's top rule may carry a label
+  ([#4791](https://github.com/danswett/agent-bridge/issues/4791)). The shape is a hypothesis
+  from a person's screenshots of one session, where it looked like the session's name; no such
+  screen has been captured. Only this counts: at the left edge, at least seven `─`, one space,
+  a label of 1 to 60 characters with no box-drawing, block or control character and no white
+  space at either end, one space, then one or more `─` to the end. It counts only as the
+  **top** rule: the bottom is still the lowest unlabeled rule, so a labeled line never closes a
+  box. Under a labeled top, any labeled line below the bottom refuses the screen; under an
+  unlabeled top such a line is ignored. The dialog words refuse from the top rule down, the
+  label included. A box found this way is typed into **only while it is empty** (or shows
+  exactly `Press up to edit queued messages`), whatever `claudeBusyQueue` says, so a suggested
+  prompt in it is refused too. The label is among the rows the first key is held to, so a label
+  that changes in between types nothing. Any other line is not a rule, and the box is not found.
 - Codex 0.165: the last row starting `›` with "? for shortcuts" in the footer below it,
   which Codex shows only while nothing is typed (idle or working; the box's own text is one
   of several placeholders). An approval's first option also starts `›`, but has no such
@@ -318,9 +331,21 @@ send only. 4500 characters took about 3 s and arrived whole in the probe below. 
 typed as before, and a reply of 100 units or fewer is one send. Bracketed paste was not used: Claude
 would hold a `[Pasted text]` placeholder, and the recorded prompt could no longer be matched to the
 reply. **Owner-approved CHANGE, Nov 23 (Part of #2568).** The probe is
-`ops/tools/claude-typing-probe.ps1`: synthetic marker text typed into the builder's own session
+`dotnet run --project tools/AgentBridge.Quality -- claude-typing-probe --target-pid <pid> --injector <exe>`:
+synthetic marker text typed into the builder's own disposable session
 without Enter, read back from the screen and cleared; never another person's session. Claude's paste
 detection depends on timing, so a machine that still folds a chunked reply shows it there first.
+Build the injector first with `dotnet build src/AgentBridge.Injector -c Release`.
+Defaults are `--sizes 400,1000,4500 --chunk 100 --pause-ms 40`: each size runs as one
+burst and then paced chunks, waits 800 ms, reports placeholders and visible markers,
+and attempts to clear the box after each probe and on ordinary failures. Forced
+termination or Ctrl+C can leave synthetic text behind; inspect the disposable console.
+Trimmed empty prompt rows are reported as zero markers rather than aborting later probes.
+The native command launches the injector directly,
+with a 120-second deadline per call; it does not launch PowerShell. Offline regression
+tests exercise the plans and screen reader without touching a console.
+Nonzero injector exits are reported on stderr without skipping the remaining probes
+or clear passes; the command then exits 1 instead of silently reporting success.
 
 **Long text (Codex), probed Nov 23 on a fleet machine in an idle Codex session, synthetic text, no Enter, cleared:** it does
 not need chunking. A single burst of 400 characters shows as typed; of 1000, as typed; of 2500 and of 4500, as
@@ -520,12 +545,20 @@ reply's words.
 A reply that timed out with its prompt not found (not recorded, or another message recorded)
 keeps its outcome, and the host keeps looking for its prompt, without taking it, for five minutes
 more (`ReplyOptions.LateWatch`, every 5 s), and logs a `late:` line: when it was recorded after
-all, or `not recorded within 300 s more`. `ops/tools/reply-confirm-delays.ps1` reads these lines
+all, or `not recorded within 300 s more`. The native quality CLI's `reply-confirm-delays` reads these lines
 from the host's log, read-only, into the delay from `typed` to `recorded` per agent and state. It
 counts a reply as never recorded only once its late watch is known to be over (its `not recorded`
 line, or a log line 300 s after it with no host `stopped` or start line in between); the rest, still
 watched or not observable (transcript unreadable, host stopped or started within the watch), are
 reported apart.
+
+Run `dotnet run --project tools/AgentBridge.Quality -- reply-confirm-delays` to read every
+profile's `host.log.1` and `host.log` (under `%LOCALAPPDATA%\AgentBridge` on Windows,
+`~/.agent-bridge` elsewhere), or under an absolute `AGENT_BRIDGE_PROFILE_ROOT` override;
+a relative override is refused without falling back. If you redirected the old script with
+`LOCALAPPDATA`, use `--path FILE` for those copied logs instead. Repeat `--path FILE` for
+explicit logs; add `--as-json` for JSON
+instead of the table. Both formats retain the per-agent/state counts, percentiles and timeouts.
 
 ## Messages from other own-agents (AP5-lite, #1353)
 
