@@ -6,6 +6,7 @@ public sealed record SessionReaperSettings
 {
     public static readonly SessionReaperSettings Default = new();
     public bool Live { get; init; }
+    public bool StalePolicy { get; init; }
     public string? MachineId { get; init; }
     public bool? IsVm { get; init; }
     public bool? OwnerLaptop { get; init; }
@@ -22,16 +23,25 @@ public sealed record SessionReaperSettings
             throw new JsonException("reaper must be an unambiguous object");
         return new()
         {
-            Live = Boolean(section, "live") ?? false, MachineId = Text(section, "machineId"),
-            IsVm = Boolean(section, "isVm"), OwnerLaptop = Boolean(section, "ownerLaptop"),
-            ApprovedReceipt = Text(section, "approvedReceipt"), ApprovedSha256 = Text(section, "approvedSha256"),
-            ProtectedIds = Strings(section, "protectedIds"), ProtectedNames = Strings(section, "protectedNames"),
+            Live = Boolean(section, "live") ?? false,
+            MachineId = Text(section, "machineId"),
+            StalePolicy = Boolean(section, "stalePolicy") ?? false,
+            IsVm = Boolean(section, "isVm"),
+            OwnerLaptop = Boolean(section, "ownerLaptop"),
+            ApprovedReceipt = Text(section, "approvedReceipt"),
+            ApprovedSha256 = Text(section, "approvedSha256"),
+            ProtectedIds = Strings(section, "protectedIds"),
+            ProtectedNames = Strings(section, "protectedNames"),
         };
     }
 
     static bool? Boolean(JsonElement section, string key) => !section.TryGetProperty(key, out var value) ? null
-        : value.ValueKind switch { JsonValueKind.True => true, JsonValueKind.False => false,
-            _ => throw new JsonException($"reaper.{key} must be true or false") };
+        : value.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => throw new JsonException($"reaper.{key} must be true or false")
+        };
     static string? Text(JsonElement section, string key) => !section.TryGetProperty(key, out var value) ? null
         : value.ValueKind == JsonValueKind.String && value.GetString() is { } text
             && !string.IsNullOrWhiteSpace(text) && !text.Any(char.IsControl) ? text
