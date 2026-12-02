@@ -33,8 +33,7 @@ public sealed record LaunchConfig
     // Moving ended sessions between this account's machines (docs/host-transfer.md).
     public TransferConfig Transfer { get; init; } = TransferConfig.Default;
     // Whether a person may answer a launched agent's folder-trust question from one of their
-    // devices (launch.trust). Off unless a person at the machine turns it on: trusting a folder
-    // lets the agent run what is in it.
+    // devices (launch.trust). Explicit legacy policy; absent fields use DefaultPersonTrust.
     public bool RemoteFolderTrust { get; init; }
     // The devices, by id, a person approved at the machine to answer from: none until they do.
     public IReadOnlyList<string> RemoteFolderTrustDevices { get; init; } = [];

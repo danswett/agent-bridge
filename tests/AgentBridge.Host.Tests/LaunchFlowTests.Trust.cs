@@ -148,8 +148,10 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.Equal(allowed ? 1 : 0, screens.Typed.Count);
     }
 
-    [Fact]
-    public async Task The_pinned_roster_person_default_needs_no_transitional_trusted_peer_setting()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_pinned_roster_person_default_can_be_turned_off_in_Settings(bool off)
     {
         screens.Rows = CopilotAsks();
         var store = new TrustedPeerStore(Path.Combine(f.Root, "roster-trust"), host.Key.Public, () => host.Relay.AccountId);
@@ -158,9 +160,25 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         var ch = await OpenAsync();
         var q = (await LaunchTrustAsync(ch, new { workspace = "App", prompt = "go" })).GetProperty("trust");
         Assert.True(q.GetProperty("answerable").GetBoolean());
+        var machine = new MachineInfo("host-id", "Test", "windows", "0.1.0");
+        var control = new HostControl(new HostControlOptions
+        {
+            Profile = "test", Folder = f.Root, Version = "0.1.0", Machine = machine,
+            Running = HostControl.Settings(HostSettings.Load(f.Root).Settings, null),
+            SignIn = (_, _, _) => throw new InvalidOperationException(), SignedIn = (_, _) => { }, Stop = () => { }, Restart = () => { },
+            ApplyRemoteFolderTrust = value => trustLauncher.RemoteFolderTrust = value,
+        });
+        await using var server = LocalServer.Start(LocalEndpoint.For(f.Root), LocalApi.Handler(new SessionService(source, machine), control, new FixedCallerGuard(new Caller(CallerKind.App, "fixture"))));
+        await using var pipe = await LocalClient.ConnectAsync(LocalEndpoint.For(f.Root), Patience);
+        Assert.True((await pipe.CallAsync<HostStatus>(HostOps.Status)).Settings.RemoteFolderTrust);
+        if (off)
+        {
+            Assert.False((await pipe.CallAsync<SettingsResult>(HostOps.Settings, new { remoteFolderTrust = false })).Settings.RemoteFolderTrust);
+            Assert.False(HostSettings.Load(f.Root).Settings.Launch.DefaultPersonTrust);
+        }
         screens.OnTyped = _ => screens.Rows = ["╻", "┃"];
-        Assert.Equal("started", (await AnswerAsync(ch, Answer(ch, q.GetProperty("id").GetString()!, "trust", client.Key))).Outcome);
-        Assert.Single(screens.Typed);
+        Assert.Equal(off ? "refused" : "started", (await AnswerAsync(ch, Answer(ch, q.GetProperty("id").GetString()!, "trust", client.Key))).Outcome);
+        Assert.Equal(off ? 0 : 1, screens.Typed.Count);
     }
 
     [Theory]

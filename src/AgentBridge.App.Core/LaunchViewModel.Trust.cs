@@ -237,16 +237,16 @@ public sealed partial class LaunchViewModel
         if (main.MachineOf(card.MachineKey) is not { } m || TrustVia(m) is not { } via || !Answers(via)) { return; }
         var fleet = main.Fleet;
         var machineId = DeviceOf(m);
-        if (!via.IsLocal && (fleet is null || machineId is null)) { return; }
+        var localPipe = ReferenceEquals(via, main.Local);
         var key = AnswerKey(m.Key, card.Id);
         if (trustAnswers.TryGetValue(key, out var known) && known.Via.Deliveries.Get(TrustKey + card.Id) is { State: not DeliveryState.Done } d && d.Request == known.Request) { return; }
         var question = card.Question;
         if (!question.Answerable) { return; }
-        object Data(string request) => via.IsLocal ? new { request, question = question.Id, choice } : new TrustAnswerRequest
+        object Data(string request) => localPipe ? new { request, question = question.Id, choice } : new TrustAnswerRequest
         {
             Question = question.Id,
             Choice = choice,
-            Command = fleet!.SignTrust(via.Host.PeerKey, machineId!, question.Id, choice, request)
+            Command = (machineId is null ? null : fleet?.SignTrust(via.Host.PeerKey, machineId, question.Id, choice, request))
                 ?? throw new HostNotRunningException($"not connected to {m.Name} through the relay"),
         };
         // Never replayed to a host that restarted: it remembers the request only in memory.

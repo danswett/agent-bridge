@@ -1771,9 +1771,11 @@ public sealed class FleetTests : IAsyncLifetime
         public List<FleetHost> PeopleNow { get; } = [];
         public IReadOnlyList<FleetHost> People => PeopleNow;
         public List<(string Machine, string Question, string Choice, string Request)> Trusted { get; } = [];
+        public bool TrustSigning { get; set; } = true;
 
         public SignedCommand? SignTrust(byte[]? machinePublic, string machine, string question, string choice, string request)
         {
+            if (!TrustSigning) { return null; }
             lock (Trusted)
             {
                 Trusted.Add((machine, question, choice, request));
