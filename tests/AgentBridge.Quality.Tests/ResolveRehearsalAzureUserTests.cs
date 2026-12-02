@@ -10,7 +10,7 @@ public class ResolveRehearsalAzureUserTests
     const string FakeAccount = "rehearsal-agent@example.com";
     const string FakeSubscription = "00000000-0000-0000-0000-000000000001";
 
-    static (int Exit, string Out) Run(string? overrideUser, string? signedInAs, bool azMissing = false, string? subscriptionAccount = null)
+    static (int Exit, string Out) Run(string? overrideUser, string? signedInAs, bool azMissing = false, string? subscriptionAccount = null, string? azureConfigDir = null)
     {
         var dir = Directory.CreateTempSubdirectory("fake-az").FullName;
         try
@@ -32,7 +32,12 @@ public class ResolveRehearsalAzureUserTests
                 if (!windows) { File.SetUnixFileMode(fake, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
             }
             var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "build", "resolve-rehearsal-azure-user.ps1");
-            var start = new ProcessStartInfo("pwsh", ["-NoProfile", "-File", script, "-Subscription", FakeSubscription, "-AzureConfigDir", dir]) { RedirectStandardOutput = true, RedirectStandardError = true };
+            // Capture the exception message before ConciseView inserts continuation bars into wrapped lines.
+            var start = new ProcessStartInfo("pwsh", ["-NoProfile", "-Command",
+                "try { & $env:REHEARSAL_TEST_SCRIPT -Subscription $env:FAKE_AZ_SUBSCRIPTION -AzureConfigDir $env:REHEARSAL_TEST_PROFILE } " +
+                "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"]) { RedirectStandardOutput = true, RedirectStandardError = true };
+            start.Environment["REHEARSAL_TEST_SCRIPT"] = script;
+            start.Environment["REHEARSAL_TEST_PROFILE"] = azureConfigDir ?? dir;
             start.Environment["PATH"] = dir;
             start.Environment.Remove("AGENT_BRIDGE_REHEARSAL_AZURE_USER");
             start.Environment.Remove("FAKE_AZ_USER");
@@ -44,7 +49,7 @@ public class ResolveRehearsalAzureUserTests
             using var p = Process.Start(start)!;
             var text = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
             p.WaitForExit();
-            // pwsh colours and wraps error text on a runner: compare plain words only.
+            // Ignore host-output whitespace and colour.
             text = Regex.Replace(Regex.Replace(text, @"\[[0-9;]*m", ""), @"\s+", " ");
             return (p.ExitCode, text);
         }
@@ -96,5 +101,17 @@ public class ResolveRehearsalAzureUserTests
         Assert.Contains("az is not signed in", text);
         Assert.Contains("Nothing was started or stopped", text);
         Assert.DoesNotContain("LASTEXITCODE", text);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Missing_sign_in_with_a_long_profile_path_still_has_the_complete_stop_message(bool azMissing)
+    {
+        var profile = Path.Combine(Path.GetPathRoot(Path.GetTempPath())!, new string('p', 60));
+        var (exit, text) = Run(null, null, azMissing: azMissing, azureConfigDir: profile);
+        Assert.NotEqual(0, exit);
+        Assert.Contains("az is not signed in", text);
+        Assert.Contains("Nothing was started or stopped", text);
     }
 }
