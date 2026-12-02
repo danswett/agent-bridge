@@ -1036,6 +1036,19 @@ static class MergeRuleCommand
         }
     }
 
+    static readonly Regex ProductLegName = new(@"\Aproduct \((?:(?:ubuntu-latest|windows-latest)(?:, [1-4]/4)?|windows-11-arm)\)\z", RegexOptions.CultureInvariant);
+    const string LegacyProductName = "${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}";
+
+    static string MainJobName(JsonElement job)
+    {
+        var name = job.GetProperty("name").GetString()!;
+        if (name != LegacyProductName) return name;
+        // GitHub retained this exact unevaluated name when skipping the old conditional matrix.
+        if (!Incomplete(job) && job.GetProperty("conclusion").GetString() != "skipped")
+            throw new InvalidOperationException("CI product placeholder was not skipped");
+        return "product";
+    }
+
     static IEnumerable<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> CompletedMainCore(Session session, List<long>? skipped, List<Task> started)
     {
         var config = session.Config;
@@ -1072,7 +1085,7 @@ static class MergeRuleCommand
                     || string.IsNullOrWhiteSpace(name.GetString())))
                     throw new InvalidOperationException("CI job has missing or invalid name");
                 // Failed-jobs-only reruns retain earlier successful instances.
-                var latest = jobs.GroupBy(j => j.GetProperty("name").GetString() ?? "", StringComparer.Ordinal)
+                var latest = jobs.GroupBy(MainJobName, StringComparer.Ordinal)
                     .ToDictionary(g => g.Key, g => g.OrderByDescending(RunAttempt).ThenByDescending(j => j.GetProperty("id").GetInt64()).First(), StringComparer.Ordinal);
                 // A failed plan's unexpanded skipped family is replaced when a retry expands it.
                 foreach (var placeholder in latest.Where(j => j.Value.GetProperty("conclusion").GetString() == "skipped"
@@ -1090,6 +1103,10 @@ static class MergeRuleCommand
                 var usable = !planPending && planConclusion == "success";
                 static bool Product(string? name) => name == "product" || name?.StartsWith("product (", StringComparison.Ordinal) == true;
                 var product = latest.Where(j => Product(j.Key)).ToList();
+                if (product.Any(j => j.Key != "product" && !ProductLegName.IsMatch(j.Key)
+                    && !((j.Key == CiPlan.ProductShardName || j.Key == "product (${{ matrix.os }})")
+                        && (Incomplete(j.Value) || j.Value.GetProperty("conclusion").GetString() == "skipped"))))
+                    throw new InvalidOperationException("CI job list has an unknown product leg");
                 if (usable && product.Count == 0)
                     throw new InvalidOperationException("CI job list has no product family");
                 // A classification-skipped family passes over; a retry skipped after any instance ran

@@ -15,6 +15,8 @@ public sealed class CommandRegistryTests : GitRepoTestBase
               catalog, a catalog project doesn't exist, a tracked file is claimed by no rule, or
               ci.yml's wiring to the plan (gated jobs, the plan's JOBS, quality-gate's and
               publish-gate's needs, the suite ids steps test for) has drifted.
+          logcap-alerts [--repo DIR]
+              Checks the A-LOGCAP queries, Bicep alert wiring and Built alert inventory offline.
           silent-revert --base REF [--head REF] [--pr N] [--repo DIR] [--summary FILE] [--max-seconds N] [--max-lines N]
               The silent-revert guard (#4465): for every line this change deletes against its merge base,
               names the merged pull request that last changed it (git blame, the "(#N)" of the squash
@@ -91,6 +93,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
     [Theory]
     [InlineData("select", 0, "\"suites\": []")]
     [InlineData("check", 0, "The catalog is complete.")]
+    [InlineData("logcap-alerts", 1, "FAIL: ")]
     [InlineData("silent-revert", 0, "silent-revert needs --base.")]
     [InlineData("flakes", null, "flakes needs --results DIR.")]
     [InlineData("shard-plan", null, "shard-plan needs --results.")]
@@ -110,7 +113,7 @@ public sealed class CommandRegistryTests : GitRepoTestBase
         string[] args = verb switch
         {
             "select" => ["--repo", Repo, "--files", "docs/probe.md"],
-            "check" or "silent-revert" => ["--repo", Repo],
+            "check" or "logcap-alerts" or "silent-revert" => ["--repo", Repo],
             "report" => ["--slug", "owner/repo", "--days", "0"],
             "trivy-db" => ["--cache-dir", ""],
             _ => []
