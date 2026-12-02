@@ -168,10 +168,10 @@ public sealed class ReplayStore(TimeProvider time)
         }
     }
 
-    // The first attempt's outcome, kept for the id's own lifetime; a later state (a lane request moving on) replaces it.
+    // Delivered is terminal: an older overlapping delivery or replay can finish after its confirmation.
     public void Record(string key, string state, string? code)
     {
-        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Until > time.GetUtcNow()) { ids[key] = e with { Outcome = new(state, code) }; } }
+        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = new(state, code) }; } }
     }
 
     // Looks an id up without adding it: null when it is unknown, expired, or was made by another principal.

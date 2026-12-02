@@ -453,6 +453,40 @@ public class LiteReceiverTests
         Assert.Equal(1, r.Deliver.Calls);
     }
 
+    sealed class OverlappingReceipt(Task<LiteDelivery> older, bool replay) : ILiteDeliver, ILiteReplayQuery
+    {
+        int queries;
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
+            replay ? Task.FromResult(new LiteDelivery(false, null) { Outcome = LiteKind.Pending }) : older;
+        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
+            replay && ++queries == 1 ? older : Task.FromResult(new LiteDelivery(true, null));
+    }
+
+    [Theory]
+    [InlineData(false, LiteKind.Pending)]
+    [InlineData(false, LiteKind.Queued)]
+    [InlineData(false, LiteKind.Unconfirmed)]
+    [InlineData(true, LiteKind.Pending)]
+    [InlineData(true, LiteKind.Queued)]
+    [InlineData(true, LiteKind.Unconfirmed)]
+    public async Task An_older_delivery_or_replay_result_cannot_overwrite_a_delivered_receipt(bool replay, LiteKind stale)
+    {
+        var older = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var r = new Rig(custom: new OverlappingReceipt(older.Task, replay));
+        var request = r.Request();
+        if (replay) { Assert.Equal("pending", (await r.Send(request)).Status); }
+        var pending = r.Send(request);
+        try
+        {
+            Assert.False(pending.IsCompleted);
+            Assert.Equal("delivered", (await r.Send(request)).Status);
+            Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
+        }
+        finally { older.SetResult(new LiteDelivery(false, null) { Outcome = stale }); await pending; }
+        Assert.Equal(stale.ToString().ToLowerInvariant(), (await pending).Status);
+        Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
+    }
+
     [Theory]
     [InlineData(LiteReceiver.Replay)]
     [InlineData(LiteReceiver.Busy)]
@@ -654,9 +688,9 @@ public class LiteReceiverTests
         Assert.True(Codec.TryBase64Url(probe.GetProperty("envelope").GetString()!, out var raw));
         var envelope = System.Text.Json.Nodes.JsonNode.Parse(raw)!.AsObject();
         Assert.True(Codec.TryBase64Url((string)envelope["body"]!, out var body));
-        envelope["body"] = Codec.Base64Url(Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(body).Replace("session.read", "session.repla", StringComparison.Ordinal)));
+        envelope["body"] = Codec.Base64Url(Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(body).Replace("session.read", "session.reply", StringComparison.Ordinal)));
         var tampered = JsonSerializer.SerializeToElement(new { envelope = Codec.Base64Url(Encoding.UTF8.GetBytes(envelope.ToJsonString())), text = "", killEpoch = 0, signPoint = probe.GetProperty("signPoint").GetString() });
-        Assert.Equal("refused", (await r.Send(tampered)).Status);
+        Refused(await r.Send(tampered), Refusal.Signature);
         Assert.Equal(1, r.Deliver.Calls);
     }
 }
