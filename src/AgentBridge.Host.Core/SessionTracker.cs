@@ -59,6 +59,7 @@ internal sealed class SessionTracker
 
     public DiscoveredSession Discovered { get; private set; }
     public bool TranscriptRead { get; private set; }
+    public bool TranscriptComplete { get; private set; }
 
     // Tests: the transcript being followed.
     internal TranscriptTail? Tail => _tail;
@@ -72,6 +73,7 @@ internal sealed class SessionTracker
     public Session Update(DiscoveredSession discovered)
     {
         TranscriptRead = false;
+        TranscriptComplete = false;
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
         // workspace, and for a working session the clock and its delegates' transcripts. Every pass
         // rebuilt and re-serialised every session, changed or not: about 35 MB/min of the host's
@@ -105,6 +107,7 @@ internal sealed class SessionTracker
             // the same).
             var outcome = _tail.Read(_parser);
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
+            TranscriptComplete = _tail.Complete;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
             // A nested Claude delegate's start and parent are written only beside the session's
             // transcript; one can exist only once a delegate of the session's does.

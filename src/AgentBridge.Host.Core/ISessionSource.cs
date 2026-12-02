@@ -119,7 +119,7 @@ public interface ISessionSource : IAsyncDisposable
 
 public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt);
 
-public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead);
+public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete);
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 
 public enum SessionChangeKind { Upserted, Removed }

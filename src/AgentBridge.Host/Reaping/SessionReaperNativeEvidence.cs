@@ -22,7 +22,7 @@ internal static class SessionReaperNativeEvidence
             var current = observed.Session;
             var bound = process is { Id: > 0, StartedAt: { } started } && started.Offset == TimeSpan.Zero
                 && started > DateTimeOffset.MinValue && started <= began;
-            var known = bound && observed.TranscriptRead
+            var known = bound && observed.TranscriptRead && observed.TranscriptComplete
                 && current.Agent is AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex;
             rows.Add(new(current.Id, current.Title ?? "", machine)
             {

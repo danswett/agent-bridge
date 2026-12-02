@@ -113,8 +113,11 @@ entry of `protectedIds` or of the stop intents is not a whole session id, or whe
 Missing tool, custody, completion or PR evidence means KEEP, not a safe default.
 The dry-run adapter reads the host's untrimmed stop-safety session form for
 questions, errors, current tools and background work, including unaged shells.
-Missing process bindings or failed transcript reads leave tool/question evidence
-unknown, even when cached idle state remains. Sessions, transcript-read outcomes and
+Missing process bindings or failed or incomplete transcript reads leave tool/question
+evidence unknown, even when cached idle state remains. A skimmed prefix can retain shell
+starts but omits pending questions; skipped bytes or oversized lines also leave gaps.
+Completeness stays unknown through unchanged and appended reads until a restart parses
+the entire transcript. Sessions, transcript-read outcomes, completeness and
 process bindings are acquired together; a generation fences the entire discovery
 and tailing pass, including process-only changes that do not move presentation
 revisions. In-progress updates, held discovery, changed generations or revisions

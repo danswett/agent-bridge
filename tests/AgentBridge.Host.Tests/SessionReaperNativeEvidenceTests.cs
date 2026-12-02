@@ -170,6 +170,79 @@ public sealed class SessionReaperNativeEvidenceTests
     }
 
     [Fact]
+    public async Task A_windowed_cold_read_stays_unknown_until_a_complete_restart()
+    {
+        using var fixture = new Fixture();
+        var path = fixture.CopilotSession(Idle.Id, 123);
+        fixture.Processes.Run(AgentKind.Copilot, 123);
+        Fixture.Append(path, Copilot.User("go", 1),
+            Copilot.ToolStart("ask", "ask_user", new { message = "Which?",
+                requestedSchema = new { properties = new { choice = new { type = "string" } } } }, 2));
+        Fixture.Append(path, [.. Enumerable.Range(0, 20).Select(i =>
+            Copilot.Event("fixture.padding", new { text = new string('x', 256) }, 3 + i))]);
+        Fixture.Append(path, Copilot.TurnEnd(30));
+        await using var native = fixture.Source(tailBytes: 1024);
+        var source = new Source { Native = native };
+
+        await native.RefreshAsync();
+        Assert.Null(native.GetForStop(Idle.Id)!.Question);
+        await Unknown();
+        await native.RefreshAsync();
+        await Unknown();
+        Fixture.Append(path, Copilot.TurnEnd(31));
+        await native.RefreshAsync();
+        await Unknown();
+
+        File.WriteAllText(path, Copilot.User("done", 40) + "\n" + Copilot.TurnEnd(41) + "\n");
+        await native.RefreshAsync();
+        var recovered = Assert.Single((await Read(source)).Snapshot.Sessions);
+        Assert.Equal(0, recovered.RunningTools);
+        Assert.False(recovered.AskingQuestion);
+
+        async Task Unknown()
+        {
+            Assert.True(Assert.Single(native.CaptureStopSafety()!.Sessions).TranscriptRead);
+            var row = Assert.Single((await Read(source)).Snapshot.Sessions);
+            Assert.Null(row.RunningTools);
+            Assert.Null(row.AskingQuestion);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_over_budget_cold_read_cannot_prove_absent_work_even_when_unchanged(bool question)
+    {
+        using var fixture = new Fixture();
+        var path = fixture.CopilotSession(Idle.Id, 123);
+        fixture.Processes.Run(AgentKind.Copilot, 123);
+        Fixture.Append(path, Copilot.User("go", 1),
+            question
+                ? Copilot.ToolStart("ask", "ask_user", new { message = "Which?",
+                    requestedSchema = new { properties = new { choice = new { type = "string" } } } }, 2)
+                : Copilot.ToolResult("shell", "<command started in background with shellId: unfinished>", 2));
+        Fixture.Append(path, [.. Enumerable.Range(0, 20).Select(i =>
+            Copilot.Event("fixture.padding", new { text = new string('x', 256) }, 3 + i))]);
+        Fixture.Append(path, Copilot.TurnEnd(30));
+        await using var native = fixture.Source(tailBytes: 1024, maxSkim: 0);
+        var source = new Source { Native = native };
+
+        await native.RefreshAsync();
+        var cold = Assert.Single((await Read(source)).Snapshot.Sessions);
+        await native.RefreshAsync();
+        var unchanged = Assert.Single((await Read(source)).Snapshot.Sessions);
+        Fixture.Append(path, Copilot.TurnEnd(31));
+        await native.RefreshAsync();
+        var appended = Assert.Single((await Read(source)).Snapshot.Sessions);
+
+        Assert.All(new[] { cold, unchanged, appended }, row =>
+        {
+            Assert.Null(row.RunningTools);
+            Assert.Null(row.AskingQuestion);
+        });
+    }
+
+    [Fact]
     public async Task An_in_progress_native_update_invalidates_the_whole_acquisition()
     {
         using var fixture = new Fixture();
@@ -251,7 +324,7 @@ public sealed class SessionReaperNativeEvidenceTests
             {
                 var session = GetForStop(listed.Id);
                 if (session is null || session.Id != listed.Id) { throw new InvalidDataException(); }
-                rows.Add(new(session, ProcessOf(listed.Id), true));
+                rows.Add(new(session, ProcessOf(listed.Id), true, true));
             }
             return new(before, Held, rows);
         }
