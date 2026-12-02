@@ -98,7 +98,14 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
             foreach (var delivery in heads)
             {
                 ct.ThrowIfCancellationRequested();
-                if (!await durableLaneWrite(delivery, ct)) { continue; }
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5), clock);
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+                try
+                {
+                    if (!await durableLaneWrite(delivery, linked.Token).WaitAsync(linked.Token)) { continue; }
+                }
+                catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
+                { log.LogWarning("Relay queue host confirmation timed out"); continue; }
                 await AcknowledgeAsync(account, host, delivery.Message.Request, ct);
                 confirmed++;
             }
@@ -115,7 +122,10 @@ public sealed class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQu
                 var result = change(document.Entries);
                 if (!result.Changed) { return result.Receipt; }
                 var bytes = JsonSerializer.SerializeToUtf8Bytes(document);
-                if (bytes.Length > MaxDocumentBytes) { throw new RelayQueueException("queue-bound"); }
+                // Retirement replaces the base64 string with null and lengthens the state.
+                var retirementBytes = document.Entries.Where(e => e.State == Queued).Sum(e =>
+                    Math.Max(0, DeliveredToHost.Length - Queued.Length + 2 - 4 * ((e.Capsule!.Length + 2) / 3)));
+                if (bytes.Length + retirementBytes > MaxDocumentBytes) { throw new RelayQueueException("queue-bound"); }
                 if (await store.WriteAsync(name, bytes, stored?.ETag, token) is not null) { return result.Receipt; }
             }
             throw new RelayQueueException("unavailable");

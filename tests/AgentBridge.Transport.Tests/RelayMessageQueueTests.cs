@@ -1,5 +1,6 @@
 using AgentBridge.Relay;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.Transport.Tests;
@@ -181,6 +182,54 @@ public class RelayMessageQueueTests
         }));
         Assert.Equal(new[] { first.Request, other.Request }, seen);
         Assert.Equal(first.Request, Assert.Single(await Queue(store).PendingAsync("7", Host)).Message.Request);
+    }
+
+    [Fact]
+    public async Task A_pending_confirmation_times_out_without_blocking_another_session_or_retiring_its_head()
+    {
+        var store = new Store(); var clock = new FakeTimeProvider();
+        var queue = new RelayMessageQueue(store, NullLogger<RelayMessageQueue>.Instance, clock);
+        var first = Offer(); var second = Offer(); var other = Offer("session-b");
+        foreach (var offer in new[] { first, second, other }) { await queue.AcceptAsync("7", Host, offer); }
+        var confirmation = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = new List<Guid>(); CancellationToken confirmationToken = default;
+        var forwarding = queue.ForwardAsync("7", Host, (delivery, token) =>
+        {
+            seen.Add(delivery.Message.Request); confirmationToken = delivery.Message.Request == first.Request ? token : confirmationToken;
+            return delivery.Message.Request == first.Request ? confirmation.Task : Task.FromResult(true);
+        });
+        try
+        {
+            clock.Advance(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, await forwarding.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(confirmationToken.IsCancellationRequested);
+            confirmation.SetResult(true);
+            Assert.Equal(new[] { first.Request, other.Request }, seen);
+            Assert.Equal(first.Request, Assert.Single(await queue.PendingAsync("7", Host)).Message.Request);
+        }
+        finally { confirmation.TrySetResult(false); }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task Near_limit_admission_reserves_small_capsule_retirement_growth(int capsuleBytes)
+    {
+        var store = new Store(); var queue = new RelayMessageQueue(store, NullLogger<RelayMessageQueue>.Instance, new FakeTimeProvider());
+        var small = Offer() with { Capsule = new byte[capsuleBytes] };
+        await queue.AcceptAsync("7", Host, small);
+        var name = Assert.Single(store.Inner.Names); var initial = (await store.ReadAsync(name, default))!.Body.Length;
+        var filler = Offer() with { Capsule = new byte[RelayMessageQueue.MaxCapsuleBytes] };
+        for (var i = 0; i < 8; i++) { await queue.AcceptAsync("7", Host, filler with { Request = Guid.NewGuid() }); }
+        var length = (await store.ReadAsync(name, default))!.Body.Length;
+        var entryBytes = (length - initial) / 8;
+        filler = filler with { Capsule = new byte[3 * ((RelayMessageQueue.MaxDocumentBytes - length - entryBytes + Convert.ToBase64String(filler.Capsule).Length) / 4)] };
+        await Code("queue-bound", () => queue.AcceptAsync("7", Host, filler));
+        filler = filler with { Capsule = new byte[filler.Capsule.Length - 9] };
+        await queue.AcceptAsync("7", Host, filler);
+        Assert.Equal("delivered-to-host", (await queue.AcknowledgeAsync("7", Host, small.Request)).State);
+        Assert.True((await store.ReadAsync(name, default))!.Body.Length <= RelayMessageQueue.MaxDocumentBytes);
     }
 
     class Store : IRosterStore

@@ -47,6 +47,9 @@ For [relay store-and-forward](https://github.com/danswett/agent-bridge/issues/50
 `RelayMessageQueue` supplies conditional shared-storage acceptance, per-session
 heads, request-binding deduplication and sender-scoped receipts. Its inert
 reconnect coordinator advances a session only after a durable host confirmation.
+Each confirmation wait expires after five seconds, retaining an unconfirmed head
+while allowing other sessions to be offered. Admission reserves each queued entry's
+possible retirement growth, so an acknowledgement fits even for tiny capsules.
 Explicit host acknowledgement commits ciphertext retirement; a socket send never does.
 No runtime caller, backend registration or capability advertisement uses it.
 Its document ceiling and retained receipts are foundation bounds, not approved
