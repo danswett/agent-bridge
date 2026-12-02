@@ -176,7 +176,8 @@ public sealed class AgentLiteDeliveryTests
             Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Queued, reopened.Status(id, Target, new("SENDER/sess-9"))!.State));
             f.ProcessKnown = true; f.DiscoveryChanged(); await pump.WhenIdleAsync();
             f.Clock.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync();
-            Assert.Equal(ids.Select(id => id.ToString()), f.Typed.Select(r => r.Text!.Split("|id=")[1].Split('|')[0]));
+            Assert.Single(f.Typed);
+            Assert.Equal(ids.Select(id => id.ToString()), f.Typed.SelectMany(r => r.Text!.Split("|id=").Skip(1).Select(frame => frame.Split('|')[0])));
             Assert.False(reopened.HasPending(Target));
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
@@ -284,7 +285,8 @@ public sealed class AgentLiteDeliveryTests
             await pump.WhenIdleAsync();
             for (var i = 0; reopened.HasPending(Target) && i < 9; i++)
             { f.Clock.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync(); }
-            Assert.Equal(ids.Select(id => id.ToString()), f.Typed.Select(r => r.Text!.Split("|id=")[1].Split('|')[0]));
+            Assert.Equal([20, 20, 11], f.Typed.Select(r => r.Text!.Split("|id=").Length - 1));
+            Assert.Equal(ids.Select(id => id.ToString()), f.Typed.SelectMany(r => r.Text!.Split("|id=").Skip(1).Select(frame => frame.Split('|')[0])));
             Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Delivered, reopened.Status(id, Target, sender)!.State));
             Assert.False(reopened.HasPending(Target));
         }

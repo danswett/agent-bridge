@@ -684,7 +684,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (!demoted) { Assert.Equal(LaneResult.Waiting, await f.Next()); }
         Assert.Empty(f.Sent);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(LaneResult.Waiting, await f.Next());
         Assert.Equal([normal.ToString(), urgent.ToString()], f.Sent.Select(h => h.Id));
         Assert.All(f.Sent, h => Assert.Equal("normal", h.Priority));
     }
