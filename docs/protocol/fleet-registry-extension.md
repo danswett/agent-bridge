@@ -11,5 +11,7 @@ remain accepted. No other session field becomes allowed.
 An optional `total` is accepted only with `truncated: true` and must be an integer
 strictly greater than the number of published sessions, not necessarily greater
 than 64. Byte fitting may publish 59 of 64 usable sessions, for example.
-The 64-session, 16 KiB record and 24 KiB reply-frame limits do not change.
+The 64-session limit remains; negotiated limits are now 96 KiB per record and
+128 KiB per registry frame ([negotiation](roster.md#negotiated-registry-caps));
+hosts retain exactly 16 KiB against non-advertising relays.
 Acceptance does not establish verification, enable name selection or authorize deployment.
