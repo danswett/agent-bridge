@@ -166,6 +166,13 @@ Sync is one Settings item, "Sync order and read state across your devices".
 
 ## 7. Remote changes in the list
 
+The pure, unwired `pwa/js/order-sync.js` C1 seam injects transport, sealer, a synchronous
+canonical-record store and a monotonic clock. `push`/`pull` reconcile; `onChanged(version)`
+pulls newer revisions; only `releaseBatch()` calls the store's visual batch callback.
+Call `pull()` on reconnect or after the write-budget window to drain coalesced edits.
+Wire/union overflow and conflicting tombstone-day metadata fail closed without dropping
+local edits. This adds no adapter, title schema, trust decision or sync activation.
+
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
 refresh, with `shift` motion; instant with reduced motion. Focus stays on its row. Nothing is
