@@ -11,7 +11,7 @@ namespace AgentBridge.Host;
 
 public static class GrantCommands
 {
-    public const string Usage = "grants issue <document.json> | grants revoke <id> <generation> | grants list [--profile <name>]";
+    public const string Usage = "grants issue <document.json> | grants revoke <id> <generation> | grants list | grants priority issue <principal> <hourly> <minutes> | grants priority revoke <id> [--profile <name>]";
 
     internal static async Task<int> WithConsoleAsync(Func<Task<int>> run, Func<bool> keepOpen, TextReader input, TextWriter error)
     {
@@ -34,7 +34,7 @@ public static class GrantCommands
             Console.In, error);
 
     internal static bool DesktopIssue(string[] args, bool redirected, ProcessAncestry ancestry, string? image, PeerProcess? shell) =>
-        args is ["grants", "issue", ..] && !redirected
+        args is ["grants", "issue", ..] or ["grants", "priority", "issue", ..] && !redirected
             && new CallerGuard(() => [], null, hostImage: image, desktopShell: () => shell).Classify(ancestry).Kind == CallerKind.HostCli;
 
     static async Task<int> RunCoreAsync(string[] args, string root, TextWriter output, TextWriter error)
@@ -50,9 +50,10 @@ public static class GrantCommands
             var known = new Func<IReadOnlyList<KnownProcess>>(() => KnownAgents.Running(new SystemProcessInspector()));
             return Console.IsInputRedirected || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"))
                 || AgentAncestry.Inside(Environment.GetEnvironmentVariable(AgentAncestry.SessionVariable), ancestry, known) is not null
-                || new CallerGuard(known, null, hostImage: Environment.ProcessPath, desktopShell: CallerGuard.DesktopShell).Classify(ancestry).Kind != CallerKind.HostCli;
+                || !PersonInvocation(ancestry, known);
         }
         if (args is not ["grants", "list"] && Refused()) { return Deny(args, audit, error); }
+        if (args is ["grants", "priority", ..]) { return await SendCommands.PriorityAsync(args, folder, Refused, output, error); }
         var step = "host-identity";
         try
         {
@@ -93,7 +94,7 @@ public static class GrantCommands
                     Common(agents.Select(a => a.Efforts)), Common(agents.Select(a => a.Contexts)),
                     inbound.AllowAllLaunch ? ["ask", "allowAll"] : ["ask"]);
                 var limits = settings.Agents.Limits.Launch;
-                if (candidate.Subjects.Any(s => settings.Agents.ExcludedSessions.Contains(s.Session)))
+                if (candidate.Subjects.Any(s => settings.Agents.Excludes(s.Session)))
                 { error.WriteLine("refused: excluded subject"); return 4; }
                 policy = new(identity.Account.AccountId, new(device, profile), candidate.Subjects[0], scope,
                     new(Math.Min(limits.LaunchesPerOriginPerHour, limits.LaunchesPerMachinePerHour), 5000, limits.LiveAgentLaunched),
@@ -114,6 +115,9 @@ public static class GrantCommands
             or HostErrorException or TimeoutException or InvalidOperationException or System.Security.SecurityException)
         { error.WriteLine($"refused: grant operation unavailable ({step}: {e.GetType().Name})"); return 4; }
     }
+
+    internal static bool PersonInvocation(ProcessAncestry ancestry, Func<IReadOnlyList<KnownProcess>> known) =>
+        new CallerGuard(known, null, hostImage: Environment.ProcessPath, desktopShell: CallerGuard.DesktopShell).Classify(ancestry).Kind == CallerKind.HostCli;
 
     internal static ImmutableArray<string> ApprovedWorkspaces(HostSettings settings, IReadOnlyList<LaunchWorkspace> offered) =>
         [.. offered.Where(w => w.Isolate == true && !settings.Agents.ExcludedWorkspaces.Contains(w.Label)

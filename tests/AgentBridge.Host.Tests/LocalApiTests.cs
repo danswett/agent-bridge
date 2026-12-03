@@ -53,6 +53,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     RelayAccount? credential;
     string? probesFinishing;
     int probeHolds;
+    int probesAbandoned;
     Func<Task<IDisposable?>> prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
 
     public LocalApiTests()
@@ -108,6 +109,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             SignIn = (relay, show, ct) => signIn(relay, show, ct),
             SignedIn = (account, relay) => saved = (account, relay),
             Stop = () => Interlocked.Increment(ref stops),
+            AbandonUsageProbes = () => Interlocked.Increment(ref probesAbandoned),
             PrepareStop = () => prepareStop(),
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
@@ -142,15 +144,112 @@ public sealed class LocalApiTests : IAsyncLifetime
         return await ch.Events.ReadAsync(cts.Token);
     }
 
-    [Fact]
-    public async Task Pending_queue_content_is_for_the_person_not_an_agent()
+    static LocalChannel PriorityChannel(ProcessAncestry ancestry)
+    {
+        var constructor = typeof(LocalChannel).GetConstructors(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Single();
+        var local = (LocalChannel)constructor.Invoke([Stream.Null, "fixture", "fixture", "local", null, ProtocolJson.Options, 8]);
+        typeof(LocalChannel).GetProperty(nameof(LocalChannel.Peer))!.SetValue(local,
+            new PipePeer(int.MaxValue, "fixture", false, "host") { Ancestry = ancestry });
+        return local;
+    }
+
+    [Theory]
+    [InlineData("agent")]
+    [InlineData("app")]
+    [InlineData("credential")]
+    [InlineData("revoked")]
+    [InlineData("script")]
+    [InlineData("nonDesktop")]
+    [InlineData("incomplete")]
+    [InlineData("remote")]
+    public async Task Priority_mutations_refuse_nonperson_callers_before_changing_state(string reason)
+    {
+        var shell = CallerGuard.DesktopShell() ?? new PeerProcess(7, Fixture.T0, @"C:\Windows\explorer.exe");
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!),
+            reason == "nonDesktop" ? shell with { Id = -1 } : shell], reason != "incomplete");
+        var credentials = new AgentCredentials(profile, "machine");
+        var changed = new List<string>();
+        var kind = reason == "agent" ? CallerKind.Agent : reason == "app" ? CallerKind.App : CallerKind.HostCli;
+        var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")),
+            credentials: credentials, priority: (op, _, _) => { changed.Add(op); return new object(); });
+        foreach (var op in new[] { "priority.issue", "priority.revoke" })
+        {
+            await using var local = PriorityChannel(ancestry);
+            if (reason is "credential" or "revoked")
+            {
+                var token = credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead);
+                credentials.Accept(local, credentials.Check(token, ancestry).Accepted!);
+                if (reason == "revoked") { Assert.True(credentials.Revoke("fixture", "fixture")); Assert.Null(credentials.Of(local)); }
+            }
+            if (reason == "script") { credentials.Accept(local, credentials.MintScript("priority-fixture").Credential); }
+            var before = credentials.Count;
+            IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => handler(
+                channel, op, JsonSerializer.SerializeToElement(new { })));
+            Assert.StartsWith("refused:", error.Message);
+            Assert.Empty(changed);
+            Assert.Equal(before, credentials.Count);
+        }
+    }
+
+    [DesktopPriorityFact]
+    public async Task Priority_mutations_admit_the_uncredentialed_persons_desktop_cli()
+    {
+        var shell = Assert.IsType<PeerProcess>(CallerGuard.DesktopShell());
+        var ancestry = new ProcessAncestry(
+            [new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!), shell], true);
+        await using var local = PriorityChannel(ancestry);
+        var current = ancestry;
+        var guard = new CallerGuard(() => [], null, time: new Microsoft.Extensions.Time.Testing.FakeTimeProvider(),
+            ancestryOf: _ => current, hostImage: Environment.ProcessPath);
+        var credentials = new AgentCredentials(profile, "machine");
+        var changed = new List<string>();
+        var body = JsonSerializer.SerializeToElement(new { principal = "fixture", hourly = 1, minutes = 60, id = Guid.NewGuid() });
+        var result = new object();
+        var handler = LocalApi.Handler(service, control, guard,
+            credentials: credentials, priority: (op, data, person) =>
+            {
+                Assert.True(person());
+                current = ProcessAncestry.Unknown;
+                Assert.False(person());
+                Assert.Equal(body.GetRawText(), data.GetRawText());
+                changed.Add(op);
+                return result;
+            });
+        foreach (var op in new[] { "priority.issue", "priority.revoke" })
+        { current = ancestry; Assert.Same(result, await handler(local, op, body)); }
+        Assert.Equal(["priority.issue", "priority.revoke"], changed);
+    }
+
+    sealed class DesktopPriorityFactAttribute : FactAttribute
+    {
+        public DesktopPriorityFactAttribute()
+        {
+            if (CallerGuard.DesktopShell() is null) { Skip = "Priority person admission requires a Windows desktop shell."; }
+        }
+    }
+
+    sealed class OtherPriorityChannel : IProtocolChannel
+    {
+        public string PeerId => "fixture";
+        public string PeerName => "fixture";
+        public string PeerKind => "relay";
+        public bool IsOpen => true;
+        public Task Closed => Task.CompletedTask;
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("88888888-8888-4888-8888-888888888888")]
+    public async Task Pending_queue_content_is_for_the_person_not_an_agent(string? queueRequest)
     {
         var channel = await ConnectAsync();
-        var person = await channel.CallAsync<Session>(Ops.SessionGet, new { id = Id, include = "queue" });
+        var person = await channel.CallAsync<Session>(Ops.SessionGet, new { id = Id, include = "queue", queueRequest });
         Assert.NotNull(person.Queue);
         callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture agent"));
         var refused = await Assert.ThrowsAsync<HostErrorException>(() =>
-            channel.CallAsync(Ops.SessionGet, new { id = Id, include = "queue" }));
+            channel.CallAsync(Ops.SessionGet, new { id = Id, include = "queue", queueRequest }));
         Assert.Contains("reading pending messages is for the person", refused.Message);
         Assert.Equal(Id, (await channel.CallAsync<Session>(Ops.SessionGet, new { id = Id })).Id);
     }
@@ -981,14 +1080,17 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(new RelayAccount("https://relay.example/", "token-1", "acct-1", "octo"), account);
     }
 
-    [Fact]
-    public async Task Stop_and_restart_answer_first_and_then_act()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stop_and_restart_answer_first_and_then_act(bool update)
     {
         var ch = await ConnectAsync();
 
-        var stopping = await ch.CallAsync(HostOps.Stop);
+        var stopping = await ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = update });
         Assert.True(stopping.GetProperty("stopping").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the stop to follow its response", Patience);
+        Assert.Equal(update ? 1 : 0, Volatile.Read(ref probesAbandoned));
         var restarting = await ch.CallAsync(HostOps.Restart);
         Assert.True(restarting.GetProperty("restarting").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref restarts) == 1, "the restart to follow its response", Patience);
@@ -996,21 +1098,24 @@ public sealed class LocalApiTests : IAsyncLifetime
 
     // #4134: the action a client asked for and the host accepted does not depend on the client hearing the answer. The client hangs up while the
     // host is still preparing its stop, so the answer cannot be sent; the host stops all the same.
-    [Fact]
-    public async Task A_stop_the_host_accepted_stops_it_though_the_client_hung_up_before_the_answer()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stop_the_host_accepted_stops_it_though_the_client_hung_up_before_the_answer(bool update)
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         prepareStop = async () => { entered.TrySetResult(); await release.Task; return new CancellationTokenSource(); };
         var ch = await ConnectAsync();
 
-        var asked = ch.RequestAsync(HostOps.Stop);
+        var asked = ch.RequestAsync(HostOps.Stop, new { abandonUsageProbes = update });
         await entered.Task.WaitAsync(Patience);
         await ch.DisposeAsync();
         release.SetResult();
         try { await asked; } catch (IOException) { }
 
         await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the stop the client never heard the answer to", Patience);
+        Assert.Equal(update ? 1 : 0, Volatile.Read(ref probesAbandoned));
     }
 
     [Fact]
@@ -1051,10 +1156,11 @@ public sealed class LocalApiTests : IAsyncLifetime
         prepareStop = () => gate.PrepareStopAsync(TimeSpan.FromMilliseconds(50));
         var ch = await ConnectAsync();
 
-        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop));
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = true }));
 
         Assert.Contains("delivery or typing is still in progress", refused.Message);
         Assert.Equal(0, Volatile.Read(ref stops));
+        Assert.Equal(0, Volatile.Read(ref probesAbandoned));
         using var next = gate.TryEnterDelivery();
         Assert.NotNull(next);
     }

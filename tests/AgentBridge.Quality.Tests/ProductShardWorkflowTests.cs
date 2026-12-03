@@ -45,7 +45,10 @@ public sealed class ProductShardWorkflowTests
     [InlineData("- { os: windows-11-arm, shard: 4 }", "- { os: windows-11-arm, shard: 1 }")]
     [InlineData("needs: [plan, product]", "needs: [product]")]
     [InlineData("product-complete:\n    needs: [plan, product]\n    if: always()", "product-complete:\n    needs: [plan, product]\n    if: success()")]
-    [InlineData("run: ./quality/product-shard-gate.ps1 -Results \"$env:RUNNER_TEMP/product-results\"", "run: echo skipped")]
+    [InlineData("run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-shard-gate --results \"$RUNNER_TEMP/product-results\"", "run: echo skipped")]
+    [InlineData("- run: dotnet build tools/AgentBridge.Quality -c Release\n", "- run: echo skipped\n")]
+    [InlineData("- run: dotnet build tools/AgentBridge.Quality -c Release\n", "- if: success()\n        run: dotnet build tools/AgentBridge.Quality -c Release\n")]
+    [InlineData("- run: dotnet build tools/AgentBridge.Quality -c Release\n", "- continue-on-error: true\n        run: dotnet build tools/AgentBridge.Quality -c Release\n")]
     [InlineData("PRODUCT_OS: ${{ needs.plan.outputs.product-os }}", "PRODUCT_OS: '[\"ubuntu-latest\"]'")]
     public void Runtime_partition_and_complete_gate_cannot_silently_drop_selected_work(string from, string to)
     {
@@ -78,6 +81,9 @@ public sealed class ProductShardWorkflowTests
         Assert.Equal("always()", record["if"].ToString());
         Assert.Equal("${{ job.status }}", ((YamlMappingNode)record["env"])["PRODUCT_STATUS"].ToString());
         Assert.StartsWith("dotnet build-server shutdown", record["run"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("$shutdown = $LASTEXITCODE", record["run"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("status = $(if ($shutdown) { 'failure' } else { $env:PRODUCT_STATUS })", record["run"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("ConvertTo-Json | Set-Content \"$out/result.json\"", record["run"].ToString(), StringComparison.Ordinal);
         Assert.EndsWith("exit $shutdown\n", record["run"].ToString().Replace("\r\n", "\n", StringComparison.Ordinal), StringComparison.Ordinal);
     }
 }

@@ -295,16 +295,26 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     // A launch's token is issued before its process exists, so it is bound to none and answers to
     // nobody until Bind. Launched agents may read only: the agents policy (§5.1) widens that later.
     public string? Prepare(string session, string launchId, int depth = 1) => Mint(session, launchId, 0, default, AgentProtocol.ScopeRead, depth);
+    // read+reply+launch for a person's launch that ticked May start agents (#2777); LaunchService asks only after the machine switch and the person's tick.
+    public string? PrepareScoped(string session, string launchId, string scope) =>
+        scope == AgentProtocol.ScopeReadReplyLaunch ? Mint(session, launchId, 0, default, scope, depth: 0) : throw new ArgumentException("the only scope a launch can ask for is read+reply+launch", nameof(scope));
     public string PrepareFleet(string session, string launchId) => Mint(session, launchId, 0, default, AgentProtocol.ScopeReadReply, depth: 1);
 
     // Called only by the person-authorized management path, never a remote/agent operation.
     // No token is returned. Both hashes stand until a successful fleet read retires the old one.
-    public (AgentCredential Credential, string Path) MintScript(string name, TimeSpan? lifetime = null, string? task = null, IReadOnlyList<string>? files = null)
+    public (AgentCredential Credential, string Path) MintScript(string name, TimeSpan? lifetime = null, string? task = null, IReadOnlyList<string>? files = null,
+        IReadOnlyList<string>? shown = null)
     {
         var now = time.GetUtcNow();
         var credential = AgentCredential.Script(BlobFormat.Base64Url(RandomNumberGenerator.GetBytes(16)), machine, name, now, lifetime);
-        if (task is not null) { credential = credential with { ScheduledTask = ScriptTaskBinding.Pin(task, files ?? [],
-            tasks ?? throw new InvalidOperationException("refused: this host cannot check scheduled tasks")) }; }
+        if (task is not null)
+        {
+            var binding = ScriptTaskBinding.Pin(task, files ?? [], tasks ?? throw new InvalidOperationException("refused: this host cannot check scheduled tasks"));
+            // The app's press shows the person the files the token can reach; what the host reads and pins now must be exactly those (null: a caller that showed nothing, as the CLI).
+            if (shown is not null && !binding.Files.Select(f => f.Path).SequenceEqual(shown, StringComparer.OrdinalIgnoreCase))
+            { throw new InvalidOperationException("refused: the files this task pins differ from what was shown; nothing was minted"); }
+            credential = credential with { ScheduledTask = binding };
+        }
         lock (gate)
         {
             if (problem is not null) { throw new InvalidOperationException("agent credentials are unavailable"); }

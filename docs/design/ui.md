@@ -581,7 +581,7 @@ easing in, its duration out, and how far it travels.
 | Toast and banner | In-app toasts; banners such as a new version being ready (a machine going offline is never a banner, §6.1, #950) | The event it reports | It slides 12 in from its edge and fades in, and what is below eases down to make room (Easing aside). It leaves the same way, quicker, and what was below eases back | `toast`: standard, decelerate; fast out; small | Windows: `InfoBar` with the tokens, on leaving too. PWA: the tokens on the banner coming in; a leaving one's copy, which nothing can find or tap, goes back the way it came, and the space eases closed over `shift`. System notifications are each OS's own | Cross-fade |
 | Sheet | The delegate sheet on iOS (§6.3), and any phone sheet | Opening a delegate; dragging between detents; dismissing | The sheet rises from the bottom edge and the scrim fades in. While dragged it follows the finger with no easing, and on release it settles at the nearest detent | `sheet`: emphasis, decelerate; standard out | iOS: `.sheet` with `.presentationDetents([.medium, .large])` and the system's spring. Android: `ModalBottomSheet`. PWA: the tokens on transform | Cross-fade at the detent. A drag still follows the finger |
 | Menu and flyout | The row menu, Sort, the overflow menu, flyouts | A click, a long press, Shift+F10 or the menu key | It fades in and settles 4 from its anchor. Choosing an item acts at once, and the menu fades out | `menu`: fast, decelerate; fast out; nudge | Windows: `MenuFlyout`'s own. PWA: the tokens, on a popover where supported. Apple and Android: the system menus | Instant |
-| Scroll to a question | The open session's conversation, and the list when a notification opens a session | A question arrives while the person is at the end of the conversation; a toast, the tray, the menu bar, a waiting row or (in the PWA, until #253 reaches it) a Needs you entry opens a session; Jump to latest is chosen (§6.4), which scrolls to the end as the person asked, scrolled back or not | The view scrolls smoothly to the question or the row. It never scrolls a conversation the person has scrolled back through (a response growing below on its own doesn't count: the reader is still at its end), is touching, or has the pointer over, nor one in a page or app in the background. For 500 ms after a question appears in a conversation on screen (arriving, shown as its session opens, shown again as its tab, the Sessions page or the app comes back (the window taking the focus back included, visible all along or not), moved as the inspector is shown or hidden or the window crosses a layout width, moved where it is by anything above it changing height (the title wrapping, a tool line, the response, the reasoning or your message, a kept draft dismissed or an answer's receipt going, the delegate strip or a banner appearing or going), by the conversation being pulled back as it gets shorter, or sideways as the window or a pane is narrowed or widened, or becoming answerable as its machine's hold lifts or its machine starts taking answers), or is scrolled into view (a notification's answer focused included), a click or tap on its choices, Approve once, Deny or Send is ignored, so a click already on its way to what was there can't answer it. Needs you's Approve once, Deny and Resend wait the same way after the lane changes (an entry arriving, going or moving, and its answers moved by an entry above growing as its answer goes, by anything above the lane changing height, a banner or the app bar appearing included, or by the list being pulled back as rows below get shorter or go while it is scrolled to its end; an answer's status appearing below the last answers, or the list scrolling, moves nothing and doesn't restart it) or comes back on screen, and while a session opened from it scrolls the list to its row. A smooth scroll to it counts from where it comes to rest; a scroll the person makes after that doesn't restart the wait, unless something above the answers changes height in the same moment, which counts as a move (the scroll and the move can't be told apart). A scroll pulled back to its end (what it scrolls got shorter, or it got taller) is never set aside as the person's: it counts as a move. A click or tap on an answer first reads where the answers are: moved since they were last read (an update drawn in the moment before the click), or unreadable, the click is ignored and the wait starts. A key acts at once | `scroll`: emphasis, standard | Windows: `StartBringIntoView` with `AnimationDesired`; the answers' places read after each layout pass and scroll (`AnswerWatch`) and as a pointer presses one, setting aside only a scroll the person makes (a wheel, a finger, a key or the scroll bar). PWA: `scrollIntoView` with smooth behaviour, at the browser's pace; the places read on `ResizeObserver` and scroll events (`watchMoves`) and as a click comes. Apple: `ScrollViewReader`. Android: `animateScrollToItem` | Instant: a jump |
+| Scroll to a question | The open session's conversation, and the list when a notification opens a session | A question arrives while the person is at the end of the conversation; a toast, the tray, the menu bar, a waiting row or (in the PWA, until #253 reaches it) a Needs you entry opens a session; Jump to latest is chosen (§6.4), which scrolls to the end as the person asked, scrolled back or not | The view scrolls smoothly to the question or the row. It never scrolls a conversation the person has scrolled back through (a response growing below on its own doesn't count: the reader is still at its end), is touching, or has the pointer over (a pinned end still keeps the end as the question grows it, §6.4, #4243), nor one in a page or app in the background. For 500 ms after a question appears in a conversation on screen (arriving, shown as its session opens, shown again as its tab, the Sessions page or the app comes back (the window taking the focus back included, visible all along or not), moved as the inspector is shown or hidden or the window crosses a layout width, moved where it is by anything above it changing height (the title wrapping, a tool line, the response, the reasoning or your message, a kept draft dismissed or an answer's receipt going, the delegate strip or a banner appearing or going), by the conversation being pulled back as it gets shorter, or sideways as the window or a pane is narrowed or widened, or becoming answerable as its machine's hold lifts or its machine starts taking answers), or is scrolled into view (a notification's answer focused included), a click or tap on its choices, Approve once, Deny or Send is ignored, so a click already on its way to what was there can't answer it. Needs you's Approve once, Deny and Resend wait the same way after the lane changes (an entry arriving, going or moving, and its answers moved by an entry above growing as its answer goes, by anything above the lane changing height, a banner or the app bar appearing included, or by the list being pulled back as rows below get shorter or go while it is scrolled to its end; an answer's status appearing below the last answers, or the list scrolling, moves nothing and doesn't restart it) or comes back on screen, and while a session opened from it scrolls the list to its row. A smooth scroll to it counts from where it comes to rest; a scroll the person makes after that doesn't restart the wait, unless something above the answers changes height in the same moment, which counts as a move (the scroll and the move can't be told apart). A scroll pulled back to its end (what it scrolls got shorter, or it got taller) is never set aside as the person's: it counts as a move. A click or tap on an answer first reads where the answers are: moved since they were last read (an update drawn in the moment before the click), or unreadable, the click is ignored and the wait starts. A key acts at once | `scroll`: emphasis, standard | Windows: `StartBringIntoView` with `AnimationDesired`; the answers' places read after each layout pass and scroll (`AnswerWatch`) and as a pointer presses one, setting aside only a scroll the person makes (a wheel, a finger, a key or the scroll bar). PWA: `scrollIntoView` with smooth behaviour, at the browser's pace; the places read on `ResizeObserver` and scroll events (`watchMoves`) and as a click comes. Apple: `ScrollViewReader`. Android: `animateScrollToItem` | Instant: a jump |
 | Reorder | The session list (#164, #592) | A touch hold then drag; a mouse or pen drag; Alt+↑/↓; Move up or Move down; a screen reader's move action; an order change during a return's grace (§6.1, #950) | The whole card lifts, then follows the pointer 1:1 with no easing. Its neighbours ease one slot aside, leaving a card-sized gap where it will land: no insertion line. The order commits at release; the card settles into the gap and lowers. A key, menu or screen-reader move trades the moved card and its neighbours together, without a lift. Automatic return updates use the move, never the lift; return-grace order changes retarget changed rows from their drawn places. Only rows whose places changed move | `reorder`: standard, standard | Windows: pointer-driven in-list drag, Composition `Translation`, not OLE drag, its ghost or caption, nor `ReorderThemeTransition`. PWA: Pointer Events and transforms with frame-coalesced FLIP, not HTML5 drag-and-drop. Apple and Android: system list drag mapped to this contract | Instant gap, neighbours, drop and cancel. Only the held card follows the pointer |
 | Collapse | A phone's session header (§6.2, #620) | Scrolling the conversation up 64 or down 32 in one direction, mid-conversation; a tap on the bar's title; focus moving into the header | The header slides down over the conversation, or back up under the bar. The conversation never moves. Near the top there is no motion of its own: the header rides with the scroll | `collapse`: standard, standard | PWA: the tokens on transform. Apple: the large title's own collapse. Android: the top app bar's scroll behaviours | Cross-fade |
 
@@ -881,6 +881,9 @@ launch lineage may come later, on top of this, once hosts report it.
   on the header on a desktop, the sheet's field on a phone), makes the group at the foot of
   your groups, expanded, and moves the row into it. A name is 1–40 characters after trimming,
   shown as plain text, and unique among your groups ignoring case; at most 32 groups.
+  *Windows (#1618 G5b):* the row menu has Move to group (each group with its count, the row's own checked, then
+  New group…) and Remove from group for a grouped row; Create stays off, with the reason shown, for an empty or duplicate
+  name. The moved row keeps focus; focus going to a collapsed group's header is not built yet.
 - **Where a moved row lands:** Move to group, a drop on a header, or New group… put the row
   at the top of the group. A row moved into a collapsed group leaves its place as §5.3's
   Arriving and leaving says, and keyboard focus goes to that group's header, whose name says
@@ -906,7 +909,8 @@ launch lineage may come later, on top of this, once hosts report it.
   **CHANGE C6 (canonical reconciliation):** sort choice does not roam, as #759's
   canonical record design already specifies.
 - **A resumed session keeps its group by its resume lineage.** A session's membership outlives
-  its ending: it is kept for 30 days after the session was last listed, so a resume finds it.
+  its ending: it is kept for 30 days after the session was last listed, so a resume finds it;
+  expiry waits for its machine's complete list.
   - Resumed on its own machine, by anyone (a client's `session.launch` with `resume`, or at the
     machine), it keeps its id (v1-launch.md), so its key is unchanged: it goes back to its
     group, at the top, whether or not this client saw the launch.
@@ -1795,8 +1799,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   widen pin-release exemptions or override active navigation, scrolling or holds.
   Windows tracks synchronous pane/list measure, arrange and forced measurement ownership
   separately from reader movement, so their offset coercion does not consume the end pin.
-  Native last-item anchoring follows only an unheld pin and yields to reader custody;
-  an SDK intermediate layout event alone does not establish that custody.
+  Native last-item anchoring follows the pin and yields to reader custody and to a finger, pan
+  or press; an SDK intermediate layout event alone does not establish that custody. A pointer
+  merely over the transcript does not hold the end (#4243), though it still holds back a
+  question's bring-into-view.
   Restores recheck session, release and hold state after measurement before moving the view.
   Leading retained latest-response trims own their list anchor and invalidate earlier queued
   numeric restores, but not stored-row or end corrections; plain appends preserve prior restores.
@@ -1821,11 +1827,17 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   cancels it in flight; a wheel event that raises no view change lets go after 250 ms (#4243). A wheel
   turned toward the edge the view is already at (down at the end) leaves the pin and the view alone, so a
   reply streaming in is still followed (#4313).
+  A downward wheel at a pinned end retains that direction until its final view event or the same
+  250 ms lapse: a delayed backward SDK landing (including 20 px with no extent change) is not a reader
+  retreat. It keeps the pin and is corrected even under the pointer; scrolling away, pressing the
+  scrollbar or requesting navigation cancels that intent immediately (#4243). Another downward notch
+  before the correction settles retains the end destination while still waiting out its scrolling hold.
   The person's own scroll landing on the very end (wheel, arrow, key) re-engages the pin (#4243).
-  End-following also waits while a finger is down or the pointer is over or pressed in the
+  End-following also waits while a finger is down or a mouse button or pen is pressed in the
   conversation, then follows the latest measured end when the last hold ends, if still pinned;
-  under the pointer it still undoes a layout move back from the end while pinned, which would
-  otherwise land the view a viewport short and loop as the wheel spins (#4243).
+  a pointer merely over it holds nothing, so a reply (or a question) growing the end under the
+  mouse is followed (#4243). Under a hold it still undoes a layout move back from the end while
+  pinned, which would otherwise land the view a viewport short and loop as the wheel spins (#4243).
   A held end-pinned view stops the older-prepend timer until the last hold ends, so no prepend lacks its end correction.
   Opening another session still places its latest reply despite an inherited hold; subsequent
   scrolling or navigation cancels that queued placement. Unloading or replacing the session
@@ -2835,7 +2847,12 @@ Collaboration (§6.7) keeps its own section, after Accounts, whose Devices it fo
     list can't be read.
 - **Dev Box keep-awake** is shown only on a Dev Box, Off by default, with its consequence on
   its row ("Signs in with az login · an awake Dev Box keeps billing").
-- **Workspaces and trust** is **Parked (#699)**, except its two answer toggles, which ship
+- **Workspaces and trust** remains mostly **Parked (#699)**. **Project folders > Add folder...**
+  now uses the local Windows folder picker and an explicit **Approve folder** confirmation
+  (Cancel default), showing the full path, optional label and exact-folder scope. It calls
+  the existing person-only backend; no remote approval, automatic restart or CLI trust is
+  implied. Saved approvals require a safe host restart and reloading launch choices.
+  Listing/removal and subfolder scope remain parked. Its two answer toggles ship
   today on Settings' page: "Let this app and my devices approve Copilot permission prompts",
   On by default, and "Answer folder-trust questions from my devices", Off by default. The
   rest of this item is the parked design, kept for when #699 resumes: four groups, each a
@@ -2871,7 +2888,10 @@ above the agent rows (§6.9). It reads the same readiness as the rows, names the
 adds no host operation. "Sign in to the CLI itself" is always **Yours to check**, because the host
 cannot verify it yet (#691). The list hides once every step is Done, Yours to check or Optional. Each
 step is read to a screen reader with its state and position first, for example "Next, step 3 of 6,
-Connect its hooks". The *Start a new session* step is also Done once the host's own new-session test of an installed agent has passed (slice 3, #715). The stepper below replaces it.
+Connect its hooks". The *Verify selected agents* step is Done only when at least one agent is selected
+and every selected agent is installed, has completed hook setup with eligible current hook status,
+and has fresh, complete, correlated verification of its latest new-session test on the connected
+current host (less than ten minutes old; slice 3, #715). The stepper below replaces it.
 
 Settings with a guide. Six steps, in a stepper that **replaces Settings' own pane** while setup
 runs; the app rail stays, with Settings selected, so Sessions and Fleet are one click away
@@ -3798,7 +3818,13 @@ they are un-parked.
   and a centred search box. System caption buttons.
 - **Search:** finds sessions on every machine by the words of their title, repository, branch,
   agent or machine, titles starting with them first, then the most recently updated, whatever
-  machine the list shows, and opens the one chosen as a notification does.
+  machine the list shows, and opens the one chosen as a notification does. It finds a session by its
+  **id** too (owner request 09:33 PT Nov 24): the full GUID, or any prefix of 4 or more hex
+  characters (`0287fdf0`, `0287-fdf0`), in any case, with or without dashes. An id match shows the
+  session even when no word of its title matches, and lists it first, so newer title matches never
+  push it past the box's cap; fewer than 4 hex characters match names only. The phone app's
+  sessions-list search matches ids by the same rule (`pwa/js/session-id-search.js`), in the list's
+  own order.
 - **Navigation:** a compact `NavigationView` rail (Sessions, Fleet, Launch, Usage;
   Settings at the foot) with a selection pill. Settings opens its one page (§6.9). **Not built
   yet (#384 slice 5):** Settings' own pane of sections beside the rail, which first-run

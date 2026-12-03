@@ -122,7 +122,7 @@ public sealed partial class SessionView
         {
             panning = false;
             follow.PanEnded();
-            // The pointer over the conversation keeps the hold, so no HoldEnded follows: a landing short of the end is put back here.
+            // The grip's end follows a pinned end (HoldEnded); a landing short of the end is put back here too, once it is laid out.
             if (endLost) { DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowPinnedEnd); }
         };
         HookConversationInput(scroll);
