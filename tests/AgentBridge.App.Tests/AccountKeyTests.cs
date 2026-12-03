@@ -4,7 +4,7 @@ using AgentBridge.App.Core;
 using AgentBridge.Roster;
 using Xunit;
 
-public sealed class AccountKeyTests
+public sealed partial class AccountKeyTests
 {
     static readonly JsonNode V = JsonNode.Parse(File.ReadAllText(
         Path.Combine(AppContext.BaseDirectory, "fixtures", "account-key.json")))!;
