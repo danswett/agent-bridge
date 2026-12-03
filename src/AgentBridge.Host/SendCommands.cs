@@ -17,7 +17,7 @@ public static class SendCommands
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null);
 
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
-        string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader? input = null)
+        string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader? input = null, Func<Stream>? standardInput = null)
     {
         var sent = false;
         var byId = args.Contains("--session-id");
@@ -56,7 +56,9 @@ public static class SendCommands
             if (textFile is not null)
             {
                 using var file = textFile == "-" ? null : File.OpenText(textFile);
-                var reader = file ?? input ?? Console.In;
+                using var stdin = textFile == "-" && input is null
+                    ? new StreamReader(standardInput?.Invoke() ?? Console.OpenStandardInput(), new UTF8Encoding(false, true), true, leaveOpen: true) : null;
+                var reader = file ?? input ?? stdin!;
                 var buffer = new char[LiteAgentSend.MaxText + 1];
                 text = new string(buffer, 0, await reader.ReadBlockAsync(buffer, 0, buffer.Length));
             }

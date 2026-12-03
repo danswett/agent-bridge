@@ -43,7 +43,7 @@ An urgent reason is required, nonblank, at most 256 characters, with no controls
 Use `--text=<text>` or `--reason=<reason>` for literal values (including leading `--`); everything after the first `=` is preserved.
 
 `agent-bridge-host send --session-id <id> --text-file - [--machine <device-id>]
-[--urgent --reason <text>] [--profile <name>]` reads text verbatim from stdin;
+[--urgent --reason <text>] [--profile <name>]` reads UTF-8 text verbatim from stdin;
 `--text-file <path>` reads a UTF-8 file instead. Choose exactly one text source.
 The existing 4096-character and control-character limits still apply.
 The ID may be a node, its bare 16 lowercase hex digits, or an exact published

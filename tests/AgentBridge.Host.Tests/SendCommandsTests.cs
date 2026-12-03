@@ -184,6 +184,22 @@ public sealed class SendCommandsTests
         finally { if (File.Exists(path)) { File.Delete(path); } }
     }
 
+    [Fact]
+    public async Task Piped_bytes_are_decoded_as_utf8_not_the_windows_console_code_page()
+    {
+        const string text = "\u00e9 \u6f22\u5b57 \ud83d\ude80\r\n";
+        using var bytes = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text));
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op == "fleet.find") { return Task.FromResult(Found()); }
+            if (op == LiteAgentSend.Op) { Assert.Equal(text, JsonSerializer.SerializeToElement(data).GetProperty("text").GetString()); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }, standardInput: () => bytes));
+        SingleReply(output);
+    }
+
     [Theory]
     [InlineData("--session-id", "display name", "--text", "hello")]
     [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--text-file", "-")]
