@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality.Tests;
@@ -84,7 +85,7 @@ public sealed class PublicResultIdentityPolicyTests
     {
         var identity = new PublicResultIdentityContext("Ambernode", "Cobaltnode", "Jaderunner",
             "Saffronuser", "Indigouser", "Silveruser");
-        var value = "By_" + token.ToUpperInvariant();
+        var value = "By_" + token.ToUpper(CultureInfo.CurrentCulture);
         AssertRoles(value, default, true);
         AssertRoles(value, identity, false);
         Assert.False(PublicResultIdentityPolicy.IsAssemblyName(value + ".dll", identity));
@@ -92,7 +93,7 @@ public sealed class PublicResultIdentityPolicyTests
 
     [Theory]
     [InlineData("Cinder", false)]
-    [InlineData("cInDeR", false)]
+    [InlineData("cinDeR", false)]
     [InlineData("By_Cinder", false)]
     [InlineData("Cinder_Case", false)]
     [InlineData("By_Cinder_Case", false)]
@@ -209,28 +210,54 @@ public sealed class PublicResultIdentityPolicyTests
     }
 
     [Theory]
-    [InlineData("vm1", false)]
-    [InlineData("VM42", false)]
-    [InlineData("By_vM007", false)]
-    [InlineData("vm3_Case", false)]
-    [InlineData("Xvm3", true)]
-    [InlineData("vm3X", true)]
-    [InlineData("vm", true)]
-    [InlineData("vm\u0663", true)]
-    [InlineData("\u03a9vm3", true)]
-    [InlineData("vm3\u03a9", true)]
-    [InlineData("\u0661vm3", true)]
-    [InlineData("vm3\u0661", true)]
-    [InlineData("A\u0301vm3", false)]
-    [InlineData("vm3\u0301", false)]
-    public void Numbered_virtual_machine_words_are_refused(string value, bool allowed)
+    [InlineData("en-US")]
+    [InlineData("tr-TR")]
+    public void Ordinary_private_witnesses_follow_the_current_culture(string culture)
+    {
+        var before = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+            foreach (var token in new[] { "Ambernode", "Cobaltnode", "Jaderunner", "Saffronuser", "Indigouser", "Silveruser" })
+                Every_supplied_identity_source_is_checked_in_every_role(token);
+            Private_words_use_letter_and_decimal_digit_boundaries("cinDeR", false);
+        }
+        finally { CultureInfo.CurrentCulture = before; }
+    }
+
+    public static TheoryData<string, bool, string, string> NumberedMachineCases()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(root,
+            "tests", "AgentBridge.Quality.Tests", "Fixtures", "public-result-identities.json")));
+        var fixture = document.RootElement;
+        var cases = fixture.GetProperty("cases");
+        Assert.Equal(14, cases.GetArrayLength());
+        var nestedClass = FixtureString(fixture.GetProperty("nestedClass"));
+        var assembly = FixtureString(fixture.GetProperty("assembly"));
+        var data = new TheoryData<string, bool, string, string>();
+        foreach (var row in cases.EnumerateArray())
+            data.Add(FixtureString(row.GetProperty("value")), row.GetProperty("allowed").GetBoolean(), nestedClass, assembly);
+        return data;
+    }
+
+    static string FixtureString(JsonElement element)
+    {
+        var value = Assert.IsType<string>(element.GetString());
+        Assert.NotEmpty(value);
+        return value;
+    }
+
+    [Theory]
+    [MemberData(nameof(NumberedMachineCases))]
+    public void Numbered_virtual_machine_words_are_refused(string value, bool allowed, string nestedClass, string assembly)
     {
         AssertRoles("A_" + value, default, allowed);
         // Combining marks are invalid assembly grammar regardless of identity.
         if (!value.Contains('\u0301'))
             Assert.Equal(allowed, PublicResultIdentityPolicy.IsAssemblyName(value + ".dll", default));
-        Assert.False(PublicResultIdentityPolicy.IsClassName("Pack.vm3+Inner", default));
-        Assert.False(PublicResultIdentityPolicy.IsAssemblyName("Pack-vm3.dll", default));
+        Assert.False(PublicResultIdentityPolicy.IsClassName(nestedClass, default));
+        Assert.False(PublicResultIdentityPolicy.IsAssemblyName(assembly, default));
     }
 
     static void AssertRoles(string value, PublicResultIdentityContext identity, bool allowed)
