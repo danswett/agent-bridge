@@ -52,6 +52,8 @@ public interface ISessionLauncher
     IReadOnlyList<Started> LaunchedProcesses() => [];
 
     bool LaunchedSession(string session, SessionProcess? process) => false;
+    // Available while RequestRegistered handlers run, including transcript-confirmed late registration.
+    bool RegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
 
     // launch.trust.answer, for a person whose signed command the caller has checked: answers a
     // folder-trust question a launched agent is waiting on (trust, or quit).
@@ -79,6 +81,9 @@ public sealed class LaunchServiceOptions
     // The coordinator roles the person listed in agents.resume.roles, read when a launch names one. Null or empty: not checked (the role is
     // recorded and has no authority until a person lists it). Listed: a person's launch naming another role is a typo, refused with the list.
     public Func<IReadOnlyList<string>>? CoordinatorRoles { get; init; }
+    // Whether the machine's agent launch switch is on (agents.enabled and agents.launch.enabled). Null or false: off, so a launch cannot give a session the
+    // agent launch scope (the May start agents tick, #2777) and launch.options does not offer the tick.
+    public Func<bool>? AgentLaunchOn { get; init; }
     public bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
     public bool HomeAssistantEnabled { get; init; }
     public Uri? HomeAssistantBaseUrl { get; init; }
@@ -228,6 +233,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly ILaunchCredentials? credentials;
     readonly ILaunchAccount? launchAccount;
     readonly List<Pending> pending = [];
+    readonly Dictionary<Guid, Started> registering = [];
     // Launches no longer followed whose process still runs with no session, at a question only a person at the
     // machine answers (#4742), each as it is listed from then on. Under pendingGate.
     readonly List<(Pending Launch, TrustQuestion Listed)> leftAsking = [];
@@ -292,6 +298,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public bool LaunchedSession(string session, SessionProcess? process) => provenance.Contains(session, process);
 
+    public bool RegisteredLaunch(Guid request, string session, SessionProcess? process)
+    {
+        Started? launch;
+        lock (pendingGate) { launch = registering.GetValueOrDefault(request); }
+        return launch is not null && process is { Id: > 0, StartedAt: not null }
+            && starter.Owns(launch, process.Id) == true && provenance.Matches(request, session, process);
+    }
+
     // agent-ha-bridge's $script:BridgeResumeCacheLimit: how many of the newest sessions in
     // approved folders it caches, and so decides the resume labels over.
     const int KindsAmong = 200;
@@ -340,6 +354,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public async Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => (await OptionsResolvedAsync(cancellationToken)).Options;
 
+    public async Task<LaunchOptions> NewLaunchOptionsAsync(CancellationToken cancellationToken = default) =>
+        (await ResolveAsync(cancellationToken, listResumable: false)).Options;
+
     // OptionsAsync with what was left out kept on the result (client-visible disclosure is #95 S2 to S4).
     internal async Task<Resolved> OptionsResolvedAsync(CancellationToken cancellationToken = default)
     {
@@ -369,13 +386,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var executables = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var l in Launchers.All)
         {
+            ct.ThrowIfCancellationRequested();
             if (locator.Find(l, Config.Agent(l.Id)) is { } exe) { executables[l.Id] = exe; }
         }
+        ct.ThrowIfCancellationRequested();
         var lookupMs = Lap();
         var live = source.Snapshot();
         var agents = new List<LaunchAgent>();
         foreach (var l in Launchers.All.Where(l => executables.ContainsKey(l.Id)))
         {
+            ct.ThrowIfCancellationRequested();
             var (models, efforts, contexts, defaults) = Tuning(l, live);
             IReadOnlyList<string>? profiles = null;
             string? profile = null;
@@ -401,6 +421,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             });
         }
 
+        ct.ThrowIfCancellationRequested();
         var workspaces = Config.Workspaces
             .Where(w => Folders.Physical(w.Path) is { } p && !options.IsSystemDirectory(p))
             .Select(w => new LaunchWorkspace { Label = w.Label, Path = w.Path, Isolate = w.Isolate ? true : null })
@@ -435,6 +456,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Resumable = resumableList,
             Defaults = new LaunchDefaults { Agent = defaultAgent, Workspace = defaultWorkspace, Permissions = Config.Permissions },
             Busy = BusyReason(status: true),
+            AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumablePending = pending ? true : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
@@ -453,6 +475,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
             log($"launch.options: lookup {lookupMs} ms ({executables.Count} launchers), profiles {profilesMs} ms, resumable {resumableMs} ms ({result.Resumable.Count} sessions, {(pending ? "scan still running" : "from the last scan")})");
         }
+        ct.ThrowIfCancellationRequested();
         return new Resolved(result, executables, [.. entries.Select(e => e.Entry)], omitted);
     }
 
@@ -818,6 +841,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool IsFleetWorker(string session, SessionProcess? process) => provenance.IsFleetWorker(session, process);
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
+    public string? LaunchAgentScope(string session) => provenance.ScopeOf(session);
     public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);
     public string? DisplayRoleOf(string session, SessionProcess? process) => provenance.DisplayRoleOf(session, process);
     public LaunchConfig FleetConfig => Config;
@@ -912,7 +936,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
-        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null);
+        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null);
 
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
@@ -939,6 +963,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
             if (request.CoordinatorRole is not null && (fleet || peer.StartsWith("agent:", StringComparison.Ordinal)))
             { return Refused("a coordinator role is for a person's launch, not an agent's or a script's"); }
+            if (request.AgentScope is not null && (fleet || peer.StartsWith("agent:", StringComparison.Ordinal)))
+            { return Refused("an agent scope is for a person's launch, not an agent's or a script's"); }
+            if (request.AgentScope is not null && options.AgentLaunchOn?.Invoke() != true)
+            { return Refused("agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope"); }
             if (request.CoordinatorRole is { } named && options.CoordinatorRoles?.Invoke() is { Count: > 0 } listed && !listed.Contains(named, StringComparer.Ordinal))
             { return Refused($"'{named}' is not a coordinator role this machine lists in agents.resume.roles; use one of: {string.Join(", ", listed)}"); }
             var settings = string.Join(", ", new[] { ("agent", request.Agent), ("workspace", request.Workspace), ("resume", request.Resume), ("profile", request.Profile), ("model", request.Model), ("effort", request.Effort), ("context", request.Context), ("permissions", request.Permissions) }
@@ -1146,7 +1174,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var allowAll = (r.Permissions ?? Config.Permissions) == LaunchProtocol.AllowAll;
 
         return (new Plan(launcher, resolved.Executables[launcher.Id], directory, workspace?.Label, workspace?.Isolate == true ? workspace : null, resume, where,
-            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole), null);
+            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope), null);
     }
 
     // No account checker is a refusal, not a pass: production always wires one, and a launch must
@@ -1398,18 +1426,21 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             else
             {
                 provenance.Preparing(key, sessionId, fleet ? "fleet" : null,
-                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole);
+                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope);
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;
+            if (plan.AgentScope is not null && options.AgentLaunchOn?.Invoke() != true)
+            { provenance.Abandon(key); return Refused("agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope"); }
             if (credentials is not null && sessionId.Length > 0)
             {
-                try { environment[Launchers.TokenVariable] = fleet ? credentials.PrepareFleet(sessionId, launchId) : credentials.Prepare(sessionId, launchId, depth); credentialIssued = environment[Launchers.TokenVariable] is not null; }
+                try { environment[Launchers.TokenVariable] = fleet ? credentials.PrepareFleet(sessionId, launchId) : plan.AgentScope is { } wider ? credentials.PrepareScoped(sessionId, launchId, wider) : credentials.Prepare(sessionId, launchId, depth); credentialIssued = environment[Launchers.TokenVariable] is not null; }
                 catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
                 {
                     log($"launch {Short(key)}: no agent credential was issued: {e.GetType().Name}");
                 }
             }
+            if (plan.AgentScope is not null && !credentialIssued) { provenance.Abandon(key); return Refused("the agent launch scope could not be given: no credential was issued for this session"); }
             if (fleet && !credentialIssued) { provenance.Abandon(key); return Refused("a read+reply fleet worker credential could not be issued"); }
             // #3644: the worktree check passes Codex, and a grant's launch or an agent's has no fleet flag. None may start a Codex
             // with no worker credential, whatever permissions it asks.
@@ -1889,7 +1920,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Noted(p, id);
             Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
-            RequestRegistered?.Invoke(p.Key, id);
+            lock (pendingGate) { registering[p.Key] = p.Started; }
+            try { RequestRegistered?.Invoke(p.Key, id); }
+            finally { lock (pendingGate) { registering.Remove(p.Key); } }
         }
         if (result.Outcome == LaunchOutcome.Failed)
         {

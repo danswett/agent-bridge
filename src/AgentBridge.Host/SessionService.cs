@@ -53,10 +53,11 @@ public sealed class SessionService
     public SessionDrivers? Drivers { get; init; }
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Fleet.FleetNames? FleetNames { get; init; }
-    internal Func<string, SessionQueue>? PendingQueue { get; init; }
+    internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
+    internal FleetAutoLaunch? FleetAutoLaunch { get; set; }
     internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result) => launcher?.PublishAlias(principal, request, source, result);
     internal object LaunchStatus(JsonElement data, bool list)
     {
@@ -332,6 +333,8 @@ public sealed class SessionService
                 return await LiteReceiver.ServeAsync(secure, data, CancellationToken.None);
             case FleetRemoteLaunch.Op when FleetRemoteLaunch is not null && channel is SecureChannel secure:
                 return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
+            case FleetAutoLaunch.Op when FleetAutoLaunch is not null && channel is SecureChannel secure:
+                return await FleetAutoLaunch.ProbeAsync(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
                 return LiteKill.HandleKill(Lite.LiteChannel.Of(secure), data);
             // A person's device through the relay, with a command it signed. Never this machine's
@@ -363,7 +366,17 @@ public sealed class SessionService
                     var session = source.Get(id);
                     if (session is null) { return new { missing = true }; }
                     if (String(data, "include") != "queue") { return session; }
-                    var queue = PendingQueue?.Invoke(id) ?? SessionQueue.Unavailable;
+                    string? Option(string name)
+                    {
+                        if (!data.TryGetProperty(name, out var value) || value.ValueKind == JsonValueKind.Null) { return null; }
+                        if (value.ValueKind != JsonValueKind.String || value.GetString() is not { Length: > 0 and <= 256 } text)
+                        { throw new ArgumentException(name + " must be a nonempty string of at most 256 characters"); }
+                        return text;
+                    }
+                    var cursor = Option("queueCursor"); var request = Option("queueRequest");
+                    if (cursor is not null && request is not null || request is not null && !Guid.TryParseExact(request, "D", out _))
+                    { throw new ArgumentException("queueRequest must be a UUID and cannot accompany queueCursor"); }
+                    var queue = PendingQueue?.Invoke(id, cursor, request) ?? SessionQueue.Unavailable;
                     return SessionBudget.Fit(session, SessionBudget.MaxSessionBytes - ProtocolJson.ByteCount(queue) - 16)
                         with { Queue = queue };
                 }

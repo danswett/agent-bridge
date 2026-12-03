@@ -185,17 +185,27 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         await Read();
         await heartbeat;
         var id = source.Sessions[0].Id;
-        foreach (var name in new[] { "Renamed", "", "Launch name" })
+        foreach (var name in new[] { "Renamed", "" })
         {
             var coalescing = clock.Expect(75);
-            if (name == "Launch name") { Assert.True(names.TryNameNew(source, id, name)); }
-            else { names.Rename(source, JsonSerializer.SerializeToElement(new { id, name })); }
+            names.Rename(source, JsonSerializer.SerializeToElement(new { id, name }));
             await coalescing;
             clock.Time.Advance(TimeSpan.FromMilliseconds(75));
             var row = (await Read()).GetProperty("sessions").EnumerateArray().Single(s => s.GetProperty("id").GetString() == id[..16]);
             Assert.Equal(name.Length > 0, row.TryGetProperty("name", out var value));
             if (name.Length > 0) { Assert.Equal(name, value.GetString()); }
         }
+        Assert.False(names.TryNameNew(source, id, "Must not resurrect"));
+        Assert.Null(names.Get(id));
+        Assert.Equal(2, commits);
+        Assert.False(sent.Reader.TryPeek(out _));
+        id = source.Sessions[1].Id;
+        var capturing = clock.Expect(75);
+        Assert.True(names.TryNameNew(source, id, "Launch name"));
+        await capturing;
+        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+        var captured = (await Read()).GetProperty("sessions").EnumerateArray().Single(s => s.GetProperty("id").GetString() == id[..16]);
+        Assert.Equal("Launch name", captured.GetProperty("name").GetString());
         Assert.False(names.TryNameNew(source, id, "Must not replace"));
         var path = Path.Combine(fixture.Root, FleetNames.FileName);
         File.Delete(path);

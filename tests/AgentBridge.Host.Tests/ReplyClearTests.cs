@@ -31,7 +31,8 @@ public sealed class ReplyClearTests
         h.RecordPrompt = row != "missing"; h.HelperPrompt = row == "helper";
         using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true },
             () => true, h.Gate, h.Replier, LaneScreens.Create(h.Source, h, TimeProvider.System),
-            "unused", h.Log.Add, open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
+            "unused", h.Log.Add, open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
+            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
         var id = Guid.NewGuid(); var sender = new DeliverySender("agent");
         Assert.Equal(DeliveryOfferState.Pending, lane.Offer(id, Id, sender, "one handoff", () => true).State);
         await lane.Screens.RefreshAsync(Id);
