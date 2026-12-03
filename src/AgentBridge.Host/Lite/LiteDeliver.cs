@@ -176,8 +176,13 @@ public sealed class LiteDeliver(
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
-        if (!await ComposerEmptyAsync(session, pid, busyQueue, ct))
-        { return Refused(session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty); }
+        var composer = await ComposerAsync(session, pid, busyQueue, ct);
+        if (composer.Idle != true || composer.Empty != true)
+        {
+            // Preserve legacy status-based wire codes: an idle target's screen refusal forbids HA fallback.
+            return Refused(session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty,
+                composer.Idle == false ? LiteRefusalCause.State : composer.Empty == false ? LiteRefusalCause.Composer : LiteRefusalCause.Other);
+        }
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.
         // A node id is resolved again: a sibling or a hold that appeared while the composer was read
         // makes it ambiguous now, whatever it named a moment ago.
@@ -385,7 +390,7 @@ public sealed class LiteDeliver(
         return true;
     }
     static bool Ready(Session s, bool busyQueue) => s.Question is null && (s.Status == SessionStatus.Idle ||
-        busyQueue && s.Status == SessionStatus.Working || CopilotDeliveryState.BackgroundWaitCandidate(s));
+        busyQueue && s.Status == SessionStatus.Working || SubmitGuard.BackgroundWaitCandidate(s));
 
     bool BusyQueueOn()
     {
@@ -398,16 +403,18 @@ public sealed class LiteDeliver(
     // Claude's box is found by its rules; it shows a suggested prompt in an empty box that a screen read
     // cannot tell from typed words, so it is held to what the replier checks: on screen, no command waiting.
     // Under a labeled top rule (#4791), as with strictClaude, it must be empty.
-    async Task<bool> ComposerEmptyAsync(Session session, int pid, bool strictClaude, CancellationToken ct)
+    async Task<(bool? Idle, bool? Empty)> ComposerAsync(Session session, int pid, bool strictClaude, CancellationToken ct)
     {
         try
         {
             var screen = await injector.ReadScreenAsync(pid, ct);
-            return screen.Rows is { } rows && (session.Agent == AgentKind.Claude
-                ? ClaudeComposer.Find(rows) is { } box && (strictClaude || box.Labeled ? box.Empty : !box.Content.StartsWith('/') && !box.Content.StartsWith('!'))
-                : CopilotInputBoxReader.Read(rows) is { Box: not null } read && CopilotDeliveryState.Ready(session, read.State));
+            if (screen.Rows is not { } rows) { return (null, null); }
+            if (session.Agent == AgentKind.Claude)
+            { return (Ready(session, strictClaude), ClaudeComposer.Find(rows) is { } box ? SubmitGuard.ComposerReady(session.Agent, box, strictClaude) : null); }
+            var read = SubmitGuard.ReadCopilot(rows);
+            return read.Readings(session);
         }
-        catch (Exception e) when (e is not OperationCanceledException) { return false; }
+        catch (Exception e) when (e is not OperationCanceledException) { log($"lite screen read failed: {e.GetType().Name}"); return (null, null); }
     }
 
     // The arm this delivery made, to put back only while it is still the one waiting.
