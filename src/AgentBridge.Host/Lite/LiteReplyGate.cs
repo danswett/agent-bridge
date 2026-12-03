@@ -13,6 +13,7 @@ public static class LiteCodes
 {
     public const string NotReplyTarget = "notReplyTarget";
     public const string Busy = "busy";
+    public const string LaneStopped = "laneStopped";
     public const string ComposerNotEmpty = "composerNotEmpty";
     public const string NoSuchSession = "noSuchSession";
     // A node id could not be resolved because session discovery is held (docs/design/reply-deduplication.md): the

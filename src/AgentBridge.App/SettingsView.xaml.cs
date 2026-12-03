@@ -35,6 +35,10 @@ public sealed partial class SettingsView : UserControl
     void OnViewModelChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (e.PropertyName is "" or nameof(SettingsViewModel.AgentOffers)) { AnnounceOffers(); }
+        if (e.PropertyName == nameof(SettingsViewModel.WorkspaceApprovalStatus))
+        {
+            DispatcherQueue.TryEnqueue(() => FrameworkElementAutomationPeer.CreatePeerForElement(WorkspaceApprovalStatusLine)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged));
+        }
     }
 
     // After the binding has put the new words in.

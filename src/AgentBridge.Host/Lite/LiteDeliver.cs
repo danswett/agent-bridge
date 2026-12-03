@@ -91,6 +91,8 @@ public sealed class LiteDeliver(
         if (lane is null && Composition is { } composition && (session is null || session.Agent == AgentKind.Copilot))
         {
             var resolved = composition.Resolve();
+            if (resolved.Status == LaneStatus.Stopped || resolved.Status == LaneStatus.Refused && !composition.Accepting)
+            { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
             if (resolved.Status == LaneStatus.Refused) { return Refused(LiteCodes.Busy, LiteRefusalCause.Journal); }
             lane = resolved.Scheduler;
         }
@@ -136,13 +138,16 @@ public sealed class LiteDeliver(
             // A false fence forbids new admission while Offer verifies the existing body's HMAC.
             if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false)); }
             if (query) { return Told(prior); }
+            if (Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         }
         if (lane is not null) { Resolve(); }
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
         if (priority.Priority == "urgent" && (lane is null || session.Agent != AgentKind.Copilot))
         { return Refused("urgent-unavailable"); }
         var stillAllowed = targetFence?.Invoke(id);
-        if (!await AllowedAsync(envelope, id)) { return Refused(LiteCodes.NotReplyTarget); }
+        var allowed = await AllowedAsync(envelope, id);
+        if (lane is not null && Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
+        if (!allowed) { return Refused(LiteCodes.NotReplyTarget); }
         // claudeBusyQueue (#3828): a working Claude is typed once and Claude Code queues it. Read once per send; a pending question still refuses.
         var busyQueue = session.Agent == AgentKind.Claude && BusyQueueOn();
         // Copilot and Claude only; Codex and unknown stay refused. The lane's handoff is Copilot's alone (the replier refuses it for Claude).
@@ -269,7 +274,7 @@ public sealed class LiteDeliver(
         }
     }
 
-    static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Reason)
+    static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? status.Reason)
     {
         Outcome = status.State switch
         {

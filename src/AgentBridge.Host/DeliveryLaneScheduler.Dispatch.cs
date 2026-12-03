@@ -5,7 +5,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 internal enum DeliveryOfferState { Pending, Queued, Unconfirmed, Delivered, Dropped, Refused }
-internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Reason = null);
+internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Reason = null, string? Code = null);
 
 internal sealed partial class DeliveryLaneScheduler
 {
@@ -18,7 +18,7 @@ internal sealed partial class DeliveryLaneScheduler
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
-        DeliveryQueueItem? durable = null)
+        DeliveryQueueItem? durable = null, Func<bool>? admitting = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || string.IsNullOrWhiteSpace(body))
@@ -38,6 +38,8 @@ internal sealed partial class DeliveryLaneScheduler
             bool Revoked() => revokedProof |= revoked?.Invoke() == true;
             if (Dispatch is null || Revoked() || !current())
             { return new(DeliveryOfferState.Refused, $"Target {target}: no dispatcher or revoked authority."); }
+            if (admitting?.Invoke() == false)
+            { return new(DeliveryOfferState.Refused, $"Target {target}: not accepting new offers."); }
             if (durable is not null && (durable.Request != request || durable.Target != target ||
                 durable.Sender != sender || durable.Body != DeliveryEnvelope.NormalizeBody(body)))
             { return new(DeliveryOfferState.Refused, $"Target {target}: invalid durable binding."); }

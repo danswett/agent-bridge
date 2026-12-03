@@ -339,7 +339,7 @@ suites:
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests
-    triggers: [tools/measure-ci-waste.ps1, tests/fixtures/ci-waste/runs.json, ops/queries/relay.kql, infra/modules/monitoring.bicep, infra/main.bicep, ops/alerts.md]
+    triggers: [tools/AgentBridge.Quality/CiWasteCommand.cs, tests/fixtures/ci-waste/runs.json, ops/queries/relay.kql, infra/modules/monitoring.bicep, infra/main.bicep, ops/alerts.md]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release
     where: ci.yml product
     status: exists
@@ -408,11 +408,11 @@ suites:
     # agrees: gated jobs, the plan's JOBS, quality-gate's needs, the suite ids steps test for),
     # then the selection that gates every other ci.yml job. quality-gate is the one check that
     # sums them up. It runs on every pull request, docs-only ones too, since nothing else would
-    # run without it.
+    # run without it. runner-pool only picks which Windows product shards may self-host (#5034).
     platforms: [linux-x64]
     runner: hosted
     command: dotnet run --project tools/AgentBridge.Quality -c Release -- check
-    where: ci.yml plan, quality-gate, product-complete
+    where: ci.yml plan, quality-gate, product-complete, runner-pool
     status: exists
 
   - id: silent-revert-guard
@@ -556,11 +556,12 @@ suites:
     kind: unit
     ring: 0
     select: affected
-    platforms: [linux-x64]
+    platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [build/release-manifest.ps1, build/test-release-manifest.ps1, build/app-channels.ps1]
-    command: pwsh -NoProfile -File build/test-release-manifest.ps1
-    where: ci.yml light
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/ReleaseManifestCommand.cs, tests/AgentBridge.Quality.Tests/ReleaseManifestCommandTests.cs, build/app-channels.ps1]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ReleaseManifestCommandTests"
+    where: ci.yml product
     status: exists
 
   - id: app-installer-input
@@ -669,7 +670,7 @@ suites:
     # self-test, tests, installer) red jobs apart, on a stub gh. Nothing reaches GitHub.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/full-red.ps1, quality/test-full-red.ps1, tools/AgentBridge.Quality/FullRedCommand.cs, tests/AgentBridge.Quality.Tests/FullRedCommandTests.cs]
+    triggers: [tools/AgentBridge.Quality/FullRedCommand.cs, tests/AgentBridge.Quality.Tests/FullRedCommandTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~FullRedCommandTests"
     where: ci.yml light, full-red.yml report
     status: exists
@@ -1280,9 +1281,9 @@ suites:
     kind: unit
     ring: 0
     select: affected
-    # The held nightly lab run's gate and cut verdict (lab-nightly.yml), offline: the gate refuses
-    # every run until the lab's prerequisites are met in reviewed source, and the verdict passes a
-    # cut only when both roles pass it. Ring 0 on Linux, so a draft's fast ring runs it too.
+    # The held nightly lab run's cut verdict and workflow fences, offline. The native gate's
+    # refusal and empty workflow outputs are covered by LabNightlyGateCommandTests (quality-tool).
+    # The verdict passes a cut only when both roles pass it. Ring 0 includes Linux drafts.
     platforms: [win-x64, linux-x64]
     runner: local
     triggers: [quality/lab/**, .github/workflows/lab-nightly.yml]
@@ -1464,10 +1465,10 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
-    triggers: [.github/workflows/**, .github/actions/**, .zizmor.yml, build/actionlint-findings.ps1, build/test-actionlint-findings.ps1]
+    triggers: [.github/workflows/**, .github/actions/**, .zizmor.yml, tools/AgentBridge.Quality/ActionlintFindings.cs, tests/AgentBridge.Quality.Tests/ActionlintFindingsTests.cs, tests/AgentBridge.Quality.Tests/CommandPins/actionlint-findings.json]
     # actionlint, shellcheck (through actionlint) and zizmor all block; zizmor's exceptions are in .zizmor.yml, each with its reason (#1306).
     # Drafts run it too: it's part of the fast ring (quality/README.md §2).
-    command: see workflow-lint.yml (actionlint, its exact queue-key exceptions and pwsh build/test-actionlint-findings.ps1, shellcheck, zizmor)
+    command: see workflow-lint.yml (actionlint, native actionlint-findings exact queue-key exceptions, shellcheck, zizmor); native exception tests run in ci.yml quality-tool
     where: workflow-lint.yml lint
     status: exists
 

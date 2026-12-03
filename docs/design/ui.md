@@ -1827,6 +1827,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   cancels it in flight; a wheel event that raises no view change lets go after 250 ms (#4243). A wheel
   turned toward the edge the view is already at (down at the end) leaves the pin and the view alone, so a
   reply streaming in is still followed (#4313).
+  A downward wheel at a pinned end retains that direction until its final view event or the same
+  250 ms lapse: a delayed backward SDK landing (including 20 px with no extent change) is not a reader
+  retreat. It keeps the pin and is corrected even under the pointer; scrolling away, pressing the
+  scrollbar or requesting navigation cancels that intent immediately (#4243). Another downward notch
+  before the correction settles retains the end destination while still waiting out its scrolling hold.
   The person's own scroll landing on the very end (wheel, arrow, key) re-engages the pin (#4243).
   End-following also waits while a finger is down or a mouse button or pen is pressed in the
   conversation, then follows the latest measured end when the last hold ends, if still pinned;
@@ -2842,7 +2847,12 @@ Collaboration (§6.7) keeps its own section, after Accounts, whose Devices it fo
     list can't be read.
 - **Dev Box keep-awake** is shown only on a Dev Box, Off by default, with its consequence on
   its row ("Signs in with az login · an awake Dev Box keeps billing").
-- **Workspaces and trust** is **Parked (#699)**, except its two answer toggles, which ship
+- **Workspaces and trust** remains mostly **Parked (#699)**. **Project folders > Add folder...**
+  now uses the local Windows folder picker and an explicit **Approve folder** confirmation
+  (Cancel default), showing the full path, optional label and exact-folder scope. It calls
+  the existing person-only backend; no remote approval, automatic restart or CLI trust is
+  implied. Saved approvals require a safe host restart and reloading launch choices.
+  Listing/removal and subfolder scope remain parked. Its two answer toggles ship
   today on Settings' page: "Let this app and my devices approve Copilot permission prompts",
   On by default, and "Answer folder-trust questions from my devices", Off by default. The
   rest of this item is the parked design, kept for when #699 resumes: four groups, each a
