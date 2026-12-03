@@ -575,7 +575,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // An older reader treats a refused baseline read as a failure and reconnects, so a reader is not
     // offered the stream while any held record could need a frame past what it takes.
     bool RegistryFitsReader(Connection conn) => conn.RegistryFrameMax >= RosterFields.MaxFrameBytes
-        || registry.Read(conn.Account.Id).All(r => System.Text.Encoding.UTF8.GetByteCount(r.Json) <= conn.RegistryFrameMax - RosterFields.FrameReserve);
+        || registry.Read(conn.Account.Id).All(r => JsonSerializer.SerializeToUtf8Bytes(JsonSerializer.Deserialize<JsonElement>(r.Json), RegistryJson).Length <= conn.RegistryFrameMax - RosterFields.FrameReserve);
 
     // One gate per account, so one account's puts never wait on another's.
     readonly ConcurrentDictionary<string, RegistryStream> registryStreams = new();

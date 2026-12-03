@@ -2,6 +2,7 @@ using System.Net.WebSockets;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBridge.Protocol;
 using AgentBridge.Relay;
 using Microsoft.AspNetCore.Builder;
@@ -147,6 +148,38 @@ public sealed class RegistryCapTests
         Assert.False(late.Client.Completion.IsCompleted);
     }
 
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    [InlineData(RosterFields.FrameReserve + 1, false)]
+    public async Task Legacy_stream_offers_measure_accepted_escaped_labels_at_the_encoded_boundary(int extra, bool offered)
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var host = await relay.ConnectAsync(token, "publisher", "host");
+        var json = EscapedLabelRecord(host.Id, Wire.MaxFrame - RosterFields.FrameReserve + extra, out var label);
+        var accepted = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Relay.Unhandled += f => accepted.TrySetResult(f);
+        await host.Relay.SendRawAsync(Encoding.UTF8.GetBytes("{\"t\":\"registry-put\",\"id\":1,\"record\":" + json + "}"), WebSocketMessageType.Text);
+        Assert.Equal(JsonValueKind.Null, (await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10))).GetProperty("error").ValueKind);
+        await using var reader = await LegacyReader.ConnectAsync(relay, token);
+        Assert.Equal(offered, reader.Capabilities.Contains(RegistryStreamProtocol.RelayCapability));
+        reader.Client.StartRegistryStream();
+        if (offered) { await Wait.UntilAsync(() => reader.Client.RegistrySnapshot is not null, "encoded boundary baseline"); }
+        else { Assert.Equal("unsupported", reader.Client.RegistryStreamError); }
+        if (extra > RosterFields.FrameReserve)
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.Client.RegistryGetAsync());
+            Assert.Equal("refused: " + RegistryStreamProtocol.UpdateNeeded, error.Message);
+        }
+        else
+        {
+            var frames = await reader.Client.RegistryGetAsync();
+            Assert.Equal(label + "0", Assert.Single(frames).GetProperty("record").GetProperty("launch").GetProperty("workspaces")[0].GetProperty("label").GetString());
+        }
+        Assert.False(reader.Client.Completion.IsCompleted);
+    }
+
     [Fact]
     public async Task A_subscription_that_no_longer_fits_after_ready_invalidates_the_legacy_reader()
     {
@@ -155,10 +188,10 @@ public sealed class RegistryCapTests
         await using var host = await relay.ConnectAsync(token, "publisher", "host");
         await using var reader = await LegacyReader.ConnectAsync(relay, token);
         Assert.Contains(RegistryStreamProtocol.RelayCapability, reader.Capabilities);
-        var json = SmallRecord(host.Id).GetRawText();
+        var json = EscapedLabelRecord(host.Id, Wire.MaxFrame + 1, out _);
         var accepted = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         host.Relay.Unhandled += f => accepted.TrySetResult(f);
-        await host.Relay.SendRawAsync(Encoding.UTF8.GetBytes("{\"t\":\"registry-put\",\"id\":9,\"record\":" + json.Insert(1, new string(' ', 65000 - json.Length)) + "}"), WebSocketMessageType.Text);
+        await host.Relay.SendRawAsync(Encoding.UTF8.GetBytes("{\"t\":\"registry-put\",\"id\":9,\"record\":" + json + "}"), WebSocketMessageType.Text);
         Assert.Equal(JsonValueKind.Null, (await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10))).GetProperty("error").ValueKind);
         reader.Client.StartRegistryStream();
         await reader.Client.Completion.WaitAsync(TimeSpan.FromSeconds(10));
@@ -169,6 +202,37 @@ public sealed class RegistryCapTests
 
     static JsonElement SmallRecord(string machine, int seq = 1) => JsonSerializer.SerializeToElement(
         new { v = 1, machine, epoch = "0123456789abcdef", seq, at = "2026-12-02T20:00:00Z", truncated = false, sessions = Array.Empty<object>() });
+
+    static string EscapedLabelRecord(string machine, int target, out string label)
+    {
+        var record = JsonNode.Parse(OversizeRecord(machine).GetRawText())!.AsObject();
+        var workspaceLabel = string.Concat(Enumerable.Repeat("\U0001f600", 58));
+        label = workspaceLabel;
+        record["launch"] = JsonSerializer.SerializeToNode(new
+        {
+            v = 1, launchRequest = true, agents = Array.Empty<object>(),
+            workspaces = Enumerable.Range(0, 8).Select(i => new { label = workspaceLabel + i, isolate = true }),
+        });
+        var sessions = record["sessions"]!.AsArray();
+        while (sessions.Count > 1)
+        {
+            var last = sessions[^1]!;
+            sessions.RemoveAt(sessions.Count - 1);
+            if (ProtocolJson.ByteCount(record) < target) { sessions.Add(last); break; }
+        }
+        var excess = ProtocolJson.ByteCount(record) - target;
+        foreach (var session in sessions)
+        {
+            var shrink = Math.Min(excess, 128);
+            session!["owner"]!["principal"] = new string('"', 128 - shrink) + new string('a', shrink);
+            excess -= shrink;
+            if (excess == 0) { break; }
+        }
+        Assert.Equal(target, ProtocolJson.ByteCount(record));
+        var json = JsonSerializer.Serialize(record, ProtocolJson.Options).Replace("\\uD83D\\uDE00", "\U0001f600", StringComparison.Ordinal);
+        Assert.InRange(Encoding.UTF8.GetByteCount(json), 1, Wire.MaxFrame - RosterFields.FrameReserve);
+        return json;
+    }
 
     // A valid 64-row record over the legacy frame. Backslashes and quotes keep their two-byte escapes
     // when the relay writes the record into a frame.

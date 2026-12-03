@@ -235,7 +235,8 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   subscribers. Generations belong to in-memory account stream state and change when it is replaced.
   They are unrelated to a publishing machine's record `epoch`/`seq`.
   A revisioned reader subscribes before fetching its baseline, buffers concurrent changes, and
-  discards same-generation changes at or below the complete baseline's watermark. Only contiguous
+  bounds that bootstrap buffer at 256 changes or 2 MiB (sixteen maximum registry frames).
+  It discards same-generation changes at or below the complete baseline's watermark. Only contiguous
   subsequent revisions may advance its published view. A gap, changed generation, incomplete
   baseline or disconnect invalidates that view; resync before answering from it. Old connections'
   callbacks cannot republish into a replacement connection. Full fetches are for connect/resync,
@@ -280,9 +281,9 @@ or trimmed registry frame:
   whenever any reply frame would exceed its frame, with no machine frames;
 * a `registry-changed` frame that would exceed it closes the subscribed socket once with 1012
   and reason `too-large-for-client-update-needed`, invalidating deployed readers' cached views;
-* `ready.capabilities` omits `registryStreamV1` while any held record could exceed its frame
-  (less a 1 KiB envelope reserve), so an older client reports the stream unsupported instead of
-  failing its baseline read and reconnecting in a loop. If records outgrow an offered stream before
+* `ready.capabilities` omits `registryStreamV1` while any held record encoded with the reply's
+  JSON encoder could exceed its frame (less a 1 KiB envelope reserve), so an older client reports
+  the stream unsupported instead of failing its baseline read and reconnecting in a loop. If records outgrow an offered stream before
   subscription, the socket closes once as above; otherwise an unoffered subscription is ignored
   while records still exceed the frame. Explicit reads return update-needed without another close.
 ## Storage
