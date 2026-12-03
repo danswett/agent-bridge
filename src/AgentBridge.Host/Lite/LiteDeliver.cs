@@ -90,14 +90,17 @@ public sealed class LiteDeliver(
         if (lane is null && Composition is { } composition && (session is null || session.Agent == AgentKind.Copilot))
         {
             var resolved = composition.Resolve();
+            if (resolved.Status == LaneStatus.Stopped || resolved.Status == LaneStatus.Refused && !composition.Accepting)
+            { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
             if (resolved.Status == LaneStatus.Refused) { return Refused(LiteCodes.Busy, LiteRefusalCause.Journal); }
             lane = resolved.Scheduler;
         }
         // A query is never a send: without a lane here (a Claude target stays on the legacy path) a replay is refused and nothing is typed.
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
+        var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
         DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable) : lane!.Offer(offered, to, from, text, current, revoked, preview: preview, durable: durable);
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, preview: preview, durable: durable) : lane!.Offer(offered, to, from, text, current, revoked, priority, preview: preview, durable: durable);
         try
         {
             safe = Escape(lane is null ? text : DeliveryEnvelope.NormalizeBody(text));
@@ -133,11 +136,14 @@ public sealed class LiteDeliver(
             // A false fence forbids new admission while Offer verifies the existing body's HMAC.
             if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false)); }
             if (query) { return Told(prior); }
+            if (Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         }
         if (lane is not null) { Resolve(); }
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
         var stillAllowed = targetFence?.Invoke(id);
-        if (!await AllowedAsync(envelope, id)) { return Refused(LiteCodes.NotReplyTarget); }
+        var allowed = await AllowedAsync(envelope, id);
+        if (lane is not null && Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
+        if (!allowed) { return Refused(LiteCodes.NotReplyTarget); }
         // claudeBusyQueue (#3828): a working Claude is typed once and Claude Code queues it. Read once per send; a pending question still refuses.
         var busyQueue = session.Agent == AgentKind.Claude && BusyQueueOn();
         // Copilot and Claude only; Codex and unknown stay refused. The lane's handoff is Copilot's alone (the replier refuses it for Claude).
@@ -161,8 +167,10 @@ public sealed class LiteDeliver(
                 body.Account, incarnation, time.GetUtcNow());
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable));
         }
+        if (priority.Priority == "urgent") { return Refused("priorityUnavailable"); }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
-        if (!await ComposerEmptyAsync(session.Agent, pid, busyQueue, ct)) { return Refused(LiteCodes.ComposerNotEmpty); }
+        if (!await ComposerEmptyAsync(session, pid, busyQueue, ct))
+        { return Refused(session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty); }
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.
         // A node id is resolved again: a sibling or a hold that appeared while the composer was read
         // makes it ambiguous now, whatever it named a moment ago.
@@ -202,6 +210,7 @@ public sealed class LiteDeliver(
         DriverArm? armed = null;
         var keysWent = false;
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = framed, RequireIdle = !busyQueue, RequireEmptyBox = busyQueue,
+            AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             StillCurrent = byNode || stillAllowed is not null || account is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
             KeysGoing = () =>
@@ -262,7 +271,7 @@ public sealed class LiteDeliver(
         }
     }
 
-    static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Reason)
+    static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? status.Reason)
     {
         Outcome = status.State switch
         {
@@ -347,7 +356,8 @@ public sealed class LiteDeliver(
         store.Settle(held.Request, BusyQueueStore.Delivered, null, held: false, principal: held.Principal);
         return true;
     }
-    static bool Ready(Session s, bool busyQueue) => s.Question is null && (s.Status == SessionStatus.Idle || busyQueue && s.Status == SessionStatus.Working);
+    static bool Ready(Session s, bool busyQueue) => s.Question is null && (s.Status == SessionStatus.Idle ||
+        busyQueue && s.Status == SessionStatus.Working || CopilotDeliveryState.BackgroundWaitCandidate(s));
 
     bool BusyQueueOn()
     {
@@ -360,14 +370,14 @@ public sealed class LiteDeliver(
     // Claude's box is found by its rules; it shows a suggested prompt in an empty box that a screen read
     // cannot tell from typed words, so it is held to what the replier checks: on screen, no command waiting.
     // Under a labeled top rule (#4791), as with strictClaude, it must be empty.
-    async Task<bool> ComposerEmptyAsync(AgentKind agent, int pid, bool strictClaude, CancellationToken ct)
+    async Task<bool> ComposerEmptyAsync(Session session, int pid, bool strictClaude, CancellationToken ct)
     {
         try
         {
             var screen = await injector.ReadScreenAsync(pid, ct);
-            return screen.Rows is { } rows && (agent == AgentKind.Claude
+            return screen.Rows is { } rows && (session.Agent == AgentKind.Claude
                 ? ClaudeComposer.Find(rows) is { } box && (strictClaude || box.Labeled ? box.Empty : !box.Content.StartsWith('/') && !box.Content.StartsWith('!'))
-                : CopilotInputBoxReader.Read(rows).Box is not null);
+                : CopilotInputBoxReader.Read(rows) is { Box: not null } read && CopilotDeliveryState.Ready(session, read.State));
         }
         catch (Exception e) when (e is not OperationCanceledException) { return false; }
     }

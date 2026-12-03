@@ -39,6 +39,30 @@ public sealed class CiAppJobTests
     static string? Field(YamlMappingNode step, string key) => step.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : null;
 
     [Fact]
+    public void App_builds_the_native_identity_reader_before_checking_either_host()
+    {
+        var steps = AppSteps();
+        var build = steps.FindIndex(s => Field(s, "run") == "dotnet build tools/AgentBridge.Quality -c Release");
+        var identity = steps.FindIndex(s => Field(s, "name") == "Only the publish path builds a release host");
+        Assert.True(build >= 0 && identity > build);
+        Assert.Null(Field(steps[build], "if"));
+        Assert.Null(Field(steps[build], "continue-on-error"));
+    }
+
+    [Fact]
+    public void App_checks_both_host_flavors_natively_with_the_same_paths_and_fail_closed_comparisons()
+    {
+        var run = Field(AppSteps().Single(s => Field(s, "name") == "Only the publish path builds a release host"), "run")!;
+        const string reader = "dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll host-build-identity --path ";
+        Assert.Contains("$packed = " + reader + "\"${{ matrix.out }}/publish/agent-bridge-host.dll\"; if ($LASTEXITCODE) { exit $LASTEXITCODE }", run);
+        Assert.Contains("$release = " + reader + "\"$env:RUNNER_TEMP/release-host/agent-bridge-host.dll\"; if ($LASTEXITCODE) { exit $LASTEXITCODE }", run);
+        Assert.Contains("$wanted = if ($env:APP_RELEASE -eq 'true') { 'release' } else { 'dev' }", run);
+        Assert.Contains("if ($packed -ne $wanted) { Write-Error \"the packed host is a $packed build; this run wants a $wanted build\"; exit 1 }", run);
+        Assert.Contains("if ($release -ne 'release') { Write-Error \"-p:AgentBridgeRelease=true built a $release host\"; exit 1 }", run);
+        Assert.DoesNotContain("host-identity.ps1", run);
+    }
+
+    [Fact]
     public void Installer_builds_the_native_evidence_judge_before_using_it_even_after_a_failed_self_test()
     {
         var stream = new YamlStream();

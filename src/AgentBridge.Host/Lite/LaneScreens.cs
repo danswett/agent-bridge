@@ -54,15 +54,15 @@ internal sealed class LaneScreens
     {
         if (source.GetForDelivery(session) is not { } found || source.ProcessOf(session) is not { } process) { return (null, null); }
         var screen = await injector.ReadScreenAsync(process.Id, cancellationToken);
-        return screen.Rows is { } rows ? Map(found.Status == SessionStatus.Idle && found.Question is null, rows) : (null, null);
+        return screen.Rows is { } rows ? Map(found, rows) : (null, null);
     }
 
     // Empty only when the reader found the main box empty, outside shell and vim normal mode; a draft, a shell
-    // box or a box it cannot place is not empty. Idle also needs the screen to show no turn running. A screen
-    // with no single box is unknown.
-    internal static (bool? Idle, bool? Empty) Map(bool sessionIdle, IReadOnlyList<string> rows)
+    // box or a box it cannot place is not empty. Idle here includes only a positively verified background-only
+    // wait, never active generation. A screen with no single box is unknown.
+    internal static (bool? Idle, bool? Empty) Map(Session session, IReadOnlyList<string> rows)
     {
         var box = CopilotInputBoxReader.Read(rows);
-        return box.State is { } state ? (sessionIdle && !state.Working, box.Box is not null) : (null, null);
+        return box.State is { } state ? (CopilotDeliveryState.Ready(session, state), box.Box is not null) : (null, null);
     }
 }

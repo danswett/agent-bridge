@@ -1344,13 +1344,14 @@
           }
         },
         {
-          "name": "wrong-type-available",
+          "name": "wrong-type-next",
           "json": {
-            "available": "yes",
+            "available": false,
             "count": 0,
             "messages": [],
             "truncated": false,
-            "durable": false
+            "durable": false,
+            "next": 42
           },
           "reads": {
             "available": false,

@@ -11,8 +11,8 @@ public class RelayMessageExpiryTests
     static readonly TimeSpan Ttl = TimeSpan.FromMinutes(10);
     readonly FakeTimeProvider clock = new();
     readonly Store store = new();
-    RelayMessageQueue Queue(TimeSpan? ttl = null) =>
-        new(store, NullLogger<RelayMessageQueue>.Instance, clock, messageTtl: ttl);
+    RelayMessageQueue Queue(TimeSpan? ttl = null, TimeSpan? retention = null) =>
+        new(store, NullLogger<RelayMessageQueue>.Instance, clock, messageTtl: ttl, receiptRetention: retention);
     static RelayMessageQueue.Offer Offer() => new(Guid.NewGuid(), Sender, "principal", "session", [1]);
     Task<RelayMessageQueue.Receipt?> Lookup(RelayMessageQueue queue, Guid request) =>
         queue.LookupAsync("7", Host, Sender, "principal", request);
@@ -148,9 +148,12 @@ public class RelayMessageExpiryTests
         filler = filler with { Capsule = new byte[3 * ((RelayMessageQueue.MaxDocumentBytes - length - entryBytes +
             Convert.ToBase64String(filler.Capsule).Length) / 4)] };
         await Code("queue-bound", () => queue.AcceptAsync("7", Host, filler));
-        filler = filler with { Capsule = new byte[filler.Capsule.Length - 9] };
+        var noTimestampRoom = filler with { Capsule = new byte[filler.Capsule.Length - 9] };
+        await Code("queue-bound", () => queue.AcceptAsync("7", Host, noTimestampRoom));
+        filler = filler with { Capsule = new byte[filler.Capsule.Length - 33] };
         await queue.AcceptAsync("7", Host, filler);
         clock.Advance(Ttl / 2);
+        clock.Advance(TimeSpan.FromTicks(1));
         Assert.Equal("expired", (await Lookup(queue, small.Request))!.Reason);
         Assert.Equal("queued", (await Lookup(Queue(), filler.Request))!.State);
         Assert.True((await store.ReadAsync(name, default))!.Body.Length <= RelayMessageQueue.MaxDocumentBytes);
@@ -183,11 +186,59 @@ public class RelayMessageExpiryTests
         Assert.Equal(2, store.Inner.Writes);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Retention_starts_at_terminal_commit_and_keeps_authorized_expired_retention_tombstones(bool expired)
+    {
+        var offer = Offer(); var queue = Queue(expired ? Ttl : null, Ttl);
+        await queue.AcceptAsync("7", Host, offer);
+        clock.Advance(Ttl * 2);
+        var terminal = expired ? await Lookup(queue, offer.Request)
+            : await queue.AcknowledgeAsync("7", Host, offer.Request);
+        clock.Advance(Ttl - TimeSpan.FromTicks(1));
+        Assert.Equal(terminal, await Lookup(queue, offer.Request));
+        clock.Advance(TimeSpan.FromTicks(1));
+        var tombstone = await Lookup(queue, offer.Request);
+        Assert.Equal("expired-retention", tombstone!.State);
+        Assert.Equal(tombstone, await Lookup(Queue(), offer.Request));
+        Assert.Equal(tombstone, await Queue().AcceptAsync("7", Host, offer));
+        Assert.Equal(tombstone, await Queue().AcknowledgeAsync("7", Host, offer.Request));
+        Assert.Empty(await queue.PendingAsync("7", Host));
+        Assert.Null(await queue.LookupAsync("7", Host, Host, "principal", offer.Request));
+        Assert.Null(await queue.LookupAsync("7", Host, Sender, "other", offer.Request));
+        await Code("request-conflict", () => queue.AcceptAsync("7", Host, offer with { Capsule = [2] }));
+        var next = Offer(); await queue.AcceptAsync("7", Host, next);
+        Assert.Equal(next.Request, Assert.Single(await queue.PendingAsync("7", Host)).Message.Request);
+    }
+
+    [Fact]
+    public async Task Retention_does_not_remove_queued_messages_or_report_an_uncommitted_tombstone()
+    {
+        var first = Offer(); var next = Offer(); var queue = Queue(retention: Ttl);
+        await queue.AcceptAsync("7", Host, first);
+        await queue.AcknowledgeAsync("7", Host, first.Request);
+        await queue.AcceptAsync("7", Host, next);
+        clock.Advance(Ttl);
+        store.RejectWrite = true;
+        await Code("unavailable", () => Lookup(queue, first.Request));
+        Assert.Equal("delivered-to-host", (await Lookup(Queue(), first.Request))!.State);
+        Assert.Equal(next.Request, Assert.Single(await Queue().PendingAsync("7", Host)).Message.Request);
+        store.RejectWrite = false;
+        var concurrent = Offer() with { Session = "other" };
+        store.BeforeWrite = () => Queue().AcceptAsync("7", Host, concurrent);
+        Assert.Equal("expired-retention", (await Lookup(queue, first.Request))!.State);
+        Assert.Equal(new[] { next.Request, concurrent.Request },
+            (await Queue().PendingAsync("7", Host)).Select(d => d.Message.Request));
+    }
+
     [Fact]
     public void Nonpositive_TTL_is_rejected_not_silently_disabled()
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => Queue(TimeSpan.Zero));
         Assert.Throws<ArgumentOutOfRangeException>(() => Queue(TimeSpan.FromTicks(-1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Queue(retention: TimeSpan.Zero));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Queue(retention: TimeSpan.FromTicks(-1)));
         Assert.Empty(store.Inner.Names);
     }
 
