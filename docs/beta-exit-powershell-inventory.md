@@ -303,6 +303,9 @@ These are static source definitions or documentation recipes, **not installed
 task inventories**. No task registration, execution, stop or cleanup occurred.
 No tracked task XML/JSON definition files were found; definitions are generated
 by the following code/recipes. Names below are literal source templates.
+The `src/` C# scan finds **one inline PowerShell payload**, the update-screen
+UI Automation reader below, plus the already-listed user-script task template.
+These are separate from the 100 tracked script files.
 
 | Source path / task family | Behavior | Caller | Native replacement / disposition | Owner | State |
 |---|---|---|---|---|---|
@@ -311,6 +314,7 @@ by the following code/recipes. Names below are literal source templates.
 | `build/rehearsal-azure-vmw.ps1`: `Rehearsal job <id>`, `Rehearsal Hyperloop Server` | Temporary PS job and PS-launched rehearsal server tasks | Rehearsal management interface | HJ/QL native process/job lifecycle | [4951][i4951], [4956][i4956] | not started |
 | `build/rehearsal-azure-vmw.ps1`: `Rehearsal WSL Docker` | Conhost/WSL task, registered through PS | Disposable rehearsal setup | KEEP non-PS payload; port registration orchestration, not blanket task deletion | [4951][i4951], [4956][i4956] | not started |
 | `tools/AgentBridge.Rehearsal/SoakDriver.cs` | Embedded pwsh restarts shadow-host task | Native rehearsal driver | QL/HJ native scheduler boundary; C# caller alone is not PS-free | [4951][i4951], [4956][i4956] | not started |
+| `src/AgentBridge.App/SelfTest.UpdateCaptures.cs:282-303`: `Uia` | Inline Windows PowerShell reads raw UI Automation IDs from another process | `CaptureUpdating` at lines 236 and 256 checks the Updating screen and its restoration | QA/QB native out-of-process UI Automation reader and parity tests; preserve hidden rail/update controls, visible heading, restored rail and timeout/unreadable failure checks | [4956][i4956] | not started |
 | `tools/lab/forms-soak/README.md`: `FormsSoak` | Documented logon task runs PS forms harness | Optional isolated lab recipe | QL native rig/task lifecycle or gated recipe retirement | [4951][i4951], [4956][i4956] | not started |
 | `docs/design/host-transport-evidence-runbook.md`: `SG-relay-drop-revert` | Documented elevated firewall rollback dead-man using PowerShell | Separately authorized transport experiment | HJ/QO native fail-safe equivalent before recipe retirement; no execution permission | [4951][i4951], [4956][i4956] | not started |
 | `src/AgentBridge.Local/ScriptTaskPlan.cs`: user-named task | Generate pinned credential launcher XML invoking PowerShell script | App's optional script-credential setup | HJ scope decision: remove fleet dependency, do not silently delete user script feature | [4951][i4951] | not started |
@@ -332,13 +336,20 @@ git ls-files -- '.github/workflows/*.yml' '.github/workflows/*.yaml' '.github/ac
 git ls-files -- '*.xml' '*tasks*.json' '*.psd1' '*task*.yml' '*task*.yaml'
 git grep -n -E 'shell:.*(pwsh|powershell)' HEAD -- .github
 git grep -n -E 'Register-ScheduledTask|New-ScheduledTaskAction|schtasks|TaskXml|powershell.exe|pwsh.exe' HEAD -- build tools src docs .github
+git grep -n -i -E 'powershell|pwsh|EncodedCommand|const string script' HEAD -- 'src/*.cs' 'src/**/*.cs'
+git grep -n -E 'Process[.]Start|ProcessStartInfo|"-Command"' HEAD -- 'src/*.cs' 'src/**/*.cs'
 git diff --name-status e0149544adcf84a1aae5cad26421783fa480e08e HEAD -- '*.ps1' '*.psm1' ':!:src/**'
 git log --since=2026-12-01 --diff-filter=D --name-only --format='%h %s' -- '*.ps1' '*.psm1' ':!:src/**'
 ```
 
 Inspect default shells, shell-less Windows/matrix steps, composite actions and
 embedded/generated commands as well as grep hits. Reconcile script callers in
-the workflows, catalog, tests and docs. Link each new native implementation
+the workflows, catalog, tests and docs. Trace C# script strings and argument
+lists to their process launch and consumers; include launches without `.exe`
+and encoded payloads. Legacy migration matchers, user-script validators and
+display/test strings are not additional generated payloads. Preserve the
+out-of-process UI Automation checks rather than substituting in-process peers.
+Link each new native implementation
 separately from caller cutover/deletion. Refresh in-flight links through one
 bounded authorized read, not CI polling. Preserve historical merged rows and
 add new paths even when the total falls. Do not query installed tasks to update
