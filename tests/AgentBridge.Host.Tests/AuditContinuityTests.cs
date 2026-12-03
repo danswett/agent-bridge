@@ -58,6 +58,39 @@ public sealed class AuditContinuityTests : IDisposable
         Unchanged(before);
     }
 
+    static AgentAuditEntry Listed() => new("local", Guid.NewGuid().ToString(), "agent:fixture/session", [], "fleet.list", "fleet", "attempted");
+
+    // fleet.list audits every call: its append must not re-parse the whole retained history (650-870 ms per call on a fleet host).
+    [Fact]
+    public void An_append_parses_only_the_rows_written_since_the_last_verified_chain()
+    {
+        Pair(false);
+        Pair(true);
+        clock.Advance(TimeSpan.FromDays(1));
+        for (var i = 0; i < 40; i++) { Assert.True(Writer().Append(Listed())); }
+        AgentAuditLog.ChainRowsRead = 0;
+        Assert.True(Writer().Append(Listed()));
+        Assert.InRange(AgentAuditLog.ChainRowsRead, 1, 2);
+        Assert.Equal((true, false), Writer().Verify());
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+    }
+
+    [Fact]
+    public void A_middle_row_changed_in_place_after_a_verified_read_is_still_a_coverage_break()
+    {
+        Pair(false);
+        Assert.True(Writer().Append(Listed()));
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+        var file = Directory.GetFiles(Audit, "agents-*.jsonl").Single();
+        var lines = File.ReadAllText(file).Split('\n');
+        // Neither the day's root row nor its tail: only the chain itself can show this change.
+        var at = Array.FindIndex(lines, l => l.Contains("\"ended\"", StringComparison.Ordinal));
+        Assert.InRange(at, 1, lines.Length - 3);
+        lines[at] = lines[at].Replace("\"ended\"", "\"endex\"", StringComparison.Ordinal);
+        File.WriteAllText(file, string.Join('\n', lines));
+        Assert.Equal("coverage-break", AgentAuditLog.Continuity(Profile, false, _ => { }));
+    }
+
     [Theory]
     [InlineData(false, "tail-record"), InlineData(true, "tail-record")]
     [InlineData(false, "tail-day"), InlineData(true, "tail-day")]
