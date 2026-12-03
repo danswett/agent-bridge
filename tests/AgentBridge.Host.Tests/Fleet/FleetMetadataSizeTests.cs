@@ -13,6 +13,17 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
 {
     const string At = "2026-12-01T20:00:00Z";
     const string Id = "12345678-1234-4234-8234-123456789abc";
+    readonly JsonObject fixture = VectorFiles.Read("fleet-metadata-size.json");
+    void Check(JsonObject expected, params (string Key, int Value)[] values)
+    {
+        if (Environment.GetEnvironmentVariable(VectorFiles.UpdateVariable) == "1")
+        {
+            foreach (var (key, value) in values) { expected[key] = value; }
+            Assert.Empty(VectorFiles.Stale(new Dictionary<string, JsonObject> { ["fleet-metadata-size.json"] = fixture }));
+        }
+        foreach (var (key, value) in values) { Assert.Equal(expected[key]!.GetValue<int>(), value); }
+    }
+
     static JsonArray Observation(string source = "host-observed") => new(new JsonArray(1, At, source, "untrusted", "known"));
     static JsonArray Group(JsonNode value, int observation = 0) => new(observation, value);
     static JsonObject Role() => new() { ["role"] = "reviewer", ["roleId"] = Id };
@@ -30,7 +41,7 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
         });
         m["launch"] = Group(new JsonObject
         {
-            ["requestId"] = Id, ["launcherKind"] = "agent", ["launcherSessionId"] = Id, ["leadSessionId"] = Id,
+            ["requestId"] = Id, ["launcherKind"] = "agent", ["launcherSessionId"] = Id, ["launcherActivationId"] = Id,
         }, 1);
         m["assignment"] = Group(new JsonObject
         {
@@ -98,7 +109,7 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
         var size = Encoding.UTF8.GetByteCount(signed.GetRawText()) + reserve;
         var frame = JsonSerializer.SerializeToElement(new
         {
-            t = "registry", machine = new string('a', 32), name = new string('M', 64),
+            t = "registry", id = long.MinValue, machine = new string('a', 32), name = new string('M', 64),
             online = true, lastSeen = At, record = signed, part = 64, of = 64,
             generation = new string('c', 16), revision = long.MaxValue,
         }, ProtocolJson.Options);
@@ -125,11 +136,8 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
         var pageSize = Encoding.UTF8.GetByteCount(page.GetRawText()) + reserve;
         if (vector is not null)
         {
-            var expected = VectorFiles.Read("fleet-metadata-size.json")["cases"]![vector]!;
-            Assert.Equal(expected["rows"]!.GetValue<int>(), rows.Length);
-            Assert.Equal(expected["signed"]!.GetValue<int>(), size);
-            Assert.Equal(expected["frame"]!.GetValue<int>(), frameSize);
-            Assert.Equal(expected["page"]!.GetValue<int>(), pageSize);
+            Check(fixture["cases"]![vector]!.AsObject(), ("rows", rows.Length),
+                ("signed", size), ("frame", frameSize), ("page", pageSize));
         }
         if (size <= RosterFields.MaxRecordBytes)
         {
@@ -144,13 +152,10 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
     public void Full_enrichment_preserves_the_density_shortfall_instead_of_dropping_groups()
     {
         var metadata = Metadata();
-        var fixture = VectorFiles.Read("fleet-metadata-size.json");
         var sessionAdded = Added("metadata", metadata);
         var machineAdded = Added("machineMetadata", Machine());
         var typicalAdded = Added("metadata", Metadata(roleOnly: true));
-        Assert.Equal(fixture["sessionAdded"]!.GetValue<int>(), sessionAdded);
-        Assert.Equal(fixture["machineAdded"]!.GetValue<int>(), machineAdded);
-        Assert.Equal(fixture["typicalRoleOnlyAdded"]!.GetValue<int>(), typicalAdded);
+        Check(fixture, ("sessionAdded", sessionAdded), ("machineAdded", machineAdded), ("typicalRoleOnlyAdded", typicalAdded));
         Assert.InRange(sessionAdded, 1, 1024);
         Assert.InRange(machineAdded, 1, 512);
         Assert.InRange(typicalAdded, 1, 256);

@@ -50,6 +50,7 @@ public sealed class DeliveryDispatchPumpTests
                 new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, true); }, Clock),
                 "unused", Logs.Add, Clock, () => { Opens++; return Journal = new(new byte[32],
                     _ => { if (FailWrite) { throw new IOException("fake disk"); } Interlocked.Increment(ref Writes); }, _ => { }); },
+                () => new(new byte[32], _ => { }, _ => { }),
                 recovery: recovery ? _ => (() => true, () => false) : null);
             Pump = new(Lane, Sessions, Logs.Add);
         }
@@ -199,12 +200,15 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Single(f.Sent); Assert.True(f.Lane.HasPending("t"));
     }
 
-    [Fact]
-    public async Task A_pump_stopped_before_its_first_offer_refuses_without_opening_a_journal()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_pump_stopped_before_its_first_offer_refuses_without_opening_a_journal(bool urgent)
     {
         await using var f = new Fake();
         f.Pump.BeginStop();
-        var status = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "body", () => true);
+        var status = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "body", () => true,
+            priority: urgent ? new("urgent", "stop stale work") : null);
         Assert.Equal(DeliveryOfferState.Refused, status.State);
         Assert.Contains("stopped", status.Reason);
         Assert.Equal(0, f.Opens);
@@ -213,15 +217,18 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Empty(f.Sent);
     }
 
-    [Fact]
-    public async Task A_stop_during_the_admission_fence_refuses_before_enqueue()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stop_during_the_admission_fence_refuses_before_enqueue(bool urgent)
     {
         await using var f = new Fake();
         Assert.Equal(LaneStatus.Ready, f.Lane.Resolve().Status);
         var writes = f.Writes; var offered = 0;
         f.Lane.Offered += _ => offered++;
         var status = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "body",
-            () => { f.Pump.BeginStop(); return true; });
+            () => { f.Pump.BeginStop(); return true; },
+            priority: urgent ? new("urgent", "stop stale work") : null);
         Assert.Equal(DeliveryOfferState.Refused, status.State);
         Assert.Contains("stopped", status.Reason);
         Assert.Equal(writes, f.Writes);

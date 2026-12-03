@@ -4,15 +4,15 @@
   "scope": "proposed R1, not admitted; page conservatively duplicates the full signed record in machines",
   "records": {},
   "knownDifferences": [],
-  "sessionAdded": 948,
+  "sessionAdded": 955,
   "machineAdded": 462,
   "typicalRoleOnlyAdded": 169,
   "cases": {
-    "enriched32": { "rows": 32, "signed": 37065, "frame": 37339, "page": 80362 },
-    "enrichedSupported": { "rows": 13, "signed": 15481, "frame": 15755, "page": 33375 },
-    "enrichedNext": { "rows": 14, "signed": 16617, "frame": 16891, "page": 35848 },
-    "legacy64": { "rows": 64, "signed": 12283, "frame": 12557, "page": 37692 },
-    "legacyRole64": { "rows": 64, "signed": 23099, "frame": 23373, "page": 59324 },
-    "maximumNewBudgets": { "rows": 1, "signed": 1975, "frame": 2249, "page": 3901 }
+    "enriched32": { "rows": 32, "signed": 37289, "frame": 37589, "page": 80836 },
+    "enrichedSupported": { "rows": 13, "signed": 15572, "frame": 15872, "page": 33583 },
+    "enrichedNext": { "rows": 14, "signed": 16715, "frame": 17015, "page": 36070 },
+    "legacy64": { "rows": 64, "signed": 12283, "frame": 12583, "page": 37718 },
+    "legacyRole64": { "rows": 64, "signed": 23099, "frame": 23399, "page": 59350 },
+    "maximumNewBudgets": { "rows": 1, "signed": 1975, "frame": 2275, "page": 3927 }
   }
 }
