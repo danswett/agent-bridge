@@ -11,6 +11,7 @@ The tray also lists its sessions, including hidden consoles, while the app windo
 closed. Each action goes to that session's own machine; it shows the console there,
 not inside the app. A tray notification or inline status reports refusals and partial
 foreground activation. Disconnected or stale sessions cannot be shown.
+Session consoles start at a fixed 160 columns by 50 rows, clamped to the display's largest console window, so hidden launches do not trip Copilot's under-80-column reply Narrow check.
 
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
