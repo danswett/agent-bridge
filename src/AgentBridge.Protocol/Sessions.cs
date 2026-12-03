@@ -882,6 +882,9 @@ public sealed record ReplyRequest
     // Host-only condition for Lite's Copilot delivery, never accepted from session.reply.
     [JsonIgnore]
     public bool RequireIdle { get; init; }
+    // Host-only narrow Copilot background-wait exception; the screen and transcript still fence every key.
+    [JsonIgnore]
+    public bool AllowBackgroundWait { get; init; }
     // Host-only, with claudeBusyQueue (#3828, slice C): Claude's box must be positively empty or show exactly the known queued hint; never from a protocol caller.
     [JsonIgnore]
     public bool RequireEmptyBox { get; init; }

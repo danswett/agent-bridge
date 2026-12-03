@@ -26,11 +26,12 @@ public static partial class LiteAgentSend
         {
             throw new InvalidOperationException("refused: agent.send is for an agent connection that has passed agent.hello");
         }
-        // Only the three fields are read, so a principal (or anything else) in the body is ignored.
+        // The connection alone supplies the principal; priority is a request, never authority.
         if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("refused: badRequest: agent.send needs machine, session and text"); }
         var machine = Field(data, "machine");
         var session = Field(data, "session");
         var text = Field(data, "text");
+        var priority = DeliveryPriorityRequest.Read(data);
         // Each agent.send is a new sealed envelope (signed lifetime at most two minutes), so a tool that retries a busy send over
         // minutes may pass the time of its FIRST request and keep it on every retry (#4435). Optional, additive, and only for ordering
         // and display: Unix seconds, at most two minutes ahead and a day old, else ignored (the send goes as if none was given).
@@ -56,7 +57,7 @@ public static partial class LiteAgentSend
         catch (Exception) { throw AuditUnavailable(); }
         if (!written) { throw AuditUnavailable(); }
         LiteOutcome outcome;
-        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt), ct); }
+        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason), ct); }
         catch (Exception)
         {
             AppendTerminal("unconfirmed");

@@ -2,9 +2,11 @@ using System.Text.Json;
 
 namespace AgentBridge.Host.Reaping;
 
-public sealed record SessionReaperEvidence(ReaperSnapshot Snapshot, IReadOnlyList<string>? StopIntents);
+public sealed record SessionReaperEvidence(ReaperSnapshot Snapshot, IReadOnlyList<string>? StopIntents,
+    IReadOnlyList<string>? ObservedStopIntents = null);
 public sealed record SessionReaperReceipt(int Schema, string Id, string Machine, DateTimeOffset At, string Mode,
-    IReadOnlyList<ReaperDecision> Ended, IReadOnlyList<ReaperDecision> Kept, string? Problem = null);
+    IReadOnlyList<ReaperDecision> Ended, IReadOnlyList<ReaperDecision> Kept, string? Problem = null,
+    IReadOnlyList<string>? ObservedStopIntents = null);
 
 public sealed class SessionReaperService : IAsyncDisposable
 {
@@ -19,6 +21,7 @@ public sealed class SessionReaperService : IAsyncDisposable
     Task? loop;
     int started, disposed;
     public event Action<SessionReaperReceipt>? Completed;
+    internal Func<IReadOnlyList<string>?>? ReadStopIntents { get; set; }
 
     public SessionReaperService(string folder, string machine, Func<CancellationToken, Task<SessionReaperEvidence>> read,
         Func<SessionReaperSettings> settings, Action<string> log, TimeProvider? time = null, CancellationToken stopping = default)
@@ -52,7 +55,17 @@ public sealed class SessionReaperService : IAsyncDisposable
                 {
                     var config = settings();
                     token.ThrowIfCancellationRequested();
-                    return (config, await read(token));
+                    var evidence = await read(token);
+                    token.ThrowIfCancellationRequested();
+                    if (ReadStopIntents is { } intents)
+                    {
+                        var observed = intents();
+                        // The audit cannot prove global absence: an unaudited HA action may have preceded a restart.
+                        evidence = evidence with { ObservedStopIntents = observed,
+                            StopIntents = evidence.StopIntents is { } known && observed is not null
+                                ? known.Concat(observed).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() : null };
+                    }
+                    return (config, evidence);
                 }, token);
                 // A timed-out reader may ignore cancellation; never publish its late result or leave its fault unobserved.
                 _ = pendingRead.ContinueWith(task => { _ = task.Exception; }, CancellationToken.None,
@@ -69,6 +82,7 @@ public sealed class SessionReaperService : IAsyncDisposable
                     OwnerLaptop = config.MachineId == machine ? config.OwnerLaptop : null };
                 receipt = receipt with
                 {
+                    ObservedStopIntents = evidence.ObservedStopIntents,
                     Kept = SessionReaperPolicy.Plan(snapshot, clock.GetUtcNow(), config.ProtectedIds, config.ProtectedNames, evidence.StopIntents)
                         .Select(row => row.Eligible ? row with { Eligible = false, Reason = "dry-run: eligible" } : row).ToArray(),
                 };
