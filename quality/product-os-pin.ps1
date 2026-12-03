@@ -208,6 +208,9 @@ static IEnumerable<KeyValuePair<string, string[]>> Parse(IReadOnlyList<string> a
             $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.PostfixUnaryExpressionSyntax] -or
             ($n -is [Microsoft.CodeAnalysis.CSharp.Syntax.PrefixUnaryExpressionSyntax] -and $n.OperatorToken.Text -cne '!') -or
             $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.LocalFunctionStatementSyntax] -or
+            $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.VariableDesignationSyntax] -or
+            $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.DeclarationPatternSyntax] -or
+            $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.DeclarationExpressionSyntax] -or
             $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.ReturnStatementSyntax] -or
             $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.TryStatementSyntax] -or
             $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.TypeOfExpressionSyntax] -or

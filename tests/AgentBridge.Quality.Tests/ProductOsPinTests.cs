@@ -225,6 +225,8 @@ public class ProductOsPinTests
     [InlineData("var md = new List<string>", "os[0] = \"ab-ci\"; var md = new List<string>")]
     [InlineData("var md = new List<string>", "Array.Fill(os, \"ab-ci\"); var md = new List<string>")]
     [InlineData("var md = new List<string>", "var alias = outputs; var md = new List<string>")]
+    [InlineData("var md = new List<string> { \"## What runs and why\", \"\" };", "var md = new List<string> { \"## What runs and why\", \"\" }; md.Add(new Action<object?, object?, object?>[] { (a, b, c) => { } }[0] is var Write ? \"\" : \"\");")]
+    [InlineData("var md = new List<string> { \"## What runs and why\", \"\" };", "var md = new List<string> { \"## What runs and why\", \"\" }; md.Add(Has(jobs, \"\", out var Write) ? \"\" : \"\");")]
     [InlineData("var md = new List<string>", "Action<string, string> Text = File.AppendAllText; Text(options[\"--github-output\"][0], \"product-os=[]\"); var md = new List<string>")]
     [InlineData("var md = new List<string>", "jobs.Select(File.OpenWrite).Count(); var md = new List<string>")]
     [InlineData("var md = new List<string>", "File.AppendAllText(options[\"--github-output\"][0], \"product-os=[]\"); var md = new List<string>")]

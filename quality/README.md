@@ -1246,7 +1246,9 @@ start within about a minute; a queue that grows is the signal to add runners or 
   `RunnerRouting.ProductOsProblems` defaults to the native `PlanCommand.cs` source. The pin uses Roslyn bundled with the
   required PowerShell runtime: it parses, never executes, the target; missing parser/source or unsupported syntax fails
   closed. It pins the native mapping, selection/fallback, output ordering, serialization and newline check before either
-  append, and rejects alternate writes, aliasing, helper replacement and exception suppression (`ProductOsPinTests`).
+  append. Outside pinned statements, closed locals, identifiers and calls reject alternate writes, aliasing,
+  helper replacement and exception suppression. Pattern, out and deconstruction variable bindings are also forbidden
+  outside pinned statements (`ProductOsPinTests`).
   Changes to those source statements need a corresponding reviewed pin update; comments and formatting are ignored.
   The legacy PowerShell AST branch, its negative tests, and `CiRunnerResolutionTests`' legacy-map check remain active:
   the workflow and native byte-oracle tests still need `plan.ps1`. No caller or script retirement is claimed here.
