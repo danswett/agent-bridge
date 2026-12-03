@@ -95,6 +95,21 @@ test('remote changes persist but draw only one latest batch at explicit release'
   assert.equal(a.drawn, a.local); assert.equal(a.batches.length, 1);
   assert.equal(a.sync.releaseBatch(), false);
 });
+test('a stale read after an advertised newer version is not-fully-synced until a read reaches it', async () => {
+  const server = relay(), a = device(server, record(1)), b = device(server, record(2));
+  await b.sync.push();
+  assert.equal((await a.sync.onChanged(server.version)).state, 'synced');
+  const stale = { status: 'ok', version: server.version, body: server.body.slice() };
+  b.edit(record(2, 2)); await b.sync.push();
+  const get = server.get.bind(server);
+  server.get = async () => ({ ...stale, body: stale.body.slice() });
+  const result = await a.sync.onChanged(server.version);
+  assert.deepEqual([result.state, result.reason], ['not-fully-synced', 'remote-behind']);
+  assert.equal((await a.sync.pull()).state, 'not-fully-synced');
+  server.get = get;
+  assert.equal((await a.sync.pull()).state, 'synced');
+  assert.equal(parseOrder(a.local).r['0\nrow2'][0], 2);
+});
 test('invalid, future and oversized records are ignored whole and keep pending local edits', async () => {
   const invalid = JSON.parse(record(2)); invalid.sort = 'machine';
   const future = JSON.parse(record(2)); future.v = 2;

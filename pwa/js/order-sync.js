@@ -35,7 +35,8 @@ export function createOrderSync({ transport, sealer, order, clock }) {
       throw new TypeError('Explicit order-sync dependencies are required.');
     }
   }
-  let version = 0, remoteText = null, staged = false, flight = null, again = false;
+  // Highest version onChanged announced: never report synced from a read below it (a behind relay).
+  let version = 0, advertised = 0, remoteText = null, staged = false, flight = null, again = false;
   let result = Object.freeze({ state: 'waiting', reason: null }), writes = [], lastTime = -Infinity;
   const report = (state, reason = null) => { result = Object.freeze({ state, reason }); return result; };
   const fail = (reason) => report('not-fully-synced', reason);
@@ -70,6 +71,8 @@ export function createOrderSync({ transport, sealer, order, clock }) {
           staged = true;
         }
         version = got.version; remoteText = opened;
+        // Writing on a stale base would only conflict; re-read within the bound instead.
+        if (version < advertised) { continue; }
         if (merged === remoteText) { return report('synced'); }
         phase = 'clock';
         let now = clock.now();
@@ -96,7 +99,7 @@ export function createOrderSync({ transport, sealer, order, clock }) {
         phase = 'local-record';
         if (order.read() === merged) { return report('synced'); }
       }
-      return fail('retry-limit');
+      return fail(version < advertised ? 'remote-behind' : 'retry-limit');
     } catch { return fail(phase); }
   }
   function schedule() {
@@ -116,6 +119,7 @@ export function createOrderSync({ transport, sealer, order, clock }) {
     pull: schedule,
     onChanged(next) {
       if (!validVersion(next)) { return Promise.resolve(fail('changed-version')); }
+      advertised = Math.max(advertised, next);
       return next > version || result.state !== 'synced' ? schedule() : Promise.resolve(result);
     },
     releaseBatch() {
