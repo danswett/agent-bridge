@@ -128,6 +128,57 @@ public sealed class SessionQueueActionTests
         Assert.Equal("unavailable", scheduler.ActOnQueue("t", id, "discard", "person", "duplicate").Outcome);
     }
 
+    [Theory]
+    [InlineData("append", "discard")]
+    [InlineData("append", "promote")]
+    [InlineData("seal", "discard")]
+    [InlineData("seal", "promote")]
+    public void The_first_action_after_a_separate_priority_journal_failure_preserves_the_queue(string fault, string action)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var f = new Fixture();
+        var failAppend = false;
+        var head = Path.Combine(f.Root, "priority.head");
+        using var journal = new DeliveryJournal(Path.Combine(f.Root, "diagnostics-journal.jsonl"), _ => { });
+        using var priority = new DeliveryJournal(new byte[32], bytes =>
+        {
+            if (failAppend) { throw new IOException("priority append outage"); }
+            using var stream = new FileStream(Path.Combine(f.Root, "priority.jsonl"), FileMode.Append, FileAccess.Write);
+            stream.Write(bytes);
+            stream.WriteByte((byte)'\n');
+            stream.Flush(true);
+        }, _ => { }, anchor: new DpapiPriorityAnchor(head));
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true }, () => true,
+            new DeliveryGate(f.Time), new Replier(),
+            new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((false, true)), f.Time), f.Root, _ => { }, f.Time,
+            open: () => journal, openPriority: () => priority, recovery: _ => (() => true, () => false));
+        var ids = Enumerable.Range(0, 3).Select(_ => Guid.NewGuid()).ToArray();
+        foreach (var id in ids)
+        {
+            var saved = new DeliveryQueueItem(id, "t", "t", new("agent"), "body " + id, "account",
+                new(42, DateTimeOffset.UnixEpoch), f.Time.GetUtcNow());
+            Assert.Equal(DeliveryOfferState.Queued, lane.Offer(id, "t", saved.Sender, saved.Body, () => true, durable: saved).State);
+        }
+        var before = File.ReadAllBytes(Path.Combine(f.Root, "delivery.jsonl"));
+        var order = lane.ReadQueue("t").Messages.Select(m => (m.Request, m.Priority)).ToArray();
+        failAppend = fault == "append";
+        using var blockedSeal = fault == "seal"
+            ? new FileStream(head + ".tmp", FileMode.CreateNew, FileAccess.Write, FileShare.None) : null;
+        Assert.Throws<IOException>(() => lane.ChangePriority("priority.issue",
+            JsonSerializer.SerializeToElement(new { principal = "agent", hourly = 1, minutes = 1 }),
+            () => "account", new(new string('a', 32), "profile"), () => true));
+        Assert.True(priority.Uncertain);
+        Assert.False(journal.Uncertain);
+        var scheduler = lane.Resolve().Scheduler!;
+        Assert.False(scheduler.Uncertain);
+        var result = lane.ActOnQueue("t", ids[1], action, "person", "duplicate");
+        Assert.Equal("unavailable", result.Outcome);
+        Assert.Equal("delivery journal uncertain", result.Reason);
+        Assert.True(scheduler.Uncertain);
+        Assert.Equal(before, File.ReadAllBytes(Path.Combine(f.Root, "delivery.jsonl")));
+        Assert.Equal(order, lane.ReadQueue("t").Messages.Select(m => (m.Request, m.Priority)));
+    }
+
     sealed class TestChannel : AgentBridge.Transport.IProtocolChannel
     {
         public string PeerId => "person";

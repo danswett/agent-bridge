@@ -23,6 +23,7 @@ internal sealed partial class DeliveryLaneScheduler
                 string.IsNullOrWhiteSpace(actor) || actor.Length > 256 || reason?.Length > 256 ||
                 action == "discard" && string.IsNullOrWhiteSpace(reason))
             { throw new ArgumentException("queue action needs a UUID, person, supported action and discard reason (at most 256 characters)"); }
+            LatchJournalUncertainty();
             if (uncertain || journal.Uncertain) { return new("unavailable", "delivery journal uncertain"); }
             var state = journal.State(session, request.ToString("D"));
             if (state is DeliveryState.Delivered or DeliveryState.Acked) { return new("alreadyDelivered"); }
