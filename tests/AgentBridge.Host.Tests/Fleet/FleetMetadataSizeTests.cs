@@ -11,6 +11,8 @@ using Xunit.Abstractions;
 
 public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
 {
+    // docs/protocol/fleet-registry-extension.md keeps the R1 size proof on the legacy frame budget.
+    const int LegacyMaxFrameBytes = 24 * 1024;
     const string At = "2026-12-01T20:00:00Z";
     const string Id = "12345678-1234-4234-8234-123456789abc";
     readonly JsonObject fixture = VectorFiles.Read("fleet-metadata-size.json");
@@ -139,9 +141,9 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
             Check(fixture["cases"]![vector]!.AsObject(), ("rows", rows.Length),
                 ("signed", size), ("frame", frameSize), ("page", pageSize));
         }
-        if (size <= RosterFields.MaxRecordBytes)
+        if (size <= RegistryStreamProtocol.LegacyMaxRecordBytes)
         {
-            Assert.InRange(frameSize, 1, RosterFields.MaxFrameBytes);
+            Assert.InRange(frameSize, 1, LegacyMaxFrameBytes);
             Assert.InRange(pageSize, 1, 60_000);
         }
         output.WriteLine($"rows={rows.Length}; signed={size}; frame={frameSize}; conservative page={pageSize}");
@@ -159,22 +161,22 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
         Assert.InRange(sessionAdded, 1, 1024);
         Assert.InRange(machineAdded, 1, 512);
         Assert.InRange(typicalAdded, 1, 256);
-        Assert.True(SignedSize(Record(32, metadata, Machine()), "enriched32") > RosterFields.MaxRecordBytes);
+        Assert.True(SignedSize(Record(32, metadata, Machine()), "enriched32") > RegistryStreamProtocol.LegacyMaxRecordBytes);
         var rowBytes = Bytes(Record(1, metadata)["sessions"]![0]!);
         var empty = SignedSize(Record(0, machine: Machine()));
-        var supported = (RosterFields.MaxRecordBytes - empty + 1) / (rowBytes + 1);
+        var supported = (RegistryStreamProtocol.LegacyMaxRecordBytes - empty + 1) / (rowBytes + 1);
         output.WriteLine($"session addition={Added("metadata", metadata)}; machine addition={Added("machineMetadata", Machine())}; supported={supported}");
         Assert.InRange(supported, 1, 31);
-        Assert.True(SignedSize(Record(supported, metadata, Machine()), "enrichedSupported") <= RosterFields.MaxRecordBytes);
-        Assert.True(SignedSize(Record(supported + 1, metadata, Machine()), "enrichedNext") > RosterFields.MaxRecordBytes);
+        Assert.True(SignedSize(Record(supported, metadata, Machine()), "enrichedSupported") <= RegistryStreamProtocol.LegacyMaxRecordBytes);
+        Assert.True(SignedSize(Record(supported + 1, metadata, Machine()), "enrichedNext") > RegistryStreamProtocol.LegacyMaxRecordBytes);
         Assert.Equal("bad-record", RosterFields.Check(JsonSerializer.SerializeToElement(Record(1, metadata)), new string('a', 32), out _, out _, out _));
     }
 
     [Fact]
     public void Legacy_density_fits_but_adding_maximum_role_metadata_to_every_row_does_not()
     {
-        Assert.True(SignedSize(Record(64), "legacy64") <= RosterFields.MaxRecordBytes);
-        Assert.True(SignedSize(Record(64, Metadata(roleOnly: true)), "legacyRole64") > RosterFields.MaxRecordBytes);
+        Assert.True(SignedSize(Record(64), "legacy64") <= RegistryStreamProtocol.LegacyMaxRecordBytes);
+        Assert.True(SignedSize(Record(64, Metadata(roleOnly: true)), "legacyRole64") > RegistryStreamProtocol.LegacyMaxRecordBytes);
     }
 
     [Fact]
@@ -192,6 +194,6 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
         var machine = record["machineMetadata"]!;
         machine["identity"]![1]!["hostVersion"] = new string('v', 5 + 512 - Added("machineMetadata", machine));
         Assert.Equal(512, Added("machineMetadata", machine));
-        Assert.True(SignedSize(record, "maximumNewBudgets") <= RosterFields.MaxRecordBytes);
+        Assert.True(SignedSize(record, "maximumNewBudgets") <= RegistryStreamProtocol.LegacyMaxRecordBytes);
     }
 }
