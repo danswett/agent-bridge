@@ -544,6 +544,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                         part++;
                     }
                     S.Response = append ? S.Response + "\n\n" + text : text;
+                    if (Json.Str(message, "model")?.StartsWith('<') != true) { PublishMainText(S.Response); }
                     S.ResponseTurn = S.TurnId;
                     _responseMessage = key;
                     _responseContiguous = messageId is not null;
