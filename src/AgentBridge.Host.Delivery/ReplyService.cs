@@ -271,12 +271,14 @@ public sealed partial class ReplyService : ISessionReplier
             if (probe.Active() is { } active) { return Refused(active); }
             if (Replies.Check(request) is { } invalid) { return Refused(invalid); }
             if (request.HandoffText is not null && (request.StillCurrent is null || request.ClearConfirmation is not null ||
-                request.Attachments is { Count: > 0 }) || request.QueueSubmit && QueueSubmitPolicy.Capabilities[DeliveryTerminalKind.Unknown] != Copilot.QueueCapability.Verified)
+                request.Attachments is { Count: > 0 }))
             { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             var refs = request.Attachments ?? [];
             if (refs.Count > 0 && attachments is null) { return Refused("this host does not take attachments; send the text alone, or attach at the machine"); }
             var session = source.Get(request.Id);
             if (session is null) { return Stale("the session has ended"); }
+            if (request.QueueSubmit && !QueueSubmitPolicy.CanEnqueue(session.Agent, DeliveryTerminalKind.Unknown))
+            { return Refused("native queue submission is unverified for this adapter and terminal"); }
             if (request.ClearConfirmation is not null && (request.Intent != ReplyIntent.Steer || session.Agent != AgentKind.Copilot))
             { return Refused("only a confirmed person's Copilot reply may clear the composer"); }
             if (session.Agent is not (AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex))
@@ -554,7 +556,7 @@ public sealed partial class ReplyService : ISessionReplier
             keys = new KeyPlan(
             [
                 line with { Submit = SubmitKey.None, EnterDelayMs = 0, PauseAfterMs = line.EnterDelayMs, Expect = box.Rows, Checks = mode },
-                new KeySend("", request.QueueSubmit ? SubmitKey.Queue : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
+                new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
             ]);
             if (stillCurrent is not null)
             {
