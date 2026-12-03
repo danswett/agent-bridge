@@ -100,7 +100,7 @@ Request `data`:
 | `agent` | A launcher `id` from `launch.options`. Absent: the machine's default; for a resume, the launcher the session lists |
 | `workspace` | A workspace `label`. Absent: the machine's default. Not with `resume` |
 | `resume` | A `resumable` session's `id`, to reopen it in its own folder, instead of starting a new one |
-| `fleetName` | Optional generic display name: 1-64 ASCII letters, digits, space or `_.+()-`, without surrounding whitespace. Only for a new host-created session, never `resume` or `transfer`. Invalid names, live duplicates or a disabled/unreadable launch rule are refused before starting. Saved only after registration; capture failure returns unconfirmed, never silently overwrites a person rename. Names grant no trust or routing authority |
+| `fleetName` | Optional generic display name: 1-64 ASCII letters, digits, space or `_.+()-`, without surrounding whitespace. Only for a new host-created session, never `resume` or `transfer`. Invalid names, live duplicates or a disabled/unreadable launch rule are refused before starting. Saved only after the exact request/session/process matches the host launch journal and the launcher proves process ownership. Capture failure is logged and returns unconfirmed, leaving the published name unknown. A person rename or clear wins over a pending initial label and is not a capture failure. Names grant no trust or routing authority |
 | `transfer` | With `sessions.transfer`: `{ from, session, command }`, a session from another machine of the account, brought here and resumed under a new id in `workspace`, which it then requires ([v1-transfer.md](v1-transfer.md)). Not with `resume` |
 | `profile` | Agency only: one of its `profiles`. Absent: its default |
 | `model`, `effort`, `context` | One of the agent's values, or `""` for the agent's own default over the machine's. Absent: the machine's default (`agents[].defaults`) |
@@ -113,6 +113,12 @@ Request `data`:
 | `oneShot` | Optional boolean, default off. `true` requires explicit `agent: "copilot"`, a non-empty flattened prompt and a new session (no `resume` or `transfer`); `fleetName` and configured `extraArgs` are refused before starting a process. A completed turn may never be listed for naming. Runs `-p` with `--no-ask-user` instead of `-i`, so the CLI exits after its turn. Send only when that agent advertises `oneShot: true`. This launch mode is separate from the roster's `sessionRole` and grants no ending authority |
 | `displayRole` | Optional explicit launcher claim: `lead`, `builder`, `reviewer` or `helper`, only on a new session (not resume/transfer). Also accepted by native `fleet.launch` grant input. This opts into relay-visible display metadata when fleet sharing is on. Same-session resume/restore keeps agreeing host-recorded metadata; no successor inherits it. Unknown/legacy sessions stay unknown. Separate from `sessionRole`, `role` and `coordinatorRole`: never grants lifecycle, routing, holder or launch authority |
 | `attachments` | Optional, for an agent with `attachments`: files the same device sent with `attachment.start` and `attachment.chunk` first, at most 10, as for a reply ([Attachments](v1-sessions.md#attachments)) |
+
+Friendly names remain in the existing host-local `fleet-names.json`, never imported
+from a workspace title or `workspace.yaml`. A same-session resume retains that
+stored label or absence; this is not cross-machine inheritance or roaming durability.
+A committed clear fences pending initials for this host lifetime; pending launch-name
+claims do not survive a host restart.
 
 **The prompt goes whole.** A launch takes the prompt on the agent's command line, in one
 message: there is no 255-character limit and no second channel. 16 KiB keeps the request

@@ -1879,7 +1879,7 @@ public abstract partial class LaunchFlowFixture
             f.Processes.Run(AgentKind.Codex, pid, "codex", DateTimeOffset.UtcNow);
         }
 
-        void Register(StartSpec spec, int pid)
+        public void Register(StartSpec spec, int pid)
         {
             if (spec.Executable.EndsWith("codex.cmd", StringComparison.Ordinal))
             {
