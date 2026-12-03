@@ -290,9 +290,10 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var ok = false;
         try
         {
-            var caller = Authorize(channel, Op, auditLog ?? audit);
             // The audit append is the only disk write a listing makes.
-            laps.Lap("audit");
+            AgentCredential caller;
+            try { caller = Authorize(channel, Op, auditLog ?? audit); }
+            finally { laps.Lap("audit"); }
             // Only include, fresh and page are read; a principal or account in the body is ignored. Names are what a
             // person typed, so they come only when asked for (design §5.8).
             var withNames = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("include", out var inc) && inc.ValueKind == JsonValueKind.String && inc.GetString() == "content";

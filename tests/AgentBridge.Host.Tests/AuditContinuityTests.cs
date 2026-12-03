@@ -81,6 +81,45 @@ public sealed class AuditContinuityTests : IDisposable
     }
 
     [Fact]
+    public void Opening_a_65th_two_stream_folder_evicts_only_the_oldest_folder()
+    {
+        var profiles = Enumerable.Range(0, 65).Select(i => Path.Combine(root, $"profile-{i}")).ToArray();
+        foreach (var profile in profiles)
+        {
+            var folder = Directory.CreateDirectory(Path.Combine(profile, AgentAuditLog.FolderName)).FullName;
+            foreach (var stream in new[] { "agents", "launches" })
+            { File.WriteAllText(Path.Combine(folder, $"{stream}-2026-11-14.jsonl"), "{}\n"); }
+        }
+        void Check(string profile)
+        {
+            foreach (var launch in new[] { false, true })
+            { Assert.Equal("none", AgentAuditLog.Continuity(profile, launch, _ => { })); }
+        }
+        foreach (var profile in profiles[..64]) { Check(profile); }
+        Check(profiles[64]);
+        AgentAuditLog.ChainRowsRead = 0;
+        foreach (var profile in profiles[1..]) { Check(profile); }
+        Assert.Equal(0, AgentAuditLog.ChainRowsRead);
+        Check(profiles[0]);
+        Assert.Equal(2, AgentAuditLog.ChainRowsRead);
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_warm_BOM_chain_keeps_its_incomplete_tail_until_the_final_LF(bool utf16)
+    {
+        var folder = Directory.CreateDirectory(Audit).FullName;
+        var file = Path.Combine(folder, "agents-2026-11-14.jsonl");
+        var encoding = utf16 ? System.Text.Encoding.Unicode : new System.Text.UTF8Encoding(true);
+        File.WriteAllText(file, "{}\n{}", encoding);
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+        File.AppendAllText(file, "\n", encoding);
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+        Assert.Equal((true, true), Writer().Verify());
+    }
+
+    [Fact]
     public void A_middle_row_changed_in_place_after_a_verified_read_is_still_a_coverage_break()
     {
         Pair(false);

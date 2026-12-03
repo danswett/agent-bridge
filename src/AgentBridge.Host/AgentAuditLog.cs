@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.Versioning;
@@ -253,7 +252,7 @@ public sealed partial class AgentAuditLog
         foreach (var (launch, fault) in candidates) { WriteHead(folder, launch, null, LastGateSequence(folder, launch), fault, adopted: true); }
     }
 
-    // Rows the chain check parsed on this thread; tests read it to prove an append re-reads only new rows.
+    // Chain-verification rows only, excluding retention's ScanRuns parsing under the same append lock.
     [ThreadStatic] internal static long ChainRowsRead;
 
     // Every append checks both chains (and retention a third time), and fleet.list appends one row per call, so parsing all
@@ -263,12 +262,14 @@ public sealed partial class AgentAuditLog
     // parse the file from its first byte as before. Only proven states are kept, so the verdict is unchanged.
     readonly record struct ChainState(string? Previous, bool Chained, bool Legacy, bool Gated, int Index, bool Fragment);
     sealed record ChainMemo(ChainState Entry, long Boundary, byte[] Sha256, ChainState State);
-    static readonly ConcurrentDictionary<string, ImmutableDictionary<string, ChainMemo>> Proven = new(StringComparer.Ordinal);
+    static readonly Dictionary<string, Dictionary<bool, ImmutableDictionary<string, ChainMemo>>> Proven = new(StringComparer.Ordinal);
+    static readonly Queue<string> ProvenOrder = new();
 
     // The same lines File.ReadLines gives for bytes [from, to): a BOM is detected only at the file's start, and every
     // window after the first starts just past an LF, so no line or UTF-8 sequence is split differently.
     static IEnumerable<string> Lines(FileStream stream, long from, long to, IncrementalHash? sha)
     {
+        if (from == to) { yield break; }
         stream.Position = from;
         using var reader = from == 0 ? new StreamReader(new Window(stream, to, sha), Encoding.UTF8, detectEncodingFromByteOrderMarks: true)
             : new StreamReader(new Window(stream, to - from, sha), new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false);
@@ -315,8 +316,15 @@ public sealed partial class AgentAuditLog
                 var chained = false;
                 var index = 0;
                 var fragment = false;
-                var memoKey = Path.GetFullPath(folder) + (launch ? "|launches" : "|agents");
-                var known = chainOnly && Proven.TryGetValue(memoKey, out var held) ? held : ImmutableDictionary<string, ChainMemo>.Empty;
+                var memoKey = Path.GetFullPath(folder);
+                var known = ImmutableDictionary<string, ChainMemo>.Empty;
+                if (chainOnly)
+                {
+                    lock (Proven)
+                    {
+                        if (Proven.TryGetValue(memoKey, out var streams) && streams.TryGetValue(launch, out var held)) { known = held; }
+                    }
+                }
                 var proven = ImmutableDictionary.CreateBuilder<string, ChainMemo>(StringComparer.Ordinal);
                 ChainState State() => new(previous, chained, legacy, gated, index, fragment);
                 bool Row(string raw)
@@ -389,8 +397,16 @@ public sealed partial class AgentAuditLog
                 }
                 if (chainOnly)
                 {
-                    if (Proven.Count > 64) { Proven.Clear(); }
-                    Proven[memoKey] = proven.ToImmutable();
+                    lock (Proven)
+                    {
+                        if (!Proven.TryGetValue(memoKey, out var streams))
+                        {
+                            if (Proven.Count >= 64) { Proven.Remove(ProvenOrder.Dequeue()); }
+                            Proven[memoKey] = streams = [];
+                            ProvenOrder.Enqueue(memoKey);
+                        }
+                        streams[launch] = proven.ToImmutable();
+                    }
                 }
                 return ((chainOnly || !gated || ReadHead(folder, launch) is { Sequence: > 0 }) && (chainOnly || HeadFault(folder, launch) == "none"), legacy);
             }

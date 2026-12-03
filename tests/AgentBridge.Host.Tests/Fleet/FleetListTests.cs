@@ -490,6 +490,21 @@ public sealed partial class FleetListTests : IDisposable
     }
 
     [Fact]
+    public async Task A_failed_audit_still_logs_its_duration_and_preserves_the_refusal()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var said = new List<string>();
+        var op = new FleetList(store, roster, new SteppingTime(Started, TimeSpan.FromMilliseconds(300)),
+            new AgentAuditLog(root, log: said.Add, maxBytes: 0)) { AuditFleetList = audited.Add };
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")));
+        Assert.StartsWith("refused: auditUnwritable:", error.Message);
+        Assert.Empty(audited);
+        Assert.Empty(roster.SeenFresh);
+        Assert.Equal("fleet.list slow: total=600ms audit=300ms mode=list failed held=0",
+            Assert.Single(said, l => l.StartsWith("fleet.list slow:", StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public async Task A_slow_listing_logs_its_stage_timings_once_per_window_and_no_identity_or_content()
     {
         if (!OperatingSystem.IsWindows()) { return; }
