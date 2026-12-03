@@ -106,7 +106,7 @@ internal sealed class LaneComposition : IDisposable
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), QueueStore = queue, BatchDispatch = true };
+                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), QueueStore = queue, BatchDispatch = true, LogDeferral = log };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
                 ready = scheduler;
@@ -212,6 +212,12 @@ internal sealed class LaneComposition : IDisposable
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 
     public bool HasPending(string session) => Built?.HasPending(session) == true;
+
+    internal QueueDeferral? ReadDeferral(string session)
+    {
+        var deferral = Built?.ReadDeferral(session);
+        return deferral is not null && Enabled() ? deferral : null;
+    }
 
     public SessionQueue ReadQueue(string session, string? cursor = null, string? request = null) =>
         Enabled() ? Built?.ReadQueue(session, cursor, request) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;

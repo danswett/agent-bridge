@@ -69,7 +69,22 @@ public sealed class LaneScreensTests
         Assert.Equal((true, true), LaneScreens.Map(idle, Box));
         Assert.Equal((false, true), LaneScreens.Map(idle with { Status = SessionStatus.Working }, Box));
         Assert.Equal((true, false), LaneScreens.Map(idle, Draft));
-        Assert.Equal((false, false), LaneScreens.Map(idle, Working));
+        Assert.Equal((false, null), LaneScreens.Map(idle, Working));
         Assert.Equal((null, null), LaneScreens.Map(idle, ["nothing here"]));
+        Assert.Equal((true, (bool?)null), LaneScreens.Map(idle, [.. Box[..5], " Interactive"]));
+        Assert.Equal((true, (bool?)null), LaneScreens.Map(idle, [.. Box[..5], " Shell \u00B7 esc exit shell mode"]));
+        Assert.Equal((true, (bool?)null), LaneScreens.Map(idle, [.. Box[..5], " -- NORMAL -- \u00B7 / commands"]));
+    }
+
+    [Fact]
+    public async Task A_new_empty_box_replaces_the_draft_read_without_waiting_for_cache_expiry()
+    {
+        var idle = new Session { Id = "t", Agent = AgentKind.Copilot, Status = SessionStatus.Idle,
+            StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new() };
+        var rows = Draft;
+        var screens = new LaneScreens((_, _) => Task.FromResult(LaneScreens.Map(idle, rows)), clock);
+        await screens.RefreshAsync("t"); Assert.Equal((true, false), screens.Get("t"));
+        rows = Box;
+        await screens.RefreshAsync("t"); Assert.Equal((true, true), screens.Get("t"));
     }
 }

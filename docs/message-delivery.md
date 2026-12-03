@@ -9,6 +9,13 @@ The host waits for a positively idle session or the guarded Copilot
 then makes one fenced, journaled batch handoff. The exception requires no question, positive background counts and
 the box's anchored waiting-for-background plus stop-agents footer, never an interrupt/edit hint.
 Generating turns, unknown/unreadable screens, drafts and questions keep the item waiting.
+Every screen-readiness deferral is diagnosed with `busy`, `composerNotEmpty` or
+`other` and tri-state idle/composer-empty readings, at most once per session per
+minute. After two continuous minutes of positively observed draft blocking, the
+session card says "Queue blocked by a draft in the input box". Session list/get
+and subscriptions carry `queueDeferral` with reason, since, oldest pending time
+and its age at the last diagnostic update (at least once per minute while retrying).
+Unsafe/unreadable boxes are unknown, not drafts; no draft is cleared or overwritten.
 This changes host handoff readiness only, not native queue capability, retry or replay authorization.
 The [urgent CLI and capability path](protocol/agent-lite.md#urgent-cli-and-priority-authority) can steer a working Copilot at its next tool boundary, with the same empty-composer and protected-prompt fences.
 This is node-bound durable acceptance, not native Ctrl+Q submission: all native queue capabilities remain Unknown.

@@ -57,12 +57,15 @@ internal sealed class LaneScreens
         return screen.Rows is { } rows ? Map(found, rows) : (null, null);
     }
 
-    // Empty only when the reader found the main box empty, outside shell and vim normal mode; a draft, a shell
-    // box or a box it cannot place is not empty. Idle here includes only a positively verified background-only
-    // wait, never active generation. A screen with no single box is unknown.
+    // Empty only for a safe main box; nonempty only for a confirmed draft, otherwise unknown.
+    // Idle includes only a positively verified background-only wait, never active generation.
     internal static (bool? Idle, bool? Empty) Map(Session session, IReadOnlyList<string> rows)
     {
         var box = CopilotInputBoxReader.Read(rows);
-        return box.State is { } state ? (CopilotDeliveryState.Ready(session, state), box.Box is not null) : (null, null);
+        if (box.State is not { } state) { return (null, null); }
+        // A missing/unsafe box is unknown, not evidence that a person has a draft.
+        bool? empty = box.Box is not null ? true :
+            state is { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal, Content.Length: > 0 } ? false : null;
+        return (CopilotDeliveryState.Ready(session, state), empty);
     }
 }
