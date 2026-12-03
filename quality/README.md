@@ -1131,9 +1131,9 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   A by-hand run refuses to start its work without a successful FAST push to `main` for its exact commit; it never substitutes a different commit or FULL's own run number.
 * **A red FULL lane opens an issue** (`full-red.yml`: **one open issue per red job**, label `full-red`, a comment on it for each later red commit) and
   **never holds a merge**: merges continue. `agent-bridge-quality full-red --run-id N --repository OWNER/REPO` implements the alert in `full-red.yml`, using the same workflow token and permissions.
-  Native offline fixtures live in `FullRedCommandTests`; deletion of `quality/full-red.ps1`, `quality/test-full-red.ps1` and their remaining catalog triggers is the follow-up to keep this cut within 400 WHOLE lines.
+  Native offline fixtures live in `FullRedCommandTests`; the legacy PowerShell implementation, its test script and their catalog triggers have been removed.
   It acts only on a Full run **of this repository, on main, started by `workflow_run` or by hand**: a fork's run, a
-  pull request's, and a fork's branch named `main` are passed over, in the script and again in the workflow's `if:`. It finds a job's open issue by the hidden marker
+  pull request's, and a fork's branch named `main` are passed over, in the native command and again in the workflow's `if:`. It finds a job's open issue by the hidden marker
   `<!-- full-red-job:<name> -->` in its body, never by label (Quality may change labels), so a persistently red job is one issue with a comment per commit, not a
   flood; a re-run of a recorded commit adds nothing, and when the job passes again it comments once that it is green and leaves the closing to a person. It lists
   **Blocking** red jobs (x64 anything, the Arm64 pack, any other job) apart from **Waived** ones (the Arm64 self-test, tests and installer: recorded in an issue
