@@ -30,8 +30,8 @@ public sealed class PublicFleetEndpointTests
     {
         var sessions = Enumerable.Range(1, count).Select(n => new
         {
-            id = n.ToString("x16"), node = "agent_bridge_" + n.ToString("x16"), name = "private-session-name",
-            sessionId = $"00000000-0000-0000-0000-{n:x12}", displayRole = "builder", state = "working", since = Now,
+            id = $"00000000{n:x4}0000", node = $"agent_bridge_00000000{n:x4}0000", name = "private-session-name",
+            sessionId = $"00000000-{n:x4}-0000-0000-000000000000", displayRole = "builder", state = "working", since = Now,
         });
         await host.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(new
         { v = 1, machine = host.Id, epoch = "0123456789abcdef", seq, at = Now, truncated = false, sessions }));
@@ -93,7 +93,7 @@ public sealed class PublicFleetEndpointTests
         clock.Advance(TimeSpan.FromSeconds(30));
         using var refreshed = JsonDocument.Parse(await relay.Http.GetStringAsync(new Uri(relay.Url, Route)));
         Assert.Equal(2, refreshed.RootElement.GetProperty("working").GetProperty("byRole").GetProperty("builders").GetInt32());
-        Assert.Equal("2026-12-03T00:01:10Z", refreshed.RootElement.GetProperty("working").GetProperty("asOf").GetString());
+        Assert.Equal("2026-12-03T00:00:40Z", refreshed.RootElement.GetProperty("working").GetProperty("asOf").GetString());
         clock.Advance(TimeSpan.FromMinutes(6));
         using var expired = await relay.Http.SendAsync(new HttpRequestMessage(HttpMethod.Get, new Uri(relay.Url, Route))
         { Headers = { { "If-None-Match", tag } } });
@@ -132,6 +132,36 @@ public sealed class PublicFleetEndpointUnitTests
     }
     static PublicWorkingMetric Working(DateTimeOffset now) =>
         new(30, now.ToString("o"), now.AddMinutes(5).ToString("o"), "available", new(1, 0, 0));
+
+    [Fact]
+    public async Task Source_expiry_bounds_cache_ttl_and_conditionals_even_after_recapture()
+    {
+        var clock = new FakeTimeProvider(Now); var calls = 0;
+        var working = Working(Now.AddSeconds(-275));
+        var endpoint = new PublicFleetEndpoint(Options(), clock, _ =>
+        { calls++; return (working, clock.GetUtcNow()); }, NullLogger.Instance);
+        var ctx = Context(); await endpoint.ReadAsync(ctx);
+        Assert.Equal("public, max-age=25, s-maxage=25, must-revalidate", ctx.Response.Headers.CacheControl.ToString());
+        var tag = ctx.Response.Headers.ETag.ToString();
+        clock.Advance(TimeSpan.FromSeconds(24));
+        ctx = Context(); ctx.Request.Headers.IfNoneMatch = tag; await endpoint.ReadAsync(ctx);
+        Assert.Equal(304, ctx.Response.StatusCode);
+        Assert.Equal("public, max-age=1, s-maxage=1, must-revalidate", ctx.Response.Headers.CacheControl.ToString());
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await CheckExpired();
+        Assert.Equal(1, calls);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await CheckExpired();
+        Assert.Equal(2, calls);
+
+        async Task CheckExpired()
+        {
+            var expired = Context(); expired.Request.Headers.IfNoneMatch = tag; await endpoint.ReadAsync(expired);
+            Assert.Equal(200, expired.Response.StatusCode);
+            Assert.Equal("public, max-age=0, s-maxage=0, must-revalidate", expired.Response.Headers.CacheControl.ToString());
+            Assert.Contains("\"state\":\"unavailable\"", Encoding.UTF8.GetString(((MemoryStream)expired.Response.Body).ToArray()));
+        }
+    }
 
     [Fact]
     public async Task Off_missing_account_bad_origin_queries_and_methods_never_capture_and_errors_are_fixed_and_cached()

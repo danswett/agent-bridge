@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
@@ -21,7 +22,7 @@ public sealed class PublicFleetEndpoint(PublicFleetOptions options, TimeProvider
     readonly object gate = new();
     readonly TokenBucket global = new(GlobalBurst, GlobalBurst, time);
     readonly Dictionary<string, (TokenBucket Budget, DateTimeOffset Last)> clients = [];
-    sealed record Snapshot(byte[] Bytes, string ETag, DateTimeOffset Generated, bool Available);
+    sealed record Snapshot(byte[] Bytes, string ETag, DateTimeOffset Generated, DateTimeOffset ExpiresAt, bool Available);
     Snapshot? cached;
     long? attemptedAt;
 
@@ -63,10 +64,12 @@ public sealed class PublicFleetEndpoint(PublicFleetOptions options, TimeProvider
         if (snapshot is null)
         { ctx.Response.StatusCode = 503; ctx.Response.Headers.RetryAfter = "30"; return; }
         var now = time.GetUtcNow();
-        var valid = now >= snapshot.Generated && now < snapshot.Generated.AddSeconds(PublicFleetStats.WorkingLifetimeSeconds);
+        var valid = now >= snapshot.Generated && now < snapshot.ExpiresAt;
         var bytes = valid ? snapshot.Bytes : PublicFleetStats.Serialize(PublicFleetStats.Missing());
         var etag = valid ? snapshot.ETag : Tag(bytes);
-        ctx.Response.Headers.CacheControl = CacheControl;
+        var ttl = valid ? Math.Min(PublicFleetStats.WorkingBucketSeconds, (int)(snapshot.ExpiresAt - now).TotalSeconds) : 0;
+        ctx.Response.Headers.CacheControl = ttl == PublicFleetStats.WorkingBucketSeconds ? CacheControl :
+            $"public, max-age={ttl}, s-maxage={ttl}, must-revalidate";
         ctx.Response.Headers.ETag = etag;
         if (valid && snapshot.Available && ctx.Request.Headers.IfNoneMatch.ToString().Split(',')
             .Any(v => v.Trim() == etag || v.Trim() == "W/" + etag || v.Trim() == "*"))
@@ -88,9 +91,12 @@ public sealed class PublicFleetEndpoint(PublicFleetOptions options, TimeProvider
                 {
                     var (working, generated) = capture(options.Account);
                     var bytes = PublicFleetStats.Serialize(working);
-                    cached = new(bytes, Tag(bytes), generated, working.State == PublicFleetStats.Available);
+                    var available = working.State == PublicFleetStats.Available;
+                    var expiresAt = available ? DateTimeOffset.Parse(
+                        working.ExpiresAt ?? throw new InvalidOperationException("public-fleet-expiry"), CultureInfo.InvariantCulture) : generated;
+                    cached = new(bytes, Tag(bytes), generated, expiresAt, available);
                 }
-                catch (Exception e) when (e is JsonException or InvalidOperationException)
+                catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException)
                 { log.LogWarning("public-fleet-snapshot-failed"); }
             }
             return cached;
