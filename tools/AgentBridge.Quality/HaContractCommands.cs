@@ -39,6 +39,23 @@ static class HaContractCommands
         options.GetValueOrDefault(name) ?? throw new ArgumentException("Missing " + name);
     static bool Commit(string value) => Regex.IsMatch(value, @"\A[0-9a-f]{40}\z");
     static void Write(string directory, string name, string text) => File.WriteAllText(Path.Combine(directory, name), text + Environment.NewLine);
+    static string FinalDirectory(DirectoryInfo path) => path.LinkTarget is not null ?
+        FinalDirectory((DirectoryInfo)path.ResolveLinkTarget(true)!) :
+        path.Parent is null ? path.FullName : Path.Combine(FinalDirectory(path.Parent), path.Name);
+    static void CheckOutputs(string destination, string fixtures)
+    {
+        var relative = Path.GetRelativePath(FinalDirectory(new DirectoryInfo(Path.GetFullPath(fixtures))), destination);
+        if (relative == "." || (relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) && !Path.IsPathRooted(relative)))
+            throw new ArgumentException("Comparison outputs must not overwrite input fixtures.");
+        foreach (var target in new[] { "pinned", "upstream", "upstream.txt", "summary.md", "contract.diff" }
+            .Concat(Names.SelectMany(name => new[] { Path.Combine("pinned", name), Path.Combine("upstream", name) })))
+            for (string? path = Path.Combine(destination, target); path is not null; path = Path.GetDirectoryName(path))
+            {
+                var info = new FileInfo(path);
+                if (info.LinkTarget is not null || ((File.Exists(path) || Directory.Exists(path)) && (info.Attributes & FileAttributes.ReparsePoint) != 0))
+                    throw new ArgumentException("Comparison outputs must not use linked paths.");
+            }
+    }
 
     [QualityCommand("ha-contract-compare", CompareUsage)]
     static int DispatchCompare(IReadOnlyList<string> args, TextWriter output) => Compare(args, output);
@@ -66,6 +83,7 @@ static class HaContractCommands
             static string Comparable(string text) => Regex.Replace(Regex.Replace(text.Replace("\r\n", "\n", StringComparison.Ordinal),
                 "\"commit\":\\s*\"[0-9a-f]{40}\"", "\"commit\": \"<commit>\"", RegexOptions.IgnoreCase),
                 "\"dirty\":\\s*(true|false)", "\"dirty\": \"<dirty>\"", RegexOptions.IgnoreCase);
+            CheckOutputs(destination, fixtures);
             foreach (var directory in new[] { "pinned", "upstream" })
             {
                 var path = Path.Combine(destination, directory);
@@ -73,6 +91,7 @@ static class HaContractCommands
                 if (Directory.EnumerateFileSystemEntries(path).Any(p => !File.Exists(p) || !Names.Contains(Path.GetFileName(p))))
                     throw new InvalidDataException("Comparison directories must contain only the eight fixture files.");
             }
+            foreach (var stale in new[] { "summary.md", "contract.diff" }) File.Delete(Path.Combine(destination, stale));
             File.WriteAllText(Path.Combine(destination, "upstream.txt"), upstream);
             var changed = new List<string>();
             for (var i = 0; i < Names.Length; i++)

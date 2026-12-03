@@ -43,7 +43,7 @@ public sealed class HaContractCommandsTests : IDisposable
         return (HaContractCommands.Compare(["--recorded", At("recorded"), "--fixtures", At("fixtures"),
             "--upstream", Commit, "--out-dir", At("out"), .. extra], output), output.ToString());
     }
-    [Fact]
+    [Fact, Trait("Category", "Process")]
     public void Provenance_and_crlf_are_ignored_but_case_sensitive_contract_changes_have_relative_diffs()
     {
         foreach (var name in HaContractCommands.Names)
@@ -150,7 +150,7 @@ public sealed class HaContractCommandsTests : IDisposable
         Assert.Equal(1, Publish("3").Code); Assert.Empty(calls);
         issues = "not json"; Assert.Equal(1, Publish().Code); Assert.Single(calls);
     }
-    [Fact]
+    [Fact, Trait("Category", "Process")]
     public void Multiple_changes_keep_fixture_order_and_missing_provenance_is_empty()
     {
         foreach (var name in new[] { "ha-contract.json", "ha-stops.json" })
@@ -167,10 +167,53 @@ public sealed class HaContractCommandsTests : IDisposable
             "--upstream", Commit, "--out-dir", At("out")], output));
         Assert.Contains("must not overwrite input", output.ToString());
         Put("recorded\\ha-contract.json", "{}"); output.GetStringBuilder().Clear();
+        Put("out\\contract.diff", "stale diff"); Put("out\\upstream.txt", new string('a', 40));
         Assert.Equal(1, HaContractCommands.Compare(["--recorded", At("recorded"), "--fixtures", At("fixtures"),
             "--upstream", Commit, "--out-dir", At("out")], output, _ => (128, "", "broken git")));
         Assert.Contains("git diff failed (128): broken git", output.ToString());
         Assert.False(File.Exists(At("out\\contract.diff")));
+        Assert.False(File.Exists(At("out\\summary.md"))); Assert.Equal(Commit, Read("out\\upstream.txt"));
+        Assert.Equal(1, Publish().Code); Assert.Empty(calls); Assert.False(File.Exists(At("out\\issue.md")));
+    }
+    [Theory, Trait("Category", "Process")]
+    [InlineData("out")] [InlineData("out\\pinned")] [InlineData("out\\upstream")] [InlineData("ancestor")]
+    [InlineData("out\\pinned\\ha-contract.json")] [InlineData("out\\upstream.txt")] [InlineData("out\\summary.md")] [InlineData("out\\contract.diff")]
+    [InlineData("fixtures-alias")] [InlineData("fixtures-ancestor")]
+    public void Linked_outputs_are_refused_before_any_write(string link)
+    {
+        var before = HaContractCommands.Names.Select(name => Read("fixtures\\" + name)).ToArray();
+        if (link == "out\\pinned\\ha-contract.json") Directory.CreateDirectory(At("out\\pinned")); if (File.Exists(At(link))) File.Delete(At(link));
+        var fixtureAlias = link.StartsWith("fixtures", StringComparison.Ordinal);
+        var fixture = link == "fixtures-ancestor" ? link + "\\fixtures" : fixtureAlias ? link : "fixtures";
+        var target = link == "fixtures-ancestor" ? directory : At("fixtures");
+        if (link == "out") Directory.Delete(At("out"), true);
+        if (OperatingSystem.IsWindows())
+        {
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe",
+                ["/c", "mklink", "/J", At(link), target]) { CreateNoWindow = true })!;
+            process.WaitForExit(); Assert.Equal(0, process.ExitCode);
+        }
+        else Directory.CreateSymbolicLink(At(link), target);
+        try
+        {
+            using var output = new StringWriter();
+            Assert.Equal(1, HaContractCommands.Compare(["--recorded", At("recorded"), "--fixtures", At(fixture),
+                "--upstream", Commit, "--out-dir", At(fixtureAlias ? "fixtures\\nested" : link == "ancestor" ? "ancestor\\new" : "out")], output));
+            Assert.Contains(fixtureAlias ? "must not overwrite input fixtures" : "linked paths", output.ToString());
+            Assert.Equal(before, HaContractCommands.Names.Select(name => Read("fixtures\\" + name)));
+            Assert.Equal(8, Directory.GetFileSystemEntries(At("fixtures")).Length);
+        }
+        finally { Directory.Delete(At(link)); }
+    }
+    [Theory]
+    [InlineData("")] [InlineData("nested")]
+    public void Outputs_inside_fixtures_are_refused_before_any_write(string child)
+    {
+        using var output = new StringWriter();
+        Assert.Equal(1, HaContractCommands.Compare(["--recorded", At("recorded"), "--fixtures", At("fixtures"),
+            "--upstream", Commit, "--out-dir", Path.Combine(At("fixtures"), child)], output));
+        Assert.Contains("must not overwrite input fixtures", output.ToString());
+        Assert.Equal(8, Directory.GetFileSystemEntries(At("fixtures")).Length);
     }
     [Theory]
     [InlineData("bad")] [InlineData("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")]
