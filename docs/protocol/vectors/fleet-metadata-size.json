@@ -1,0 +1,18 @@
+{
+  "generator": "tests/AgentBridge.Host.Tests/Fleet/FleetMetadataSizeTests.cs",
+  "encoding": "compact ProtocolJson UTF-8; actual verified P-256 signature padded to 96 base64url characters",
+  "scope": "proposed R1, not admitted; page conservatively duplicates the full signed record in machines",
+  "records": {},
+  "knownDifferences": [],
+  "sessionAdded": 948,
+  "machineAdded": 462,
+  "typicalRoleOnlyAdded": 169,
+  "cases": {
+    "enriched32": { "rows": 32, "signed": 37065, "frame": 37339, "page": 80362 },
+    "enrichedSupported": { "rows": 13, "signed": 15481, "frame": 15755, "page": 33375 },
+    "enrichedNext": { "rows": 14, "signed": 16617, "frame": 16891, "page": 35848 },
+    "legacy64": { "rows": 64, "signed": 12283, "frame": 12557, "page": 37692 },
+    "legacyRole64": { "rows": 64, "signed": 23099, "frame": 23373, "page": 59324 },
+    "maximumNewBudgets": { "rows": 1, "signed": 1975, "frame": 2249, "page": 3901 }
+  }
+}
