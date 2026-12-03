@@ -3,6 +3,26 @@
 Dated product decisions, Pacific time. Standing pipeline rules remain in the
 [Fleet register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md).
 
+## Dec 2, 2026
+
+**16:01 and 16:10 PT (as relayed by Chief S25): public relay fleet stats.**
+For [public fleet stats](https://github.com/danswett/agent-bridge/issues/5139),
+the owner ruled at 16:01 PT that roadmap data must not depend on a worker on one
+machine: the relay public aggregate stats endpoint is the source for "people at
+work" by role, counts only, no names or content, CORS-readable by the roadmap
+page. Cost comes later from the relay through
+[roster R7](https://github.com/danswett/agent-bridge/issues/4975).
+At 16:10 PT the owner ruled: ENABLE after review and deploy; the code default
+stays OFF and it is flipped by configuration at rollout. EXACT counts by role:
+no 0-4 suppression and no rounding to multiples of five; a 30-second cache is
+fine. Exact small counts can reveal individual activity in a small fleet; the
+owner accepted that residual risk on Dec 2. The
+[design](design/public-fleet-stats.md#7-owner-decisions-and-remaining-choices)
+records these rulings; person consent (S2) and completeness (S3) remain open
+owner items. Evidence: Chief S25's relayed Dec 2 rulings in the builder
+assignment; no original owner comment link supplied. This entry records the
+decisions, not a deployed endpoint, completed consent/coverage or enabled rollout.
+
 ## Dec 1, 2026
 
 **18:46 PT (as relayed by Chief S24): single real-time session authority.**

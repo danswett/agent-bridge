@@ -31,6 +31,7 @@ public sealed class LiteDeliver(
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly TargetTypingRate typingRate = new(clock ?? TimeProvider.System);
     internal DeliveryLaneScheduler? Lane { get; init; }
+    internal AgentBridge.Host.Fleet.Grants.GrantAudience? Receiver { get; init; }
     // The host's lane (S4): flag-gated, Copilot targets only. Unset or off, delivery is the legacy idle-typing path.
     internal LaneComposition? Composition { get; init; }
     // The pump that drains Composition; held so S6 can stop it. Nothing else reads it.
@@ -99,8 +100,9 @@ public sealed class LiteDeliver(
         if (query && lane is null) { return Refused(LiteReceiver.Replay); }
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
         var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
+        var receiver = Receiver;
         DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, preview: preview, durable: durable) : lane!.Offer(offered, to, from, text, current, revoked, priority, preview: preview, durable: durable);
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview, durable) : lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview, durable);
         try
         {
             safe = Escape(lane is null ? text : DeliveryEnvelope.NormalizeBody(text));
@@ -140,6 +142,8 @@ public sealed class LiteDeliver(
         }
         if (lane is not null) { Resolve(); }
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
+        if (priority.Priority == "urgent" && (lane is null || session.Agent != AgentKind.Copilot))
+        { return Refused("urgent-unavailable"); }
         var stillAllowed = targetFence?.Invoke(id);
         var allowed = await AllowedAsync(envelope, id);
         if (lane is not null && Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
@@ -167,7 +171,6 @@ public sealed class LiteDeliver(
                 body.Account, incarnation, time.GetUtcNow());
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable));
         }
-        if (priority.Priority == "urgent") { return Refused("priorityUnavailable"); }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         if (!await ComposerEmptyAsync(session, pid, busyQueue, ct))
         { return Refused(session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty); }

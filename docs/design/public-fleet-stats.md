@@ -4,9 +4,11 @@ Part of https://github.com/danswett/agent-bridge/issues/5139.
 Design only, Dec 2, 2026 PT; no endpoint, collection, setting or rollout ships here.
 The [issue][issue] requests live tiles on https://roadmap.slipgates.com, public
 aggregates only, a read-only unauthenticated cacheable relay read, security review
-and owner opt-in default OFF. It does not decide the choices in section 7.
-All concrete contracts and numbers below are **recommendations awaiting those
-decisions**, not new authority. Unknown inputs must stay unknown.
+and owner opt-in default OFF. Section 7 records the owner's Dec 2 rulings at
+16:01 and 16:10 PT, as relayed by Chief S25: the relay is the roadmap source,
+exact working counts by role, a 30-second cache, and enablement by configuration
+after review and deploy while the code default stays OFF. Other contracts and
+numbers remain **recommendations awaiting decisions**. Unknown inputs stay unknown.
 
 The [beta exit][beta] requires installed-product operation without recurring
 PowerShell, Home Assistant, a fleet checkout or a machine task. This design must
@@ -19,8 +21,8 @@ publication cohort (see section 7), never an arbitrary account requested by a ca
 
 | Measure | Meaning |
 |---|---|
-| Agents working: builders, reviewers, leads | Rounded count of distinct admitted session activations whose latest eligible report says `working`, by an approved closed role mapping (reported display roles recommended; see section 7) |
-| Cost units per merge today: builders, reviewers, leads | Rounded measured consumption in each role during the chosen day so far, divided by the same complete count of eligible merges during that interval |
+| Agents working: builders, reviewers, leads | Exact count of distinct reported session activations whose latest eligible report says `working`, by role; no names or content and no suppression or rounding (see section 7) |
+| Cost units per merge today: builders, reviewers, leads | Measured consumption in each role during the chosen day so far, divided by the same complete count of eligible merges during that interval; unavailable pending R7 and accepted unit/precision policy |
 
 These are **agents, not people**. One person may run many agents; this cannot
 measure unique people. Recommend changing the tile caption accordingly.
@@ -35,7 +37,7 @@ vendor account keys, credentials, individual usage or anything per-session or
 per-person. Hashed identifiers, stable pseudonyms and links to private evidence
 are also forbidden. No raw units, exact merge denominator, cross-role grand total,
 role-holder list, model breakdown, free-form labels or historical query dimension
-is included. Closed schema/version, day/unit, coarse bucket freshness and fixed
+is included. Closed schema/version, day/unit, snapshot freshness and fixed
 metric availability states are metadata, not an escape hatch for arbitrary text.
 Other product accounts are excluded unless separately and explicitly consented.
 
@@ -70,12 +72,16 @@ upload of existing private cost files.
 
 Deduplicate by account, verified machine and full activation identity; a short
 node or display name cannot substitute. Ignore superseded connections/revisions.
-Truncated records, missing full identity/role, unsupported signing, gaps, held
-discovery and unresolved expected publishers prevent a complete working count;
+For a complete fleet-total claim, truncated records, missing full identity/role,
+unsupported signing, gaps, held discovery and unresolved expected publishers
+prevent a complete working count;
 return unavailable, not a lower count advertised as the fleet total.
 Today's wire cannot distinguish all those conditions, so completeness/visibility
-evidence is an explicit prerequisite, coordinated with [session-set][session-set],
-not an inference from `truncated=false` or an empty array.
+evidence is an explicit prerequisite for that claim, coordinated with
+[session-set][session-set], not an inference from `truncated=false` or an empty
+array. Completeness (S3) remains an open owner item; the first working-only build
+in section 6 precedes it and must not claim complete fleet coverage. At minimum,
+a truncated input or no fresh records makes working unavailable, not zero.
 
 For cost, require compatible native unit, non-overlapping measured events,
 role binding effective at the event, dedupe/reset handling and matched merge
@@ -84,6 +90,9 @@ unsplittable use, provider failure or incomplete merges make the ratio unavailab
 Zero merges makes it unavailable, not zero or infinity. A known subtotal must not
 be presented as a complete ratio. The existing [usage attribution design][usage-design]
 owns that private evidence model; this proposal adds no competing collector.
+The owner ruled at 16:01 PT Dec 2 that cost comes later from the relay through
+roster R7, https://github.com/danswett/agent-bridge/issues/4975. Until that supported
+source exists, cost stays unavailable.
 
 ## 3. Candidate public read contract
 
@@ -99,14 +108,12 @@ Illustrative response, **not an implemented protocol or a live measurement**:
 {
   "schema": 1,
   "working": {
-    "bucketSeconds": 60,
     "asOf": null,
     "expiresAt": null,
     "state": "unavailable",
     "byRole": {"builders": null, "reviewers": null, "leads": null}
   },
   "costPerMergeToday": {
-    "bucketSeconds": 300,
     "asOf": null,
     "expiresAt": null,
     "day": null,
@@ -122,44 +129,48 @@ Keep all keys fixed, reject unknown/duplicate fields at the producer boundary,
 cap serialized output at 2 KiB. Counts are bounded nonnegative integers; ratios
 are bounded finite nonnegative numbers in the single explicitly named unit.
 Null means no publishable value, never zero. No numeric strings, NaN or infinity.
-Each metric's `state` is `available`, `suppressed` or `unavailable`; available may
-have suppressed role cells, but at least one numeric cell. Fully privacy-withheld
-metrics use suppressed; unavailable covers missing/incomplete source data without
-publishing internal reasons. Both have all-null cells. Private diagnostics retain
-curated reasons, never identities in logs. No new public health side channel.
+Each metric's `state` is `available` or `unavailable`; available working counts
+are exact, including 0-4, with no rounding to multiples of five. Unavailable
+covers missing/incomplete source data without publishing internal reasons and
+has all-null cells. Truncated input or no fresh records makes working unavailable.
+Private diagnostics retain curated reasons, never identities in logs.
+No new public health side channel.
 
-`asOf` / `expiresAt`, when present, are UTC fixed-bucket boundaries, not source
-event times. They identify the oldest complete input watermark and its validity,
-not the time someone fetched the endpoint. Unknown has null times.
+`asOf` / `expiresAt`, when present, are UTC snapshot watermark/expiry times, not
+individual event times or the time someone fetched the endpoint. A complete-total
+claim needs the oldest complete input watermark; the first working-only slice
+does not prove that coverage. Unknown has null times.
 Recommend PT calendar day, midnight-to-watermark, with DST-aware boundaries;
 the wire uses the IANA zone above. No previous-day number carries into "today".
 The unit stays null until an accepted measured-unit source exists; multiple
 incompatible units require a separately agreed schema, never an invented sum.
 
-Recommend rebuilding working snapshots at most once per 60-second bucket with
-one bucket of release delay; cost at most once per five-minute bucket with a
-five-minute release delay. Page polling every 30 s does not improve the source
-resolution. Under healthy complete inputs, allow roughly 2-3 minutes for working
-and 10-11 minutes for cost, including release delay and cache/client waits; not
-15-second individual activity. These estimates exclude replica loss, restart and
-deploy resets; source incompleteness can last indefinitely.
+The owner accepted a 30-second cache at 16:10 PT Dec 2. Working counts have no
+60-second bucket or bucket-release delay. Recommend page polling every 30 s;
+cache/client waits and source freshness still apply, so this is not a promise
+of instantaneous activity. Cost remains unavailable pending R7; its eventual
+source cadence and precision are not decided here. Replica loss, restart and
+deploy resets can make working unavailable indefinitely.
 Do not refresh `asOf` when only the HTTP read succeeds.
 
 Recommended headers for a valid public representation:
 `Content-Type: application/json`, `X-Content-Type-Options: nosniff`,
 `Cache-Control: public, max-age=30, s-maxage=30, must-revalidate`,
 `ETag` from the exact already-redacted bytes, and normal `Date` / `Age`.
-`304` is permitted only while consent and metric expiry remain valid; it must
-carry the same cache policy/validator. No stale-while-revalidate or stale-if-error.
+`304` is permitted only while the configured publication gate and metric expiry
+remain valid, with the S2 consent fence when implemented; it must carry the same
+cache policy/validator. No stale-while-revalidate or stale-if-error.
 Limit TTL to remaining validity; never cache beyond expiry or the next PT day.
 Do not include internal generation, account policy revision or host data in ETags.
 An ETag may change only with the public representation, not private events.
-Use fixed-route CORS for the approved roadmap origin, GET/HEAD, expose ETag/Age,
-no credential support, no `Set-Cookie`, no reflected arbitrary Origin/Host.
+Use fixed-route CORS for the single roadmap origin `https://roadmap.slipgates.com`,
+GET/HEAD, expose ETag/Age, no credential support, no `Set-Cookie`, no reflected
+arbitrary Origin/Host.
 CORS is browser compatibility, not authorization or protection from non-browsers.
 
 Recommend each metric expire at five minutes (working) / fifteen minutes (cost)
-after its source watermark, or sooner on lost completeness/consent. Once expired,
+after its source watermark, or sooner on known source loss or withdrawal
+(including S2 consent when implemented). Once expired,
 origin serves null/unavailable cells, never stale numbers with a fresh timestamp.
 Endpoint OFF returns fixed `404`, `Cache-Control: no-store`; unavailable policy
 or reducer/store failure returns fixed `503`, no-store, bounded `Retry-After`.
@@ -168,9 +179,9 @@ unavailable. No internal error text in any response.
 
 The page independently checks schema, UTC expiry, day and numeric bounds even
 on `200`/`304`, accounting for HTTP Age and clock skew. On stale/error/off it
-clears the affected current value and shows "Stats unavailable" (or "Not live");
-privacy-withheld cells show "Not published". Never show stale last-good numbers
-as live, a spinner forever, zero or a zero-cost merge. Recommend no automatic
+clears the affected current value and shows "Stats unavailable" (or "Not live").
+Never show stale last-good numbers as live, a spinner forever, zero or a zero-cost
+merge. Recommend no automatic
 legacy fallback in this client; the separately labeled legacy-tile transition
 remains an owner choice in section 7. A legacy feed is never product-native proof.
 Pause in hidden tabs; jitter/back off to five minutes after
@@ -179,26 +190,28 @@ must clear values even if polling stops while a tab remains open.
 
 ## 4. Privacy, opt-in and service ownership
 
-Recommend suppressing counts 0-4 identically (null), then rounding down to
-multiples of five. No total or complementary category may reconstruct a hidden
-cell. Missing roles are unavailable rather than an `Other` counter.
-For each cost role, require at least five distinct contributing activations and
-five eligible merges, with no one activation supplying more than 20 percent of
-its measured units; otherwise suppress. Round ratios to one significant digit,
-with precision recorded as part of the accepted unit policy, never expose exact
-numerator/denominator. All thresholds are proposed, not privacy certification.
+The owner decided at 16:10 PT Dec 2: EXACT counts by role, no 0-4 suppression
+and no rounding to multiples of five. Missing role evidence is unavailable,
+not an `Other` counter or a guessed zero. Cost stays unavailable; its eventual
+unit, precision and privacy policy remain open, with no public numerator or
+denominator.
 
-Fixed delayed release, identical bytes within a bucket and absence of historical
-filters limit timing/differencing. They do **not** make this anonymous: one person
-can own five agents; external knowledge or crossing a bucket threshold can still
-reveal coarse fleet activity. Never claim a session threshold is a people
-threshold or promise resistance to arbitrary auxiliary knowledge.
-Recommend withholding an entire tiny-fleet publication when a role's activity
-can be tied to a known individual despite rounding, rather than weakening the
-threshold to populate a tile. The consent preview must explain this residual;
-owner acceptance of the privacy/cohort policy is required before enablement.
-If stronger guarantees are required, keep live data OFF pending an accepted
-delayed/coarser or formally budgeted privacy mechanism; do not improvise noise.
+A 30-second cache and absence of historical filters do **not** make exact
+counts anonymous or prevent differencing. Exact small counts can reveal an
+individual's activity in a small fleet, especially with outside knowledge.
+The owner accepted this residual risk on Dec 2 with the 16:10 PT exact-count
+ruling, as relayed by Chief S25. Do not claim anonymity or a people threshold.
+The future consent preview must disclose this risk and the persistence of
+downloaded public copies; no noise or additional small-count withholding is
+part of the decided working-count policy.
+
+The owner also decided at 16:10 PT to ENABLE after review and deploy: the code
+default stays OFF and configuration flips it at rollout. This design does not
+flip configuration or claim a deployment. Person consent (S2) and completeness
+(S3) remain open owner items, not implemented by the first S4/S8 working-only
+build. The following person-control design remains a recommendation for S2,
+not a claim that the first slice implements it or a change to the decided
+post-review/deploy configuration rollout.
 
 Candidate person setting: "Publish public fleet aggregates", default OFF,
 separate from registry sharing and optional diagnostics consent. The app shows
@@ -212,11 +225,12 @@ is not sufficient person authorization; use the accepted person/admission policy
 Hosts, agents, packs, registry fields, display roles and query flags cannot enable
 it. This admission/control path is not on the unauthenticated route.
 Recommend an operator publication gate in addition to required person consent;
-missing, unreadable, expired or unknown-version consent policy denies publication. New settings,
-authority, retention and notice details need section 7 approval, not this PR.
+missing, unreadable, expired or unknown-version consent policy denies publication
+under that proposed S2 design. New settings, authority, retention and notice
+details need section 7 approval, not this PR.
 
-Apply the consent fence before reducing contributions and before each response
-or `304`. Withdrawal atomically closes publication, invalidates the snapshot and
+For S2, apply the consent fence before reducing contributions and before each
+response or `304`. Withdrawal atomically closes publication, invalidates the snapshot and
 purges the controlled edge cache; no re-enable or history/backfill from the OFF
 period. Already cached copies may remain for at most the advertised 30 s in
 compliant caches, and previously downloaded copies cannot be recalled.
@@ -224,16 +238,16 @@ Do not promise instantaneous internet-wide revocation. No consent-state API or
 per-account error variant is public.
 
 Run the reducer and serving read in the relay product service, not on a VM.
-Consent plus any future usage/merge ledger live in protected product-owned
-storage; the public cache contains only the redacted snapshot and its expiry.
+The proposed consent store plus any future usage/merge ledger live in protected
+product-owned storage; the public cache contains only the redacted snapshot and its expiry.
 Exact working data remains transient, bounded to current admission/freshness;
 do not persist the registry to create a telemetry history. No new raw telemetry
 retention is approved here. Usage retention/deletion follows its separately
 accepted ledger contract, not public caching.
 
 Replica loss, restart or deploy discards working state: replacement serves
-unavailable until verified publishers bootstrap, not zero. Consent/ledger survive
-in the service store.
+unavailable until verified publishers bootstrap, not zero. The proposed durable
+consent/ledger state survives in the service store.
 Do not sum replica-local gauges, cache split registries as the whole fleet, or
 double count reconnects. Multi-replica publication requires one coherent fenced
 reducer input and one redacted snapshot version in shared storage. Until that is
@@ -247,17 +261,17 @@ script is needed for ongoing publication.
 | Threat / unauthenticated capability | Required mitigation in the candidate |
 |---|---|
 | Enumerate accounts, repos or sessions | One fixed route/representation, no selectors, fixed null/error shapes, no IDs/hashes; reject arbitrary query keys and public writes; existing own-account registry auth unchanged |
-| Infer who started work, waits or ended | Only working aggregates, suppression including zero, no totals, bounded precision, delayed fixed buckets, no history/filter API or fine source times; independent outside knowledge remains a disclosed risk |
-| Repeated observations, cost differencing or a dominating agent | One redacted value per bucket; suppress tiny/dominated cohorts and low merge counts; no raw units/denominator. Review threshold crossings and day rollover together, not just individual payloads |
+| Infer who started work, waits or ended | Working counts only, no names/content, totals, history/filter API or individual event times. Exact small counts and differencing can reveal individual activity in a small fleet; owner accepted this residual Dec 2 at 16:10 PT. The 30-second cache is not anonymity |
+| Repeated observations, cost differencing or a dominating agent | Exact working changes remain observable; do not claim suppression, rounding or delayed buckets protect them. Cost is unavailable until R7 and its separately accepted unit/privacy/coverage policy; no raw units/denominator |
 | Spoof input / inflate activity or cost | Roster-bound admission/signatures, authoritative binding, replay/dedupe/epoch checks, per-source contribution bounds; a compromised enrolled host can still lie about itself. Label as reported, not audited productivity |
 | Abuse / resource or financial amplification | Precompute off request path; fixed output <=2 KiB, no query-triggered provider calls, registry scan, subscription, storage fan-out or signing. Bounded reducer work/queues; reject overload rather than accumulate jobs |
 | Bypass rate limits through proxies or many IPs | Dedicated edge budget proposed at 600 reads/s globally with burst 1200, and 30/min per client IP with burst 10; origin hard ceiling 100/s, no queue, bounded limiter cardinality/expiry. Count HEAD/304/errors too; 429 no-store with Retry-After. Distributed floods need edge shedding, not larger origin work |
 | Spoof X-Forwarded-For | Trust only configured ingress peers and normalized client address at the edge/origin. [Current forwarded-header configuration][app] clears known-proxy/network lists; do not assume it gives the new public path trustworthy per-IP limits |
 | Poison a shared cache | Canonical configured authority/route, no user-dependent response, reject selectors, no arbitrary Vary, error caching disabled; only server-redacted bytes/ETag. Strip client forwarding/cache-control influence; do not let Authorization/cookies choose a cohort |
-| Cache survives withdrawal or source loss | Short bounded TTL, consent check before conditional replies, controlled purge and browser expiry; fail closed at origin. Public copies remain public, as the notice states |
+| Cache survives withdrawal or source loss | Short bounded TTL, publication-gate check before conditional replies (plus consent check in S2), controlled purge and browser expiry; fail closed at origin. Public copies remain public, as the notice states |
 | Leak through logs or observability | Fixed status/reason labels only, no raw request/query/header/IP/record/error text; existing privacy tests extended; public response cannot grant a session action |
 
-Rates and thresholds are deployment proposals requiring approval and bounded
+Rate limits and remaining budgets are deployment proposals requiring approval and bounded
 synthetic verification, not claims about existing edge resources or capacity.
 No new load test, live-host run or infrastructure resource is authorized here.
 
@@ -268,37 +282,48 @@ split further if measurement exceeds the bound. Sensitive marks are planning
 warnings, not a substitute for the actual merge-rule classification. No slice
 enables live publication merely by merging.
 
+Under the Dec 2 16:01/16:10 PT owner rulings, the first build slice,
+`stats-5139-s1`, implements S4 and S8 working-only (relay reducer plus route,
+code default OFF) ahead of S2 and S3. It uses exact role counts, a 30-second
+cache, unavailable on truncated/no-fresh-record inputs, five-minute working
+expiry and cost unavailable. Enable by configuration after review and deploy,
+not by changing the default. This is the build sequence, not a shipment claim:
+person consent (S2) and completeness (S3) remain open owner items. The table
+retains the later full-product scope; its S2/S3 dependencies do not block
+building the first default-OFF working-only reducer/route.
+
 | Order | Bounded deliverable / acceptance | WHOLE estimate | Sensitive / prerequisite |
 |---|---|---|---|
 | S1 | Amend this design with the owner choices, exact consent/cohort/retention and public DTO contract; deterministic synthetic privacy/expiry cases, no protocol implementation | 150-300 | Design/privacy; section 7 rulings |
 | S2 | Native person consent, durable revision and revocation tests, app preview OFF; separate relay admission slice if needed | 250-390 each | Yes, auth/settings/relay; S1 and accepted person authority |
 | S3 | Reuse/extend [session-set completeness][session-set] and registry admission: full activation, visibility/held/truncation proof, roster verification/replay; one contract, publisher or verifier per PR | 250-390 each | Yes, protocol/relay/trust; S1; do not duplicate that work |
-| S4 | Pure working reducer with fixed role map, dedupe, coverage and privacy tests, then bounded relay integration in a separate PR | 180-360 each | Yes for relay/trust; S2-S3; synthetic tiny-fleet/differencing cases |
+| S4 | Pure working reducer with fixed role map, dedupe, exact-count/expiry tests and bounded relay integration; first working-only build described above | 180-360 each | Yes for relay/trust; first build ahead of S2-S3; later complete coverage still needs S3 |
 | S5 | Extend [usage attribution][usage-design] with a supported native consumption source and durable dedupe/bindings/coverage, one source or store adapter per PR | 250-390 each | Yes for ingestion/auth/store; S1; without provider evidence stop, cost stays unavailable |
 | S6 | Native provider merge ingestion plus separate durable dedupe/reconciliation and complete watermark slice; no periodic person token step | 220-390 each | Yes for provider credentials/state; S1 and accepted portable-fleet provider contract |
-| S7 | Pure same-window/unit cost reducer, privacy/dominance/zero/missing/reset cases, then service integration separately | 180-360 each | Yes for service/data boundary; S2, S5-S6; never allowance allocation |
-| S8 | Relay GET/HEAD, strict serialization, OFF/503/304/expiry, bounded dedicated limits/CORS; edge/cache/proxy configuration and its tests separately | 220-390 each | Yes, public relay/infra; S2, S4; cost may remain unavailable until S7 |
-| S9 | Roadmap client polling, hidden-tab/backoff/expiry and unavailable/suppressed text tests; no automatic legacy fallback unless the section 7 legacy-transition ruling says otherwise | 150-300 | Client; S8, separate roadmap-repo PR |
-| S10 | Product-only acceptance and withdrawal/rollover/node-loss checks in an authorized disposable environment; exact-build evidence before a separate enablement decision | 120-250 | Yes for operational acceptance; S8-S9 and S7 before any cost-live claim |
+| S7 | Pure same-window/unit cost reducer, accepted privacy/zero/missing/reset cases, then service integration separately | 180-360 each | Yes for service/data boundary; S2, S5-S6 and R7; never allowance allocation |
+| S8 | Relay GET/HEAD, strict serialization, OFF/503/304/expiry, bounded dedicated limits/CORS; first working-only route above, edge/cache/proxy configuration and its tests separately | 220-390 each | Yes, public relay/infra; first build with S4 ahead of S2; cost stays unavailable pending R7/S7 |
+| S9 | Roadmap client polling, hidden-tab/backoff/expiry and available/unavailable text tests; no automatic legacy fallback unless the section 7 legacy-transition ruling says otherwise | 150-300 | Client; S8, separate roadmap-repo PR |
+| S10 | Product-only acceptance and withdrawal/rollover/node-loss checks in an authorized disposable environment; exact-build evidence, without reopening the decided post-review/deploy configuration rollout | 120-250 | Yes for operational acceptance; S8-S9, S2 for person-consent checks and S7 before any cost-live claim |
 
-## 7. Owner decisions needed
+## 7. Owner decisions and remaining choices
 
-No option below is selected by this document. The assigned issue fixes the public
-aggregate-only boundary, read-only unauthenticated caching and default-OFF opt-in;
-those are requirements, not questions to reopen.
+The five DECIDED rows record the Dec 2 owner rulings, relayed by Chief S25,
+not new recommendations. Every other row remains open as written. The assigned
+issue fixes the public aggregate-only boundary, read-only unauthenticated caching
+and default-OFF opt-in; those are requirements, not questions to reopen.
 
-| Open choice | Options | Recommendation, not a decision |
+| Choice | Options / decision | Recommendation / scope |
 |---|---|---|
-| Publication cohort | One explicitly opted-in fleet/account; or combined consenting accounts | One deployment-selected opted-in fleet initially, no account-addressable URLs; withhold tiny/identifiable cohorts. No automatic inclusion of beta users |
-| Role semantics and caption | Reported display roles; or wait for authoritative role bindings; retain "People" or say "Agents" | Reported display roles with verified publisher and complete coverage, caption "Agents working"; never infer people or authority from labels |
-| Privacy strength and parameters | Proposed five-count/rounding/delay/dominance policy with residual risk; coarser delayed aggregates; formal privacy budget; or no public values | Withhold tiny/identifiable cohorts; approve a threat-reviewed coarse policy before any live value. Do not lower thresholds for a nicer tile |
-| Freshness versus inference | 15-30 s raw updates; proposed 60 s working / 5 min cost delayed buckets; longer delay | Proposed delayed buckets, 30 s page polls, explicit expiry, not a per-agent live feed |
+| Publication cohort | **DECIDED Dec 2, 2026, 16:01 PT:** roadmap data must not depend on a worker on one machine; the relay public aggregate stats endpoint is the source | CORS-readable by the roadmap page, counts only, no names or content. Person-consent scope/mechanism remains open below; no automatic inclusion of beta users |
+| Role semantics and caption | **DECIDED Dec 2, 2026, 16:01 and 16:10 PT:** the relay supplies "people at work" by role, with EXACT counts by role | These measure reported working agents, not unique people or role authority. "Agents working" remains the caption recommendation, not a separately decided label; completeness (S3) remains open |
+| Privacy strength and parameters | **DECIDED Dec 2, 2026, 16:10 PT:** EXACT counts by role: no 0-4 suppression and no rounding to multiples of five | Counts only, no names or content. Exact small counts can reveal individual activity in a small fleet; owner accepted this residual Dec 2. Cost policy remains open below |
+| Freshness versus inference | **DECIDED Dec 2, 2026, 16:10 PT:** a 30-second cache is fine | No 60-second working bucket delay; retain five-minute expiry and unavailable on truncated/no-fresh-record inputs, not invented zero or stale live values |
 | Cost unit and scope | Supported provider-native measured unit(s); define legacy fleet `units`; or defer cost | Defer until supported session evidence; keep units separate, never add allowance percentages or convert currencies/providers by guess |
 | Merge denominator and "today" | Approved product repo set vs a broader scope; PT calendar vs UTC; other efficiency definition | One declared matching cohort/repo set, all deduplicated eligible merges today, PT calendar; no per-PR attribution claim |
 | Consent authority, scope and notice | Person account/fleet setting with or without an additional operator gate; person-authorized scoped pilot; no publication | Person-authorized, versioned default-OFF consent plus operator gate, explicit preview/residual/cache withdrawal notice; approve exact person admission before S2 |
 | Private retention and corrections | Reuse accepted usage/merge ledger retention/deletion; shorter dedicated retention; no ledger yet | Reuse separately accepted product ledgers; no new raw telemetry retention or historical public API. Cost unavailable until corrections/coverage rules exist |
 | API, rate and cache budget | Proposed route/schema, 2 KiB, limits and 30 s cache; alternative fixed approved values | Proposed bounded contract, trusted-ingress validation and purge proof before S8, no new resources or automatic production enablement |
-| Staged availability | Working-only while cost unsupported; wait for both; leave all OFF | Working-only after consent/privacy/coverage acceptance, cost explicitly unavailable; separate enablement and measured product-only acceptance, never beta-exit PASS from this design |
+| Staged availability | **DECIDED Dec 2, 2026, 16:01 and 16:10 PT:** cost comes later from the relay through roster R7 (https://github.com/danswett/agent-bridge/issues/4975); ENABLE after review and deploy | Code default stays OFF; flip by configuration at rollout. First build is S4/S8 working-only ahead of S2/S3; person consent and completeness remain open owner items. Cost unavailable, no beta-exit PASS from this design |
 | Legacy tile/producer transition | Retain legacy feeds until product sources are live; cut over per metric; or show unavailable only | Agree an explicit per-metric transition plan; any retained legacy feed needs its own source/freshness label and is never product-native beta-exit evidence. This PR disables no producer and authorizes no cutover |
 
 [issue]: https://github.com/danswett/agent-bridge/issues/5139
