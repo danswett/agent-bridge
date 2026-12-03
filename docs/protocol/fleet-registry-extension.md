@@ -94,7 +94,7 @@ Gates apply to the observation and value together, per field as listed:
 | name | `{source}`; source=`person`/`launcher`/`import`. Describes the existing top-level `name` (1..64 host-permitted ASCII characters); known requires that name. Person override wins until explicitly cleared. | Committed name producer; name and source C. Import is explicit, never workspace scraping. |
 | displayRole | `{role,roleId?}`; role=`lead`/`builder`/`reviewer`/`helper`/`manual`; roleId=canonical v4 uuid. Maximum role word is `reviewer` (8). No holder/binding/class/custody fields. | Person or launcher claim; role A, roleId C. Omit roleId independently when gated or unproven; do not infer absence/continuity. |
 | lifecycle | `{class,policyRef,protected,keepAlive,endWhenIdle}`; class=`persistent`/`reviewer-once`/`builder-assignment`/`manual`; policyRef=id; remaining fields bool. | Approved policy reference plus launcher claim; A. Unknown protection never means false. No stop permission. |
-| launch | `{requestId,launcherKind,launcherSessionId?,leadSessionId?}`; IDs uuid; launcherKind=`person`/`agent`; agent requires launcherSessionId, person forbids it. IDs identify executions, not seats. | Committed host launch provenance; all C. Not composer provenance, grants or successor proof. |
+| launch | `{requestId,launcherKind,launcherSessionId?,launcherActivationId?,leadSessionId?,leadActivationId?}`; IDs uuid; launcherKind=`person`/`agent`. Agent launcher and lead pairs are each both present or both absent; person forbids the launcher pair. Partial pairs reject the whole record. Only a provenance-verified session/activation pair identifies an execution; a session ID alone does not. | Committed host launch provenance; all C. Not composer provenance, grants or successor proof. |
 | assignment | `{project,provider,repository,refs,branch?,head?,worktreeId?,statusRef?}`; project/repository/worktreeId/statusRef=id; provider=`github`/`ado`/`other`; refs=0..4 `{kind,id,head?}`; kind=`issue`/`pr`; id=opaque provider reference; head=sha only for PR. branch=1..128 ASCII `[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*`, no `.`/`..` segments; a branch label, never a filesystem path or executable ref; head=sha. | Durable committed non-seat work claim/provider adapter; all C+P. References never authorize side reads to decide session facts. No assignee-seat/custody meaning. |
 | queue | `{depth,oldestAt}`; depth integer 0..2147483647; oldestAt=time or null. Null iff depth=0; nonempty queue requires actual oldest enqueue time <= observation. Counts cover every pending lane once. | Recipient scheduler/journal after commit; A. Derive age at read time; no message content. |
 | usage | `{buckets,coverage}`; buckets=0..4 `{provider,unit,used,scale,windowId}`; provider/windowId=id; unit=`tokens`/`credits`; used=bounded integer; scale integer 0..9, amount=used/10^scale; coverage=`complete`/`partial`/`unknown`. Unknown observation has null payload, not buckets=[]. | Measured native attribution/checkpoint producer; all U. Per-execution totals, not replicated account allowance or inferred dollars. |
@@ -107,15 +107,24 @@ For displayRole, remove only roleId and its stronger provenance when C is denied
 if one observation cannot faithfully describe the remaining role, omit that group.
 Never widen legacy name/owner/PR gates through this extension.
 
+Top-level `displayRole` and its `rosterDisplayRole` capability remain unchanged
+legacy fields. Read `metadata.displayRole` only after negotiating
+`rosterMetadataDisplayRoleV1`; never project `manual` into the legacy field.
+If both roles are present and differ, a negotiated reader treats the role as
+unknown/conflicting, never chooses one or infers from a name. Producers SHOULD
+send equal values or omit one.
+
 Name/displayRole/lifecycle/launch/assignment observations expire after 60 seconds
 without revalidation of the backing revision, immediately on revocation or execution
-change. Queue expires after 3 seconds; usage after 5 minutes or earlier provider
-expiry. Machine identity/policy expires at 60 seconds, sampled load at 30 seconds,
+change. Queue expires after 3 seconds; usage after 5 minutes.
+Before an earlier provider validity deadline, producers MUST publish a new durable
+usage revision with unknown quality/null payload, never wait until after that deadline.
+Machine identity/policy expires at 60 seconds, sampled load at 30 seconds,
 connectivity/counts at 60 seconds. Re-observe queue at most 2 seconds apart when
-needed, load at most 10 seconds, other active facts at most 20 seconds; usage on
-measurement/checkpoint change. Disconnect, stream gap, scope/generation change,
+needed, load at most 10 seconds, usage and other active facts at most 20 seconds;
+also re-observe usage on measurement/checkpoint change. Disconnect, stream gap, scope/generation change,
 future timestamp or unverifiable clock makes affected data stale/unknown at once.
-Queue refresh must occur immediately before each coalesced emission (<=500 ms),
+Queue refresh must occur immediately before each fixed 75 ms non-sliding coalesced emission,
 not wait another 2 seconds after measurement. Account for whole-second timestamp
 rounding and transit age against the original 3-second deadline; do not renew at receipt.
 Stale values may be displayed with age/source, never qualify an effect; do not
@@ -143,14 +152,15 @@ New capability `rosterMetadataV1` advertises the envelope; separate
 Publish only the intersection advertised by `ready.capabilities` on THIS
 connection, with explicit producer sharing consent. Missing/malformed/unknown
 capabilities omit unsupported groups; no capability is advertised by this PR.
-Legacy `rosterSessionRole`, `rosterEvidence`, `rosterSessionId` stay independent.
+Legacy `rosterSessionRole`, `rosterEvidence`, `rosterSessionId` stay independent;
+`rosterDisplayRole` retains the coexistence rule above.
 Readers must explicitly negotiate the same version/group projection before
 requesting it; legacy requests/replies stay unchanged. Authorization still gates
 each group/member. Never expose an observation for a wholly gated group.
 Relay-first rollout, then producers, then readers; R2 must prove all rejections.
 
 Use the existing whole-record stream replacement and `(epoch,seq,at)` ordering,
-2-second coalescing/20-second heartbeat/60-second liveness. Clearing/updates use
+fixed 75 ms non-sliding coalescing/20-second heartbeat/60-second liveness. Clearing/updates use
 durable group CAS revisions/tombstones, never merge an omitted old value back.
 Subscribe-before-baseline, contiguous same-generation revisions and immutable
 scope/content/project/usage-fenced snapshots remain required. Queries perform
@@ -163,8 +173,10 @@ no producer I/O. Roster origin verification is not truth or action authorization
 It reserves 96 base64url signature characters (maximum DER envelope), measures
 compact UTF-8 including wrapper overhead, and never invokes the dropping publisher.
 The vectors include maximum names and maximum display-role word/UUID on every
-enriched row, all seven groups, and all four machine groups. A separate legacy
-64-row vector has no additive groups, by definition; a legacy-plus-role vector
+enriched row, all seven groups, and all four machine groups.
+The representative launch includes its launcher session/activation pair; its
+optional lead pair is absent, not a partially known execution.
+A separate legacy 64-row vector has no additive groups, by definition; a legacy-plus-role vector
 also measures the explicitly requested maximum-role overhead at that density.
 The [committed size vectors](vectors/fleet-metadata-size.json) are checked against
 fresh signatures on every run; no private key or host data is persisted.
@@ -174,15 +186,15 @@ conservative one-machine sizing envelope, not an admitted future list DTO.
 
 | Vector | Rows | Signed record bound | Registry frame bound | Conservative page bound |
 |---|---:|---:|---:|---:|
-| Representative, all groups | 32 | 37,065 | 37,339 | 80,362 |
-| Supported representative density | 13 | 15,481 | 15,755 | 33,375 |
-| One beyond supported density | 14 | 16,617 | 16,891 | 35,848 |
-| Legacy maximum names, no new fields | 64 | 12,283 | 12,557 | 37,692 |
-| Legacy plus maximum display role/ID | 64 | 23,099 | 23,373 | 59,324 |
-| Maximum new budgets, all groups | 1 | 1,975 | 2,249 | 3,901 |
+| Representative, all groups | 32 | 37,289 | 37,589 | 80,836 |
+| Supported representative density | 13 | 15,572 | 15,872 | 33,583 |
+| One beyond supported density | 14 | 16,715 | 17,015 | 36,070 |
+| Legacy maximum names, no new fields | 64 | 12,283 | 12,583 | 37,718 |
+| Legacy plus maximum display role/ID | 64 | 23,099 | 23,399 | 59,350 |
+| Maximum new budgets, all groups | 1 | 1,975 | 2,275 | 3,927 |
 
 Supported density is **13 representative enriched rows**, not 32 or 64. Each uses
-948 new session bytes and 462 new machine bytes; the worst new-budget row fills
+955 new session bytes and 462 new machine bytes; the worst new-budget row fills
 1024/512 exactly. Maximum legacy names are 64 host-permitted ASCII characters.
 These are not a worst case over every optional legacy field or every permitted
 R1 combination. A typical role-only addition is 169 bytes (<=256 target); complete
