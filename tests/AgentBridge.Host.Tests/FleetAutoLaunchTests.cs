@@ -371,9 +371,10 @@ public sealed class FleetAutoLaunchTests
             }
             disposing = Assert.IsAssignableFrom<IAsyncDisposable>(adapter).DisposeAsync().AsTask();
             Assert.Same(disposing, adapter.DisposeAsync().AsTask());
+            // CancelAsync propagates to linked tokens asynchronously; first observe the probe's cancellation.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probes[0].WaitAsync(TimeSpan.FromSeconds(2)));
             Assert.True(workerToken.IsCancellationRequested);
             Assert.False(disposing.IsCompleted);
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probes[0].WaitAsync(TimeSpan.FromSeconds(2)));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => adapter.ProbeAsync(channel, query));
             release.Set();
             await disposing.WaitAsync(TimeSpan.FromSeconds(5));
