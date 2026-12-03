@@ -81,6 +81,10 @@ never retries the batch or invents per-item delivery. Inline frames use spaces, 
 terminal control characters: attribution requires a verified exact-length predecessor
 and each member's own session-bound journal MAC. An agent-containing batch spends
 one target handoff slot; a full window never blocks an owner/system-only prefix.
+Verified-attributed Lite offers batch only with the same complete verified principal,
+framing every member's joined body once for host-only exact-prompt attribution.
+They never batch with recovered payloads lacking that verified principal; those
+retain their original journal-envelope presentation without promoted attribution.
 
 **Queue-before-rate (Nov 30, 2026 PT, Chief-approved policy):** a lane-eligible
 Copilot offer enters the host queue even after six other offers.
@@ -274,9 +278,20 @@ and only the agent's clock. Fix without CLI changes: self-describing deliveries,
   **Locality:** the host journal is node-bound injector evidence, not the cross-node payload, outbox or lease
   ledger. Host lost: its unresolved items stay `unconfirmed`; no node infers non-delivery or replays keys.
 ## Envelope (slice 1)
+**Production agent presentation ([#4830](https://github.com/danswett/agent-bridge/issues/4830)):**
+the lane and legacy Lite path type the same human-readable
+`[Slipgates · from an agent on <machine> · session <session> · request <id> · not typed by your user] <text>`.
+The lane still flushes its original body/HMAC and sequence before any key.
+The host's exact-prompt driver arm supplies trusted sender metadata to live and
+history clients; neither header text nor an unverified journal-looking prefix
+can promote a person's prompt. The envelope kernel below remains an audit/parser
+contract, not the production agent UI frame or an independently wired UI verifier.
+Restart-recovered durable offers retain that kernel frame without restoring the
+memory-only driver arm; clients do not promote them to trusted agent prompts from text.
+
 `[ab:from=<sender>|id=<id>|seq=<lane><n>|at=<time>|pri=<urgent|normal|fyi>|n=<chars>] <text>`, one line. No target field: delivery is to the session the host already resolved by ID.
-- **One formatter and parser** in `AgentBridge.Protocol` (`DeliveryEnvelope`), shared by host and app,
-  called by `ReplyService` and `LiteDeliver.Frame`. The formatter adds `id` (HA `rid` or request UUID).
+- **Audit formatter and parser** in `AgentBridge.Protocol` (`DeliveryEnvelope`).
+  Production Lite framing is shared by its legacy and lane dispatch paths.
 - **`from`** displays the authenticated sender class, never a routing address: `owner` (his HA user or paired device), `system`
   (the host), or agent (agent token or Lite principal). **Owner-approved CHANGE, 14:49 PT Nov 21:**
   `from` carries `owner:<opaque-id>` or `agent:<opaque-id>` (id percent-encoded), optionally followed

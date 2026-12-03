@@ -102,7 +102,9 @@ public sealed class LiteDeliver(
         var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
         var receiver = Receiver;
         DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview, durable) : lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview, durable);
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal) :
+                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal);
+        Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
         try
         {
             safe = Escape(lane is null ? text : DeliveryEnvelope.NormalizeBody(text));
@@ -158,6 +160,8 @@ public sealed class LiteDeliver(
         if (lane is not null && session.Agent == AgentKind.Claude) { safe = Escape(text); }
         if (lane is not null && session.Agent == AgentKind.Copilot)
         {
+            if (FramedBytes(body.Principal, body.Request, laneBody) > Limits.ReplyText)
+            { return Refused(LiteCodes.NotReplyTarget); }
             if (stillAllowed is null) { return Refused(LiteCodes.NotReplyTarget); }
             if (session.Question is not null || session.Status is not (SessionStatus.Idle or SessionStatus.Working))
             { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
@@ -200,34 +204,17 @@ public sealed class LiteDeliver(
         if (!WithinRate(id)) { store?.Release(body.Request, peer); return Refused(LiteCodes.Busy, LiteRefusalCause.TargetCap); }
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
-        // An older order that comes after a newer one from the same sender is still typed, and says so (#4435). The time is when the sender
-        // first asked to send, which a busy retry keeps, never when this envelope was sealed.
-        var sent = envelope.SentAt ?? body.IssuedAt;
-        var framed = Frame(body.Principal, body.Request, safe, IsStale(peer, id, sent) ? sent : null, envelope.SentAtIgnored);
-        // The prompt this types is the sender's: armed, once the typing slot is held and the keys are
-        // about to go, with the exact words and a label from the verified principal, never from the body,
-        // so userMessageFrom=agent is set by the host alone. A delivery that typed nothing (refused,
-        // busy, or already delivered earlier) never arms, so a prompt the owner types in the same words
-        // stays theirs; one not confirmed puts back an arm still waiting, for the same reason.
-        var driver = Drivers?.For(id);
-        DriverArm? armed = null;
         var keysWent = false;
-        var reply = new ReplyRequest { Id = id, Request = body.Request, Text = framed, RequireIdle = !busyQueue, RequireEmptyBox = busyQueue,
+        var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = busyQueue,
             AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             StillCurrent = byNode || stillAllowed is not null || account is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
             KeysGoing = () =>
             {
-                if (driver is not null)
-                {
-                    var (saved, generation) = driver.ArmAgent(time.GetUtcNow(), Limits.KeepStart(Principal(body.Principal), Limits.DriverPrincipal), framed, SenderLabel(body.Principal));
-                    armed = new DriverArm(saved, generation);
-                }
                 // After arming: a failure above leaves keysWent false, so an exception that follows frees the slot instead of wedging it.
                 keysWent = true;
                 store?.KeysWent(body.Request, peer);
             } };
-        void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
         // The status record follows what the replier says: queued and unconfirmed stay held (Claude may still take the prompt); a delivered
         // send frees the slot; a result the replier marks NoKeysSent (it proves no key went: refused before typing, a stop or departure, a foreign request, an injector\r\n        // fence or an exception before any key) frees it and leaves no record; any other result that may have typed stays held. KeysGoing alone proves nothing, since it\r\n        // runs before the injector's own fence; only a thrown exception with no result falls back to it.
         void Record(ReplyResult? r)
@@ -249,10 +236,8 @@ public sealed class LiteDeliver(
             if (store.Get(body.Request, peer) is { Held: true }) { _ = Watcher?.Start(body.Request, peer); }
         }
         ReplyResult result;
-        try { result = await replier.ReplyAsync(reply, null, ct); }
-        catch { Unarm(); Record(null); throw; }
-        if (result.Outcome != AnswerOutcome.Delivered) { Unarm(); }
-        else { Delivered(peer, id, sent); }
+        try { result = await ReplyAsAgentAsync(reply, envelope, ct); }
+        catch { Record(null); throw; }
         Record(result);
         return result.Outcome switch
         {
@@ -272,6 +257,46 @@ public sealed class LiteDeliver(
             LiteRefusals.Log(log, target, body.Request, cause ?? LiteRefusals.Cause(code));
             return new(false, code);
         }
+    }
+
+    // Both paths use the same presentation and host-only, exact-prompt attribution. A prefix is
+    // never identity; pending offers leave no arm, and uncertainty restores only this send's arm.
+    async Task<ReplyResult> ReplyAsAgentAsync(ReplyRequest request, VerifiedEnvelope envelope, CancellationToken ct)
+    {
+        var from = envelope.Body.Principal;
+        var peer = Principal(from);
+        var sent = envelope.SentAt ?? envelope.Body.IssuedAt;
+        var framed = Frame(from, envelope.Body.Request, request.Text!, IsStale(peer, request.Id, sent) ? sent : null, envelope.SentAtIgnored);
+        var driver = Drivers?.For(request.Id);
+        DriverArm? armed = null;
+        var handoff = request.HandoffText;
+        var attributed = request with
+        {
+            Text = framed,
+            HandoffText = handoff is null ? null : () =>
+            {
+                _ = handoff(); // Reserve and flush the original journal body before changing only its presentation.
+                return framed;
+            },
+            KeysGoing = () =>
+            {
+                if (driver is not null)
+                {
+                    var (saved, generation) = driver.ArmAgent(time.GetUtcNow(), Limits.KeepStart(peer, Limits.DriverPrincipal), framed, SenderLabel(from));
+                    armed = new DriverArm(saved, generation);
+                }
+                request.KeysGoing?.Invoke();
+            },
+        };
+        try
+        {
+            var result = await replier.ReplyAsync(attributed, null, ct);
+            if (result.Outcome != AnswerOutcome.Delivered) { Unarm(); }
+            else { Delivered(peer, request.Id, sent); }
+            return result;
+        }
+        catch { Unarm(); throw; }
+        void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
     }
 
     static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? status.Reason)
@@ -416,6 +441,10 @@ public sealed class LiteDeliver(
     }
 
     static readonly TimeZoneInfo Pacific = TimeZoneInfo.FindSystemTimeZoneById("America/Los_Angeles");
+
+    // Admission and batching reserve both optional markers, even if the send only becomes stale while queued.
+    internal static int FramedBytes(AgentPrincipal from, string request, string escaped) =>
+        Encoding.UTF8.GetByteCount(Frame(from, request, escaped, staleSent: 0, sendTimeIgnored: true));
 
     // The provenance line: who sent it, from where, and that the user did not type it. A stale one also says when it was sent.
     static string Frame(AgentPrincipal from, string request, string escaped, long? staleSent = null, bool sendTimeIgnored = false)

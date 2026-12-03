@@ -107,7 +107,19 @@ Memory-only pending payloads follow the kernel's restart drop.
 The failed-stop pump limitation in [message-delivery](../message-delivery.md#lanes-and-key-path-slice-2)
 still applies. S5 notices are memory-only and returned on an authenticated same-ID
 reoffer/replay; they do not push an eventual receipt to the sender.
-The canonical frame and sequence come from the flushed pre-key handoff API.
+The sequence and original body remain bound to the flushed pre-key handoff API.
+Both lane and legacy agent sends type the same human-readable Lite header:
+`[Slipgates · from an agent on <machine> · session <session> · request <id> · not typed by your user] <text>`.
+The verified principal supplies the fields, never message text. At the real key
+boundary the host arms exact-prompt attribution, publishing `userMessageFrom=agent`
+and its sender label for live cards and history. All clients use that provenance;
+a person pasting either header form is not promoted. Pending offers leave no arm;
+an unconfirmed send restores only its own still-waiting arm, never retypes.
+Windows/PWA retain their provenance-based rendering; native Apple clients show a
+collapsed agent disclosure instead of their former unconditional "You" section.
+This attribution applies to live offers in this host run. Restart-recovered
+durable offers retain the canonical journal frame without restoring a driver arm;
+clients do not infer trusted agent provenance from that frame.
 Leading attachment tokens use `(at)` so journal normalization cannot restore `@`.
 The lane normalizes the canonical body before escaping, including supplementary
 format characters that could otherwise disappear and expose an attachment token.
@@ -129,7 +141,7 @@ shared cross-node storage; no live probe is added.
   revocation by the signed roster until the roster lands.
 - Text only, at most 4096 characters. Delivery uses the same typing routine the Home Assistant reply path
   uses, and text goes only into an idle session (capability-authorized Copilot urgent or a Copilot session waiting only on background agents or shells too, see [Copilot background-only wait](#copilot-background-only-wait); a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
-  prefix line naming the sending machine and session on the legacy path; the lane uses its canonical delivery envelope.
+  prefix line naming the sending machine and session on legacy and live lane paths; restart recovery retains the canonical journal frame as noted above.
 - Allow-all sessions: with explicit `remote: "own-account"`, a session receives only if this host launched it in allow-all mode and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or the owner has enabled `agentMessaging.allowAllLaunchedTargets` on this machine. The new boolean switch defaults false, invalid/non-boolean is false, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
 - Target: the full session id or the node id `agent_bridge_<16 lowercase hex>` the roster and `fleet.find` publish (#3399). A node id is used only when exactly one live session here maps to it, discovery does not hold that session's agent (a held pass may miss a second one) and any hold stays the same during the lookup (#3933, [reply-deduplication.md](../design/reply-deduplication.md)). Otherwise it is refused, never guessed: as `sessionResolutionIncomplete` when a hold was seen (the session may be live but not listed yet: retry), else as `noSuchSession`. A full session id is not affected by a hold. Gates, the allow-all list, rate and typing all use the resolved full id; the log keeps the target as sent.
 - Which sessions receive: only sessions this host launched in forced-ask mode, or allow-all mode with the grants above. On `SessionStarted`, the host atomically saves session id, permission mode, pid and exact process start time to device-key-authenticated, same-user-only `lite-launches.bin` beside `config.json`. After discovery at host startup, only entries still matching the live session's pid and process start time count; dead or changed entries are pruned, also during serving. An unreadable, corrupt, tampered or oversized file loads empty (safe); a failed save grants no recorded target. Sessions started by hand never qualify, even if listed. A host restart alone no longer requires relaunching an otherwise live, recorded session.
