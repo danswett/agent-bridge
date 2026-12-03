@@ -41,13 +41,17 @@ has its hooks connected (`AppPreferences.GuidePending`, `SettingsViewModel.Guide
 only to a first install (no settings file existed, so upgraders never see it) and only to a launch that
 shows the window: a start at sign-in or a toast launch leaves it pending for the next one.
 
-## Queue snapshot groundwork
+## Queue rail badge
 
-Queue snapshot model/card support is inactive groundwork only. Ordinary card
-construction, updates and clock ticks do not request `session.get(include="queue")`
-or add queue facts to row names. Explicit model reads keep their own bounded,
-connection-scoped snapshot, separate from the subscribed session record.
-There is no rail badge, row visibility producer or Queue UI in this stage.
+Each attached, on-screen Sessions row in a visible list requests one bounded
+`session.get(include="queue")` snapshot. Its accessible count badge and row name
+show only a positive, available, current count; unsupported, unavailable, empty,
+stale or detached snapshots never claim zero. Rows wait for confirmation and read
+once after reconnecting, while hidden rows wait until shown. Ordinary updates and
+clock ticks do not refetch a current snapshot; there is no timer or queue subscription.
+The snapshot stays separate from the subscribed session record. A complete Queue
+inspector/tab and queue actions are not present in this stage
+([queued-messages issue](https://github.com/danswett/agent-bridge/issues/4891)).
 
 ## Local crash evidence
 

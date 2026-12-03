@@ -326,6 +326,7 @@ public sealed partial class SessionsPage : UserControl
     void OnRowRecycled(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
         if (args.ItemContainer?.ContentTemplateRoot is not SessionRow row) { return; }
+        row.ListVisible = !args.InRecycleQueue && Layout is { ShowList: true, OnScreen: true };
         // A row put aside or given to another session shows that one as it is.
         Motion.Settle(args.ItemContainer);
         if (SelectionBar(args.ItemContainer) is { } bar) { Motion.Settle(bar); }
@@ -769,6 +770,7 @@ public sealed partial class SessionsPage : UserControl
     void OnLaneShown(object? sender, PropertyChangedEventArgs e)
     {
         if (Layout is null || e.PropertyName is not (nameof(PaneLayoutViewModel.ShowList) or nameof(PaneLayoutViewModel.OnScreen) or "" or null)) { return; }
+        foreach (var row in RowsUnder(List)) { row.ListVisible = Layout.ShowList && Layout.OnScreen; }
         if (laneGuard.Shown(Layout.ShowList && Layout.OnScreen, DateTimeOffset.UtcNow)) { GuardLane(); }
     }
 
