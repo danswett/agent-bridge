@@ -87,7 +87,7 @@ public class HaValidationCoverageTests
         var jobs = CiJobs();
 
         Assert.Equal(
-            new[] { "plan", "product", "product-complete", "ha-integration", "app",
+            new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "app",
                 "app-installer", "light" },
             Needs(jobs, "quality-gate"));
         Assert.Equal(new[] { "quality-gate" }, Needs(jobs, "publish-gate"));

@@ -1195,8 +1195,10 @@ product legs use `ab-ci`, and same-repository PR Windows product shards run on h
 same-repository PR use `ab-ci` too only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
 so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
 `ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
-shards queued behind them (#5034). This is the credential-free interim; #5038's reserved `ab-ci-main`/`ab-ci-pr`
-labels with hosted overflow remain the long-term design. Fork PRs use hosted runners for all shards.
+shards queued behind them (#5034). This is the credential-free interim. Once the owner labels runners `ab-ci-main` (main)
+and `ab-ci-pr` (PR shards 3-4), provides `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and sets `AB_CI_RUNNER_POOLS=true`, each takes
+only its own pool and only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
+([ci-runners.md](../docs/design/ci-runners.md)). Fork PRs use hosted runners for all shards.
 Linux, Windows on Arm and the entire `app` job stay hosted.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
