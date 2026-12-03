@@ -234,6 +234,14 @@ unknown/offline publishers, not to manufacture their empty enumerations or a sec
 remote session authority. A missing `known` population is unknown, not an empty fleet.
 A host can omit a real session even from a signed completed enumeration.
 
+Today's `SessionRegistry` retains only one record per account/machine; a new put
+replaces it, same-epoch sequence must rise, and 60 seconds without publication
+makes it offline. Successive v1 puts cannot retain a page set or accept reordered
+puts. D3/D4a must define atomic page-set retention/delivery (or a bounded single-slot
+alternative), per-machine memory/page limits and whole-set heartbeat/freshness.
+The reordered-page case below concerns delivery under that future contract, not
+permission to reorder today's puts.
+
 Each proposed page must fit the current 64-row / 16 KiB completed signed-record and
 24 KiB frame ceilings; page rather than discard rows to fit. This does not make
 new page fields compatible with strict v1 readers. The stream currently bounds a
@@ -272,10 +280,15 @@ not reserve space for full scoped IDs, title text, alias metadata and proof refe
 D3 needs measured worst-case canonical UTF-8 plus sealed bytes at the boundary,
 including escaped/multibyte titles and concurrent edits. Overflow stays local with
 "Not fully synced"; omission/eviction/budget pressure never creates tombstones.
+V1 section 5's overflow reclamation from client-only Ended knowledge is superseded
+for shared pruning by section 6 item 3 here. D3 must amend that byte-level rule
+and specify verifiable end-proof representation; until then shared automatic
+pruning remains blocked, not authorized by v1's "client's knowledge" wording.
 
 The [unapproved PC1/CHANGE C1-C6 proposals](session-order-roaming.md#11-stable-presentation-identity-change-c1)
-also require typed stable keys and a later order-record version (described there
-and in v1 as version 2). D2 reserves no version and does not approve role continuity,
+also require typed stable keys and a later order-record version. The roaming
+proposal leaves that version unnumbered; order-record v1 calls the future C1
+stable-key form `v` 2. D2 reserves neither and does not approve role continuity,
 succession, adoption or automatic cross-execution preference migration. Negotiation,
 old-writer isolation and a title-capable schema must be reconciled with PC1 before
 either publishes a competing format. This is a bounded D3 dependency, not a new
