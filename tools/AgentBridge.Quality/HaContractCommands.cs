@@ -44,17 +44,20 @@ static class HaContractCommands
         path.Parent is null ? path.FullName : Path.Combine(FinalDirectory(path.Parent), path.Name);
     static void CheckOutputs(string destination, string fixtures)
     {
-        var relative = Path.GetRelativePath(FinalDirectory(new DirectoryInfo(Path.GetFullPath(fixtures))), destination);
-        if (relative == "." || (relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) && !Path.IsPathRooted(relative)))
-            throw new ArgumentException("Comparison outputs must not overwrite input fixtures.");
+        var fixtureRoot = FinalDirectory(new DirectoryInfo(Path.GetFullPath(fixtures)));
         foreach (var target in new[] { "pinned", "upstream", "upstream.txt", "summary.md", "contract.diff" }
             .Concat(Names.SelectMany(name => new[] { Path.Combine("pinned", name), Path.Combine("upstream", name) })))
+        {
+            var relative = Path.GetRelativePath(fixtureRoot, Path.Combine(destination, target));
+            if (relative == "." || (relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) && !Path.IsPathRooted(relative)))
+                throw new ArgumentException("Comparison outputs must not overwrite input fixtures.");
             for (string? path = Path.Combine(destination, target); path is not null; path = Path.GetDirectoryName(path))
             {
                 var info = new FileInfo(path);
                 if (info.LinkTarget is not null || ((File.Exists(path) || Directory.Exists(path)) && (info.Attributes & FileAttributes.ReparsePoint) != 0))
                     throw new ArgumentException("Comparison outputs must not use linked paths.");
             }
+        }
     }
 
     [QualityCommand("ha-contract-compare", CompareUsage)]
