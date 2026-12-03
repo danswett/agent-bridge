@@ -3,6 +3,9 @@ using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
+using AgentBridge.Host.Fleet.Grants;
+using System.Security.Cryptography;
+using System.Text.Json;
 
 namespace AgentBridge.Host.Lite;
 
@@ -26,12 +29,14 @@ internal sealed class LaneComposition : IDisposable
     readonly DeliveryGate gate;
     readonly ISessionReplier replier;
     readonly Func<DeliveryJournal> open;
+    readonly Func<DeliveryJournal> openPriority;
     readonly Action<string> log;
     readonly Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? recovery;
     readonly Func<DeliveryQueueStore> openQueue;
     readonly object sync = new();
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
     DeliveryJournal? journal;
+    DeliveryJournal? priorityJournal;
     long? recoveryProbe;
     ITimer? recoveryWake;
     bool disposed;
@@ -42,7 +47,7 @@ internal sealed class LaneComposition : IDisposable
 
     public LaneComposition(Func<AgentMessagingSettings> settings, Func<bool> modeOn, DeliveryGate gate, ISessionReplier replier,
         LaneScreens screens, string folder, Action<string> log, TimeProvider? time = null,
-        Func<DeliveryJournal>? open = null,
+        Func<DeliveryJournal>? open = null, Func<DeliveryJournal>? openPriority = null,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? recovery = null,
         Func<DeliveryQueueStore>? openQueue = null)
     {
@@ -57,9 +62,12 @@ internal sealed class LaneComposition : IDisposable
         Time = time ?? TimeProvider.System;
         TypingRate = new(Time);
         this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log));
+        // Option A: fresh authority/quota each host run; old run files remain audit evidence only.
+        this.openPriority = openPriority ?? (() => new DeliveryJournal(Path.Combine(folder, "priority", Guid.NewGuid().ToString("N"), "diagnostics-journal.jsonl"), log));
     }
 
     public TimeProvider Time { get; }
+    internal Func<string?>? ReceivingAccount { get; init; }
     internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.
@@ -93,9 +101,11 @@ internal sealed class LaneComposition : IDisposable
             try
             {
                 journal = open();
+                priorityJournal = openPriority();
+                priorityJournal.ReceivingAccount = ReceivingAccount;
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
-                    Capture, Time, TypingRate)
+                    Capture, Time, TypingRate, priorityJournal)
                 { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), QueueStore = queue, BatchDispatch = true };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
@@ -104,6 +114,8 @@ internal sealed class LaneComposition : IDisposable
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 journal?.Dispose();
+                priorityJournal?.Dispose();
+                priorityJournal = null;
                 journal = null;
                 scheduler = null;
                 refusal = "the delivery journal or queue could not be opened, so lane delivery is refused";
@@ -116,7 +128,8 @@ internal sealed class LaneComposition : IDisposable
     }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
-        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, string? preview = null, DeliveryQueueItem? durable = null,
+        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
+        string? preview = null, DeliveryQueueItem? durable = null,
         Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null)
     {
         var resolved = Resolve();
@@ -133,12 +146,42 @@ internal sealed class LaneComposition : IDisposable
             return !stopped;
         }
         // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.
-        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority,
+        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
             preview: preview, durable: durable, dispatch: dispatch, verifiedPrincipal: verifiedPrincipal, admitting: Admit);
         if (stopped && status.State == DeliveryOfferState.Refused)
         { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted.", LiteCodes.LaneStopped); }
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
         return status;
+    }
+
+    internal object ChangePriority(string op, JsonElement data, Func<string?> account, GrantAudience receiver, Func<bool> person)
+    {
+        lock (sync)
+        {
+            var accepted = account();
+            if (!person() || string.IsNullOrEmpty(accepted) || priorityJournal is null && Resolve().Status != LaneStatus.Ready)
+            { throw new InvalidOperationException("refused: current person, account and available journal required"); }
+            var now = Time.GetUtcNow();
+            var sender = new DeliverySender(accepted, Owner: true);
+            bool Current() => person() && account() == accepted;
+            if (op == "priority.revoke")
+            {
+                var id = data.GetProperty("id").GetGuid();
+                try { priorityJournal!.RevokePriority(id, sender, receiver, Current, now); }
+                finally { if (priorityJournal!.Uncertain) { gate.MarkJournalUncertain(); } }
+                return new { id, state = "revoked" };
+            }
+            var principal = data.GetProperty("principal").GetString() ?? "";
+            var hourly = data.GetProperty("hourly").GetInt32();
+            var minutes = data.GetProperty("minutes").GetInt32();
+            if (op != "priority.issue" || minutes is < 1 or > 1440) { throw new ArgumentException("invalid priority capability"); }
+            var digest = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { principal, hourly, minutes }, ProtocolJson.Options)));
+            var cap = new PriorityCapability(Guid.NewGuid(), principal, new(accepted, receiver.Device, "person:host-cli", now, digest),
+                receiver, now, now.AddMinutes(minutes), hourly);
+            try { priorityJournal!.IssuePriority(cap, sender, receiver, () => Enabled() && Current(), now); }
+            finally { if (priorityJournal!.Uncertain) { gate.MarkJournalUncertain(); } }
+            return cap;
+        }
     }
 
     // Built observes only; recovery probes can initialize a newly enabled lane.
@@ -173,7 +216,7 @@ internal sealed class LaneComposition : IDisposable
     public SessionQueue ReadQueue(string session, string? cursor = null, string? request = null) =>
         Enabled() ? Built?.ReadQueue(session, cursor, request) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
 
-    public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true; } } }
+    public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
 
     public bool Uncertain => JournalUncertain || Built?.Uncertain == true;
 
@@ -218,5 +261,5 @@ internal sealed class LaneComposition : IDisposable
         catch (Exception e) when (e is not OutOfMemoryException) { log($"lane subscriber failed ({e.GetType().Name}); delivery is unaffected"); }
     }
 
-    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; journal?.Dispose(); } }
+    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; journal?.Dispose(); priorityJournal?.Dispose(); } }
 }

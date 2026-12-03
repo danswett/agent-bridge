@@ -354,6 +354,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public async Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => (await OptionsResolvedAsync(cancellationToken)).Options;
 
+    public async Task<LaunchOptions> NewLaunchOptionsAsync(CancellationToken cancellationToken = default) =>
+        (await ResolveAsync(cancellationToken, listResumable: false)).Options;
+
     // OptionsAsync with what was left out kept on the result (client-visible disclosure is #95 S2 to S4).
     internal async Task<Resolved> OptionsResolvedAsync(CancellationToken cancellationToken = default)
     {
@@ -383,13 +386,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var executables = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var l in Launchers.All)
         {
+            ct.ThrowIfCancellationRequested();
             if (locator.Find(l, Config.Agent(l.Id)) is { } exe) { executables[l.Id] = exe; }
         }
+        ct.ThrowIfCancellationRequested();
         var lookupMs = Lap();
         var live = source.Snapshot();
         var agents = new List<LaunchAgent>();
         foreach (var l in Launchers.All.Where(l => executables.ContainsKey(l.Id)))
         {
+            ct.ThrowIfCancellationRequested();
             var (models, efforts, contexts, defaults) = Tuning(l, live);
             IReadOnlyList<string>? profiles = null;
             string? profile = null;
@@ -415,6 +421,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             });
         }
 
+        ct.ThrowIfCancellationRequested();
         var workspaces = Config.Workspaces
             .Where(w => Folders.Physical(w.Path) is { } p && !options.IsSystemDirectory(p))
             .Select(w => new LaunchWorkspace { Label = w.Label, Path = w.Path, Isolate = w.Isolate ? true : null })
@@ -468,6 +475,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
             log($"launch.options: lookup {lookupMs} ms ({executables.Count} launchers), profiles {profilesMs} ms, resumable {resumableMs} ms ({result.Resumable.Count} sessions, {(pending ? "scan still running" : "from the last scan")})");
         }
+        ct.ThrowIfCancellationRequested();
         return new Resolved(result, executables, [.. entries.Select(e => e.Entry)], omitted);
     }
 

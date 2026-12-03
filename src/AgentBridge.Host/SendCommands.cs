@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Lite;
 using AgentBridge.Local;
@@ -73,5 +75,33 @@ public static class SendCommands
             error.WriteLine($"send: {(sent ? "unconfirmed; do not resend" : "not sent")}; {e.GetType().Name}");
             return sent ? 2 : 1;
         }
+    }
+
+    internal static async Task<int> PriorityAsync(string[] args, string folder, Func<bool> refused, TextWriter output, TextWriter error)
+    {
+        object input;
+        var op = args.ElementAtOrDefault(2);
+        if (args is ["grants", "priority", "issue", var principal, var hour, var minutes] &&
+            int.TryParse(hour, out var hourly) && hourly is > 0 and <= 3 &&
+            int.TryParse(minutes, out var lifetime) && lifetime is > 0 and <= 1440)
+        { input = new { principal, hourly, minutes = lifetime }; }
+        else if (args is ["grants", "priority", "revoke", var id] && Guid.TryParseExact(id, "D", out var uuid) && uuid != Guid.Empty)
+        { input = new { id = uuid }; }
+        else { error.WriteLine("grants priority issue <principal> <hourly:1-3> <minutes:1-1440> | grants priority revoke <id>"); return 2; }
+        var json = JsonSerializer.Serialize(input, ProtocolJson.Options);
+        var digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
+        output.WriteLine($"{op}: {json}\nConfirm this exact priority capability digest: {digest}");
+        output.Flush();
+        if (refused() || Console.ReadLine() != digest || refused()) { error.WriteLine("refused: exact person confirmation required"); return 4; }
+        try
+        {
+            await using var local = await LocalClient.ConnectAsync(LocalEndpoint.For(folder));
+            await local.HelloAsync();
+            var result = await local.CallAsync("priority." + op, input);
+            output.WriteLine(result.GetRawText());
+            return 0;
+        }
+        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException)
+        { error.WriteLine($"refused: priority capability unavailable ({e.GetType().Name})"); return 4; }
     }
 }

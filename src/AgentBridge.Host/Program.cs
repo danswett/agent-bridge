@@ -1076,19 +1076,15 @@ async Task<int> ServeAsync(HostHandover handover)
         try { FleetAutoLaunch.Restore(placementRequests); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { placementRequests = null; }
         if (placementProblem is not null || placementRequests is null) { Log("fleet placement ledger could not be opened; auto placement is refused"); }
-        service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteKill, agentAudit, placementRequests, async query =>
+        service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteKill, agentAudit, placementRequests, async (query, ct) =>
         {
             var (current, problem) = HostSettings.Load(identity.Folder);
-            var offered = await launcher.OptionsAsync();
-            var agent = offered.Agents.SingleOrDefault(a => a.Id == query.Agent);
+            var offered = await launcher.NewLaunchOptionsAsync(ct);
             var inbound = current.Agents.InboundLocal.Launch;
             var eligible = problem is null && !current.SectionProblems.Any() && !current.ReadOnly
                 && current.Launch.Enabled && current.Agents.Enabled && current.Agents.LaunchEnabled
                 && grantCredentials.FleetGrant.Disk.Refusal() is null
-                && inbound?.Agents.Contains(query.Agent) == true && agent is not null
-                && (query.Model is null || agent.Models.Contains(query.Model))
-                && (query.Effort is null || agent.Efforts.Contains(query.Effort))
-                && (query.Context is null || agent.Contexts.Contains(query.Context));
+                && inbound?.Agents.Contains(query.Agent) == true && FleetAutoLaunch.Offers(query, offered, launcher.Available, inbound);
             var workspace = offered.Workspaces.Any(w => w.Label == query.Workspace && w.Isolate == true)
                 && !current.Agents.ExcludedWorkspaces.Contains(query.Workspace)
                 && inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace));
@@ -1098,7 +1094,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 ? AgentBridge.Host.Core.Load.FleetLoadRecord.From(report, "", source.Snapshot().Count) : null,
                 new(device, DateTimeOffset.UtcNow, problem is null, true, source.Held is not null, eligible, workspace));
         }, (caller, input) => remoteLaunch.IsRemote(input.Target) ? remoteLaunch.SendAsync(caller, input, CancellationToken.None)
-            : grantPipe.LaunchGrantedAsync(caller, JsonSerializer.SerializeToElement(input, ProtocolJson.Options)), log: Log);
+            : grantPipe.LaunchGrantedAsync(caller, JsonSerializer.SerializeToElement(input, ProtocolJson.Options)), log: Log, stopping: stop.Token);
         // Serve fleet.launch from another host of this account: ONE receiver per host (shared replay cache and warm-up), gated by the same lite kill.
         FleetRemoteLaunch.Wire(service, grantPipe, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteKill);
         if (homeAssistant is not null && !ReferenceEquals(grantPipe.Requests, homeAssistant.LaunchRequests))
@@ -1114,8 +1110,11 @@ async Task<int> ServeAsync(HostHandover handover)
         fleetResume = new FleetResumeCommands(identity.Folder, grantCredentials, launcher.LaunchRole, launcher.WasFleetLaunched,
             id => source.Get(id) is not null, restore.RecordedLaunch, (ask, ct) => launcher.ResumeFleetAsync(ask, ct));
     }
+    await using var placementLifetime = service.FleetAutoLaunch;
     try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, AgentBridge.Host.Lite.AgentLiteSender.ForHost(identity.Folder, liteKill, liteLink, agentCredentials, identity.Key.Public), new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
-        scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit)), Log); }
+        scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
+        priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))
+            .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current)), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
