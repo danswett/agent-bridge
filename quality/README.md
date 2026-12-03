@@ -1242,10 +1242,18 @@ start within about a minute; a queue that grows is the signal to add runners or 
   `pull_request_target` or `workflow_run` can run all fail (`CiRunnerRoutingTests`, `CiRunnerGuardProbeTests`). It
   fails closed: a runner is hosted only when every value it can take is on the hosted allowlist (`ubuntu-*`,
   `windows-latest`, `windows-20xx`, `windows-11-arm`, `macos-*`), the self-hosted value is a literal, and the one runtime
-  matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by `quality/product-os-pin.ps1`. The pin reads
-  `plan.ps1` with the PowerShell parser (`ProductOsPinTests`). It allow-lists command, type and function names and refuses the
-  member and variable forms that reach around them. It catches accidents and plain-text edits; it does not claim to stop
-  deliberately obfuscated PowerShell by an author who can also edit the pin (review does). This lint passing is a precondition of setting
+  matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by `quality/product-os-pin.ps1`.
+  `RunnerRouting.ProductOsProblems` defaults to the native `PlanCommand.cs` source. The pin uses Roslyn bundled with the
+  required PowerShell runtime: it parses, never executes, the target; missing parser/source or unsupported syntax fails
+  closed. It pins the native mapping, selection/fallback, output ordering, serialization and newline check before either
+  append. Outside pinned statements, closed locals, identifiers and calls reject alternate writes, aliasing,
+  helper replacement and exception suppression. Pattern, out and deconstruction variable bindings are also forbidden
+  outside pinned statements (`ProductOsPinTests`).
+  Changes to those source statements need a corresponding reviewed pin update; comments and formatting are ignored.
+  The legacy PowerShell AST branch, its negative tests, and `CiRunnerResolutionTests`' legacy-map check remain active:
+  the workflow and native byte-oracle tests still need `plan.ps1`. No caller or script retirement is claimed here.
+  Both source lints catch accidents and plain-text edits, not deliberately obfuscated code by an author who can also
+  edit the pin (review does). This lint passing is a precondition of setting
   `AB_CI_SELF_HOSTED` to `true`.
 
   **Native capacity check:** build with `dotnet build tools/AgentBridge.Quality -c Release`, then run
