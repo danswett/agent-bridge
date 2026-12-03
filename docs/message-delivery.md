@@ -108,6 +108,11 @@ Its document ceiling and retained receipts are foundation bounds, not approved
 production retention or the complete never-full solution. Production admission,
 relay wire/reconnect and durable host-lane integration remain separate slices.
 The document ceiling is account-wide; durable queue admission remains unwired.
+The unwired `RelayMessageHandlers` core now handles put/subscribe/ack controls on
+an authenticated-socket seam, with per-session offers and two-second shared-store
+reconciliation while connected. Missing acks back off to thirty seconds; only an
+approved target socket's exact-session ack commits retirement. The production
+socket adapter/worker lifecycle wiring, capsule/profile and host adapter remain deferred.
 An optional `messageTtl` (unset by default) expires queued entries on queue operations,
 committing sender-scoped `failed:expired` receipts before returning or forwarding.
 Expiry means no host acknowledgement committed before the TTL transition, not proof
