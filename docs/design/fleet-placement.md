@@ -37,6 +37,10 @@ and `allowAll` requires inbound permission. Final grant admission is authoritati
 Capability queries skip resumable-session discovery and honor the probe's
 30-second cancellation deadline, including for local observation. Local probes run off
 the caller so synchronous launcher or workspace lookups cannot hold up the deadline.
+Local discovery is single-flight across incoming probes and auto placement: a timed-out
+worker keeps its slot until it exits, and another probe refuses busy. Host shutdown
+cancels discovery and disposes the adapter by draining that worker. Synchronous OS
+lookups cannot be forcibly interrupted; disposal waits for them to return.
 Disabled load sharing
 means unknown load. The adapter rechecks the chosen exact ID before dispatch
 with a 15-second freshness window. Peer sample age uses its own clock plus the

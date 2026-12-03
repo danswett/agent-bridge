@@ -320,6 +320,75 @@ public sealed class FleetAutoLaunchTests
         }
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Blocked_discovery_keeps_its_slot_after_timeout_and_shutdown_drains_the_worker(bool timeout, bool stop)
+    {
+        using var f = new Fixture();
+        using var key = P256KeyPair.Generate();
+        using var release = new ManualResetEventSlim();
+        using var stopping = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var calls = 0;
+        CancellationToken workerToken = default;
+        var adapter = new FleetAutoLaunch(new Link(), new(f.Root, Self), new Mode(), new(f.Root), null, (_, ct) =>
+        {
+            Interlocked.Increment(ref calls);
+            workerToken = ct;
+            entered.TrySetResult();
+            try { release.Wait(); }
+            finally { exited.TrySetResult(); }
+            return Task.FromResult(Candidate(Self));
+        }, (_, _) => throw new Exception("must not launch"), clock: time, stopping: stopping.Token);
+        var channel = new LiteChannel(Wire.DeviceId(key.Public), "host", key.Public, Self, "fixture", true);
+        var query = JsonSerializer.SerializeToElement(new FleetPlacementQuery("repo", "claude", null, null, null), ProtocolJson.Options);
+        var probes = new List<Task<FleetPlacementCandidate>> { adapter.ProbeAsync(channel, query) };
+        Task? disposing = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (timeout)
+            {
+                time.Advance(TimeSpan.FromSeconds(31));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probes[0].WaitAsync(TimeSpan.FromSeconds(2)));
+            }
+            for (var i = 0; timeout && i < 3; i++)
+            {
+                var next = adapter.ProbeAsync(channel, query);
+                probes.Add(next);
+                await Assert.ThrowsAsync<InvalidOperationException>(() => next.WaitAsync(TimeSpan.FromSeconds(2)));
+            }
+            Assert.Equal(1, Volatile.Read(ref calls));
+            if (stop)
+            {
+                stopping.Cancel();
+                Assert.True(workerToken.IsCancellationRequested);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => adapter.ProbeAsync(channel, query));
+            }
+            disposing = Assert.IsAssignableFrom<IAsyncDisposable>(adapter).DisposeAsync().AsTask();
+            Assert.Same(disposing, adapter.DisposeAsync().AsTask());
+            Assert.True(workerToken.IsCancellationRequested);
+            Assert.False(disposing.IsCompleted);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probes[0].WaitAsync(TimeSpan.FromSeconds(2)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => adapter.ProbeAsync(channel, query));
+            release.Set();
+            await disposing.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(exited.Task.IsCompletedSuccessfully);
+            Assert.Equal(1, Volatile.Read(ref calls));
+        }
+        finally
+        {
+            release.Set();
+            try { await Task.WhenAll(probes).WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (Exception e) when (e is OperationCanceledException or InvalidOperationException) { }
+            if (disposing is not null) { await disposing.WaitAsync(TimeSpan.FromSeconds(5)); }
+        }
+    }
+
     sealed class Mode : ILiteMode
     {
         public bool On { get; set; } = true;
