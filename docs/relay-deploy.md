@@ -66,6 +66,15 @@ At the cutover itself the token key **was rotated** (the copied one had been exp
 session's output), so every host and the PWA signed in again once; the VAPID key was carried
 over unchanged, so push subscriptions survived.
 
+## Public fleet aggregates (not enabled)
+
+The planned `/v1/stats/public/fleet` read is default OFF. The first
+[slice](https://github.com/danswett/agent-bridge/issues/5139) adds only an in-memory
+reducer and allowlisted response DTO: no route, collection, timer or publication.
+The dependent HTTP slice supplies the gate, delayed cache, limits and CORS.
+Code defaults OFF; the owner enables publication by configuration at rollout after
+review and deploy. Merging this reducer-only slice publishes nothing.
+
 ## Why one replica
 
 Presence and routing are in memory on the replica a device is connected to. Two replicas
