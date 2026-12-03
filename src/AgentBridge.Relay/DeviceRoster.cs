@@ -311,7 +311,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
         {
             if (Decode(await store.ReadAsync(NameOf(accountId), timeout.Token)) is not { V: 1, Mode: Enforce } s) { return false; }
             var verifier = Replay(accountId, s);
-            return verifier.Serving.ContainsKey(deviceId)
+            return verifier.Serving.TryGetValue(deviceId, out var add) && !verifier.SignerKeyCollides(add)
                 && verifier.State.Device(deviceId)?.IsPerson == true;
         }
         catch (Exception e) when (e is RosterFormatException or JsonException or InvalidOperationException)

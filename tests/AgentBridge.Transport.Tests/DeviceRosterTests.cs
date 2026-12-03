@@ -58,6 +58,27 @@ public class DeviceRosterTests
 
     static string Wire(World w, string label) => w.Entry(label).Canonical();
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Record_admission_rejects_sibling_capSign_key_collisions_in_either_order(bool reverse)
+    {
+        var w = new World();
+        w.Genesis();
+        w.Add("+A", "G", "A", "G");
+        w.AddV3("+P", "G", "P", "+A", World.Keys("Q").Dh);
+        w.Add("+Q", "G", "Q", "+A");
+        string[] adds = reverse ? ["+Q", "+P"] : ["+P", "+Q"];
+        var roster = Make(w);
+        var results = await roster.AppendAsync(w.AccountId, new[] { "G", "+A" }.Concat(adds).Select(l => Wire(w, l)).ToList());
+        Assert.All(results!, r => Assert.Equal("accepted", r.Verdict));
+        Assert.True(await roster.EnforceAsync(w.AccountId, w.Id("G")));
+        var admission = (IRecordAdmission)roster;
+        Assert.True(await admission.AdmitAsync(w.AccountId, w.Id("G"), default));
+        Assert.False(await admission.AdmitAsync(w.AccountId, w.Id("Q"), default));
+        Assert.False(await admission.AdmitAsync(w.AccountId, w.Id("P"), default));
+    }
+
     static World Scenario()
     {
         var w = new World();
