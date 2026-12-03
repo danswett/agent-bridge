@@ -2842,7 +2842,12 @@ Collaboration (§6.7) keeps its own section, after Accounts, whose Devices it fo
     list can't be read.
 - **Dev Box keep-awake** is shown only on a Dev Box, Off by default, with its consequence on
   its row ("Signs in with az login · an awake Dev Box keeps billing").
-- **Workspaces and trust** is **Parked (#699)**, except its two answer toggles, which ship
+- **Workspaces and trust** remains mostly **Parked (#699)**. **Project folders > Add folder...**
+  now uses the local Windows folder picker and an explicit **Approve folder** confirmation
+  (Cancel default), showing the full path, optional label and exact-folder scope. It calls
+  the existing person-only backend; no remote approval, automatic restart or CLI trust is
+  implied. Saved approvals require a safe host restart and reloading launch choices.
+  Listing/removal and subfolder scope remain parked. Its two answer toggles ship
   today on Settings' page: "Let this app and my devices approve Copilot permission prompts",
   On by default, and "Answer folder-trust questions from my devices", Off by default. The
   rest of this item is the parked design, kept for when #699 resumes: four groups, each a
