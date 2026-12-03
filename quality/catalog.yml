@@ -1041,7 +1041,8 @@ suites:
     # install scripts and no token that can publish, and deployed by another (#650), which then
     # checks the live config.js and sw.js against the build's sha256 (#1313). Offline,
     # quality/test-pages-workflow.ps1 and test-pages-gate.ps1 fail if the deploy stops waiting for
-    # green main CI, or skips the newest green commit.
+    # green main CI, or skips the newest green commit. PagesRollbackCommandTests covers the
+    # native manual rollback fence used by the gate's existing Quality build.
     platforms: [linux-x64]
     runner: hosted
     triggers: ['spikes/**/web/**', pwa/**, design/fonts/**, .github/workflows/pages.yml]
