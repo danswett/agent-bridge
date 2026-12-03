@@ -1646,9 +1646,13 @@ capture error (win-arm64, main 62c35b0a).
 When the app also wrote its bottom-bounce trace (`result.history-bottom-bounce.json`, beside the
 result), the wrapper prints a bounded summary of it and keeps it in `app-exit-cause.json` as
 `bounceTrace`: the frames sampled, the first one whose surface was not a valid one to judge a
-bounce on, which validity terms it failed (`build/app-self-test-trace.ps1`), and the first and
+bounce on, which validity terms it failed (the native Quality command
+`app-self-test-trace-summary --path FILE`), and the first and
 last few frames. Four checks read that one sticky latch; this names its frame and term, and
 changes no assertion. The clear-button check's message says how long its hold lasted.
+The runner builds the Quality tool on failure before reading the optional trace; a tool failure
+is a warning and cannot replace the app's original failure. The command also accepts
+`--head N` and `--tail N` (defaults 12 and 6) for independent diagnostic windows.
 
 The installer job adds one behavioral assertion against that actual wrapper
 evidence: a failed self-test must have stderr, its exit code and an app-process
