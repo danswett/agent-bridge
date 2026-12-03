@@ -41,6 +41,14 @@ has its hooks connected (`AppPreferences.GuidePending`, `SettingsViewModel.Guide
 only to a first install (no settings file existed, so upgraders never see it) and only to a launch that
 shows the window: a start at sign-in or a toast launch leaves it pending for the next one.
 
+## Queue snapshot groundwork
+
+Queue snapshot model/card support is inactive groundwork only. Ordinary card
+construction, updates and clock ticks do not request `session.get(include="queue")`
+or add queue facts to row names. Explicit model reads keep their own bounded,
+connection-scoped snapshot, separate from the subscribed session record.
+There is no rail badge, row visibility producer or Queue UI in this stage.
+
 ## Local crash evidence
 
 The existing `AppLog` always writes redacted diagnostics to `Paths.AppData`'s `app.log`,
