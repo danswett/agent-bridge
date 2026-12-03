@@ -212,7 +212,7 @@ public sealed class FleetTests : IAsyncLifetime
         await Wait.UntilAsync(() => TestUi.Read(() => main.MachineOf("remote-id")!.Host.Sessions.Held) is not null, "the hold");
         clock.Advance(TimeSpan.FromSeconds(119));
         Ticks();
-        Assert.Equal("1 session", Facts());
+        Assert.Equal("Not confirmed yet", Facts());
 
         // Gone and back: its two minutes start over.
         await remoteHost.SendAsync(Events.DiscoveryChanged, new DiscoveryChanged());
@@ -222,11 +222,11 @@ public sealed class FleetTests : IAsyncLifetime
         await Wait.UntilAsync(() => TestUi.Read(() => main.MachineOf("remote-id")!.Host.Sessions.Held) is not null, "the hold again");
         clock.Advance(TimeSpan.FromSeconds(119));
         Ticks();
-        Assert.Equal("1 session", Facts());
+        Assert.Equal("Not confirmed yet", Facts());
 
         clock.Advance(TimeSpan.FromSeconds(2));
         Ticks();
-        Assert.Equal("1 session · Discovery held", Facts());
+        Assert.Equal("Not confirmed yet · Discovery held", Facts());
         Assert.Equal($"Discovery held: {held.Reason}", Rows().Single(r => r.Name == "Build server").FactsWhy);
 
         await remoteHost.SendAsync(Events.DiscoveryChanged, new DiscoveryChanged());
@@ -1317,6 +1317,93 @@ public sealed class FleetTests : IAsyncLifetime
 
     MachineRowViewModel[] Rows() => TestUi.Read(() => main.MachineRows.ToArray());
 
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(true, 2)]
+    [InlineData(false, 0)]
+    [InlineData(false, 2)]
+    public async Task Running_and_facts_wait_for_a_complete_confirmed_snapshot_even_on_this_machine(bool isLocal, int count)
+    {
+        await using var host = new FakeHost();
+        for (var i = 0; i < count; i++) { host.Sessions.Add(Make.Session($"count-{i}")); }
+        var synced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.HoldSynced = synced;
+        host.Start();
+        await using var connection = host.Connect(ui, start: false);
+        var machine = Build(isLocal ? Machine.LocalKey : "count-remote", connection);
+        var model = new MainViewModel(machine, main.Usage) { Time = clock };
+        MachineRowViewModel Row() => TestUi.Read(() => model.MachineRows.Single());
+        var unconfirmed = new List<(string Running, string Facts)>();
+        void Unknown() => unconfirmed.Add((Row().RunningText, Row().Facts));
+        var facts = $"{count} sessions";
+        var running = count == 0 ? "No sessions running" : facts;
+        try
+        {
+            Assert.Equal(isLocal, machine.Current);
+            Unknown();
+            connection.Start();
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.State == LinkState.Connected && model.AllCards.Count() == count), "the incomplete snapshot");
+            Assert.False(TestUi.Read(() => connection.Sessions.Complete));
+            Assert.Equal(isLocal, TestUi.Read(() => machine.Current));
+            Unknown();
+
+            synced.SetResult();
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.Sessions.Complete), "the confirmed snapshot");
+            Assert.Equal((running, facts), (Row().RunningText, Row().Facts));
+
+            await host.StopAsync();
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.State != LinkState.Connected), "the disconnected machine");
+            Unknown();
+            synced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            host.HoldSynced = synced;
+            host.Start();
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.State == LinkState.Connected), "the unconfirmed reconnect");
+            Unknown();
+            synced.SetResult();
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.Sessions.Complete), "the fresh confirmation");
+            Assert.Equal((running, facts), (Row().RunningText, Row().Facts));
+
+            var held = new DiscoveryHeld("discovery is incomplete", [AgentKind.Copilot]);
+            await host.SendAsync(Events.DiscoveryChanged, new DiscoveryChanged(held));
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.Sessions.Held is not null), "the discovery hold");
+            Unknown();
+            Assert.False(Row().Held);
+            clock.Advance(TimeSpan.FromMinutes(2));
+            TestUi.Read(() => { for (var i = 0; i < 5; i++) { model.Tick(); } return true; });
+            unconfirmed.Add((Row().RunningText, Row().Facts));
+            await host.SendAsync(Events.DiscoveryChanged, new DiscoveryChanged());
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.Sessions.Held is null), "discovery confirmed again");
+            Assert.Equal((running, facts), (Row().RunningText, Row().Facts));
+            Assert.Equal(Enumerable.Repeat(("Not confirmed yet", "Not confirmed yet"), 5)
+                .Append(("Not confirmed yet", "Not confirmed yet · Discovery held")), unconfirmed);
+        }
+        finally { synced.TrySetResult(); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Running_and_facts_are_unknown_during_a_gap_before_recovery_begins(bool isLocal)
+    {
+        await BothMachinesAsync();
+        var machine = isLocal ? main.Local : Remote();
+        var host = isLocal ? localHost : remoteHost;
+        MachineRowViewModel Row() => Rows().Single(r => r.Key == machine.Key);
+        var usage = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(UsageProtocol.Get, async _ => { await FakeHost.Until(usage.Task); return UsageReport.Empty; });
+        try
+        {
+            foreach (var channel in host.Channels.OfType<LocalChannel>().Where(c => c.IsOpen).Distinct()) { channel.SkipEventSeq(3); }
+            await host.SendAsync(Events.SessionUpsert, host.Sessions[0]);
+            await Wait.UntilAsync(() => host.Sent(UsageProtocol.Get).Count > 0, "recovery before its snapshot");
+            Assert.True(TestUi.Read(() => machine.Host.Sessions.Complete));
+            Assert.Equal(isLocal, TestUi.Read(() => machine.Current));
+            Assert.Equal(("Not confirmed yet", "Not confirmed yet"), (Row().RunningText, Row().Facts));
+        }
+        finally { usage.TrySetResult(); }
+        await Wait.UntilAsync(() => Row().RunningText == "1 session" && Row().Facts == "1 session", "the recovery snapshot confirmed");
+    }
+
     [Fact]
     public async Task The_machines_page_lists_this_machine_then_the_others_then_those_offline_each_with_its_status_trailing_and_at_most_two_facts()
     {
@@ -1389,7 +1476,7 @@ public sealed class FleetTests : IAsyncLifetime
         await HeldRowAsync();
 
         var row = Rows().Single(r => r.Name == "Build server");
-        Assert.Equal("1 session · Discovery held", row.Facts);
+        Assert.Equal("Not confirmed yet · Discovery held", row.Facts);
         Assert.Equal($"Discovery held: {reason}", row.FactsWhy);
         Assert.DoesNotContain("pid", row.Facts);
         var here = Rows().Single(r => r.Name == "Test PC");
@@ -1410,7 +1497,7 @@ public sealed class FleetTests : IAsyncLifetime
         await HeldRowAsync();
 
         var row = Rows().Single(r => r.Name == "Build server");
-        Assert.Equal("1 session · Discovery held", row.Facts);
+        Assert.Equal("Not confirmed yet · Discovery held", row.Facts);
         Assert.Equal($"View only: {why} · Discovery held: the claude processes could not be listed", row.FactsWhy);
     }
 

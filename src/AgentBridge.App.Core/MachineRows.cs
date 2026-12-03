@@ -41,11 +41,11 @@ public sealed class MachineRowViewModel : Observable
     }
     public string Facts { get => facts; internal set => Set(ref facts, value); }
     public string Status { get => status; internal set { if (Set(ref status, value)) { RaiseTile(); } } }
-    int sessions;
+    int? sessions;
     string? seenAgo;
     bool offersLaunch;
     // What the tile reads from the fields above (#1147): see MachineTile.
-    internal void Tile(int count, string? seen, bool launch)
+    internal void Tile(int? count, string? seen, bool launch)
     {
         (sessions, seenAgo, offersLaunch) = (count, seen, launch);
         RaiseTile();
@@ -139,13 +139,15 @@ public sealed partial class MainViewModel
             if (m.Offline && listedOffline.Contains(m.Key)) { continue; }
             var row = MachineRows.FirstOrDefault(r => r.Key == m.Key) ?? new MachineRowViewModel(m.Key);
             var connected = m.Host.State == LinkState.Connected;
-            var count = byId.Values.Count(c => owner[c] == m);
+            // Current alone cannot confirm a count: it is always true for the local machine.
+            int? count = connected && !m.Offline && m.SnapshotCurrent && m.Host.Sessions.Held is null
+                ? byId.Values.Count(c => owner[c] == m) : null;
             row.Name = m.Name;
             row.ViewOnlyWhy = ViewOnlyWhy(m);
             // Only once the hold has lasted HeldRowAfter (#1064); read from the host's store.
             row.HeldWhy = HeldLong(m, connected);
             row.Facts = m.OfflineSince is { } since ? $"Last seen {Words.Ago(since, Time.GetUtcNow())}"
-                : string.Join(" · ", new[] { connected ? Words.Plural(count, "session", "sessions") : null, row.Held ? "Discovery held" : row.ViewOnly ? "View only" : null }.Where(s => s is not null));
+                : string.Join(" · ", new[] { count is { } known ? Words.Plural(known, "session", "sessions") : MachineTile.Running(null), row.Held ? "Discovery held" : row.ViewOnly ? "View only" : null }.Where(s => s is not null));
             row.Status = leaving ? UpdateNowWords.Restarting : m.Offline ? "Offline" : !connected ? "Connecting" : m.IsLocal ? "This machine" : "Online";
             row.Tile(count, m.OfflineSince is { } off ? Words.Ago(off, Time.GetUtcNow()) : null, m.Host.Can(LaunchProtocol.Capability));
             row.CanShowSessions = connected && !m.Offline && machines.Count > 1;
