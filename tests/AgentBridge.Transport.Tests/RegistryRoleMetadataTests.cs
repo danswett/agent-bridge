@@ -70,6 +70,17 @@ public sealed class RegistryRoleMetadataTests
         Assert.Equal(raw.Contains("unknown") ? null : "bad-record", RosterFields.Check(Record(raw), "machine", out _, out _, out _));
 
     [Fact]
+    public void The_metadata_boundary_accepts_the_canonical_key_but_refuses_escaped_key_budget_bypasses()
+    {
+        var metadata = Metadata.Insert(1, new string(' ', 1012 - System.Text.Encoding.UTF8.GetByteCount(Metadata)));
+        var canonical = Record(metadata);
+        Assert.Null(RosterFields.Check(canonical, "machine", out _, out _, out _));
+        using var escaped = JsonDocument.Parse(canonical.GetRawText().Replace("\"metadata\":", "\"\\u006d\\u0065\\u0074\\u0061\\u0064\\u0061\\u0074\\u0061\":"));
+        Assert.Equal("bad-record", RosterFields.Check(escaped.RootElement, "machine", out _, out _, out _));
+        Assert.Equal("bad-record", RosterFields.Check(Record(metadata.Insert(1, " ")), "machine", out _, out _, out _));
+    }
+
+    [Fact]
     public void Oversize_metadata_is_refused_without_trimming_any_field()
     {
         Assert.Equal("bad-record", RosterFields.Check(Record(Metadata.Insert(1, new string(' ', 1024))), "machine", out _, out _, out _));

@@ -210,8 +210,13 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   trust; a known value is `{role,roleId?}` (including `manual`, with a canonical
   lowercase v4 UUID when present), unknown is null. Duplicate/unknown members,
   malformed tuples, wrong types, other enrichment groups and over-budget
-  metadata refuse the whole record. Existing displayRole/sessionRole stay
-  independent; no metadata establishes routing, holder, grant or action authority.
+  metadata refuse the whole record. The enclosing `metadata` key must be
+  unescaped. Its budget charges 12 bytes for the canonical key/colon/comma
+  plus the raw value's UTF-8 bytes, including value whitespace; surrounding
+  formatting whitespace is excluded, but still counts against the raw record cap.
+  Existing displayRole/sessionRole stay independent; negotiated readers follow
+  the extension's legacy/metadata role conflict rule. No metadata establishes
+  routing, holder, grant or action authority.
   This ingress slice preserves metadata internally, but does not publish or
   expose it to legacy consumers. Record/frame/session limits are unchanged.
   The signed size test measures even 64 nameless rows with the shortest role

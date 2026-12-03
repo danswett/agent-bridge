@@ -70,6 +70,8 @@ public static class RosterFields
         foreach (var p in s.EnumerateObject())
         {
             if (!SessionMembers.Contains(p.Name) || !seen.Add(p.Name)) { return false; }
+            // The metadata budget reserves the canonical key width, not an escaped spelling.
+            if (p.NameEquals("metadata") && !p.ToString().StartsWith("\"metadata\"", StringComparison.Ordinal)) { return false; }
         }
         if (!seen.IsSupersetOf(["id", "node", "state", "since"])) { return false; }
         if (!Is(s.GetProperty("id"), JsonValueKind.String) || !IsHex16(s.GetProperty("id").GetString()!)) { return false; }
