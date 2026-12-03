@@ -80,12 +80,6 @@ static class HaContractCommands
                 string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(source)), Path.Combine(destination, target),
                     OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))))
                 throw new ArgumentException("Comparison outputs must not overwrite input directories.");
-            var pinned = Names.Select(name => File.ReadAllText(Path.Combine(fixtures, name))).ToArray();
-            var current = Names.Select(name => File.ReadAllText(Path.Combine(recorded, name))).ToArray();
-            var pinnedCommit = Regex.Match(pinned[0], "\"commit\":\\s*\"([0-9a-f]{40})\"", RegexOptions.IgnoreCase).Groups[1].Value;
-            static string Comparable(string text) => Regex.Replace(Regex.Replace(text.Replace("\r\n", "\n", StringComparison.Ordinal),
-                "\"commit\":\\s*\"[0-9a-f]{40}\"", "\"commit\": \"<commit>\"", RegexOptions.IgnoreCase),
-                "\"dirty\":\\s*(true|false)", "\"dirty\": \"<dirty>\"", RegexOptions.IgnoreCase);
             foreach (var source in new[] { fixtures, recorded }) CheckOutputs(destination, source);
             foreach (var directory in new[] { "pinned", "upstream" })
             {
@@ -95,6 +89,12 @@ static class HaContractCommands
                     throw new InvalidDataException("Comparison directories must contain only the eight fixture files.");
             }
             foreach (var stale in new[] { "summary.md", "contract.diff" }) File.Delete(Path.Combine(destination, stale));
+            var pinned = Names.Select(name => File.ReadAllText(Path.Combine(fixtures, name))).ToArray();
+            var current = Names.Select(name => File.ReadAllText(Path.Combine(recorded, name))).ToArray();
+            var pinnedCommit = Regex.Match(pinned[0], "\"commit\":\\s*\"([0-9a-f]{40})\"", RegexOptions.IgnoreCase).Groups[1].Value;
+            static string Comparable(string text) => Regex.Replace(Regex.Replace(text.Replace("\r\n", "\n", StringComparison.Ordinal),
+                "\"commit\":\\s*\"[0-9a-f]{40}\"", "\"commit\": \"<commit>\"", RegexOptions.IgnoreCase),
+                "\"dirty\":\\s*(true|false)", "\"dirty\": \"<dirty>\"", RegexOptions.IgnoreCase);
             File.WriteAllText(Path.Combine(destination, "upstream.txt"), upstream);
             var changed = new List<string>();
             for (var i = 0; i < Names.Length; i++)

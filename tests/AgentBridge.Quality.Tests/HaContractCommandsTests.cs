@@ -71,6 +71,31 @@ public sealed class HaContractCommandsTests : IDisposable
     public void Every_recorded_fixture_is_required(string name)
     { File.Delete(At("recorded\\" + name)); Assert.StartsWith("ha-contract-compare: ", Compare().Text); }
     [Theory]
+    [InlineData("fixtures", false)] [InlineData("fixtures", true)]
+    [InlineData("recorded", false)] [InlineData("recorded", true)]
+    public void Required_input_failures_invalidate_previous_comparison_before_publish(string source, bool directoryLeaf)
+    {
+        Put("recorded\\ha-contract.json", "{}");
+        using var output = new StringWriter();
+        string[] args = ["--recorded", At("recorded"), "--fixtures", At("fixtures"),
+            "--upstream", Commit, "--out-dir", At("out")];
+        Assert.Equal(1, HaContractCommands.Compare(args, output, _ => (1, "recorded diff\n", "")));
+        Assert.Contains("**The contract changed**", Read("out\\summary.md"));
+        Assert.Equal("recorded diff" + Environment.NewLine, Read("out\\contract.diff"));
+        var leaf = At(source + "\\ha-upkeep.json");
+        File.Delete(leaf);
+        if (directoryLeaf) Directory.CreateDirectory(leaf);
+        var readFailure = Record.Exception(() => File.ReadAllText(leaf));
+        Assert.True(readFailure is IOException or UnauthorizedAccessException);
+        output.GetStringBuilder().Clear();
+        Assert.Equal(1, HaContractCommands.Compare(args, output, _ => throw new InvalidOperationException("Unexpected diff")));
+        Assert.StartsWith("ha-contract-compare: ", output.ToString());
+        var publication = Publish();
+        Assert.Equal(1, publication.Code); Assert.StartsWith("ha-contract-publish: ", publication.Text);
+        Assert.Empty(calls); Assert.False(File.Exists(At("out\\issue.md")));
+        Assert.False(File.Exists(At("out\\summary.md"))); Assert.False(File.Exists(At("out\\contract.diff")));
+    }
+    [Theory]
     [InlineData("--Source", "checkout")] [InlineData("--upstream", "bad")] [InlineData("--recorded")]
     public void Unsupported_missing_and_duplicate_arguments_are_refused(params string[] args)
     {
@@ -80,8 +105,12 @@ public sealed class HaContractCommandsTests : IDisposable
     [Fact]
     public void Unexpected_output_entries_are_refused_without_deleting_them()
     {
+        var before = HaContractCommands.Names.Select(name => Read("fixtures\\" + name)).ToArray();
+        Put("out\\contract.diff", "sentinel");
         Directory.CreateDirectory(At("out\\pinned")); Put("out\\pinned\\keep.txt", "keep");
         Assert.Contains("only the eight fixture files", Compare().Text); Assert.Equal("keep", Read("out\\pinned\\keep.txt"));
+        Assert.Equal("summary \n", Read("out\\summary.md")); Assert.Equal("sentinel", Read("out\\contract.diff"));
+        Assert.Equal(before, HaContractCommands.Names.Select(name => Read("fixtures\\" + name)));
     }
     [Theory]
     [InlineData(8000, 50000)] [InlineData(8001, 50001)]
@@ -163,9 +192,11 @@ public sealed class HaContractCommandsTests : IDisposable
     public void Input_aliases_and_git_errors_are_explicit_refusals()
     {
         using var output = new StringWriter();
+        Put("out\\contract.diff", "sentinel");
         Assert.Equal(1, HaContractCommands.Compare(["--recorded", At("out\\pinned") + Path.DirectorySeparatorChar, "--fixtures", At("fixtures"),
             "--upstream", Commit, "--out-dir", At("out")], output));
         Assert.Contains("must not overwrite input", output.ToString());
+        Assert.Equal("summary \n", Read("out\\summary.md")); Assert.Equal("sentinel", Read("out\\contract.diff"));
         Put("recorded\\ha-contract.json", "{}"); output.GetStringBuilder().Clear();
         Put("out\\contract.diff", "stale diff"); Put("out\\upstream.txt", new string('a', 40));
         Assert.Equal(1, HaContractCommands.Compare(["--recorded", At("recorded"), "--fixtures", At("fixtures"),
@@ -211,10 +242,15 @@ public sealed class HaContractCommandsTests : IDisposable
     public void Outputs_inside_fixtures_are_refused_before_any_write(string child)
     {
         using var output = new StringWriter();
+        var before = HaContractCommands.Names.Select(name => Read("fixtures\\" + name)).ToArray();
+        var destination = Path.Combine(At("fixtures"), child);
+        Directory.CreateDirectory(destination); File.WriteAllText(Path.Combine(destination, "summary.md"), "sentinel");
         Assert.Equal(1, HaContractCommands.Compare(["--recorded", At("recorded"), "--fixtures", At("fixtures"),
             "--upstream", Commit, "--out-dir", Path.Combine(At("fixtures"), child)], output));
         Assert.Contains("must not overwrite input fixtures", output.ToString());
-        Assert.Equal(8, Directory.GetFileSystemEntries(At("fixtures")).Length);
+        Assert.Equal(9, Directory.GetFileSystemEntries(At("fixtures")).Length);
+        Assert.Equal("sentinel", File.ReadAllText(Path.Combine(destination, "summary.md")));
+        Assert.Equal(before, HaContractCommands.Names.Select(name => Read("fixtures\\" + name)));
     }
     [Theory]
     [InlineData("bad")] [InlineData("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")]
