@@ -334,6 +334,12 @@ and pump recreation never clear the latch. Journal/dispatch uncertainty (notice.
 pump exception) stops the whole pump. A second pump on one ISessionSource throws: the host owns one.
 Removing a session cancels its timers and drops its pending state.
 BeginStop cancels retries and new wakes, never an admitted injector; S6 owns its shutdown wiring.
+The composition checks its owning pump before new admission: a stopped/faulted
+pump refuses a new UUID without an enqueue or journal write, even if its journal
+has not opened yet. A stopped enabled lane never falls through to legacy typing.
+An already built lane keeps authenticated same-UUID queries' original sender/target/body
+binding and outcome; a cold stopped lane does not open the journal to read history.
+Pump shutdown is not evidence that an earlier message was refused.
 The laneDelivery flag stays default off; this adds no agent urgent or cross-node queued acceptance.
 Phase 1 S4 wires LiteDeliver to the lane through LaneComposition only for Copilot targets with laneDelivery on.
 With the flag off, Copilot uses legacy typing with the same guarded background-only exception.
@@ -345,7 +351,10 @@ because a stop the host then refuses (a delivery outlasting 15 s) leaves it runn
 delivery is never aborted; the pump and its composition are disposed when the host run ends, the pump first.
 A known limit (#4519): if a stop's lease is released WITHOUT the host exiting (the update apply throws, or the restart handover throws),
 the host keeps running but the pump stays stopped until the host restarts, because BeginStop cannot be undone and releasing the lease does
-not restart it; items already queued, and later offers accepted as queued, are not typed until restart.
+not restart it; items already pending are not typed, and new offers are refused
+instead of being accepted without a drainer. Releasing the lease does not reopen
+admission; pump failures also refuse new work for that host run, including after
+pump/composition recreation. Items already queued are not typed until restart.
 The restarted pump recovers durable never-handed-off payloads; memory-only pending items without a recoverable binding still drop.
 Phase 1 S5 keeps what to tell the sender of a message the lane dropped or could not confirm, and types into no session (owner
 decision, Nov 22 PT, relayed by Engineering Lead R9: changes A, B and C approved; an owner push is out of S5 and becomes a
