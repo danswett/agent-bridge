@@ -515,5 +515,27 @@ public sealed class ProcessAncestryTests
         Assert.Equal(32, whole.Processes.Count);
         Assert.True(whole.Complete);
     }
+
+    [Fact]
+    public void A_walk_that_loops_back_through_a_reused_id_without_start_times_ends_complete_at_the_loop()
+    {
+        var t = new DateTimeOffset(2026, 12, 2, 23, 0, 0, TimeSpan.Zero);
+        // Seen on a host 2026-12-02: wininit's gone parent id 1396 reused by a svchost under
+        // services; the system processes' start times could not be read.
+        var table = new Dictionary<int, ProcessChain.Listed>
+        {
+            [58968] = new(64128, t, "pwsh.exe"),
+            [64128] = new(69052, t, "copilot.exe"),
+            [69052] = new(3112, t, "agent-bridge-host.exe"),
+            [3112] = new(1624, null, "svchost.exe"),
+            [1624] = new(1480, null, "services.exe"),
+            [1480] = new(1396, null, "wininit.exe"),
+            [1396] = new(1624, null, "svchost.exe"),
+        };
+
+        var chain = ProcessChain.Walk(58968, table);
+        Assert.True(chain.Complete);
+        Assert.Equal([58968, 64128, 69052, 3112, 1624, 1480, 1396], chain.Processes.Select(p => p.Id));
+    }
 }
 
