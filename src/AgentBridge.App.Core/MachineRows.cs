@@ -18,6 +18,7 @@ public sealed class MachineRowViewModel : Observable
     string? heldWhy;
     bool canShowSessions;
     bool canCheckHere;
+    string hostVersionText = "Host version: Not confirmed yet";
     MachineUpdateViewModel? update;
     MachineDiagnosisViewModel? diagnosis;
 
@@ -103,6 +104,7 @@ public sealed class MachineRowViewModel : Observable
         internal set { if (Set(ref update, value)) { Raise(nameof(HasUpdate)); } }
     }
     public bool HasUpdate => update is not null;
+    public string HostVersionText { get => hostVersionText; internal set => Set(ref hostVersionText, value); }
     // Diagnose (#802): another machine's, while it is connected; never this one's.
     public MachineDiagnosisViewModel? Diagnosis
     {
@@ -153,6 +155,10 @@ public sealed partial class MainViewModel
             row.CanShowSessions = connected && !m.Offline && machines.Count > 1;
             row.CanCheckHere = m.IsLocal && CheckLocal is not null;
             row.Update = MachineUpdates.FirstOrDefault(u => u.Key == m.Key);
+            var version = m.Host.Hello?.Machine.HostVersion;
+            row.HostVersionText = connected && !m.Offline && m.SnapshotCurrent && m.Host.Sessions.Held is null
+                ? string.IsNullOrWhiteSpace(version) ? "Host version: Not reported" : $"Host version: {version}"
+                : "Host version: Not confirmed yet";
             // This machine's host is reached over the local pipe, which never serves diagnostics.
             if (m.IsLocal || m.Offline || !connected) { row.Diagnosis?.Close(); row.Diagnosis = null; }
             else if (row.Diagnosis?.Machine != m) { row.Diagnosis = new MachineDiagnosisViewModel(m, Time); }

@@ -2209,6 +2209,10 @@ machine, online ones first, then the account's offline machines (#213):
   "Update ready · waiting for a question to be answered", never "answer at the machine".
   Actions use small secondary buttons, except the primary Update now. Check for updates, for
   every machine at once, sits under the rows in the same column.
+- **Windows Host version (#5023):** a read-only detail inside the row, outside its two-fact
+  summary. "Host version: *reported value*" preserves the current hello's value as plain text.
+  An empty value says "Host version: Not reported"; disconnected, offline, discovery-held or
+  snapshot-unconfirmed evidence says "Host version: Not confirmed yet", never a cached version.
 - **PWA update block (#2187):** one glyph and status line, one text2 "Checked 36 min ago"
   line when known, then a 44 px secondary **Check now** button, never a link. Status reads
   "Up to date · *version*", "Update available · *version* (running *version*)", "Checking…",
