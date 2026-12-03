@@ -46,13 +46,10 @@ The local pipe and authenticated host-to-host request carry `priority` (`normal`
 by default, or `urgent`) and optional `reason` beside the signed envelope.
 These are requests, not signed authority: the receiver retains the verified
 agent/script principal and the existing journal grants or demotes urgency.
-No priority capability is issued by this slice; the current adapter supplies no
-capability audience, so agent urgency is demoted to normal with `no-capability`.
+Capability issuance and receiver-audience binding are described in [Urgent CLI and priority authority](#urgent-cli-and-priority-authority).
 With the lane off or a legacy typing target, an upgraded receiver refuses urgent
-as `priorityUnavailable`. Older hosts ignore these additive fields: urgent
-behavior requires upgraded sending and receiving hosts. Capability issuance,
-audience binding and mid-turn safe-point delivery remain separate work on
-[the parent issue](https://github.com/danswett/agent-bridge/issues/4877).
+as `urgent-unavailable`. Older hosts ignore these additive fields: urgent
+behavior requires upgraded sending and receiving hosts.
 
 ### Copilot background-only wait
 
@@ -65,6 +62,11 @@ Generating, unknown/unreadable screens, drafts and questions do not qualify.
 Both text and Enter retain those checks and the current authority/process fences.
 The host confirms only a new own `user.message`; no row in the confirmation window
 means `unconfirmed`, not a second typing attempt. No native Ctrl+Q is authorized.
+
+### Urgent CLI and priority authority
+
+`agent-bridge-host send --machine <device-id> --session <node-id> --text <text> --urgent --reason <text>` uses the caller's `AGENT_BRIDGE_TOKEN`; normal sends omit both urgent flags. The pipe's `agent.send` and authenticated host-channel request carry `priority` (`normal|urgent`) and `reason`. The receiver validates after envelope verification: channel-authenticated fields request priority, never grant it. The signed principal selects the capability; urgent reasons must be nonblank and at most 256 characters. At the receiving machine, a person runs `agent-bridge-host grants priority issue <principal> <hourly:1-3> <minutes:1-1440> [--profile <name>]` and types the displayed digest in an unredirected console; `grants priority revoke <id>` uses the same confirmation. The principal is exactly `<sender-device-id>/<sender-session-id>` (or the authenticated script principal). Both mutations use the grants person/desktop ancestry guard, refuse credentialed callers, and act on the running host's own priority journal, bound to its account, device and profile. No independent writer or launch grant is created. The journal audits issuance, revocation, requests, consumption and demotion. Limits are at most three urgent sends per rolling hour and 24 hours of capability life; existing overlapping-capability and final-dispatch checks still apply.
+Option A keeps authority/quota within one host run. Priority-only audit files/heads under `priority\<run-id>` never restore authority; restart requires fresh person issuance and resets quota. Delivery history stays in its existing journal, avoiding mixed-history priority quarantine without weakening validation. With lane delivery enabled for Copilot, admitted urgent uses the fenced empty-composer steer path and reaches the next tool boundary rather than turn end; it cannot answer a pending prompt. Missing, expired, exhausted or revoked authority demotes to normal and reports why. An urgent request for a non-lane target returns `urgent-unavailable`, never an idle-path success. Exit codes follow the [product send command contract](#product-send-command-partial-urgent-slice) above. This implements the urgent addition to [issue 4877](https://github.com/danswett/agent-bridge/issues/4877#issuecomment-7305076024); the grants guard prerequisite [issue 4875](https://github.com/danswett/agent-bridge/issues/4875) is not bypassed.
 
 ### Queueable relay adapter (Phase 1 wired, default off)
 
@@ -126,7 +128,7 @@ shared cross-node storage; no live probe is added.
 - Every host signed in to the account and present on the relay is trusted; there is no pin, and no per-device approval or
   revocation by the signed roster until the roster lands.
 - Text only, at most 4096 characters. Delivery uses the same typing routine the Home Assistant reply path
-  uses, and text goes only into an idle session (a Copilot session waiting only on background agents or shells too, see [Copilot background-only wait](#copilot-background-only-wait); a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
+  uses, and text goes only into an idle session (capability-authorized Copilot urgent or a Copilot session waiting only on background agents or shells too, see [Copilot background-only wait](#copilot-background-only-wait); a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
   prefix line naming the sending machine and session on the legacy path; the lane uses its canonical delivery envelope.
 - Allow-all sessions: with explicit `remote: "own-account"`, a session receives only if this host launched it in allow-all mode and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or the owner has enabled `agentMessaging.allowAllLaunchedTargets` on this machine. The new boolean switch defaults false, invalid/non-boolean is false, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
 - Target: the full session id or the node id `agent_bridge_<16 lowercase hex>` the roster and `fleet.find` publish (#3399). A node id is used only when exactly one live session here maps to it, discovery does not hold that session's agent (a held pass may miss a second one) and any hold stays the same during the lookup (#3933, [reply-deduplication.md](../design/reply-deduplication.md)). Otherwise it is refused, never guessed: as `sessionResolutionIncomplete` when a hold was seen (the session may be live but not listed yet: retry), else as `noSuchSession`. A full session id is not affected by a hold. Gates, the allow-all list, rate and typing all use the resolved full id; the log keeps the target as sent.
@@ -262,6 +264,7 @@ Receiver refusals, in the order they are checked:
 | `rate` | the pair went over its limit |
 | `notReplyTarget` | the target is not a session this host can type into. Lite types into Copilot and Claude Code sessions only (**owner-approved CHANGE, ~15:20 PT Nov 22**: Claude was refused before); Codex and unknown agents stay refused, and the lane (`laneDelivery`) still takes Copilot targets only. A Claude session is held to the same gates, idle, rate, signed account and process-incarnation fences as Copilot, and the fence is asked again before the first key and before each Enter pressed again when Claude took the first as part of the paste (a lost grant, kill switch or account stops the keys); its input box is read as the replier reads it (on screen, no `/` or `!` command waiting). Claude shows a suggested prompt in an empty box that a screen read cannot tell from typed words, so only a box that is off screen or holds a command is `composerNotEmpty` for Claude |
 | `busy` | on the legacy path the target is not idle and does not meet the [Copilot background-only wait exception](#copilot-background-only-wait) (a working Claude too, unless `agentMessaging.claudeBusyQueue` is on, default off), or the duplicate memory is full. With `laneDelivery` on, an authorized working Copilot offer instead becomes `pending`; a refused journal or pending question still refuses |
+| `laneStopped` | the enabled lane's delivery pump is stopped or globally faulted, including a stop while target authorization is awaited, so this call accepted no new offer, even if the lane was never built. Final: never retried or sent over Home Assistant. An already built lane preserves authenticated prior UUID outcomes; a cold stopped lane does not open history, so its refusal says nothing about an earlier attempt |
 | `composerNotEmpty` | someone has typed in the target's input box; nothing was typed |
 | `queueHeld` | a relay message to this session is still held in Claude's own queue (proposed, with `agentMessaging.claudeBusyQueue`); nothing was typed. Final: not retried and never sent over Home Assistant, which `busy` would allow |
 | `statusFull` | the host's status store for busy-Claude sends is full (proposed, same flag); nothing was typed. Final, as `queueHeld` |
@@ -283,6 +286,7 @@ never a resend or HA fallback; the receipt lookup design above is not implemente
 | `refused` with `busy` or `notReplyTarget` | falls back to Home Assistant once; such a refusal means nothing was typed: Lite refuses before any key goes, which is its own proof until the planned `KeyDisposition.NoKeysSent` exists (reply-deduplication.md, cut 3), after which the fallback requires it. Never after a queued (Accepted) or `unconfirmed` result |
 | `refused` with `rate` | final failure shown to the sender; never sent over Home Assistant |
 | `refused` with `queueHeld` or `statusFull` | final failure shown to the sender; never retried and never sent over Home Assistant (a `busy` code here would bypass the depth cap) |
+| `refused` with `laneStopped` | final failure shown to the sender; never retried or sent over Home Assistant, which would bypass the stopped lane |
 | any other `refused` (other account, replay, size, and so on) | final failure shown to the sender |
 
 ## Acceptance tests (tick before cut-over)

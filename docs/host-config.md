@@ -71,6 +71,25 @@ The future audited laneDelivery writer must hold this same lease across its
 snapshot, journal intent, config commit and terminal fact. This lease supplies
 serialization, not person authority, and does not change any caller guard.
 
+The dormant laneDelivery resource seam reads only plain UTF-8 config files
+(optional BOM), at most 1 MiB, and refuses duplicate properties, invalid sections
+and future schemas. Each open-file read captures and bounds one length before
+allocating; a trailing-byte check refuses growth beyond that snapshot.
+Revisions hash exact bytes; absence has a distinct revision.
+Only the boolean leaf changes. Restoring an absent parent/file removes it only
+when empty, never discarding unrelated choices saved later. Unchanged leaf state
+does not reformat the file. Checked replace/remove uses a plain-file-only policy on
+migration's flushed, displaced-file-verified commit primitive, with bounded comparisons
+including restoration. Reads open without following a leaf link and validate the
+opened handle before reading. Comparison I/O or access failures count as conflicts,
+taking the existing displaced-save restoration and second-save retention paths
+instead of cleanup. Retained save locations are reported; direct read/plan
+failures still propagate. Links and oversized
+racing saves refuse without following the link or discarding the save.
+No config contents are exposed through resource
+snapshot/plan serialization.
+This is not yet a receiver or a complete audited apply/undo transaction.
+
 ## What is read at start, and what is read again
 
 A setting is read **once, when `serve` starts**, unless it is listed below. Editing it, breaking `config.json` or deleting

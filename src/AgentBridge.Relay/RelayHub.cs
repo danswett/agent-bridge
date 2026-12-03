@@ -10,7 +10,7 @@ namespace AgentBridge.Relay;
 
 // Routes opaque frames between the devices of one account. It sees routing ids, sizes and
 // timing, and nothing a session says: payloads are Noise ciphertext end to end.
-public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log)
+public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log, AccountRecordService records)
 {
     static readonly HashSet<string> Kinds = ["host", "app", "pwa", "phone", "test"];
     // WebSocket 1013, try again later: a registry subscriber that stopped reading.
@@ -324,7 +324,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         while (ws.State == WebSocketState.Open)
         {
             (WebSocketMessageType Type, byte[] Data)? frame;
-            try { frame = await Wire.ReceiveAsync(ws, Wire.MaxFrame, aborted); }
+            try { frame = await Wire.ReceiveAsync(ws, Wire.MaxFrame, Wire.MaxFrame, aborted, false, "records.put"); }
             catch (FrameTooLargeException)
             {
                 await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
@@ -344,6 +344,18 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 }
                 JsonElement m;
                 try { m = JsonDocument.Parse(data).RootElement; } catch (JsonException) { continue; }
+                if (data.Length > Wire.MaxFrame && (m.ValueKind != JsonValueKind.Object
+                    || !m.TryGetProperty("t", out var largeType) || largeType.ValueKind != JsonValueKind.String || largeType.GetString() != "records.put"))
+                {
+                    await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
+                    return "frame too large";
+                }
+                if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var recordType)
+                    && recordType.ValueKind == JsonValueKind.String && recordType.GetString() is "records.get" or "records.put")
+                {
+                    await conn.SendJsonAsync(await records.HandleAsync(conn.Account.Id, conn.DeviceId, PersonKinds.Contains(conn.Kind), m, aborted));
+                    continue;
+                }
                 // A pending device (enforce) gets no push, blobs, feedback, roster, forget or registry.
                 if (conn.Pending) { continue; }
                 if (m.TryGetProperty("t", out var et) && et.GetString() == "roster-enforce")

@@ -5,7 +5,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 internal enum DeliveryOfferState { Pending, Queued, Unconfirmed, Delivered, Dropped, Refused }
-internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Reason = null);
+internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Reason = null, string? Code = null);
 
 internal sealed partial class DeliveryLaneScheduler
 {
@@ -18,7 +18,7 @@ internal sealed partial class DeliveryLaneScheduler
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
-        DeliveryQueueItem? durable = null)
+        DeliveryQueueItem? durable = null, Func<bool>? admitting = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || string.IsNullOrWhiteSpace(body))
@@ -38,6 +38,8 @@ internal sealed partial class DeliveryLaneScheduler
             bool Revoked() => revokedProof |= revoked?.Invoke() == true;
             if (Dispatch is null || Revoked() || !current())
             { return new(DeliveryOfferState.Refused, $"Target {target}: no dispatcher or revoked authority."); }
+            if (admitting?.Invoke() == false)
+            { return new(DeliveryOfferState.Refused, $"Target {target}: not accepting new offers."); }
             if (durable is not null && (durable.Request != request || durable.Target != target ||
                 durable.Sender != sender || durable.Body != DeliveryEnvelope.NormalizeBody(body)))
             { return new(DeliveryOfferState.Refused, $"Target {target}: invalid durable binding."); }
@@ -53,7 +55,7 @@ internal sealed partial class DeliveryLaneScheduler
                 PriorityDecision decision;
                 try
                 {
-                    decision = journal.DecidePriority(request, target, sender, body, priority, receiver, header.At,
+                    decision = priorities.DecidePriority(request, target, sender, body, priority, receiver, header.At,
                         _ => true);
                 }
                 finally { LatchJournalUncertainty(); }
@@ -95,7 +97,7 @@ internal sealed partial class DeliveryLaneScheduler
                 DeliveryState.Dropped => DeliveryOfferState.Dropped,
                 _ => recoverable.Contains(request) ? DeliveryOfferState.Queued : DeliveryOfferState.Pending,
             };
-            var demoted = journal.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
+            var demoted = priorities.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
             // The demotion reason sits beside, never instead of, the delivery reason; a demoted record's own reason repeats it.
             var latest = demoted.Length > 0 && record.State == "demoted" ? null : record.Reason;
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
@@ -109,7 +111,7 @@ internal sealed partial class DeliveryLaneScheduler
     bool GrantLapsed(string session, Item item, DeliverySender sender)
     {
         if (item.Sender != DeliveryClass.Agent || item.Header.Priority != "urgent") { return false; }
-        try { return !journal.PriorityCurrent(Guid.Parse(item.Header.Id), session, sender, item.Receiver, time.GetUtcNow()); }
+        try { return !priorities.PriorityCurrent(Guid.Parse(item.Header.Id), session, sender, item.Receiver, time.GetUtcNow()); }
         catch (InvalidOperationException) { return true; }
         finally { LatchJournalUncertainty(); }
     }
@@ -171,6 +173,7 @@ internal sealed partial class DeliveryLaneScheduler
         {
             lock (sync)
             {
+                LatchJournalUncertainty();
                 var box = screen(session);
                 return !uncertain && !cancellation.IsCancellationRequested && batch.All(member => ItemCurrent(session, member)) &&
                     (handedOff.Count > 0 || PrefixCurrent(session, batch)) &&
