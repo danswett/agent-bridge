@@ -331,7 +331,7 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(1, going);
         Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, late.KeyDisposition);
     }    [Fact]
-    public async Task A_Claude_reply_whose_fence_fails_inside_the_injector_is_stale_and_one_with_a_handoff_is_refused()
+    public async Task A_Claude_reply_whose_fence_fails_is_stale_and_a_strict_handoff_waits_for_idle()
     {
         console.Rows = ClaudeIdle();
         var current = true;
@@ -340,7 +340,7 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(AnswerOutcome.Stale, (await (replier ??= Replier()).ReplyAsync(stale, Peer)).Outcome);
         Assert.Empty(console.Plans);
 
-        var handoff = new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "Ship it", StillCurrent = () => true, HandoffText = () => "x" };
+        var handoff = new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "Ship it", RequireIdle = true, StillCurrent = () => true, HandoffText = () => throw new InvalidOperationException("must not reserve while busy") };
         Assert.Equal(AnswerOutcome.Refused, (await replier.ReplyAsync(handoff, Peer)).Outcome);
         Assert.Empty(console.Plans);
     }
@@ -728,6 +728,74 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
     }
 
     // ---- Codex ----
+
+    [Theory]
+    [InlineData(ClaudeId, true)]
+    [InlineData(CodexId, true)]
+    [InlineData(ClaudeId, false)]
+    [InlineData(CodexId, false)]
+    public async Task A_lane_handoff_reserves_once_before_keys_confirms_only_the_reserved_text_and_never_retries_Enter(string id, bool record)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        var reserved = 0;
+        const string frame = "journal envelope q1";
+        console.OnInject = plan =>
+        {
+            Assert.Equal(1, reserved);
+            Assert.Equal(frame, Typed(plan));
+            if (record) { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(frame) : CodexPrompt(frame)); }
+            else { console.Rows = id == ClaudeId ? ClaudeIdle(frame) : CodexIdle(frame); }
+        };
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "not the reserved words",
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => { reserved++; return frame; } };
+        var service = Replier();
+        var result = await service.ReplyAsync(request, Peer);
+        Assert.Equal(record ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal(1, reserved);
+        Assert.Single(console.Plans);
+        Assert.Equal(result, await service.ReplyAsync(request, Peer));
+        Assert.Single(console.Plans);
+    }
+
+    [Theory]
+    [InlineData(ClaudeId, "draft")]
+    [InlineData(CodexId, "draft")]
+    [InlineData(ClaudeId, "authority")]
+    [InlineData(CodexId, "authority")]
+    [InlineData(ClaudeId, "generation")]
+    [InlineData(CodexId, "generation")]
+    [InlineData(ClaudeId, "turn")]
+    [InlineData(CodexId, "turn")]
+    public async Task A_lane_handoff_rechecks_drafts_authority_process_generation_and_the_turn_before_keys(string id, string change)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle(change == "draft" ? "private draft" : "") : CodexIdle(change == "draft" ? "private draft" : null);
+        var current = true; var reserved = 0;
+        console.AfterRead = _ =>
+        {
+            if (change == "authority") { current = false; }
+            if (change == "generation") { f.Processes.Run(id == ClaudeId ? AgentKind.Claude : AgentKind.Codex, id == ClaudeId ? 300 : 400, startedAt: Fixture.T0.AddHours(1)); }
+        };
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "next turn",
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => current, HandoffText = () =>
+            {
+                reserved++;
+                if (change == "turn")
+                {
+                    Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? Claude.User("new turn", second++) : Codex.Event(new { type = "task_started" }, second++));
+                    source.RefreshAsync().GetAwaiter().GetResult();
+                }
+                return "reserved text";
+            } };
+        var result = await Replier().ReplyAsync(request, Peer);
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.Equal(change == "turn" ? 1 : 0, reserved);
+        Assert.Empty(console.Plans);
+    }
 
     [Fact]
     public async Task A_Codex_reply_is_typed_into_its_empty_input_box_and_delivered_once_its_rollout_records_the_same_words()

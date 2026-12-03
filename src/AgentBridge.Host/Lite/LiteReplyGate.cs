@@ -77,7 +77,7 @@ public static class LiteComposition
             source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process != saved.Process;
         bool Current() => account() == saved.Account && targetFence(saved.Target)() &&
             source.ProcessOf(saved.Target) == saved.Process &&
-            source.Get(saved.Target) is { Agent: AgentKind.Copilot, Question: null } live &&
+            source.Get(saved.Target) is { Question: null } live && SubmitGuard.Supports(live.Agent) &&
             live.ProcessId == saved.Process.Id && live.Status is SessionStatus.Idle or SessionStatus.Working &&
             (saved.Address == saved.Target || LiteDeliver.FromNodeId(source, saved.Address, out _) == saved.Target);
         return (Current, Revoked);

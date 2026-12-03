@@ -9,6 +9,12 @@ one session at once.
 
 ## Which agents
 
+The optional host lane uses the shared strict readiness and generation fences for
+all three adapters; Claude normal sends wait for idle even with its legacy busy
+queue enabled. Journaled handoffs never retry Enter. Codex's prepared native key is
+Tab, still refused without exact adapter/terminal qualification. See
+[message delivery](message-delivery.md); no capability or flag default changes.
+
 | Agent | Replies | Why |
 |---|---|---|
 | Copilot CLI | Yes, typed only into its input box as seen on screen, and only while it is empty and outside shell mode | agent-ha-bridge has long typed replies into it, and its transcript records every prompt (`user.message`) with the text as typed, which confirms one by identity |

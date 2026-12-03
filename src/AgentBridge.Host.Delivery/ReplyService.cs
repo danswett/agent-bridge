@@ -285,10 +285,6 @@ public sealed partial class ReplyService : ISessionReplier
             {
                 return Refused($"replying is not supported for {session.Agent.ToString().ToLowerInvariant()} yet; reply at the machine");
             }
-            // Claude takes the fence too, for verified Lite delivery (AgentAsync); the lane handoff stays Copilot's.
-            if (request.StillCurrent is not null && session.Agent is not (AgentKind.Copilot or AgentKind.Claude)
-                || request.HandoffText is not null && session.Agent != AgentKind.Copilot)
-            { return Refused("retry fencing is supported only for Copilot and Claude"); }
             if (!gate.TryClaim(session.Id, key)) { return Busy(); }
             Claim? claim = null;
             var keysWent = false;
@@ -304,7 +300,7 @@ public sealed partial class ReplyService : ISessionReplier
                 track.MayHaveBeenSent = true;   // from here a key could go; an attempt that reports KeysWent false narrows it again
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, request, value => cleared = value)
-                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox);
+                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit);
                 keysWent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
@@ -729,9 +725,10 @@ public sealed partial class ReplyService : ISessionReplier
     // (Composer). Then, as Confirm-DaemonClaudeSubmit did, an Enter the agent took as part of a
     // paste (Claude absorbs it; Codex makes it a new line, seen live) is pressed again, at most
     // twice, and only while the box on screen still holds exactly this reply.
-    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false)
+    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false)
     {
         var agent = session.Agent;
+        var submit = queueSubmit ? QueueSubmitPolicy.Inputs[agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : SubmitKey.Enter;
         var name = agent == AgentKind.Claude ? "Claude" : "Codex";
         if (source.Files(session.Id)?.Transcript is not { Length: > 0 } transcript) { return Done(Refused("the session's transcript is not known; reply at the machine")); }
         if (session.ProcessId is not { } pid) { return Done(Refused("the session's process is not known; reply at the machine")); }
@@ -743,7 +740,7 @@ public sealed partial class ReplyService : ISessionReplier
         // The send's authority as it was when checked: the injector asks again just before the first key, and
         // SubmitAsync before each Enter pressed again (the Copilot path's fence, for Claude).
         string? Fence() => probe.Active() is not null || LaunchHeld?.Invoke(session.Id) is not null || guard.Refuse(pid) is not null
-            || source.Get(session.Id) is not { Agent: AgentKind.Claude, Question: null } live
+            || source.Get(session.Id) is not { Question: null } live || live.Agent != agent
             || requireIdle && live.Status != SessionStatus.Idle || live.Status is not (SessionStatus.Idle or SessionStatus.Working)
             || live.ProcessId != pid || process is not { StartedAt: not null } || source.ProcessOf(session.Id) != process
             || !processes.GetAgentProcesses(agent).Any(p => p.Id == pid && p.StartedAt == process.StartedAt) || stillCurrent!() == false
@@ -816,6 +813,12 @@ public sealed partial class ReplyService : ISessionReplier
             // The agent only appends, and a line still being written at this point is not a
             // prompt typed now: reading from here, it does not parse.
             from = Jsonl.Length(transcript);
+            if (handoff is not null)
+            {
+                if (Fence() is { } changed) { return Done(Stale(changed)); }
+                text = InjectableText.Collapse(handoff());
+                plan = (agent == AgentKind.Claude ? AgentReply.Claude(text, staged) : AgentReply.Codex(text, staged))!;
+            }
             result = new InjectionResult(InjectionStatus.Typed, "ok");
             for (var next = 0; next < plan.Sends.Count;)
             {
@@ -836,9 +839,9 @@ public sealed partial class ReplyService : ISessionReplier
                 }
                 // The sends that follow with no wait for the box (a long Claude reply's chunks) go to the worker as one plan,
                 // each attached, typed and paused in turn, the screen check on the first only: nothing has changed it but its own keys.
-                var group = new List<KeySend> { AgentReply.Key(send, box.Rows) };
-                for (next++; next < plan.Sends.Count && plan.Sends[next].After is null; next++) { group.Add(AgentReply.Key(plan.Sends[next], null)); }
-                var keys = new KeyPlan(group) { Proceed = stillCurrent is not null && !sent ? Fence : null };
+                var group = new List<KeySend> { AgentReply.Key(send, box.Rows, submit) };
+                for (next++; next < plan.Sends.Count && plan.Sends[next].After is null; next++) { group.Add(AgentReply.Key(plan.Sends[next], null, submit)); }
+                var keys = new KeyPlan(group) { Proceed = stillCurrent is not null ? Fence : null };
                 described.Add(keys.Describe());
                 timeline.InjectStart();
                 // Once, with the typing slot held and every fence passed, just before the first key (the Copilot path's call).
@@ -870,7 +873,7 @@ public sealed partial class ReplyService : ISessionReplier
                 return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; part of the reply may have reached the session"), null, KeysWent: true);
         }
 
-        await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence);
+        if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence); }
         return Typing(agent, () => FirstOf(Prompts(agent, transcript, from).Prompts, plan.Says, p => p.At),
             seen => ConfirmAgentAsync(agent, transcript, from, plan, timeline, seen));
 

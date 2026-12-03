@@ -18,6 +18,7 @@ internal sealed partial class DeliveryLaneScheduler
     sealed class TargetRateHeldException : Exception;
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
     internal DeliveryQueueStore? QueueStore { private get; init; }
+    internal Func<string, AgentKind> Adapter { private get; init; } = _ => AgentKind.Copilot;
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
@@ -142,7 +143,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         using var admission = gate.TryEnterDelivery();
         var attempt = Guid.NewGuid();
-        Item item; Item[] batch; SubmitKey submit; Authority authority;
+        Item item; Item[] batch; SubmitKey submit; Authority authority; AgentKind agent;
         List<LaneNotice> notices = [];
         try
         {
@@ -164,7 +165,8 @@ internal sealed partial class DeliveryLaneScheduler
                     return LaneResult.Waiting;
                 }
                 var box = screen(session);
-                var selected = QueueSubmitPolicy.Select(AgentKind.Copilot, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
+                agent = Adapter(session);
+                var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
                 NoteReadiness(session, box, selected is not null);
                 if (selected is not { } key)
                 { return LaneResult.Waiting; }
@@ -184,7 +186,8 @@ internal sealed partial class DeliveryLaneScheduler
                 return !uncertain && !cancellation.IsCancellationRequested && batch.All(member => ItemCurrent(session, member)) &&
                     (handedOff.Count > 0 || PrefixCurrent(session, batch)) &&
                     (handedOff.Count > 0 || !batch.Any(member => member.Sender == DeliveryClass.Agent) || TypingRate.Allows(session)) &&
-                    QueueSubmitPolicy.Select(AgentKind.Copilot, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit;
+                    Adapter(session) == agent &&
+                    QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit;
             }
         }
         string Handoff()
@@ -210,7 +213,8 @@ internal sealed partial class DeliveryLaneScheduler
         {
             var result = await (authority.Dispatch ?? Dispatch!)(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
-                RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, AllowBackgroundWait = true, QueueSubmit = submit == SubmitKey.Queue,
+                RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
+                RequireEmptyBox = true, AllowBackgroundWait = agent == AgentKind.Copilot, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 StillCurrent = Current, HandoffText = Handoff }, cancellation);
             if (handedOff.Count == 0) { return LaneResult.Waiting; }
             List<DeliveryHeader> unconfirmed = [];
@@ -218,7 +222,7 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 foreach (var member in handedOff)
                 {
-                    var state = result.Outcome == AnswerOutcome.Delivered && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
+                    var state = result.Outcome == AnswerOutcome.Delivered && result.Stage != ReplyStage.Queued && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
                     if (journal.Write(session, member.Header, member.Item.Body, state, reason: result.Reason) != DeliveryState.Delivered)
                     { unconfirmed.Add(member.Header); }
                 }
