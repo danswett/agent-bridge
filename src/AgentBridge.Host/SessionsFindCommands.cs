@@ -128,18 +128,25 @@ public static class SessionsFindCommands
 
     static Match Read(JsonElement row, string sessionId, string? pin)
     {
-        var match = ReadRoutingMatch(row, sessionId, pin);
+        var match = ReadMatch(row, sessionId, pin);
         return row.TryGetProperty("machineName", out var label) && label.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(label.GetString())
             ? match with { Machine = label.GetString()! } : match;
     }
 
     internal static Match ReadRoutingMatch(JsonElement row, string sessionId, string? pin)
     {
+        var match = ReadMatch(row, sessionId, pin);
+        if (!Wire.IsDeviceId(match.Machine)) { throw new InvalidDataException("candidate has an invalid device ID"); }
+        return match;
+    }
+
+    static Match ReadMatch(JsonElement row, string sessionId, string? pin)
+    {
         var node = Text(row, "node");
         var machine = Text(row, "machine");
         var machineId = machine;
         var state = Text(row, "state");
-        if (!Wire.IsDeviceId(machine) || node.Length != 29 || !FleetSessionMatch.IsId(node)
+        if (node.Length != 29 || !FleetSessionMatch.IsId(node)
             || !FleetSessionMatch.Active(state) || row.GetProperty("online").ValueKind != JsonValueKind.True)
         { throw new InvalidDataException("candidate has an invalid node or is not live"); }
         if (Text(row, "trust") != LiteFleetRoster.Trust) { throw new HostErrorException("refused: candidate is not own-account"); }

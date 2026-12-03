@@ -109,12 +109,13 @@ public sealed class SendCommandsTests
     }
 
     [Theory]
-    [InlineData("machine", "display name")]
-    [InlineData("machine", "44444444444444444444444444444444")]
-    [InlineData("trust", "unverified")]
-    [InlineData("state", "dead")]
-    [InlineData("online", false)]
-    public async Task Malformed_untrusted_or_unpinned_matches_never_send(string field, object value)
+    [InlineData("machine", "display name", true)]
+    [InlineData("machine", "display name", false)]
+    [InlineData("machine", "44444444444444444444444444444444", true)]
+    [InlineData("trust", "unverified", true)]
+    [InlineData("state", "dead", true)]
+    [InlineData("online", false, true)]
+    public async Task Malformed_untrusted_or_unpinned_matches_never_send(string field, object value, bool pinned)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
@@ -122,7 +123,8 @@ public sealed class SendCommandsTests
         var row = found["session"].Deserialize<Dictionary<string, JsonElement>>()!;
         row[field] = JsonSerializer.SerializeToElement(value);
         found["session"] = JsonSerializer.SerializeToElement(row);
-        Assert.Equal(1, await SendCommands.RunAsync(ById.Concat(["--machine", new string('3', 32)]).ToArray(),
+        var args = pinned ? ById.Concat(["--machine", new string('3', 32)]).ToArray() : ById;
+        Assert.Equal(1, await SendCommands.RunAsync(args,
             "unused", output, error, "fixture-only", (op, _) =>
             {
                 Assert.NotEqual(LiteAgentSend.Op, op);
