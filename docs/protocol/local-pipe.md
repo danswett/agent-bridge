@@ -501,6 +501,39 @@ delivery cannot be established. If that terminal append fails, `auditUnwritable`
 takes precedence over the sender error.
 See [the audit log](../host-config.md#the-agent-audit-log).
 
+### `agent.receipt` (AP5-lite)
+
+Pipe foundation A is merged; sender B is **NOT YET BUILT**, so normal hosts refuse this op as unavailable.
+The lookup/result contract below specifies the separate sender slice, not rollout clearance.
+
+Windows only, pipe only, after `agent.hello` with a live session credential;
+script credentials are refused. The connection alone selects the principal:
+extra body fields cannot select a caller, target or text. Missing credentials,
+receipt support or Windows support refuses `agent.receipt isn't available on this host`;
+a connection without a live hello credential is refused before lookup.
+
+```json
+{ "id": 3, "op": "agent.receipt", "data": { "request": "<agent.send request UUID>" } }
+```
+
+`request` must be a canonical lowercase hyphenated GUID, else `refused: badRequest`.
+Sender B must look up only this credential's still-retained unconfirmed send; an
+unknown, expired or other credential's id is refused locally as `refused: unknownRequest`.
+No text may be retained or resent. Reply: `{ "outcome", "code", "request" }`, with
+`delivered`, `refused` (the recorded nonempty refusal code), `pending`, `queued`,
+`unconfirmed`, `in-flight` or `unknown`. A lookup failure must return `unknown` with
+`lookup:<reason>`; a receiver with no record returns `unknown` without a code.
+Neither is a recorded refusal, proof of non-delivery or permission to resend,
+reoffer or fall back to Home Assistant. See [receipt semantics](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3).
+
+With receipt support supplied, after caller/input validation an `attempted` audit
+must succeed before lookup. A terminal audit records the reply outcome, `refused`
+for no own record, or `unknown` before rethrowing an exception/cancellation.
+Both use the same local attempt id and connection principal; neither stores text.
+An unwritable attempt or terminal audit fails closed as `refused: auditUnwritable`,
+never a successful receipt. Older hosts with no op also fail closed; absence of
+support learns nothing about delivery. Fleet-tool slice 3 remains **DEFERRED**.
+
 ### The MCP server (`mcp/`)
 
 An agent reaches this pipe through `mcp/src/server.mjs`, an MCP server it starts as a stdio child

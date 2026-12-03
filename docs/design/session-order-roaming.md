@@ -460,3 +460,11 @@ lineage preserves its acknowledgement, or conservatively rotate durably and allo
 normal notifications. Global restart invalidation is not a substitute for that
 proof when a qualified witness becomes available. Durable issuance, acknowledgement
 storage, notification consumption and the separate capacity fix remain later slices.
+
+S2a adds an unused internal `MainTextReadIssuer` store: account-bound, at most
+1500 entries and 1 MiB total serialized UTF-8 bytes, including ack/checkpoint.
+It reserves through private staging, disk flush and same-directory replacement
+before returning exact text; refusal preserves committed memory/disk and logs a
+sanitized reason. Qualified unchanged replay preserves ack without a write.
+Producer/source/serve integration is S2b; all native cold witnesses remain UNKNOWN.
+No wire boundary, mark operation, notification consumer, pruning or sync is enabled.

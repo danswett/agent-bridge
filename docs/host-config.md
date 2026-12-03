@@ -90,6 +90,18 @@ No config contents are exposed through resource
 snapshot/plan serialization.
 This is not yet a receiver or a complete audited apply/undo transaction.
 
+The dormant transaction coordinator holds the shared lease through live
+authorization, host-captured before-state, witnessed durable intent, another
+current-authorization check, checked config commit and witnessed terminal fact.
+An exact request replay returns its recorded outcome, never reapplies; changed
+device/payload/revision/value/action refuses. Previously prepared or unconfirmed
+requests stay unconfirmed without retry. A commit without durable terminal proof
+never reports success. Undo targets only the latest applied, not-yet-undone
+ordinary change, checks the current leaf still matches it, and requires the
+person's fresh current revision. Later unrelated config is kept.
+The adapter must still verify the existing signed-person proof and current
+receiver policy. No relay handler, agent route or capability is registered.
+
 ## What is read at start, and what is read again
 
 A setting is read **once, when `serve` starts**, unless it is listed below. Editing it, breaking `config.json` or deleting
