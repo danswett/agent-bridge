@@ -143,6 +143,16 @@ not the number of successful relay puts. Merge authenticated observations by per
 maximum; `S = sum(C[w])`, including departed writers, never the latest header alone.
 Floors never decrease on rollback, restore, deletion or a successor retaining the key.
 
+The retained sealed-record counter floors have this SAME epoch scope. A fresh
+independently authorized key/id starts a new reservation high-water and reader floor
+at zero, so its first seal has header counter 1; never compare it with another
+epoch's floor. Retain the old epoch's floors under their old scope, never clear or
+reuse them. For example, with writer floor 10 in epoch A, the first seal in epoch B
+at counter 1 is not backward; an A object at counter 9 still refuses against A's
+floor 10 even under A's key. Equal-counter rereads in the primitive are unchanged;
+section 5's epoch-admission fence rejects ALL old-epoch objects as current state
+after cutover, including a replay at counter 10. Floors alone do not admit an epoch.
+
 **Pending owner decision: conservative offline allocation.** Freeze the `N > 0`
 exact ACTIVE person admissions at the verified frontier of the manifest introducing
 the epoch. Each gets at most `B = floor((2^20 - 1) / N)` reservations for each record
@@ -205,8 +215,15 @@ Stage durably and atomically publish the manifest, replacement records and wraps
 crashes resume staging, never expose a mixed epoch or reopen old-epoch writes.
 Until complete, reads use the last authenticated cache, edits queue, writes stay fenced.
 The relay admission/cutover contract MUST reject old-epoch puts, including in-flight
-ones, at commit; clients independently reject old epochs and removed writers, maintain
-sealed-record counter/predecessor floors, and rebase pending edits only onto the winner.
+ones, at commit; clients independently reject old epochs and removed writers. At the
+atomic cutover, select fresh counter floors for the verified winning epoch while
+retaining every old epoch's floors in its own scope (section 3.1); never reset floors
+on a successor retaining the key/id. Preserve the last authenticated sealed-object
+hash across cutover as the predecessor of its replacement, not a zero predecessor.
+Maintain this counter/predecessor state durably and rebase pending edits only onto
+the winner. Epoch-scoped floor selection and its transactional storage remain
+unimplemented activation prerequisites; the RecordSeal primitives accept only
+caller-supplied per-writer maps, not an epoch transition.
 AccountRecords.cs currently has only per-object CAS: it does NOT implement this fence,
 transaction or authentication. Their wire/storage slice is a hard activation prerequisite.
 
