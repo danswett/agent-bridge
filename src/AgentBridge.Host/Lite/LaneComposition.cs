@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
@@ -128,7 +129,8 @@ internal sealed class LaneComposition : IDisposable
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
-        string? preview = null, DeliveryQueueItem? durable = null)
+        string? preview = null, DeliveryQueueItem? durable = null,
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null)
     {
         var resolved = Resolve();
         if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
@@ -145,7 +147,7 @@ internal sealed class LaneComposition : IDisposable
         }
         // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.
         var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
-            preview: preview, durable: durable, admitting: Admit);
+            preview: preview, durable: durable, dispatch: dispatch, verifiedPrincipal: verifiedPrincipal, admitting: Admit);
         if (stopped && status.State == DeliveryOfferState.Refused)
         { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted.", LiteCodes.LaneStopped); }
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }

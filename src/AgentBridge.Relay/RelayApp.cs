@@ -133,6 +133,7 @@ public static class RelayApp
         builderHook?.Invoke(builder);
 
         var app = builder.Build();
+        PublicFleetEndpoint.Map(app, options);
         app.UseForwardedHeaders();
         // Before the rate limiter, so a 429 counts. Only a fixed group name and status are kept.
         app.Use(async (ctx, next) =>

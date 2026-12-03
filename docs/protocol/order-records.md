@@ -34,7 +34,7 @@ size of what it is sent, never the plaintext). All integers are big-endian.
 | 5 | `0x00`; a reader refuses any other |
 | 6-21 | epoch id, 16 bytes (K1) |
 | 22-37 | writer: the writing device's id, 16 bytes (the 32 hex characters of [roster.md](roster.md)) |
-| 38-45 | counter: the writer's seal counter for this record, 8 bytes; never goes backward for one writer |
+| 38-45 | counter: the writer's seal counter for this record and epoch, 8 bytes; never goes backward for one writer within that epoch |
 | 46-77 | predecessor: SHA-256 of the sealed object this writer last read for this record; 32 zero bytes if none |
 | 78-89 | nonce: 12 random bytes, fresh for every seal |
 | 90- | AES-256-GCM ciphertext, then its 16-byte tag |
@@ -45,6 +45,15 @@ bytes 0-77 of the header, so the epoch, writer, counter, predecessor and the rec
 authenticated: an object moved to another record, account, epoch or writer fails to open. The record
 key (HKDF from the epoch key) and the refusal of a replayed or backward counter are K1's and K2's;
 the vectors give the record key as an input.
+
+Counter floors are scoped to the exact account/generation/epoch/kind/id and writer
+admission (device id AND add-entry hash), as in [account-key.md section 3.1](account-key.md#31-shared-seal-accounting-activation-prerequisite).
+A fresh epoch starts fresh counters; retaining the key/id does not. Callers select
+the floor map for the independently accepted epoch and record when invoking either
+RecordSeal primitive; neither primitive manages epoch admission or floor storage.
+Never select a fresh floor merely because an unauthenticated header names another epoch.
+Predecessors still hash the last authenticated sealed object read, including across
+an authorized rotation; changing epoch does not discard that continuity.
 
 ## 3. The order record (plaintext)
 

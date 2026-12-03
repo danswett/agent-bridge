@@ -1,10 +1,11 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { frame, utf8, sha256 } from '../../js/roster/framing.js';
 import { der, fromRaw, readDer } from '../../js/roster/p256.js';
 import { canonical } from '../../js/order-record.js';
 import { deriveRecordKey, wrapEpochKey, unwrapEpochKey, verifyEpochManifest, AccountKeyError } from '../../js/account-key.js';
+import { activationVectors, firstPinReference } from './account-key-activation-fixture.mjs';
 
 const file = new URL('../../../docs/protocol/vectors/account-key.json', import.meta.url);
 const hex = (b) => Buffer.from(b).toString('hex');
@@ -29,6 +30,17 @@ async function gcm(op, key, nonce, aad, data) {
   return new Uint8Array(await crypto.subtle[op]({ name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 }, k, data));
 }
 const v = JSON.parse(readFileSync(file, 'utf8')), c = v.context;
+
+test('additive activation vectors replay without changing any earlier vector', () => {
+  const generated = activationVectors(v);
+  if (process.env.UPDATE_PROTOCOL_VECTORS === '1') {
+    assert.equal(v.activation, undefined, 'generation only appends a previously absent section');
+    const source = readFileSync(file, 'utf8').trimEnd();
+    writeFileSync(file, `${source.slice(0, -1).trimEnd()},\n  "activation": ${JSON.stringify(generated, null, 2)}\n}\n`);
+    v.activation = generated;
+  }
+  assert.deepEqual(v.activation, generated);
+});
 
 // Independently verified roster snapshots are a trusted input, not supplied by the relay.
 function manifestRoster(m = v.manifest, overrides = {}) {
@@ -152,6 +164,89 @@ test('manifest history reaches the protected full-hash pin through authenticated
   const head = await signedManifest({ ...body, previous: b64(await sha256(utf8(differentFrontier.body))) });
   await assert.rejects(() => checkManifest(head, { ...options, historicalRosters: [], readHistory: async () => utf8(differentFrontier.wrapper) }), { code: 'history' });
   await checkManifest(head, { ...options, readHistory: async () => utf8(differentFrontier.wrapper) });
+});
+test('committed M0 to M2 history uses truncated locators but authenticates full hashes', async () => {
+  const h = v.activation.history, m2 = h.m2;
+  const roster = manifestRoster(m2, { holds: () => true }), seen = [];
+  for (const [i, m] of [v.manifest, v.successor.manifest, m2].entries()) {
+    assert.equal(hex(await sha256(utf8(m.body))), h.hashes[i]);
+    assert.equal(h.locators[i], h.hashes[i].slice(0, 32));
+  }
+  const options = { roster, historicalRosters: [manifestRoster(), manifestRoster(v.successor.manifest)],
+    pinnedHash: bytes(h.walk.at(-1)), readHistory: async (id) => {
+      seen.push(id); assert.equal(id, h.locators[1]); return utf8(v.successor.manifest.wrapper);
+    } };
+  assert.equal(hex((await verifyEpochManifest(utf8(m2.wrapper), options)).hash), h.walk[0]);
+  assert.deepEqual(seen, [h.locators[1]]);
+  const wrongFullHash = h.hashes[1].slice(0, 32) + '00'.repeat(16);
+  const head = await signedManifest({ ...JSON.parse(m2.body), previous: b64(bytes(wrongFullHash)) });
+  await assert.rejects(() => verifyEpochManifest(utf8(head.wrapper), { ...options,
+    readHistory: async () => utf8(v.successor.manifest.wrapper) }), { code: 'history' });
+});
+test('first-pin reference checks channel context, verified key and absent-only commit for pre-sync devices', async () => {
+  const context = v.activation.firstPin, state = { pin: null };
+  const offer = { context, manifest: v.successor.manifest, sealed: v.successor.sealed };
+  const verify = async (o, trusted) => {
+    const roster = manifestRoster(v.successor.manifest, { account: trusted.account, generation: trusted.generation,
+      heads: trusted.heads.map((h) => new Uint8Array(Buffer.from(h, 'base64url'))) });
+    const accepted = await checkManifest(o.manifest, { roster, pinnedHash: bytes(trusted.manifestHash) });
+    const key = await unwrapEpochKey(await privateKey(2), { ...c, account: trusted.account,
+      generation: trusted.generation, epoch: accepted.body.epoch, manifestHash: hex(accepted.hash),
+      recipient: trusted.recipient, add: trusted.recipientAdd }, bytes(o.sealed), accepted.commitment);
+    return { hash: hex(accepted.hash), key };
+  };
+  let live = context;
+  const commit = (expected, accepted) => {
+    if (state.pin !== null || canonical(expected) !== canonical(live)) throw new Error('commit-refused');
+    state.pin = accepted.hash; return accepted.key;
+  };
+  const attempt = (o = offer, trusted = context, check = verify) =>
+    firstPinReference(state, o, trusted, check, commit);
+  for (const key of Object.keys(context)) {
+    const changed = { ...context, [key]: key === 'heads' ? [] : 'different' };
+    await assert.rejects(() => attempt({ ...offer, context: changed }), /binding/, key);
+    assert.equal(state.pin, null);
+  }
+  await assert.rejects(() => attempt(offer, null), /binding/, 'relay-only bootstrap');
+  assert.equal(state.pin, null);
+  await assert.rejects(() => attempt({ ...offer, manifest: v.manifest }), { code: 'heads' });
+  assert.equal(state.pin, null, 'a stale valid manifest cannot pick its own roster frontier');
+  await assert.rejects(() => attempt({ ...offer, sealed: v.wrap.sealed }), { code: 'tag' });
+  assert.equal(state.pin, null);
+  const mismatch = await signedManifest({ ...JSON.parse(v.successor.manifest.body), commitment: b64(bytes('ff'.repeat(32))) });
+  const mismatchHash = hex(await sha256(utf8(mismatch.body))), mismatchContext = { ...context, manifestHash: mismatchHash };
+  const mismatchWrap = await wrapEpochKey(bytes(c.key), { ...c, manifestHash: mismatchHash }, points[1]);
+  await assert.rejects(() => attempt({ context: mismatchContext, manifest: mismatch, sealed: hex(mismatchWrap) },
+    mismatchContext), { code: 'commitment' });
+  assert.equal(state.pin, null, 'the authenticated manifest supplies the commitment, not an earlier fixture');
+  for (const [change, code] of [[{ recipient: '00'.repeat(16) }, 'recipient'], [{ recipientAdd: '00'.repeat(32) }, 'tag']]) {
+    const trusted = { ...context, ...change };
+    await assert.rejects(() => attempt({ ...offer, context: trusted }, trusted), { code });
+    assert.equal(state.pin, null, 'wrap recipient and admission come from the trusted snapshot');
+  }
+  const descendant = await signedManifest({ ...JSON.parse(v.successor.manifest.body), previous: b64(bytes(context.manifestHash)) });
+  const descendantHash = hex(await sha256(utf8(descendant.body)));
+  const descendantWrap = await wrapEpochKey(bytes(c.key), { ...c, manifestHash: descendantHash }, points[1]);
+  await assert.rejects(() => attempt({ ...offer, manifest: descendant, sealed: hex(descendantWrap) }), /manifest-hash/);
+  assert.equal(state.pin, null, 'a chain extension is not the holder-offered first anchor');
+  await assert.rejects(() => attempt(offer, context, async (o, trusted) => {
+    const accepted = await verify(o, trusted); live = { ...context, holderAdd: 'ff'.repeat(32) }; return accepted;
+  }), /commit-refused/, 'admission/frontier/channel changes during crypto work');
+  assert.equal(state.pin, null);
+  live = context;
+  await assert.rejects(() => attempt(offer, context, async (o, trusted) => {
+    const accepted = await verify(o, trusted); state.pin = c.manifestHash; return accepted;
+  }), /commit-refused/, 'concurrent pin is never replaced');
+  assert.equal(state.pin, c.manifestHash);
+  for (const pin of [c.manifestHash, undefined]) {
+    state.pin = pin;
+    await assert.rejects(() => attempt(), /pin-present-or-unreadable/);
+    assert.equal(state.pin, pin);
+  }
+  // A losing creator has this same no-pin state after destroying its candidate (section 1).
+  state.pin = null;
+  assert.deepEqual(await attempt(), bytes(c.key));
+  assert.equal(state.pin, context.manifestHash);
 });
 test('historical presence and admission cannot be replayed or replaced by an unverified frontier', async () => {
   const body = JSON.parse(v.manifest.body), past = await signedManifest({ ...body, previous: b64(bytes(c.manifestHash)) });

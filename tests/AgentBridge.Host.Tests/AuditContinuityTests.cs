@@ -3,6 +3,11 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
+// The proven-chain memo is process-wide; other classes' audit folders must not evict it mid-test.
+[CollectionDefinition("Audit chain memo", DisableParallelization = true)]
+public sealed class AuditChainMemoCollection;
+
+[Collection("Audit chain memo")]
 public sealed class AuditContinuityTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "audit-continuity-" + Guid.NewGuid().ToString("N"));
@@ -56,6 +61,78 @@ public sealed class AuditContinuityTests : IDisposable
             Assert.All(report.Totals, total => Assert.Equal(2, total.Successes));
         }
         Unchanged(before);
+    }
+
+    static AgentAuditEntry Listed() => new("local", Guid.NewGuid().ToString(), "agent:fixture/session", [], "fleet.list", "fleet", "attempted");
+
+    // fleet.list audits every call: its append must not re-parse the whole retained history (650-870 ms per call on a fleet host).
+    [Fact]
+    public void An_append_parses_only_the_rows_written_since_the_last_verified_chain()
+    {
+        Pair(false);
+        Pair(true);
+        clock.Advance(TimeSpan.FromDays(1));
+        for (var i = 0; i < 40; i++) { Assert.True(Writer().Append(Listed())); }
+        AgentAuditLog.ChainRowsRead = 0;
+        Assert.True(Writer().Append(Listed()));
+        Assert.InRange(AgentAuditLog.ChainRowsRead, 1, 2);
+        Assert.Equal((true, false), Writer().Verify());
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+    }
+
+    [Fact]
+    public void Opening_a_65th_two_stream_folder_evicts_only_the_oldest_folder()
+    {
+        var profiles = Enumerable.Range(0, 65).Select(i => Path.Combine(root, $"profile-{i}")).ToArray();
+        foreach (var profile in profiles)
+        {
+            var folder = Directory.CreateDirectory(Path.Combine(profile, AgentAuditLog.FolderName)).FullName;
+            foreach (var stream in new[] { "agents", "launches" })
+            { File.WriteAllText(Path.Combine(folder, $"{stream}-2026-11-14.jsonl"), "{}\n"); }
+        }
+        void Check(string profile)
+        {
+            foreach (var launch in new[] { false, true })
+            { Assert.Equal("none", AgentAuditLog.Continuity(profile, launch, _ => { })); }
+        }
+        foreach (var profile in profiles[..64]) { Check(profile); }
+        Check(profiles[64]);
+        AgentAuditLog.ChainRowsRead = 0;
+        foreach (var profile in profiles[1..]) { Check(profile); }
+        Assert.Equal(0, AgentAuditLog.ChainRowsRead);
+        Check(profiles[0]);
+        Assert.Equal(2, AgentAuditLog.ChainRowsRead);
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_warm_BOM_chain_keeps_its_incomplete_tail_until_the_final_LF(bool utf16)
+    {
+        var folder = Directory.CreateDirectory(Audit).FullName;
+        var file = Path.Combine(folder, "agents-2026-11-14.jsonl");
+        var encoding = utf16 ? System.Text.Encoding.Unicode : new System.Text.UTF8Encoding(true);
+        File.WriteAllText(file, "{}\n{}", encoding);
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+        File.AppendAllText(file, "\n", encoding);
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+        Assert.Equal((true, true), Writer().Verify());
+    }
+
+    [Fact]
+    public void A_middle_row_changed_in_place_after_a_verified_read_is_still_a_coverage_break()
+    {
+        Pair(false);
+        Assert.True(Writer().Append(Listed()));
+        Assert.Equal("none", AgentAuditLog.Continuity(Profile, false, _ => { }));
+        var file = Directory.GetFiles(Audit, "agents-*.jsonl").Single();
+        var lines = File.ReadAllText(file).Split('\n');
+        // Neither the day's root row nor its tail: only the chain itself can show this change.
+        var at = Array.FindIndex(lines, l => l.Contains("\"ended\"", StringComparison.Ordinal));
+        Assert.InRange(at, 1, lines.Length - 3);
+        lines[at] = lines[at].Replace("\"ended\"", "\"endex\"", StringComparison.Ordinal);
+        File.WriteAllText(file, string.Join('\n', lines));
+        Assert.Equal("coverage-break", AgentAuditLog.Continuity(Profile, false, _ => { }));
     }
 
     [Theory]
