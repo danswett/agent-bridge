@@ -85,12 +85,11 @@ public sealed class SessionQueueActionTests
             Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync("t"));
             Assert.Single(replier.Sent);
         }
-        var row = File.ReadLines(Path.Combine(f.Root, "delivery.jsonl"))
-            .Select(line => JsonDocument.Parse(line).RootElement.Clone()).First(r => r.TryGetProperty("queueActor", out _));
-        Assert.Equal("person", row.GetProperty("queueActor").GetString());
-        Assert.Equal("duplicate", row.GetProperty("reason").GetString());
         var records = File.ReadLines(Path.Combine(f.Root, "delivery.jsonl"))
             .Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!).ToArray();
+        var row = records.First(r => r.QueueActor is not null);
+        Assert.Equal("person", row.QueueActor);
+        Assert.Equal("duplicate", row.Reason);
         File.WriteAllLines(Path.Combine(f.Root, "delivery.jsonl"), records.Select(r =>
             JsonSerializer.Serialize(r.QueueActor is null ? r : r with { QueueActor = "forged" }, ProtocolJson.Options)));
         if (action == "discard")
