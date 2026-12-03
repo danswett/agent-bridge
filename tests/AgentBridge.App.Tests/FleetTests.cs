@@ -1308,6 +1308,120 @@ public sealed class FleetTests : IAsyncLifetime
         Assert.Single(UsageMerge.Latest([new UsageReport([probe, transcript])]));
     }
 
+    static string HostVersionText(MachineRowViewModel row) => row.HostVersionText;
+
+    [Theory]
+    [InlineData(true, " 0.9.4-dev+<reported> ")]
+    [InlineData(false, " 0.9.4-dev+<reported> ")]
+    [InlineData(true, "")]
+    [InlineData(false, "")]
+    [InlineData(true, null)]
+    [InlineData(false, null)]
+    [InlineData(true, "   ")]
+    [InlineData(false, "   ")]
+    public async Task Host_version_uses_only_the_current_confirmed_hello_for_local_and_remote_rows(bool isLocal, string? version)
+    {
+        await using var host = new FakeHost();
+        host.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo("version-id", "Version PC", "windows", version!), [Capabilities.SessionsRead]));
+        var synced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.HoldSynced = synced;
+        host.Start();
+        await using var connection = host.Connect(ui, start: false);
+        var machine = Build(isLocal ? Machine.LocalKey : "version-id", connection);
+        var model = new MainViewModel(machine, main.Usage) { Time = clock };
+        MachineRowViewModel Row() => TestUi.Read(() => model.MachineRows.Single());
+        var notCurrent = new List<string?>();
+        var expected = string.IsNullOrWhiteSpace(version) ? "Host version: Not reported" : $"Host version: {version}";
+        try
+        {
+            notCurrent.Add(HostVersionText(Row()));
+            connection.Start();
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.State == LinkState.Connected), "the unconfirmed hello");
+            Assert.NotNull(TestUi.Read(() => connection.Hello));
+            Assert.False(TestUi.Read(() => connection.Sessions.Complete));
+            notCurrent.Add(HostVersionText(Row()));
+            synced.SetResult();
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.Sessions.Complete), "the confirmed hello");
+            Assert.Equal(expected, HostVersionText(Row()));
+
+            var notifications = new List<string?>();
+            Row().PropertyChanged += (_, e) => notifications.Add(e.PropertyName);
+            await host.SendAsync(Events.DiscoveryChanged, new DiscoveryChanged(new DiscoveryHeld("not complete", [AgentKind.Copilot])));
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.Sessions.Held is not null), "the discovery hold");
+            notCurrent.Add(HostVersionText(Row()));
+            Assert.False(Row().Held);
+            Assert.Contains("HostVersionText", notifications);
+            await host.SendAsync(Events.DiscoveryChanged, new DiscoveryChanged());
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.Sessions.Held is null), "the hold cleared");
+            Assert.Equal(expected, HostVersionText(Row()));
+
+            if (!isLocal)
+            {
+                TestUi.Read(() => { machine.GoOffline(clock.GetUtcNow()); model.Restale(machine); return true; });
+                Assert.NotNull(TestUi.Read(() => connection.Hello));
+                notCurrent.Add(HostVersionText(Row()));
+            }
+            await host.StopAsync();
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.State != LinkState.Connected), "the disconnected machine");
+            notCurrent.Add(HostVersionText(Row()));
+            if (!string.IsNullOrWhiteSpace(version)) { version = "0.10.0+new-connection"; expected = $"Host version: {version}"; }
+            synced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            host.HoldSynced = synced;
+            host.Start();
+            if (!isLocal) { TestUi.Read(() => { machine.BackOnline(); model.Restale(machine); return true; }); }
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.State == LinkState.Connected), "the reconnect awaiting confirmation");
+            Assert.False(TestUi.Read(() => connection.Sessions.Complete));
+            notCurrent.Add(HostVersionText(Row()));
+            synced.SetResult();
+            await Wait.UntilAsync(() => TestUi.Read(() => connection.Sessions.Complete), "the fresh snapshot");
+            Assert.Equal(expected, HostVersionText(Row()));
+            Assert.All(notCurrent, text => Assert.Equal("Host version: Not confirmed yet", text));
+        }
+        finally { synced.TrySetResult(); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Host_version_is_not_current_during_an_event_gap_even_before_a_recovery_snapshot(bool isLocal)
+    {
+        await BothMachinesAsync();
+        var machine = isLocal ? main.Local : Remote();
+        var host = isLocal ? localHost : remoteHost;
+        var usage = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(UsageProtocol.Get, async _ => { await FakeHost.Until(usage.Task); return UsageReport.Empty; });
+        MachineRowViewModel Row() => Rows().Single(r => r.Key == machine.Key);
+        try
+        {
+            foreach (var channel in host.Channels.OfType<LocalChannel>().Where(c => c.IsOpen).Distinct()) { channel.SkipEventSeq(3); }
+            await host.SendAsync(Events.SessionUpsert, host.Sessions[0]);
+            await Wait.UntilAsync(() => host.Sent(UsageProtocol.Get).Count > 0, "recovery before the new snapshot");
+            Assert.True(TestUi.Read(() => machine.Host.Sessions.Complete));
+            Assert.NotNull(TestUi.Read(() => machine.Host.Hello));
+            Assert.Equal("Host version: Not confirmed yet", HostVersionText(Row()));
+        }
+        finally { usage.TrySetResult(); }
+        await Wait.UntilAsync(() => HostVersionText(Row()) == "Host version: 0.1.0", "the recovered version");
+    }
+
+    [Fact]
+    public async Task Host_version_leaves_with_the_old_accounts_rows_and_is_not_reused_for_an_offline_listing()
+    {
+        await BothMachinesAsync();
+        Assert.All(Rows(), row => Assert.Equal("Host version: 0.1.0", HostVersionText(row)));
+        var old = Rows().Single(r => r.Key == "remote-id");
+        link.Switch();
+        await Wait.UntilAsync(() => Rows().Length == 1, "the previous account cleared");
+        Assert.DoesNotContain(old, Rows());
+        link.Known = [Gone("remote-id", "Build server", 5)];
+        link.Set(FleetState.Connected, ("host-id", "Test PC"));
+        await Wait.UntilAsync(() => Rows().Length == 2, "the next account's offline listing");
+        var offline = Rows().Single(r => r.Offline is not null);
+        Assert.NotSame(old, offline);
+        Assert.Equal("Host version: Not confirmed yet", HostVersionText(offline));
+        Assert.Equal("Host version: 0.1.0", HostVersionText(Rows().Single(r => r.Key == Machine.LocalKey)));
+    }
+
     OfflineMachineViewModel[] Offline()
     {
         OfflineMachineViewModel[] now = [];
