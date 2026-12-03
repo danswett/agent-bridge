@@ -178,6 +178,24 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void Even_minimal_role_ID_rows_exceed_the_unchanged_64_session_record_budget()
+    {
+        var metadata = Metadata(roleOnly: true);
+        metadata["o"]![0]![0] = 0;
+        metadata["o"]![0]![2] = "person-claim";
+        metadata["displayRole"]![1]!["role"] = "lead";
+        var record = Record(64, metadata);
+        foreach (var row in record["sessions"]!.AsArray())
+        {
+            row!.AsObject().Remove("name");
+            row["state"] = "idle";
+        }
+        var size = SignedSize(record);
+        Assert.Equal(17_787, size);
+        Assert.True(size > RosterFields.MaxRecordBytes);
+    }
+
+    [Fact]
     public void A_maximum_budget_enriched_row_still_fits_as_a_whole_signed_record()
     {
         var metadata = Metadata();

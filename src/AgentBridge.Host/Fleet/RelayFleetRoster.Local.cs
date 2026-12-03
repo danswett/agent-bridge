@@ -57,7 +57,7 @@ public sealed partial class RelayFleetRoster
                 publicationError = null;
                 Volatile.Write(ref published, new(connection, registry, presence, machines, seen));
             }
-            catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException)
+            catch (Exception e) when (e is JsonException or InvalidOperationException or InvalidDataException or FormatException or KeyNotFoundException)
             {
                 publicationError = e.Message;
                 Volatile.Write(ref published, null);
