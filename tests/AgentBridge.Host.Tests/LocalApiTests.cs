@@ -157,6 +157,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     [InlineData("agent")]
     [InlineData("app")]
     [InlineData("credential")]
+    [InlineData("revoked")]
     [InlineData("script")]
     [InlineData("nonDesktop")]
     [InlineData("incomplete")]
@@ -174,10 +175,11 @@ public sealed class LocalApiTests : IAsyncLifetime
         foreach (var op in new[] { "priority.issue", "priority.revoke" })
         {
             await using var local = PriorityChannel(ancestry);
-            if (reason == "credential")
+            if (reason is "credential" or "revoked")
             {
                 var token = credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead);
                 credentials.Accept(local, credentials.Check(token, ancestry).Accepted!);
+                if (reason == "revoked") { Assert.True(credentials.Revoke("fixture", "fixture")); Assert.Null(credentials.Of(local)); }
             }
             if (reason == "script") { credentials.Accept(local, credentials.MintScript("priority-fixture").Credential); }
             var before = credentials.Count;
@@ -194,22 +196,28 @@ public sealed class LocalApiTests : IAsyncLifetime
     public async Task Priority_mutations_admit_the_uncredentialed_persons_desktop_cli()
     {
         var shell = Assert.IsType<PeerProcess>(CallerGuard.DesktopShell());
-        await using var local = PriorityChannel(new ProcessAncestry(
-            [new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!), shell], true));
+        var ancestry = new ProcessAncestry(
+            [new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!), shell], true);
+        await using var local = PriorityChannel(ancestry);
+        var current = ancestry;
+        var guard = new CallerGuard(() => [], null, time: new Microsoft.Extensions.Time.Testing.FakeTimeProvider(),
+            ancestryOf: _ => current, hostImage: Environment.ProcessPath);
         var credentials = new AgentCredentials(profile, "machine");
         var changed = new List<string>();
         var body = JsonSerializer.SerializeToElement(new { principal = "fixture", hourly = 1, minutes = 60, id = Guid.NewGuid() });
         var result = new object();
-        var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(CallerKind.HostCli, "fixture")),
+        var handler = LocalApi.Handler(service, control, guard,
             credentials: credentials, priority: (op, data, person) =>
             {
                 Assert.True(person());
+                current = ProcessAncestry.Unknown;
+                Assert.False(person());
                 Assert.Equal(body.GetRawText(), data.GetRawText());
                 changed.Add(op);
                 return result;
             });
         foreach (var op in new[] { "priority.issue", "priority.revoke" })
-        { Assert.Same(result, await handler(local, op, body)); }
+        { current = ancestry; Assert.Same(result, await handler(local, op, body)); }
         Assert.Equal(["priority.issue", "priority.revoke"], changed);
     }
 
