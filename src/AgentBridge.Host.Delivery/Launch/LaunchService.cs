@@ -52,6 +52,8 @@ public interface ISessionLauncher
     IReadOnlyList<Started> LaunchedProcesses() => [];
 
     bool LaunchedSession(string session, SessionProcess? process) => false;
+    // Available while RequestRegistered handlers run, including transcript-confirmed late registration.
+    bool RegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
 
     // launch.trust.answer, for a person whose signed command the caller has checked: answers a
     // folder-trust question a launched agent is waiting on (trust, or quit).
@@ -231,6 +233,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly ILaunchCredentials? credentials;
     readonly ILaunchAccount? launchAccount;
     readonly List<Pending> pending = [];
+    readonly Dictionary<Guid, Started> registering = [];
     // Launches no longer followed whose process still runs with no session, at a question only a person at the
     // machine answers (#4742), each as it is listed from then on. Under pendingGate.
     readonly List<(Pending Launch, TrustQuestion Listed)> leftAsking = [];
@@ -294,6 +297,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     public bool LaunchedSession(string session, SessionProcess? process) => provenance.Contains(session, process);
+
+    public bool RegisteredLaunch(Guid request, string session, SessionProcess? process)
+    {
+        Started? launch;
+        lock (pendingGate) { launch = registering.GetValueOrDefault(request); }
+        return launch is not null && process is { Id: > 0, StartedAt: not null }
+            && starter.Owns(launch, process.Id) == true && provenance.Matches(request, session, process);
+    }
 
     // agent-ha-bridge's $script:BridgeResumeCacheLimit: how many of the newest sessions in
     // approved folders it caches, and so decides the resume labels over.
@@ -1901,7 +1912,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Noted(p, id);
             Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
-            RequestRegistered?.Invoke(p.Key, id);
+            lock (pendingGate) { registering[p.Key] = p.Started; }
+            try { RequestRegistered?.Invoke(p.Key, id); }
+            finally { lock (pendingGate) { registering.Remove(p.Key); } }
         }
         if (result.Outcome == LaunchOutcome.Failed)
         {
