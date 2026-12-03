@@ -14,8 +14,8 @@ public sealed class PublicFleetStatsTests
 
     static JsonObject Session(int n, string? role = "builder", string state = "working") => new()
     {
-        ["id"] = n.ToString("x16"), ["node"] = "agent_bridge_" + n.ToString("x16"),
-        ["sessionId"] = $"00000000-0000-0000-0000-{n:x12}", ["name"] = "secret-session-name",
+        ["id"] = $"00000000{n:x4}0000", ["node"] = $"agent_bridge_00000000{n:x4}0000",
+        ["sessionId"] = $"00000000-{n:x4}-0000-0000-000000000000", ["name"] = "secret-session-name",
         ["state"] = state, ["since"] = Now.ToString("o"), ["displayRole"] = role,
     };
 
@@ -91,7 +91,7 @@ public sealed class PublicFleetStatsTests
     {
         var rec = Record(4);
         var fifth = rec["sessions"]![0]!.DeepClone();
-        fifth["sessionId"] = "00000000-0000-0000-0001-000000000001";
+        fifth["sessionId"] = "00000000-0001-0000-0001-000000000001";
         rec["sessions"]!.AsArray().Add(fifth);
         Assert.Equal(5, Reduce(rec).ByRole.Builders);
     }
@@ -139,7 +139,15 @@ public sealed class PublicFleetStatsTests
     }
 
     [Fact]
-    public void Fresh_snapshot_uses_generation_time_and_expires_five_minutes_later()
+    public void Canonical_session_identity_bound_to_a_different_node_fails_closed()
+    {
+        var rec = Record(5);
+        rec["sessions"]![0]!["sessionId"] = "00000000-ffff-0000-0000-000000000000";
+        Assert.Equal(PublicFleetStats.Missing(), Reduce(rec));
+    }
+
+    [Fact]
+    public void Fresh_snapshot_keeps_the_oldest_source_watermark_and_its_five_minute_expiry()
     {
         var clock = new FakeTimeProvider(Now);
         var registry = new SessionRegistry(clock);
@@ -148,8 +156,10 @@ public sealed class PublicFleetStatsTests
         clock.Advance(TimeSpan.FromSeconds(25));
         var other = Record(5, "lead"); other["machine"] = "second-machine"; Put(registry, other);
         var result = PublicFleetStats.Reduce(registry.Read(Account), clock.GetUtcNow());
-        Assert.Equal("2026-12-03T00:01:05Z", result.AsOf);
-        Assert.Equal("2026-12-03T00:06:05Z", result.ExpiresAt);
+        Assert.Equal("2026-12-03T00:00:40Z", result.AsOf);
+        Assert.Equal("2026-12-03T00:05:40Z", result.ExpiresAt);
+        clock.Advance(TimeSpan.FromSeconds(10));
+        Assert.Equal(result, PublicFleetStats.Reduce(registry.Read(Account), clock.GetUtcNow()));
     }
 
     [Fact]

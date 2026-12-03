@@ -20,7 +20,7 @@ public static class PublicFleetStats
         DateTimeOffset now)
     {
         var sessions = new Dictionary<(string Machine, string Session), (string? Role, string State)>();
-        var anyFresh = false;
+        DateTimeOffset? watermark = null;
         foreach (var (machine, json, lastSeen, fresh) in records)
         {
             using var doc = JsonDocument.Parse(json);
@@ -28,7 +28,7 @@ public static class PublicFleetStats
             if (record.GetProperty("truncated").GetBoolean()) { return Missing(); }
             if (!fresh || now - lastSeen > RosterFields.HeartbeatWindow) { continue; }
             if (lastSeen > now) { return Missing(); }
-            anyFresh = true;
+            if (watermark is null || lastSeen < watermark) { watermark = lastSeen; }
             foreach (var s in record.GetProperty("sessions").EnumerateArray())
             {
                 var role = s.TryGetProperty("displayRole", out var r) ? r.GetString() : null;
@@ -40,16 +40,17 @@ public static class PublicFleetStats
                     continue;
                 }
                 var fullId = id.GetString();
-                if (!FleetSessionId.IsCanonical(fullId)) { return Missing(); }
+                if (FleetSessionId.ForNode(fullId, s.GetProperty("node").GetString()) is null) { return Missing(); }
                 var key = (machine, fullId!);
                 var value = (role, state);
                 if (sessions.TryGetValue(key, out var prior) && prior != value) { return Missing(); }
                 sessions[key] = value;
             }
         }
-        if (!anyFresh) { return Missing(); }
+        if (watermark is null) { return Missing(); }
         var counts = new PublicRoleCounts(Count("builder"), Count("reviewer"), Count("lead"));
-        return new(WorkingBucketSeconds, Stamp(now), Stamp(now.AddSeconds(WorkingLifetimeSeconds)), Available, counts);
+        return new(WorkingBucketSeconds, Stamp(watermark.Value),
+            Stamp(watermark.Value.AddSeconds(WorkingLifetimeSeconds)), Available, counts);
 
         int Count(string role) => sessions.Values.Count(s => s.State == "working" && s.Role == role);
     }
