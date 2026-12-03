@@ -184,24 +184,28 @@ public sealed class LaneDeliveryConfigTests : IDisposable
         var plan = LaneDeliveryConfig.Prepare(folder, LaneDeliveryConfig.Read(folder).Revision,
             remove ? null : true, removeEmptyFile: remove);
         FileStream? writer = null;
-        DurableFile.BeforeCommit.Value = p =>
+        var comparisons = 0;
+        DurableFile.BeforeCommit.Value = p => File.WriteAllText(p, """{"name":"first"}""");
+        LaneDeliveryConfig.BeforeOpen.Value = p =>
         {
-            File.WriteAllText(p, """{"name":"first"}""");
-            if (!secondSave) { writer = new FileStream(p, FileMode.Open, FileAccess.Write, FileShare.Delete); }
+            if (!p.EndsWith(secondSave ? ".newer" : ".old", StringComparison.Ordinal)) { return; }
+            writer = new FileStream(p, FileMode.Open, FileAccess.Write, FileShare.Delete);
+            comparisons++;
         };
         DurableFile.AfterReplace.Value = p =>
         {
             // ReplaceFile also needs to reopen the first save when restoring it.
-            if (!secondSave) { writer?.Dispose(); writer = null; return; }
-            File.WriteAllText(p, """{"name":"second"}""");
-            writer = new FileStream(p, FileMode.Open, FileAccess.Write, FileShare.Delete);
+            writer?.Dispose(); writer = null;
+            if (secondSave) { File.WriteAllText(p, """{"name":"second"}"""); }
         };
         Exception? error;
         try { error = Record.Exception(() => LaneDeliveryConfig.Commit(folder, plan)); }
         finally
         {
             writer?.Dispose(); DurableFile.BeforeCommit.Value = null; DurableFile.AfterReplace.Value = null;
+            LaneDeliveryConfig.BeforeOpen.Value = null;
         }
+        Assert.Equal(1, comparisons);
         Assert.Equal("""{"name":"first"}""", File.ReadAllText(PathName));
         if (secondSave)
         {
