@@ -594,7 +594,7 @@ public sealed class AgentLiteDeliveryTests
     public async Task A_stopped_lane_with_a_cached_open_failure_and_a_pending_question_refuses_as_laneStopped(bool queueFails)
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
-        var opens = 0; var writes = 0;
+        var opens = 0; var writes = 0; var queueOpens = 0;
         using var lane = new LaneComposition(
             () => new AgentMessagingSettings { LaneDelivery = true }, () => true, new DeliveryGate(f.Clock), f,
             new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add, f.Clock,
@@ -603,8 +603,9 @@ public sealed class AgentLiteDeliveryTests
                 opens++;
                 return queueFails ? new DeliveryJournal(new byte[32], _ => writes++, f.Log.Add) : throw new InvalidDataException("no journal");
             },
+            openPriority: () => new DeliveryJournal(new byte[32], _ => writes++, f.Log.Add),
             recovery: _ => (() => true, () => false),
-            openQueue: () => throw new InvalidDataException("no queue"));
+            openQueue: () => { queueOpens++; throw new InvalidDataException("no queue"); });
         await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
         var deliver = f.Build(composition: lane);
         Assert.Equal(LiteCodes.Busy, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Code);
@@ -613,6 +614,7 @@ public sealed class AgentLiteDeliveryTests
         Assert.False(refused.Typed);
         Assert.Equal(LiteCodes.LaneStopped, refused.Code);
         Assert.Equal(1, opens);
+        Assert.Equal(queueFails ? 1 : 0, queueOpens);
         Assert.Equal(0, writes);
         Assert.False(lane.HasPending(Target));
         Assert.Empty(f.Typed);
@@ -637,6 +639,7 @@ public sealed class AgentLiteDeliveryTests
                 if (!queueFails) { stop(); throw new InvalidDataException("no journal"); }
                 return new DeliveryJournal(new byte[32], _ => writes++, f.Log.Add);
             },
+            openPriority: () => new DeliveryJournal(new byte[32], _ => writes++, f.Log.Add),
             recovery: _ => (() => true, () => false),
             openQueue: () => { stop(); throw new InvalidDataException("no queue"); });
         await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add, startHeld: true);
