@@ -7,6 +7,9 @@ namespace AgentBridge.Quality;
 static class ReleaseNotesRenderCommand
 {
     internal const string Usage = """
+          release-notes gather --repository OWNER/REPO --commit COMMIT --snapshot FILE
+              Read gh's latest non-draft tag, compare subjects and commit fallback.
+              Uses inherited GH_TOKEN/login; failed reads become null, never fatal.
           release-notes render --snapshot FILE --commit COMMIT --out FILE [--most N]
               Offline package Markdown, newest first; --most defaults to 15.
               JSON: required latestTag (string/null), compareSubjects (string array/null,
@@ -20,6 +23,8 @@ static class ReleaseNotesRenderCommand
 
     public static int Run(string[] args, TextWriter output)
     {
+        if (args.Length > 0 && args[0] == "gather")
+            return ReleaseNotesGatherCommand.Run(args[1..], output);
         try
         {
             if (args is ["--help"] or ["-h"] or ["render", "--help"] or ["render", "-h"])

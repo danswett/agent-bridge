@@ -46,6 +46,7 @@ unavailable sources. Empty/unavailable compares fall back to the commit subject,
 Only the supplied output is written, in UTF-8 without BOM, with LF between bullets and a
 platform trailing newline. This additive command does not read GitHub or change
 `build/release-notes.ps1`, packaging callers, publishing or retirement status.
+`release-notes gather --repository OWNER/REPO --commit COMMIT --snapshot FILE` adds read-only `gh` gathering (inherited `GH_TOKEN`/login), preserving null/unavailable and empty results for render; failed reads degrade, snapshot I/O fails with exit 2, and the script/workflow cutover remains deferred.
 
 ### Native Pages rollback fence
 
