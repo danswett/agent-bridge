@@ -77,10 +77,12 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // Container Apps) while new devices land on the new one, and neither half sees the other.
     public Task CloseAllAsync() => Task.WhenAll(accounts.Values.SelectMany(a => a.Values).Select(c => c.CloseAsync(CloseCodes.Restarting, "restarting")));
 
-    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false)
+    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false, int registryFrameMax = Wire.MaxFrame)
     {
         public string? Start => start;
         public bool ReleaseHint => releaseHint;
+        // The largest registry frame this device said it takes in hello (RosterFields.ReaderFrameMax).
+        public int RegistryFrameMax => registryFrameMax;
         // Correlates one socket's log lines. Random and meaningless outside this process, so
         // logs carry no account, device or name (design §5.10).
         public string Tag { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
@@ -109,7 +111,17 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 d => SendAsync(d, WebSocketMessageType.Text), () => { RegistrySubscribed = false; _ = CloseSlowAsync(); })).Enqueue(data);
 
         // Once overflowed, a later registry-subscribe on this socket is ignored.
-        public bool RegistryClosed => registryOutbox?.Closed == true;
+        public bool RegistryClosed => registryOutbox?.Closed == true || RegistryRefused;
+        // Set once a change would need a frame past RegistryFrameMax: the stream ends with one small
+        // registry-refused frame, never an oversized or trimmed one, and the socket stays open.
+        public volatile bool RegistryRefused;
+
+        public void RefuseRegistry(byte[] refusal)
+        {
+            RegistrySubscribed = false;
+            RegistryRefused = true;
+            EnqueueRegistry(refusal);
+        }
 
         // 1013, then abort after 2 s if the peer never answers: it must not keep its slot.
         async Task CloseSlowAsync()
@@ -236,8 +248,10 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // Announce before "ready", so peers learn of a device before it can send them anything.
         await RosterChangedAsync(conn.Account.Id);
         // blobs: present only with a blob store, so a device knows whether files over 256 KiB can go.
-        await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised,
-            capabilities = new[] { FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability } });
+        // registry: the negotiated caps (docs/protocol/roster.md, "Negotiated registry caps").
+        await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
+            capabilities = new[] { FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability }
+                .Where(c => c != RegistryStreamProtocol.RelayCapability || RegistryFitsReader(conn)) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
 
         string end = "closed";
@@ -302,7 +316,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             await RefuseAsync(ws, CloseCodes.ProofFailed, "proof-failed");
             return null;
         }
-        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello));
+        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello));
     }
 
     async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, CancellationToken aborted)
@@ -311,7 +325,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         while (ws.State == WebSocketState.Open)
         {
             (WebSocketMessageType Type, byte[] Data)? frame;
-            try { frame = await Wire.ReceiveAsync(ws, Wire.MaxFrame, aborted); }
+            try { frame = await Wire.ReceiveAsync(ws, RosterFields.MaxFrameBytes, aborted); }
             catch (FrameTooLargeException)
             {
                 await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
@@ -319,6 +333,13 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             }
             if (frame is null) { return "closed"; }
             var (type, data) = frame.Value;
+            // Only a host's registry-put may pass the ordinary bound (docs/protocol/roster.md,
+            // "Negotiated registry caps"); the client serializes t first.
+            if (data.Length > Wire.MaxFrame && !(type == WebSocketMessageType.Text && conn.Kind == "host" && data.AsSpan().StartsWith("{\"t\":\"registry-put\""u8)))
+            {
+                await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
+                return "frame too large";
+            }
             if (type == WebSocketMessageType.Text)
             {
                 // The control messages a device sends after admission: forward a push, or ask the
@@ -498,14 +519,22 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 return (generation, revision);
             });
         }
+        var frames = new List<byte[]>(parts.Count);
         for (var p = 0; p < parts.Count; p++)
         {
             parts[p]["part"] = p + 1;
             parts[p]["of"] = parts.Count;
             parts[p]["generation"] = watermark.Generation;
             parts[p]["revision"] = watermark.Revision;
-            await conn.SendJsonAsync(parts[p], RegistryJson);
+            frames.Add(JsonSerializer.SerializeToUtf8Bytes(parts[p], RegistryJson));
         }
+        // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
+        if (frames.Any(f => f.Length > conn.RegistryFrameMax))
+        {
+            await conn.SendJsonAsync(new { t = "registry", id, error = RegistryStreamProtocol.UpdateNeeded });
+            return;
+        }
+        foreach (var f in frames) { await conn.SendAsync(f, WebSocketMessageType.Text); }
         await conn.SendJsonAsync(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
     }
 
@@ -515,8 +544,20 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     {
         var bytes = Stream(account).Changed(frame, RegistryJson);
         if (!accounts.TryGetValue(account, out var devices)) { return; }
-        foreach (var c in devices.Values) { if (c.RegistrySubscribed) { c.EnqueueRegistry(bytes); } }
+        foreach (var c in devices.Values)
+        {
+            if (!c.RegistrySubscribed || c.RegistryRefused) { continue; }
+            if (bytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(bytes); }
+            else { c.RefuseRegistry(RegistryRefusal); }
+        }
     }
+
+    static readonly byte[] RegistryRefusal = JsonSerializer.SerializeToUtf8Bytes(new { t = "registry-refused", error = RegistryStreamProtocol.UpdateNeeded });
+
+    // An older reader treats a refused baseline read as a failure and reconnects, so a reader is not
+    // offered the stream while any held record could need a frame past what it takes.
+    bool RegistryFitsReader(Connection conn) => conn.RegistryFrameMax >= RosterFields.MaxFrameBytes
+        || registry.Read(conn.Account.Id).All(r => System.Text.Encoding.UTF8.GetByteCount(r.Json) <= conn.RegistryFrameMax - RosterFields.FrameReserve);
 
     // One gate per account, so one account's puts never wait on another's.
     readonly ConcurrentDictionary<string, RegistryStream> registryStreams = new();
