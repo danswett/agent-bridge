@@ -352,6 +352,12 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 }
                 JsonElement m;
                 try { m = JsonDocument.Parse(data).RootElement; } catch (JsonException) { continue; }
+                // Dispatch reads the last duplicate t, so the prefix alone is not enough.
+                if (data.Length > Wire.MaxFrame && !(m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var big) && big.ValueKind == JsonValueKind.String && big.GetString() == "registry-put"))
+                {
+                    await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
+                    return "frame too large";
+                }
                 // A pending device (enforce) gets no push, blobs, feedback, roster, forget or registry.
                 if (conn.Pending) { continue; }
                 if (m.TryGetProperty("t", out var et) && et.GetString() == "roster-enforce")

@@ -37,6 +37,7 @@ public sealed class RegistryCapTests
     [InlineData("registry-put", 131073, false, true)]
     [InlineData("registry-get", 70000, false, true)]
     [InlineData("registry-put", 70000, true, true)]
+    [InlineData("registry-put\",\"t\":\"push", 70000, false, true)]
     public async Task Only_registry_puts_receive_the_128_KiB_ingress_budget(string type, int size, bool binary, bool refused)
     {
         await using var relay = await TestRelay.StartAsync();
