@@ -263,14 +263,14 @@ The relay's `ready` advertises `registry` as
 `{"maxRecordBytes":98304,"maxFrameBytes":131072}`, beside `blobs` and `feedback`.
 Only `registry-put` ingress and `registry`/`registry-changed` frames gain the
 128 KiB whole-frame budget; binary, handshake and other control limits do not change.
-Hosts require both advertised caps before using a signed-record budget above 16 KiB:
-the advertised record cap, clamped to their own 96 KiB ceiling. Absent or malformed
-advertising means exactly 16 KiB. Read this on every connection, never retain it
-across reconnects. `RegistryStreamProtocol.RecordBudget` is the shared R2
-enrichment-selection seam: R2 sends full enrichment only at the negotiated budget and
-role-only to older relays, never trimming an enriched list to fit. The R1
-representative full-enrichment vector needs 73,417 signed bytes for 64 rows at
-maximum signature width, so all 64 rows fit under 96 KiB.
+The dependent host-budget slice (R2) requires both advertised caps before using a
+signed-record budget above 16 KiB, clamped to its own 96 KiB ceiling. Until that slice,
+hosts keep the 16 KiB budget. Absent or malformed advertising must mean exactly 16 KiB,
+read afresh on every connection. R2 adds `RegistryStreamProtocol.RecordBudget` as the shared
+enrichment-selection seam: full enrichment only at the negotiated budget and role-only
+to older relays, never trimming an enriched list to fit. The R1 representative full-enrichment
+vector needs 73,417 signed bytes for 64 rows at maximum signature width,
+so all 64 rows fit under 96 KiB.
 
 A reader advertises the largest registry frame it takes in its `hello`, as
 `registry: { maxFrameBytes }` (this client sends 131072). A reader that does not
@@ -279,12 +279,13 @@ or trimmed registry frame:
 
 * its `registry-get` is answered by one `{ t: "registry", id, error: "too-large-for-client-update-needed" }`
   whenever any reply frame would exceed its frame, with no machine frames;
-* a `registry-changed` frame that would exceed it ends its subscription with one terminal
-  `{ t: "registry-refused", error: "too-large-for-client-update-needed" }`; the socket stays open
-  and no later change is sent on it;
+* a `registry-changed` frame that would exceed it closes the subscribed socket once with 1012
+  and reason `too-large-for-client-update-needed`, invalidating deployed readers' cached views;
 * `ready.capabilities` omits `registryStreamV1` while any held record could exceed its frame
   (less a 1 KiB envelope reserve), so an older client reports the stream unsupported instead of
-  failing its baseline read and reconnecting in a loop.
+  failing its baseline read and reconnecting in a loop. If records outgrow an offered stream before
+  subscription, the socket closes once as above; otherwise an unoffered subscription is ignored
+  while records still exceed the frame. Explicit reads return update-needed without another close.
 ## Storage
 
 In memory by default, so a restart forgets every offline machine (online ones are recorded

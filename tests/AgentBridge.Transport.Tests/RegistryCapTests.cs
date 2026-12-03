@@ -1,4 +1,5 @@
 using System.Net.WebSockets;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Protocol;
@@ -60,6 +61,10 @@ public sealed class RegistryCapTests
     [InlineData(false, "registry", 131072, true)]
     [InlineData(true, "registry", 131073, false)]
     [InlineData(true, "other", 70000, false)]
+    [InlineData(true, "roster\",\"t\":\"registry", 131072, true)]
+    [InlineData(true, "roster\",\"t\":\"registry", 131073, false)]
+    [InlineData(true, "roster\",\"t\":\"registry-changed", 131072, true)]
+    [InlineData(true, "roster\",\"t\":\"registry-changed", 131073, false)]
     public async Task Readers_take_registry_frames_up_to_their_advertised_frame(bool advertised, string type, int size, bool accepted)
     {
         var builder = WebApplication.CreateSlimBuilder();
@@ -99,38 +104,75 @@ public sealed class RegistryCapTests
         await using var relay = await TestRelay.StartAsync();
         var token = relay.TokenFor(1, "octo");
         await using var host = await relay.ConnectAsync(token, "publisher", "host");
+        await host.Relay.RegistryPutAsync(SmallRecord(host.Id));
         await using var early = await LegacyReader.ConnectAsync(relay, token);
         Assert.Contains(RegistryStreamProtocol.RelayCapability, early.Capabilities);
-        await early.SendAsync(new { t = "registry-subscribe" });
-        await early.SendAsync(new { t = "registry-get", id = 1 });
-        Assert.True((await early.NextAsync("registry")).TryGetProperty("known", out _));
+        early.Client.StartRegistryStream();
+        await Wait.UntilAsync(() => early.Client.RegistrySnapshot is not null, "legacy baseline");
+        Assert.Null(early.Client.RegistryStreamError);
+        Assert.Single(early.Client.RegistrySnapshot!.Frames);
 
         var record = OversizeRecord(host.Id);
         Assert.InRange(Encoding.UTF8.GetByteCount(record.GetRawText()), Wire.MaxFrame + 1, RosterFields.MaxRecordBytes);
         await host.Relay.RegistryPutAsync(record);
 
-        // The stream ends with one terminal refusal; the socket stays up and nothing reconnects.
-        Assert.Equal(RegistryStreamProtocol.UpdateNeeded, (await early.NextAsync("registry-refused")).GetProperty("error").GetString());
-        await early.SendAsync(new { t = "registry-get", id = 2 });
-        var refused = await early.NextAsync("registry");
-        Assert.Equal(RegistryStreamProtocol.UpdateNeeded, refused.GetProperty("error").GetString());
-        Assert.False(refused.TryGetProperty("machine", out _));
-        Assert.Equal(WebSocketState.Open, early.State);
+        await early.Client.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(CloseCodes.Restarting, (int?)early.Client.CloseStatus);
+        Assert.Equal(RegistryStreamProtocol.UpdateNeeded, early.Client.CloseReason);
+        Assert.Null(early.Client.RegistrySnapshot);
+        Assert.NotNull(early.Client.RegistryStreamError);
 
-        // A legacy reader arriving while such a record is held is not offered the stream it would fail.
+        // The replacement stays connected, explicitly unavailable, even if asked to subscribe again.
         await using var late = await LegacyReader.ConnectAsync(relay, token);
         Assert.DoesNotContain(RegistryStreamProtocol.RelayCapability, late.Capabilities);
+        late.Client.StartRegistryStream();
+        await late.SendAsync(new { t = "registry-subscribe" });
+        await using var small = await relay.ConnectAsync(token, "small", "host");
+        await small.Relay.RegistryPutAsync(SmallRecord(small.Id, 2));
+        await host.Relay.RegistryPutAsync(OversizeRecord(host.Id, 3));
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => late.Client.RegistryGetAsync());
+        Assert.Equal("refused: " + RegistryStreamProtocol.UpdateNeeded, refused.Message);
+        Assert.Null(late.Client.RegistrySnapshot);
+        Assert.Equal("unsupported", late.Client.RegistryStreamError);
+        Assert.False(late.Client.Completion.IsCompleted);
 
         // A reader that advertises the 128 KiB frame reads the whole record.
         await using var reader = await relay.ConnectAsync(token, "reader", "app");
         Assert.Contains(RegistryStreamProtocol.RelayCapability, reader.Relay.Capabilities);
         var machines = await reader.Relay.RegistryGetAsync();
-        Assert.Equal(64, Assert.Single(machines).GetProperty("record").GetProperty("sessions").GetArrayLength());
+        Assert.Equal(64, machines.Single(m => m.GetProperty("machine").GetString() == host.Id).GetProperty("record").GetProperty("sessions").GetArrayLength());
+        await host.Relay.RegistryPutAsync(SmallRecord(host.Id, 4));
+        var recovered = await late.Client.RegistryGetAsync();
+        Assert.Equal(2, recovered.Single(m => m.GetProperty("machine").GetString() == small.Id).GetProperty("record").GetProperty("seq").GetInt32());
+        Assert.False(late.Client.Completion.IsCompleted);
     }
+
+    [Fact]
+    public async Task A_subscription_that_no_longer_fits_after_ready_invalidates_the_legacy_reader()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var host = await relay.ConnectAsync(token, "publisher", "host");
+        await using var reader = await LegacyReader.ConnectAsync(relay, token);
+        Assert.Contains(RegistryStreamProtocol.RelayCapability, reader.Capabilities);
+        var json = SmallRecord(host.Id).GetRawText();
+        var accepted = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Relay.Unhandled += f => accepted.TrySetResult(f);
+        await host.Relay.SendRawAsync(Encoding.UTF8.GetBytes("{\"t\":\"registry-put\",\"id\":9,\"record\":" + json.Insert(1, new string(' ', 65000 - json.Length)) + "}"), WebSocketMessageType.Text);
+        Assert.Equal(JsonValueKind.Null, (await accepted.Task.WaitAsync(TimeSpan.FromSeconds(10))).GetProperty("error").ValueKind);
+        reader.Client.StartRegistryStream();
+        await reader.Client.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(RegistryStreamProtocol.UpdateNeeded, reader.Client.CloseReason);
+        Assert.Null(reader.Client.RegistrySnapshot);
+        Assert.NotNull(reader.Client.RegistryStreamError);
+    }
+
+    static JsonElement SmallRecord(string machine, int seq = 1) => JsonSerializer.SerializeToElement(
+        new { v = 1, machine, epoch = "0123456789abcdef", seq, at = "2026-12-02T20:00:00Z", truncated = false, sessions = Array.Empty<object>() });
 
     // A valid 64-row record over the legacy frame. Backslashes and quotes keep their two-byte escapes
     // when the relay writes the record into a frame.
-    static JsonElement OversizeRecord(string machine)
+    static JsonElement OversizeRecord(string machine, int seq = 2)
     {
         const string At = "2026-12-02T20:00:00Z";
         const string Seen = "2026-12-02T20:00:00.1234567Z";
@@ -148,7 +190,7 @@ public sealed class RegistryCapTests
                 ["finished"] = new { state = "known", value = false },
             };
         });
-        return JsonSerializer.SerializeToElement(new { v = 1, machine, epoch = "0123456789abcdef", seq = 1, at = At, truncated = false, sessions },
+        return JsonSerializer.SerializeToElement(new { v = 1, machine, epoch = "0123456789abcdef", seq, at = At, truncated = false, sessions },
             new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
     }
 
@@ -157,7 +199,7 @@ public sealed class RegistryCapTests
     {
         readonly ClientWebSocket ws = new();
         public IReadOnlySet<string> Capabilities { get; private set; } = new HashSet<string>();
-        public WebSocketState State => ws.State;
+        public RelayClient Client { get; private set; } = null!;
 
         public static async Task<LegacyReader> ConnectAsync(TestRelay relay, string token)
         {
@@ -169,6 +211,13 @@ public sealed class RegistryCapTests
             var mac = Wire.ProofMac(key.Dh(Wire.Unhex(c.GetProperty("eph").GetString()!)), Wire.Unhex(c.GetProperty("nonce").GetString()!), c.GetProperty("account").GetString()!);
             await reader.SendAsync(new { t = "proof", mac = Wire.Hex(mac) });
             reader.Capabilities = RelayClient.ReadCapabilities(await reader.NextAsync("ready"));
+            // Only hello is legacy-specific; use the deployed receive loop and registry cache.
+            const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+            reader.Client = Assert.IsType<RelayClient>(Activator.CreateInstance(typeof(RelayClient), Private, null,
+                [reader.ws, Wire.DeviceId(key.Public), relay.Url], null));
+            typeof(RelayClient).GetProperty(nameof(RelayClient.Capabilities))!.SetValue(reader.Client, reader.Capabilities);
+            typeof(RelayClient).GetField("loop", Private)!.SetValue(reader.Client,
+                typeof(RelayClient).GetMethod("RunAsync", Private)!.Invoke(reader.Client, null));
             return reader;
         }
 
@@ -187,10 +236,6 @@ public sealed class RegistryCapTests
             }
         }
 
-        public async ValueTask DisposeAsync()
-        {
-            try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, null, default); } catch (Exception) { }
-            ws.Dispose();
-        }
+        public ValueTask DisposeAsync() => Client.DisposeAsync();
     }
 }

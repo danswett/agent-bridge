@@ -103,32 +103,32 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         public readonly ConcurrentDictionary<string, byte> HeardFrom = new();
         public TokenBucket? RegistryReads;
         public volatile bool RegistrySubscribed;
+        public bool RegistryOffered;
         RegistryOutbox? registryOutbox;
 
         // Queued, in order, off the sender's receive loop; bounded, and closed with 1013 past the bound.
         public void EnqueueRegistry(byte[] data) =>
             LazyInitializer.EnsureInitialized(ref registryOutbox, () => new RegistryOutbox(
-                d => SendAsync(d, WebSocketMessageType.Text), () => { RegistrySubscribed = false; _ = CloseSlowAsync(); })).Enqueue(data);
+                d => SendAsync(d, WebSocketMessageType.Text), () => { RegistrySubscribed = false; _ = CloseRegistryAsync(SlowSubscriber, "slow-subscriber"); })).Enqueue(data);
 
         // Once overflowed, a later registry-subscribe on this socket is ignored.
         public bool RegistryClosed => registryOutbox?.Closed == true || RegistryRefused;
-        // Set once a change would need a frame past RegistryFrameMax: the stream ends with one small
-        // registry-refused frame, never an oversized or trimmed one, and the socket stays open.
+        // A deployed reader ignores new refusal messages; closing invalidates its cached snapshot.
         public volatile bool RegistryRefused;
 
-        public void RefuseRegistry(byte[] refusal)
+        public void RefuseRegistry()
         {
             RegistrySubscribed = false;
             RegistryRefused = true;
-            EnqueueRegistry(refusal);
+            _ = CloseRegistryAsync(CloseCodes.Restarting, RegistryStreamProtocol.UpdateNeeded);
         }
 
-        // 1013, then abort after 2 s if the peer never answers: it must not keep its slot.
-        async Task CloseSlowAsync()
+        // Abort after 2 s if the peer never answers: it must not keep its slot.
+        async Task CloseRegistryAsync(int code, string reason)
         {
             try
             {
-                await CloseAsync(SlowSubscriber, "slow-subscriber");
+                await CloseAsync(code, reason);
                 await Task.Delay(TimeSpan.FromSeconds(2));
                 ws.Abort();
             }
@@ -249,9 +249,10 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         await RosterChangedAsync(conn.Account.Id);
         // blobs: present only with a blob store, so a device knows whether files over 256 KiB can go.
         // registry: the negotiated caps (docs/protocol/roster.md, "Negotiated registry caps").
+        conn.RegistryOffered = RegistryFitsReader(conn);
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
             capabilities = new[] { FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability }
-                .Where(c => c != RegistryStreamProtocol.RelayCapability || RegistryFitsReader(conn)) });
+                .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
 
         string end = "closed";
@@ -427,7 +428,11 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 }
                 else if (m.TryGetProperty("t", out var st) && st.GetString() == "registry-subscribe")
                 {
-                    if (!conn.RegistryClosed) { conn.RegistrySubscribed = true; }
+                    lock (RegistryGate(conn.Account.Id))
+                    {
+                        if (!conn.RegistryClosed && RegistryFitsReader(conn)) { conn.RegistrySubscribed = true; }
+                        else if (!conn.RegistryClosed && conn.RegistryOffered) { conn.RefuseRegistry(); }
+                    }
                     EnsureRegistrySweeper();
                 }
                 continue;
@@ -554,11 +559,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         {
             if (!c.RegistrySubscribed || c.RegistryRefused) { continue; }
             if (bytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(bytes); }
-            else { c.RefuseRegistry(RegistryRefusal); }
+            else { c.RefuseRegistry(); }
         }
     }
-
-    static readonly byte[] RegistryRefusal = JsonSerializer.SerializeToUtf8Bytes(new { t = "registry-refused", error = RegistryStreamProtocol.UpdateNeeded });
 
     // An older reader treats a refused baseline read as a failure and reconnects, so a reader is not
     // offered the stream while any held record could need a frame past what it takes.
