@@ -61,8 +61,8 @@ public sealed class FleetStopTests : IDisposable
         counters = new(store);
     }
     public void Dispose() { key.Dispose(); peerSign.Dispose(); f.Dispose(); }
-    void Settings(string label = "repo", bool excluded = false) => File.WriteAllText(Path.Combine(Folder, HostSettings.FileName),
-        JsonSerializer.Serialize(new { agents = new { enabled = true, inbound = new { exclude = new { workspaces = excluded ? new[] { label } : [] } } },
+    void Settings(string label = "repo", bool excluded = false, object? sessions = null) => File.WriteAllText(Path.Combine(Folder, HostSettings.FileName),
+        JsonSerializer.Serialize(new { agents = new { enabled = true, inbound = new { exclude = new { workspaces = excluded ? new[] { label } : [], sessions = sessions ?? Array.Empty<string>() } } },
             launch = new { workspaces = new[] { new { label, path = f.Root, isolate = true } } } }));
     void Own()
     {
@@ -426,6 +426,33 @@ public sealed class FleetStopTests : IDisposable
         if (dispatch) { control.Before = () => { if (control.Opens == 2) { Settings("protected", true); } }; }
         else { Settings("protected", true); }
         Assert.Equal("scope", (await End()).Reason);
+        Assert.Equal(0, injector.Calls);
+    }
+    [Theory]
+    [InlineData("target", "scope")]
+    [InlineData("caller", "scope")]
+    [InlineData("name", "policy")]
+    public async Task An_excluded_session_is_selected_by_its_id_and_any_other_entry_refuses(string entry, string reason)
+    {
+        grant = grant with { Id = Guid.NewGuid(), StopTargets = [Target] };
+        Assert.True(store.Issue(grant).Usable);
+        Settings(sessions: new[] { entry == "target" ? id : entry == "caller" ? caller.Session : "SG Lead" });
+        Assert.Equal(reason, (await End()).Reason);
+        Assert.Equal(0, injector.Calls);
+    }
+    [Fact]
+    public async Task Settings_that_turn_bad_between_the_kill_switch_read_and_the_exclusion_read_refuse()
+    {
+        grant = grant with { Id = Guid.NewGuid(), StopTargets = [Target] };
+        Assert.True(store.Issue(grant).Usable);
+        // The file is bad from just after the kill-switch check has read it until the session is looked up, which follows the
+        // read of the exclusion lists: only that read can see it.
+        source.LookedUp = () => Settings();
+        var changing = new SessionService(source, new(Device, "fixture", "windows", "1"), stops: stops)
+        { ReadOnly = () => { Settings(sessions: id); return null; } };
+        var handler = new FleetStopCommands(Folder, key, () => "123", Device, credentials, changing, source, stops,
+            pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)));
+        Assert.Equal("policy", (await End(handler)).Reason);
         Assert.Equal(0, injector.Calls);
     }
     [Theory]
@@ -957,7 +984,8 @@ public sealed class FleetStopTests : IDisposable
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
         public IReadOnlyList<Session> Snapshot() => Sessions;
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
-        public Session? GetForStop(string id) => Sessions.Find(s => s.Id == id);
+        public Action? LookedUp;
+        public Session? GetForStop(string id) { LookedUp?.Invoke(); return Sessions.Find(s => s.Id == id); }
         public Session? Get(string id)
         {
             BeforeGet?.Invoke();

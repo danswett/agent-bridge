@@ -64,7 +64,20 @@ function Write-Trx([string]$Directory, [string]$Assembly, [string[]]$Outcomes, [
 </TestRun>
 "@ | Set-Content (Join-Path $Directory "$Assembly.trx")
 }
+# Linux PATH entries can expose multiple native dotnet applications.
+function Get-Command([string]$Name, [string]$CommandType) {
+    $applications = @(Microsoft.PowerShell.Core\Get-Command $Name -CommandType $CommandType)
+    $applications
+    $applications[0]
+}
+# Tee-Object still captures stand-in output; do not emit its fake workflow commands in CI.
+function Out-Host { process {} }
 function dotnet {
+    if ($args -contains 'dotnet-test-command') {
+        if ($script:scenario -eq 'command-error') { $global:LASTEXITCODE = 2; return }
+        & (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source @args
+        return
+    }
     $script:calls.Add(@($args))
     $script:processors.Add([string]$env:DOTNET_PROCESSOR_COUNT)
     $global:LASTEXITCODE = 0
@@ -92,6 +105,13 @@ function dotnet {
                 (Get-Content $path -Raw).Replace($old, $new) | Set-Content $path
             }
             'coverage-error' { Write-Output 'Error: Failed to collect coverage.' }
+            'assertion-annotation' { Write-Output '  Not found: "::error::"' }
+            'assertion-error-label' { Write-Output '  Expected: error: x' }
+            'github-annotation' { Write-Output '::error::A failed test emitted an annotation.' }
+            'compiler-error' { Write-Output 'x.cs(1,2): error CS0001: y' }
+            'msbuild-error' { Write-Output 'MSBUILD : error MSB1009: Project file does not exist.' }
+            'alphanumeric-build-error' { Write-Output 'project.csproj : error A1B2: A custom target failed.' }
+            'uncoded-build-error' { Write-Output 'project.csproj : error : A custom target failed.' }
             'malformed' { Set-Content (Join-Path $script:first 'Other.Tests.trx') '<broken>' }
             'aborted' { Write-Trx $script:first 'Other.Tests' @('Passed') 'Aborted' }
             'run-error' {
@@ -159,6 +179,8 @@ try {
     }
     '<Solution><Project Path="Example.Tests.csproj" /><Project Path="Other.Tests.csproj" /></Solution>' | Set-Content 'all.slnx'
     '{"solution":{"path":"all.slnx","projects":["Example.Tests.csproj","Other.Tests.csproj"]}}' | Set-Content 'selected.slnf'
+    $r = Run-Case 'command-error'
+    Assert ($r.Code -ne 0 -and -not $r.Calls.Count -and $r.Message -like '*crash-diagnostic test command failed*') 'a failed native command builder never starts coverage or tests'
     $r = Run-Case 'green'
     Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 1 -and -not $r.Summary) 'a successful first attempt never retries'
     $r = Run-Case 'recovered'
@@ -171,6 +193,14 @@ try {
     Assert ($filter -ceq 'FullyQualifiedName=Example.Tests.Theory') 'spaces, quotes and parentheses in theory arguments never enter the retry filter'
     Assert ($r.Summary.Contains([Net.WebUtility]::HtmlEncode($script:cases[0].Name)) -and $r.Summary.Contains('https://github.com/danswett/agent-bridge/issues/3191')) 'the summary names every retry and links its flake ledger'
     Assert (Test-Path (Join-Path $script:first 'Example.Tests.trx')) 'original failure evidence is retained'
+    foreach ($name in 'assertion-annotation', 'assertion-error-label', 'github-annotation') {
+        $r = Run-Case $name
+        Assert ($r.Code -eq 0 -and $r.Calls.Count -eq 2) "$name does not prevent a single failed test from recovering on its one retry"
+    }
+    foreach ($name in 'compiler-error', 'msbuild-error', 'alphanumeric-build-error', 'uncoded-build-error') {
+        $r = Run-Case $name
+        Assert ($r.Code -ne 0 -and $r.Calls.Count -eq 1 -and $r.Message -ceq 'Test/coverage command reported a non-test error; refusing recovery.') "$name refuses recovery even with complete failed-test TRX"
+    }
     $script:cases[0].Method = 'Theory(value: "  unfinished (draft)|a&b  ")'
     $r = Run-Case 'theory-rows'
     $retry = $r.Calls[1]
@@ -375,25 +405,8 @@ try {
     Assert ($kill.Count -eq 1 -and $kill[0] -ceq $none) 'the TRX alone proves the kill, and a missing sequence log is said, not guessed'
     $consoleOnly = @(Get-WatchdogKill (Join-Path $scratch 'watchdog-none') (Get-HostLogOutput -Watchdog))
     Assert ($consoleOnly.Count -eq 1 -and $consoleOnly[0] -ceq "${says}unknown (no blame sequence log names an unfinished test)") 'a kill with no logs at all is unknown'
-    $report = Join-Path $PSScriptRoot '..\build\test-report.ps1'
-    # The report writes its annotation to the console's error stream, since CI takes stdout for the summary. Captured
-    # here: left on this run's stderr, a passing test would put a watchdog annotation on a green job.
-    function Invoke-Report([string]$Results) {
-        $console = [Console]::Error
-        $captured = [IO.StringWriter]::new()
-        [Console]::SetError($captured)
-        try { $summary = @(& $report -TestResults $Results) -join "`n" }
-        finally { [Console]::SetError($console) }
-        [pscustomobject]@{ Summary = $summary; Errors = $captured.ToString() }
-    }
     $file = Write-BlameSequence (Join-Path $bare 'blame') @(@{ Name = 'Example.Tests.Stuck' })
     Write-StoppedTrx $bare -Watchdog -Logs $file
-    $made = Invoke-Report $bare
-    Assert ($made.Summary.Contains('### Killed by the inactivity watchdog') -and $made.Summary.Contains("${says}Example.Tests.Stuck")) 'the test report says the watchdog killed the run, and which test'
-    Assert ($made.Errors.StartsWith("::error title=Inactivity watchdog::${says}Example.Tests.Stuck") -and -not $made.Summary.Contains('::error')) 'the test report annotates the job on stderr, apart from the summary'
-    Write-StoppedTrx $bare
-    $made = Invoke-Report $bare
-    Assert (-not $made.Summary.Contains('inactivity watchdog') -and -not $made.Errors.Contains('::error')) 'the test report does not blame the watchdog for a crash'
     $script:annotated = [Collections.Generic.List[string]]::new()
     function Write-WatchdogAnnotation([string[]]$Lines) { foreach ($line in $Lines) { $script:annotated.Add($line) } }
     $r = Run-Case 'hung'

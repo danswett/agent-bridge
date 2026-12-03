@@ -34,7 +34,7 @@ bytes.
 |---|---|
 | `agent-bridge roster entry v1` | `sig`: `by`'s signature over `F(label, bodyBytes)` |
 | `agent-bridge roster cosign v1` | `cosig`: the cosigner's signature over `F(label, bodyBytes)` |
-| `agent-bridge presence v1` | A presence assertion's challenge: `SHA-256(F(label, role, bodyBytes))`, `role` being `by` or `cosigner` for an entry, `veto` for a veto and `command` for a person command |
+| `agent-bridge presence v1` | A presence assertion's challenge: `SHA-256(F(label, role, bodyBytes))`, `role` being `by` or `cosigner` for an entry, `veto` for a veto, `command` for a person command, and `account-key` for an [account epoch manifest](account-key.md) |
 | `agent-bridge enroll commit v1` | `C = SHA-256(F(label, h, nN))` |
 | `agent-bridge enroll v1` | `T = SHA-256(F(label, account, h, nA, nN))` |
 | `agent-bridge enroll code1 v1`, `… code2 v1` | `codeN = U32(SHA-256(F(label, T))) mod 10⁶`, six digits, zero-padded |
@@ -226,7 +226,7 @@ When an enrollment is refused, the refusing side answers with a `refusal` member
 |---|---|
 | `wrong-code` | The code typed does not match (§4.2); three in a row end the attempt (§4.4) |
 | `expired` | The attempt is over its 5 minutes |
-| `already-approved` | The joining key is already active in the roster |
+| `already-approved` | The joining key is already active in the roster; a missing account-key pin uses the [post-enrollment first-pin exchange](account-key.md#21-post-enrollment-first-pin), not re-enrollment |
 | `removed` | A signed removal of this key is in the roster: "this device was removed; sign out and in again to make a new key" |
 | `unknown-kind` | The kind is not one of `host`, `app`, `pwa`, `phone` |
 | `roster-limit` | The roster already holds the most active devices it can (64) |
