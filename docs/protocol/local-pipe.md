@@ -526,8 +526,8 @@ are checked (types, 16 KiB text) before any pipe call. `machine` arguments are i
 The .NET stdio server (`agent-bridge-host mcp`) also resolves a non-local
 `reply_to_agent_session` ID through `fleet.find`, then sends once through `agent.send`
 on the same authenticated agent connection. Only one live, matching own-account
-target is accepted; names, ambiguous, incomplete, unverified and offline matches
-never send. The `agent.send` hello capability exposes this remote path without granting
+target is accepted; local node and short aliases resolve locally first. Names, ambiguous,
+incomplete, unverified and offline matches never send. The `agent.send` hello capability exposes this remote path without granting
 `sessions.reply`; local person-only replies remain refused for agents.
 The host enforces C3 same-person scope and writes the calling credential's
 attempt and terminal audit records. Remote text keeps `agent.send`'s 4096-character

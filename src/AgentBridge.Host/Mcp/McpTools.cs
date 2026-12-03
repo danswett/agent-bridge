@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.HomeAssistant;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Host.Lite;
 using AgentBridge.Transport;
@@ -96,15 +97,35 @@ public static class McpTools
     public static async Task<JsonObject> ReplyAsync(IMcpCalls host, string id, string text, CancellationToken ct = default)
     {
         var before = Node(await host.CallAsync("session.get", new { id }, ct: ct));
+        var localId = id;
+        if ((before is not JsonObject || before["missing"] is not null) && FleetSessionMatch.IsId(id) && id.Length != 36)
+        {
+            string? cursor = null;
+            do
+            {
+                var page = Node(await host.CallAsync("sessions.list", cursor is null ? new { } : new { cursor }, ct: ct));
+                var sessions = page?["sessions"] as JsonArray ?? throw new McpToolException("The host did not return its local sessions.", McpFailure.Refused);
+                var match = sessions.FirstOrDefault(s => s?["id"] is JsonValue v && v.TryGetValue<string>(out var key)
+                    && FleetSessionMatch.MatchesId(HaContract.NodeId(key), key, id));
+                if (match?["id"] is JsonValue value && value.TryGetValue<string>(out var fullId))
+                {
+                    localId = fullId;
+                    before = Node(await host.CallAsync("session.get", new { id = localId }, ct: ct));
+                    break;
+                }
+                if (page?["discoveryHeld"] is not null) { throw new McpToolException("Local discovery is held; no remote reply was sent.", McpFailure.Refused); }
+                cursor = page?["next"]?.GetValue<string>();
+            } while (!string.IsNullOrEmpty(cursor));
+        }
         if (before is not JsonObject b || b["missing"] is not null)
         {
-            return FleetSessionMatch.IsId(id) ? await RemoteReplyAsync(host, id, text, ct)
+            return localId == id && FleetSessionMatch.IsId(id) ? await RemoteReplyAsync(host, id, text, ct)
                 : new JsonObject { ["id"] = id, ["outcome"] = "refused", ["reason"] = "No such session." };
         }
         var sent = Encoding.UTF8.GetByteCount(text);
         var since = TurnMarker(b);
         JsonObject? result;
-        try { result = Node(await host.CallAsync("session.reply", new { id, request = Guid.NewGuid().ToString(), text }, ct: ct))?.AsObject(); }
+        try { result = Node(await host.CallAsync("session.reply", new { id = localId, request = Guid.NewGuid().ToString(), text }, ct: ct))?.AsObject(); }
         catch (McpToolException e)
         {
             // A timeout leaves the reply possibly delivered: say so, with since, rather than throwing.

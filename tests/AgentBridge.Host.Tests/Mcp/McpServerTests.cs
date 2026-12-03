@@ -2,6 +2,7 @@ using System.IO.Pipelines;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.HomeAssistant;
 using AgentBridge.Host.Lite;
 using AgentBridge.Host.Mcp;
 using AgentBridge.Local;
@@ -19,6 +20,7 @@ public sealed class McpServerTests
     {
         public readonly List<string> Ops = [];
         public readonly List<JsonNode?> Data = [];
+        public JsonArray? LocalSessions;
         public Func<string, JsonNode?, Task<JsonElement>>? Handle;
         public bool Open = true;
         public Func<string, JsonNode?> Answer = op => op == "session.get" ? new JsonObject { ["status"] = "idle", ["activity"] = new JsonObject { ["response"] = "r" } } : new JsonObject { ["sessions"] = new JsonArray(), ["outcome"] = "delivered", ["session"] = "s9" };
@@ -31,6 +33,7 @@ public sealed class McpServerTests
             var node = JsonSerializer.SerializeToNode(data);
             Data.Add(node);
             if (Handle is not null) { return Handle(op, node); }
+            if (op == "sessions.list" && LocalSessions is not null) { return Task.FromResult(JsonSerializer.SerializeToElement(new { sessions = LocalSessions })); }
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op)));
         }
     }
@@ -202,6 +205,26 @@ public sealed class McpServerTests
     const string Remote = "agent_bridge_0123456789abcdef";
     const string Device = "33333333333333333333333333333333";
 
+    [Theory]
+    [InlineData("uuid")]
+    [InlineData("node")]
+    [InlineData("short")]
+    public async Task Every_local_id_form_keeps_the_person_only_reply_path(string form)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var pipe = new AgentPipe();
+        await using var host = await McpHost.OpenAsync(pipe.Server.Endpoint, pipe.Token);
+        var node = HaContract.NodeId(pipe.Local);
+        var id = form == "uuid" ? pipe.Local : form == "node" ? node : node[13..];
+        var result = await McpTools.ReplyAsync(host, id, "hello");
+        Assert.Equal("refused", (string?)result["outcome"]);
+        Assert.Contains("for the person", (string?)result["reason"]);
+        Assert.Equal("session.reply", pipe.Ops[^1]);
+        Assert.DoesNotContain("fleet.find", pipe.Ops);
+        Assert.Equal(0, pipe.Sender.Calls);
+        Assert.Empty(pipe.Audits());
+    }
+
     [Fact]
     public async Task Real_agent_hello_exposes_remote_reply_but_never_person_only_local_reply()
     {
@@ -216,7 +239,7 @@ public sealed class McpServerTests
         Assert.Equal("delivered", (string?)replies[1]["result"]!["structuredContent"]!["outcome"]);
         Assert.Equal("refused", (string?)replies[2]["result"]!["structuredContent"]!["outcome"]);
         Assert.Contains("for the person", (string?)replies[2]["result"]!["structuredContent"]!["reason"]);
-        Assert.Equal(["hello", "agent.hello", "session.get", "fleet.find", "agent.send", "session.get", "session.reply"], pipe.Ops);
+        Assert.Equal(["hello", "agent.hello", "session.get", "sessions.list", "fleet.find", "agent.send", "session.get", "session.reply"], pipe.Ops);
         Assert.Equal(1, pipe.Sender.Calls);
         await using var unattributed = await McpHost.OpenAsync(pipe.Server.Endpoint, null);
         Assert.DoesNotContain("reply_to_agent_session", Names((await RunAsync(() => Task.FromResult<IMcpConnection?>(unattributed), List))[0]));
@@ -236,7 +259,7 @@ public sealed class McpServerTests
         var result = await McpTools.ReplyAsync(host, Remote, failure == "badText" ? " " : "hello");
         Assert.Equal(expected, (string?)result["outcome"]);
         Assert.Equal(sends, pipe.Sender.Calls);
-        Assert.Equal(["hello", "agent.hello", "session.get", "fleet.find", "agent.send"], pipe.Ops);
+        Assert.Equal(["hello", "agent.hello", "session.get", "sessions.list", "fleet.find", "agent.send"], pipe.Ops);
         if (sends == 0) { Assert.Empty(pipe.Audits()); }
         else
         {
@@ -262,13 +285,18 @@ public sealed class McpServerTests
             using var process = System.Diagnostics.Process.GetCurrentProcess();
             Token = credentials.Mint("caller", "launch", Environment.ProcessId, process.StartTime.ToUniversalTime(), AgentProtocol.ScopeRead);
             var source = new FleetPublisherTests.Source();
+            source.Sessions[0] = source.Sessions[0] with { Id = "11111111-1111-4111-8111-111111111111" };
             Local = source.Sessions[0].Id;
             var handler = LocalApi.Handler(new SessionService(source, new(Device, "fixture", "windows", "0")),
                 null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")), credentials: credentials, lite: Sender, audit: new AgentAuditLog(root));
             Server = LocalServer.Start(LocalEndpoint.For(root), (channel, op, data) =>
             {
                 Ops.Add(op);
-                return op == "fleet.find" ? Task.FromResult<object?>(Found()) : handler(channel, op, data);
+                var found = Found();
+                if (op == "fleet.find" && data.GetProperty("sessionId").GetString() is { } id
+                    && (id == HaContract.NodeId(Local) || id == HaContract.NodeId(Local)[13..]))
+                { found["session"]!["node"] = HaContract.NodeId(Local); found["session"]!["sessionId"] = Local; }
+                return op == "fleet.find" ? Task.FromResult<object?>(found) : handler(channel, op, data);
             });
         }
 
@@ -290,6 +318,7 @@ public sealed class McpServerTests
     };
     static Conn RemoteHost() => new("agent:m/s", "sessions.reply")
     {
+        LocalSessions = [],
         Answer = op => op switch
         {
             "session.get" => new JsonObject { ["missing"] = true },
@@ -318,12 +347,12 @@ public sealed class McpServerTests
         Assert.Equal("relay-request", (string?)result["request"]);
         Assert.Equal("receiver-code", (string?)result["code"]);
         Assert.Null(result["since"]);
-        Assert.Equal(["session.get", "fleet.find", "agent.send"], conn.Ops);
-        Assert.Equal(Remote, (string?)conn.Data[1]!["sessionId"]);
-        Assert.Equal(Device, (string?)conn.Data[2]!["machine"]);
-        Assert.Equal(Remote, (string?)conn.Data[2]!["session"]);
-        Assert.Equal("hello", (string?)conn.Data[2]!["text"]);
-        Assert.Null(conn.Data[2]!["principal"]);
+        Assert.Equal(["session.get", "sessions.list", "fleet.find", "agent.send"], conn.Ops);
+        Assert.Equal(Remote, (string?)conn.Data[2]!["sessionId"]);
+        Assert.Equal(Device, (string?)conn.Data[3]!["machine"]);
+        Assert.Equal(Remote, (string?)conn.Data[3]!["session"]);
+        Assert.Equal("hello", (string?)conn.Data[3]!["text"]);
+        Assert.Null(conn.Data[3]!["principal"]);
     }
 
     [Fact]
@@ -349,8 +378,8 @@ public sealed class McpServerTests
             : new JsonObject { ["outcome"] = "delivered" };
         var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"{{id}}","text":"hi"}"""));
         Assert.Equal("delivered", (string?)replies.Single()["result"]!["structuredContent"]!["outcome"]);
-        Assert.Equal(id, (string?)conn.Data[1]!["sessionId"]);
-        Assert.Equal(Remote, (string?)conn.Data[2]!["session"]);
+        Assert.Equal(id, (string?)conn.Data[conn.Ops.IndexOf("fleet.find")]!["sessionId"]);
+        Assert.Equal(Remote, (string?)conn.Data[^1]!["session"]);
     }
 
     [Theory]
@@ -373,7 +402,7 @@ public sealed class McpServerTests
         conn.Answer = op => op == "session.get" ? new JsonObject { ["missing"] = true } : found;
         var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"{{Remote}}","text":"hi"}"""));
         Assert.Equal("refused", (string?)replies.Single()["result"]!["structuredContent"]!["outcome"]);
-        Assert.Equal(["session.get", "fleet.find"], conn.Ops);
+        Assert.Equal(["session.get", "sessions.list", "fleet.find"], conn.Ops);
     }
 
     [Theory]
@@ -391,7 +420,7 @@ public sealed class McpServerTests
         var result = replies.Single()["result"]!["structuredContent"]!;
         Assert.Equal(expected, (string?)result["outcome"]);
         Assert.Equal("host reason", (string?)result["reason"]);
-        Assert.Equal(failingOp == "agent.send" ? 3 : 2, conn.Ops.Count);
+        Assert.Equal(failingOp == "agent.send" ? 4 : 3, conn.Ops.Count);
     }
 
     [Fact]
@@ -403,7 +432,7 @@ public sealed class McpServerTests
             "refused: auditUnwritable: the terminal agent audit outcome could not be written; the message may have been sent", McpFailure.Refused) : answer(op);
         var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"{{Remote}}","text":"hi"}"""));
         Assert.Equal("unconfirmed", (string?)replies.Single()["result"]!["structuredContent"]!["outcome"]);
-        Assert.Equal(["session.get", "fleet.find", "agent.send"], conn.Ops);
+        Assert.Equal(["session.get", "sessions.list", "fleet.find", "agent.send"], conn.Ops);
     }
 
     [Fact]
@@ -424,6 +453,7 @@ public sealed class McpServerTests
             var answer = conn.Answer;
             conn.Handle = async (op, data) => op == "agent.send"
                 ? JsonSerializer.SerializeToElement(await LiteAgentSend.HandleAsync(store, sender, channel, JsonSerializer.SerializeToElement(data), windows: true, appendAttempt: audit.Append), ProtocolJson.Options)
+                : op == "sessions.list" ? JsonSerializer.SerializeToElement(new { sessions = Array.Empty<object>() })
                 : JsonSerializer.SerializeToElement(answer(op));
             var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"{{Remote}}","text":"private message","principal":"person"}"""));
             Assert.Equal("delivered", (string?)replies.Single()["result"]!["structuredContent"]!["outcome"]);
