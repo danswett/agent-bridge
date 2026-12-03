@@ -23,7 +23,7 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly HMACSHA256 hmac;
     readonly Action<byte[]> append;
     readonly Action<string> log;
-    readonly Dictionary<(string, string), DeliveryJournalRecord> latest = [];
+    readonly IDictionary<(string, string), DeliveryJournalRecord> latest;
     readonly Dictionary<(string, string), DeliveryJournalRecord> handoffs = [];
     readonly HashSet<(string, string)> handoffHistory = [];
     readonly HashSet<(string, string)> droppedHistory = [];
@@ -42,8 +42,10 @@ public sealed partial class DeliveryJournal : IDisposable
         : throw new PlatformNotSupportedException("The priority head requires DPAPI.");
 
     internal DeliveryJournal(byte[] key, Action<byte[]> append, Action<string> log,
-        IEnumerable<DeliveryJournalRecord>? reservations = null, IPriorityAnchor? anchor = null)
+        IEnumerable<DeliveryJournalRecord>? reservations = null, IPriorityAnchor? anchor = null,
+        IDictionary<(string, string), DeliveryJournalRecord>? latestRecords = null)
     {
+        latest = latestRecords ?? new Dictionary<(string, string), DeliveryJournalRecord>();
         this.anchor = anchor;
         hmac = new HMACSHA256(key);
         CryptographicOperations.ZeroMemory(key);
@@ -71,8 +73,7 @@ public sealed partial class DeliveryJournal : IDisposable
             // A MAC-valid zero-body record linked to refused priority evidence is still inert history, never Dropped.
             else if (refused) { unverified.Add(id); }
             else { unverified.Remove(id); }
-            latest[id] = r;
-            laneOrder[id] = ++position;
+            SetLatest(r);
             replayed.Add(id);
             if (state != DeliveryState.Handoff || refused && r.Header.Seq is null) { continue; }
             _ = DeliveryEnvelope.Format(r.Header, "");
@@ -156,11 +157,10 @@ public sealed partial class DeliveryJournal : IDisposable
                 Uncertain = true;
                 log($"delivery journal write failed ({e.GetType().Name}); no success acknowledgement");
                 if (!handoffs.ContainsKey(id)) { throw; }
-                latest[id] = record with { State = "unconfirmed" };
+                SetLatest(record with { State = "unconfirmed" });
                 return DeliveryState.Unconfirmed;
             }
-            latest[id] = record;
-            laneOrder[id] = ++position;
+            SetLatest(record);
             if (state == DeliveryState.Dropped) { droppedHistory.Add(id); }
             replayed.Remove(id);
             unverified.Remove(id);

@@ -1,8 +1,13 @@
-// account-key.md sections 3/4 primitives only; NOT manifest or roster authentication.
-// Callers MUST first verify the manifest/history/presence and exact ACTIVE person admission.
-// No production caller until those gates, protected storage and epoch cutover are implemented.
+// account-key.md sections 2/3/4; no sync caller until protected pin storage and cutover exist.
+// Wrap/record primitives still require a verified manifest and exact ACTIVE person admission.
 import { frame, utf8, sha256 } from './roster/framing.js';
-import { isPoint } from './roster/p256.js';
+import { isPoint, verify } from './roster/p256.js';
+import { fromBase64Url, hex } from './roster/codec.js';
+import { hashes, id, isPerson, parseAssertion, signature } from './roster/entry.js';
+import { members, object, parseStrict, string } from './roster/strict-json.js';
+import { RosterFormatError } from './roster/refusal.js';
+import { presenceProof } from './roster/presence.js';
+import { canonical } from './order-record.js';
 
 export class AccountKeyError extends Error {
   constructor(code) { super(code); this.name = 'AccountKeyError'; this.code = code; }
@@ -41,6 +46,98 @@ async function commitment(c, key) {
   try { return await sha256(input); } finally { input.fill(0); }
 }
 const aad = (c, header) => frame(label('key wrap aad'), ...parts(c), c.manifestHash, c.add, header.subarray(0, 103));
+
+function parseManifest(wrapper) {
+  if (!(wrapper instanceof Uint8Array)) refuse('type');
+  if (wrapper.length > 65536) refuse('size');
+  const root = object(parseStrict(wrapper, 'manifest'), 'manifest');
+  members(root, ['body', 'sig', 'uv'], ['body', 'sig'], 'manifest');
+  const bodyBytes = fromBase64Url(string(root.get('body'), 'manifest.body'), 'manifest.body');
+  const sig = signature(root.get('sig'), 'manifest.sig');
+  let uv = null;
+  if (root.has('uv')) {
+    const u = object(root.get('uv'), 'manifest.uv');
+    members(u, ['by'], [], 'manifest.uv');
+    if (!u.has('by')) refuse('value');
+    uv = parseAssertion(u.get('by'), 'manifest.uv.by');
+  }
+  const size = bodyBytes.length + sig.length + (uv ? uv.authenticatorData.length + uv.clientDataJSON.length + uv.signature.length : 0);
+  if (size > 8192) refuse('size');
+  const b = object(parseStrict(bodyBytes, 'body'), 'body');
+  if (!b.has('v')) refuse('missing-member');
+  if (b.get('v').t !== 'number' || b.get('v').raw !== '1') refuse('version');
+  const fields = ['account', 'by', 'commitment', 'epoch', 'generation', 'heads', 'previous', 'v'];
+  members(b, fields, fields, 'body');
+  const text = (name) => string(b.get(name), `body.${name}`);
+  const hash = (name) => fromBase64Url(text(name), `body.${name}`, 32);
+  const account = text('account');
+  if (!/^[0-9]{1,20}$/.test(account)) refuse('account');
+  const by = id(b.get('by'), 'body.by'), commitment = hash('commitment'), epoch = id(b.get('epoch'), 'body.epoch');
+  const generation = id(b.get('generation'), 'body.generation'), heads = hashes(b.get('heads'), 'body.heads', 1, 4);
+  const previous = hash('previous');
+  const body = { account, by, commitment: text('commitment'), epoch, generation, heads: heads.map((_, i) => b.get('heads').items[i].v), previous: text('previous'), v: 1 };
+  if (!equal(bodyBytes, utf8(canonical(body)))) refuse('canonical');
+  return { body, bodyBytes, sig, uv, commitment, heads, previous };
+}
+const sameHeads = (a, b) => a.length === b.length && a.every((h, i) => equal(h, b[i]));
+
+function activePerson(roster, by) {
+  const add = roster.state.activeAdd(by);
+  if (add === null || !isPerson(roster.graph.at(add).body.device.kind)) refuse('signer');
+  if (roster.onProbation(add) || roster.held.has(by)) refuse('probation');
+  return add;
+}
+async function authenticateManifest(m, roster) {
+  if (m.body.account !== roster.account) refuse('account');
+  if (m.body.generation !== roster.generation) refuse('generation');
+  if (!sameHeads(m.heads, roster.heads)) refuse('heads');
+  const add = activePerson(roster, m.body.by), device = roster.graph.at(add).body.device;
+  if (!(await verify(device.sign, frame(label('key manifest'), m.bodyBytes), m.sig))) refuse('signature');
+  const presence = await presenceProof(m.bodyBytes, device, 'account-key', m.uv);
+  if (presence !== null) refuse(presence);
+  if (roster.signerKeyCollides(add)) refuse('host-key');
+  return roster.graph.at(add).hash;
+}
+
+// Roster inputs are independently verified, stable RosterVerifier snapshots, NEVER relay keys.
+// pinnedHash is this account/generation's protected accepted hash or authenticated peer anchor.
+// readHistory(locator) returns received wrapper bytes, or null when missing/unavailable.
+// Historical snapshots retain their local admission/probation evidence at the named frontier.
+// No pin/key is persisted here; callers must condition acceptance on unchanged protected state.
+export async function verifyEpochManifest(wrapper, { roster, pinnedHash, readHistory, historicalRosters = [] }) {
+  try {
+    const current = parseManifest(wrapper);
+    const issuer = await authenticateManifest(current, roster);
+    if (!(pinnedHash instanceof Uint8Array) || pinnedHash.length !== 32) refuse('pin');
+    const pin = new Uint8Array(pinnedHash), hash = await sha256(current.bodyBytes), seen = new Set();
+    let m = current, link = hash;
+    while (!equal(link, pin)) {
+      const key = hex(link);
+      if (seen.has(key) || m.previous.every((b) => b === 0)) refuse('history');
+      seen.add(key);
+      link = m.previous;
+      if (equal(link, pin)) break;
+      if (typeof readHistory !== 'function') refuse('history');
+      const predecessor = await readHistory(hex(link.subarray(0, 16)));
+      if (!(predecessor instanceof Uint8Array)) refuse('history');
+      m = parseManifest(predecessor);
+      if (!equal(await sha256(m.bodyBytes), link)) refuse('history');
+      const past = [roster, ...historicalRosters].find((r) =>
+        r.account === roster.account && r.generation === roster.generation && sameHeads(m.heads, r.heads));
+      if (!past || !m.heads.every((h) => roster.holds(h))) refuse('history');
+      await authenticateManifest(m, past);
+    }
+    // Crypto/history awaits must not let a roster change admit a now-removed issuer.
+    if (!sameHeads(current.heads, roster.heads)) refuse('heads');
+    const add = activePerson(roster, current.body.by);
+    if (!equal(issuer, roster.graph.at(add).hash)) refuse('signer');
+    if (roster.signerKeyCollides(add)) refuse('host-key');
+    return { body: current.body, bodyBytes: current.bodyBytes, hash, commitment: current.commitment };
+  } catch (e) {
+    if (e instanceof RosterFormatError) refuse(e.code);
+    throw e;
+  }
+}
 
 // Context uses protocol lowercase hex strings; keys, points and sealed objects are Uint8Arrays.
 export async function deriveRecordKey(epochKey, c) {

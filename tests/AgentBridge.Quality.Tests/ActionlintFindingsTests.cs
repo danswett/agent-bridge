@@ -84,7 +84,9 @@ public sealed class ActionlintFindingsTests : IDisposable
     {
         var lines = Ci.Select(l => l == "  publish:" ? $"  {job}:" : l).ToArray();
         var finding = Finding(file: $".github/workflows/{file}");
-        Pass(Run(new[] { Finding(), finding }, additionalFile: file, additionalLines: lines));
+        var result = Run(new[] { Finding(), finding }, additionalFile: file, additionalLines: lines);
+        Pass(result);
+        Assert.Contains($"::notice file=.github/workflows/{file},line=12,col=7,title=actionlint exception (#951)::{QueueError}{Environment.NewLine}", result.Text);
         foreach (var bad in new[] { Finding(file: $".github/workflows/{file}", line: 9), Finding(file: $".github/workflows/{file}", kind: "expression"), finding })
             Fail(Run(new[] { Finding(), finding, bad }), "title=actionlint");
         Fail(Run(new[] { Finding(), finding }, additionalFile: file, additionalLines: Ci), "title=actionlint syntax-check::");

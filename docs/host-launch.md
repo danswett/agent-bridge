@@ -144,8 +144,9 @@ once it is seen running and then gone, the usual 60-second drop applies. The lau
 replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
 `busy`; the handler writes an audit row for each request it evaluates (none for a remembered repeat; if the row cannot be written a
 refusal is still answered, and one made before the launcher is then recorded nowhere). Only the caller needs a recorded role. The other conditions on the session resumed are in
-[agent-resume.md](design/agent-resume.md). Today no session can call it: the host issues no session the
-`read+reply+launch` scope it requires.
+[agent-resume.md](design/agent-resume.md). A person's ticked new supported launch can now receive the required
+`read+reply+launch` scope at depth 0, but default-empty `agents.resume.roles` keeps resume off and on HOLD until trusted
+own-lane enforcement exists. No enabling step is supplied.
 
 ## Answering `launch.options` without a sessions scan of its own (#1527)
 
