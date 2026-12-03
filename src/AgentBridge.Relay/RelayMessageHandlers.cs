@@ -89,7 +89,9 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
         await reconcile.WaitAsync(lifetime.Token);
         try
         {
-            await RequireApprovalAsync(lifetime.Token);
+            try { await RequireApprovalAsync(lifetime.Token); }
+            catch (Exception e) when (e is IOException or TimeoutException)
+            { log.LogWarning("Relay message approval check unavailable"); return; }
             var heads = await queue.PendingAsync(peer.Account, peer.Device, lifetime.Token);
             var live = heads.Select(d => d.Message.Request).ToHashSet();
             foreach (var id in retries.Keys.Where(id => !live.Contains(id)).ToArray()) { retries.Remove(id); }

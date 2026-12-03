@@ -187,6 +187,44 @@ public class RelayMessageHandlersTests
         finally { lifetime.Cancel(); await worker; }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Transient_approval_failure_skips_the_tick_and_periodic_reconciliation_recovers(bool timeout)
+    {
+        var store = new Store(); var clock = new FakeTimeProvider(); var host = new Peer(Host);
+        var handler = Handler(store, host, clock); await Subscribe(handler);
+        var request = Guid.NewGuid(); await Put(Handler(store, new Peer(Sender)), request);
+        var reads = store.Reads; var checks = 0;
+        Exception failure = timeout ? new TimeoutException() : new IOException();
+        var attempted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnApproval = () =>
+        {
+            if (++checks == 1) { attempted.SetResult(); throw failure; }
+            if (checks == 2) { Assert.Equal(reads, store.Reads); Assert.Empty(host.Deliveries); }
+            return Task.CompletedTask;
+        };
+        var worker = handler.RunAsync();
+        try
+        {
+            clock.Advance(TimeSpan.FromSeconds(2)); await attempted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            clock.Advance(TimeSpan.FromSeconds(2)); await host.Offered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(request, Assert.Single(host.Deliveries).GetProperty("request").GetGuid());
+            Assert.False(worker.IsCompleted);
+        }
+        finally { host.Lifetime.Cancel(); await worker; }
+        Assert.True(worker.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task Unexpected_approval_failure_still_faults_the_periodic_worker()
+    {
+        var clock = new FakeTimeProvider(); var host = new Peer(Host); var handler = Handler(new Store(), host, clock);
+        await Subscribe(handler); host.OnApproval = () => throw new InvalidOperationException();
+        var worker = handler.RunAsync(); clock.Advance(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => worker.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
     [Fact]
     public async Task Only_approved_target_socket_can_ack_exact_session_and_failed_ack_commit_keeps_ciphertext()
     {
@@ -243,10 +281,12 @@ public class RelayMessageHandlersTests
     {
         public readonly MemoryRosterStore Inner = new();
         public bool Fail, FailRead, Conflict, Race;
+        public int Reads;
         int reads;
         readonly TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public async Task<StoredRoster?> ReadAsync(string name, CancellationToken ct)
         {
+            Reads++;
             if (FailRead) { throw new IOException(); }
             var snapshot = await Inner.ReadAsync(name, ct);
             if (Race && Interlocked.Increment(ref reads) <= 2)
