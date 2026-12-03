@@ -1,5 +1,13 @@
 # Person-issued fleet launch and stop grants
 
+**Superseded fleet design direction, December 1, 2026, 21:35 PT:**
+[5054](https://github.com/danswett/agent-bridge/issues/5054) replaces per-process
+fleet grants with default-off standing lead-role permission. The 21:40 amendment
+adds fenced lead successors; see [the replacement plan](fleet-launch-by-role.md).
+The contract below is historical design and a reference for existing enforcement,
+not the new issuance workflow. Until replacement admission is wired and tested,
+old host/wire checks remain binding; this notice authorizes no bypass or rollout.
+
 **Status: design contract; implementation in progress, brief 246, updated November 21, 2026 (Pacific Time).**
 No code, grant issuance, policy change, rollout or tool retirement is authorized
 by this document. Implementation needs separately assigned briefs and review.
@@ -73,7 +81,8 @@ Reuse these mechanisms, not parallel launchers or stopping code:
   Lite presence alone does **not** authorize remote launch or stop.
 - `src/AgentBridge.Host/GateLaunchAudit.cs`: durable request binding, intent
   before launch, terminal outcome and incomplete-audit refusal.
-- `src/AgentBridge.Host/Fleet/FleetLaunchNames.cs`: fixed SG name validation
+- `src/AgentBridge.Host/Fleet/FleetLaunchNames.cs`: generic name validation
+  (1-64 ASCII `A-Za-z0-9 _.+()-`, no surrounding whitespace, using `FleetNames.IsValidName`)
   and pending/live collision checks. Display names are not caller credentials.
 - https://github.com/danswett/agent-bridge/pull/3526 at
   `8f986677448e58f14816974699db5bf26e2e7e58`: proposed `LiteLaunchLog`,
@@ -82,7 +91,10 @@ Reuse these mechanisms, not parallel launchers or stopping code:
 
 This contract supersedes the older AP1 design's unconditional prohibition on
 agent stop only for the explicit granted path. It does not silently expand AP1
-launch permissions or implement the paused role-identity design.
+launch permissions or implement the role-identity design. The
+[Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026) unpauses display-role metadata,
+canonical successor-stable role-ID/presentation binding and role-addressed routing;
+holder authority, grants and autonomous succession remain paused.
 
 ## Grant shape
 

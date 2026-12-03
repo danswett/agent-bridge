@@ -1,3 +1,6 @@
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
+
 namespace AgentBridge.Quality.Tests;
 
 public class CatalogTests
@@ -45,6 +48,13 @@ public class CatalogTests
     [InlineData("docs/protocol/vectors/signed-command.json", "host")]
     [InlineData(".github/actions/install-trivy/action.yml", "container-scan")]
     [InlineData(".github/actions/playwright-system-packages/download.sh", "playwright-apt")]
+    [InlineData("tools/AgentBridge.Quality/ReleaseManifestCommand.cs", "beta-release-manifest")]
+    [InlineData("tests/AgentBridge.Quality.Tests/ReleaseManifestCommandTests.cs", "beta-release-manifest")]
+    [InlineData("build/app-channels.ps1", "beta-release-manifest")]
+    [InlineData("tools/AgentBridge.Quality/StalePwaCommand.cs", "stale-pwa")]
+    [InlineData("tests/AgentBridge.Quality.Tests/StalePwaCommandTests.cs", "stale-pwa")]
+    [InlineData("tests/AgentBridge.Quality.Tests/StalePwaWorkflowTests.cs", "stale-pwa")]
+    [InlineData(".github/workflows/stale-pwa.yml", "stale-pwa")]
     [InlineData("spikes/s2-noise-interop/dotnet/Noise.cs", "pwa-e2e")]
     [InlineData("spikes/s2-noise-interop/web/noise-p256.js", "pwa-e2e")]
     [InlineData("spikes/s6-tpm-keys/src/DeviceKeys.cs", "pwa-e2e")]
@@ -85,6 +95,25 @@ public class CatalogTests
 
         Assert.Equal("full", selection.Mode);
         Assert.Equal(catalog.Suites.Where(s => s.Ring <= 1).Select(s => s.Id), Fixture.Ids(selection));
+    }
+
+    [Fact]
+    public void Every_linked_selector_source_is_inside_the_independent_selection_boundary()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var project = Path.Combine(root, "tools", "AgentBridge.Quality");
+        var roots = Assert.Single(File.ReadLines(Path.Combine(root, ".github", "workflows", "ci.yml")),
+            line => line.TrimStart().StartsWith("$roots = '", StringComparison.Ordinal)).Split('\'')[1];
+        var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
+        var owners = File.ReadAllLines(Path.Combine(root, ".github", "CODEOWNERS"));
+        foreach (var include in XDocument.Load(Path.Combine(project, "AgentBridge.Quality.csproj")).Descendants("Compile").Attributes("Include"))
+        {
+            var file = Path.GetRelativePath(root, Path.GetFullPath(include.Value.Replace('\\', '/'), project)).Replace('\\', '/');
+            if (file.StartsWith("tools/AgentBridge.Quality/", StringComparison.Ordinal)) continue;
+            Assert.Matches(new Regex(roots, RegexOptions.IgnoreCase), file);
+            Assert.Contains(file, catalog.GlobalTriggers);
+            Assert.Contains(owners, line => Regex.IsMatch(line, $"^/{Regex.Escape(file)}\\s+@danswett\\s*$"));
+        }
     }
 
     [Fact]

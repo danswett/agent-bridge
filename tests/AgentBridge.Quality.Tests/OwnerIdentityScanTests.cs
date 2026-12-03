@@ -39,23 +39,20 @@ public class OwnerIdentityScanTests
     [InlineData("Copyright (c) 2026 Dan Swett. Licensed under the AGPL")]
     public void Detector_allows_fixtures_and_plain_prose(string line) => Assert.False(Hit(line));
 
-    // The rehearsal script refuses without the sign-in it belongs to, and the owner runs it (#4273 review): the soak that calls it must pass it
-    // on, or -Prepare, -Start and -Finish stop at the guard (-Finish would leave both VMs billing), and the owner's docs must say how to set it.
+    // Pin the subscription's account across every soak call, including -Finish, so the guard cannot strand running VMs.
     [Fact]
-    public void The_soak_reads_the_azure_user_from_the_environment_passes_it_to_every_rehearsal_call_and_refuses_up_front_without_one()
+    public void The_soak_resolves_the_azure_user_passes_it_to_every_rehearsal_call_and_has_no_owner_step()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var soak = File.ReadAllLines(Path.Combine(root, "build", "shadow-soak-vm.ps1"));
         var calls = soak.Where(line => line.Contains("& $vmScript", StringComparison.Ordinal)).ToList();
         Assert.NotEmpty(calls);
         Assert.All(calls, line => Assert.Contains("@who", line));
-        // From the environment only (#4241): no soak parameter takes the address, so no command line has to carry it.
-        Assert.Contains(soak, line => line.Contains("$who = @{ ExpectedAzureUser = $env:AGENT_BRIDGE_REHEARSAL_AZURE_USER", StringComparison.Ordinal));
+        Assert.Contains(soak, line => line.Contains("$who = @{ ExpectedAzureUser = (& (Join-Path $PSScriptRoot 'resolve-rehearsal-azure-user.ps1') -Subscription $Subscription -AzureConfigDir $AzureConfigDir)", StringComparison.Ordinal));
         Assert.DoesNotContain(soak, line => line.Contains("[string] $ExpectedAzureUser", StringComparison.Ordinal));
-        Assert.Contains(soak, line => line.Contains("if (-not $env:AGENT_BRIDGE_REHEARSAL_AZURE_USER", StringComparison.Ordinal));
     }
 
-    // The owner's plain, one-time step is in Windows settings; no doc asks the owner to type the address into a command (#4241).
+    // Optional account overrides use Windows settings, not an address on a command line.
     [Theory]
     [InlineData("docs/parity-checklist.md")]
     [InlineData("docs/host-shadow.md")]
@@ -69,7 +66,7 @@ public class OwnerIdentityScanTests
     }
 
     [Fact]
-    public void The_parity_checklist_tells_the_owner_the_one_time_step_in_windows_settings()
+    public void The_parity_checklist_explains_the_optional_override_in_windows_settings()
     {
         var text = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "docs", "parity-checklist.md"));
         Assert.Contains("Edit environment variables for your account", text);
