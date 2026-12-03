@@ -157,7 +157,7 @@ public sealed class AgentLiteDeliveryTests
         await lane.Screens.RefreshAsync(Target);
         await lane.Resolve().Scheduler!.DeliverNextAsync(Target);
         Assert.Equal(revoked ? 0 : 1, f.Typed.Count);
-        if (!revoked) { Assert.False(f.Typed[0].RequireIdle); Assert.Contains("pri=urgent", f.Typed[0].Text); }
+        if (!revoked) { Assert.False(f.Typed[0].RequireIdle); Assert.Contains("not typed by your user] hi", f.Typed[0].Text); }
         if (exhausted)
         {
             var next = urgent with { Body = urgent.Body with { Request = Guid.NewGuid().ToString() } };
@@ -189,7 +189,7 @@ public sealed class AgentLiteDeliveryTests
             Assert.Empty(f.Typed);
             f.Status = SessionStatus.Idle; await lane.Screens.RefreshAsync(Target);
             Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
-            Assert.Contains("pri=normal", Assert.Single(f.Typed).Text);
+            Assert.Contains("not typed by your user] hi", Assert.Single(f.Typed).Text);
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
