@@ -86,7 +86,7 @@ static class HaContractCommands
             static string Comparable(string text) => Regex.Replace(Regex.Replace(text.Replace("\r\n", "\n", StringComparison.Ordinal),
                 "\"commit\":\\s*\"[0-9a-f]{40}\"", "\"commit\": \"<commit>\"", RegexOptions.IgnoreCase),
                 "\"dirty\":\\s*(true|false)", "\"dirty\": \"<dirty>\"", RegexOptions.IgnoreCase);
-            CheckOutputs(destination, fixtures);
+            foreach (var source in new[] { fixtures, recorded }) CheckOutputs(destination, source);
             foreach (var directory in new[] { "pinned", "upstream" })
             {
                 var path = Path.Combine(destination, directory);

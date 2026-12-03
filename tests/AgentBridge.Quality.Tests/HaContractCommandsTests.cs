@@ -178,15 +178,15 @@ public sealed class HaContractCommandsTests : IDisposable
     [Theory, Trait("Category", "Process")]
     [InlineData("out")] [InlineData("out\\pinned")] [InlineData("out\\upstream")] [InlineData("ancestor")]
     [InlineData("out\\pinned\\ha-contract.json")] [InlineData("out\\upstream.txt")] [InlineData("out\\summary.md")] [InlineData("out\\contract.diff")]
-    [InlineData("fixtures-alias")] [InlineData("fixtures-ancestor")] [InlineData("fixtures-output-alias")]
+    [InlineData("fixtures-alias")] [InlineData("fixtures-ancestor")] [InlineData("fixtures-output-alias")] [InlineData("recorded-output-alias")]
     public void Linked_outputs_are_refused_before_any_write(string link)
     {
         var before = HaContractCommands.Names.Select(name => Read("fixtures\\" + name)).ToArray();
-        if (link is "out\\pinned\\ha-contract.json" or "fixtures-output-alias") Directory.CreateDirectory(At("out\\pinned")); if (File.Exists(At(link))) File.Delete(At(link));
-        if (link == "fixtures-output-alias") foreach (var name in HaContractCommands.Names) File.Copy(At("fixtures\\" + name), At("out\\pinned\\" + name));
+        if (link is "out\\pinned\\ha-contract.json" or "fixtures-output-alias" or "recorded-output-alias") Directory.CreateDirectory(At("out\\pinned")); if (File.Exists(At(link))) File.Delete(At(link));
+        if (link.EndsWith("-output-alias", StringComparison.Ordinal)) foreach (var name in HaContractCommands.Names) File.Copy(At("fixtures\\" + name), At("out\\pinned\\" + name));
         var fixtureAlias = link.StartsWith("fixtures", StringComparison.Ordinal);
         var fixture = link == "fixtures-ancestor" ? link + "\\fixtures" : fixtureAlias ? link : "fixtures";
-        var target = link == "fixtures-ancestor" ? directory : At(link == "fixtures-output-alias" ? "out\\pinned" : "fixtures");
+        var target = link == "fixtures-ancestor" ? directory : At(link.EndsWith("-output-alias", StringComparison.Ordinal) ? "out\\pinned" : "fixtures");
         if (link == "out") Directory.Delete(At("out"), true);
         if (OperatingSystem.IsWindows())
         {
@@ -198,10 +198,10 @@ public sealed class HaContractCommandsTests : IDisposable
         try
         {
             using var output = new StringWriter();
-            Assert.Equal(1, HaContractCommands.Compare(["--recorded", At("recorded"), "--fixtures", At(fixture),
+            Assert.Equal(1, HaContractCommands.Compare(["--recorded", At(link == "recorded-output-alias" ? link : "recorded"), "--fixtures", At(fixture),
                 "--upstream", Commit, "--out-dir", At(fixtureAlias && link != "fixtures-output-alias" ? "fixtures\\nested" : link == "ancestor" ? "ancestor\\new" : "out")], output));
-            Assert.Contains(fixtureAlias ? "must not overwrite input fixtures" : "linked paths", output.ToString());
-            Assert.Equal(before, HaContractCommands.Names.Select(name => Read(Path.Combine(fixture, name))));
+            Assert.Contains(fixtureAlias || link == "recorded-output-alias" ? "must not overwrite input fixtures" : "linked paths", output.ToString());
+            Assert.Equal(before, HaContractCommands.Names.Select(name => Read(Path.Combine(link == "recorded-output-alias" ? link : fixture, name))));
             Assert.Equal(8, Directory.GetFileSystemEntries(At("fixtures")).Length);
         }
         finally { Directory.Delete(At(link)); }
