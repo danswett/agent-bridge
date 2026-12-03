@@ -2196,6 +2196,12 @@ machine, online ones first, then the account's offline machines (#213):
   start (#1064). The host's reason
   is never on the row: it is the line's tooltip and its accessible description, both reasons
   where there are two. No device id on the row.
+  In Windows, the count and Running both say "Not confirmed yet" until a connected,
+  online machine has a complete snapshot confirmed after any connection loss or event gap,
+  with no discovery hold. This applies to this machine too; retained counts are not current
+  measurements. A hold makes the count unknown immediately without showing "Discovery held"
+  or its reason before the existing two-minute threshold. Confirmed zero keeps "0 sessions"
+  on line 2 and "No sessions running" in Running; positive counts keep their existing words.
 - **Inside the row, under its two lines, in its text column:** the machine's updates (what its
   app found, how the last update ended, Check and Install) and, for an offline machine, Forget.
   Its update line shows a "Needs you" line from the host (#800) in any phase, in the host's words.
