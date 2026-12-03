@@ -63,9 +63,10 @@ public static class SendCommands
                 (!Guid.TryParseExact(reply.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
             var exit = reply.Outcome switch
             {
-                "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" => 2,
+                "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" or "discarded" => 2,
                 "refused" or "off" or "undeliverable" => 1, _ => throw new JsonException(),
             };
+            if (reply.Outcome == "discarded") { reply = reply with { Code = null }; }
             output.WriteLine(JsonSerializer.Serialize(reply, ProtocolJson.Options));
             return exit;
         }
