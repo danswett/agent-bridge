@@ -21,9 +21,21 @@ the current host lane: sender display, queued time/age, priority, normalized bod
 size and first-line preview. See [the read contract](protocol/v1-sessions.md#sessionget).
 This is observation only: no dispatch, admission, journal write or authority changes.
 The existing lane must already be built and enabled; otherwise availability is false.
-Previews remain memory-only and disappear on restart. The journal contains metadata,
-not queued text; authenticated protected payloads restore eligible never-handed-off
-messages as described below. Fleet-wide registry propagation remains deferred.
+The read projects session-indexed pending journal records with loaded authenticated payloads,
+without scanning other sessions or retained terminal history; normal
+startup recovery restores eligible never-handed-off messages, previews and explicit
+full text after restart. `durable` is true only with recoverable protected payloads
+for every pending entry and a certain journal; memory-only offers or unloaded journal
+entries keep it false. Unavailable payloads are excluded from the count and messages.
+Recovered previews use the first 160 UTF-8 bytes of the saved normalized body,
+not the original first line: line boundaries are not persisted.
+The journal contains metadata, not queued text. Pages expose the complete count and
+an opaque `next` cursor (`queueCursor` on the next read), at most 20 entries/8 KiB.
+Queue changes invalidate cursors. `queueRequest` selects one pending UUID's complete
+normalized `text`, never with a cursor and never in ordinary reads or subscriptions;
+nonpending requests and text exceeding the 8 KiB queue JSON budget fail explicitly.
+All existing person-only gates apply to pages and full text; reads never open a
+journal or initiate recovery. Fleet-wide registry propagation remains deferred.
 No UI or queue actions are added.
 
 ## Never-full lanes (https://github.com/danswett/agent-bridge/issues/4877)
