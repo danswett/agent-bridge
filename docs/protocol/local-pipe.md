@@ -478,10 +478,6 @@ Assistant, which would bypass the stopped lane. An already built lane preserves
 authenticated prior UUID outcomes; a cold stopped lane does not open history,
 so its refusal says nothing about an earlier attempt.
 
-A sender exception or cancellation after dispatch writes an `unconfirmed` terminal audit
-and returns `unconfirmed` with code `senderError` and an empty request (no relay receipt
-was obtained), never a pre-send refusal. Do not retry or resend.
-
 A script's credential is checked against the host's stable machine ID even while the
 relay is detached. A live, correctly bound script sending to a pinned peer then receives
 `undeliverable`, not `refused/credential`; expired, revoked or misbound credentials remain refused.
@@ -502,9 +498,10 @@ target and text hash/byte length. Free-form sender codes are not logged. If this
 returns false or throws, the caller receives
 `refused: auditUnwritable: the terminal agent audit outcome could not be written; the message may have been sent`,
 not a successful reply; the host does not resend. A sender exception or cancellation
-is recorded as `unconfirmed` before being rethrown, without logging exception text:
-delivery cannot be established. If that terminal append fails, `auditUnwritable`
-takes precedence over the sender error.
+is recorded and returned as `unconfirmed` with `senderError` and an empty request,
+without logging exception text. Receiver `deliveryFailed` also becomes `unconfirmed`,
+preserving code and request: delivery may have happened; never resend. If that terminal
+append fails, `auditUnwritable` takes precedence over the sender error.
 See [the audit log](../host-config.md#the-agent-audit-log).
 
 ### The MCP server (`mcp/`)
@@ -526,8 +523,9 @@ are checked (types, 16 KiB text) before any pipe call. `machine` arguments are i
 The .NET stdio server (`agent-bridge-host mcp`) also resolves a non-local
 `reply_to_agent_session` ID through `fleet.find`, then sends once through `agent.send`
 on the same authenticated agent connection. Only one live, matching own-account
-target is accepted; local node and short aliases resolve locally first. Names, ambiguous,
-incomplete, unverified and offline matches never send. The `agent.send` hello capability exposes this remote path without granting
+target on another machine is accepted; local node and short aliases resolve locally first.
+Self-machine targets, unknown local machine identity, names, ambiguous, incomplete,
+unverified and offline matches never send. The `agent.send` hello capability exposes this remote path without granting
 `sessions.reply`; local person-only replies remain refused for agents.
 The host enforces C3 same-person scope and writes the calling credential's
 attempt and terminal audit records. Remote text keeps `agent.send`'s 4096-character

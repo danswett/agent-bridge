@@ -12,6 +12,7 @@ namespace AgentBridge.Host.Mcp;
 // What the tools need of a host: one request over its pipe. McpHost is the real one; tests have fakes.
 public interface IMcpCalls
 {
+    string? MachineId => null;
     Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default);
 }
 
@@ -155,9 +156,10 @@ public static class McpTools
                 || target is null || target["online"] is not JsonValue online || !online.TryGetValue<bool>(out var live) || !live
                 || Text(target, "trust") != LiteFleetRoster.Trust || !FleetSessionMatch.Active(Text(target, "state") ?? "")
                 || machine is null || !Wire.IsDeviceId(machine) || node is not { Length: 29 } || !FleetSessionMatch.IsId(node)
+                || !Wire.IsDeviceId(host.MachineId) || string.Equals(machine, host.MachineId, StringComparison.OrdinalIgnoreCase)
                 || !FleetSessionMatch.MatchesId(node, Text(target, "sessionId"), id))
             {
-                answer["reason"] = "fleet.find did not resolve one live matching own-account session; nothing was sent.";
+                answer["reason"] = "fleet.find did not resolve one live matching own-account session on another machine; nothing was sent.";
                 return answer;
             }
             // Same pipe, same agent credential: agent.send owns scope, receiver fences and both audit records.

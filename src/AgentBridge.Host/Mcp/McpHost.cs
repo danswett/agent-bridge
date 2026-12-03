@@ -40,6 +40,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
     }
 
     public HelloResult Hello { get; }
+    public string? MachineId => Hello.Machine.Id;
     // The agent principal the host accepted, or null: an unattributed connection, for which the host decides what is allowed.
     public string? Principal { get; }
     public bool Has(string capability) => capabilities.Contains(capability);

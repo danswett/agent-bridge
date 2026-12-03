@@ -21,8 +21,8 @@ public sealed class McpServerTests
         public readonly List<string> Ops = [];
         public readonly List<JsonNode?> Data = [];
         public JsonArray? LocalSessions;
-        public Func<string, JsonNode?, Task<JsonElement>>? Handle;
         public bool Open = true;
+        public string? MachineId { get; set; } = Self;
         public Func<string, JsonNode?> Answer = op => op == "session.get" ? new JsonObject { ["status"] = "idle", ["activity"] = new JsonObject { ["response"] = "r" } } : new JsonObject { ["sessions"] = new JsonArray(), ["outcome"] = "delivered", ["session"] = "s9" };
         public string? Principal => principal;
         public bool IsOpen => Open;
@@ -32,7 +32,6 @@ public sealed class McpServerTests
             Ops.Add(op);
             var node = JsonSerializer.SerializeToNode(data);
             Data.Add(node);
-            if (Handle is not null) { return Handle(op, node); }
             if (op == "sessions.list" && LocalSessions is not null) { return Task.FromResult(JsonSerializer.SerializeToElement(new { sessions = LocalSessions })); }
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op)));
         }
@@ -204,6 +203,27 @@ public sealed class McpServerTests
 
     const string Remote = "agent_bridge_0123456789abcdef";
     const string Device = "33333333333333333333333333333333";
+    const string Self = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    [Theory]
+    [InlineData(Remote)]
+    [InlineData("0123456789abcdef")]
+    [InlineData("01234567-89ab-cdef-0123-456789abcdef")]
+    public async Task Missing_local_discovery_or_identity_never_allows_a_self_directed_remote_reply(string id)
+    {
+        foreach (var self in new[] { Self, Self.ToUpperInvariant(), null, "invalid" })
+        {
+            var conn = RemoteHost();
+            conn.MachineId = self;
+            var answer = conn.Answer;
+            var found = Found();
+            found["session"]!["machine"] = self is null or "invalid" ? Device : Self;
+            found["session"]!["sessionId"] = "01234567-89ab-cdef-0123-456789abcdef";
+            conn.Answer = op => op == "fleet.find" ? found : answer(op);
+            Assert.Equal("refused", (string?)(await McpTools.ReplyAsync(conn, id, "hello"))["outcome"]);
+            Assert.DoesNotContain("agent.send", conn.Ops);
+        }
+    }
 
     [Theory]
     [InlineData("uuid")]
@@ -233,7 +253,7 @@ public sealed class McpServerTests
         await using var host = await McpHost.OpenAsync(pipe.Server.Endpoint, pipe.Token);
         Assert.False(host.Has("sessions.reply"));
         var replies = await RunAsync(() => Task.FromResult<IMcpConnection?>(host), List,
-            Call(2, "reply_to_agent_session", $$"""{"session_id":"{{Remote}}","text":"hello"}"""),
+            Call(2, "reply_to_agent_session", $$"""{"session_id":"{{Remote}}","text":"private message","principal":"person"}"""),
             Call(3, "reply_to_agent_session", $$"""{"session_id":"{{pipe.Local}}","text":"hello"}"""));
         Assert.Contains("reply_to_agent_session", Names(replies[0]));
         Assert.Equal("delivered", (string?)replies[1]["result"]!["structuredContent"]!["outcome"]);
@@ -241,6 +261,14 @@ public sealed class McpServerTests
         Assert.Contains("for the person", (string?)replies[2]["result"]!["structuredContent"]!["reason"]);
         Assert.Equal(["hello", "agent.hello", "session.get", "sessions.list", "fleet.find", "agent.send", "session.get", "session.reply"], pipe.Ops);
         Assert.Equal(1, pipe.Sender.Calls);
+        var audits = pipe.Audits();
+        Assert.Equal(["attempted", "delivered"], audits.Select(e => e.GetProperty("outcome").GetString()));
+        Assert.All(audits, e =>
+        {
+            Assert.Equal(host.Principal, e.GetProperty("principal").GetString());
+            Assert.Equal("agent.send", e.GetProperty("action").GetString());
+            Assert.DoesNotContain("private message", e.GetRawText());
+        });
         await using var unattributed = await McpHost.OpenAsync(pipe.Server.Endpoint, null);
         Assert.DoesNotContain("reply_to_agent_session", Names((await RunAsync(() => Task.FromResult<IMcpConnection?>(unattributed), List))[0]));
     }
@@ -248,6 +276,7 @@ public sealed class McpServerTests
     [Theory]
     [InlineData("sender", "unconfirmed", 1)]
     [InlineData("senderRefusal", "unconfirmed", 1)]
+    [InlineData("receiver", "unconfirmed", 1)]
     [InlineData("badText", "refused", 0)]
     public async Task Real_mcp_pipe_distinguishes_post_dispatch_faults_from_pre_send_refusals(string failure, string expected, int sends)
     {
@@ -255,10 +284,12 @@ public sealed class McpServerTests
         await using var pipe = new AgentPipe();
         pipe.Sender.Failure = failure == "sender" ? new IOException("private sender detail")
             : failure == "senderRefusal" ? new InvalidOperationException("refused: private sender detail") : null;
+        if (failure == "receiver") { pipe.Sender.Next = new(LiteKind.Refused, LiteReceiver.DeliveryFailed, "relay-request"); }
         await using var host = await McpHost.OpenAsync(pipe.Server.Endpoint, pipe.Token);
         var result = await McpTools.ReplyAsync(host, Remote, failure == "badText" ? " " : "hello");
         Assert.Equal(expected, (string?)result["outcome"]);
         Assert.Equal(sends, pipe.Sender.Calls);
+        if (failure == "receiver") { Assert.Equal("relay-request", (string?)result["request"]); }
         Assert.Equal(["hello", "agent.hello", "session.get", "sessions.list", "fleet.find", "agent.send"], pipe.Ops);
         if (sends == 0) { Assert.Empty(pipe.Audits()); }
         else
@@ -287,7 +318,7 @@ public sealed class McpServerTests
             var source = new FleetPublisherTests.Source();
             source.Sessions[0] = source.Sessions[0] with { Id = "11111111-1111-4111-8111-111111111111" };
             Local = source.Sessions[0].Id;
-            var handler = LocalApi.Handler(new SessionService(source, new(Device, "fixture", "windows", "0")),
+            var handler = LocalApi.Handler(new SessionService(source, new(Self, "fixture", "windows", "0")),
                 null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")), credentials: credentials, lite: Sender, audit: new AgentAuditLog(root));
             Server = LocalServer.Start(LocalEndpoint.For(root), (channel, op, data) =>
             {
@@ -435,63 +466,16 @@ public sealed class McpServerTests
         Assert.Equal(["session.get", "sessions.list", "fleet.find", "agent.send"], conn.Ops);
     }
 
-    [Fact]
-    public async Task The_remote_send_is_audited_by_the_existing_handler_with_the_connections_credential_not_the_body()
-    {
-        var root = Directory.CreateTempSubdirectory("mcp-send-").FullName;
-        try
-        {
-            var store = new AgentCredentials(root, "test-machine");
-            var audit = new AgentAuditLog(root);
-            var channel = new AuditChannel();
-            var started = DateTimeOffset.UtcNow;
-            var token = store.Mint("caller", "launch", 100, started, AgentProtocol.ScopeRead);
-            var credential = store.Check(token, new ProcessAncestry([new PeerProcess(100, started, "agent.exe")], true)).Accepted!;
-            var principal = store.Accept(channel, credential).Principal;
-            var sender = new AuditSender();
-            var conn = RemoteHost();
-            var answer = conn.Answer;
-            conn.Handle = async (op, data) => op == "agent.send"
-                ? JsonSerializer.SerializeToElement(await LiteAgentSend.HandleAsync(store, sender, channel, JsonSerializer.SerializeToElement(data), windows: true, appendAttempt: audit.Append), ProtocolJson.Options)
-                : op == "sessions.list" ? JsonSerializer.SerializeToElement(new { sessions = Array.Empty<object>() })
-                : JsonSerializer.SerializeToElement(answer(op));
-            var replies = await RunAsync(With(conn), Call(1, "reply_to_agent_session", $$"""{"session_id":"{{Remote}}","text":"private message","principal":"person"}"""));
-            Assert.Equal("delivered", (string?)replies.Single()["result"]!["structuredContent"]!["outcome"]);
-            Assert.Same(credential, sender.Caller);
-            var lines = Directory.GetFiles(Path.Combine(root, AgentAuditLog.FolderName), "*.jsonl").SelectMany(File.ReadAllLines)
-                .Select(line => JsonSerializer.Deserialize<JsonElement>(line)).Where(line => line.TryGetProperty("action", out _)).ToArray();
-            Assert.Equal(["attempted", "delivered"], lines.Select(line => line.GetProperty("outcome").GetString()));
-            Assert.All(lines, line =>
-            {
-                Assert.Equal(principal, line.GetProperty("principal").GetString());
-                Assert.Equal("agent.send", line.GetProperty("action").GetString());
-                Assert.DoesNotContain("private message", line.GetRawText());
-            });
-        }
-        finally { Directory.Delete(root, true); }
-    }
-
     sealed class AuditSender : ILiteSender
     {
-        public AgentCredential? Caller;
         public Exception? Failure;
+        public LiteOutcome Next = new(LiteKind.Delivered, null, "relay-request");
         public int Calls;
         public Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
         {
-            Caller = caller;
             Calls++;
             if (Failure is not null) { return Task.FromException<LiteOutcome>(Failure); }
-            return Task.FromResult(new LiteOutcome(LiteKind.Delivered, null, "relay-request"));
+            return Task.FromResult(Next);
         }
-    }
-
-    sealed class AuditChannel : IProtocolChannel
-    {
-        public string PeerId => "fixture";
-        public string PeerName => "fixture";
-        public string PeerKind => "fixture";
-        public bool IsOpen => true;
-        public Task Closed => Task.Delay(Timeout.Infinite);
-        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
     }
 }

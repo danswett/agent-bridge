@@ -270,6 +270,7 @@ public sealed class LiteAgentSendTests : IDisposable
     [Theory]
     [InlineData(LiteKind.Delivered, null, "delivered")]
     [InlineData(LiteKind.Refused, "busy", "refused")]
+    [InlineData(LiteKind.Refused, "deliveryFailed", "unconfirmed")]
     [InlineData(LiteKind.Undeliverable, null, "undeliverable")]
     [InlineData(LiteKind.Unconfirmed, null, "unconfirmed")]
     [InlineData(LiteKind.Off, null, "off")]
@@ -278,6 +279,7 @@ public sealed class LiteAgentSendTests : IDisposable
         sender.Next = new LiteOutcome(kind, code, "req1");
         var reply = Assert.IsType<LiteSendReply>(await Send(hello, Body));
         Assert.Equal(new LiteSendReply(name, code, "req1"), reply);
+        Assert.Equal(name, AuditLines()[1].GetProperty("outcome").GetString());
     }
 
     [Fact]
