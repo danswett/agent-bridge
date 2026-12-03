@@ -480,7 +480,9 @@ public sealed class RelayClient : IAsyncDisposable
                     // Empty: a text frame past even the roster's bound, dropped on the way in.
                     if (data.Length == 0) { continue; }
                     var j = JsonDocument.Parse(data).RootElement;
-                    if (data.Length > Wire.MaxFrame && j.GetProperty("t").GetString() is not ("roster" or "registry" or "registry-changed")) { throw new FrameTooLargeException(); }
+                    var messageType = j.GetProperty("t").GetString();
+                    var limit = messageType switch { "roster" => Wire.MaxRosterFrame, "registry" or "registry-changed" => RegistryStreamProtocol.MaxFrameBytes, _ => Wire.MaxFrame };
+                    if (data.Length > limit) { throw new FrameTooLargeException(); }
                     switch (j.GetProperty("t").GetString())
                     {
                         case "presence": ApplyPresence(j); break;
