@@ -1,7 +1,8 @@
 #Requires -Version 7.4
 <#
 .SYNOPSIS
-  The product-os pin (#4104, #4306): reads quality/plan.ps1 with the PowerShell parser and writes one line of JSON,
+  The product-os pin (#4104, #4306): parses PlanCommand.cs with PowerShell's bundled Roslyn, or legacy plan.ps1
+  with the PowerShell parser, and writes one line of JSON,
   { "problems": [...], "runners": [...] }; RunnerRouting.ProductOsProblems holds runners to ProductRunners.
   An allow-list: $runners is one [ordered] map of quoted constants; $productOs is written only as
   @($runners.Keys | Where-Object { <inert filter> } | ForEach-Object { $runners[$_] }); $outputs keys are constants,
@@ -16,6 +17,207 @@ using namespace System.Management.Automation.Language
 param([Parameter(Mandatory)] [string] $Plan)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ([IO.Path]::GetExtension($Plan) -ceq '.cs') {
+    Add-Type -AssemblyName Microsoft.CodeAnalysis.CSharp
+    $tree = [Microsoft.CodeAnalysis.CSharp.SyntaxFactory]::ParseCompilationUnit([IO.File]::ReadAllText((Resolve-Path -LiteralPath $Plan).Path))
+    $problems = [Collections.Generic.List[string]]::new()
+    $safe = [Collections.Generic.List[object]]::new()
+    function Cs-Text([string]$Text) { ([Microsoft.CodeAnalysis.CSharp.SyntaxFactory]::ParseTokens($Text) | Where-Object { $_.Text.Length } | ForEach-Object Text) -join ' ' }
+    function Cs-Pin($Nodes, [string]$Text) {
+        $nodes = @($Nodes)
+        if ($nodes.Count -ne 1 -or (Cs-Text $nodes[0].ToString()) -cne (Cs-Text $Text)) { $problems.Add("PlanCommand.cs must have exactly this source shape: $Text"); return }
+        $safe.Add($nodes[0])
+    }
+    function Cs-Safe($Node) {
+        foreach ($s in $safe) { if ($Node.Span.Start -ge $s.Span.Start -and $Node.Span.End -le $s.Span.End) { return $true } }
+        $false
+    }
+    $all = @($tree.DescendantNodes())
+    if ($tree.ContainsDirectives -or @($tree.GetDiagnostics()).Count) { $problems.Add('PlanCommand.cs has directives or syntax diagnostics') }
+    $classes = @($all | Where-Object { $_ -is [Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax] })
+    $spaces = @($all | Where-Object { $_ -is [Microsoft.CodeAnalysis.CSharp.Syntax.FileScopedNamespaceDeclarationSyntax] })
+    if ($tree.Members.Count -ne 1 -or $spaces.Count -ne 1 -or
+        $spaces[0].Name.ToString() -cne 'AgentBridge.Quality' -or $spaces[0].Members.Count -ne 1 -or
+        $spaces[0].Usings.Count -or $classes.Count -ne 1 -or
+        $classes[0].Identifier.ValueText -cne 'PlanCommand' -or $classes[0].Modifiers.ToString() -cne 'static' -or
+        $classes[0].BaseList -or $classes[0].TypeParameterList -or $classes[0].AttributeLists.Count) {
+        $problems.Add('PlanCommand.cs must contain only the static PlanCommand class in its original namespace')
+    }
+    $using = @($tree.Usings | ForEach-Object { Cs-Text $_.ToString() } | Sort-Object)
+    if (($using -join '|') -cne ((@('using System.Text;', 'using System.Text.Encodings.Web;', 'using System.Text.Json;', 'using System.Text.RegularExpressions;') | ForEach-Object { Cs-Text $_ } | Sort-Object) -join '|')) { $problems.Add('PlanCommand.cs changes its imports') }
+    foreach ($u in $tree.Usings) { $safe.Add($u) }
+    $fields = @($all | Where-Object { $_ -is [Microsoft.CodeAnalysis.CSharp.Syntax.FieldDeclarationSyntax] })
+    $methods = @($all | Where-Object { $_ -is [Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax] })
+    if ($classes.Count -eq 1 -and $classes[0].Members.Count -ne $fields.Count + $methods.Count) { $problems.Add('PlanCommand.cs adds a non-field/method member') }
+    $fieldPins = @(
+        'static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };',
+        'static readonly string[] Platforms = ["linux-x64", "win-x64", "win-arm64"];',
+        'static readonly string[] Runners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];',
+        'static readonly string[] AppInputs = ["AgentBridge.slnx", "nuget.config", "global.json", "**/Directory.Build.*", "**/Directory.Packages.props"];')
+    foreach ($pin in $fieldPins) { Cs-Pin @($fields | Where-Object { (Cs-Text $_.ToString()) -ceq (Cs-Text $pin) }) $pin }
+    $usage = @($fields | Where-Object { $_.Declaration.Variables.Count -eq 1 -and $_.Declaration.Variables[0].Identifier.ValueText -ceq 'Usage' })
+    if ($fields.Count -ne 5 -or $usage.Count -ne 1 -or $usage[0].Modifiers.ToString() -cne 'const' -or $usage[0].Declaration.Type.ToString() -cne 'string' -or $usage[0].Declaration.Variables[0].Initializer.Value -isnot [Microsoft.CodeAnalysis.CSharp.Syntax.LiteralExpressionSyntax]) { $problems.Add('PlanCommand.cs changes its constant help or fields') }
+    if ($usage.Count -eq 1) { $safe.Add($usage[0]) }
+    $pins = @'
+static string Serialize<T>(T value) => JsonSerializer.Serialize(value, Json);
+static string[] Split(IEnumerable<string> values) => values.SelectMany(v => Regex.Split(v, @"[,\s]+")).Where(v => v.Length > 0).ToArray();
+static bool Has(IEnumerable<string> values, string value) => values.Contains(value, StringComparer.OrdinalIgnoreCase);
+static bool WholeReason(string rule) => rule.StartsWith("global_triggers ", StringComparison.Ordinal) || rule.StartsWith("unclaimed path", StringComparison.Ordinal);
+static Dictionary<string, List<string>> Jobs(Selection selection) => Program.JobsOf(selection).GetValueOrDefault("ci.yml")?.ToDictionary(StringComparer.Ordinal) ?? [];
+static string Runner(string platform) => Runners[Array.IndexOf(Platforms, platform)];
+static string Cell(string text) => Regex.Replace(text.Replace("|", "\\|", StringComparison.Ordinal), "\\r?\\n", " ");
+static string Text(string text) => Cell(text).Replace("*", "\\*", StringComparison.Ordinal);
+static string Code(string text) => text.Length == 0 ? "" : "`" + Cell(text) + "`";
+static string Files(IEnumerable<string> files)
+{
+    var all = files.ToArray();
+    return string.Join(", ", all.Take(3).Select(Code)) + (all.Length > 3 ? $" (+{all.Length - 3} more)" : "");
+}
+internal static string[] OutputLines(Dictionary<string, string> outputs) {
+    var lines = outputs.Select(p => $"{p.Key}={p.Value}").ToArray();
+    if (lines.Any(l => l.IndexOfAny(['\r', '\n']) >= 0)) throw new ArgumentException("plan output holds a line break, which would write a second output line.");
+    return lines;
+}
+static void Write(IEnumerable<string> lines, string? path, TextWriter output) {
+    if (!string.IsNullOrEmpty(path)) File.AppendAllText(path, string.Join(Environment.NewLine, lines) + Environment.NewLine, new UTF8Encoding(false));
+    else foreach (var line in lines) output.WriteLine(line);
+}
+static IEnumerable<KeyValuePair<string, string[]>> Parse(IReadOnlyList<string> args) {
+    string[] flags = ["--fast-ring", "--pull-request", "--main-push", "--compare-ring1"];
+    string[] lists = ["--jobs", "--narrow", "--exclude-platform"];
+    string[] valued = ["--base", "--head", "--repo", "--ring", "--github-output", "--summary"];
+    for (var i = 0; i < args.Count; i++) {
+        var key = args[i];
+        if (flags.Contains(key)) { yield return new(key, []); continue; }
+        if (!lists.Contains(key) && !valued.Contains(key)) throw new ArgumentException($"Unknown plan option {key}.");
+        var values = new List<string>();
+        while (i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal) && (values.Count == 0 || lists.Contains(key))) values.Add(args[++i]);
+        if (values.Count == 0 || values.Any(string.IsNullOrEmpty)) throw new ArgumentException($"plan needs a value for {key}.");
+        yield return new(key, values.ToArray());
+    }
+}
+'@
+    $pinTree = [Microsoft.CodeAnalysis.CSharp.SyntaxFactory]::ParseCompilationUnit("static class Pins { $pins }")
+    $pinMethods = @($pinTree.DescendantNodes() | Where-Object { $_ -is [Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax] })
+    foreach ($p in $pinMethods) { Cs-Pin @($methods | Where-Object { $_.Identifier.ValueText -ceq $p.Identifier.ValueText }) $p.ToString() }
+    if ($methods.Count -ne $pinMethods.Count + 1) { $problems.Add('PlanCommand.cs changes its owned methods') }
+    $runs = @($methods | Where-Object { $_.Identifier.ValueText -ceq 'Run' })
+    if ($runs.Count -ne 1 -or -not $runs[0].Body) { throw 'PlanCommand.cs has no single block-bodied Run method' }
+    $run = $runs[0]
+    Cs-Pin @($run.ParameterList) '(IReadOnlyList<string> args, TextWriter output)'
+    if ((Cs-Text "$($run.AttributeLists) $($run.Modifiers) $($run.ReturnType) $($run.Identifier)") -cne (Cs-Text '[QualityCommand("plan", Usage)] internal static int Run')) { $problems.Add('PlanCommand.cs changes plan registration or Run signature') }
+    $prefix = @'
+{
+    if (args.Count == 1 && args[0] is "--help" or "-h") { output.WriteLine(Usage); return 0; }
+    var options = new Dictionary<string, string[]>(StringComparer.Ordinal);
+    foreach (var group in Parse(args))
+        if (!options.TryAdd(group.Key, group.Value)) throw new ArgumentException($"Duplicate option {group.Key}.");
+    string Need(string key) => options.TryGetValue(key, out var value) ? value[0] : throw new ArgumentException($"plan needs {key}.");
+    bool Flag(string key) => options.ContainsKey(key);
+    var baseRef = Need("--base");
+    var head = Need("--head");
+    _ = Need("--jobs");
+    var jobs = Split(options["--jobs"]);
+    var narrow = Split(options.GetValueOrDefault("--narrow") ?? []);
+    var excluded = options.GetValueOrDefault("--exclude-platform") ?? [];
+    var ring = Program.ParseRing(options.GetValueOrDefault("--ring")?.SingleOrDefault() ?? "1");
+    var fast = Flag("--fast-ring");
+    var compare = Flag("--compare-ring1");
+    if (fast && compare) throw new ArgumentException("--compare-ring1 is for a ring-2 run, not --fast-ring.");
+    if (fast) ring = 0;
+    if (compare && ring <= 1) throw new ArgumentException("--compare-ring1 needs a ring-2 or later run.");
+    var root = options.GetValueOrDefault("--repo")?.Single() ?? ChangedFiles.RepoRoot(Directory.GetCurrentDirectory());
+    var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
+    var graph = ProjectGraph.Load(root);
+    var errors = catalog.Validate(graph.CsprojCount).Where(p => p.Kind != "tier").ToArray();
+    if (errors.Length > 0) throw new FormatException("quality/catalog.yml breaks its schema: " + errors[0].Message);
+    var (files, mergeBase) = ChangedFiles.Since(root, baseRef, head);
+    var selector = new Selector(catalog, graph);
+    var selection = selector.Select(files, ring, fast ? "linux-x64" : null);
+    var ci = Jobs(selection);
+    var docsOnly = Flag("--pull-request") && selection.DocumentationOnly;
+    var whole = !docsOnly && selection.Mode is "full" or "everything";
+    var product = selection.Suites.Where(s => Has(ci.GetValueOrDefault("product") ?? [], s.Suite.Id)).ToArray();
+    var projects = product.Select(s => s.Suite.Project).OfType<string>().Order(StringComparer.CurrentCultureIgnoreCase).Distinct(StringComparer.CurrentCultureIgnoreCase).ToArray();
+    var productPlatforms = product.SelectMany(s => s.Suite.Platforms).ToArray();
+    var os = Platforms.Where(p => (whole || Has(productPlatforms, p)) && (!fast || p == "linux-x64") && !Has(excluded, p)).Select(Runner).ToArray();
+    if (os.Length == 0 && product.Length > 0) os = Platforms.Where(p => !fast || p == "linux-x64").Select(Runner).ToArray();
+    var ring1 = ring > 1 && (narrow.Length > 0 || compare) ? selector.Select(files, 1) : null;
+    var ring1Ci = ring1 is null ? [] : Jobs(ring1);
+    var packaging = ring1 is not null && ChangedFiles.Git(root, "diff", "--name-only", $"{baseRef}...{head}").Split('\n', StringSplitOptions.TrimEntries).Any(f =>
+        f.Equals(".github/workflows/ci.yml", StringComparison.OrdinalIgnoreCase) || f.StartsWith(".github/actions/install-trivy/", StringComparison.OrdinalIgnoreCase));
+    bool Own(string job) => packaging && Has(["app", "app-installer"], job) || ring1!.Suites.Any(s =>
+        Has(ring1Ci.GetValueOrDefault(job) ?? [], s.Suite.Id) && s.Reasons.Any(r =>
+            !r.Rule.StartsWith("unclaimed path", StringComparison.Ordinal) &&
+            (!r.Rule.StartsWith("global_triggers ", StringComparison.Ordinal) || Has(AppInputs, r.Rule["global_triggers ".Length..]))));
+    var outputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    foreach (var job in jobs) {
+        var runs = Has(narrow, job) && ring1 is not null ? Own(job) : ci.ContainsKey(job);
+        if (Flag("--main-push") && job.Equals("product", StringComparison.OrdinalIgnoreCase) && !whole && selection.NonProductOnly) runs = false;
+        if (docsOnly && Has(["product", "app", "app-installer"], job)) runs = false;
+        outputs[job] = runs ? "true" : "false";
+    }
+    var tiers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    var postMerge = selection.PostMergeJobs.Order(StringComparer.Ordinal).ToArray();
+    foreach (var job in jobs) tiers[job] = postMerge.Contains(job, StringComparer.Ordinal) ? "post-merge" : "blocking";
+    foreach (var name in postMerge) tiers[name] = "post-merge";
+    outputs["suites"] = Serialize(selection.Suites.Select(s => s.Suite.Id).ToArray());
+    outputs["test-projects"] = Serialize(projects);
+    outputs["whole-solution"] = whole ? "true" : "false";
+    outputs["product-os"] = Serialize(os);
+    outputs["test-filter"] = ring == 0 ? string.Join('&', RingCommand.Ring0Exclusions) : "";
+    outputs["tiers"] = Serialize(tiers);
+    var lines = OutputLines(outputs);
+}
+'@
+    $expected = [Microsoft.CodeAnalysis.CSharp.SyntaxFactory]::ParseStatement($prefix)
+    for ($i = 0; $i -lt $expected.Statements.Count; $i++) {
+        Cs-Pin @($run.Body.Statements | Select-Object -Skip $i -First 1) $expected.Statements[$i].ToString()
+    }
+    $tails = @('Write(lines, options.GetValueOrDefault("--github-output")?.Single() ?? Environment.GetEnvironmentVariable("GITHUB_OUTPUT"), output);', 'Write(md, options.GetValueOrDefault("--summary")?.Single() ?? Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY"), output);', 'return 0;')
+    for ($i = 0; $i -lt $tails.Count; $i++) {
+        Cs-Pin @($run.Body.Statements | Select-Object -Skip ($run.Body.Statements.Count - $tails.Count + $i) -First 1) $tails[$i]
+    }
+    $locals = @($all | Where-Object { $_ -is [Microsoft.CodeAnalysis.CSharp.Syntax.VariableDeclaratorSyntax] -and -not (Cs-Safe $_) })
+    if (($locals.Identifier.ValueText | Sort-Object) -join ',' -cne 'legs,md,prJobs,tier,whys') { $problems.Add('PlanCommand.cs changes its presentation locals, which could alias an output or shadow a helper') }
+    foreach ($n in $all | Where-Object { $_ -is [Microsoft.CodeAnalysis.CSharp.Syntax.ForEachStatementSyntax] -and -not (Cs-Safe $_) }) {
+        if ($n.Identifier.ValueText -cnotin @('g', 'job', 's') -or $n.Type.ToString() -cne 'var') { $problems.Add('PlanCommand.cs changes a presentation loop variable') }
+    }
+    $calls = 'Add', 'AddRange', 'Text', 'Min', 'Count', 'SelectMany', 'WholeReason', 'GroupBy', 'OrderBy', 'Code', 'Files', 'Order', 'Distinct', 'GetValueOrDefault', 'IsNullOrEmpty', 'Select', 'Where', 'StartsWith', 'Join', 'Has', 'ToArray'
+    $names = @(
+        'Add', 'AddRange', 'baseRef', 'ci', 'Code', 'compare', 'Count', 'CurrentCultureIgnoreCase', 'Distinct',
+        'docsOnly', 'f', 'fast', 'files', 'Files', 'g', 'GetValueOrDefault', 'GroupBy', 'Has', 'head', 'Id', 'IsNullOrEmpty',
+        'j', 'job', 'jobs', 'Join', 'Key', 'Keys', 'legs', 'Length', 'Math', 'md', 'mergeBase', 'Min', 'Mode',
+        'Order', 'OrderBy', 'Ordinal', 'OrdinalIgnoreCase', 'os', 'outputs', 'p', 'postMerge', 'prJobs',
+        'projects', 'r', 'Reasons', 'ring', 'ring1', 'ring1Ci', 'Rule', 's', 'Select', 'selection', 'SelectMany',
+        'StartsWith', 'Status', 'StringComparer', 'StringComparison', 'Suite', 'Suites', 'Text', 'tier',
+        'tiers', 'ToArray', 'ValidationPlan', 'var', 'Where', 'whole', 'WholeReason', 'whys')
+    foreach ($n in $all) {
+        if (Cs-Safe $n) { continue }
+        if ($n -is [Microsoft.CodeAnalysis.CSharp.Syntax.IdentifierNameSyntax] -and $n.Span.Start -ge $run.Body.Span.Start -and $n.Span.End -le $run.Body.Span.End -and $n.Identifier.ValueText -cnotin $names) { $problems.Add("PlanCommand.cs has an unpinned presentation identifier or method group: $($n.Identifier.ValueText)") }
+        if ($n -is [Microsoft.CodeAnalysis.CSharp.Syntax.IdentifierNameSyntax] -and $n.Identifier.ValueText -cin @('outputs', 'os', 'lines', 'Runners', 'Platforms', 'Json', 'output')) {
+            $read = Cs-Text $n.Parent.ToString()
+            if ($read -cnotin @('outputs [ job ]', 'outputs [ "test-filter" ]', 'outputs . GetValueOrDefault') -and (Cs-Text $n.Parent.Parent.Parent.ToString()) -cne 'string . Join ( ", " , os )') { $problems.Add("PlanCommand.cs has an unpinned reference: $read") }
+        }
+        if ($n -is [Microsoft.CodeAnalysis.CSharp.Syntax.InvocationExpressionSyntax]) {
+            $name = if ($n.Expression -is [Microsoft.CodeAnalysis.CSharp.Syntax.MemberAccessExpressionSyntax]) { $n.Expression.Name.Identifier.ValueText } else { $n.Expression.ToString() }
+            if ($name -cnotin $calls) { $problems.Add("PlanCommand.cs has an unpinned call: $($n.Expression)") }
+        }
+        if ($n -is [Microsoft.CodeAnalysis.CSharp.Syntax.BaseObjectCreationExpressionSyntax] -and (Cs-Text $n.ToString()) -cne 'new List < string > { "## What runs and why" , "" }') { $problems.Add('PlanCommand.cs has an unpinned object creation') }
+        if ($n -is [Microsoft.CodeAnalysis.CSharp.Syntax.AssignmentExpressionSyntax] -or
+            $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.PostfixUnaryExpressionSyntax] -or
+            ($n -is [Microsoft.CodeAnalysis.CSharp.Syntax.PrefixUnaryExpressionSyntax] -and $n.OperatorToken.Text -cne '!') -or
+            $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.LocalFunctionStatementSyntax] -or
+            $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.ReturnStatementSyntax] -or
+            $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.TryStatementSyntax] -or
+            $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.TypeOfExpressionSyntax] -or
+            $n -is [Microsoft.CodeAnalysis.CSharp.Syntax.CastExpressionSyntax]) {
+            $problems.Add("PlanCommand.cs has unpinned control or mutation syntax: $($n.GetType().Name)")
+        }
+    }
+    [pscustomobject]@{ problems = @($problems | Sort-Object -Unique); runners = @($fields | Where-Object { $_.Declaration.Variables[0].Identifier.ValueText -ceq 'Runners' } | ForEach-Object { $_.Declaration.Variables[0].Initializer.Value.Elements | ForEach-Object { $_.Expression.Token.ValueText } }) } | ConvertTo-Json -Compress
+    exit
+}
 $errors = $null
 $ast = [Parser]::ParseFile((Resolve-Path -LiteralPath $Plan).Path, [ref]$null, [ref]$errors)
 $problems = [Collections.Generic.List[string]]::new()
