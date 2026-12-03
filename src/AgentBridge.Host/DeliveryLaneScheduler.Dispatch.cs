@@ -164,7 +164,9 @@ internal sealed partial class DeliveryLaneScheduler
                     return LaneResult.Waiting;
                 }
                 var box = screen(session);
-                if (QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent") is not { } key)
+                var selected = QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
+                NoteReadiness(session, box, selected is not null);
+                if (selected is not { } key)
                 { return LaneResult.Waiting; }
                 batch = BatchFor(session, head);
                 if (batch.Length == 0) { return LaneResult.Waiting; }

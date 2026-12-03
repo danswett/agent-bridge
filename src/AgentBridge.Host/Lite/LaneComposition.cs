@@ -213,6 +213,12 @@ internal sealed class LaneComposition : IDisposable
 
     public bool HasPending(string session) => Built?.HasPending(session) == true;
 
+    internal QueueDeferral? ReadDeferral(string session)
+    {
+        var deferral = Built?.ReadDeferral(session);
+        return deferral is not null && Enabled() ? deferral : null;
+    }
+
     public SessionQueue ReadQueue(string session, string? cursor = null, string? request = null) =>
         Enabled() ? Built?.ReadQueue(session, cursor, request) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
 
