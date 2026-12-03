@@ -13,7 +13,7 @@ internal readonly record struct PublicResultIdentityContext(
 internal static class PublicResultIdentityPolicy
 {
     const string Identifier = @"[\p{L}_][\p{L}\p{M}\p{Nd}_]*(?:`[0-9]+)?";
-    const RegexOptions PrivateOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    const RegexOptions PrivateOptions = RegexOptions.IgnoreCase;
 
     public static bool IsClassName(string? value, PublicResultIdentityContext identity) =>
         IsAllowed(value, $@"{Identifier}(?:[.+]{Identifier})*", identity);

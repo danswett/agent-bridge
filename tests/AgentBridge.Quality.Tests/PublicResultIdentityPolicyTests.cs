@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality.Tests;
 
@@ -154,16 +155,54 @@ public sealed class PublicResultIdentityPolicyTests
         AssertRoles("By_Cinder", new(" Cinder ", null, null, null, null, null), true);
     }
 
-    [Fact]
-    public void Identity_matching_is_culture_independent()
+    // Literal allowed results from the legacy escaped private-token regex with current-culture -match.
+    [Theory]
+    [InlineData("class", "en-US", "indigo", "By_\u0130ND\u0130GO", false)]
+    [InlineData("method", "en-US", "indigo", "By_\u0130ND\u0130GO", false)]
+    [InlineData("assembly", "en-US", "indigo", "By_\u0130ND\u0130GO", false)]
+    [InlineData("class", "en-US", "\u0130brahim", "By_Ibrahim", false)]
+    [InlineData("method", "en-US", "\u0130brahim", "By_Ibrahim", false)]
+    [InlineData("assembly", "en-US", "\u0130brahim", "By_Ibrahim", false)]
+    [InlineData("class", "en-US", "\u0130brahim", "By_ibrahim", false)]
+    [InlineData("method", "en-US", "\u0130brahim", "By_ibrahim", false)]
+    [InlineData("assembly", "en-US", "\u0130brahim", "By_ibrahim", false)]
+    [InlineData("class", "en-US", "indigo", "By_INDIGO", false)]
+    [InlineData("method", "en-US", "indigo", "By_INDIGO", false)]
+    [InlineData("assembly", "en-US", "indigo", "By_INDIGO", false)]
+    [InlineData("class", "tr-TR", "indigo", "By_\u0130ND\u0130GO", false)]
+    [InlineData("method", "tr-TR", "indigo", "By_\u0130ND\u0130GO", false)]
+    [InlineData("assembly", "tr-TR", "indigo", "By_\u0130ND\u0130GO", false)]
+    [InlineData("class", "tr-TR", "\u0130brahim", "By_Ibrahim", true)]
+    [InlineData("method", "tr-TR", "\u0130brahim", "By_Ibrahim", true)]
+    [InlineData("assembly", "tr-TR", "\u0130brahim", "By_Ibrahim", true)]
+    [InlineData("class", "tr-TR", "\u0130brahim", "By_ibrahim", false)]
+    [InlineData("method", "tr-TR", "\u0130brahim", "By_ibrahim", false)]
+    [InlineData("assembly", "tr-TR", "\u0130brahim", "By_ibrahim", false)]
+    [InlineData("class", "tr-TR", "indigo", "By_INDIGO", true)]
+    [InlineData("method", "tr-TR", "indigo", "By_INDIGO", true)]
+    [InlineData("assembly", "tr-TR", "indigo", "By_INDIGO", true)]
+    public void Private_identity_matching_preserves_legacy_current_culture_truth_table(
+        string role, string culture, string source, string value, bool allowed)
     {
         var before = CultureInfo.CurrentCulture;
         try
         {
-            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
-            var identity = new PublicResultIdentityContext("indigo", null, null, null, null, null);
-            AssertRoles("By_INDIGO", identity, false);
-            Assert.False(PublicResultIdentityPolicy.IsAssemblyName("INDIGO.dll", identity));
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+            var legacyPrivate = new Regex($@"(?<![\p{{L}}\p{{Nd}}]){Regex.Escape(source)}(?![\p{{L}}\p{{Nd}}])",
+                RegexOptions.IgnoreCase);
+            var name = role == "assembly" ? value + ".dll" : value;
+            Assert.Equal(allowed, !legacyPrivate.IsMatch(name));
+            var identity = new PublicResultIdentityContext(source, null, null, null, null, null);
+            AssertRoles(value, default, true);
+            Assert.True(PublicResultIdentityPolicy.IsAssemblyName(value + ".dll", default));
+            var actual = role switch
+            {
+                "class" => PublicResultIdentityPolicy.IsClassName(name, identity),
+                "method" => PublicResultIdentityPolicy.IsMethodName(name, identity),
+                "assembly" => PublicResultIdentityPolicy.IsAssemblyName(name, identity),
+                _ => throw new ArgumentOutOfRangeException(nameof(role))
+            };
+            Assert.Equal(allowed, actual);
             AssertRoles("By_Runner", new("RUNNER", null, null, null, null, null), true);
         }
         finally { CultureInfo.CurrentCulture = before; }
