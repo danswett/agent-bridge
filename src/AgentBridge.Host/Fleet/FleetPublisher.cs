@@ -26,11 +26,14 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
     // The connection owner coalesces source events; force the first snapshot on each new connection.
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
-        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false)
+        bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
+        int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes)
     {
         await publishing.WaitAsync(ct);
         try
         {
+            // The relay's negotiated budget, never above our own ceiling nor below the legacy record.
+            var recordBudget = Math.Clamp(relayRecordMaxBytes, RegistryStreamProtocol.LegacyMaxRecordBytes, RegistryStreamProtocol.MaxRecordBytes);
             var elapsed = lastSent is { } sent ? clock.GetElapsedTime(sent) : TimeSpan.MaxValue;
             if (share && source.Held is not null) { return false; }
             IReadOnlyList<Session> snapshot = share ? source.Snapshot() : [];
@@ -86,10 +89,10 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                     v = 1, machine, epoch, seq, at, truncated, total, sessions = published.Select(p => p.Item).ToList(), launch,
                 }, ProtocolJson.Options);
                 record = sign?.Invoke(record) ?? record;
-                if (Encoding.UTF8.GetByteCount(record.GetRawText()) <= 16 * 1024) { break; }
+                if (Encoding.UTF8.GetByteCount(record.GetRawText()) <= recordBudget) { break; }
                 // Session routing takes priority; offers must not evict an otherwise fitting session.
                 if (launch is not null) { log?.Invoke("fleet launch offers: record-limit"); launch = null; continue; }
-                if (published.Count == 0) { throw new InvalidDataException("registry publication exceeds the 16 KiB record limit"); }
+                if (published.Count == 0) { throw new InvalidDataException($"registry publication exceeds the {recordBudget / 1024} KiB record limit"); }
                 // Fit the completed signed record, dropping the least-recent state change first.
                 published.RemoveAt(published.Count - 1);
                 truncated = true;

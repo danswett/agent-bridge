@@ -14,6 +14,19 @@ namespace AgentBridge.Transport.Tests;
 public sealed class RegistryCapTests
 {
     [Theory]
+    [InlineData("{}", 16384)]
+    [InlineData("""{"registry":null}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":"65536","maxFrameBytes":131072}}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":65536,"maxFrameBytes":16384}}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":65536}}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":-1,"maxFrameBytes":131072}}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":2147483648,"maxFrameBytes":131072}}""", 16384)]
+    [InlineData("""{"registry":{"maxRecordBytes":65536,"maxFrameBytes":131072}}""", 65536)]
+    [InlineData("""{"registry":{"maxRecordBytes":2147483647,"maxFrameBytes":2147483647}}""", 98304)]
+    public void Missing_malformed_or_oversize_advertisements_never_expand_local_ceilings(string ready, int budget) =>
+        Assert.Equal(budget, RegistryStreamProtocol.RecordBudget(JsonSerializer.Deserialize<JsonElement>(ready)));
+
+    [Theory]
     [InlineData("{}", 65561)]
     [InlineData("""{"registry":{"maxFrameBytes":"131072"}}""", 65561)]
     [InlineData("""{"registry":{"maxFrameBytes":1024}}""", 65561)]
@@ -41,6 +54,7 @@ public sealed class RegistryCapTests
     {
         await using var relay = await TestRelay.StartAsync();
         await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "publisher", "host");
+        Assert.Equal(98304, host.Relay.RegistryRecordMaxBytes);
         var result = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         host.Relay.Unhandled += f => result.TrySetResult(f);
         var json = $$$"""{"t":"{{{type}}}","id":1,"record":{"v":1,"machine":"{{{host.Id}}}","epoch":"0123456789abcdef","seq":1,"at":"2026-12-02T20:00:00Z","truncated":false,"sessions":[]}}""";

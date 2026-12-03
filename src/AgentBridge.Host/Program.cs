@@ -1244,7 +1244,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsEvidence: relay.Capabilities.Contains(SessionEvidence.RelayCapability),
                 relaySupportsSessionRole: relay.Capabilities.Contains(SessionRoles.RelayCapability),
                 relaySupportsLaunchOffers: relay.Capabilities.Contains(FleetLaunchOffers.RelayCapability),
-                relaySupportsDisplayRole: relay.Capabilities.Contains(DisplayRoles.RelayCapability)));
+                relaySupportsDisplayRole: relay.Capabilities.Contains(DisplayRoles.RelayCapability), relayRecordMaxBytes: relay.RegistryRecordMaxBytes));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);
             diagnosticsJournal.Record(JournalEvents.RelayClosed(endedWith, since.Elapsed, HostVersion()));
             Log($"connection ended after {since.Elapsed.TotalMinutes:F1} min: {(int?)relay.CloseStatus} {relay.CloseReason}");
