@@ -114,6 +114,20 @@ their bubble or viewer is loaded. Preview reads are limited to 32 MiB and 16 mil
 
 ### Local API: a named pipe owned by the host
 
+Settings > **Project folders > Add folder...** opens this machine's folder picker. Review the
+full path, optional label and exact-folder scope, then choose **Approve folder** (Cancel is
+the default). Paths over 1024 characters or containing hidden or line-changing characters
+cannot be shown safely and are not offered for approval. Only this person's local Windows
+app calls the existing `host.workspace.add`;
+there is no terminal step, relay approval or config writer in the app. A disconnected,
+read-only or older host cannot offer approval. Refusals are shown without claiming success.
+If the host rejects the folder details, replace the optional label with a simple name.
+Replies from an earlier host run cannot restore restart guidance after a restart.
+After a saved approval, use **Restart** under **Host on this machine** when safe, then
+reload launch choices; approval does not restart the host or existing sessions for you.
+CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
+person-owned decisions. Listing/removing folders and subfolder scope are not added here.
+
 Settings' **Agents on this machine** section uses the host's shared readiness report
 (`#384` foundation, partial `#231`), with executable/version detection, hook ownership/intake
 evidence and separately labelled current-run hook activity. **Check agents again** requests
@@ -1632,9 +1646,13 @@ capture error (win-arm64, main 62c35b0a).
 When the app also wrote its bottom-bounce trace (`result.history-bottom-bounce.json`, beside the
 result), the wrapper prints a bounded summary of it and keeps it in `app-exit-cause.json` as
 `bounceTrace`: the frames sampled, the first one whose surface was not a valid one to judge a
-bounce on, which validity terms it failed (`build/app-self-test-trace.ps1`), and the first and
+bounce on, which validity terms it failed (the native Quality command
+`app-self-test-trace-summary --path FILE`), and the first and
 last few frames. Four checks read that one sticky latch; this names its frame and term, and
 changes no assertion. The clear-button check's message says how long its hold lasted.
+The runner builds the Quality tool on failure before reading the optional trace; a tool failure
+is a warning and cannot replace the app's original failure. The command also accepts
+`--head N` and `--tail N` (defaults 12 and 6) for independent diagnostic windows.
 
 The installer job adds one behavioral assertion against that actual wrapper
 evidence: a failed self-test must have stderr, its exit code and an app-process

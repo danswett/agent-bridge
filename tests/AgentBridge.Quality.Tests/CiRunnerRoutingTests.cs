@@ -28,14 +28,27 @@ public sealed class CiRunnerRoutingTests
     [InlineData("pull_request", 4, "true", "", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 4, "true", "false", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 4, "true", "1", false, "windows-latest", "windows-latest")]
+    // #5034, with AB_CI_RUNNER_POOLS on: main and opted-in PR shards each take their own pool, only while idle.
+    [InlineData("push", 1, "true", "", false, "windows-latest", "ab-ci-main", "true")]
+    [InlineData("push", 4, "true", "", false, "windows-latest", "windows-latest", "true", false)]
+    [InlineData("pull_request", 3, "true", "true", false, "windows-latest", "ab-ci-pr", "true")]
+    [InlineData("pull_request", 4, "true", "true", false, "windows-latest", "windows-latest", "true", false)]
+    [InlineData("pull_request", 1, "true", "true", false, "windows-latest", "windows-latest", "true")]
+    [InlineData("pull_request", 3, "true", "", false, "windows-latest", "windows-latest", "true")]
+    [InlineData("pull_request", 4, "true", "true", true, "windows-latest", "windows-latest", "true")]
+    [InlineData("push", 4, "false", "", false, "windows-latest", "windows-latest", "true")]
     public void Windows_product_uses_both_pools_without_admitting_forks_or_ignoring_the_off_switch(
-        string eventName, int shard, string enabled, string prShards, bool fork, string os, string expected)
+        string eventName, int shard, string enabled, string prShards, bool fork, string os, string expected, string reserved = "", bool idle = true)
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(RepositoryWorkflow()));
         var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
         var route = ((YamlMappingNode)jobs["product"])["runs-on"].ToString()[3..^2]
-            .Replace("fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]')", "'ab-ci'", StringComparison.Ordinal);
+            .Replace("contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard)", "poolReady == 'true'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]'", "'ab-ci'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'", "'ab-ci-main'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'", "'ab-ci-pr'", StringComparison.Ordinal)
+            .Replace("fromJSON(", "(", StringComparison.Ordinal);
         Assert.DoesNotContain("fromJSON", route, StringComparison.Ordinal);
         Assert.Equal(expected, MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
         {
@@ -43,7 +56,20 @@ public sealed class CiRunnerRoutingTests
             ["matrix.os"] = os, ["vars.AB_CI_SELF_HOSTED"] = enabled, ["vars.AB_CI_PR_SHARDS"] = prShards,
             ["github.repository"] = "owner/repo",
             ["github.event.pull_request.head.repo.full_name"] = fork ? "fork/repo" : "owner/repo",
+            ["vars.AB_CI_RUNNER_POOLS"] = reserved, ["poolReady"] = idle ? "true" : "false",
         }));
+    }
+
+    [Theory]
+    [InlineData("\"ab-ci-main\"", "\"ab-ci\"")]
+    [InlineData("\"ab-ci-pr\"", "\"ab-ci\"")]
+    [InlineData(" && " + RunnerRouting.ProductCapacity, "")]
+    public void Routing_lint_pins_the_reserved_pools_and_hosted_overflow(string pinned, string edit)
+    {
+        var yaml = RepositoryWorkflow();
+        Assert.Contains(pinned, yaml, StringComparison.Ordinal);
+        Assert.Contains(RunnerRouting.Violations(yaml.Replace(pinned, edit, StringComparison.Ordinal), "ci.yml"),
+            p => p.Contains("hybrid", StringComparison.Ordinal));
     }
 
     [Theory]

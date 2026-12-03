@@ -1133,9 +1133,9 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   A by-hand run refuses to start its work without a successful FAST push to `main` for its exact commit; it never substitutes a different commit or FULL's own run number.
 * **A red FULL lane opens an issue** (`full-red.yml`: **one open issue per red job**, label `full-red`, a comment on it for each later red commit) and
   **never holds a merge**: merges continue. `agent-bridge-quality full-red --run-id N --repository OWNER/REPO` implements the alert in `full-red.yml`, using the same workflow token and permissions.
-  Native offline fixtures live in `FullRedCommandTests`; deletion of `quality/full-red.ps1`, `quality/test-full-red.ps1` and their remaining catalog triggers is the follow-up to keep this cut within 400 WHOLE lines.
+  Native offline fixtures live in `FullRedCommandTests`; the legacy PowerShell implementation, its test script and their catalog triggers have been removed.
   It acts only on a Full run **of this repository, on main, started by `workflow_run` or by hand**: a fork's run, a
-  pull request's, and a fork's branch named `main` are passed over, in the script and again in the workflow's `if:`. It finds a job's open issue by the hidden marker
+  pull request's, and a fork's branch named `main` are passed over, in the native command and again in the workflow's `if:`. It finds a job's open issue by the hidden marker
   `<!-- full-red-job:<name> -->` in its body, never by label (Quality may change labels), so a persistently red job is one issue with a comment per commit, not a
   flood; a re-run of a recorded commit adds nothing, and when the job passes again it comments once that it is green and leaves the closing to a person. It lists
   **Blocking** red jobs (x64 anything, the Arm64 pack, any other job) apart from **Waived** ones (the Arm64 self-test, tests and installer: recorded in an issue
@@ -1197,8 +1197,10 @@ product legs use `ab-ci`, and same-repository PR Windows product shards run on h
 same-repository PR use `ab-ci` too only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
 so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
 `ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
-shards queued behind them (#5034). This is the credential-free interim; #5038's reserved `ab-ci-main`/`ab-ci-pr`
-labels with hosted overflow remain the long-term design. Fork PRs use hosted runners for all shards.
+shards queued behind them (#5034). This is the credential-free interim. Once the owner labels runners `ab-ci-main` (main)
+and `ab-ci-pr` (PR shards 3-4), provides `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and sets `AB_CI_RUNNER_POOLS=true`, each takes
+only its own pool and only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
+([ci-runners.md](../docs/design/ci-runners.md)). Fork PRs use hosted runners for all shards.
 Linux, Windows on Arm and the entire `app` job stay hosted.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
@@ -1863,6 +1865,18 @@ They plan only and refuse execution; neither produces scenario evidence or `resu
   through OIDC, like `relay.yml`, with a `lab` environment and its own principal scoped to
   `rg-agent-bridge-lab` only. Nothing in it can reach the owner's machines, Home Assistant or
   broker.
+- **Held nightly gate:** `agent-bridge-quality lab-nightly-gate --root <checkout>
+  --relay <staging|ppe> --event-name <schedule|workflow_dispatch> --ref refs/heads/main
+  --repository danswett/agent-bridge --github-run-id <id> --run-attempt 1 [--cut v0.1.N]`
+  observes dependency presence and refuses every run with exit 1; all ten prerequisites
+  remain unmet in `LabNightlyGateCommand.cs`. The workflow builds the native Quality tool
+  before calling it, restoring only the exact hosted `product` package cache saved by main
+  into `${{ runner.temp }}/nuget-packages`, also the build's `NUGET_PACKAGES` directory.
+  Contents-only permissions are unchanged. It writes neither `cleared` nor `run-id`,
+  matching the held refusal path;
+  activation and a success/RunId contract require a separate reviewed change. Native guard
+  and workflow-output tests are `LabNightlyGateCommandTests` in `quality-tool`;
+  `lab-nightly` retains the offline verdict and downstream workflow-fence checks.
 - **Accounts:** for v1, `Slipgates-lab-bot`, a dedicated, revocable GitHub account that is
   never the owner's identity, which the owner alone signs in to the relay by GitHub device
   flow on each fresh VM in every run, not on a golden image (owner decision B3, its

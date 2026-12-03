@@ -79,7 +79,7 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         var reads = 0;
         var sessions = new SessionService(source, new MachineInfo(host.Id, "Fixture", "windows", "0.1.0"))
         {
-            PendingQueue = _ => { reads++; return new(true, 1, [new("request", "sender", time.GetUtcNow(), 0, "normal", 7, "preview")]); },
+            PendingQueue = (_, _, _) => { reads++; return new(true, 1, [new("request", "sender", time.GetUtcNow(), 0, "normal", 7, "preview")]); },
         };
         using var policy = new RemoteAuthorization(enabled, store, time);
         policy.Attach(host.Hub);
@@ -97,7 +97,10 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
             Assert.False(response.GetProperty("ok").GetBoolean());
             Assert.Equal("the peer role does not allow this operation", response.GetProperty("error").GetString());
         }
-        Assert.Equal(allowed ? 1 : 0, reads);
+        var expanded = await channel.RequestAsync(Ops.SessionGet,
+            new { id = SessionId, include = "queue", queueRequest = Guid.NewGuid().ToString("D") }, Patience);
+        Assert.Equal(allowed, expanded.GetProperty("ok").GetBoolean());
+        Assert.Equal(allowed ? 2 : 0, reads);
         if (role == TrustedPeerStore.Service)
         {
             var ordinary = Result(await channel.RequestAsync(Ops.SessionGet, new { id = SessionId }, Patience));

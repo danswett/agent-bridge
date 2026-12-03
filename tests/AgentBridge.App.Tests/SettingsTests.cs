@@ -9,7 +9,7 @@ using Xunit;
 // that install things, restarting and updating. Task Scheduler, processes, the Run entry and
 // Velopack are fakes.
 [Trait("Category", "Network")]
-public sealed class SettingsTests : IAsyncLifetime
+public sealed partial class SettingsTests : IAsyncLifetime
 {
     readonly FakeHost host = new();
     readonly FakeTasks tasks = new();
@@ -72,6 +72,7 @@ public sealed class SettingsTests : IAsyncLifetime
         host.Capabilities.Add(HostOps.AgentVerificationCapability);
         host.Capabilities.Add(LaunchProtocol.Capability);
         host.Capabilities.Add(HostOps.AgentSignInCapability);
+        host.Capabilities.Add(HostOps.WorkspacesCapability);
         host.Start();
         connection = host.Connect(ui);
         // Start and stop timeouts on a clock that never moves, as in AutoUpdaterTests: they wait
