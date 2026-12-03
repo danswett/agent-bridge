@@ -26,6 +26,19 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     long presenceVersion;
 
     public int Online => accounts.Values.Sum(a => a.Count);
+    public (PublicWorkingMetric Working, DateTimeOffset Generated) ReadPublicWorking(string account)
+    {
+        if (Draining || !accounts.TryGetValue(account, out var devices)) { return (PublicFleetStats.Missing(), options.Roster.Time.GetUtcNow()); }
+        lock (devices)
+        {
+            return Stream(account).Capture((_, _) =>
+            {
+                var records = registry.Read(account);
+                var now = options.Roster.Time.GetUtcNow();
+                return (PublicFleetStats.Reduce(records, now), now);
+            });
+        }
+    }
     // Sockets by device kind, for the live-sockets gauge. Kinds only, never an account or device.
     // Every configured hostname (and other) x every kind is listed, zero included, so a hostname
     // that has emptied reads 0 rather than vanishing like a relay that is down.

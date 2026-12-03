@@ -68,12 +68,15 @@ over unchanged, so push subscriptions survived.
 
 ## Public fleet aggregates (not enabled)
 
-The planned `/v1/stats/public/fleet` read is default OFF. The first
-[slice](https://github.com/danswett/agent-bridge/issues/5139) adds only an in-memory
-reducer and allowlisted response DTO: no route, collection, timer or publication.
-The dependent HTTP slice supplies the gate, delayed cache, limits and CORS.
-Code defaults OFF; the owner enables publication by configuration at rollout after
-review and deploy. Merging this reducer-only slice publishes nothing.
+`GET`/`HEAD /v1/stats/public/fleet` is default OFF (`Relay:PublicFleet:Enabled=false`).
+Rollout sets `Account` and one HTTPS `AllowedOrigin` in that section; the owner
+enables it by configuration after review and deploy. Exact working-role counts
+are rebuilt at most every 30 seconds from the current in-memory registry, without
+a release delay; generation expires after five minutes. Cost stays unavailable.
+Queries are rejected. Only the redacted DTO is cached; there is no timer, store or
+worker. The existing token bucket bounds global reads and 512 peer budgets; the
+public path uses raw transport peers before forwarded headers (shared ingress
+peers conservatively share a budget), without widening proxy trust.
 
 ## Why one replica
 
