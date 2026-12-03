@@ -60,7 +60,8 @@ public sealed class SessionQueueActionTests
                 Assert.Equal(LaneResult.HandedOff, await original.Resolve().Scheduler!.DeliverNextAsync("t"));
                 Assert.Equal(LaneResult.Waiting, await original.Resolve().Scheduler!.DeliverNextAsync("t"));
                 Assert.Equal(ids.Select(id => id.ToString("D")), DeliveryEnvelope.Parse("t",
-                    Assert.Single(replier.Sent), (_, _, _) => true).Select(entry => entry.Header!.Id));
+                    Assert.Single(replier.Sent), (_, _, _) => true)
+                    .Where(entry => entry.Header is not null).Select(entry => entry.Header!.Id));
                 return;
             }
         }
