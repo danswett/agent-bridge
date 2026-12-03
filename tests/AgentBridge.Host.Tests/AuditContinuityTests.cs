@@ -3,6 +3,11 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
+// The proven-chain memo is process-wide; other classes' audit folders must not evict it mid-test.
+[CollectionDefinition("Audit chain memo", DisableParallelization = true)]
+public sealed class AuditChainMemoCollection;
+
+[Collection("Audit chain memo")]
 public sealed class AuditContinuityTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "audit-continuity-" + Guid.NewGuid().ToString("N"));
