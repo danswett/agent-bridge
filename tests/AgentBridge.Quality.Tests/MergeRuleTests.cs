@@ -3646,6 +3646,8 @@ public class MergeRuleTests
     [Theory]
     [InlineData("product", "success", "success")]
     [InlineData("product (${{ matrix.os }})", "failure", "failure")]
+    [InlineData(NormalizedProductName, "success", "success")]
+    [InlineData(NormalizedProductName, "failure", "failure")]
     public void A_successful_plan_retry_supersedes_its_old_skipped_product_placeholder(string placeholder, string conclusion, string state)
     {
         object Entry(int id, string name, string result, int attempt) =>
@@ -3720,6 +3722,7 @@ public class MergeRuleTests
     [InlineData("green", "success")]
     [InlineData("failed", "failure")]
     [InlineData("unknown", "error")]
+    [InlineData("macos", "error")]
     [InlineData("renamed", "error")]
     [InlineData("missing", "error")]
     [InlineData("arm-renamed", "error")]
@@ -3734,6 +3737,7 @@ public class MergeRuleTests
         jobs["product (windows-11-arm)"] = "failure";
         if (scenario == "failed") jobs["product (windows-latest, 3/4)"] = "failure";
         if (scenario == "unknown") jobs["product (unknown, 1/4)"] = "success";
+        if (scenario == "macos") jobs["product (macos-latest, 1/4)"] = "success";
         if (scenario == "arm-renamed")
         {
             jobs.Remove("product (windows-11-arm)");
@@ -3751,6 +3755,7 @@ public class MergeRuleTests
 
     const string NoApp = "app (${{ matrix.runtime }})";
     const string HeldProductName = "${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}";
+    const string NormalizedProductName = "product (${{ (((matrix.os == 'windows-11-arm') && 'windows-11-arm') || format('{0}, {1}/4', matrix.os, matrix.shard)) }})";
 
     // A docs or ordinary-test change's main push: the plan leaves product, ha-integration and the app out.
     static Dictionary<string, string?> NoProductRun() => new()
@@ -3788,6 +3793,7 @@ public class MergeRuleTests
     [Theory]
     [InlineData(HeldProductName)]
     [InlineData(CiPlan.ProductShardName)]
+    [InlineData(NormalizedProductName)]
     [InlineData("product (${{ matrix.os }})")]
     public void A_pending_product_placeholder_waits_for_its_plan_without_replacing_older_evidence(string name)
     {
@@ -3798,6 +3804,34 @@ public class MergeRuleTests
         var (posted, output) = JudgeRealMain(new() { [6] = newest, [5] = ProductRun() }, going: 6);
         Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
         Assert.Contains("Main: ci.yml run 5 ", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(CiPlan.ProductShardName)]
+    [InlineData(NormalizedProductName)]
+    public void A_skipped_unexpanded_product_with_a_successful_aggregate_preserves_older_product_evidence(string name)
+    {
+        var newest = NoProductRun();
+        newest.Remove("product");
+        newest[name] = "skipped";
+
+        var (posted, output) = JudgeRealMain(new() { [6] = newest, [5] = ProductRun() });
+
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Contains("Main: ci.yml run 5 ", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("failure")]
+    public void A_completed_normalized_product_expression_is_not_expanded_product_evidence(string conclusion)
+    {
+        var newest = NoProductRun();
+        newest.Remove("product");
+        newest[NormalizedProductName] = conclusion;
+
+        Assert.Contains(" error merge-rule Couldn't read main's CI: CI job list has an unknown product leg",
+            JudgeRealMain(new() { [6] = newest, [5] = ProductRun() }).Posted, StringComparison.Ordinal);
     }
 
     static Dictionary<string, string?> With(Dictionary<string, string?> jobs, string name, string? conclusion)

@@ -10,7 +10,7 @@ namespace AgentBridge.Relay;
 
 // Routes opaque frames between the devices of one account. It sees routing ids, sizes and
 // timing, and nothing a session says: payloads are Noise ciphertext end to end.
-public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log)
+public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log, AccountRecordService records)
 {
     static readonly HashSet<string> Kinds = ["host", "app", "pwa", "phone", "test"];
     // WebSocket 1013, try again later: a registry subscriber that stopped reading.
@@ -326,7 +326,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         while (ws.State == WebSocketState.Open)
         {
             (WebSocketMessageType Type, byte[] Data)? frame;
-            try { frame = await Wire.ReceiveAsync(ws, RosterFields.MaxFrameBytes, aborted); }
+            try { frame = await Wire.ReceiveAsync(ws, RosterFields.MaxFrameBytes, RosterFields.MaxFrameBytes, aborted, false, "records.put"); }
             catch (FrameTooLargeException)
             {
                 await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
@@ -334,9 +334,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             }
             if (frame is null) { return "closed"; }
             var (type, data) = frame.Value;
-            // Only a host's registry-put may pass the ordinary bound (docs/protocol/roster.md,
-            // "Negotiated registry caps"); the client serializes t first.
-            if (data.Length > Wire.MaxFrame && !(type == WebSocketMessageType.Text && conn.Kind == "host" && data.AsSpan().StartsWith("{\"t\":\"registry-put\""u8)))
+            // Only sealed-record puts and a host's registry-put have larger, separate text bounds.
+            if (data.Length > Wire.MaxFrame && !(type == WebSocketMessageType.Text
+                && (data.AsSpan().StartsWith("{\"t\":\"records.put\""u8) || conn.Kind == "host" && data.AsSpan().StartsWith("{\"t\":\"registry-put\""u8))))
             {
                 await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
                 return "frame too large";
@@ -354,10 +354,19 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 JsonElement m;
                 try { m = JsonDocument.Parse(data).RootElement; } catch (JsonException) { continue; }
                 // Dispatch reads the last duplicate t, so the prefix alone is not enough.
-                if (data.Length > Wire.MaxFrame && !(m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var big) && big.ValueKind == JsonValueKind.String && big.GetString() == "registry-put"))
+                var limit = m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var largeType) && largeType.ValueKind == JsonValueKind.String
+                    ? largeType.GetString() switch { "records.put" => Wire.MaxRecordFrame, "registry-put" when conn.Kind == "host" => RosterFields.MaxFrameBytes, _ => Wire.MaxFrame }
+                    : Wire.MaxFrame;
+                if (data.Length > limit)
                 {
                     await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
                     return "frame too large";
+                }
+                if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var recordType)
+                    && recordType.ValueKind == JsonValueKind.String && recordType.GetString() is "records.get" or "records.put")
+                {
+                    await conn.SendJsonAsync(await records.HandleAsync(conn.Account.Id, conn.DeviceId, PersonKinds.Contains(conn.Kind), m, aborted));
+                    continue;
                 }
                 // A pending device (enforce) gets no push, blobs, feedback, roster, forget or registry.
                 if (conn.Pending) { continue; }

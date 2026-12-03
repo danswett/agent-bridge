@@ -61,9 +61,9 @@ public sealed class RegistryCapTests
     [InlineData(false, "registry", 131072, true)]
     [InlineData(true, "registry", 131073, false)]
     [InlineData(true, "other", 70000, false)]
-    [InlineData(true, "roster\",\"t\":\"registry", 131072, true)]
+    [InlineData(true, "roster\",\"t\":\"registry", 131072, false)]
     [InlineData(true, "roster\",\"t\":\"registry", 131073, false)]
-    [InlineData(true, "roster\",\"t\":\"registry-changed", 131072, true)]
+    [InlineData(true, "roster\",\"t\":\"registry-changed", 131072, false)]
     [InlineData(true, "roster\",\"t\":\"registry-changed", 131073, false)]
     public async Task Readers_take_registry_frames_up_to_their_advertised_frame(bool advertised, string type, int size, bool accepted)
     {

@@ -466,7 +466,7 @@ public sealed class RelayClient : IAsyncDisposable
             {
                 // This client advertised RegistryStreamProtocol.MaxFrameBytes in its hello; only
                 // registry and registry-changed text may use it (and the roster reply its own bound).
-                var pending = Wire.ReceiveAsync(ws, RegistryStreamProtocol.MaxFrameBytes, Wire.MaxRosterFrame, default, discardOversizeText: true);
+                var pending = Wire.ReceiveAsync(ws, RegistryStreamProtocol.MaxFrameBytes, Wire.MaxRosterFrame, default, discardOversizeText: true, recordType: "records.get-result");
                 if (!pending.IsCompleted) { receiving.TrySetResult(); }
                 var frame = await pending;
                 if (frame is null) { break; }
@@ -477,10 +477,12 @@ public sealed class RelayClient : IAsyncDisposable
                     // Empty: a text frame past even the roster's bound, dropped on the way in.
                     if (data.Length == 0) { continue; }
                     var j = JsonDocument.Parse(data).RootElement;
+                    if (j.EnumerateObject().Count(p => p.NameEquals("t")) != 1) { throw new JsonException("invalid control type"); }
                     var messageType = j.GetProperty("t").GetString();
-                    var limit = messageType switch { "roster" => Wire.MaxRosterFrame, "registry" or "registry-changed" => RegistryStreamProtocol.MaxFrameBytes, _ => Wire.MaxFrame };
-                    if (data.Length > limit) { throw new FrameTooLargeException(); }
-                    switch (j.GetProperty("t").GetString())
+                    // Registry, sealed records and the roster have separate bounded control frames.
+                    var bound = messageType switch { "roster" => Wire.MaxRosterFrame, "records.get-result" => Wire.MaxRecordFrame, "registry" or "registry-changed" => RegistryStreamProtocol.MaxFrameBytes, _ => Wire.MaxFrame };
+                    if (data.Length > bound) { throw new FrameTooLargeException(); }
+                    switch (messageType)
                     {
                         case "presence": ApplyPresence(j); break;
                         case "undeliverable": Undeliverable?.Invoke(j.GetProperty("to").GetString()!); break;
