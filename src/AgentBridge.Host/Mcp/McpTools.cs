@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using AgentBridge.HomeAssistant;
+using AgentBridge.Host.Core.Intake;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Host.Lite;
 using AgentBridge.Transport;
@@ -107,7 +107,7 @@ public static class McpTools
                 var page = Node(await host.CallAsync("sessions.list", cursor is null ? new { } : new { cursor }, ct: ct));
                 var sessions = page?["sessions"] as JsonArray ?? throw new McpToolException("The host did not return its local sessions.", McpFailure.Refused);
                 var match = sessions.FirstOrDefault(s => s?["id"] is JsonValue v && v.TryGetValue<string>(out var key)
-                    && FleetSessionMatch.MatchesId(HaContract.NodeId(key), key, id));
+                    && FleetSessionMatch.MatchesId(HookHandlers.NodeId(key), key, id));
                 if (match?["id"] is JsonValue value && value.TryGetValue<string>(out var fullId))
                 {
                     localId = fullId;
