@@ -8,10 +8,9 @@ namespace AgentBridge.Relay;
 // may feed this reducer. It has no route, timer, collection or publication authority.
 public static class PublicFleetStats
 {
-    public const int Schema = 1, WorkingBucketSeconds = 60, CostBucketSeconds = 300;
-    public const int MinimumCount = 5, CountQuantum = 5, MaxResponseBytes = 2048;
-    public const int WorkingLifetimeSeconds = 300, ReleaseDelayBuckets = 1;
-    public const string Available = "available", Suppressed = "suppressed", Unavailable = "unavailable";
+    public const int Schema = 1, WorkingBucketSeconds = 30, CostBucketSeconds = 300;
+    public const int MaxResponseBytes = 2048, WorkingLifetimeSeconds = 300;
+    public const string Available = "available", Unavailable = "unavailable";
     public const string TimeZone = "America/Los_Angeles";
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     static readonly PublicRoleCounts Empty = new(null, null, null);
@@ -21,7 +20,7 @@ public static class PublicFleetStats
         DateTimeOffset now)
     {
         var sessions = new Dictionary<(string Machine, string Session), (string? Role, string State)>();
-        DateTimeOffset? oldest = null;
+        var anyFresh = false;
         foreach (var (machine, json, lastSeen, fresh) in records)
         {
             using var doc = JsonDocument.Parse(json);
@@ -29,7 +28,7 @@ public static class PublicFleetStats
             if (record.GetProperty("truncated").GetBoolean()) { return Missing(); }
             if (!fresh || now - lastSeen > RosterFields.HeartbeatWindow) { continue; }
             if (lastSeen > now) { return Missing(); }
-            oldest = oldest is null || lastSeen < oldest ? lastSeen : oldest;
+            anyFresh = true;
             foreach (var s in record.GetProperty("sessions").EnumerateArray())
             {
                 var role = s.TryGetProperty("displayRole", out var r) ? r.GetString() : null;
@@ -48,20 +47,11 @@ public static class PublicFleetStats
                 sessions[key] = value;
             }
         }
-        if (oldest is null) { return Missing(); }
-        var watermark = DateTimeOffset.FromUnixTimeSeconds(
-            oldest.Value.ToUnixTimeSeconds() / WorkingBucketSeconds * WorkingBucketSeconds);
-        var expires = watermark.AddSeconds(WorkingLifetimeSeconds);
-        if (now >= expires) { return Missing(); }
+        if (!anyFresh) { return Missing(); }
         var counts = new PublicRoleCounts(Count("builder"), Count("reviewer"), Count("lead"));
-        var available = counts.Builders.HasValue || counts.Reviewers.HasValue || counts.Leads.HasValue;
-        return new(WorkingBucketSeconds, Stamp(watermark), Stamp(expires), available ? Available : Suppressed, counts);
+        return new(WorkingBucketSeconds, Stamp(now), Stamp(now.AddSeconds(WorkingLifetimeSeconds)), Available, counts);
 
-        int? Count(string role)
-        {
-            var n = sessions.Values.Count(s => s.State == "working" && s.Role == role);
-            return n < MinimumCount ? null : n / CountQuantum * CountQuantum;
-        }
+        int Count(string role) => sessions.Values.Count(s => s.State == "working" && s.Role == role);
     }
 
     public static PublicWorkingMetric Missing() => new(WorkingBucketSeconds, null, null, Unavailable, Empty);

@@ -72,7 +72,8 @@ The planned `/v1/stats/public/fleet` read is default OFF. The first
 [slice](https://github.com/danswett/agent-bridge/issues/5139) adds only an in-memory
 reducer and allowlisted response DTO: no route, collection, timer or publication.
 The dependent HTTP slice supplies the gate, delayed cache, limits and CORS.
-Enabling publication needs a separate owner decision; merging this code publishes nothing.
+Code defaults OFF; the owner enables publication by configuration at rollout after
+review and deploy. Merging this reducer-only slice publishes nothing.
 
 ## Why one replica
 

@@ -39,18 +39,18 @@ public sealed class PublicFleetStatsTests
     }
 
     [Theory]
-    [InlineData(0, null, "suppressed")]
-    [InlineData(4, null, "suppressed")]
-    [InlineData(5, 5, "available")]
-    [InlineData(9, 5, "available")]
-    [InlineData(10, 10, "available")]
-    public void Small_counts_are_withheld_and_larger_counts_are_rounded(int n, int? expected, string state)
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(9)]
+    public void Counts_are_exact_including_zero(int n)
     {
         var result = Reduce(Record(n));
-        Assert.Equal(expected, result.ByRole.Builders);
-        Assert.Null(result.ByRole.Reviewers);
-        Assert.Null(result.ByRole.Leads);
-        Assert.Equal(state, result.State);
+        Assert.Equal(n, result.ByRole.Builders);
+        Assert.Equal(0, result.ByRole.Reviewers);
+        Assert.Equal(0, result.ByRole.Leads);
+        Assert.Equal("available", result.State);
     }
 
     [Fact]
@@ -68,7 +68,7 @@ public sealed class PublicFleetStatsTests
             sessions.Add(missing);
         }
         var result = Reduce(rec);
-        Assert.Equal(new PublicRoleCounts(null, 5, 5), result.ByRole);
+        Assert.Equal(new PublicRoleCounts(0, 5, 5), result.ByRole);
         Assert.Equal("available", result.State);
     }
 
@@ -80,7 +80,7 @@ public sealed class PublicFleetStatsTests
         foreach (var s in rec["sessions"]!.AsArray().ToArray()) { rec["sessions"]!.AsArray().Add(s!.DeepClone()); }
         Put(registry, rec);
         Put(registry, Record(30, "reviewer"), "other-account");
-        Assert.Equal(new PublicRoleCounts(5, null, null), PublicFleetStats.Reduce(registry.Read(Account), Now).ByRole);
+        Assert.Equal(new PublicRoleCounts(5, 0, 0), PublicFleetStats.Reduce(registry.Read(Account), Now).ByRole);
         rec["machine"] = "second-private-machine";
         Put(registry, rec);
         Assert.Equal(10, PublicFleetStats.Reduce(registry.Read(Account), Now).ByRole.Builders);
@@ -109,7 +109,7 @@ public sealed class PublicFleetStatsTests
         Assert.Equal(PublicFleetStats.Missing(), PublicFleetStats.Reduce(registry.Read(Account), clock.GetUtcNow()));
         var fresh = Record(5, "lead"); fresh["machine"] = "fresh-machine";
         Put(registry, fresh);
-        Assert.Equal(new PublicRoleCounts(null, null, 5), PublicFleetStats.Reduce(registry.Read(Account), clock.GetUtcNow()).ByRole);
+        Assert.Equal(new PublicRoleCounts(0, 0, 5), PublicFleetStats.Reduce(registry.Read(Account), clock.GetUtcNow()).ByRole);
     }
 
     [Theory]
@@ -139,7 +139,7 @@ public sealed class PublicFleetStatsTests
     }
 
     [Fact]
-    public void Watermark_is_the_oldest_receipt_bucket_not_the_fetch_time()
+    public void Fresh_snapshot_uses_generation_time_and_expires_five_minutes_later()
     {
         var clock = new FakeTimeProvider(Now);
         var registry = new SessionRegistry(clock);
@@ -148,8 +148,8 @@ public sealed class PublicFleetStatsTests
         clock.Advance(TimeSpan.FromSeconds(25));
         var other = Record(5, "lead"); other["machine"] = "second-machine"; Put(registry, other);
         var result = PublicFleetStats.Reduce(registry.Read(Account), clock.GetUtcNow());
-        Assert.Equal("2026-12-03T00:00:00Z", result.AsOf);
-        Assert.Equal("2026-12-03T00:05:00Z", result.ExpiresAt);
+        Assert.Equal("2026-12-03T00:01:05Z", result.AsOf);
+        Assert.Equal("2026-12-03T00:06:05Z", result.ExpiresAt);
     }
 
     [Fact]
@@ -165,6 +165,7 @@ public sealed class PublicFleetStatsTests
         Assert.Equal(["schema", "working", "costPerMergeToday"], root.EnumerateObject().Select(p => p.Name));
         Assert.Equal(1, root.GetProperty("schema").GetInt32());
         var working = root.GetProperty("working");
+        Assert.Equal(30, working.GetProperty("bucketSeconds").GetInt32());
         Assert.Equal(["bucketSeconds", "asOf", "expiresAt", "state", "byRole"], working.EnumerateObject().Select(p => p.Name));
         Assert.Equal(["builders", "reviewers", "leads"], working.GetProperty("byRole").EnumerateObject().Select(p => p.Name));
         var cost = root.GetProperty("costPerMergeToday");
