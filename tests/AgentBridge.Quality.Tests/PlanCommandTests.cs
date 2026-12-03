@@ -2,6 +2,7 @@ using System.Diagnostics;
 
 namespace AgentBridge.Quality.Tests;
 
+[Trait("Category", "Process")]
 public sealed class PlanCommandTests : GitRepoTestBase
 {
     const string Jobs = "product,ha-integration,app,app-installer,light";
@@ -51,6 +52,10 @@ public sealed class PlanCommandTests : GitRepoTestBase
     public Task Native_outputs_and_summary_match_the_unchanged_wrapper_byte_for_byte(
         string eventName, string changed, bool whole, string another, string ringOverride, bool earlier) =>
         Check(eventName, changed, whole, another, ringOverride, earlier);
+
+    [Fact]
+    public Task Multiple_whole_ring_reasons_match_the_wrappers_summary_order_byte_for_byte() =>
+        Check("pull_request", "quality/merge-rule.yml", false, "z/Directory.Build.props", "1", false);
 
     [Theory]
     [InlineData("arm-only")]

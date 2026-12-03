@@ -93,7 +93,7 @@ static class PlanCommand
         md.Add($"Ring {ring} over {files.Count} changed file(s) from {Text($"{baseRef}..{head} (merge base {mergeBase[..Math.Min(10, mergeBase.Length)]})")}. Mode: **{selection.Mode}**.");
         if (docsOnly) md.Add("Documentation-only PR: product and app shards are skipped; their existing aggregate gates still report success. Shipped project inputs and selection roots are never documentation-only.");
         md.Add($"Validation plans (reporting only): native={selection.Suites.Count(s => s.Suite.ValidationPlan == "native")}, ha-compatibility={selection.Suites.Count(s => s.Suite.ValidationPlan == "ha-compatibility")}.");
-        foreach (var g in selection.Suites.SelectMany(s => s.Reasons).Where(r => WholeReason(r.Rule)).GroupBy(r => r.Rule))
+        foreach (var g in selection.Suites.SelectMany(s => s.Reasons).Where(r => WholeReason(r.Rule)).GroupBy(r => r.Rule).OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase))
             md.Add($"The whole ring runs, by {Code(g.Key)}: {Files(g.SelectMany(r => r.Files).Order(StringComparer.CurrentCultureIgnoreCase).Distinct(StringComparer.CurrentCultureIgnoreCase))}.");
         if (selection.Mode == "docs-only") md.Add("Every file is in `no_test_paths`, so only suites whose triggers name them run, and no sentinels.");
         md.AddRange(["", "| ci.yml job | Runs | Tier | Suites |", "|---|---|---|---|"]);

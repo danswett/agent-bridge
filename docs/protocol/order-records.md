@@ -88,8 +88,14 @@ form (more with 32-hex host ids). The expansion is exact, so the merge ports are
 { "v": 1, "h": ["<host id>", …], "t": { "<h>\n<session id>": <turn> } }   // turn: integer ≥ 0
 ```
 
-Merged by the maximum turn per key; a marker for a session with no row is kept. At most 1,500
-entries. Row keys and host entries follow §3. Its validator and vectors are the next piece.
+Merged by the maximum turn per key; a marker for a session with no row is kept. At most 90
+entries in the single `all` record. Row keys and host entries follow §3. This is the largest
+multiple of ten that always fits: 64 hosts of 64 four-byte characters, 90 session ids of 128
+four-byte characters and maximum safe turns seal to 64,931 bytes (100 entries: 70,291).
+An over-limit writer leaves out ended sessions first, oldest first, then entries past the limit
+in this device's row order. Left-out markers stay on this device, not deleted.
+The marker codec, merge and fit vectors are in [vectors/order-records.json](vectors/order-records.json),
+replayed by `pwa/test/unit/marker-record.test.mjs`.
 
 ## 5. Limits, aging and what goes first
 

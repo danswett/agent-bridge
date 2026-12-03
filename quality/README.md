@@ -25,6 +25,8 @@ to 3. One shard prints an empty line; invalid numbers or an empty multi-shard fi
 `HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
 to the existing quality-tool product tests, without a PowerShell process or workflow change.
 
+`agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
+
 ### Offline stale-PWA alarm
 
 `agent-bridge-quality stale-pwa --config-path config.js --newest-path newest.json [--max-age-hours 24]`
@@ -925,17 +927,23 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      held results, reliance and alerts, not logs, non-gating progress or irrelevant attempt counters.
      A fresh main probe immediately precedes each success post and finishes every full drain,
      even after errors; changed evidence restarts the drain without narrowing a widened scope.
-     Only a complete, error-free `--all` drain marks the generation successful, without reposting success.
-     Scoped runs, even widened ones, post no checkpoints. Probe reads count in `API`.
-     Checkpoints do not suppress duplicate sweeps or change admission, widening or head ordering.
+     Only a complete, error-free full drain marks the generation successful, without reposting success.
+     Legacy scoped runs, even widened ones, post no checkpoints. Probe reads count in `API`.
+     Fast writers use `--coalesce`: only a matching success from the configured status App suppresses
+     duplicate sweeps; scoped heads are still judged while main stays red. Changed, pending, forged or
+     unreadable checkpoints promote the next writer to a full drain, giving its own shared head one
+     turn first. Promoted drains use the same pending/success and failed-invalidation safeguards.
+     Between heads, a 20-second probe detects changed main evidence; moved heads drain again.
+     Timer/manual writers add `--force-sweep`, retaining unconditional drains and recovery probes.
+     Recovery targets sub-minute fresh verdicts; runner/API latency is not a hosted guarantee.
      The workflow ignores both checkpoint states to avoid self-triggering.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
      its source, and built (then saved) only when main changed it. With `FLEET_MERGERULE`
      not `off`, `pull_request_target` admission in `.github/workflows/merge-rule.yml`
-     is per pull request and other scoped events' per head, and any newer run of the same key cancels
-     the one in progress (#2577 for a new head; #4104 for every event since). Main sweeps, cron and
+     is per pull request and other scoped events' per head, retaining the active run plus the newest
+     waiting run without cancelling a writer that may promote itself to recovery. Main sweeps, cron and
      dispatch have slots of their own and never cancel (#1922, #2130); skipped events have unique
      admission keys, so they cancel nothing.
      Before joining the writer queue, cron checks for other queued, pending or waiting scoped
@@ -956,9 +964,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      `.github/workflows/weekly-report.yml` and the review relay in
      `.github/workflows/merge-rule-review.yml` also cancel in-progress runs per pull request
      (#2577). The run backlog (#4104: up to 30 runs queued on one head, 23 on main's tip) is cut
-     three ways. Admission cancels in progress for every run about one pull request or head (never a
-     sweep), so only the newest such run survives; the evaluator posts only
-     verdicts, so a cancelled run leaves the last verdict until the newer run of that key posts. CI
+     three ways. Admission coalesces waiting duplicates without cancelling active runs; the evaluator's
+     generation checkpoint coalesces duplicate sweeps and promotes recovery in the next writer. CI
      starting on main no longer sweeps (main's verdict is its newest completed evidence); finishing
      still does. A status judges again on any failure, error or pending, but on a success only for
      independent-review, independent-review-2, Copilot's and CodeQL's contexts; the accepted
@@ -1130,9 +1137,9 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   A by-hand run refuses to start its work without a successful FAST push to `main` for its exact commit; it never substitutes a different commit or FULL's own run number.
 * **A red FULL lane opens an issue** (`full-red.yml`: **one open issue per red job**, label `full-red`, a comment on it for each later red commit) and
   **never holds a merge**: merges continue. `agent-bridge-quality full-red --run-id N --repository OWNER/REPO` implements the alert in `full-red.yml`, using the same workflow token and permissions.
-  Native offline fixtures live in `FullRedCommandTests`; deletion of `quality/full-red.ps1`, `quality/test-full-red.ps1` and their remaining catalog triggers is the follow-up to keep this cut within 400 WHOLE lines.
+  Native offline fixtures live in `FullRedCommandTests`; the legacy PowerShell implementation, its test script and their catalog triggers have been removed.
   It acts only on a Full run **of this repository, on main, started by `workflow_run` or by hand**: a fork's run, a
-  pull request's, and a fork's branch named `main` are passed over, in the script and again in the workflow's `if:`. It finds a job's open issue by the hidden marker
+  pull request's, and a fork's branch named `main` are passed over, in the native command and again in the workflow's `if:`. It finds a job's open issue by the hidden marker
   `<!-- full-red-job:<name> -->` in its body, never by label (Quality may change labels), so a persistently red job is one issue with a comment per commit, not a
   flood; a re-run of a recorded commit adds nothing, and when the job passes again it comments once that it is green and leaves the closing to a person. It lists
   **Blocking** red jobs (x64 anything, the Arm64 pack, any other job) apart from **Waived** ones (the Arm64 self-test, tests and installer: recorded in an issue
@@ -1194,8 +1201,10 @@ product legs use `ab-ci`, and same-repository PR Windows product shards run on h
 same-repository PR use `ab-ci` too only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
 so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
 `ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
-shards queued behind them (#5034). This is the credential-free interim; #5038's reserved `ab-ci-main`/`ab-ci-pr`
-labels with hosted overflow remain the long-term design. Fork PRs use hosted runners for all shards.
+shards queued behind them (#5034). This is the credential-free interim. Once the owner labels runners `ab-ci-main` (main)
+and `ab-ci-pr` (PR shards 3-4), provides `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and sets `AB_CI_RUNNER_POOLS=true`, each takes
+only its own pool and only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
+([ci-runners.md](../docs/design/ci-runners.md)). Fork PRs use hosted runners for all shards.
 Linux, Windows on Arm and the entire `app` job stay hosted.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
@@ -1860,6 +1869,18 @@ They plan only and refuse execution; neither produces scenario evidence or `resu
   through OIDC, like `relay.yml`, with a `lab` environment and its own principal scoped to
   `rg-agent-bridge-lab` only. Nothing in it can reach the owner's machines, Home Assistant or
   broker.
+- **Held nightly gate:** `agent-bridge-quality lab-nightly-gate --root <checkout>
+  --relay <staging|ppe> --event-name <schedule|workflow_dispatch> --ref refs/heads/main
+  --repository danswett/agent-bridge --github-run-id <id> --run-attempt 1 [--cut v0.1.N]`
+  observes dependency presence and refuses every run with exit 1; all ten prerequisites
+  remain unmet in `LabNightlyGateCommand.cs`. The workflow builds the native Quality tool
+  before calling it, restoring only the exact hosted `product` package cache saved by main
+  into `${{ runner.temp }}/nuget-packages`, also the build's `NUGET_PACKAGES` directory.
+  Contents-only permissions are unchanged. It writes neither `cleared` nor `run-id`,
+  matching the held refusal path;
+  activation and a success/RunId contract require a separate reviewed change. Native guard
+  and workflow-output tests are `LabNightlyGateCommandTests` in `quality-tool`;
+  `lab-nightly` retains the offline verdict and downstream workflow-fence checks.
 - **Accounts:** for v1, `Slipgates-lab-bot`, a dedicated, revocable GitHub account that is
   never the owner's identity, which the owner alone signs in to the relay by GitHub device
   flow on each fresh VM in every run, not on a golden image (owner decision B3, its
