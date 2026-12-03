@@ -63,9 +63,16 @@ public sealed class LiteAgentReceiptTests : IDisposable
     {
         var handle = LocalApi.Handler(null!, null!, new FixedCallerGuard(new(CallerKind.Agent, "fixture")),
             credentials: store, lite: receipts, audit: audit);
-        var reply = await handle(hello, LiteAgentReceipt.Op,
+        var operation = handle(hello, LiteAgentReceipt.Op,
             JsonSerializer.SerializeToElement(new { request = Request, principal = "spoof", text = "must not be sent" }));
-        Assert.Equal(receipts.Next, Assert.IsType<LiteReceiptReply>(reply));
+        if (!OperatingSystem.IsWindows())
+        {
+            var e = await Assert.ThrowsAsync<InvalidOperationException>(() => operation);
+            Assert.Contains("isn't available", e.Message);
+            Assert.Empty(receipts.Calls);
+            return;
+        }
+        Assert.Equal(receipts.Next, Assert.IsType<LiteReceiptReply>(await operation));
         var call = Assert.Single(receipts.Calls);
         Assert.Equal("sess-1", call.Caller.Session);
         Assert.Equal(Request, call.Request);
