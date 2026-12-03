@@ -204,6 +204,118 @@ Only current person-authorized roster admission/removal changes publishing trust
 arrangement edits cannot admit a host or session. Another account's collaborator
 link is not roster membership and must not broaden the own-account registry.
 
+### D2. Representation proposal and acceptance
+
+**PROPOSED representation, not accepted protocol, implementation or activation.**
+Section 6's five requirements are decided; the structures below are design inputs
+to D3, not new allowed fields, capability names, signing contexts or reserved versions.
+Source recheck at `0399840e2651f3a632b4e0f6b9ea55f43f4f96e5`:
+[publisher][d2-publisher], [publication][d2-publication], [relay validation][d2-fields],
+[JS verifier][d2-js], [C# reader][d2-cs] and
+[Windows adoption](windows-fleet-registry-adoption.md). These still supply bounded
+snapshots, not the proofs proposed here.
+
+| Concern | PROPOSED representation / admission | Remaining protocol proof |
+|---|---|---|
+| Publisher enumeration | One immutable discovery snapshot per owning machine, split into ordered, individually signed pages. A signed completion commitment binds that snapshot, the page count/order, row count and page digests. Admit completeness only after all matching pages verify; never combine two snapshots. | D3 specifies canonical bytes, signature coverage, snapshot identifiers, page/aggregate limits and resync. Page completeness proves what that host enumerated, not that it discovered or truthfully reported every execution. |
+| Visibility | A verified publisher result distinguishes complete enumeration (possibly zero), sharing-off and discovery-held. Missing, unsupported, unverifiable, expired or interrupted publication is unknown/incomplete, never a zero-row result. Sharing-off carries no private rows. | Today's sharing-off empty record and held silence cannot establish these distinctions remotely; `FleetPublication.Status` is local diagnostics, not signed registry evidence. |
+| Execution identity | Scope each row to authenticated account, pinned roster generation, stable machine ID and full execution session ID. Bind pages and completion to that scope and the serving host's roster-add/signing key, then host epoch/sequence. | The relay stream's generation/revision is a separate transport watermark, not roster generation or host epoch. Today's optional `sessionId` and host signature alone do not prove this complete scope binding. |
+| Local alias | A verified local machine binding plus an exact full execution ID may map a pipe locator to that same registry execution. Persist the mapping and rekey saved registers atomically, retaining counters/values and an import marker. | No title, role, name, short node or prefix match. Missing/ambiguous binding leaves the labelled local row separate and the remote identity unavailable; it never uploads the private overlay. This is not succession/adoption of a new execution. |
+| Terminal evidence | An owning-machine signed end statement binds the exact execution scope and its verified publisher identity; an accepted statement is the only automatic shared pin/position-pruning input. Retain the proof reference with the resulting preference edit for offline/replay validation. | `ending`, channel disappearance, relay `removed`, a completed empty page set or local Ended eviction is not signed end. D3 must specify terminal-event identity, replay/idempotence, retention and current-roster validation across reconnect/key changes. No relay Ended catalogue. |
+| Sealed titles | Authorized person clients take titles from exact-bound detail channels and seal bounded title metadata keyed by the execution tuple alongside arrangement metadata. Titles are display text, never identity or authority; missing ciphertext/title uses a neutral unavailable label, not a plaintext registry substitute. | D3 fixes title registers/conflict rules, text validation, byte bounds and negotiated schema. IDs/state stay plaintext in the registry; no paths, prompts, transcripts or account key go to hosts. |
+| C# admission | Move `RegistryMachine` and the existing pure `FleetRegistryReader` state/order logic to `AgentBridge.Host.Core`, proposed shared location already referenced by Host and App.Core. Extend that one reader for strict schema, roster-bound signature/page/end verification; both consumers use it. | D4c confirms dependencies on the existing roster/signature helpers, shared vector replay and updated call sites; do not copy the host reader into App.Core or treat today's optional boolean verifier callback as full admission. |
+
+**Enumeration and visibility.** Keep subscribe-before-baseline, one connection-owned
+cache and contiguous [revisioned stream](relay-registry-stream.md) resync. Transport
+completeness (`part`/`of`, terminal `known`, generation/revision) and verified publisher
+page completeness are independent: neither proves the other. Use the existing
+verified roster's serving-host population plus presence/known output to expose
+unknown/offline publishers, not to manufacture their empty enumerations or a second
+remote session authority. A missing `known` population is unknown, not an empty fleet.
+A host can omit a real session even from a signed completed enumeration.
+
+Each proposed page must fit the current 64-row / 16 KiB completed signed-record and
+24 KiB frame ceilings; page rather than discard rows to fit. This does not make
+new page fields compatible with strict v1 readers. The stream currently bounds a
+baseline to 256 frames / 8 MiB: D3 must reconcile aggregate/page delivery with that
+bound before claiming support for a larger fleet. An exceeded resource limit,
+missing page, inconsistent count/digest, stream gap or interrupted baseline leaves
+the view visibly incomplete; bounded resync never turns it into verified empty.
+Retain last accepted rows as stale, nonactionable data, not a current complete set.
+Sharing-off withdraws publication, not saved arrangements; previously learned rows
+cannot be claimed erased from other devices. It never exports current private rows.
+
+**Aliases, end proofs and persistence.** Apply alias imports before ordinary
+register merge, idempotently; an existing newer unpin/move/membership edit wins
+under the existing counter/device-tag rules. Crash before commit preserves the
+old record; crash after commit must not import it twice. Account/generation or
+machine-binding changes invalidate the mapping rather than reusing it for another
+execution. Keep device-local discovery usable while signed out or sharing off.
+Do not silently drop either source if local persistence fails.
+
+Signed ends are verified client inputs, not a new relay history service or a host
+preference-write path. A client creates any consequent shared preference edit using
+the ordinary merge/CAS path; receiving an end twice must not mint a higher-counter
+delete that overrides a later explicit person edit. A delayed or wrong-scope proof
+cannot prune another execution. Unverifiable/revoked-key evidence leaves choices
+intact and reports an incomplete reason. D3 must prove how an offline client
+obtains and validates retained end evidence without a relay Ended catalogue;
+until then automatic shared pruning remains blocked. Only this device's existing
+in-memory Ended list is displayed; an end proof does not add a remote Ended row.
+
+**Sealed-record compatibility dependency.** [Order-record v1](../protocol/order-records.md)
+accepts only its compact legacy-key maps; it has no title or end-proof field and
+rejects unknown members and versions. Its 65,536-byte object includes 106 bytes of
+sealing overhead. Do not append these proposals to v1 or use plaintext `name` as a
+title escape hatch. The 500-row/32-group budget and older average-row estimate do
+not reserve space for full scoped IDs, title text, alias metadata and proof references.
+D3 needs measured worst-case canonical UTF-8 plus sealed bytes at the boundary,
+including escaped/multibyte titles and concurrent edits. Overflow stays local with
+"Not fully synced"; omission/eviction/budget pressure never creates tombstones.
+
+The [unapproved PC1/CHANGE C1-C6 proposals](session-order-roaming.md#11-stable-presentation-identity-change-c1)
+also require typed stable keys and a later order-record version (described there
+and in v1 as version 2). D2 reserves no version and does not approve role continuity,
+succession, adoption or automatic cross-execution preference migration. Negotiation,
+old-writer isolation and a title-capable schema must be reconciled with PC1 before
+either publishes a competing format. This is a bounded D3 dependency, not a new
+owner question about whether titles are sealed. Keep the existing merge function
+and CAS re-read/rebase; unknown/new schema cannot be rewritten by an old client.
+
+**Shared-reader lifetime.** The proposed C# reader runs in each host/client process,
+not on a designated machine, with connection/account/generation-scoped in-memory
+page/replay state and injected clock/pinned roster. Reuse existing roster verification
+and canonical signature helpers rather than introduce another trust root. The
+move must preserve the existing 60-second live / 24-hour cache and equal-snapshot
+semantics; a duplicate baseline is not a new publisher sequence or fresh heartbeat.
+The [JS verifier][d2-js] currently rejects `sessionId` and newer session fields;
+the [C# reader][d2-cs] is not currently strict schema/roster admission. Neither is
+proof that the proposed contract is implemented. D3/D4 define matched duplicate,
+replay and expiry vectors before changing either reader's accepted inputs.
+Node departure loses that connection's memory; a replacement verifies a new
+baseline, never inherits authority from a cached `Verified` flag. Arrangement
+state stays in the sealed relay record and device cache/queue, not that reader.
+
+The following are **required future acceptance cases, NOT executed results**.
+Protocol fixtures (D3), publisher/relay (D4a), verifying readers (D4b/c), transport
+(D5a/b), projection (D5c/d) and sealed arrangement (D6a) prove their own boundary.
+Clients replay the same cases with fake transports/stores and injected clocks.
+
+| Case | Required result / responsible slice |
+|---|---|
+| 65+ rows; fewer than 64 rows already exceed 16 KiB; signed overhead hits the byte boundary | D3/D4a: preserve every enumerated row across bounded pages, including the final partial page; complete only after the matching completion commitment. No byte-fitting omission. |
+| Missing, altered, conflicting duplicate, reordered or mixed-snapshot pages; inconsistent count/digest; host restart mid-enumeration | D3/D4b/c: no fabricated completion; accept reordered valid pages only into their committed positions, identical retransmission idempotently; invalidate an abandoned assembly and retain the previous accepted view as stale. |
+| Subscribe/baseline race, revision gap, changed stream generation, reconnect or late old-connection callback; 256-frame / 8 MiB boundary | D5a/b: fence/invalidate/resync under the stream contract; expose resource/continuity refusal, never partial-as-complete or network polling fallback. |
+| Signed complete zero vs sharing-off vs held; absent, stale, unsupported or invalidly signed result; offline roster host | D4b/c,D5c/d: distinct visible states; only a verified complete zero is empty for that publisher. No complete-account claim while any expected population is unknown. |
+| Wrong account/roster generation/machine, absent full ID, revoked signer, signature mutation or epoch/sequence replay | D3/D4b/c: refuse authority before projection; purge on account/revocation changes, never admit an unsigned/channel fallback. |
+| Same short ID/title on two machines; proven pipe alias; crash before/after alias commit; newer saved edit | D5c/d,D6a: no fuzzy deduplication, one exact-bound row after durable migration, no duplicate import/lost registers or overwriting newer edits. Private local discovery still works offline/sharing-off. |
+| Registry-only row or channel-only row beyond publication delay; open detail during disagreement | D5c/d: visible nonblocking incomplete/detail-unavailable state; retain detail/arrangement, do not union a remote row or retarget drafts/actions. No new switch-over blocker. |
+| Signed owning-machine end vs `ending`, omission, removed machine, timeout, local Ended eviction or storage pressure | D3/D6a: only the verified exact-execution end can trigger automatic shared pin/position pruning; no remote Ended row or incidental tombstone. Explicit person unpin/forget remains available. |
+| Duplicate/delayed end, newer person edit, offline replay, wrong generation or removed signer | D3/D6a: idempotent evidence-bound edit; no counter inflation, cross-execution delete or unverifiable pruning. Missing retention/delivery proof blocks shared automatic pruning. |
+| Unicode/escaped/maximum title, unknown schema, old writer, simultaneous title/order edits and sealed-size overflow | D3/D6a: safe display, deterministic merge, exact byte limits and old-writer isolation; keep overflow local, no plaintext title leakage or host key access. |
+| Host and Windows consume the same frames, equal baseline, freshness/cache boundary and roster change during verification | D4c/D5b: same shared C# admission/replay state machine and vectors; no second host/client implementation, no stale boolean trust, injected-clock expiry. |
+| Only local Ended retained; another account's collaborator grant; vacant proposed continuity slot | D5c/d,D6: no relay Ended catalogue, Collaborators disclosure, imported remote history or implicit PC1 adoption. All sync/cutover gates remain OFF/dark. |
+
 ## 5. Ordered follow-up slices
 
 Estimates are WHOLE additions + deletions per PR, not approved scope. Every slice
@@ -213,11 +325,11 @@ All implementation is dark until the prerequisites above; no slice enables sync.
 
 | Order | Files / bounded work | WHOLE estimate | Sensitive / dependencies |
 |---|---|---|---|
-| D2 | `docs/design/session-set.md`: specify decided pagination/visibility, identity/alias, signed-end pruning and sealed-title design, shared C# reader placement and acceptance cases | 100-220 | Design; evaluator decides / section 6 decisions; no new owner choice required |
-| D3 | Existing `docs/protocol/fleet-registry-extension.md` and sealed-record contract plus focused fixtures: paged enumeration, sharing-off/held distinction, identity, owning-machine signed end and sealed-title representation; no activation | 200-350 | Yes / D2; split extensions if needed; no relay Ended catalogue |
+| D2 | `docs/design/session-set.md`: representation/acceptance proposal above; not an accepted contract or implemented proof | 100-220 | Design; evaluator decides / section 6 decisions preserved; representation dependencies remain |
+| D3 | Existing `docs/protocol/fleet-registry-extension.md` and sealed-record contract plus focused fixtures: reconcile proposed pages/completion/visibility, scope/alias, signed-end delivery/retention and title bytes/schema with v1 and unapproved PC1; no activation | 200-350 | Yes / D2 proposal acceptance and bounded contract reconciliation; split extensions if needed; no relay Ended catalogue or version reservation |
 | D4a | Host fleet `FleetPublisher.cs`, `FleetPublication.cs`, relay `RosterFields.cs`, focused tests: paged identity/completeness, sharing-off/held states, signed-end evidence; no plaintext titles | 250-390 | Yes / D3; no cross-device Ended history |
 | D4b | `pwa/js/fleet-registry-reader.js`, focused verifier tests: strict schema, identity, signature/roster/replay, page continuity/completeness and sharing-off/held/empty states | 220-380 | Yes / D3; no unsigned fallback; independently pinned roster |
-| D4c | Move/extend `src/AgentBridge.Host/Fleet/FleetRegistryReader.cs` into the shared library chosen in D2, update references and focused tests: C# admission/page/state verification matching D4b, not a second replay implementation | 250-390 | Yes / D3; signed-roster enforcement; follow Windows adoption's shared-reader rule |
+| D4c | Move/extend `src/AgentBridge.Host/Fleet/FleetRegistryReader.cs` into proposed `AgentBridge.Host.Core`, update references and focused tests: C# admission/page/state verification matching D4b, not a second replay implementation | 250-390 | Yes / accepted D3; confirm shared dependencies; signed-roster enforcement; follow Windows adoption's shared-reader rule |
 | D5a | `pwa/js/relay.js`, focused transport tests: account/connection-owned registry subscription, paged enumeration and gap invalidation | 220-380 | Yes / D4a-D4b; no per-row polling |
 | D5b | `src/AgentBridge.App.Core/Machines.cs`, focused link tests: consume the existing Transport registry stream through D4c and invalidate on scope changes | 220-380 | Yes / D4a-D4c; no UI switch |
 | D5c | `pwa/js/host-session.js`, new pure projection module and focused tests: paged live set/cache vs channels, only device-local Ended, nonblocking incomplete state | 220-380 | Trust-sensitive / D5a; no UI switch |
@@ -261,3 +373,8 @@ and acceptance cases; they do not reopen these choices or authorize sync activat
 [local-reader]: https://github.com/danswett/agent-bridge/blob/f751b91c6075ccf49a9158d5bda0a1ae8530df59/src/AgentBridge.Host/Fleet/RelayFleetRoster.Local.cs
 [pwa-links]: https://github.com/danswett/agent-bridge/blob/f751b91c6075ccf49a9158d5bda0a1ae8530df59/pwa/js/host-session.js
 [pwa-reader]: https://github.com/danswett/agent-bridge/blob/f751b91c6075ccf49a9158d5bda0a1ae8530df59/pwa/js/fleet-registry-reader.js
+[d2-publisher]: https://github.com/danswett/agent-bridge/blob/0399840e2651f3a632b4e0f6b9ea55f43f4f96e5/src/AgentBridge.Host/Fleet/FleetPublisher.cs
+[d2-publication]: https://github.com/danswett/agent-bridge/blob/0399840e2651f3a632b4e0f6b9ea55f43f4f96e5/src/AgentBridge.Host/Fleet/FleetPublication.cs
+[d2-fields]: https://github.com/danswett/agent-bridge/blob/0399840e2651f3a632b4e0f6b9ea55f43f4f96e5/src/AgentBridge.Relay/RosterFields.cs
+[d2-js]: https://github.com/danswett/agent-bridge/blob/0399840e2651f3a632b4e0f6b9ea55f43f4f96e5/pwa/js/fleet-registry-reader.js
+[d2-cs]: https://github.com/danswett/agent-bridge/blob/0399840e2651f3a632b4e0f6b9ea55f43f4f96e5/src/AgentBridge.Host/Fleet/FleetRegistryReader.cs
