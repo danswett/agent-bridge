@@ -7,7 +7,13 @@ With the flag on, an authorized busy Copilot send with a verified process bindin
 The host waits for a positively idle session or the guarded Copilot
 [background-only wait](protocol/agent-lite.md#copilot-background-only-wait), with a positively empty safe main input box,
 then makes one fenced, journaled batch handoff. The exception requires no question, positive background counts and
-the box's anchored waiting-for-background plus stop-agents footer, never an interrupt/edit hint.
+the box's anchored waiting-for-background plus stop-agents footer. An already-idle session
+with positive background counts also accepts a stop-agents-only footer without that wait label.
+`SubmitGuard` owns this distinction for owner, queued, legacy, retry and final-send checks;
+its matching per-key checks never admit interrupt/edit/enqueue hints as idle-background evidence.
+Unsafe or unreadable composers are unknown, not drafts. Queue screen deferrals log the coarse
+reason, tri-state idle/empty readings and only a recognized footer category, at most once per
+session per minute; no footer, draft or message text is logged. No live footer qualification is claimed.
 Generating turns, unknown/unreadable screens, drafts and questions keep the item waiting.
 This changes host handoff readiness only, not native queue capability, retry or replay authorization.
 The [urgent CLI and capability path](protocol/agent-lite.md#urgent-cli-and-priority-authority) can steer a working Copilot at its next tool boundary, with the same empty-composer and protected-prompt fences.

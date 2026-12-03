@@ -249,6 +249,27 @@ public sealed class AgentLiteDeliveryTests
         Assert.True(Assert.Single(f.Typed).AllowBackgroundWait);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_idle_background_session_uses_the_shared_guard_on_both_lite_paths(bool laneOn)
+    {
+        var f = new Fixture { Status = SessionStatus.Idle, Background = Background.Of(0, 1),
+            Rows = BackgroundScreen("Interactive \u00B7 ctrl+c stop agents") };
+        f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f, flag: laneOn, realScreens: true);
+        var deliver = f.Build(composition: lane);
+        var result = await deliver.DeliverAsync(Envelope("hi"), "hi", default);
+        if (laneOn)
+        {
+            Assert.Equal(LiteKind.Pending, result.Outcome);
+            await lane.Screens.RefreshAsync(Target);
+            Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        }
+        else Assert.True(result.Typed);
+        Assert.Single(f.Typed);
+    }
+
     static LaneComposition DurableComposition(Fixture f, string folder, Func<DeliveryJournal>? open = null, Func<bool>? enabled = null) => new(
         () => new AgentMessagingSettings { LaneDelivery = enabled?.Invoke() ?? true }, () => true, new DeliveryGate(f.Clock), f,
         new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((f.Status == SessionStatus.Idle, true)), f.Clock),
