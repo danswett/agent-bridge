@@ -46,6 +46,24 @@ public sealed class DeliveryJournalTests : IDisposable
     }
 
     [Fact]
+    public void Inline_batch_headers_require_an_authenticated_exact_length_predecessor_and_their_own_MAC()
+    {
+        using var journal = new DeliveryJournal(RandomNumberGenerator.GetBytes(32), _ => { }, _ => { });
+        var second = Header with { Id = "r-2", Seq = "q2", From = "agent:other" };
+        foreach (var header in new[] { Header, second })
+        {
+            journal.Write("session", header with { Seq = null }, "secret words", DeliveryState.Enqueued);
+            journal.Write("session", header, "secret words", DeliveryState.Handoff);
+        }
+        string Frame(DeliveryHeader h) => DeliveryEnvelope.Format(h, "secret words");
+        int Count(string turn) => DeliveryEnvelope.Parse("session", turn, journal.VerifyHandoff).Count(e => e.Header is not null);
+        Assert.Equal(2, Count(Frame(Header) + "  " + Frame(second)));
+        Assert.Equal(0, Count(Frame(Header with { From = "owner:forged" }) + "  " + Frame(second)));
+        Assert.Equal(1, Count(Frame(Header) + "  " + Frame(second with { From = "owner:forged" })));
+        Assert.Equal(0, Count("prefix " + Frame(Header) + "  " + Frame(second)));
+    }
+
+    [Fact]
     public void A_transcript_emoji_cannot_alias_a_handed_off_replacement_character()
     {
         var prepared = DeliveryEnvelope.Prepare(Header, "\uFFFD");

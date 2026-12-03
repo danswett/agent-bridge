@@ -238,11 +238,13 @@ public class LiteReceiverTests
         Assert.Equal("delivered", (await r.Send(r.Request(id: Id("9")))).Status);
     }
 
-    [Fact]
-    public async Task Delivery_that_does_not_type_is_refused_with_its_code()
+    [Theory]
+    [InlineData("notReplyTarget")]
+    [InlineData("laneStopped")]
+    public async Task Delivery_that_does_not_type_is_refused_with_its_code(string code)
     {
-        using var r = new Rig(new LiteDelivery(false, "notReplyTarget"));
-        Refused(await r.Send(r.Request()), "notReplyTarget");
+        using var r = new Rig(new LiteDelivery(false, code));
+        Refused(await r.Send(r.Request()), code);
         Assert.Equal(new LiteDelivery(false, "notReplyTarget"), await new NoLiteDelivery().DeliverAsync(null!, "x", default));
     }
 

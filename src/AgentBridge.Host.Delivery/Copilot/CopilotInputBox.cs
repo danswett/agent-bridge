@@ -44,7 +44,8 @@ public sealed record CopilotInputBox(IReadOnlyList<ScreenRow> Rows, string Conte
 //   * Vim: the vim mode the main box's footer shows ("-- INSERT --", "-- NORMAL --"); None
 //     when it shows neither, or the box is not the main one. A running turn's row in a window
 //     under 80 columns leaves the label out, so it reads None there too.
-public sealed record CopilotInputBoxState(IReadOnlyList<ScreenRow> Rows, string Content, int Lines, bool Shell, bool Main, bool Complete, CopilotVimMode Vim, bool Working = false);
+//   * BackgroundWait: the anchored footer's explicit wait label and stop-agents control, not an interrupt hint.
+public sealed record CopilotInputBoxState(IReadOnlyList<ScreenRow> Rows, string Content, int Lines, bool Shell, bool Main, bool Complete, CopilotVimMode Vim, bool Working = false, bool BackgroundWait = false);
 
 public enum CopilotVimMode { None, Insert, Normal }
 
@@ -88,7 +89,8 @@ public static partial class CopilotInputBoxReader
         var main = below < rows.Count && (working || IsFooter(rows[below])) && !rows.Skip(below + 1).Any(r => r.Trim(' ').Length > 0);
         var shell = glyph == ShellGlyph || box.Content == ShellPlaceholder || (main && Shell(rows[below]));
         var vim = !main ? CopilotVimMode.None : Has(rows[below], VimNormal) ? CopilotVimMode.Normal : Has(rows[below], VimInsert) ? CopilotVimMode.Insert : CopilotVimMode.None;
-        var state = new CopilotInputBoxState(box.Rows, box.Content, box.Rows.Count - (complete ? 2 : 1), shell, main, complete, vim, working);
+        var state = new CopilotInputBoxState(box.Rows, box.Content, box.Rows.Count - (complete ? 2 : 1), shell, main, complete, vim, working,
+            main && working && BackgroundWaitChecks(below).All(check => check.Passes(rows)));
         // A box cut off at the top was never one the host could find.
         if (!complete) { return (null, NotFound, false, state); }
         if (!main)
@@ -163,6 +165,14 @@ public static partial class CopilotInputBoxReader
     // hide them from the footer checks: in a narrow window both of a reply's sends refuse it
     // (Trust's #843 re-review).
     public static readonly IReadOnlyList<string> TurnSigns = ["esc interrupt", "esc stop agents", "esc edit prompt", "esc again to", "ctrl+c interrupt", "ctrl+c stop agents", " enqueue"];
+
+    // A turn's intent may say "waiting" while it generates. Require the CLI's stop-agents control too.
+    public static ScreenRowCheck[] BackgroundWaitChecks(int footer) =>
+    [
+        new(footer, ScreenCheck.WithAny, ["Waiting for background agents", "Waiting for background commands"]),
+        new(footer, ScreenCheck.WithAny, ["esc stop agents", "ctrl+c stop agents"]),
+        new(footer, ScreenCheck.WithNone, ["interrupt", "esc edit prompt", "esc again to"]),
+    ];
 
     // Whether the window is under 80 columns (`V5.compact`), measured by the box's own bottom
     // edge, which spans the frame.
