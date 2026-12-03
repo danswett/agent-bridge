@@ -88,6 +88,12 @@ the newest three kept, and `app.log` names the path or says plainly that the dum
 the watchdog never touches the host. `RecordHang` (the run marker's own hang evidence: a thread id and a redacted log tail) is not called by this
 slice; recovery UI and the existing feedback submission remain separate work.
 
+The Core recovery-feedback component can build and validate a strict structured-only
+bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
+It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
+No production caller, recovery consent/send UI or ordinary feedback activation is added;
+the Windows app still collects and sends nothing from its feedback dialog.
+
 ## Decisions
 
 Settings' **Reply box** group offers **Return key in replies**: **New line** (the
