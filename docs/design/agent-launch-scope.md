@@ -560,6 +560,14 @@ each append, fully once a day, and cached: a status call never re-reads the log.
 edited or removed line. It does not stop a same-user program rewriting the whole file, which is
 the accepted same-user limit (agent-principals.md §1.3).
 
+Chain-only verification memoizes both streams independently within each of at most
+64 audit folders, evicting one older folder at capacity. Reuse still hashes the
+proven byte prefix and checks the entering chain state. Warm-append chain-row
+counts exclude retention: an eligible old day held by an unsealed run can still
+make `ScanRuns` reparse both streams under the append lock on every append.
+The sampled `fleet.list slow` line diagnoses slow calls, not live p50/p99:
+calls below 250 ms and durations suppressed by its 10-second limit are absent.
+
 **Reading it:** the app's agent activity view (later) and `agent-bridge-host audit --action
 session.launch --outcome <outcome> --since <time>`. Each launch writes two lines (`reserved`, then
 its outcome), so the evidence filters by outcome: on the four machines together, `--outcome
