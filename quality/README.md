@@ -47,6 +47,21 @@ Only the supplied output is written, in UTF-8 without BOM, with LF between bulle
 platform trailing newline. This additive command does not read GitHub or change
 `build/release-notes.ps1`, packaging callers, publishing or retirement status.
 
+### Native Pages rollback fence
+
+The Pages gate uses its already-built Quality tool:
+`agent-bridge-quality pages-rollback --history history.json`. The local snapshot contains
+GitHub's `total_count` and `workflow_runs`, or `unreadable: true` when the read failed.
+The command reads no environment variables, writes no files and prints only JSON
+(`held`, `fence`, `reason`, `loud`); exit 0 is a decision, exit 2 a loud held refusal.
+The workflow removes its temporary snapshot and retains held refusals as skipped
+deployments with their reason, as before. `PagesRollbackCommandTests` owns the native
+fence cases; the shared Pages script tests still exercise the workflow adapter.
+
+Known edge: runs are matched by exact run title. A renamed title, or a `Pages rollback`
+run deleted or aged out by retention, leaves the fence open. A newer green commit past
+the rollback's fence also clears it by design.
+
 | Read | For |
 |---|---|
 | [catalog.yml](catalog.yml) | Every suite: kind, ring, platforms, runner, triggers, command, baseline, status |
