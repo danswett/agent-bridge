@@ -923,7 +923,9 @@ public sealed class FleetStopTests : IDisposable
         var request = launch;
         if (kind != "missing")
         {
-            record.Preparing(request, id, kind == "fleet" ? "fleet" : null, depth: kind == "person" ? 0 : 1);
+            var depth = kind == "person" ? 0 : kind == "person-resumed" ? record.DepthKept(id) : 1;
+            record.Preparing(request, id, kind == "fleet" ? "fleet" : null, depth: depth,
+                agentOrigin: kind is not ("person" or "person-resumed"));
             if (kind != "unfinished") { record.Bound(request, id, new(kind == "mismatch" ? 701 : 700, started)); }
         }
         // Only provenance is exercised: no starter, locator or agent is invoked.
@@ -937,11 +939,24 @@ public sealed class FleetStopTests : IDisposable
     [InlineData("missing", "refused")]
     [InlineData("unfinished", "refused")]
     [InlineData("mismatch", "refused")]
-    public async Task Recovery_uses_the_actual_grant_launch_depth_and_exact_durable_binding(string kind, string outcome)
+    public async Task Recovery_uses_explicit_agent_origin_and_exact_durable_binding(string kind, string outcome)
     {
         Own(); Hung();
         Assert.Equal(outcome, (await End(Recorded(kind))).Outcome);
         Assert.Equal(outcome == "ended" ? 1 : 0, injector.Calls);
+    }
+    [Theory]
+    [InlineData(AttentionKind.Error)]
+    [InlineData(AttentionKind.NotResponding)]
+    public async Task A_person_resumed_without_a_record_is_not_agent_origin_even_with_an_exact_stop_grant(AttentionKind kind)
+    {
+        grant = grant with { Id = Guid.NewGuid(), StopTargets = [Target] };
+        Assert.True(store.Issue(grant).Usable);
+        Hung(kind);
+        var handler = Recorded("person-resumed");
+        Assert.Equal(1, new LaunchProvenance(ProvenancePath, _ => { }).DepthKept(id));
+        var receipt = await End(handler);
+        Assert.Equal(("refused", "scope", 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Terminations));
     }
     [Fact]
     public async Task Graceful_root_exit_with_a_surviving_child_is_unconfirmed()
@@ -977,17 +992,28 @@ public sealed class FleetStopTests : IDisposable
             .Reserve(grant.Id, 1, Guid.NewGuid(), grant.Subjects[0], new('d', 64)).Problem);
         Assert.False(ended);
     }
-    [Fact]
-    public async Task Root_disappearing_during_grace_with_a_surviving_child_is_audited_unconfirmed_without_termination()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Root_disappearing_with_a_surviving_child_is_audited_unconfirmed_without_termination(bool duringTreeCheck)
     {
         Own(); Hung();
         control.TreeExited = false;
-        control.BeforeWait = () => source.Sessions.Clear();
-        var receipt = await End(Recorded("grant"));
+        void Disappear()
+        {
+            source.Sessions.Clear();
+            source.Binding = _ => null;
+            f.Processes.Exit(AgentKind.Copilot, 700);
+        }
+        if (duringTreeCheck) { control.BeforeTree = Disappear; }
+        else { control.BeforeWait = Disappear; }
+        var receipt = await End(Recorded());
         Assert.Equal(("unconfirmed", "still-running", 1, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Terminations));
         Assert.Contains(GateAuditProjection.Load(Folder).Rows, r => r.Action == Ops.SessionStop
             && r.Gate?.Phase == "terminal" && r.Outcome == "unconfirmed");
         Assert.Equal(GrantCounterProblem.Live, counters.Reserve(grant.Id, 1, Guid.NewGuid(), grant.Subjects[0], new('c', 64), new(3, 3, 1)).Problem);
+        Assert.Contains("1 live", new LaunchProvenance(ProvenancePath, _ => { }).ReserveFleet(Guid.NewGuid(), "next", null,
+            new(60, 1), DateTimeOffset.UtcNow, _ => null));
     }
     [Theory]
     [InlineData("none")]

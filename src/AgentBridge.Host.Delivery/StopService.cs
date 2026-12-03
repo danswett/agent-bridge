@@ -257,6 +257,9 @@ public sealed class StopService : ISessionStopper
     // or asking meanwhile needs a second press like any other.
     async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery)
     {
+        StopResult AfterDispatch(StopResult refusal) => fleetRecovery
+            && (refusal.Outcome == StopOutcome.Stale || source.GetForStop(session.Id) is null)
+                ? Failed("still-running") : refusal;
         StopResult? CheckAgent()
         {
             if (beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
@@ -355,8 +358,7 @@ public sealed class StopService : ISessionStopper
             }
             // An agent cannot confirm interrupting work that began during the graceful wait.
             if (!personConfirmation && CheckAgent() is { } terminationRefusal)
-            { return fleetRecovery && (terminationRefusal.Outcome == StopOutcome.Stale || source.GetForStop(session.Id) is null)
-                ? Failed("still-running") : terminationRefusal; }
+            { return AfterDispatch(terminationRefusal); }
             // A failed injector worker, this stop's or an earlier delivery's, may still be typing:
             // terminating would let the id pass to another process it could type into.
             if (pendingWorker is not null || gate.WorkerProof() is not null)
@@ -369,7 +371,7 @@ public sealed class StopService : ISessionStopper
             bool Authorized() { treeRefusal = CheckAgent(); return treeRefusal is null; }
             var tree = fleetRecovery ? held.TerminateTree(Authorized) : null;
             var refused = fleetRecovery ? tree!.Diagnostic : held.Terminate();
-            if (treeRefusal is not null) { return treeRefusal; }
+            if (treeRefusal is not null) { return AfterDispatch(treeRefusal); }
             if (refused is not null) { log($"end of {Short(session.Id)} (pid {pid}) could not terminate: {refused}"); }
             if (await held.WaitForExitAsync(options.TerminateWait) && (!fleetRecovery || tree!.Complete))
             {

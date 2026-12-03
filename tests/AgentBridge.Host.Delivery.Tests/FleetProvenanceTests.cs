@@ -174,12 +174,31 @@ public sealed class FleetProvenanceTests : IDisposable
     {
         var request = Guid.NewGuid();
         var store = Open();
-        store.Preparing(request, Session, depth: 1, scope: "read+reply+launch");
+        store.Preparing(request, Session, depth: 1, scope: "read+reply+launch", agentOrigin: true);
         store.Bound(request, Session, Process);
         Assert.True(store.HoldRecoveryTree(Session, Process, true));
         var reopened = Open();
         reopened.Bound(request, Session, Process);
+        Assert.True(Open().IsAgentLaunched(Session, Process));
         Assert.Equal("read+reply+launch", Open().ScopeOf(Session));
         Assert.Throws<InvalidOperationException>(() => Open().Preparing(request, Session));
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public void Agent_origin_survives_restart_independently_of_credential_depth(bool agentOrigin, int depth)
+    {
+        Assert.False(Open().AgentOriginKept(Session));
+        var store = Open();
+        var request = Guid.NewGuid();
+        store.Preparing(request, Session, depth: depth, agentOrigin: agentOrigin);
+        Assert.False(Open().AgentOriginKept(Session));
+        store.Bound(request, Session, Process);
+        Assert.Equal(agentOrigin, Open().IsAgentLaunched(Session, Process));
+        Assert.Equal(agentOrigin, Open().AgentOriginKept(Session));
+        Assert.False(Open().IsAgentLaunched(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
+        store.Preparing(Guid.NewGuid(), Session, depth: 1);
+        Assert.False(Open().AgentOriginKept(Session));
     }
 }

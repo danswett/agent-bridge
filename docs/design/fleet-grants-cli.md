@@ -43,7 +43,10 @@ unchanged. They supersede the `launch --grant` and `stop --grant` forms in
 fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
 For an Error or Not responding session, recovery requires both a person-issued
-grant and the host's exact-process launch record (fleet origin or agent depth above zero).
+grant and the host's exact-process launch record (fleet origin or explicit persisted
+agent origin). Credential depth alone is not origin evidence: a person resuming a session
+without a record keeps conservative depth one but cannot recover it as agent-started.
+Resumes preserve only proven origin; older non-fleet records without that evidence refuse.
 The host holds the discovered tree before asking it to exit, waits at most 12 seconds,
 then terminates its safely bound members and waits at most 5 seconds. Exit also requires
 a successful rescan with no newly discovered descendants or possible orphans. Without
@@ -55,7 +58,7 @@ across reconciliation and host restarts, released only after proven tree exit in
 operation. Root-only exit never clears a hold; unresolved holds can persist indefinitely.
 Recovery also persists an exact-target hold for reservations not yet bound to a process;
 late registration or commit cannot let root-only reconciliation release their live quota.
-Losing the root from discovery during the graceful wait remains unconfirmed and never
+Losing the root from discovery during the graceful wait or final tree check remains unconfirmed and never
 authorizes termination after a failed fence.
 Grant, provenance,
 process identity, exclusions and question/trust protections are rechecked before

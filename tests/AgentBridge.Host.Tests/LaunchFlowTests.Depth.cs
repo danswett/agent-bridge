@@ -40,6 +40,8 @@ public sealed partial class LaunchFlowTests
         Assert.Equal(expected, LaunchDepth.Credential(profile, FleetId));
         // The new record carries it on, so the next resume answers the same.
         Assert.Equal(expected, LaunchDepth.Records(f.Root, FleetId)[^1]);
+        Assert.False(new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { })
+            .IsAgentLaunched(FleetId, source.ProcessOf(FleetId)));
     }
 
     [Theory]
