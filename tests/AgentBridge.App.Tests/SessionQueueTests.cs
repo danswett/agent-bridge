@@ -216,6 +216,40 @@ public sealed class SessionQueueTests
             Assert.Equal(3, calls);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void A_moved_attached_row_cannot_keep_or_regain_interest_after_its_current_replacement_is_recycled(bool layout)
+        {
+            var calls = 0;
+            long connection = 1;
+            var queue = new SessionQueueViewModel(() => { calls++; return Task.FromResult<SessionQueue?>(Snapshot()); }, connection: () => connection);
+            var ui = Activator.CreateInstance(Probe.Value, queue)!;
+            Call(ui, "AddRow");
+            Call(ui, "DuplicateRow");
+            Call(ui, "Synchronize", layout);
+            connection++;
+            queue.RefreshAvailability();
+            Assert.Equal(2, calls);
+            Call(ui, "ParkCurrent");
+            Call(ui, "Synchronize", layout);
+            connection++;
+            queue.RefreshAvailability();
+            Assert.Equal(2, calls);
+            Call(ui, "Recycle");
+            connection++;
+            queue.RefreshAvailability();
+            Assert.Equal(2, calls);
+            Call(ui, "ListShown", false, true);
+            Call(ui, "ListShown", true, true);
+            connection++;
+            queue.RefreshAvailability();
+            Assert.Equal(2, calls);
+            Call(ui, "RestoreOriginal");
+            Call(ui, "Synchronize", layout);
+            Assert.Equal(3, calls);
+        }
+
         static object? Call(object probe, string method, params object[] args) => Probe.Value.GetMethod(method)!.Invoke(probe, args);
 
         static Type CompileProbe()
@@ -233,15 +267,17 @@ public sealed class SessionQueueTests
                     MethodDeclarationSyntax m => names.Contains(m.Identifier.ValueText),
                     PropertyDeclarationSyntax p => names.Contains(p.Identifier.ValueText),
                     FieldDeclarationSyntax f => f.Declaration.Variables.Any(v => names.Contains(v.Identifier.ValueText)),
-                    ConstructorDeclarationSyntax => file == "SessionRow.xaml.cs",
+                    ConstructorDeclarationSyntax => true,
                     _ => false,
-                }))).ToFullString();
+                }).Select(member => member is ConstructorDeclarationSyntax ctor && file == "SessionsPage.xaml.cs"
+                    ? ctor.WithBody(SyntaxFactory.Block(ctor.Body!.Statements.Where(s => s.ToString().StartsWith("List.LayoutUpdated +=", StringComparison.Ordinal))))
+                    : member))).ToFullString();
             }
             var sources = new[]
             {
                 "namespace AgentBridge.App { " + Slice("SessionRow.xaml.cs", "CardProperty", "Card", "attached", "parked", "words",
                     "listVisible", "ListVisible", "SyncQueueVisibility", "OnCard", "Unpark", "Park", "Attach", "Detach") + " }",
-                "namespace AgentBridge.App { " + Slice("SessionsPage.xaml.cs", "OnRowRecycled", "OnLaneShown", "RowsUnder") + " }",
+                "namespace AgentBridge.App { " + Slice("SessionsPage.xaml.cs", "OnRowRecycled", "OnLaneShown", "RowsUnder", "IsCurrentRow", "SyncQueueRows") + " }",
                 Stubs,
                 """
                 global using System;
@@ -304,7 +340,13 @@ public sealed class SessionQueueTests
             namespace Microsoft.UI.Xaml.Controls
             {
                 public class UserControl : FrameworkElement { }
-                public class ListViewBase : FrameworkElement { }
+                public class ListViewBase : FrameworkElement
+                {
+                    public readonly Dictionary<object, ListViewItem> Containers = new();
+                    public object? ContainerFromItem(object card) => Containers.GetValueOrDefault(card);
+                    public event EventHandler<object>? LayoutUpdated;
+                    public void Relayout() => LayoutUpdated?.Invoke(this, new());
+                }
                 public class ListViewItem : FrameworkElement { public object? ContentTemplateRoot { get; set; } }
                 public class ContainerContentChangingEventArgs
                 { public ListViewItem? ItemContainer { get; set; } public bool InRecycleQueue { get; set; } }
@@ -352,11 +394,17 @@ public sealed class SessionQueueTests
                     public PaneLayoutViewModel Layout = new();
                     public readonly ListViewBase List = new();
                     readonly Guard laneGuard = new();
-                    public SessionsPage() { }
+                    void KeepFocusWithSession(object? sender, object e) { }
                     static FrameworkElement? SelectionBar(ListViewItem item) => null;
                     void GuardLane() { }
+                    public void Add(SessionRow row)
+                    {
+                        var item = new ListViewItem { ContentTemplateRoot = row, Parent = List };
+                        row.Parent = item; item.Children.Add(row); List.Children.Add(item);
+                        List.Containers[row.Card!] = item;
+                    }
                     public void Recycle(SessionRow row, bool parked) => OnRowRecycled(List, new()
-                        { ItemContainer = new() { ContentTemplateRoot = row }, InRecycleQueue = parked });
+                        { ItemContainer = (ListViewItem)row.Parent!, InRecycleQueue = parked });
                     public void Shown(bool list, bool screen)
                     {
                         Layout.ShowList = list; Layout.OnScreen = screen;
@@ -367,22 +415,29 @@ public sealed class SessionQueueTests
                 public sealed class QueueUiProbe(SessionQueueViewModel queue)
                 {
                     readonly SessionsPage page = new();
-                    SessionRow? row;
+                    SessionRow? row, current;
                     public void AddRow()
                     {
                         row = new() { Card = new(queue) };
-                        page.List.Children.Add(row);
+                        page.Add(row); current = row;
                         row.Load();
                         page.Recycle(row, false);
                     }
                     public void DuplicateRow()
                     {
                         var duplicate = new SessionRow { Card = row!.Card };
-                        page.List.Children.Add(duplicate);
+                        page.Add(duplicate); current = duplicate;
                         duplicate.Load();
                         page.Recycle(duplicate, false);
                     }
-                    public void ReplaceRow(SessionQueueViewModel next) => row!.Card = new(next);
+                    public void ReplaceRow(SessionQueueViewModel next)
+                    {
+                        page.List.Containers.Remove(row!.Card!);
+                        row.Card = new(next); page.List.Containers[row.Card] = (ListViewItem)row.Parent!;
+                    }
+                    public void Synchronize(bool layout) { if (layout) { page.List.Relayout(); } else { page.Shown(true, true); } }
+                    public void ParkCurrent() { page.List.Containers.Remove(current!.Card!); page.Recycle(current, true); }
+                    public void RestoreOriginal() => page.List.Containers[row!.Card!] = (ListViewItem)row.Parent!;
                     public void ListShown(bool list, bool screen) => page.Shown(list, screen);
                     public void Recycle() { page.Recycle(row!, true); page.Recycle(row!, false); }
                     public void Park() => page.Recycle(row!, true);
