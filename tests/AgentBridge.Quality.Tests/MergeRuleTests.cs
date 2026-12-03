@@ -1649,6 +1649,198 @@ public class MergeRuleTests
         }
     }
     [Theory]
+    [InlineData("--force-sweep", "--force-sweep requires --coalesce.")]
+    [InlineData("--coalesce", "--coalesce requires --post")]
+    public void Invalid_coalescing_modes_are_rejected_before_any_GitHub_read_or_post(string flag, string message)
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head));
+        var config = WriteConfig();
+        try
+        {
+            var error = Assert.Throws<ArgumentException>(() => MergeRuleCommand.Run(["--all", flag, "--config", config], new StringWriter(), github, OnMain));
+            Assert.StartsWith(message, error.Message, StringComparison.Ordinal);
+            Assert.Empty(github.RestPaths);
+            Assert.Empty(github.Posted);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void Duplicate_red_main_events_share_a_generation_but_each_scoped_head_is_still_judged()
+    {
+        var a = GraphQLPullRequest(Head, number: 42);
+        var b = GraphQLPullRequest(Older, number: 7);
+        var github = new FakeGitHub(a, listed: [a, b], byNumber: new Dictionary<int, string> { [42] = a, [7] = b },
+            mainRuns: MainRuns((5, "completed", "cancelled", 1)));
+        var config = WriteConfig();
+        try
+        {
+            string[] args = ["--sha", Head, "--config", config, "--post", "--coalesce"];
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            Assert.Equal(2, github.Posted.Count);
+            github.Posted.Clear();
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            Assert.StartsWith($"{Head} failure merge-rule Main is red", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config, "--post", "--coalesce"], new StringWriter(), github, OnMain));
+            Assert.Single(github.Posted);
+            Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config, "--post", "--coalesce", "--force-sweep"], new StringWriter(), github, OnMain));
+            Assert.Equal(3, github.Posted.Count);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Theory]
+    [InlineData("pending", "github-actions[bot]")]
+    [InlineData("success", "impostor")]
+    [InlineData("success", "github-actions[bot]")]
+    public void Interrupted_forged_or_old_generation_checkpoints_cannot_suppress_recovery(string state, string creator)
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head));
+        var config = WriteConfig();
+        try
+        {
+            string[] args = ["--all", "--config", config, "--post", "--coalesce"];
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            var marker = github.Checkpoints.Last();
+            github.Checkpoints.Add((MainCommit, state, state == "success" && creator == "github-actions[bot]" ? "old" : marker.Generation));
+            github.CheckpointPoster = creator;
+            github.Posted.Clear();
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            Assert.Single(github.Posted);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void The_next_scoped_writer_promotes_recovery_and_gives_its_own_shared_head_a_turn_first()
+    {
+        var a = GraphQLPullRequest(Head, number: 42);
+        var held = GraphQLPullRequest(Head, number: 8, labels: ["hold"]);
+        var b = GraphQLPullRequest(Older, number: 7);
+        var github = new FakeGitHub(a, listed: [b, a, held],
+            byNumber: new Dictionary<int, string> { [42] = a, [8] = held, [7] = b },
+            mainRuns: MainRuns((5, "completed", "failure", 1)));
+        var config = WriteConfig();
+        try
+        {
+            string[] args = ["--pr", "42", "--config", config, "--post", "--coalesce"];
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            github.CurrentRuns = MainRuns((5, "completed", "success", 2));
+            github.Posted.Clear();
+            Assert.Equal(0, MergeRuleCommand.Run(args, new StringWriter(), github, OnMain));
+            Assert.Equal(2, github.Posted.Count);
+            Assert.StartsWith($"{Head} failure merge-rule #8: Held", github.Posted[0], StringComparison.Ordinal);
+            Assert.StartsWith($"{Older} success merge-rule ", github.Posted[1], StringComparison.Ordinal);
+            Assert.Equal(1, github.MaxConcurrentPosts);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Main_recovery_during_a_sweep_probes_between_heads_before_checkpointing(bool backstop)
+    {
+        var a = GraphQLPullRequest(Head, number: 42);
+        var b = GraphQLPullRequest(Older, number: 7);
+        FakeGitHub? github = null;
+        var recovered = false;
+        var at = DateTimeOffset.Parse("2026-12-02T10:00:00Z");
+        github = new FakeGitHub(a, listed: [a, b], byNumber: new Dictionary<int, string> { [42] = a, [7] = b },
+            mainRuns: MainRuns((5, "completed", "failure", 1)), onPost: sha =>
+            {
+                if (sha != Head || recovered) return;
+                recovered = true;
+                github!.CurrentRuns = MainRuns((5, "completed", "success", 2));
+                at = at.AddSeconds(20);
+            });
+        var config = WriteConfig();
+        try
+        {
+            string[] force = backstop ? ["--force-sweep"] : [];
+            Assert.Equal(0, MergeRuleCommand.Run(["--sha", Head, "--config", config, "--post", "--coalesce", .. force], new StringWriter(), github, OnMain, utcNow: () => at));
+            Assert.Contains(github.Posted, p => p.StartsWith($"{Head} success merge-rule ", StringComparison.Ordinal));
+            Assert.Contains(github.Posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
+            Assert.DoesNotContain(github.Posted, p => p.StartsWith($"{Older} failure merge-rule ", StringComparison.Ordinal));
+            Assert.Equal("success", github.Checkpoints.Last().State);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void Coalesced_recovery_preserves_failed_checkpoint_invalidation_safety(int failPost)
+    {
+        var checkpoint = 0;
+        var github = new FakeGitHub(GraphQLPullRequest(Head), onPost: sha =>
+        {
+            if (sha == MainCommit && checkpoint++ == failPost) throw new InvalidOperationException("checkpoint unavailable");
+        }, beforeRest: path =>
+        {
+            if (failPost == -1 && path.Contains($"/commits/{MainCommit}/statuses", StringComparison.Ordinal))
+                throw new JsonException("checkpoint unreadable");
+        });
+        var config = WriteConfig();
+        try
+        {
+            Assert.Equal(1, MergeRuleCommand.Run(["--sha", Head, "--config", config, "--post", "--coalesce"], new StringWriter(), github, OnMain));
+            Assert.Equal(failPost == 1, github.Posted.Any(p => p.Contains(" success merge-rule ", StringComparison.Ordinal)));
+            Assert.DoesNotContain(github.Checkpoints, c => c.State == "success");
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void A_shared_head_that_splits_during_revalidation_is_drained_again_without_stale_success()
+    {
+        var a = GraphQLPullRequest(Head, number: 42);
+        var b = GraphQLPullRequest(Head, number: 7);
+        var moved = GraphQLPullRequest(Older, number: 7, labels: ["hold"]);
+        var current = new Dictionary<int, string> { [42] = a, [7] = b };
+        FakeGitHub? github = null;
+        github = new FakeGitHub(a, listed: [a, b], byNumber: current, beforeRest: path =>
+        {
+            if (!path.Contains("/compare/", StringComparison.Ordinal)) return;
+            current[7] = moved;
+            github!.CurrentListed = [a, moved];
+        });
+        var config = WriteConfig();
+        try
+        {
+            Assert.Equal(0, MergeRuleCommand.Run(["--sha", Head, "--config", config, "--post", "--coalesce"], new StringWriter(), github, OnMain));
+            Assert.Contains(github.Posted, p => p.StartsWith($"{Older} failure merge-rule Held", StringComparison.Ordinal));
+            Assert.DoesNotContain(github.Posted, p => p.StartsWith($"{Older} success merge-rule ", StringComparison.Ordinal));
+            Assert.Equal("success", github.Checkpoints.Last().State);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void A_fork_main_workflow_event_selects_its_head_instead_of_a_duplicate_sweep()
+    {
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "merge-rule.yml"))));
+        var job = (YamlMappingNode)((YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"])["evaluate"];
+        var step = ((YamlSequenceNode)job["steps"]).Cast<YamlMappingNode>().Single(s => s.Children.TryGetValue("name", out var n) && n.ToString() == "Judge and post merge-rule");
+        Assert.Equal("${{ github.event.workflow_run.head_repository.full_name }}", ((YamlMappingNode)step["env"])["RUN_REPOSITORY"].ToString());
+        var script = step["run"].ToString();
+        var start = new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true };
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add(script[..script.IndexOf("echo \"Judging:", StringComparison.Ordinal)] + "printf '%s\\n' \"${scope[@]}\" \"${coalescing[@]}\"");
+        foreach (var (key, value) in new Dictionary<string, string> { ["FAST"] = "true", ["EVENT"] = "workflow_run",
+            ["RUN_BRANCH"] = "main", ["RUN_REPOSITORY"] = "someone/fork", ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["RUN_SHA"] = Head })
+            start.Environment[key] = value;
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var args = process.StandardOutput.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        process.WaitForExit();
+        Assert.Equal(0, process.ExitCode);
+        Assert.Equal(["--sha", Head, "--coalesce"], args);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -2862,6 +3054,8 @@ public class MergeRuleTests
     [InlineData("workflow_run", "completed", "CI", "main", "workflow_dispatch", "danswett/agent-bridge", null, false)]
     [InlineData("workflow_run", "requested", "CI", "quality/x", "pull_request", "danswett/agent-bridge", null, true)]
     [InlineData("workflow_run", "requested", "CI", "main", "pull_request", "someone/fork", null, true)]
+    [InlineData("workflow_run", "in_progress", "CI", "main", "pull_request", "someone/fork", null, true)]
+    [InlineData("workflow_run", "completed", "CI", "main", "pull_request", "someone/fork", null, true)]
     [InlineData("status", null, null, null, null, null, "merge-rule", false)]
     [InlineData("status", null, null, null, null, null, "merge-rule-generation", false)]
     [InlineData("status", null, null, null, null, null, "independent-review", true)]
@@ -2902,7 +3096,7 @@ public class MergeRuleTests
         string Scalar(YamlMappingNode node, string key) => node.Children[new YamlScalarNode(key)].ToString();
         var group = Scalar(admission, "group");
         Assert.StartsWith("merge-rule-admit-${{", group, StringComparison.Ordinal);
-        var cancel = Scalar(admission, "cancel-in-progress")[3..^2];
+        var cancel = Scalar(admission, "cancel-in-progress");
         Assert.Equal("merge-rule", Scalar(writer, "group"));
         Assert.Equal("false", Scalar(writer, "cancel-in-progress"));
         Assert.Equal("max", Scalar(writer, "queue"));
@@ -2915,15 +3109,12 @@ public class MergeRuleTests
             github["github.event.check_suite.head_branch"] = branch;
             github["github.event.workflow_run.head_sha"] = eventName == "workflow_run" ? head : null;
             var sweep = eventName == "schedule" ? "backstop" : eventName == "workflow_dispatch" ? "dispatch"
-                : eventName == "workflow_run" && branch == "main" ? "sweep" : null;
+                : eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
             Assert.Equal(!runs ? "run-" + head : sweep ?? head,
                 IfExpression.Value(group[(group.IndexOf("${{", StringComparison.Ordinal) + 3)..^2], github));
-            // Only the newest run per pull request or head survives: a newer run of the same key cancels an older one,
-            // waiting or judging, and judges that key itself. A sweep never cancels; the kill switch turns it all off.
-            // A boolean for every event, not an operand: A && B || C returns B or C, and a head's sha there (#4374's P1)
-            // would be no boolean GitHub's cancel-in-progress takes.
+            // Admission replaces waiting duplicates, never a writer promoted to recovery.
             Assert.IsType<bool>(IfExpression.Value(cancel, github));
-            if (runs) { Assert.Equal(sweep is null, IfExpression.Evaluate(cancel, github)); }
+            Assert.False(IfExpression.Evaluate(cancel, github));
             github["vars.FLEET_MERGERULE"] = "off";
             Assert.IsType<bool>(IfExpression.Value(cancel, github));
             Assert.False(IfExpression.Evaluate(cancel, github));
@@ -2974,11 +3165,8 @@ public class MergeRuleTests
         Assert.Equal(runs ? Head : "run-1", IfExpression.Value(group[(group.IndexOf("${{", StringComparison.Ordinal) + 3)..^2], github));
     }
 
-    // A run cancelled in progress never leaves merge-rule pending for good: the evaluator posts only verdicts (no
-    // placeholder before judging), and only a newer run of the same admission key cancels it, which judges that same
-    // pull request (--pr, its current head) or head (--sha, every open pull request on it) or sweeps all of them.
     [Fact]
-    public void Only_a_newer_run_that_judges_the_same_pull_request_head_or_sweep_cancels_one_in_progress()
+    public void Admission_never_cancels_a_scoped_writer_that_may_have_promoted_itself_to_recovery()
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "merge-rule.yml"))));
@@ -2988,10 +3176,9 @@ public class MergeRuleTests
             .Where(s => s.Children.ContainsKey("run")).Select(s => s["run"].ToString()));
         Assert.Contains("pull_request_target) [ -n \"$PR_NUMBER\" ] && scope=(--pr \"$PR_NUMBER\")", script, StringComparison.Ordinal);
         Assert.Contains("status) [ -n \"$STATUS_SHA\" ] && scope=(--sha \"$STATUS_SHA\")", script, StringComparison.Ordinal);
-        Assert.Contains("workflow_run) [ -n \"$RUN_SHA\" ] && [ \"$RUN_BRANCH\" != main ] && scope=(--sha \"$RUN_SHA\")", script, StringComparison.Ordinal);
+        Assert.Contains("workflow_run) [ -n \"$RUN_SHA\" ] && { [ \"$RUN_BRANCH\" != main ] || [ \"$RUN_REPOSITORY\" != \"$GITHUB_REPOSITORY\" ]; } && scope=(--sha \"$RUN_SHA\")", script, StringComparison.Ordinal);
         Assert.Contains("check_suite) [ -n \"$SUITE_SHA\" ] && [ \"$SUITE_BRANCH\" != main ] && scope=(--sha \"$SUITE_SHA\")", script, StringComparison.Ordinal);
-        // The writer lock never cancels: a run already judging is cancelled only through admission, by a newer run
-        // that then waits for this lock and judges after it.
+        Assert.Equal("false", ((YamlMappingNode)document["concurrency"])["cancel-in-progress"].ToString());
         var writer = (YamlMappingNode)evaluate["concurrency"];
         Assert.Equal("false", writer["cancel-in-progress"].ToString());
         // One post per head, its verdict: nothing marks the head pending before judging, so a cancel mid-run leaves
@@ -3032,7 +3219,7 @@ public class MergeRuleTests
 
         Assert.Equal(["merge-rule-admit-sweep", "merge-rule-admit-backstop", "merge-rule-admit-dispatch"],
             new[] { main, cron, dispatch }.Select(r => "merge-rule-admit-" + Slot(r)));
-        Assert.All(new[] { main, cron, dispatch }, run => Assert.False(IfExpression.Evaluate(cancel[3..^2], run)));
+        Assert.All(new[] { main, cron, dispatch }, run => Assert.False(IfExpression.Evaluate(cancel, run)));
         Assert.Equal(Slot(main), Slot(Run("workflow_run", "run-main-2")));
     }
     [Theory]
@@ -4702,6 +4889,8 @@ public class MergeRuleTests
         public List<string> Posted { get; } = [];
         public List<(string Sha, string State, string Generation)> Checkpoints { get; } = [];
         public string? CurrentRuns { get; set; }
+        public string[]? CurrentListed { get; set; }
+        public string CheckpointPoster { get; set; } = "github-actions[bot]";
 
         // Main's runs as they are now: after the first lookup of changeAfterLookup's sha, the runs it names (a run that was going has finished).
         bool changed;
@@ -4767,7 +4956,7 @@ public class MergeRuleTests
             }
             if (listFailsAfterFirstPage && variables.ContainsKey("cursor"))
                 throw new InvalidOperationException("gh: HTTP 502");
-            var nodes = (listed ?? [one]).Select(json =>
+            var nodes = (CurrentListed ?? listed ?? [one]).Select(json =>
             {
                 using var pr = JsonDocument.Parse(json);
                 return pr.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest").GetRawText();
@@ -4876,7 +5065,7 @@ public class MergeRuleTests
             }
             if (path.Contains($"/commits/{MainCommit}/statuses", StringComparison.Ordinal))
                 return JsonDocument.Parse(JsonSerializer.Serialize(Checkpoints.AsEnumerable().Reverse().Select(c =>
-                    new { context = "merge-rule-generation", state = c.State, description = c.Generation, creator = new { login = "github-actions[bot]" } })));
+                    new { context = "merge-rule-generation", state = c.State, description = c.Generation, creator = new { login = CheckpointPoster } })));
             if (failStatuses && path.Contains("/statuses", StringComparison.Ordinal))
                 throw new InvalidOperationException("gh: HTTP 502");
             return JsonDocument.Parse(path.Contains("/statuses", StringComparison.Ordinal)

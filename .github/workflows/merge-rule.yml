@@ -69,9 +69,8 @@ permissions: {}
 # Skipped events must never displace either;
 # the event-table test keeps this eligibility condition identical to evaluate's if below.
 # PR actions share a slot: --pr reads current labels, draft, base and head, not event snapshots.
-# Only the newest run per pull request or head survives (#4104: up to 30 runs queued on one head): a
-# newer run of the same key cancels an older one, waiting or judging, and judges that key itself.
-# The evaluator posts only verdicts, so a cancelled run leaves the last verdict until the newer one posts.
+# Keep one admitted run plus the newest waiting run per key. A scoped writer may promote itself
+# to recovery, so admission must not cancel it; replaced pending events are the dirty wakeup.
 # A sweep (cron, dispatch, main's CI finishing) never cancels: one runs and the newest waits, as before;
 # the shared writer lock below never cancels either.
 concurrency:
@@ -88,12 +87,9 @@ concurrency:
       || github.event_name == 'pull_request_target' && github.event.pull_request.number
       || github.event.pull_request.head.sha || github.event.sha
       || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
-      || github.event.workflow_run.head_branch != 'main' && github.event.workflow_run.head_sha
+      || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha
       || 'sweep') || github.run_id }}
-  cancel-in-progress: >-
-    ${{ vars.FLEET_MERGERULE != 'off' && (github.event_name == 'pull_request_target' || github.event_name == 'status' && github.event.sha != ''
-    || github.event_name == 'check_suite' && github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha != ''
-    || github.event_name == 'workflow_run' && github.event.workflow_run.head_branch != 'main' && github.event.workflow_run.head_sha != '') }}
+  cancel-in-progress: false
 
 jobs:
   backstop:
@@ -127,7 +123,7 @@ jobs:
       ${{ vars.FLEET_MERGERULE != 'off'
       && (github.event.pull_request.head.sha || github.event.sha
       || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
-      || github.event.workflow_run.head_branch != 'main' && github.event.workflow_run.head_sha)
+      || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha)
       && 'merge-rule-scoped-v1' || 'merge-rule-sweep-v1' }}
     # Main's own runs and check suites (pushes, the weekly CodeQL, a dispatch on main) start no
     # evaluation: no pull request's head is on main. But a push run of CI finishing (not starting) on main does:
@@ -222,19 +218,23 @@ jobs:
           SUITE_BRANCH: ${{ github.event.check_suite.head_branch }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
         run: |
           # Fast path: an event about one pull request or head judges only that (the evaluator
           # reads every open pull request on the head, so a shared head is still judged whole);
           # everything else sweeps. A kill-switched run always sweeps, as before.
           scope=(--all)
+          coalescing=()
           if [ "$FAST" = true ]; then
+            coalescing=(--coalesce)
+            if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then coalescing+=(--force-sweep); fi
             case "$EVENT" in
               pull_request_target) [ -n "$PR_NUMBER" ] && scope=(--pr "$PR_NUMBER") ;;
               status) [ -n "$STATUS_SHA" ] && scope=(--sha "$STATUS_SHA") ;;
               check_suite) [ -n "$SUITE_SHA" ] && [ "$SUITE_BRANCH" != main ] && scope=(--sha "$SUITE_SHA") ;;
-              workflow_run) [ -n "$RUN_SHA" ] && [ "$RUN_BRANCH" != main ] && scope=(--sha "$RUN_SHA") ;;
+              workflow_run) [ -n "$RUN_SHA" ] && { [ "$RUN_BRANCH" != main ] || [ "$RUN_REPOSITORY" != "$GITHUB_REPOSITORY" ]; } && scope=(--sha "$RUN_SHA") ;;
             esac
           fi
           echo "Judging: ${scope[*]}"
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule "${scope[@]}" \
-            --slug "$GITHUB_REPOSITORY" --post --target-url "$TARGET_URL" --summary "$GITHUB_STEP_SUMMARY"
+            "${coalescing[@]}" --slug "$GITHUB_REPOSITORY" --post --target-url "$TARGET_URL" --summary "$GITHUB_STEP_SUMMARY"

@@ -556,11 +556,12 @@ suites:
     kind: unit
     ring: 0
     select: affected
-    platforms: [linux-x64]
+    platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [build/release-manifest.ps1, build/test-release-manifest.ps1, build/app-channels.ps1]
-    command: pwsh -NoProfile -File build/test-release-manifest.ps1
-    where: ci.yml light
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/ReleaseManifestCommand.cs, tests/AgentBridge.Quality.Tests/ReleaseManifestCommandTests.cs, build/app-channels.ps1]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ReleaseManifestCommandTests"
+    where: ci.yml product
     status: exists
 
   - id: app-installer-input
