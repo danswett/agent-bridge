@@ -37,10 +37,30 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 [--urgent --reason <text>] [--profile <name>]` uses the caller's existing
 `AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
 It never issues credentials or retries. Its JSON preserves the host's outcome:
-exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments
-or an unconfirmed send (never automatically resend), and 1 is not sent/refused/off.
+exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments,
+an unconfirmed send or the reserved discarded result below (never automatically
+resend), and 1 is not sent/refused/off/undeliverable.
 An urgent reason is required, nonblank, at most 256 characters, with no controls.
 Use `--text=<text>` or `--reason=<reason>` for literal values (including leading `--`); everything after the first `=` is preserved.
+
+**Reserved consumer behavior; no current producer established by this scope.**
+The CLI recognizes the literal authenticated local-host reply outcome `discarded`
+with a valid, nonempty request UUID as terminal non-delivery of an already accepted
+message. It emits normal reply JSON with `outcome: "discarded"` and the original
+validated `request`, clearing `code` to null before serialization so no private
+or future reason-like code is disclosed. It intentionally retains legacy exit 2,
+not exit 1 (not sent), 0 (delivered) or 6 (pending/queued).
+Exit-2 callers must inspect stdout's outcome first: known `discarded` is terminal
+non-delivery; absent, unknown or uncertain results remain conservative uncertainty
+(invalid arguments also use exit 2). Neither case permits automatic resend,
+reoffer or transport fallback. Unknown outcomes and discarded replies with
+malformed, missing or empty request UUIDs never produce a `discarded` result; they
+fail as the generic `unconfirmed` line below.
+This consumer preparation emits
+or enables no new wire outcome and proves no current producer or receipt-to-send
+propagation. Reconcile this literal with the future exact
+[queue-discard producer](https://github.com/danswett/agent-bridge/pull/5191)
+before its separate publication; a mismatch requires a new scope decision.
 
 `agent-bridge-host send --session-id <id> --text-file - [--machine <device-id>]
 [--urgent --reason <text>] [--profile <name>]` reads UTF-8 text verbatim from stdin;

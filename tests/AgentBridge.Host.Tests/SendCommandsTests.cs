@@ -229,6 +229,8 @@ public sealed class SendCommandsTests
     [InlineData(true, "queued", 6)]
     [InlineData(true, "unconfirmed", 2)]
     [InlineData(true, "refused", 1)]
+    [InlineData(false, "off", 1)]
+    [InlineData(false, "undeliverable", 1)]
     public async Task Send_authenticates_then_forwards_priority_without_claiming_delivery(bool urgent, string outcome, int exit)
     {
         var calls = new List<string>();
@@ -245,11 +247,86 @@ public sealed class SendCommandsTests
                 Assert.Equal(urgent ? "urgent" : "normal", json.GetProperty("priority").GetString());
                 if (urgent) { Assert.Equal("release blocked", json.GetProperty("reason").GetString()); }
             }
-            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(outcome, null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(outcome, "public-code-fixture", Guid.NewGuid().ToString("D")), ProtocolJson.Options));
         });
         Assert.Equal(exit, result);
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LiteAgentSend.Op }, calls);
         Assert.DoesNotContain("fixture-only", output + error.ToString());
+        using var reply = JsonDocument.Parse(output.ToString());
+        Assert.Equal(outcome, reply.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal("public-code-fixture", reply.RootElement.GetProperty("code").GetString());
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(false, "private-discard-reason-fixture")]
+    [InlineData(true, "private-discard-reason-fixture")]
+    public async Task Discarded_is_terminal_json_without_private_code_or_another_send(bool urgent, string? code)
+    {
+        var request = Guid.NewGuid().ToString("D").ToUpperInvariant();
+        var calls = new List<string>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var args = urgent ? Normal.Concat(["--urgent", "--reason", "release blocked"]).ToArray() : Normal;
+        var result = await SendCommands.RunAsync(args, "unused", output, error, "fixture-only", (op, data) =>
+        {
+            calls.Add(op);
+            if (op == Ops.Hello) { Assert.Null(data); }
+            if (op == AgentProtocol.Hello)
+            {
+                Assert.Equal("fixture-only", Assert.IsType<AgentHelloRequest>(data).Token);
+            }
+            if (op == LiteAgentSend.Op)
+            {
+                var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+                Assert.Equal(new string('3', 32), json.GetProperty("machine").GetString());
+                Assert.Equal("agent_bridge_0123456789abcdef", json.GetProperty("session").GetString());
+                Assert.Equal("hello", json.GetProperty("text").GetString());
+                Assert.Equal(urgent ? "urgent" : "normal", json.GetProperty("priority").GetString());
+                Assert.Equal(urgent ? "release blocked" : null,
+                    json.TryGetProperty("reason", out var reason) ? reason.GetString() : null);
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("discarded", code, request), ProtocolJson.Options));
+        });
+        Assert.Equal(2, result);
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LiteAgentSend.Op }, calls);
+        Assert.NotEmpty(output.ToString());
+        using var reply = JsonDocument.Parse(output.ToString());
+        Assert.Equal("discarded", reply.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal(request, reply.RootElement.GetProperty("request").GetString());
+        Assert.True(!reply.RootElement.TryGetProperty("code", out var emittedCode) || emittedCode.ValueKind == JsonValueKind.Null);
+        Assert.Equal("", error.ToString());
+        Assert.DoesNotContain("fixture-only", output + error.ToString());
+        if (code is not null) { Assert.DoesNotContain(code, output + error.ToString()); }
+    }
+
+    [Theory]
+    [InlineData("future-outcome", "12345678-1234-1234-1234-123456789abc")]
+    [InlineData("discarded", "not-a-uuid")]
+    [InlineData("discarded", null)]
+    [InlineData("discarded", "")]
+    [InlineData("discarded", "00000000-0000-0000-0000-000000000000")]
+    public async Task Unknown_outcomes_and_invalid_discarded_requests_stay_uncertain_without_discarded_json_or_retry(string outcome, string? request)
+    {
+        var calls = new List<string>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(2, await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            calls.Add(op);
+            var reply = new Dictionary<string, string> { ["outcome"] = outcome, ["code"] = "private-discard-reason-fixture" };
+            if (request is not null) { reply["request"] = request; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(reply, ProtocolJson.Options));
+        }));
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LiteAgentSend.Op }, calls);
+        using var failure = JsonDocument.Parse(output.ToString());
+        Assert.Equal("unconfirmed", failure.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal("unconfirmed", failure.RootElement.GetProperty("code").GetString());
+        Assert.Equal("", failure.RootElement.GetProperty("request").GetString());
+        Assert.Contains("unconfirmed; do not resend; JsonException", error.ToString());
+        Assert.DoesNotContain("fixture-only", output + error.ToString());
+        Assert.DoesNotContain("private-discard-reason-fixture", output + error.ToString());
     }
 
     [Theory]

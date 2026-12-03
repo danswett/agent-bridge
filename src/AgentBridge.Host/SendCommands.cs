@@ -69,9 +69,10 @@ public static class SendCommands
             var reply = await SendAsync();
             var exit = reply.Outcome switch
             {
-                "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" => 2,
+                "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" or "discarded" => 2,
                 "refused" or "off" or "undeliverable" => 1, _ => throw new JsonException(),
             };
+            if (reply.Outcome == "discarded") { reply = reply with { Code = null }; }
             return Finish(reply, exit);
 
             async Task<LiteSendReply> SendAsync()
