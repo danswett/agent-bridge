@@ -1,3 +1,4 @@
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Protocol;
@@ -9,7 +10,9 @@ internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Rea
 
 internal sealed partial class DeliveryLaneScheduler
 {
-    readonly Dictionary<(string, string), (DeliverySender Sender, Func<bool> Current, Func<bool> Revoked)> fences = [];
+    readonly record struct Authority(DeliverySender Sender, Func<bool> Current, Func<bool> Revoked,
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch, AgentPrincipal? Principal);
+    readonly Dictionary<(string, string), Authority> fences = [];
     readonly HashSet<string> dispatching = [];
     readonly HashSet<Guid> recoverable = [];
     sealed class TargetRateHeldException : Exception;
@@ -18,7 +21,8 @@ internal sealed partial class DeliveryLaneScheduler
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
-        DeliveryQueueItem? durable = null, Func<bool>? admitting = null)
+        DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null,
+        AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || string.IsNullOrWhiteSpace(body))
@@ -55,7 +59,7 @@ internal sealed partial class DeliveryLaneScheduler
                 PriorityDecision decision;
                 try
                 {
-                    decision = journal.DecidePriority(request, target, sender, body, priority, receiver, header.At,
+                    decision = priorities.DecidePriority(request, target, sender, body, priority, receiver, header.At,
                         _ => true);
                 }
                 finally { LatchJournalUncertainty(); }
@@ -70,7 +74,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (!QueueStore.Save(durable)) { return new(DeliveryOfferState.Refused, $"Target {target}: queued UUID is unavailable or bound to another offer."); }
                 recoverable.Add(request);
             }
-            fences[(target, id)] = (sender, current, Revoked);
+            fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
             Enqueue(target, header, body, sender.Owner ? DeliveryClass.Owner : DeliveryClass.Agent, granted, preview);
             return Query(request, target, sender);
         }
@@ -97,7 +101,7 @@ internal sealed partial class DeliveryLaneScheduler
                 DeliveryState.Dropped => DeliveryOfferState.Dropped,
                 _ => recoverable.Contains(request) ? DeliveryOfferState.Queued : DeliveryOfferState.Pending,
             };
-            var demoted = journal.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
+            var demoted = priorities.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
             // The demotion reason sits beside, never instead of, the delivery reason; a demoted record's own reason repeats it.
             var latest = demoted.Length > 0 && record.State == "demoted" ? null : record.Reason;
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
@@ -111,7 +115,7 @@ internal sealed partial class DeliveryLaneScheduler
     bool GrantLapsed(string session, Item item, DeliverySender sender)
     {
         if (item.Sender != DeliveryClass.Agent || item.Header.Priority != "urgent") { return false; }
-        try { return !journal.PriorityCurrent(Guid.Parse(item.Header.Id), session, sender, item.Receiver, time.GetUtcNow()); }
+        try { return !priorities.PriorityCurrent(Guid.Parse(item.Header.Id), session, sender, item.Receiver, time.GetUtcNow()); }
         catch (InvalidOperationException) { return true; }
         finally { LatchJournalUncertainty(); }
     }
@@ -138,7 +142,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         using var admission = gate.TryEnterDelivery();
         var attempt = Guid.NewGuid();
-        Item item; Item[] batch; SubmitKey submit; (DeliverySender Sender, Func<bool> Current, Func<bool> Revoked) authority;
+        Item item; Item[] batch; SubmitKey submit; Authority authority;
         List<LaneNotice> notices = [];
         try
         {
@@ -173,6 +177,7 @@ internal sealed partial class DeliveryLaneScheduler
         {
             lock (sync)
             {
+                LatchJournalUncertainty();
                 var box = screen(session);
                 return !uncertain && !cancellation.IsCancellationRequested && batch.All(member => ItemCurrent(session, member)) &&
                     (handedOff.Count > 0 || PrefixCurrent(session, batch)) &&
@@ -201,8 +206,9 @@ internal sealed partial class DeliveryLaneScheduler
         }
         try
         {
-            var result = await Dispatch!(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
-                Text = item.Body, RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, AllowBackgroundWait = true, QueueSubmit = submit == SubmitKey.Queue,
+            var result = await (authority.Dispatch ?? Dispatch!)(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
+                Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
+                RequireIdle = item.Header.Priority != "urgent" && submit != SubmitKey.Queue, AllowBackgroundWait = true, QueueSubmit = submit == SubmitKey.Queue,
                 StillCurrent = Current, HandoffText = Handoff }, cancellation);
             if (handedOff.Count == 0) { return LaneResult.Waiting; }
             List<DeliveryHeader> unconfirmed = [];

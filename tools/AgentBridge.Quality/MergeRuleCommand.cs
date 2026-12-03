@@ -1287,7 +1287,7 @@ static class MergeRuleCommand
                 static bool Product(string? name) => name == "product" || name?.StartsWith("product (", StringComparison.Ordinal) == true;
                 var product = latest.Where(j => Product(j.Key)).ToList();
                 if (product.Any(j => j.Key != "product" && !ProductLegName.IsMatch(j.Key)
-                    && !((j.Key == CiPlan.ProductShardName || j.Key == "product (${{ matrix.os }})")
+                    && !((j.Key.StartsWith("product (${{", StringComparison.Ordinal) && j.Key.EndsWith("}})", StringComparison.Ordinal))
                         && (Incomplete(j.Value) || j.Value.GetProperty("conclusion").GetString() == "skipped"))))
                     throw new InvalidOperationException("CI job list has an unknown product leg");
                 if (usable && product.Count == 0)

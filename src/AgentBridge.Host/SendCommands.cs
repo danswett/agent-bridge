@@ -1,4 +1,7 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using AgentBridge.Host.Fleet;
 using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -8,15 +11,16 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send --machine <device-id> --session <session-node> --text <text> [--urgent --reason <text>] [--profile <name>]";
+    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--urgent --reason <text>] [--profile <name>]";
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null);
 
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
-        string? token, Func<string, object?, Task<JsonElement>>? exchange)
+        string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader? input = null, Func<Stream>? standardInput = null)
     {
         var sent = false;
+        var byId = args.Contains("--session-id");
         try
         {
             var values = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -32,46 +36,115 @@ public static class SendCommands
                     if (!values.TryAdd(flag[..equals], flag[(equals + 1)..])) { throw new ArgumentException(); }
                     continue;
                 }
-                if (flag is not ("--machine" or "--session" or "--text" or "--reason" or "--profile") ||
+                if (flag is not ("--machine" or "--session" or "--session-id" or "--text" or "--text-file" or "--reason" or "--profile") ||
                     i + 1 == args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
                     !values.TryAdd(flag, args[++i])) { throw new ArgumentException(); }
             }
             var profile = values.GetValueOrDefault("--profile", "default");
             var machine = values.GetValueOrDefault("--machine");
             var session = values.GetValueOrDefault("--session");
+            var sessionId = values.GetValueOrDefault("--session-id");
             var text = values.GetValueOrDefault("--text");
+            var textFile = values.GetValueOrDefault("--text-file");
             var reason = values.GetValueOrDefault("--reason");
             var priority = urgent ? "urgent" : "normal";
             DeliveryPriorityRequest.Validate(priority, reason);
-            if (!Identity.IsValidProfile(profile) || machine is null || !Wire.IsDeviceId(machine) ||
-                session is not { Length: 29 } || !session.StartsWith("agent_bridge_", StringComparison.Ordinal) ||
-                !session[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f') ||
-                string.IsNullOrWhiteSpace(text) || text.Length > LiteAgentSend.MaxText ||
+            if (!Identity.IsValidProfile(profile) || machine is not null && !Wire.IsDeviceId(machine) ||
+                (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
+                    : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
+                (text is null) == (textFile is null)) { throw new ArgumentException(); }
+            if (textFile is not null)
+            {
+                using var file = textFile == "-" ? null : File.OpenText(textFile);
+                using var stdin = textFile == "-" && input is null
+                    ? new StreamReader(standardInput?.Invoke() ?? Console.OpenStandardInput(), new UTF8Encoding(false, true), true, leaveOpen: true) : null;
+                var reader = file ?? input ?? stdin!;
+                var buffer = new char[LiteAgentSend.MaxText + 1];
+                text = new string(buffer, 0, await reader.ReadBlockAsync(buffer, 0, buffer.Length));
+            }
+            if (string.IsNullOrWhiteSpace(text) || text.Length > LiteAgentSend.MaxText ||
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
-            if (string.IsNullOrWhiteSpace(token)) { error.WriteLine("send: agent credential required"); return 1; }
-            await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
-            exchange ??= async (op, data) => op == Ops.Hello
-                ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options) : await channel!.CallAsync(op, data);
-            await exchange(Ops.Hello, null);
-            await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
-            sent = true;
-            var reply = (await exchange(LiteAgentSend.Op, new { machine, session, text, priority, reason })).Deserialize<LiteSendReply>(ProtocolJson.Options)
-                ?? throw new JsonException();
-            if ((reply.Outcome != "off" || reply.Request != "") &&
-                (!Guid.TryParseExact(reply.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
+            if (string.IsNullOrWhiteSpace(token))
+            { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", ""), 1); }
+            var reply = await SendAsync();
             var exit = reply.Outcome switch
             {
-                "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" => 2,
+                "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" or "discarded" => 2,
                 "refused" or "off" or "undeliverable" => 1, _ => throw new JsonException(),
             };
+            if (reply.Outcome == "discarded") { reply = reply with { Code = null }; }
+            return Finish(reply, exit);
+
+            async Task<LiteSendReply> SendAsync()
+            {
+                await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
+                exchange ??= async (op, data) => op == Ops.Hello
+                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options) : await channel!.CallAsync(op, data);
+                await exchange(Ops.Hello, null);
+                await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
+                if (byId)
+                {
+                    var found = await exchange(FleetList.FindOp, new { sessionId, machine });
+                    var result = SessionsFindCommands.Text(found, "result");
+                    if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified")
+                    {
+                        error.WriteLine($"send: refused; fleet.find {result}");
+                        return new("refused", result, "");
+                    }
+                    if (result != "found") { throw new InvalidDataException("invalid fleet.find result"); }
+                    SessionsFindCommands.Text(found, "fleetScope");
+                    var match = SessionsFindCommands.ReadRoutingMatch(found.GetProperty("session"), sessionId!, machine);
+                    machine = match.Machine;
+                    session = match.Node;
+                }
+                sent = true;
+                var response = (await exchange(LiteAgentSend.Op, new { machine, session, text, priority, reason })).Deserialize<LiteSendReply>(ProtocolJson.Options)
+                    ?? throw new JsonException();
+                if ((response.Outcome != "off" || response.Request != "") &&
+                    (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
+                return response;
+            }
+        }
+        catch (ArgumentException) when (!sent)
+        { error.WriteLine("usage: " + Usage); return Finish(new("refused", "invalidArgument", ""), byId ? 1 : 2); }
+        catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException or ArgumentException)
+        {
+            error.WriteLine($"send: {(sent ? "unconfirmed; do not resend" : "not sent")}; {e.GetType().Name}");
+            return Finish(new(sent ? "unconfirmed" : "refused", sent ? "unconfirmed" : "notSent", ""), sent ? 2 : 1);
+        }
+
+        int Finish(LiteSendReply reply, int exit)
+        {
             output.WriteLine(JsonSerializer.Serialize(reply, ProtocolJson.Options));
             return exit;
         }
-        catch (ArgumentException) when (!sent) { error.WriteLine("usage: " + Usage); return 2; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or HostErrorException or TimeoutException or JsonException or InvalidOperationException)
+    }
+
+    internal static async Task<int> PriorityAsync(string[] args, string folder, Func<bool> refused, TextWriter output, TextWriter error)
+    {
+        object input;
+        var op = args.ElementAtOrDefault(2);
+        if (args is ["grants", "priority", "issue", var principal, var hour, var minutes] &&
+            int.TryParse(hour, out var hourly) && hourly is > 0 and <= 3 &&
+            int.TryParse(minutes, out var lifetime) && lifetime is > 0 and <= 1440)
+        { input = new { principal, hourly, minutes = lifetime }; }
+        else if (args is ["grants", "priority", "revoke", var id] && Guid.TryParseExact(id, "D", out var uuid) && uuid != Guid.Empty)
+        { input = new { id = uuid }; }
+        else { error.WriteLine("grants priority issue <principal> <hourly:1-3> <minutes:1-1440> | grants priority revoke <id>"); return 2; }
+        var json = JsonSerializer.Serialize(input, ProtocolJson.Options);
+        var digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
+        output.WriteLine($"{op}: {json}\nConfirm this exact priority capability digest: {digest}");
+        output.Flush();
+        if (refused() || Console.ReadLine() != digest || refused()) { error.WriteLine("refused: exact person confirmation required"); return 4; }
+        try
         {
-            error.WriteLine($"send: {(sent ? "unconfirmed; do not resend" : "not sent")}; {e.GetType().Name}");
-            return sent ? 2 : 1;
+            await using var local = await LocalClient.ConnectAsync(LocalEndpoint.For(folder));
+            await local.HelloAsync();
+            var result = await local.CallAsync("priority." + op, input);
+            output.WriteLine(result.GetRawText());
+            return 0;
         }
+        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException)
+        { error.WriteLine($"refused: priority capability unavailable ({e.GetType().Name})"); return 4; }
     }
 }

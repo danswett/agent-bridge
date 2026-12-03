@@ -4,6 +4,8 @@ using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
+using AgentBridge.Host.Fleet.Grants;
+using System.Text.Json;
 
 namespace AgentBridge.Host.Tests;
 
@@ -30,13 +32,56 @@ public sealed class LaneCompositionTests : IDisposable
     public LaneCompositionTests() => Directory.CreateDirectory(root);
     public void Dispose() => Directory.Delete(root, true);
 
-    LaneComposition Create(bool recover = false) => new(
+    LaneComposition Create(Func<DeliveryJournal>? openPriority = null, bool recover = false) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flag },
-        () => kill, new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open,
+        () => kill, new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open, openPriority ?? open,
         recovery: recover ? _ => (() => true, () => false) : null);
 
     static DeliveryJournal Memory() => new(new byte[32], _ => { }, _ => { });
     static DeliveryHeader Header(string id) => new("owner:user", id, null, DateTimeOffset.UnixEpoch, "normal", 0);
+
+    [Theory, InlineData(false, 1, 60), InlineData(true, 4, 60), InlineData(true, 1, 1441)]
+    public void Priority_issuance_refuses_nonperson_or_excessive_caps_without_an_issue_record(bool person, int hourly, int minutes)
+    {
+        var records = new List<byte[]>();
+        open = () => new(new byte[32], records.Add, log.Add);
+        using var lane = Create();
+        Assert.ThrowsAny<Exception>(() => lane.ChangePriority("priority.issue",
+            JsonSerializer.SerializeToElement(new { principal = "agent", hourly, minutes }), () => "person",
+            new(new string('a', 32), "profile"), () => person));
+        Assert.Empty(records);
+    }
+
+    [Fact]
+    public void Restart_preserves_body_history_without_quarantining_a_fresh_person_issue()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var receiver = new GrantAudience(new string('a', 32), "profile");
+        var issue = JsonSerializer.SerializeToElement(new { principal = "agent", hourly = 1, minutes = 60 });
+        using (var first = Create())
+        {
+            first.Offer(Guid.NewGuid(), "t", new("agent"), "body", () => true);
+            first.ChangePriority("priority.issue", issue, () => "person", receiver, () => true);
+        }
+        using var restarted = Create();
+        Assert.Contains("no-capability", restarted.Offer(Guid.NewGuid(), "t", new("agent"), "new body", () => true,
+            priority: new("urgent", "stop stale work"), receiver: receiver).Reason);
+        Assert.IsType<PriorityCapability>(restarted.ChangePriority("priority.issue", issue, () => "person", receiver, () => true));
+    }
+
+    [Fact]
+    public void A_person_can_revoke_an_existing_capability_while_lane_delivery_is_off()
+    {
+        var records = new List<byte[]>();
+        open = () => new(new byte[32], records.Add, log.Add);
+        using var lane = Create();
+        var receiver = new GrantAudience(new string('a', 32), "profile");
+        var cap = Assert.IsType<PriorityCapability>(lane.ChangePriority("priority.issue",
+            JsonSerializer.SerializeToElement(new { principal = "agent", hourly = 1, minutes = 60 }), () => "person", receiver, () => true));
+        flag = false;
+        lane.ChangePriority("priority.revoke", JsonSerializer.SerializeToElement(new { id = cap.Id }), () => "person", receiver, () => true);
+        Assert.Equal("revoked", JsonSerializer.Deserialize<DeliveryJournalRecord>(records[^1], ProtocolJson.Options)!.Reason);
+    }
 
     [Theory]
     [InlineData(false, true)]
@@ -57,7 +102,7 @@ public sealed class LaneCompositionTests : IDisposable
     {
         var opens = 0;
         open = () => { opens++; return Memory(); };
-        using var lane = Create();
+        using var lane = Create(openPriority: Memory);
         Assert.False(lane.ReadQueue("t").Available);
         Assert.Equal(0, opens);
         lane.Offer(Guid.NewGuid(), "t", new("user"), "body", () => true);
@@ -112,7 +157,7 @@ public sealed class LaneCompositionTests : IDisposable
         var first = lane.Resolve();
         Assert.Equal(LaneStatus.Ready, first.Status);
         Assert.Same(first.Scheduler, lane.Resolve().Scheduler);
-        Assert.Single(Directory.GetFiles(root, "delivery.key", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(root, "delivery.key", SearchOption.TopDirectoryOnly));
     }
 
     [Fact]

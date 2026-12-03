@@ -10,7 +10,7 @@ status card did both through Home Assistant). Implemented by `AgentBridge.Relay`
 Everything here is relay text control messages, outside any channel, as for the blob store
 ([blobs.md](blobs.md)). Nothing about a session is in it.
 
-## Sealed account records (store core only)
+## Sealed account records
 
 `AccountRecordService` reuses `IRosterStore` at `records/<account>/<kind>/<id>`.
 The authenticated account id is 1-20 ASCII digits; kind is `order`, `marker`, `keywrap`,
@@ -20,8 +20,7 @@ big-endian version (int64), size (int32), and UTC Unix milliseconds (int64).
 Version 0 means absent; a successful ETag compare-and-set increments it. A lost race
 returns `conflict` and the current version; storage/corrupt metadata returns `unavailable`,
 never a partial body. Oversize returns `too-large`; invalid names return `bad-request`.
-Admission defaults to `needs-device-approval` for every read and write. No frames or routes
-expose this service yet; quota and rate limits follow in later slices. The sealed-body
+[`records.get` and `records.put`](devices.md#sealed-record-client-operations) require an active served person in the signed roster and relay mode `enforce`; quota and rate limits follow in later slices. The sealed-body
 schema remains separate: [roaming design, S2](../design/session-order-roaming.md#10-slices).
 Logs contain byte counts only, never record/account/device ids, body bytes or storage errors.
 
@@ -236,7 +235,8 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   subscribers. Generations belong to in-memory account stream state and change when it is replaced.
   They are unrelated to a publishing machine's record `epoch`/`seq`.
   A revisioned reader subscribes before fetching its baseline, buffers concurrent changes, and
-  discards same-generation changes at or below the complete baseline's watermark. Only contiguous
+  bounds that bootstrap buffer at 256 changes or 2 MiB (sixteen maximum registry frames).
+  It discards same-generation changes at or below the complete baseline's watermark. Only contiguous
   subsequent revisions may advance its published view. A gap, changed generation, incomplete
   baseline or disconnect invalidates that view; resync before answering from it. Old connections'
   callbacks cannot republish into a replacement connection. Full fetches are for connect/resync,
@@ -281,9 +281,9 @@ or trimmed registry frame:
   whenever any reply frame would exceed its frame, with no machine frames;
 * a `registry-changed` frame that would exceed it closes the subscribed socket once with 1012
   and reason `too-large-for-client-update-needed`, invalidating deployed readers' cached views;
-* `ready.capabilities` omits `registryStreamV1` while any held record could exceed its frame
-  (less a 1 KiB envelope reserve), so an older client reports the stream unsupported instead of
-  failing its baseline read and reconnecting in a loop. If records outgrow an offered stream before
+* `ready.capabilities` omits `registryStreamV1` while any held record encoded with the reply's
+  JSON encoder could exceed its frame (less a 1 KiB envelope reserve), so an older client reports
+  the stream unsupported instead of failing its baseline read and reconnecting in a loop. If records outgrow an offered stream before
   subscription, the socket closes once as above; otherwise an unoffered subscription is ignored
   while records still exceed the frame. Explicit reads return update-needed without another close.
 ## Storage

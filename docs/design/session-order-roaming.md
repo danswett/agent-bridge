@@ -69,6 +69,8 @@ Rules:
 | Read markers for a host's own sessions | held by that host via `sessions.read {session, turn}` from a paired client only | host |
 
 Hosts never hold the account key. The #1190 send-time rule reads the host's local marker.
+The historical `sessions.read` marker spelling and numeric `max(turn)` below are superseded
+for the future host boundary by §16; they are not an activated write operation.
 
 ## 4. Records and limits
 
@@ -163,6 +165,13 @@ Sync is one Settings item, "Sync order and read state across your devices".
   release.
 
 ## 7. Remote changes in the list
+
+The pure, unwired `pwa/js/order-sync.js` C1 seam injects transport, sealer, a synchronous
+canonical-record store and a monotonic clock. `push`/`pull` reconcile; `onChanged(version)`
+pulls newer revisions; only `releaseBatch()` calls the store's visual batch callback.
+Call `pull()` on reconnect or after the write-budget window to drain coalesced edits.
+Wire/union overflow and conflicting tombstone-day metadata fail closed without dropping
+local edits. This adds no adapter, title schema, trust decision or sync activation.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
@@ -378,3 +387,76 @@ Role-ID numbers below reference that canonical doc's existing ordered slices.
 | PC6 sealed-record sync integration | 240 | PC4,PC5b; signed roster and existing roaming S2-S4 | yes | Missed recycle/concurrent edits/detach converge; offline/mixed clients; forget cutover acknowledgement; sealed titles and byte limits; no host-readable preferences |
 | PC7 Fleet launch-lead adapter | 220 | PC2b; role-ID 9-10,14 | yes | Structured predecessor/request, not prompt; lost result cannot inherit/relaunch; no inherited grants |
 | PC8 other-client parity, one client per PR | 220 | PC2b,PC3; that client's groups and verified reader | yes | General groups/pin/rank/management/conflict/target cases; no live test-agent sessions |
+
+## 16. Main-text read boundary (approved staged successor)
+
+This supersedes only the future host-marker spelling/value in §§3,5,10, under the
+[held successor ruling](https://github.com/danswett/agent-bridge/pull/5222).
+Stage 1 is internal producer provenance, not a deployed marker or migration.
+Existing `sessions.read` and its three read operations, `connector-read-v1`,
+`ResponseId`, `ResponseTurn`, history and display turn counts stay unchanged.
+
+The future person-only capability is `sessions.markRead`; the operation is
+`session.markRead` with params
+`{"session":"session-id","turn":{"version":2,"generation":"0123456789abcdef0123456789abcdef","sequence":1}}`.
+No agent, connector or read-only authority gains permission. Stage 3 implements
+strict executable validation, admission and the consumer; Stage 1 does not.
+
+`version` is the integral JSON number 2. `generation` is exactly 32 lowercase ASCII
+hex digits encoding 16 cryptographically random bytes, with no separators or
+normalization. It is an opaque equality fence, never ordered. A durable issuer
+creates a fresh namespace, never deliberately reused on reset, prune, account
+change or corrupt/missing state, and commits it before publication. A read epoch
+from the parser is NOT this generation. `sequence` is an integral JSON number in
+1..9007199254740991 (inclusive, interoperable with JavaScript, C# and Swift).
+Writers emit decimal integers; readers accept any JSON number with that exact
+integral value, not strings, booleans, fractions or rounded out-of-range values.
+Sequences order only inside one generation. At exhaustion, durably rotate to a
+fresh generation before issuing 1; never wrap or reuse an earlier namespace.
+Never cast, hash or order opaque response IDs into sequences or reinterpret a
+legacy numeric `turn`. Refused requests/state leave memory and disk unchanged.
+
+Future acceptance vectors (schema acceptance is not authorization or issuance):
+
+| Input relative to the example | Required result |
+|---|---|
+| Exactly the example; sequence 1.0; sequence 9007199254740991 | Value accepted |
+| Numeric turn 1; version absent, 1 or `"2"` | Refuse |
+| Generation absent, uppercase, padded, non-hex or not 32 characters | Refuse |
+| Sequence absent, null, true, `"1"`, 0, -1, 1.5 or 9007199254740992 | Refuse |
+| Issued generation A/sequence 7, acknowledged A/7, unchanged proved replay | Preserve acknowledgement; consume no sequence |
+| Issued A/7, new main publication (even equal text or same native item) | Durably issue A/8 before exposing that exact text |
+| Acknowledged A/7, different generation B/1 | Incomparable; normal notification |
+| Missing boundary, failed write, unknown lineage or out-of-issued-range request | No suppression; explicit sanitized diagnostic/refusal |
+
+The internal producer reports the exact accepted main-text snapshot once per
+complete text-bearing record, before wire trimming/coalescing. Claude's several
+blocks in one record produce its final composite; growth of that composite is a
+new occurrence. Copilot main replies and Codex explicit assistant-message records
+are occurrences, including equal-text records and A/B/A item republication.
+Codex's two explicit text representations remain separately positioned records;
+native-ID/text equality cannot prove that either is a replay. A task-complete
+last-message echo is status only. Delegates, reasoning, questions, approvals,
+notices/reminders, tools and status-only records do not publish main text.
+Claude's notice delivery is not main text; the model's own answer after it is.
+No new Protocol/Activity field or actual `activity.readBoundary` is issued.
+
+Each positioned publication carries a process-local read epoch, complete-record
+byte interval (including newline), cold/reset reconstruction versus append, and
+whether its entire prefix was parsed. Reconstruction is NOT proof an occurrence
+was previously issued: a later issuer must reconcile its durable checkpoint.
+Skims, gaps, dropped/malformed records and I/O loss invalidate prefix evidence.
+No extra scan or unbounded per-reply dictionary is introduced.
+
+Cold-reopen witness qualification is deliberately explicit for each provider:
+Copilot event IDs/parent IDs, Claude UUID/message IDs, and Codex turn/item IDs do
+not attest append-only file lineage. None currently supplies a qualified bounded
+cold witness. All therefore expose cold/reset replay with UNKNOWN lineage, even
+when bytes/text/IDs/positions match; the 64-byte tail anchor is not a cold witness.
+`MainTextTests` exercises all three cold reopens and resets, complete versus
+partial records, same-count publications and lost-prefix cases. Later issuer
+acceptance must prove an unchanged bounded checkpoint in the same append-only
+lineage preserves its acknowledgement, or conservatively rotate durably and allow
+normal notifications. Global restart invalidation is not a substitute for that
+proof when a qualified witness becomes available. Durable issuance, acknowledgement
+storage, notification consumption and the separate capacity fix remain later slices.
