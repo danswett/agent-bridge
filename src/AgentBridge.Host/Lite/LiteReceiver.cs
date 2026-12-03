@@ -97,6 +97,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (probe)
         {
             if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Refuse(Rate, body.Request); }
+            if (deliver is ILiteReplayQuery receipts && receipts.Discarded(verified))
+            { return new LiteAck("receipt", "discarded", body.Request, mode.KillEpoch); }
             return Replays.Peek(key, body.Principal.SenderId) is { } o ? new LiteAck("receipt", o.State == "refused" ? o.State + ":" + o.Code : o.State, body.Request, mode.KillEpoch)
                 : new LiteAck("unknown", null, body.Request, mode.KillEpoch);
         }

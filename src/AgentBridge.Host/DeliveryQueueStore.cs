@@ -104,6 +104,7 @@ internal sealed class DeliveryQueueStore
     }
 
     internal void Remove(Guid request) => File.Delete(FileOf(request));
+    internal DeliveryQueueItem? Find(Guid request) => File.Exists(FileOf(request)) ? Read(FileOf(request)) : null;
 
     static byte[] Protect(byte[] bytes, bool unprotect)
     {

@@ -16,6 +16,7 @@ public sealed record LiteDelivery(bool Typed, string? Code)
 internal interface ILiteReplayQuery
 {
     Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct);
+    bool Discarded(VerifiedEnvelope envelope) => false;
 }
 public interface ILiteDeliver { Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct); } // L5 implements; L4 default stub returns (false, "notReplyTarget")
 public interface ILiteSender { Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct); }  // L3 implements; L7 calls

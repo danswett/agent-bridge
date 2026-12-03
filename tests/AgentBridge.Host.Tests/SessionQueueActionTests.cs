@@ -29,6 +29,11 @@ public sealed class SessionQueueActionTests
         LaneComposition Open() => new(() => new AgentMessagingSettings { LaneDelivery = enabled }, () => enabled,
             new DeliveryGate(f.Time), replier, new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((false, true)), f.Time),
             f.Root, _ => { }, f.Time, recovery: _ => (() => true, () => false));
+        if (action == "discard")
+        {
+            using var history = new DeliveryJournal(Path.Combine(f.Root, "diagnostics-journal.jsonl"), _ => { });
+            history.DecidePriority(Guid.NewGuid(), "unrelated", sender, "priority history", new("fyi"), null, f.Time.GetUtcNow(), _ => true);
+        }
         using (var original = Open())
         {
             Assert.Equal("unavailable", original.ActOnQueue("t", ids[1], action, "person", "duplicate").Outcome);
@@ -52,11 +57,10 @@ public sealed class SessionQueueActionTests
             if (!restart)
             {
                 await original.Screens.RefreshAsync("t");
-                for (var i = 0; i < ids.Length; i++)
-                {
-                    Assert.Equal(LaneResult.HandedOff, await original.Resolve().Scheduler!.DeliverNextAsync("t"));
-                    Assert.Contains(ids[i].ToString("D"), replier.Sent[i]);
-                }
+                Assert.Equal(LaneResult.HandedOff, await original.Resolve().Scheduler!.DeliverNextAsync("t"));
+                Assert.Equal(LaneResult.Waiting, await original.Resolve().Scheduler!.DeliverNextAsync("t"));
+                Assert.Equal(ids.Select(id => id.ToString("D")), DeliveryEnvelope.Parse("t",
+                    Assert.Single(replier.Sent), (_, _, _) => true).Select(entry => entry.Header!.Id));
                 return;
             }
         }
@@ -88,7 +92,12 @@ public sealed class SessionQueueActionTests
             .Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!).ToArray();
         File.WriteAllLines(Path.Combine(f.Root, "delivery.jsonl"), records.Select(r =>
             JsonSerializer.Serialize(r.QueueActor is null ? r : r with { QueueActor = "forged" }, ProtocolJson.Options)));
-        Assert.Throws<InvalidDataException>(() => new DeliveryJournal(Path.Combine(f.Root, "diagnostics-journal.jsonl"), _ => { }));
+        if (action == "discard")
+        {
+            using var refused = new DeliveryJournal(Path.Combine(f.Root, "diagnostics-journal.jsonl"), _ => { });
+            Assert.Equal(DeliveryState.Unconfirmed, refused.State("t", ids[1].ToString("D")));
+        }
+        else { Assert.Throws<InvalidDataException>(() => new DeliveryJournal(Path.Combine(f.Root, "diagnostics-journal.jsonl"), _ => { })); }
     }
 
     [Fact]

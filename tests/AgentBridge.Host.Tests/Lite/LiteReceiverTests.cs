@@ -75,6 +75,8 @@ public class LiteReceiverTests
     sealed class Querying : ILiteDeliver, ILiteReplayQuery
     {
         public int Offers, Queries;
+        public bool WasDiscarded;
+        public bool Discarded(VerifiedEnvelope envelope) => WasDiscarded;
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
         { Offers++; return Task.FromResult(new LiteDelivery(false, null) { Outcome = LiteKind.Pending }); }
         public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
@@ -91,6 +93,8 @@ public class LiteReceiverTests
         Receipt(await r.Send(r.Probe()), "pending", Id("1"));
         Assert.Equal("unconfirmed", (await r.Send(request)).Status);
         Receipt(await r.Send(r.Probe()), "unconfirmed", Id("1"));
+        delivery.WasDiscarded = true;
+        Receipt(await r.Send(r.Probe()), "discarded", Id("1"));
         Assert.Equal((1, 1), (delivery.Offers, delivery.Queries));
         r.Channel = r.Channel with { InPresence = false };
         Refused(await r.Send(request), LiteReceiver.NotSameAccount);

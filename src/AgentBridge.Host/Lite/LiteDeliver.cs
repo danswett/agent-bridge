@@ -67,6 +67,15 @@ public sealed class LiteDeliver(
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
         DecideAsync(envelope, text, envelope.Body.Target.Session ?? "", ct, query: true);
 
+    bool ILiteReplayQuery.Discarded(VerifiedEnvelope envelope)
+    {
+        var body = envelope.Body;
+        var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId :
+            $"{body.Principal.Machine}/{body.Principal.SenderId}");
+        return (account is null || account() == body.Account) &&
+            (Lane ?? Composition?.Resolve().Scheduler)?.Discarded(Guid.Parse(body.Request), sender, body.Target.Session ?? "", body.Account) == true;
+    }
+
     async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, string target, CancellationToken ct, bool query = false)
     {
         ct.ThrowIfCancellationRequested();
