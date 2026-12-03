@@ -66,9 +66,10 @@ Rules:
 | Collapsed state of a group | no | local |
 | Active item | no | local |
 | Read markers for sessions a host does not own (an offline machine) | yes, forward only | marker record |
-| Read markers for a host's own sessions | held by that host via `sessions.read {session, turn}` from a paired client only | host |
+| Read markers for a host's own sessions | held by that host via `session.markRead {session, turn}` under `sessions.markRead`, from a paired person client only | host |
 
 Hosts never hold the account key. The #1190 send-time rule reads the host's local marker.
+Engineering R16's Dec 2, 2026, 16:27 PT ruling separates this write from the unchanged read-only `sessions.read` capability.
 
 ## 4. Records and limits
 
@@ -195,7 +196,7 @@ note "*Name* was deleted on another device".
 | S2 | Protocol doc and vectors for the sealed records, including groups | yes |
 | S3 | Relay route and limits | yes |
 | S4 | Key creation, wrapping, removal; waits for roster enforcement | yes |
-| S5 | Host `sessions.read` and the #1190 check | yes |
+| S5 | Host `session.markRead` / `sessions.markRead` and the #1190 check | yes |
 
 Acceptance for sync ("the same order on another device in a few seconds") cannot be met before the
 signed roster is enforced; its date is unset.

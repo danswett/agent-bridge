@@ -97,6 +97,32 @@ public sealed class PushNotifierTests : IDisposable
         await notifier.PumpAsync();
     }
 
+    [Theory]
+    [InlineData(null, false, false)]
+    [InlineData(0, false, false)]
+    [InlineData(1, true, false)]
+    [InlineData(2, true, false)]
+    [InlineData(0, false, true)]
+    [InlineData(1, true, true)]
+    public async Task Read_markers_are_checked_when_a_delayed_finished_push_sends_but_never_suppress_questions(int? readTurn, bool suppress, bool retry)
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Connected = retry;
+        if (retry) { sender.Respond = _ => new PushResult(503, "busy"); }
+        source.Upsert(S("s1", SessionStatus.Working, turns: 0));
+        source.Upsert(S("s1", SessionStatus.Idle, response: "Done."));
+        await After(TimeSpan.FromSeconds(3));
+        notifier.ReadTurn = _ => readTurn;
+        sender.Connected = true;
+        sender.Respond = null;
+        await After(TimeSpan.FromMinutes(1));
+        Assert.Equal(suppress ? 0 : 1, sender.Sent.Count);
+        source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
+        await After(TimeSpan.FromSeconds(2));
+        Assert.Equal("question", Kind(Received()[^1].Notification));
+    }
+
     [Fact]
     public async Task A_new_question_is_notified_once_after_its_delay_however_often_the_session_changes()
     {

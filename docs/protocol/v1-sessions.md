@@ -308,6 +308,7 @@ once whenever `machine.readOnly`, `machine.restore` or `capabilities` would diff
 | Capability | Ops |
 |---|---|
 | `sessions.read` | `sessions.list`, `session.get`, `sessions.subscribe` |
+| `sessions.markRead` | `session.markRead`: advance a host-local read marker, only with a current paired-person admission; never implied by `sessions.read` |
 | `sessions.history` | `session.history`: a session's earlier turns, a page at a time, for the conversation pane ([v1-history.md](v1-history.md)). Offered to a person's devices and the app; never to the HA connector or an agent on the pipe |
 | `sessions.patch` | `sessions.subscribe` takes `patch` and `since`: live changes as `session.patch`, only what changed ([Patches](#patches-sessionpatch)), and a reconnect to the same run of the host sent only the sessions that changed meanwhile ([Resuming](#resuming-without-a-snapshot)). Without it, or without asking, a client gets whole upserts and whole snapshots as before |
 | `sessions.handles` | With `patch: true`, `sessions.subscribe` also takes `handles: true`: the snapshot assigns small session handles and live patches can omit `id` |
@@ -335,6 +336,19 @@ once whenever `machine.readOnly`, `machine.restore` or `capabilities` would diff
 | `update` | `update.get`, `update.subscribe`, `update.check`, `update.install`: the machine's updates, seen and asked for from a person's other devices, installed by its Windows app ([v1-update.md](v1-update.md)). Through the relay only, and never by a read-only machine |
 | `manage` | `manage.get`, `manage.subscribe`, `manage.restart`: a person's device restarts this host, each press a command it signed for this machine, leaving only through #805's quiet lease ([host-lifecycle.md](../host-lifecycle.md)); with `manage.hooks`, `manage.hooks.repair` repairs the hooks of an agent this installation set up (#801). Through the relay only, to a `pwa` or `app` device that is not this machine's own app, never by a read-only machine or one with `permissions.remoteManage` off. `manage.stop`, `manage.config.*` and `manage.haToken.set` are defined but refused `needs-roster` until the signed device roster (#55), and their capabilities are never offered. See [Managing a machine](#managing-a-machine) |
 | `diagnostics` | `diagnostics.get`: "Diagnose this machine", the content-free journal and a closed health snapshot, reviewed before it is copied ([v1-diagnostics.md](v1-diagnostics.md)). Through the relay only, and only to a device pinned here as a person |
+
+### `session.markRead`
+
+Request: `{ "session": "<own session id>", "turn": 3 }`. Result: `{ "session", "turn" }`
+with the maximum accepted turn. Lower or equal turns are no-ops; negative, unknown or future
+main-agent turns, malformed fields and exhausted storage are refused without advancing.
+Only a current same-account person pin on the encrypted relay channel admits a write,
+checked again at the store; pinning disabled, unpaired peers, connectors, hosts and every
+pipe caller (including agent descendants and the local app) are refused. Revoked pins
+cannot keep writing on an existing channel. This does not widen `sessions.read` or the connector contract.
+Markers persist atomically in the host profile, scoped to its account, at most 1,500 own
+sessions, and are pruned on session removal. Unreadable state never suppresses notifications;
+a failed save never acknowledges a new marker. No account key, relay record or sync activation is added.
 
 ### `sessions.list`
 
@@ -1870,6 +1884,11 @@ replaces it at once, as always. Answering or replying to the session from a devi
 turn they started. Agents that finish turn after turn on their own sent 88% of all pushes (#610).
 
 #### While the person uses a device (#1190)
+
+A persisted `session.markRead` marker at or beyond a queued `finished` notice's turn
+suppresses it immediately before sending, including after collapse, reconnect or retry.
+Missing or older markers send normally. This never suppresses Needs-you questions,
+approvals or reminders, never answers them, and sends no withdrawal-only Web Push.
 
 A device is in use while a channel of it subscribed
 to the host last said in [`sessions.focus`](#sessionsfocus) that it is `visible`, with an `idleMs`

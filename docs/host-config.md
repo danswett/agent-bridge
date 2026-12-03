@@ -704,6 +704,10 @@ finished turn is `dropped=in-use`, and a question whose card a device in use sho
 `dropped=card-on-screen`; on the other devices the same reason ends in `-elsewhere by=` and the
 device in use.
 
+`dropped=read` means the host's durable read marker already covers that finished turn
+at send time (`session.markRead`, paired people only). Questions and reminders still use
+the live card-on-screen rule; reading never answers them or withdraws a shown Web Push.
+
 Sessions and devices are named by the first 8 characters of their ids; the grouped, sign-in,
 restore and machine notices by their own keys. No line has the notice's text, an endpoint or a
 whole id.

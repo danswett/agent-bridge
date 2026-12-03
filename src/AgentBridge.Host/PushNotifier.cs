@@ -222,6 +222,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         public required string Session;
         public required NoticeKind Kind;
         public string? Question;
+        public int? Turn;
         public required byte[] Plain;
         public required int Ttl;
         public required string Urgency;
@@ -249,6 +250,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     public Func<string, bool>? Watching { get; set; }
     // What the account's devices say they show (SessionService.Presences), for InUse.
     public Func<IReadOnlyList<DevicePresence>>? Presences { get; set; }
+    public Func<string, int?>? ReadTurn { get; set; }
     // Told how each question notice went to each device, under the notifier's lock: it must not block.
     public Action<PushNoticeOutcome>? NoticeOutcome { get; set; }
     // The folder-trust questions launched agents wait on now (LaunchService.TrustQuestions): host-local, they belong to pending launches and
@@ -777,6 +779,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 {
                     if (!MayNotify(sub) || store.Get(sub.Device)?.Grant != next.Grant || next.Reminder && !StillReminds(next)) { next.Settled?.TrySetResult(); continue; }
                     var now = time.GetUtcNow();
+                    if (next.Kind == NoticeKind.Finished && next.Turn is { } turn && ReadTurn?.Invoke(next.Session) >= turn)
+                    { Dropped(next, "read", now); Unreplaced(sessions[next.Session], now); continue; }
                     while (recent.Count > 0 && now - recent.Peek() >= TimeSpan.FromMinutes(1)) { recent.Dequeue(); }
                     if (recent.Count >= options.MaxPerMinute)
                     {
@@ -1406,6 +1410,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 Session = s.Id,
                 Kind = kind,
                 Question = question,
+                Turn = s.Activity.TurnCount,
                 Plain = plain,
                 Ttl = (int)ttl.TotalSeconds,
                 Urgency = kind == NoticeKind.Question ? "high" : "normal",

@@ -89,6 +89,17 @@ public sealed class RemoteAuthorization : IDisposable
 
     public Func<SecureChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, AgentAuditLog? launchAudit = null) => async (channel, op, data) =>
     {
+        if (op == Ops.SessionMarkRead)
+        {
+            if (!channel.IsOpen || !IsPinnedPerson(channel) || sessions.ReadMarkers is not { } markers)
+            { throw new InvalidOperationException("marking read requires a current paired person"); }
+            if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Count() != 2
+                || !data.TryGetProperty("session", out var id) || id.ValueKind != JsonValueKind.String
+                || !data.TryGetProperty("turn", out var turn) || turn.ValueKind != JsonValueKind.Number || !turn.TryGetInt32(out var number))
+            { throw new ArgumentException("session.markRead needs session and turn"); }
+            var session = id.GetString()!;
+            return new { session, turn = markers.Mark(session, number, () => channel.IsOpen && IsPinnedPerson(channel)) };
+        }
         if (op == SessionWindows.Show && !IsPinnedPerson(channel))
         { throw new InvalidOperationException("showing a session window requires a current person pin"); }
         var audit = op is LaunchProtocol.Launch or Ops.SessionAnswer ? launchAudit : null;
@@ -134,7 +145,7 @@ public sealed class RemoteAuthorization : IDisposable
 
     HelloResult DiagnosticsFor(SecureChannel channel, HelloResult hello) => hello with
     {
-        Capabilities = [.. hello.Capabilities.Where(c => c != SessionWindows.Capability || IsPinnedPerson(channel))],
+        Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or Capabilities.SessionsMarkRead) || IsPinnedPerson(channel))],
         Machine = hello.Machine with
         {
             DiagnosticsReason = hello.Machine.DiagnosticsReason is null ? null

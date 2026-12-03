@@ -29,6 +29,8 @@ public static class LocalApi
         AgentAuditLog? audit, RefusalAudits refusals, AgentPipeLaunch? agentLaunch, SamePcPinHandoff? samePcPin, AgentPipeLaunch? grantLaunch, FleetStopCommands? fleetStop, FleetResumeCommands? fleetResume,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch, ScriptAdmission? scriptAdmission, ClaudeApprovalWait? approvalWait) => async (channel, op, data) =>
     {
+        if (op == Ops.SessionMarkRead)
+        { throw Refuse(op, callers.Classify(channel, fresh: true), "marking read requires a paired person through the relay", log); }
         try
         {
             if (op != LaunchProtocol.Launch || credentials?.Of(channel)?.FleetLaunch != true)

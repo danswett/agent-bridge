@@ -973,6 +973,7 @@ public static class Ops
     public const string SessionGet = "session.get";
     public const string SessionsSubscribe = "sessions.subscribe";
     public const string SessionsFocus = "sessions.focus";
+    public const string SessionMarkRead = "session.markRead";
     public const string SessionAnswer = "session.answer";
     public const string SessionReply = "session.reply";
     public const string SessionStop = "session.stop";
@@ -1029,6 +1030,7 @@ public static class Capabilities
 {
     public const string Load = "load";
     public const string SessionsRead = "sessions.read";
+    public const string SessionsMarkRead = "sessions.markRead";
     // sessions.subscribe takes patch (live changes as session.patch) and since (resuming without
     // a whole snapshot): docs/protocol/v1-sessions.md, Patches and Resuming.
     public const string SessionsPatch = "sessions.patch";

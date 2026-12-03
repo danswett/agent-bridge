@@ -575,6 +575,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // (#780): what an interrupted run left is never shown again as asked after a host restart.
     RestoreRecorder.HoldBoundaries(Path.Combine(identity.Folder, RestoreFiles.FileName), source);
     await source.StartAsync(stop.Token);
+    using var readMarkers = new SessionReadMarkers(Path.Combine(identity.Folder, "read-markers.json"), source, () => identity.Account?.AccountId, Log);
     // Files over 256 KiB come from the relay's blob store, through whichever connection is up.
     using var relayBlobs = new RelayBlobs();
     // Set once the hook intake starts; until then, and until it has settled the markers, a Codex
@@ -602,6 +603,7 @@ async Task<int> ServeAsync(HostHandover handover)
     if (push is not null)
     {
         push.NoticeOutcome += phoneNotices.Record;
+        push.ReadTurn = readMarkers.Get;
         trustedPeers.Changed += push.RevalidateTrust;
         push.RevalidateTrust();
     }
@@ -839,6 +841,7 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         FleetLaunchSwitch = () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null } fleet && fleet.Policy.FleetLaunchEnabled,
         LoadEnabled = () => settings.LoadEnabled,
+        ReadMarkers = readMarkers,
         Load = loadService,
         ShowSessionWindow = OperatingSystem.IsWindows() ? new SessionWindowControl(Log).ShowAsync : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
