@@ -7,6 +7,203 @@ using Xunit;
 public sealed class SendCommandsTests
 {
     static readonly string[] Normal = ["send", "--machine", new string('3', 32), "--session", "agent_bridge_0123456789abcdef", "--text", "hello"];
+    static readonly string[] ById = ["send", "--session-id", "0123456789abcdef", "--text-file", "-"];
+
+    static JsonElement Found(string node = "agent_bridge_0123456789abcdef", string? sessionId = null, string? machine = null) =>
+        JsonSerializer.SerializeToElement(new { result = "found", fleetScope = "fixture-account",
+            session = new { node, sessionId, machine = machine ?? new string('3', 32), machineName = "display label",
+                state = "idle", online = true, trust = "own-account" } });
+
+    [Theory]
+    [InlineData("delivered", 0)]
+    [InlineData("refused", 1)]
+    [InlineData("off", 1)]
+    [InlineData("undeliverable", 1)]
+    [InlineData("unconfirmed", 2)]
+    [InlineData("queued", 6)]
+    [InlineData("pending", 6)]
+    public async Task Session_id_resolves_once_and_preserves_closed_delivery_outcomes(string outcome, int exit)
+    {
+        var calls = new List<string>();
+        const string text = "  --literal\nsecond\tline\r\n";
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only", (op, data) =>
+        {
+            calls.Add(op);
+            var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            if (op == "fleet.find") { Assert.Equal("0123456789abcdef", json.GetProperty("sessionId").GetString()); return Task.FromResult(Found()); }
+            if (op == LiteAgentSend.Op)
+            {
+                Assert.Equal(new string('3', 32), json.GetProperty("machine").GetString());
+                Assert.Equal("agent_bridge_0123456789abcdef", json.GetProperty("session").GetString());
+                Assert.Equal(text, json.GetProperty("text").GetString());
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(outcome, null,
+                outcome == "off" ? "" : Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }, new StringReader(text)));
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, "fleet.find", LiteAgentSend.Op }, calls);
+        Assert.Equal(outcome, SingleReply(output).GetProperty("outcome").GetString());
+    }
+
+    [Theory]
+    [InlineData("ambiguous")]
+    [InlineData("notFound")]
+    [InlineData("incomplete")]
+    [InlineData("unverified")]
+    public async Task Nonunique_or_unknown_ids_refuse_without_sending(string result)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            Assert.NotEqual(LiteAgentSend.Op, op);
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { result }));
+        }, new StringReader("hello")));
+        var reply = SingleReply(output);
+        Assert.Equal("refused", reply.GetProperty("outcome").GetString());
+        Assert.Equal(result, reply.GetProperty("code").GetString());
+    }
+
+    [Theory]
+    [InlineData("saved")]
+    [InlineData("new-outcome")]
+    [InlineData(null)]
+    public async Task Lost_or_unknown_send_results_are_uncertain_never_outbox_saved_or_retried(string? outcome)
+    {
+        var sends = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(2, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            if (op == "fleet.find") { return Task.FromResult(Found()); }
+            if (op == LiteAgentSend.Op)
+            {
+                sends++;
+                if (outcome is null) { throw new IOException("private detail"); }
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply(outcome!, null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }, new StringReader("hello")));
+        Assert.Equal(1, sends);
+        Assert.Equal("unconfirmed", SingleReply(output).GetProperty("outcome").GetString());
+        Assert.DoesNotContain("private detail", output + error.ToString());
+    }
+
+    [Theory]
+    [InlineData("01234567-89ab-cdef-0123-456789abcdef", "agent_bridge_0123456789abcdef", "01234567-89ab-cdef-0123-456789abcdef", 0)]
+    [InlineData("01234567-89ab-cdef-0123-456789abcdef", "agent_bridge_0123456789abcdef", null, 1)]
+    [InlineData("0123456789abcdef", "agent_bridge_fedcba9876543210", null, 1)]
+    [InlineData("0123456789abcdef", "agent_bridge_0123456789abcdef", null, 0)]
+    public async Task Routing_requires_the_exact_published_id_and_device_pin(string id, string node, string? full, int exit)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var args = new[] { "send", "--session-id", id, "--machine", new string('3', 32), "--text", "hello" };
+        Assert.Equal(exit, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op == "fleet.find") { return Task.FromResult(Found(node, full)); }
+            if (op == LiteAgentSend.Op) { Assert.Equal(0, exit); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }));
+        SingleReply(output);
+    }
+
+    [Theory]
+    [InlineData("machine", "display name")]
+    [InlineData("machine", "44444444444444444444444444444444")]
+    [InlineData("trust", "unverified")]
+    [InlineData("state", "dead")]
+    [InlineData("online", false)]
+    public async Task Malformed_untrusted_or_unpinned_matches_never_send(string field, object value)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var found = Found().Deserialize<Dictionary<string, JsonElement>>()!;
+        var row = found["session"].Deserialize<Dictionary<string, JsonElement>>()!;
+        row[field] = JsonSerializer.SerializeToElement(value);
+        found["session"] = JsonSerializer.SerializeToElement(row);
+        Assert.Equal(1, await SendCommands.RunAsync(ById.Concat(["--machine", new string('3', 32)]).ToArray(),
+            "unused", output, error, "fixture-only", (op, _) =>
+            {
+                Assert.NotEqual(LiteAgentSend.Op, op);
+                return Task.FromResult(JsonSerializer.SerializeToElement(found));
+            }, new StringReader("hello")));
+        Assert.Equal("refused", SingleReply(output).GetProperty("outcome").GetString());
+    }
+
+    [Theory]
+    [InlineData("hello")]
+    [InlineData("agent.hello")]
+    [InlineData("fleet.find")]
+    public async Task Pre_send_failures_are_refused_not_uncertain(string failed)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            Assert.NotEqual(LiteAgentSend.Op, op);
+            return op == failed ? throw new IOException("private detail") : Task.FromResult(Found());
+        }, new StringReader("hello")));
+        Assert.Equal("refused", SingleReply(output).GetProperty("outcome").GetString());
+    }
+
+    [Theory]
+    [InlineData(null, 5)]
+    [InlineData("fixture-only", 0)]
+    [InlineData("fixture-only", 4097)]
+    public async Task Missing_credentials_or_invalid_stdin_refuse_before_connecting(string? token, int length)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(ById, "unused", output, error, token,
+            (_, _) => throw new Xunit.Sdk.XunitException("must not connect"), new StringReader(new string('x', length))));
+        Assert.Equal("refused", SingleReply(output).GetProperty("outcome").GetString());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Stdin_and_files_preserve_text_at_the_existing_limit(bool stdin)
+    {
+        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".txt");
+        var text = new string('x', 4094) + "\r\n";
+        try
+        {
+            if (!stdin) { await File.WriteAllTextAsync(path, text); }
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            Assert.Equal(0, await SendCommands.RunAsync([.. ById[..^1], stdin ? "-" : path], "unused", output, error,
+                "fixture-only", (op, data) =>
+                {
+                    if (op == "fleet.find") { return Task.FromResult(Found()); }
+                    if (op == LiteAgentSend.Op) { Assert.Equal(text, JsonSerializer.SerializeToElement(data).GetProperty("text").GetString()); }
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+                }, new StringReader(text)));
+            SingleReply(output);
+        }
+        finally { if (File.Exists(path)) { File.Delete(path); } }
+    }
+
+    [Theory]
+    [InlineData("--session-id", "display name", "--text", "hello")]
+    [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--text-file", "-")]
+    [InlineData("--session-id", "0123456789abcdef", "--session", "agent_bridge_0123456789abcdef", "--text", "hello")]
+    [InlineData("--session-id", "0123456789abcdef", "--session-id", "0123456789abcdef", "--text", "hello")]
+    public async Task Conflicting_or_invalid_selectors_and_sources_never_connect(params string[] options)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(new[] { "send" }.Concat(options).ToArray(), "unused", output, error,
+            "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
+        Assert.Equal("refused", SingleReply(output).GetProperty("outcome").GetString());
+    }
+
+    static JsonElement SingleReply(StringWriter output)
+    {
+        var lines = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Single(lines);
+        return JsonDocument.Parse(lines[0]).RootElement.Clone();
+    }
 
     [Theory]
     [InlineData(false, "delivered", 0)]
@@ -105,7 +302,7 @@ public sealed class SendCommandsTests
         using var error = new StringWriter();
         Assert.Equal(2, await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only",
             (_, _) => Task.FromResult(JsonSerializer.SerializeToElement(new { outcome = "delivered" }))));
-        Assert.Equal("", output.ToString());
+        Assert.Equal("unconfirmed", SingleReply(output).GetProperty("outcome").GetString());
     }
 
     [Theory]

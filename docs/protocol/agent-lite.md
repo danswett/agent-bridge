@@ -31,7 +31,7 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 
 ## The plain limits
 
-### Product send command (partial urgent slice)
+### Product send command
 
 `agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
 [--urgent --reason <text>] [--profile <name>]` uses the caller's existing
@@ -41,6 +41,23 @@ exit 0 is delivered, 6 is pending/queued (never resend), 2 is invalid arguments
 or an unconfirmed send (never automatically resend), and 1 is not sent/refused/off.
 An urgent reason is required, nonblank, at most 256 characters, with no controls.
 Use `--text=<text>` or `--reason=<reason>` for literal values (including leading `--`); everything after the first `=` is preserved.
+
+`agent-bridge-host send --session-id <id> --text-file - [--machine <device-id>]
+[--urgent --reason <text>] [--profile <name>]` reads text verbatim from stdin;
+`--text-file <path>` reads a UTF-8 file instead. Choose exactly one text source.
+The existing 4096-character and control-character limits still apply.
+The ID may be a node, its bare 16 lowercase hex digits, or an exact published
+canonical UUID. After authenticating, the command calls `fleet.find` once,
+validates its live own-account match (including an optional exact device pin),
+then calls `agent.send` once using the returned node and device ID. Unknown,
+ambiguous, incomplete, unverified or malformed matches never send.
+Every invocation writes exactly one JSON line, including failures, using the
+closed host outcomes above with `code` and `request` fields. Failures before send
+are `refused`; a lost or invalid send reply is `unconfirmed`. Invalid arguments
+in the session-ID form exit 1; the older explicit-machine form retains exit 2.
+Exit 3 is reserved for the fleet script's sender-side outbox, which this command
+does not implement; receiver `queued`/`pending` always exits 6, never 3.
+There is no HA path, fallback, retry or automatic replay on any outcome.
 
 The local pipe and authenticated host-to-host request carry `priority` (`normal`
 by default, or `urgent`) and optional `reason` beside the signed envelope.
