@@ -522,7 +522,7 @@ unknown, expired or other credential's id is refused locally as `refused: unknow
 No text may be retained or resent. Reply: `{ "outcome", "code", "request" }`, with
 `delivered`, `refused` (the recorded nonempty refusal code), `pending`, `queued`,
 `unconfirmed`, `in-flight` or `unknown`. A lookup failure must return `unknown` with
-`lookup: ...`; a receiver with no record returns `unknown` without a code.
+`lookup:<reason>`; a receiver with no record returns `unknown` without a code.
 Neither is a recorded refusal, proof of non-delivery or permission to resend,
 reoffer or fall back to Home Assistant. See [receipt semantics](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3).
 

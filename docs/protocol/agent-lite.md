@@ -246,7 +246,7 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    original acknowledgement did not already, and exposes no session or text.
 4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
    machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
-   expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are
+   all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are
    `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
    refused; an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
    unknown and sent nowhere. See [agent operations](agent-operations.md) and [the pipe contract](local-pipe.md#agentreceipt-ap5-lite).
@@ -259,9 +259,9 @@ first attempt became. The receiver journal/probe answers it; that alone does not
 
 **Limits that stay.** The journal is memory only (a restart forgets it, so a lookup after one is `unknown`); beyond the envelope's 120 s
 a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
-the known rare limit above. Sender B must return `unknown` with `lookup: off` when the mode is off or killed.
-An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup: off`.
-Caller cancellation must propagate; an ordinary timeout stays `unknown` with `lookup: timeout`.
+the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
+An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup:off`.
+Caller cancellation must propagate; an ordinary timeout stays `unknown` with `lookup:timeout`.
 A channel that finishes opening after cancellation must close without sending the probe; late faults must be observed.
 
 **Slices** (each at most 400 lines, tests first): (1) receiver journal, the probe check and the answer, with spy tests that a probe never
