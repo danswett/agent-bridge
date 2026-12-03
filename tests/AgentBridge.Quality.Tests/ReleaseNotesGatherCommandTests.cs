@@ -28,6 +28,7 @@ public sealed class ReleaseNotesGatherCommandTests : IDisposable
     }
 
     [Theory]
+    [Trait("Category", "Process")]
     [MemberData(nameof(Cases))]
     public async Task Gather_and_render_match_the_unchanged_script_bytes_for_each_read_outcome(string name,
         int tagExit, string tag, int compareExit, string[] messages, int commitExit, string subject, string expected)
@@ -111,6 +112,64 @@ public sealed class ReleaseNotesGatherCommandTests : IDisposable
         Assert.All(doc.RootElement.EnumerateObject(), p => Assert.Equal(JsonValueKind.Null, p.Value.ValueKind));
         Assert.Contains("unavailable", output.ToString());
         Assert.DoesNotContain("secret-bearing-input", output.ToString());
+    }
+
+    [Theory]
+    [InlineData("latest tag")]
+    [InlineData("compare")]
+    [InlineData("commit")]
+    public void Expected_nested_read_failures_mark_the_source_unavailable_and_preserve_fallback(string source)
+    {
+        var calls = new List<string>();
+        (int Exit, string Out, string Err) Execute(IReadOnlyList<string> args)
+        {
+            var current = args[0] == "release" ? "latest tag" :
+                args[1].Contains("/compare/", StringComparison.Ordinal) ? "compare" : "commit";
+            calls.Add(current);
+            if (current == source)
+                throw new AggregateException("secret-bearing-input", new IOException("secret-bearing-input"),
+                    new AggregateException(new Win32Exception("secret-bearing-input"),
+                        new InvalidOperationException("secret-bearing-input"), new TimeoutException("secret-bearing-input")));
+            return (current == "compare" ? 1 : 0, current == "latest tag" ? "v1\n" : "fallback\n",
+                "secret-bearing-stderr");
+        }
+        Assert.Equal(0, Gather(Execute));
+        Assert.Equal(source == "latest tag" ? new[] { "latest tag", "commit" } :
+            new[] { "latest tag", "compare", "commit" }, calls);
+        using var doc = JsonDocument.Parse(File.ReadAllText(Snapshot));
+        Assert.Equal(source == "latest tag" ? null : "v1", doc.RootElement.GetProperty("latestTag").GetString());
+        Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("compareSubjects").ValueKind);
+        Assert.Equal(source == "commit" ? null : "fallback", doc.RootElement.GetProperty("commitSubject").GetString());
+        Assert.Contains($"{source} unavailable (cannot complete gh read).", output.ToString());
+        var notes = Path.Combine(folder, "notes.md");
+        Assert.Equal(0, Program.Run(["release-notes", "render", "--snapshot", Snapshot, "--commit", Commit,
+            "--out", notes], output));
+        Assert.Equal(Encoding.UTF8.GetBytes((source == "commit" ? "- Built from abc123." : "- fallback") +
+            Environment.NewLine), File.ReadAllBytes(notes));
+        Assert.Contains("degraded", output.ToString());
+        Assert.DoesNotContain("secret-bearing", output.ToString());
+    }
+
+    [Theory]
+    [InlineData("bare")]
+    [InlineData("unexpected")]
+    [InlineData("mixed-first")]
+    [InlineData("mixed-last")]
+    [InlineData("empty")]
+    public void Unexpected_or_mixed_read_failures_propagate_without_writing_a_snapshot(string kind)
+    {
+        var unexpected = new ApplicationException("secret-bearing-input");
+        Exception error = kind switch
+        {
+            "bare" => unexpected,
+            "unexpected" => new AggregateException(new AggregateException(unexpected)),
+            "mixed-first" => new AggregateException(unexpected, new AggregateException(new IOException("read failed"))),
+            "mixed-last" => new AggregateException(new IOException("read failed"), new AggregateException(unexpected)),
+            _ => new AggregateException()
+        };
+        Assert.Same(error, Assert.Throws(error.GetType(), () => Gather(_ => throw error)));
+        Assert.False(File.Exists(Snapshot));
+        Assert.Equal("", output.ToString());
     }
 
     [Theory]

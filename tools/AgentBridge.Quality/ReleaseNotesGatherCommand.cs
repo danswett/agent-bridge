@@ -48,7 +48,7 @@ static class ReleaseNotesGatherCommand
                         if (line.Length > 0) lines.Add(line);
                     return [.. lines];
                 }
-                catch (Exception e) when (e is Win32Exception or IOException or InvalidOperationException or TimeoutException)
+                catch (Exception e) when (IsExpectedReadFailure(e))
                 {
                     output.WriteLine($"release-notes gather: {source} unavailable (cannot complete gh read).");
                     return null;
@@ -78,4 +78,9 @@ static class ReleaseNotesGatherCommand
         }
         return 2;
     }
+
+    static bool IsExpectedReadFailure(Exception error) =>
+        error is AggregateException aggregate
+            ? aggregate.Flatten().InnerExceptions is { Count: > 0 } errors && errors.All(IsExpectedReadFailure)
+            : error is Win32Exception or IOException or InvalidOperationException or TimeoutException;
 }
