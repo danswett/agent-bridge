@@ -18,6 +18,7 @@ public static class DurableMessageCapsule
     // then ciphertext and GCM tag. AAD is domain | header | default UTF-8 JSON
     // of DurableMessageBinding in declaration order; HKDF info binds both public keys.
     const int Header = 114, Tag = 16;
+    public const int MaxPlaintextBytes = MaxBytes - Header - Tag;
     static readonly byte[] Domain = "agent-bridge durable message capsule v1\0"u8.ToArray();
 
     // Encryption only: the plaintext must retain sender evidence for a separate admission
@@ -25,7 +26,7 @@ public static class DurableMessageCapsule
     public static byte[] Seal(ReadOnlySpan<byte> plaintext, DurableMessageBinding binding, byte[]? targetPublic)
     {
         Validate(binding);
-        if (plaintext.Length is < 1 or > MaxBytes - Header - Tag) { throw new CapsuleException("size"); }
+        if (plaintext.Length is < 1 or > MaxPlaintextBytes) { throw new CapsuleException("size"); }
         var recipient = targetPublic?.ToArray();
         CheckKey(recipient, binding.TargetHost);
         using var ephemeral = P256KeyPair.Generate();

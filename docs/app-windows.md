@@ -114,6 +114,20 @@ their bubble or viewer is loaded. Preview reads are limited to 32 MiB and 16 mil
 
 ### Local API: a named pipe owned by the host
 
+Settings > **Project folders > Add folder...** opens this machine's folder picker. Review the
+full path, optional label and exact-folder scope, then choose **Approve folder** (Cancel is
+the default). Paths over 1024 characters or containing hidden or line-changing characters
+cannot be shown safely and are not offered for approval. Only this person's local Windows
+app calls the existing `host.workspace.add`;
+there is no terminal step, relay approval or config writer in the app. A disconnected,
+read-only or older host cannot offer approval. Refusals are shown without claiming success.
+If the host rejects the folder details, replace the optional label with a simple name.
+Replies from an earlier host run cannot restore restart guidance after a restart.
+After a saved approval, use **Restart** under **Host on this machine** when safe, then
+reload launch choices; approval does not restart the host or existing sessions for you.
+CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
+person-owned decisions. Listing/removing folders and subfolder scope are not added here.
+
 Settings' **Agents on this machine** section uses the host's shared readiness report
 (`#384` foundation, partial `#231`), with executable/version detection, hook ownership/intake
 evidence and separately labelled current-run hook activity. **Check agents again** requests
@@ -1224,8 +1238,9 @@ connector's Install button on a machine the dashboard drives.
   `-p:AgentBridgeRelease=true`, so it carries the assembly metadata `AgentBridgeRelease=true`.
   Every pull request and fork packs a dev host. Three checks hold that: `pack-app.ps1` reads the
   host it published (`build/host-identity.ps1`) and stops if it is not the build asked for; the
-  app job asserts the packed host is a release build exactly when the run publishes, and that
-  the property makes one; and `publish-prerelease.ps1` refuses to publish a package whose host
+  app job uses `agent-bridge-quality host-build-identity --path FILE` to assert the packed host
+  is a release build exactly when the run publishes, and that the property makes one;
+  and `publish-prerelease.ps1` refuses to publish a package whose host
   is a dev build (a dry run only says so). What a release build changes, all keyed off the host's
   `IsDevBuild()`:
   * The Home Assistant connector may write to a Home Assistant not marked
@@ -1239,12 +1254,13 @@ connector's Install button on a machine the dashboard drives.
 
   No other runtime behavior reads it: not updates, delivery, migration or the relay.
 
-  The additive offline `agent-bridge-quality host-build-identity --path FILE` command
+  The offline `agent-bridge-quality host-build-identity --path FILE` command used by CI
   prints `release` or `dev` from PE metadata in a supplied DLL or the exact
   `lib/app/agent-bridge-host.dll` entry of a nupkg, without loading or executing it.
   Missing/unreadable inputs and malformed archives/metadata fail visibly with exit 2.
   This is a build-flavor marker, not signing or publisher verification; existing
-  packaging/publishing callers still use `build/host-identity.ps1`.
+  `pack-app.ps1`, `publish-prerelease.ps1` and their script tests still use
+  `build/host-identity.ps1`; only the app job's two direct calls have migrated.
 * A pre-release is unsigned until the owner turns signing on (Signing, below), but attested: once `publish` has uploaded it (not on a
   re-run that finds it already out, whose rebuilt SBOMs would not be of it), CI's `attest` job downloads
   the release's packages back (the full and delta packages, `Setup.exe` and `Portable.zip` of

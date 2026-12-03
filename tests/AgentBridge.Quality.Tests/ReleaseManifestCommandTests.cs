@@ -75,6 +75,7 @@ public sealed class ReleaseManifestCommandTests : IDisposable
     [InlineData("empty", "positive integer size")]
     [InlineData("unfinished", "not uploaded")]
     [InlineData("foreign-installer", "URL does not belong")]
+    [InlineData("wrong-release", "URL does not belong")]
     [InlineData("missing-digest", "SHA-256 digest")]
     [InlineData("bad-digest", "SHA-256 digest")]
     [InlineData("foreign-notes", "release notes URL")]
@@ -91,11 +92,16 @@ public sealed class ReleaseManifestCommandTests : IDisposable
             case "stable": r["prerelease"] = false; break;
             case "version": r["tag_name"] = "v0.1.0600"; break;
             case "missing-arm": assets.RemoveAt(1); break;
-            case "legacy": foreach (var a in assets.Take(2)) a!["name"] = a["name"]!.GetValue<string>().Replace("Slipgates-", "AgentBridgeApp-"); break;
+            case "legacy":
+                foreach (var a in assets.Take(2))
+                    foreach (var field in new[] { "name", "browser_download_url" })
+                        a![field] = a[field]!.GetValue<string>().Replace("Slipgates-", "AgentBridgeApp-");
+                break;
             case "duplicate": assets.Add(first.DeepClone()); break;
             case "empty": first["size"] = 0; break;
             case "unfinished": assets[1]!["state"] = "new"; break;
             case "foreign-installer": first["browser_download_url"] = "https://example.com"; break;
+            case "wrong-release": first["browser_download_url"] = first["browser_download_url"]!.GetValue<string>().Replace("v0.1.600", "v0.1.599"); break;
             case "missing-digest": assets[1]!["digest"] = null; break;
             case "bad-digest": first["digest"] = "sha256:not-a-sha256"; break;
             case "foreign-notes": r["html_url"] = "https://example.com"; break;

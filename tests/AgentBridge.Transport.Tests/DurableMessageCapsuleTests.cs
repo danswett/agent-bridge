@@ -86,7 +86,7 @@ public class DurableMessageCapsuleTests
     public void Capsule_bounds_and_invalid_bindings_refuse_before_allocation_or_key_agreement()
     {
         using var target = P256KeyPair.Generate(); var binding = Binding(target);
-        var plain = new byte[DurableMessageCapsule.MaxBytes - 130];
+        var plain = new byte[DurableMessageCapsule.MaxPlaintextBytes];
         var capsule = DurableMessageCapsule.Seal(plain, binding, target.Public);
         Assert.Equal(DurableMessageCapsule.MaxBytes, capsule.Length);
         Assert.Equal(plain, DurableMessageCapsule.Open(capsule, binding, target));
