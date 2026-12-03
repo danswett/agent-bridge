@@ -48,13 +48,13 @@ public sealed class PublicFleetEndpoint(PublicFleetOptions options, TimeProvider
             origin.Scheme != "https" || origin.UserInfo.Length != 0 ||
             origin.GetLeftPart(UriPartial.Authority) != options.AllowedOrigin)
         { ctx.Response.StatusCode = 404; return; }
-        if (!Admit(ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown"))
-        { ctx.Response.StatusCode = 429; ctx.Response.Headers.RetryAfter = "60"; return; }
         // Constant across origins: no reflection or request-dependent Vary/cache representation.
         ctx.Response.Headers.AccessControlAllowOrigin = options.AllowedOrigin;
         ctx.Response.Headers.AccessControlAllowMethods = "GET, HEAD";
         ctx.Response.Headers.AccessControlAllowHeaders = "If-None-Match";
-        ctx.Response.Headers.AccessControlExposeHeaders = "ETag, Age";
+        ctx.Response.Headers.AccessControlExposeHeaders = "ETag, Age, Retry-After";
+        if (!Admit(ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown"))
+        { ctx.Response.StatusCode = 429; ctx.Response.Headers.RetryAfter = "60"; return; }
         if (ctx.Request.QueryString.HasValue || ctx.Features.Get<IHttpRequestFeature>()?.RawTarget?.Contains('?') == true)
         { ctx.Response.StatusCode = 400; return; }
         if (HttpMethods.IsOptions(ctx.Request.Method)) { ctx.Response.StatusCode = 204; return; }

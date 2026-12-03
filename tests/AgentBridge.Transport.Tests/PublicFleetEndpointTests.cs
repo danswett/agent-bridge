@@ -46,6 +46,7 @@ public sealed class PublicFleetEndpointTests
         using var r = await relay.Http.GetAsync(new Uri(relay.Url, Route));
         Assert.Equal(HttpStatusCode.NotFound, r.StatusCode);
         Assert.Equal("no-store", r.Headers.CacheControl!.ToString());
+        Assert.DoesNotContain(r.Headers, h => h.Key.StartsWith("Access-Control-", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -114,7 +115,12 @@ public sealed class PublicFleetEndpointTests
             using var r = await relay.Http.SendAsync(request);
             Assert.Equal(n <= 10 ? HttpStatusCode.BadRequest : HttpStatusCode.TooManyRequests, r.StatusCode);
             Assert.Equal("no-store", r.Headers.CacheControl!.ToString());
-            if (n == 11) { Assert.NotNull(r.Headers.RetryAfter); }
+            if (n == 11)
+            {
+                Assert.Equal(TimeSpan.FromSeconds(60), r.Headers.RetryAfter!.Delta);
+                Assert.Equal(Origin, r.Headers.GetValues("Access-Control-Allow-Origin").Single());
+                Assert.Contains("Retry-After", r.Headers.GetValues("Access-Control-Expose-Headers").Single().Split(',').Select(h => h.Trim()));
+            }
         }
     }
 }
@@ -172,10 +178,13 @@ public sealed class PublicFleetEndpointUnitTests
         var endpoint = new PublicFleetEndpoint(options, clock, _ =>
         { calls++; throw new InvalidOperationException("private-error"); }, new CaptureLogger(logs));
         var ctx = Context(); await endpoint.ReadAsync(ctx); Assert.Equal(404, ctx.Response.StatusCode);
+        Assert.DoesNotContain(ctx.Response.Headers.Keys, h => h.StartsWith("Access-Control-", StringComparison.OrdinalIgnoreCase));
         options.Enabled = true; options.Account = "";
         ctx = Context(); await endpoint.ReadAsync(ctx); Assert.Equal(404, ctx.Response.StatusCode);
+        Assert.DoesNotContain(ctx.Response.Headers.Keys, h => h.StartsWith("Access-Control-", StringComparison.OrdinalIgnoreCase));
         options.Account = "private-account"; options.AllowedOrigin = "https://roadmap.example/path";
         ctx = Context(); await endpoint.ReadAsync(ctx); Assert.Equal(404, ctx.Response.StatusCode);
+        Assert.DoesNotContain(ctx.Response.Headers.Keys, h => h.StartsWith("Access-Control-", StringComparison.OrdinalIgnoreCase));
         options.AllowedOrigin = "https://roadmap.example";
         ctx = Context(); ctx.Request.QueryString = new("?account=other");
         await endpoint.ReadAsync(ctx); Assert.Equal(400, ctx.Response.StatusCode);
@@ -185,6 +194,9 @@ public sealed class PublicFleetEndpointUnitTests
         ctx = Context("OPTIONS"); await endpoint.ReadAsync(ctx); Assert.Equal(204, ctx.Response.StatusCode);
         Assert.Equal(0, calls);
         ctx = Context(); await endpoint.ReadAsync(ctx); Assert.Equal(503, ctx.Response.StatusCode);
+        Assert.Equal("30", ctx.Response.Headers.RetryAfter.ToString());
+        Assert.Equal(options.AllowedOrigin, ctx.Response.Headers.AccessControlAllowOrigin.ToString());
+        Assert.Contains("Retry-After", ctx.Response.Headers.AccessControlExposeHeaders.ToString().Split(',').Select(h => h.Trim()));
         Assert.Equal("no-store", ctx.Response.Headers.CacheControl.ToString()); Assert.Equal(0, ctx.Response.Body.Length);
         await endpoint.ReadAsync(Context("HEAD")); Assert.Equal(1, calls);
         clock.Advance(TimeSpan.FromSeconds(30)); await endpoint.ReadAsync(Context()); Assert.Equal(2, calls);
@@ -200,6 +212,12 @@ public sealed class PublicFleetEndpointUnitTests
         {
             var ctx = Context(peer: n); await endpoint.ReadAsync(ctx);
             Assert.Equal(n <= 100 ? 200 : 429, ctx.Response.StatusCode);
+            if (n == 101)
+            {
+                Assert.Equal("60", ctx.Response.Headers.RetryAfter.ToString());
+                Assert.Equal(Options().AllowedOrigin, ctx.Response.Headers.AccessControlAllowOrigin.ToString());
+                Assert.Contains("Retry-After", ctx.Response.Headers.AccessControlExposeHeaders.ToString().Split(',').Select(h => h.Trim()));
+            }
         }
         Assert.Equal(1, calls);
         clock.Advance(TimeSpan.FromSeconds(29)); await endpoint.ReadAsync(Context()); Assert.Equal(1, calls);
