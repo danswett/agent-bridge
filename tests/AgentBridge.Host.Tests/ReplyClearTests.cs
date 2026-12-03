@@ -114,6 +114,7 @@ public sealed class ReplyClearTests
     public async Task A_real_agent_handoff_labels_live_and_stored_prompts_but_a_persons_literal_copy_is_not_promoted(bool laneOn)
     {
         await using var h = await Harness.Create(); h.Draft = "";
+        File.WriteAllText(Path.Combine(h.Folder, "priority"), "This in-memory fixture must not open a persistent priority journal.");
         var request = Guid.NewGuid().ToString("D");
         var hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes("hi"))).TrimEnd('=').Replace('+', '-').Replace('/', '_');
         var envelope = new VerifiedEnvelope(new EnvelopeBody(request, "acct", "g", [],
@@ -124,7 +125,8 @@ public sealed class ReplyClearTests
         launches.Launched(Id, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.Ask });
         using var journal = new DeliveryJournal(new byte[32], _ => { }, h.Log.Add);
         using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = laneOn }, () => true,
-            h.Gate, h.Replier, LaneScreens.Create(h.Source, h, h.Clock), h.Folder, h.Log.Add, h.Clock, () => journal);
+            h.Gate, h.Replier, LaneScreens.Create(h.Source, h, h.Clock), h.Folder, h.Log.Add, h.Clock, () => journal,
+            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
         var deliver = new LiteDeliver([new ForcedAskGate(launches)], h.Source, h.Replier, h, h.Log.Add, h.Clock,
             _ => () => true, () => "acct") { Composition = lane, Drivers = h.Drivers };
         h.BeforeKeys = () =>
