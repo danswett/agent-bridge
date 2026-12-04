@@ -69,10 +69,14 @@ or fleet-wide uniqueness against omitted rows; the authenticated send still
 checks the target machine/channel. Machine pins continue to restrict scope.
 V1 publication truncation remains until the page producer/consumer slices land.
 
-Current `fleet.find` deliberately rejects names. A future discovery index can
-add exact display-name and role keys with candidate sets and freshness, but
-names never become messaging authority. Successor-stable role-ID routing needs
-its own holder contract; this slice does not reinterpret display roles.
+Current `fleet.find` deliberately rejects names. Its separate
+[display-role discovery branch](../protocol/agent-operations.md#display-role-discovery-never-routing)
+filters the existing roster projection linearly by exact normalized `displayRole`
+and optional state. It returns stable candidate rows, never a holder or send
+target; incomplete machines remain marked without suppressing other candidates.
+Names retain the content gate. A discovery index and Fleet adapter are follow-ups,
+not duplicates of the exact-ID index or end-to-end SLO harness. Successor-stable
+role-ID routing still needs its own binding/holder contract.
 
 ## Follow-on slices and verification
 

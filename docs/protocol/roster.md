@@ -204,8 +204,10 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   `ready` advertises `rosterDisplayRole`; older peers omit it. It follows existing whole-record stream replacement,
   sharing, byte/session caps and publish cadence; it grants no authority. `name` remains content-gated at read time.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
-  observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished`, with the bounded types and
+  observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished, startedAt`, with the bounded types and
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
+  `startedAt` is the publishing host's bound process start, UTC whole seconds only;
+  it remains absent when unknown and is preserved by host peer reads, including stale cached rows.
 * **Same account only; memory only.** Records are never logged, never in the roster blob, and
   are dropped when the host's socket closes. `online` is false, and `record` null, when the host
   is gone or has sent nothing for 60 seconds.
