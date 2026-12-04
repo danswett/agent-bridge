@@ -52,6 +52,46 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         Assert.Contains("Cannot find module", result);
     }
 
+    [Theory]
+    [InlineData("http", "alice:orchard")]
+    [InlineData("https", "alice")]
+    [InlineData("https", ":orchard")]
+    [InlineData("https", "al%40ice:or%3Achard")]
+    [InlineData("https", "alice:or@chard")]
+    [InlineData("http+proxy", "alice:orchard")]
+    [InlineData("HTTPS", "alice:password")]
+    public async Task Url_userinfo_is_redacted_from_captured_output_and_inherited_environment_before_publication(string scheme, string userinfo)
+    {
+        var name = $"EXIT_{Guid.NewGuid().ToString("N")[..8]}_PROXY";
+        var address = $"{scheme}://{userinfo}@proxy.invalid:8080/path";
+        var expected = $"{scheme}://[redacted]@proxy.invalid:8080/path";
+        try
+        {
+            Environment.SetEnvironmentVariable(name, address);
+            var (result, _) = await Exit($"launcher --proxy {address}\n{name}={Environment.GetEnvironmentVariable(name)}\n"
+                + "normal https://public.invalid/docs");
+            Assert.Contains(expected, result.Reason);
+            Assert.Contains("https://public.invalid/docs", result.Reason);
+            Assert.Contains(logged, line => line.Contains(expected, StringComparison.Ordinal));
+            var published = result.Reason + string.Join('\n', logged);
+            Assert.DoesNotContain(userinfo + "@", published);
+            Assert.Equal(2, Assert.IsType<string>(result.Reason).Split(expected).Length - 1);
+        }
+        finally { Environment.SetEnvironmentVariable(name, null); }
+    }
+
+    [Theory]
+    [InlineData("ht\ntps://alice:orchard@proxy.invalid/path")]
+    [InlineData("https:\r\n/\r\n/alice:orchard@proxy.invalid/path")]
+    [InlineData("https://ali\nce:or\nchard@proxy.invalid/path")]
+    [InlineData("https://alice:orchard\n@proxy.invalid/path")]
+    public void Url_userinfo_is_redacted_across_console_row_wraps(string output)
+    {
+        var result = LaunchExitDiagnostics.Describe((42, output), []);
+        Assert.Equal("exit code 42; console stdout/stderr:https://[redacted]@proxy.invalid/path",
+            result?.Replace("\r", "").Replace("\n", ""));
+    }
+
     [Fact]
     public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output()
     {

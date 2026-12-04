@@ -19,6 +19,7 @@ internal static partial class LaunchExitDiagnostics
     {
         if (exit is { Code: null, Output.Length: 0 }) { return null; }
         var output = PrivateKey().Replace(Controls().Replace(exit.Output, ""), "[redacted]");
+        output = UrlCredentials().Replace(output, "$1[redacted]@");
         var lines = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(line =>
             Sensitive().IsMatch(line) ? "[redacted]" : Words().Replace(line, m => privateWords.Any(word =>
                 word.Contains(m.Value, StringComparison.OrdinalIgnoreCase)) ? "[redacted]" : m.Value)).TakeLast(MaxLines);
@@ -36,6 +37,8 @@ internal static partial class LaunchExitDiagnostics
     private static partial Regex Words();
     [GeneratedRegex(@"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)")]
     private static partial Regex PrivateKey();
+    [GeneratedRegex(@"(?<![\w+.-])([a-z](?:[\r\n]*[a-z0-9+.-]){0,31}[\r\n]*:[\r\n]*/[\r\n]*/)(?:[^\s/?#]|[\r\n])*@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UrlCredentials();
     [GeneratedRegex(@"token|secret|password|passwd|authorization|credential|api.?key|private.?key|connection.?string|bearer|gh[pousr]_|github_pat_|sk-|[A-Za-z0-9+/=_-]{48,}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Sensitive();
     [GeneratedRegex(@"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")]

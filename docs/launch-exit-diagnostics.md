@@ -13,6 +13,8 @@ the pipe and cancels observation, not the agent.
 
 Argument words and known credential values (including wrapped fragments) mask
 matching output words conservatively; credential-shaped lines and private-key
-blocks are removed too. Sanitization precedes the final line/byte bounds.
+blocks are removed too. URL userinfo, including console-row wraps, is replaced
+with `[redacted]` regardless of the environment variable name, preserving the
+scheme, host and path. Sanitization precedes the final line/byte bounds.
 This is a console snapshot, not a byte-perfect stream transcript: scrolled-away,
 cleared or separately redirected output cannot be recovered.
