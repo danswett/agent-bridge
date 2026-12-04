@@ -357,8 +357,10 @@ adds an optional explicit `Revoked` predicate: `Current=false` alone never drops
 Only positive incarnation (PID/start stamp), account change or explicit revocation
 evidence permits a flushed `dropped: revoked authority` and notice before progress
 past the stale item. A false authority fence alone stays pending. Independently,
-an absent live session, lost process binding or positively ended bound process
+an absent live session or positively ended bound process whose PID matches the committed session
 settles never-handed-off items as `dropped` with the named outcome `targetEnded`.
+Missing or mismatched process bindings remain pending even after a completed, stable discovery pass;
+a failed tracker update can leave the committed session and process binding inconsistent.
 Discovery-held or changing evidence, an in-progress `Ending` status, and an unknown
 or unreadable live screen are not proof of an ended target. Authenticated node-history
 queries retain the UUID's recorded full target without new routing or admission.

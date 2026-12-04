@@ -41,8 +41,9 @@ internal sealed class LaneScreens
             var revision = source.Revision;
             var found = source.GetForDelivery(session);
             var process = source.ProcessOf(session);
+            // A failed tracker update can leave the committed PID and binding inconsistent even after a stable pass.
             var cause = found is null ? "targetEnded" :
-                process is not { Id: > 0 } ? "noBinding" :
+                process is not { Id: > 0 } || found.ProcessId != process.Id ? null :
                 process.StartedAt is not null && processEnded?.Invoke(process) == true ? "targetEnded" : null;
             // GuardForm can lag Tracker.Discovered even without a Revision change; only a completed stable pass is evidence.
             return source.Held is null && source.Revision == revision && source.StopSafetyGeneration == generation ? cause : null;

@@ -161,10 +161,11 @@ public sealed class AgentLiteDeliveryTests
     [InlineData("heldDuringRead")]
     [InlineData("changing")]
     [InlineData("bindingViewLag")]
+    [InlineData("endedBindingViewLag")]
     [InlineData("passInProgress")]
     [InlineData("generationChanges")]
     [InlineData("ending")]
-    public async Task A_pending_lane_ends_once_only_when_discovery_proves_the_target_or_binding_gone(string change)
+    public async Task A_pending_lane_ends_once_only_when_discovery_proves_the_target_ended(string change)
     {
         var f = new Fixture { Rows = ["unknown screen"] }; f.Launch(LaunchProtocol.Ask);
         var records = new List<byte[]>();
@@ -182,7 +183,7 @@ public sealed class AgentLiteDeliveryTests
         await pump.WhenIdleAsync();
         if (change == "ended") f.Exists = false;
         if (change == "noBinding") f.ProcessKnown = false;
-        if (change == "deadProcess") ended = true;
+        if (change is "deadProcess" or "endedBindingViewLag") ended = true;
         if (change == "unreadable") f.OnReadScreen = () => throw new IOException("unreadable");
         if (change is "held" or "heldBinding")
         {
@@ -196,13 +197,13 @@ public sealed class AgentLiteDeliveryTests
             f.OnDeliveryGet = () => f.Held = new DiscoveryHeld("unknown", [AgentKind.Copilot]);
         }
         if (change == "changing") { f.Exists = false; f.OnDeliveryGet = () => f.Revision++; }
-        if (change == "bindingViewLag") f.PidOnRecheck = 43;
+        if (change is "bindingViewLag" or "endedBindingViewLag") f.PidOnRecheck = 43;
         if (change == "passInProgress") { f.Exists = false; f.StopSafetyGeneration = null; }
         if (change == "generationChanges") { f.Exists = false; f.OnDeliveryGet = () => f.StopSafetyGeneration++; }
         if (change == "ending") f.Status = SessionStatus.Ending;
         f.DiscoveryChanged(removed: change == "ended");
         await pump.WhenIdleAsync();
-        var terminal = change is "ended" or "noBinding" or "deadProcess";
+        var terminal = change is "ended" or "deadProcess";
         var status = lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!;
         Assert.Equal(terminal ? DeliveryOfferState.Dropped : DeliveryOfferState.Pending, status.State);
         Assert.Equal(terminal, !lane.HasPending(Target));
@@ -215,7 +216,7 @@ public sealed class AgentLiteDeliveryTests
             Assert.False((await terminalNotice.Task.WaitAsync(TimeSpan.FromSeconds(5))).JournalUncertain);
             Assert.Equal("targetEnded", status.Code);
             Assert.Equal("targetEnded", (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Code);
-            Assert.Contains(f.Log, l => l.Contains($"reason={(change == "noBinding" ? "noBinding" : "targetEnded")}"));
+            Assert.Contains(f.Log, l => l.Contains("reason=targetEnded"));
             var before = reads;
             f.Clock.Advance(TimeSpan.FromMinutes(10)); await pump.WhenIdleAsync();
             Assert.Equal(before, reads);
