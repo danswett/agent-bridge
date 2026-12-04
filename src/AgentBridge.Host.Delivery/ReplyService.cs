@@ -132,7 +132,7 @@ public sealed partial class ReplyService : ISessionReplier
         this.log = log ?? (_ => { });
         this.gate = gate ?? throw new ArgumentNullException(nameof(gate));
         this.attachments = attachments;
-        requests = new OutcomeMemory<ReplyResult>(options.Time, options.RememberFor, this.gate, Busy);
+        requests = new OutcomeMemory<ReplyResult>(options.Time, options.RememberFor, this.gate, () => Busy() with { KeyDisposition = ReplyKeyDisposition.NoKeysSent });
         if (options.PreRead && options.PlatformSupported)
         {
             source.Changed += OnSessionChanged;
@@ -233,14 +233,22 @@ public sealed partial class ReplyService : ISessionReplier
         // authority cannot inherit escrow, even with the same device and request UUID.
         var owner = (peer ?? "", request.Id, request.ClearConfirmation, request.ClearDraftSource,
             request.ClearConfirmation is null ? null : request.IntentSource,
-            request.ClearConfirmation is null ? ReplyIntent.Unknown : request.Intent, request.HandoffText);
+            request.ClearConfirmation is null ? ReplyIntent.Unknown : request.Intent, request.HandoffText,
+            // The caller class: a refusal that shows a person the box is never replayed from the cache to anyone else (#804).
+            request.Intent == ReplyIntent.Steer);
         return requests.Once(key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log), t => DeliverAsync(request, key, peer ?? "", t), result =>
             log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Reason is null ? "" : $" ({ReplyReasons.Shared(result.Reason)})")}"),
-            owner: owner, foreign: () => Task.FromResult(Refused("the request belongs to another sender, target or authorization; use a new request")));
+            owner: owner, foreign: () => Task.FromResult(Refused("the request belongs to another sender, target or authorization; use a new request") with { KeyDisposition = ReplyKeyDisposition.NoKeysSent }));
     }
 
     // Whether any key could have reached the session while a reply is delivered (docs/design/reply-deduplication.md "Preserve delivery outcomes").
-    sealed class KeyTrack { public bool MayHaveBeenSent; }
+    sealed class KeyTrack
+    {
+        public bool MayHaveBeenSent;
+        // The host's keys-going callback ran: from then a key may have gone, whatever fails next.
+        public bool KeysGoingFired;
+        public Action? Watch(Action? keysGoing) => keysGoing is null ? null : () => { KeysGoingFired = true; keysGoing(); };
+    }
 
     async Task<ReplyResult> DeliverAsync(ReplyRequest request, Guid key, string peer, DeliveryTimeline timeline)
     {
@@ -248,7 +256,8 @@ public sealed partial class ReplyService : ISessionReplier
         var result = await DeliverCoreAsync(request, key, peer, timeline, track);
         // NoKeysSent only where the code proves no key went: every return before a typing attempt, and an attempt that reports KeysWent false. An
         // exception inside an attempt leaves it MayHaveBeenSent. Never inferred from the refusal or its reason.
-        return result with { KeyDisposition = track.MayHaveBeenSent ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent };
+        // A result that already says NoKeysSent (the catch below, which only runs before a key) keeps it.
+        return result with { KeyDisposition = track.MayHaveBeenSent && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent };
     }
 
     async Task<ReplyResult> DeliverCoreAsync(ReplyRequest request, Guid key, string peer, DeliveryTimeline timeline, KeyTrack track)
@@ -262,12 +271,14 @@ public sealed partial class ReplyService : ISessionReplier
             if (probe.Active() is { } active) { return Refused(active); }
             if (Replies.Check(request) is { } invalid) { return Refused(invalid); }
             if (request.HandoffText is not null && (request.StillCurrent is null || request.ClearConfirmation is not null ||
-                request.Attachments is { Count: > 0 }) || request.QueueSubmit && QueueSubmitPolicy.Capabilities[DeliveryTerminalKind.Unknown] != Copilot.QueueCapability.Verified)
+                request.Attachments is { Count: > 0 }))
             { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             var refs = request.Attachments ?? [];
             if (refs.Count > 0 && attachments is null) { return Refused("this host does not take attachments; send the text alone, or attach at the machine"); }
             var session = source.Get(request.Id);
             if (session is null) { return Stale("the session has ended"); }
+            if (request.QueueSubmit && !QueueSubmitPolicy.CanEnqueue(session.Agent, DeliveryTerminalKind.Unknown))
+            { return Refused("native queue submission is unverified for this adapter and terminal"); }
             if (request.ClearConfirmation is not null && (request.Intent != ReplyIntent.Steer || session.Agent != AgentKind.Copilot))
             { return Refused("only a confirmed person's Copilot reply may clear the composer"); }
             if (session.Agent is not (AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex))
@@ -293,7 +304,7 @@ public sealed partial class ReplyService : ISessionReplier
                 track.MayHaveBeenSent = true;   // from here a key could go; an attempt that reports KeysWent false narrows it again
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, request, value => cleared = value)
-                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, request.KeysGoing, request.RequireEmptyBox);
+                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox);
                 keysWent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
@@ -322,7 +333,7 @@ public sealed partial class ReplyService : ISessionReplier
         {
             // Only reached before anything was typed: CopilotAsync owns its own failures
             // once a key may have gone.
-            return Failed(AnswerOutcome.Refused, $"reply {key.ToString()[..8]} to {Short(request.Id)} failed before typing", e) with { Cleared = cleared };
+            return Failed(AnswerOutcome.Refused, $"reply {key.ToString()[..8]} to {Short(request.Id)} failed before typing", e) with { Cleared = cleared, KeyDisposition = track.KeysGoingFired ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent };
         }
 
         // The session is free again once the keys have gone: a question it asks next can be
@@ -431,7 +442,7 @@ public sealed partial class ReplyService : ISessionReplier
         // refused here: a screen without one may be asking something (a permission prompt, or
         // the folder-trust question before a transcript exists), which the checks in the turn
         // name better, and still refuse before any key.
-        if (await InputBoxAsync(pid) is { Seen: true, Problem: { } early } occupied && request.ClearConfirmation is null) { return Done(Unverified(early, occupied.State)); }
+        if (await InputBoxAsync(pid) is { Seen: true, Problem: { } early } occupied && request.ClearConfirmation is null) { return Done(Unverified(request, early, occupied.State)); }
         // Caught up before the typing turn is taken, so the first reply to a session with a
         // long transcript reads it without holding up every other delivery; the read in the
         // turn only covers what has been written since.
@@ -461,7 +472,8 @@ public sealed partial class ReplyService : ISessionReplier
             var now = source.Get(session.Id);
             if (now is null) { return Done(Stale("the session has ended")); }
             if (now.Question is { } asking) { return Done(Asking(asking)); }
-            if (requireIdle && now.Status != SessionStatus.Idle)
+            bool MayWait(Session live) => requireIdle && request.AllowBackgroundWait && SubmitGuard.BackgroundWaitCandidate(live);
+            if (requireIdle && now.Status != SessionStatus.Idle && !MayWait(now))
             {
                 return Done(Refused("the session is no longer idle, so the agent message was not typed") with { Refusal = ReplyRefusal.Busy });
             }
@@ -510,10 +522,12 @@ public sealed partial class ReplyService : ISessionReplier
             Func<string?>? clearFence = null;
             if (box is null)
             {
-                if (request.ClearConfirmation is null) { return Done(Unverified(problem!, state)); }
+                if (request.ClearConfirmation is null) { return Done(Unverified(request, problem!, state)); }
                 (box, problem, clearFence) = await ClearComposerAsync(session, pid, process, input, request, state, rememberClear, Freshness);
-                if (box is null) { return Done(retryChanged ? Stale(retryChangedReason) : Unverified(problem!)); }
+                if (box is null) { return Done(retryChanged ? Stale(retryChangedReason) : Unverified(request, problem!)); }
             }
+            if (requireIdle && !SubmitGuard.Ready(now, state, request.AllowBackgroundWait))
+            { return Done(Refused("the session is generating or its background wait is not positively verified") with { Refusal = ReplyRefusal.Busy }); }
             // Both are held to the footer's mode too, in the same read: the box's rows read the same
             // empty, in vim's normal mode, or in shell mode holding only a space ('!' then a space),
             // and only the footer under them says which. The footer must still be there, and show
@@ -535,11 +549,14 @@ public sealed partial class ReplyService : ISessionReplier
                 // real ones (a draft in them, or a dialog in their place); with only the box and
                 // footer rows held, a screen that grew that under them passed (#843 review).
                 new(footer + 1, ScreenCheck.BlankFrom, []),
+                .. requireIdle
+                    ? SubmitGuard.IdleChecks(state, footer)
+                    : Array.Empty<ScreenRowCheck>(),
             ];
             keys = new KeyPlan(
             [
                 line with { Submit = SubmitKey.None, EnterDelayMs = 0, PauseAfterMs = line.EnterDelayMs, Expect = box.Rows, Checks = mode },
-                new KeySend("", request.QueueSubmit ? SubmitKey.Queue : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
+                new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
             ]);
             if (stillCurrent is not null)
             {
@@ -548,7 +565,8 @@ public sealed partial class ReplyService : ISessionReplier
                     if (probe.Active() is not null || LaunchHeld?.Invoke(session.Id) is not null || guard.Refuse(pid) is not null)
                         return Changed();
                     if (source.Get(session.Id) is not { Agent: AgentKind.Copilot, Question: null } live
-                        || (request.HandoffText is null || requireIdle) && live.Status != SessionStatus.Idle
+                        || (request.HandoffText is null || requireIdle) && live.Status != SessionStatus.Idle && !MayWait(live)
+                        || requireIdle && !SubmitGuard.Ready(live, state, request.AllowBackgroundWait)
                         || live.Status is not (SessionStatus.Idle or SessionStatus.Working)
                         || live.ProcessId != pid || process is not { StartedAt: not null } || source.ProcessOf(session.Id) != process
                         || !processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == pid && p.StartedAt == process.StartedAt))
@@ -689,18 +707,18 @@ public sealed partial class ReplyService : ISessionReplier
         }
         // The box drawn at the bottom over its footer, whatever it holds: a draft or shell mode
         // is named by the check that types, which comes next.
-        return CopilotInputBoxReader.Read(rows) is { Seen: true } or { Box: not null } || Active() ? null : FirstReplyWords.NoInputBox;
+        return SubmitGuard.ReadCopilot(rows) is { Seen: true } or { Box: not null } || Active() ? null : FirstReplyWords.NoInputBox;
     }
 
     // Copilot's input box, as the session's screen shows it now, or why no reply can be typed
     // into it: a screen that cannot be read cannot say the box is empty.
-    async Task<(CopilotInputBox? Box, string? Problem, bool Seen, CopilotInputBoxState? State)> InputBoxAsync(int pid, CancellationToken cancellationToken = default)
+    async Task<SubmitScreen> InputBoxAsync(int pid, CancellationToken cancellationToken = default)
     {
         ConsoleScreen screen;
         try { screen = await injector.ReadScreenAsync(pid, cancellationToken); }
-        catch (Exception e) { return (null, Logged($"could not read the screen of pid {pid} for a reply", e), false, null); }
-        if (screen.Rows is not { } rows) { return (null, DeliveryReasons.Of(screen.Problem ?? "the host could not read the session's screen; reply at the machine"), false, null); }
-        return CopilotInputBoxReader.Read(rows);
+        catch (Exception e) { return new(null, Logged($"could not read the screen of pid {pid} for a reply", e), false, null); }
+        if (screen.Rows is not { } rows) { return new(null, DeliveryReasons.Of(screen.Problem ?? "the host could not read the session's screen; reply at the machine"), false, null); }
+        return SubmitGuard.ReadCopilot(rows);
     }
 
     // A reply to Claude Code or Codex, typed as agent-ha-bridge types one (Invoke-DaemonReply):
@@ -781,8 +799,10 @@ public sealed partial class ReplyService : ISessionReplier
             // box is typed into whatever it shows: words someone left there would go with the
             // reply, and Claude's record of them would leave the reply unconfirmed.
             // claudeBusyQueue (#3828, slice C): Claude's suggestion cannot be told from typed words, so the box must be positively empty or show exactly the known hint.
-            if (agent == AgentKind.Claude && requireEmptyBox && !box.Empty) { return Done(Refused($"something is already typed in {name}'s input box at the machine, or it shows words that cannot be told from a draft; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
-            if (agent == AgentKind.Codex && !box.Empty) { return Done(Refused($"something is already typed in {name}'s input box at the machine; send or clear it there first")); }
+            // #4791: a box under a labeled rule was refused outright before, so words in one are never typed after.
+            if (agent == AgentKind.Claude && SubmitGuard.ComposerRefusal(agent, box, requireEmptyBox) == ReplyRefusal.Occupied)
+            { return Done(Refused($"something is already typed in {name}'s input box at the machine, or it shows words that cannot be told from a draft; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
+            if (agent == AgentKind.Codex && SubmitGuard.ComposerRefusal(agent, box) == ReplyRefusal.Occupied) { return Done(Refused($"something is already typed in {name}'s input box at the machine; send or clear it there first")); }
             // A box whose words start with / or ! holds a command waiting for Enter, and a reply
             // typed after it would send it, with whatever the reply adds. Claude Code drops
             // invisible characters from what it is given and leaves the rest in its box unsent,
@@ -1076,11 +1096,19 @@ public sealed partial class ReplyService : ISessionReplier
     // What went wrong goes to the host's log only: the person is given fixed words, never an
     // exception's text (#802, #995).
     ReplyResult Failed(AnswerOutcome outcome, string what, Exception e) => new(outcome, Logged(what, e)) { Refusal = ReplyRefusal.ComposerUnverified };
-    static ReplyResult Unverified(string reason, CopilotInputBoxState? box = null) => Refused(reason) with
+    // The refusal for a box that is not ready. Only a reply classified as a person's (never an agent's, an MCP child's or an
+    // unclassified sender's) is told what the box holds, in the reason and in input; everyone else gets the draft's length
+    // only, as a log or Home Assistant does (#804).
+    static ReplyResult Unverified(ReplyRequest request, string reason, CopilotInputBoxState? box = null)
     {
-        Refusal = box is { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal, Content.Length: > 0 }
-            ? ReplyRefusal.Occupied : ReplyRefusal.ComposerUnverified,
-    };
+        var person = request.Intent == ReplyIntent.Steer;
+        var occupied = box is { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal, Content.Length: > 0 };
+        return Refused(person ? reason : ReplyReasons.Shared(reason)) with
+        {
+            Refusal = occupied ? ReplyRefusal.Occupied : ReplyRefusal.ComposerUnverified,
+            Input = occupied && person ? ComposerInput.From(box!.Content) : null,
+        };
+    }
 
     string Logged(string what, Exception e)
     {

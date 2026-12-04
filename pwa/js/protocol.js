@@ -335,6 +335,13 @@ export function readSession(raw) {
     // What is wrong with it (#800): it needs sign-in, its turn ended on an error, or it stopped
     // answering. Shown over status (status.js); read where every name for it is kept.
     attention: readAttention(s.attention),
+    queueDeferral: obj(s.queueDeferral) ? {
+      reason: str(s.queueDeferral.reason),
+      draftBlocked: s.queueDeferral.draftBlocked === true,
+      since: str(s.queueDeferral.since),
+      oldestPendingAt: str(s.queueDeferral.oldestPendingAt),
+      oldestAgeSeconds: num(s.queueDeferral.oldestAgeSeconds),
+    } : null,
   };
 }
 

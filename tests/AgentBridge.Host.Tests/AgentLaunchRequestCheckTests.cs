@@ -17,6 +17,10 @@ public sealed class AgentLaunchRequestCheckTests
     public void A_plain_ask_only_request_is_allowed() =>
         Assert.Null(AgentLaunchRequestCheck.Check(Request(), []));
 
+    [Fact]
+    public void An_agent_launch_may_name_its_new_sessions_role() =>
+        Assert.Null(AgentLaunchRequestCheck.Check(Request("\"sessionRole\":\"one-shot\""), []));
+
     [Theory]
     [InlineData("\"permissions\":\"allowAll\"")]
     [InlineData("\"permissions\":\"ask-only\"")]

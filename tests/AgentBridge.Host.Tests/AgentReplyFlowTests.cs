@@ -57,7 +57,7 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         f.Dispose();
     }
 
-    ReplyService Replier() => new(source, f.Processes, probe, new NoGuard(), console, new ReplyOptions
+    ReplyService Replier(DeliveryGate? gate = null) => new(source, f.Processes, probe, new NoGuard(), console, new ReplyOptions
     {
         CopilotHome = f.CopilotHome,
         PlatformSupported = true,
@@ -67,7 +67,7 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         SubmitPatience = submitPatience,
         ImageWait = TimeSpan.FromMilliseconds(500),
         Time = clock,
-    }, logged.Enqueue, attachments: store);
+    }, logged.Enqueue, gate, store);
 
     ReplyService? replier;
     // Left at the product's 15 s for the tests that press Enter again, which end on what the box
@@ -83,6 +83,19 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Text = text,
         Attachments = files.Length == 0 ? null : [.. files.Select(a => new AttachmentRef { Id = a })],
     }, Peer);
+
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task Unverified_native_queue_requests_type_no_keys(string id)
+    {
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        var result = await Replier().ReplyAsync(new ReplyRequest
+        { Id = id, Request = Guid.NewGuid().ToString(), Text = "next turn", QueueSubmit = true }, Peer);
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.Empty(console.Plans);
+    }
 
     // ---- screens, as the agents drew them ----
 
@@ -216,6 +229,32 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Single(console.Plans);
     }
 
+    // #4791: a top rule that carries a label. Such a box is typed into only while it is positively empty, flag or no flag.
+    const string LabeledRule = "─────── fix the login bug ─";
+
+    [Fact]
+    public async Task A_Claude_reply_is_typed_into_an_empty_box_under_a_labeled_rule_held_to_that_rule()
+    {
+        console.Rows = [.. ClaudeIdle().Take(4), LabeledRule, .. ClaudeIdle().Skip(5)];
+        console.OnInject = plan => Fixture.Append(claude, ClaudePrompt(Typed(plan)));
+
+        Assert.Equal(AnswerOutcome.Delivered, (await ReplyAsync(ClaudeId, "Ship it")).Outcome);
+        Assert.Equal([(4, LabeledRule), (5, ">"), (6, Rule)], Assert.Single(console.Plans).Plan.Sends[0].Expect!.Select(r => (r.Row, r.Text)));
+    }
+
+    [Theory]
+    [InlineData("> half a thought")]
+    [InlineData("> Try \"fix lint errors\"")]
+    public async Task A_Claude_reply_never_types_into_a_box_with_words_under_a_labeled_rule(string row)
+    {
+        console.Rows = [.. ClaudeIdle().Take(4), LabeledRule, row, .. ClaudeIdle().Skip(6)];
+
+        var result = await ReplyAsync(ClaudeId, "Ship it");
+
+        Assert.Equal((AnswerOutcome.Refused, ReplyRefusal.Occupied), (result.Outcome, result.Refusal));
+        Assert.Empty(console.Plans);
+    }
+
     // D2b (#3828, #3856): a Claude reply confirmed by its queue entry is accepted into Claude's queue, not yet taken; one recorded as a prompt is not marked queued.
     [Fact]
     public async Task A_Claude_reply_confirmed_by_its_queue_entry_reports_the_queued_stage()
@@ -263,7 +302,35 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         var failed = await ReplyAsync(ClaudeId, "Ship it again");
         Assert.Equal((AnswerOutcome.Unconfirmed, ReplyKeyDisposition.MayHaveBeenSent), (failed.Outcome, failed.KeyDisposition));
     }
+    // #3926 review, non-blocking P2s (R10): a result that skips the typing attempt, or fails before any key, says NoKeysSent, so a busy-Claude slot is
+    // freed instead of held with nothing typed.
     [Fact]
+    public async Task A_foreign_request_and_a_reply_refused_during_a_stop_are_NoKeysSent()
+    {
+        console.Rows = ClaudeIdle();
+        var key = Guid.NewGuid().ToString();
+        var first = await (replier ??= Replier()).ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = key, Text = "Ship it", RequireIdle = true, StillCurrent = () => true }, Peer);
+        Assert.Equal(AnswerOutcome.Refused, first.Outcome);
+        var foreign = await replier.ReplyAsync(new ReplyRequest { Id = "another-session", Request = key, Text = "Ship it" }, Peer);
+        Assert.Equal((AnswerOutcome.Refused, ReplyKeyDisposition.NoKeysSent), (foreign.Outcome, foreign.KeyDisposition));
+        var gate = new DeliveryGate(); replier = Replier(gate);
+        using var stop = await gate.PrepareStopAsync(TimeSpan.FromSeconds(5));
+        var blocked = await ReplyAsync(ClaudeId, "Ship it");
+        Assert.Equal((AnswerOutcome.Busy, ReplyKeyDisposition.NoKeysSent), (blocked.Outcome, blocked.KeyDisposition));
+        Assert.Empty(console.Plans);
+    }
+    [Fact]
+    public async Task An_exception_before_any_key_is_NoKeysSent_and_the_keys_going_callback_having_run_is_not()
+    {
+        console.Rows = ClaudeIdle();
+        var failed = await (replier ??= Replier()).ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "Ship it", StillCurrent = () => throw new InvalidOperationException("fence down") }, Peer);
+        Assert.Equal((AnswerOutcome.Refused, ReplyKeyDisposition.NoKeysSent), (failed.Outcome, failed.KeyDisposition));
+        Assert.Empty(console.Plans);
+        var going = 0;
+        var late = await replier.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "Ship it", StillCurrent = () => true, KeysGoing = () => { going++; throw new InvalidOperationException("arm failed"); } }, Peer);
+        Assert.Equal(1, going);
+        Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, late.KeyDisposition);
+    }    [Fact]
     public async Task A_Claude_reply_whose_fence_fails_inside_the_injector_is_stale_and_one_with_a_handoff_is_refused()
     {
         console.Rows = ClaudeIdle();
