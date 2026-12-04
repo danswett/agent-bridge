@@ -2,6 +2,7 @@ using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
+using System.Text.Json;
 using Xunit;
 
 public sealed class AdoptSessionViewModelTests
@@ -11,12 +12,14 @@ public sealed class AdoptSessionViewModelTests
     readonly List<AgentAdoptRequest> sent = [];
     bool eligible = true;
 
-    AdoptSessionViewModel Make(bool local = true, Func<AgentAdoptRequest, Task<AgentAdoptResult>>? send = null) =>
+    static JsonElement Result(AgentAdoptResult answer) => JsonSerializer.SerializeToElement(answer, ProtocolJson.Options);
+
+    AdoptSessionViewModel Make(bool local = true, Func<AgentAdoptRequest, Task<JsonElement>>? send = null) =>
         new(Session, local, () => eligible, request =>
         {
             sent.Add(request);
-            return send?.Invoke(request) ?? Task.FromResult(new AgentAdoptResult(request.Session, request.Scope!,
-                time.GetUtcNow().AddMinutes(10)));
+            return send?.Invoke(request) ?? Task.FromResult(Result(new(request.Session, request.Scope!,
+                time.GetUtcNow().AddMinutes(10))));
         }, time);
 
     [Fact]
@@ -36,7 +39,7 @@ public sealed class AdoptSessionViewModelTests
         var request = Assert.Single(sent);
         Assert.Equal((Session, AgentProtocol.ScopeRead), (request.Session, request.Scope));
         Assert.Equal(AdoptSessionState.Waiting, model.State);
-        Assert.Contains("ask", model.StatusText);
+        Assert.Contains("Allowed", model.StatusText);
     }
 
     [Fact]
@@ -97,7 +100,7 @@ public sealed class AdoptSessionViewModelTests
     [Fact]
     public async Task Repeated_presses_while_sending_or_waiting_never_send_twice()
     {
-        var reply = new TaskCompletionSource<AgentAdoptResult>();
+        var reply = new TaskCompletionSource<JsonElement>();
         var model = Make(send: _ => reply.Task);
         model.Open();
         var confirming = model.ConfirmAsync();
@@ -105,7 +108,7 @@ public sealed class AdoptSessionViewModelTests
         model.Cancel();
         model.Open();
         await model.ConfirmAsync();
-        reply.SetResult(new(Session, AgentProtocol.ScopeRead, time.GetUtcNow().AddMinutes(2)));
+        reply.SetResult(Result(new(Session, AgentProtocol.ScopeRead, time.GetUtcNow().AddMinutes(2))));
         await confirming;
         model.Open();
         await model.ConfirmAsync();
@@ -117,7 +120,7 @@ public sealed class AdoptSessionViewModelTests
     [InlineData(false)]
     public async Task Host_refusal_and_lost_answers_are_different_and_never_show_exception_text(bool refused)
     {
-        var model = Make(send: _ => Task.FromException<AgentAdoptResult>(
+        var model = Make(send: _ => Task.FromException<JsonElement>(
             refused ? new HostErrorException("private host detail") : new IOException("private transport detail")));
         model.Open();
         await model.ConfirmAsync();
@@ -133,7 +136,7 @@ public sealed class AdoptSessionViewModelTests
     [InlineData(Session, AgentProtocol.ScopeReadReply)]
     public async Task An_answer_for_another_session_or_scope_is_not_success(string session, string scope)
     {
-        var model = Make(send: _ => Task.FromResult(new AgentAdoptResult(session, scope, time.GetUtcNow().AddMinutes(1))));
+        var model = Make(send: _ => Task.FromResult(Result(new(session, scope, time.GetUtcNow().AddMinutes(1)))));
         model.Open();
         await model.ConfirmAsync();
         Assert.Equal(AdoptSessionState.Unconfirmed, model.State);
@@ -143,15 +146,41 @@ public sealed class AdoptSessionViewModelTests
     public async Task The_hosts_deadline_is_used_without_claiming_whether_a_credential_was_collected()
     {
         var expires = time.GetUtcNow().AddMinutes(2);
-        var model = Make(send: _ => Task.FromResult(new AgentAdoptResult(Session, AgentProtocol.ScopeRead, expires)));
+        var model = Make(send: _ => Task.FromResult(Result(new(Session, AgentProtocol.ScopeRead, expires))));
         model.Open();
         await model.ConfirmAsync();
         Assert.Equal(expires, model.ExpiresAt);
+        Assert.Contains("claim status is unknown", model.StatusText);
+        Assert.DoesNotContain("Waiting for the session", model.StatusText);
         time.Advance(TimeSpan.FromMinutes(2));
         model.Refresh();
         Assert.Equal(AdoptSessionState.Expired, model.State);
         Assert.Contains("expired", model.StatusText);
-        Assert.Contains("already claimed", model.StatusText);
+        Assert.Contains("host's reported deadline", model.StatusText);
+        Assert.DoesNotContain("adoption window", model.StatusText);
+        Assert.Contains("valid credential", model.StatusText);
+        Assert.Single(sent);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("not-json")]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"session\":\"session-to-adopt\",\"scope\":\"read\",\"expiresAt\":null}")]
+    [InlineData("{\"session\":\"session-to-adopt\",\"scope\":\"read\",\"expiresAt\":42}")]
+    [InlineData("{\"session\":\"session-to-adopt\",\"scope\":\"read\",\"expiresAt\":\"not-a-time\"}")]
+    [InlineData("{\"session\":\"session-to-adopt\",\"scope\":\"read\"}")]
+    public async Task Unusable_success_results_are_unconfirmed_and_do_not_fault_confirmation(string json)
+    {
+        var model = Make(send: _ => Task.FromResult(json.Length == 0 ? default : JsonSerializer.Deserialize<JsonElement>(json)));
+        model.Open();
+        await model.ConfirmAsync();
+        Assert.Equal(AdoptSessionState.Unconfirmed, model.State);
+        Assert.Null(model.ExpiresAt);
+        Assert.DoesNotContain("not-a-time", model.StatusText);
+        await model.ConfirmAsync();
         Assert.Single(sent);
     }
 }

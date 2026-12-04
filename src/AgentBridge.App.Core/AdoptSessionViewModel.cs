@@ -1,14 +1,16 @@
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using System.Text.Json;
 
 namespace AgentBridge.App.Core;
 
 public enum AdoptSessionState { Idle, Confirming, Adopting, Waiting, Expired, Refused, Unconfirmed }
 
-// Bound to one session. The card supplies fresh eligibility (found, current, no credential);
-// the callback must use this machine's person-authenticated pipe, never a relay channel.
+// Bound to one session. The card supplies fresh eligibility (found, current, no credential).
+// The callback uses non-generic CallAsync on this machine's person-authenticated pipe,
+// never a relay channel, so an unusable success result is not a host refusal.
 public sealed class AdoptSessionViewModel(string session, bool isLocal, Func<bool> eligible,
-    Func<AgentAdoptRequest, Task<AgentAdoptResult>> adopt, TimeProvider? time = null) : Observable
+    Func<AgentAdoptRequest, Task<JsonElement>> adopt, TimeProvider? time = null) : Observable
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     AdoptSessionState state;
@@ -26,8 +28,8 @@ public sealed class AdoptSessionViewModel(string session, bool isLocal, Func<boo
     public string StatusText => State switch
     {
         AdoptSessionState.Adopting => "Asking this machine to allow the session.",
-        AdoptSessionState.Waiting => "Allowed. Waiting for the session to ask this machine for its credential.",
-        AdoptSessionState.Expired => "The adoption window expired. A credential already claimed by the session is not revoked by this deadline.",
+        AdoptSessionState.Waiting => "Allowed. The session may already have a credential; its claim status is unknown here.",
+        AdoptSessionState.Expired => "The host's reported deadline has expired. Check at this machine whether the session has a valid credential.",
         AdoptSessionState.Refused => "This session could not be allowed. Check that it is still eligible on this machine.",
         AdoptSessionState.Unconfirmed => "The result is unconfirmed. Check at this machine before trying again; the host may have allowed the session.",
         _ => "",
@@ -56,14 +58,20 @@ public sealed class AdoptSessionViewModel(string session, bool isLocal, Func<boo
         Change(AdoptSessionState.Adopting);
         try
         {
-            var answer = await adopt(request);
-            if (answer.Session != request.Session || answer.Scope != request.Scope)
+            var result = await adopt(request);
+            if (result.ValueKind != JsonValueKind.Object)
+            { Change(AdoptSessionState.Unconfirmed); return; }
+            AgentAdoptResult? answer;
+            try { answer = result.Deserialize<AgentAdoptResult>(ProtocolJson.Options); }
+            catch (Exception e) when (e is JsonException or FormatException or InvalidOperationException or ArgumentException)
+            { Change(AdoptSessionState.Unconfirmed); return; }
+            if (answer is null || answer.Session != request.Session || answer.Scope != request.Scope || answer.ExpiresAt == default)
             { Change(AdoptSessionState.Unconfirmed); return; }
             ExpiresAt = answer.ExpiresAt;
             Change(answer.ExpiresAt > clock.GetUtcNow() ? AdoptSessionState.Waiting : AdoptSessionState.Expired);
         }
         catch (HostErrorException) { Change(AdoptSessionState.Refused); }
-        catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or HostRestartedException)
+        catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or HostRestartedException or JsonException)
         { Change(AdoptSessionState.Unconfirmed); }
         finally
         {
