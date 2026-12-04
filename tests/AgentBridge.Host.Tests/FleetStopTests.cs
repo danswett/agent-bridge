@@ -1086,13 +1086,16 @@ public sealed class FleetStopTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Proven_tree_exit_never_releases_recovery_holds_with_an_unproven_injector(bool ownWorker)
+    [InlineData(false, 2)]
+    public async Task Proven_tree_exit_never_releases_recovery_holds_with_an_unproven_injector(bool ownWorker, int exitWait = 1)
     {
         Own(); Hung();
+        control.ExitOnTyping = exitWait == 1;
+        var waits = 0;
         if (ownWorker) { injector.Failure = new InjectorWorkerException(new IOException("fixture"), Task.FromException(new IOException("unknown exit"))); }
-        control.BeforeWait = () => { control.Exited = true; if (!ownWorker) { deliveryGate.MarkWorkerUncertain(null); } };
+        control.BeforeWait = () => { if (++waits != exitWait) { return; } control.Exited = true; if (!ownWorker) { deliveryGate.MarkWorkerUncertain(null); } };
         var receipt = await End(Recorded());
-        Assert.Equal(("unconfirmed", "still-running", 1, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
+        Assert.Equal(("unconfirmed", "still-running", 1, exitWait - 1), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
         Assert.Throws<InvalidOperationException>(() => new LaunchProvenance(ProvenancePath, _ => { }).Preparing(launch, id, "fleet"));
         Assert.True(counters.Reconcile(grant.Id, _ => new(null), _ => new(GrantProcessStatus.Exited)).Accepted);
         Assert.Equal(1, counters.Read(grant.Id, 1).Usage!.Live);

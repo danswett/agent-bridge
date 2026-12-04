@@ -380,7 +380,7 @@ public sealed class StopService : ISessionStopper
             var refused = fleetRecovery ? tree!.Diagnostic : held.Terminate();
             if (treeRefusal is not null) { return typed ? Failed("still-running") : treeRefusal; }
             if (refused is not null) { log($"end of {Short(session.Id)} (pid {pid}) could not terminate: {refused}"); }
-            if (await held.WaitForExitAsync(options.TerminateWait) && (!fleetRecovery || tree!.Complete))
+            if (await held.WaitForExitAsync(options.TerminateWait) && (!fleetRecovery || tree!.Complete && gate.WorkerProof() is null))
             {
                 log($"ended {Short(session.Id)}: {(typed ? $"did not exit within {options.Grace.TotalSeconds:0} s; " : "")}terminated pid {pid}");
                 return Ended(true);
