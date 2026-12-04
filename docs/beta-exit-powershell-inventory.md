@@ -297,6 +297,15 @@ Two historical workflow shell cuts are already merged: `full-red.yml`
 Their files/automation remain; their retired PowerShell invocation is the closed
 unit, not deletion of either workflow.
 
+### Weekly-report caller follow-on
+
+The weekly-report workflow now uses Bash for Pacific schedule selection and
+invocation of the existing native `report` command. Fixed-date tests exercise
+both DST transitions, posting fences, literal report/summary content and native
+failure propagation with a fake reporter only. The historical inventory above
+stays pinned to its source cut; this caller cutover does not certify installed
+product operation, other script retirements or completion of beta exit.
+
 ## Repository task definitions and generated payloads
 
 These are static source definitions or documentation recipes, **not installed
