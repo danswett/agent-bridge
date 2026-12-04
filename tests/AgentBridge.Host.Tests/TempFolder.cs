@@ -5,12 +5,13 @@ using Stopwatch = System.Diagnostics.Stopwatch;
 // behind and reported false: the test it belongs to has already passed or failed on its own account.
 internal static class TempFolder
 {
-    public static bool TryDelete(string path, TimeSpan patience)
+    public static bool TryDelete(string path, TimeSpan patience, Action<string>? delete = null)
     {
+        delete ??= p => Directory.Delete(p, recursive: true);
         var clock = Stopwatch.StartNew();
         while (true)
         {
-            try { Directory.Delete(path, recursive: true); return true; }
+            try { delete(path); return true; }
             catch (DirectoryNotFoundException) { return true; }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {

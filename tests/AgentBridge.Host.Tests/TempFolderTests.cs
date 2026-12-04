@@ -15,20 +15,38 @@ public sealed class TempFolderTests : IDisposable
     }
 
     [Fact]
-    public void A_file_held_for_a_moment_is_deleted_once_it_is_released()
+    public void An_unheld_folder_and_its_contents_are_deleted()
     {
-        var file = Path.Combine(root, "held.exe");
-        var held = new FileStream(file, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
-        using var release = new Timer(_ => held.Dispose(), null, TimeSpan.FromMilliseconds(600), Timeout.InfiniteTimeSpan);
-        Assert.True(TempFolder.TryDelete(root, TimeSpan.FromSeconds(30)));
+        File.WriteAllText(Path.Combine(root, "fixture.txt"), "fixture");
+        Assert.True(TempFolder.TryDelete(root, TimeSpan.FromSeconds(1)));
         Assert.False(Directory.Exists(root));
     }
 
     [Fact]
-    public void A_file_that_stays_held_leaves_the_folder_behind_without_throwing()
+    public void A_transient_delete_failure_is_retried_until_the_folder_is_deleted()
     {
-        using var held = new FileStream(Path.Combine(root, "held.exe"), FileMode.Create, FileAccess.ReadWrite, FileShare.None);
-        Assert.False(TempFolder.TryDelete(root, TimeSpan.FromMilliseconds(400)));
+        File.WriteAllText(Path.Combine(root, "held.exe"), "fixture");
+        var attempts = 0;
+        // Unix permits unlinking open files, so inject the deletion failure on every platform.
+        Assert.True(TempFolder.TryDelete(root, TimeSpan.FromSeconds(30), path =>
+        {
+            if (++attempts == 1) { throw new IOException("The fixture image is still held."); }
+            Directory.Delete(path, recursive: true);
+        }));
+        Assert.Equal(2, attempts);
+        Assert.False(Directory.Exists(root));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_delete_that_stays_refused_leaves_the_folder_behind_without_throwing(bool unauthorized)
+    {
+        Assert.False(TempFolder.TryDelete(root, TimeSpan.FromMilliseconds(400), _ =>
+        {
+            if (unauthorized) { throw new UnauthorizedAccessException("The fixture folder is inaccessible."); }
+            throw new IOException("The fixture image is still held.");
+        }));
         Assert.True(Directory.Exists(root));
     }
 
