@@ -244,7 +244,15 @@ The older design below does not authorize an idle-Enter fallback or capability t
 The host-only grant kernel accepts one approval id once, bound to exact SHA,
 disposable VM/run/host identities, the complete `QueueTarget` snapshot and the
 exact `QueueQualification` challenge nonce, for at most 60 minutes. Only trusted
-owner approval or SRE may issue; only SRE CLI on that disposable run may consume by CAS.
+owner approval or SRE may issue for a disposable run. A trusted non-personal Fleet
+host additionally requires person approval (`OwnerApproval`) to issue; SRE CLI alone
+cannot issue a Fleet grant. The existing nonempty host device GUID names exactly
+one host, and the complete target snapshot names exactly one scratch session.
+Unknown, personal and unrecognized host kinds refuse. The journal retains the
+approved host kind with the binding; changing either cannot reuse that approval.
+The host-owned trust adapter captures access, host kind and binding as one coherent
+immutable snapshot; issuance authorizes and journals that same snapshot, never a later kind read.
+Only SRE CLI on the approved disposable or Fleet run may consume by CAS.
 Every target field and binding id must be present and well formed, or issue refuses. A nonce is
 issued once: any journaled grant holding it, in any state and after restart, refuses a new approval id.
 Consume and current-grant checks require that same target and nonce; a second consume or any
