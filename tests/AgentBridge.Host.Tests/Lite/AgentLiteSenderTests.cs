@@ -258,7 +258,6 @@ public partial class AgentLiteSenderTests
     [Theory]
     [InlineData(LiteKind.Pending)]
     [InlineData(LiteKind.Queued)]
-    [InlineData(LiteKind.Discarded)]
     [InlineData(LiteKind.Unconfirmed)]
     public async Task Relay_lane_states_survive_receiver_and_sender_without_becoming_delivery(LiteKind kind)
     {

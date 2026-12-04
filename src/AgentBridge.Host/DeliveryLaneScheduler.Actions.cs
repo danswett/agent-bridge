@@ -4,17 +4,6 @@ namespace AgentBridge.Host;
 
 internal sealed partial class DeliveryLaneScheduler
 {
-    internal bool Discarded(Guid request, DeliverySender sender, string address, string account)
-    {
-        lock (sync)
-        {
-            return !uncertain && !journal.Uncertain && QueueStore?.Find(request) is { } saved &&
-                saved.Sender == sender && saved.Address == address && saved.Account == account &&
-                journal.Find(request) is { } record && record.Session == saved.Target &&
-                journal.State(saved.Target, record.Header.Id) == DeliveryState.Discarded && journal.MatchesOffer(record, saved.Body);
-        }
-    }
-
     internal QueueActionResult ActOnQueue(string session, Guid request, string action, string actor, string? reason)
     {
         lock (sync)

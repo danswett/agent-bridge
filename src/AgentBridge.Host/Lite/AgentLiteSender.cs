@@ -105,7 +105,6 @@ public sealed class AgentLiteSender(
                 "delivered" => Out(LiteKind.Delivered, null),
                 "pending" => Out(LiteKind.Pending, ack.Code),
                 "queued" => Out(LiteKind.Queued, ack.Code),
-                "discarded" => Out(LiteKind.Discarded, ack.Code),
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),
                 "refused" => Out(LiteKind.Refused, ack.Code ?? "refused"),
                 _ => Out(LiteKind.Unconfirmed, BadAck),

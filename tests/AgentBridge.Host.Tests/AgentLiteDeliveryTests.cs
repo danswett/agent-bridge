@@ -140,33 +140,6 @@ public sealed class AgentLiteDeliveryTests
         new DeliveryGate(), f, realScreens ? LaneScreens.Create(f, f, f.Clock) : new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
         "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)), open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add))) { ReceivingAccount = () => f.Account };
 
-    [Fact]
-    public async Task Discard_receipts_recheck_durable_binding_after_restart_without_message_text()
-    {
-        if (!OperatingSystem.IsWindows()) { return; }
-        using var disk = new global::Fixture();
-        var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
-        LaneComposition Open() => new(() => new AgentMessagingSettings { LaneDelivery = true }, () => true,
-            new DeliveryGate(f.Clock), f, new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((false, true)), f.Clock), disk.Root, f.Log.Add, f.Clock,
-            recovery: _ => (() => true, () => false));
-        using (var lane = Open())
-        {
-            var deliver = f.Build(composition: lane);
-            Assert.Equal(LiteKind.Queued, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
-            Assert.False(((ILiteReplayQuery)deliver).Discarded(Envelope("")));
-            Assert.Equal("discarded", lane.ActOnQueue(Target, Guid.Parse(Req), "discard", "person", "private reason").Outcome);
-            Assert.True(((ILiteReplayQuery)deliver).Discarded(Envelope("")));
-        }
-        using var restarted = Open();
-        var receipt = (ILiteReplayQuery)f.Build(composition: restarted);
-        Assert.True(receipt.Discarded(Envelope("")));
-        Assert.False(receipt.Discarded(Envelope("", sender: "other")));
-        Assert.False(receipt.Discarded(Envelope("", target: "other")));
-        f.Account = "other";
-        Assert.False(receipt.Discarded(Envelope("")));
-        Assert.Empty(f.Typed);
-    }
-
     [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true)]
     public async Task Person_issued_urgent_reaches_a_working_Copilot_but_revoke_or_exhaustion_waits_for_idle(bool revoked, bool exhausted)
     {
