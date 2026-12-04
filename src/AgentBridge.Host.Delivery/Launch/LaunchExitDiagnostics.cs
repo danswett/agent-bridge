@@ -10,8 +10,8 @@ internal static partial class LaunchExitDiagnostics
     public static string[] PrivateWords(StartSpec spec)
     {
         var values = spec.Arguments.Concat(spec.Environment?.Where(e => Sensitive().IsMatch(e.Key)).Select(e => e.Value ?? "") ?? []);
-        values = values.Concat(new[] { "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "AGENT_BRIDGE_TOKEN", "AGENT_HA_AGENT_TOKEN" }
-            .Select(name => Environment.GetEnvironmentVariable(name) ?? ""));
+        values = values.Concat(Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+            .Where(e => Sensitive().IsMatch((string)e.Key)).Select(e => (string?)e.Value ?? ""));
         return [.. values.SelectMany(value => Words().Matches(value).Select(m => m.Value)).Distinct(StringComparer.OrdinalIgnoreCase)];
     }
 

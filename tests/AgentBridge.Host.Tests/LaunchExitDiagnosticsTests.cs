@@ -53,6 +53,23 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     }
 
     [Fact]
+    public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output()
+    {
+        var name = $"LAUNCH_DIAGNOSTICS_{Guid.NewGuid():N}_API_KEY";
+        try
+        {
+            Environment.SetEnvironmentVariable(name, "cobaltwillow");
+            var spec = new StartSpec("fixture.exe", [], app);
+            var result = LaunchExitDiagnostics.Describe((5, "cobaltwillow\ncobalt\nwillow\nnormal failure"),
+                LaunchExitDiagnostics.PrivateWords(spec));
+            Assert.DoesNotContain("cobalt", result);
+            Assert.DoesNotContain("willow", result);
+            Assert.Contains("normal failure", result);
+        }
+        finally { Environment.SetEnvironmentVariable(name, null); }
+    }
+
+    [Fact]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public async Task The_bootstrap_returns_fake_exit_diagnostics_and_stops_capture_on_disconnect()
     {
