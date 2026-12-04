@@ -213,6 +213,33 @@ public sealed class QualificationGrantTests
     }
 
     [Theory]
+    [InlineData(false)][InlineData(true)]
+    public void Legacy_journal_entries_without_host_kind_remain_disposable_and_never_authorize_fleet(bool consumed)
+    {
+        var run = new Run(); var original = run.Issue();
+        if (consumed) { original = Assert.IsType<QualificationGrant>(run.Consume().Grant); }
+        var json = JsonSerializer.Serialize(new { original.Id, original.Binding, original.Issued, original.Expires, original.State });
+        using var document = JsonDocument.Parse(json);
+        Assert.False(document.RootElement.TryGetProperty(nameof(QualificationGrant.HostKind), out _));
+        var legacy = Assert.IsType<QualificationGrant>(JsonSerializer.Deserialize<QualificationGrant>(json));
+        Assert.Equal(original.Binding, legacy.Binding);
+        var restored = new Journal { HighWater = run.Journal.HighWater };
+        restored.Entries.Add(legacy);
+        var grants = new QualificationGrants(run.Trust, restored, run.Clock);
+
+        run.Trust.HostKind = QualificationHostKind.Fleet;
+        Assert.NotNull(grants.Consume(run.Id, run.Trust.Binding.Target, run.Challenge).Refusal);
+        Assert.False(grants.IsCurrent(legacy, run.Trust.Binding.Target, run.Challenge));
+        Assert.Equal(legacy, Assert.Single(restored.Entries));
+
+        run.Trust.HostKind = QualificationHostKind.Disposable;
+        var grant = consumed ? legacy
+            : Assert.IsType<QualificationGrant>(grants.Consume(run.Id, run.Trust.Binding.Target, run.Challenge).Grant);
+        Assert.True(grants.IsCurrent(grant, run.Trust.Binding.Target, run.Challenge));
+        Assert.NotNull(grants.Consume(run.Id, run.Trust.Binding.Target, run.Challenge).Refusal);
+    }
+
+    [Theory]
     [InlineData(-1)][InlineData(0)][InlineData(61)]
     public void Nonpositive_or_over_sixty_minute_lifetimes_are_refused(int minutes)
     {
