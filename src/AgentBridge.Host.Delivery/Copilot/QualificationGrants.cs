@@ -3,18 +3,18 @@ using System.Globalization;
 namespace AgentBridge.Host.Delivery.Copilot;
 
 internal enum QualificationAccess { Denied, SreCli, OwnerApproval }
-internal enum QualificationHostKind { Unknown, Disposable, Fleet }
+internal enum QualificationHostKind { Unknown, Disposable, Fleet, Personal }
 internal enum QualificationGrantState { Issued, Consumed, Revoked, Expired }
 internal sealed record QualificationBinding(string Head, Guid Vm, Guid Run, Guid Host,
     QueueTarget Target, string Challenge);
 internal sealed record QualificationGrant(Guid Id, QualificationBinding Binding, DateTimeOffset Issued,
-    DateTimeOffset Expires, QualificationGrantState State);
+    DateTimeOffset Expires, QualificationGrantState State, QualificationHostKind HostKind = QualificationHostKind.Disposable);
 internal sealed record QualificationGrantDecision(QualificationGrant? Grant, string? Refusal)
 {
     internal static QualificationGrantDecision Refuse(string reason) => new(null, reason);
 }
 
-// Host-owned adapters only: neither role nor disposable identity comes from a start request.
+// Host-owned adapters only: neither role nor host classification comes from a start request.
 internal interface IQualificationTrust
 {
     QualificationAccess Access { get; }
@@ -53,7 +53,7 @@ internal sealed class QualificationGrants(IQualificationTrust? trust = null,
         // A nonce names one queued turn; reuse under another approval id could bless a second target.
         if (journal.FindChallenge(binding.Challenge) is not null)
         { return QualificationGrantDecision.Refuse("qualification challenge nonce already used"); }
-        var next = new QualificationGrant(approval, binding, now, now + lifetime, QualificationGrantState.Issued);
+        var next = new QualificationGrant(approval, binding, now, now + lifetime, QualificationGrantState.Issued, trust.HostKind);
         return journal.TryAppend(null, next, now) ? new(next, null)
             : QualificationGrantDecision.Refuse("qualification approval already used");
     }
@@ -61,7 +61,7 @@ internal sealed class QualificationGrants(IQualificationTrust? trust = null,
     internal QualificationGrantDecision Consume(Guid id, QueueTarget? target, QueueQualification.Challenge? challenge)
     {
         if (!Authorized(start: true) || journal is null)
-        { return QualificationGrantDecision.Refuse("qualification.start requires SRE CLI on the approved disposable run"); }
+        { return QualificationGrantDecision.Refuse("qualification.start requires SRE CLI on the approved disposable or fleet run"); }
         var old = journal.Find(id);
         if (old is null || !Matches(old, out var now) || id == Guid.Empty || old.Id != id
             || old.State != QualificationGrantState.Issued || !MatchesAttempt(old, target, challenge))
@@ -82,14 +82,14 @@ internal sealed class QualificationGrants(IQualificationTrust? trust = null,
 
     internal QualificationGrantDecision Revoke(Guid id)
     {
-        if (trust?.Access != QualificationAccess.SreCli || trust.HostKind != QualificationHostKind.Disposable || journal is null)
+        if (!Authorized(start: true) || journal is null)
         { return QualificationGrantDecision.Refuse("qualification revocation requires SRE CLI"); }
         for (var tries = 0; tries < 8; tries++)
         {
             var now = time.GetUtcNow();
             if (now < journal.ObserveTime(now)) { return QualificationGrantDecision.Refuse("qualification clock earlier than journal high-water"); }
             var old = journal.Find(id);
-            if (id == Guid.Empty || old is null || old.Id != id || old.Binding != trust.Binding)
+            if (id == Guid.Empty || old is null || old.Id != id || old.Binding != trust!.Binding || old.HostKind != trust.HostKind)
             { return QualificationGrantDecision.Refuse("qualification grant missing or foreign"); }
             if (old.State == QualificationGrantState.Revoked) { return new(old, null); }
             var next = old with { State = QualificationGrantState.Revoked };
@@ -98,8 +98,14 @@ internal sealed class QualificationGrants(IQualificationTrust? trust = null,
         return QualificationGrantDecision.Refuse("qualification grant concurrently changed");
     }
 
-    bool Authorized(bool start) => trust?.HostKind == QualificationHostKind.Disposable
-        && (trust.Access == QualificationAccess.SreCli || !start && trust.Access == QualificationAccess.OwnerApproval);
+    bool Authorized(bool start) => trust?.HostKind switch
+    {
+        QualificationHostKind.Disposable => trust.Access == QualificationAccess.SreCli
+            || !start && trust.Access == QualificationAccess.OwnerApproval,
+        QualificationHostKind.Fleet => start ? trust.Access == QualificationAccess.SreCli
+            : trust.Access == QualificationAccess.OwnerApproval,
+        _ => false,
+    };
 
     // Check time/expiry before every state or binding refusal, including consumed replays.
     bool Matches(QualificationGrant grant, out DateTimeOffset now)
@@ -108,7 +114,7 @@ internal sealed class QualificationGrants(IQualificationTrust? trust = null,
         if (high >= grant.Expires) { Expire(grant.Id, high); return false; }
         if (now < high) { return false; }
         if (journal!.FindChallenge(grant.Binding.Challenge) != grant) { return false; }
-        return Valid(grant.Binding) && grant.Binding == trust?.Binding && grant.Issued <= now
+        return Valid(grant.Binding) && grant.Binding == trust?.Binding && grant.HostKind == trust.HostKind && grant.Issued <= now
             && grant.Expires - grant.Issued <= TimeSpan.FromMinutes(60);
     }
 
