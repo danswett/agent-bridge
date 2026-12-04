@@ -353,12 +353,14 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Theory]
-    [InlineData(@"C:\bin\copilot.exe")]
-    [InlineData(@"C:\npm & tools\copilot.cmd")]
-    public void Agent_consoles_use_a_dedicated_conhost_and_preserve_the_exact_client_command(string executable)
+    [InlineData(@"C:\bin\copilot.exe", false)]
+    [InlineData(@"C:\bin\copilot.exe", true)]
+    [InlineData(@"C:\npm & tools\copilot.cmd", false)]
+    [InlineData(@"C:\npm & tools\copilot.cmd", true)]
+    public void Agent_consoles_use_a_dedicated_conhost_and_preserve_the_exact_client_command(string executable, bool hidden)
     {
         var spec = new StartSpec(executable, ["--session-id", "S", .. Nasty], root);
-        var plan = ConsoleStartup.Command(spec, "fixture-pipe", hidden: false, out var problem);
+        var plan = ConsoleStartup.Command(spec, "fixture-pipe", hidden, out var problem);
         Assert.Null(problem);
         Assert.NotNull(plan);
         var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
@@ -368,7 +370,7 @@ public sealed class LaunchPieceTests : IDisposable
             plan.Console.CommandLine);
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out _)!.Value;
         Assert.Equal((client.Application, client.CommandLine), (plan.Application, plan.CommandLine));
-        Assert.False(plan.Hidden);
+        Assert.Equal(hidden, plan.Hidden);
         Assert.Null(ConsoleStartup.Command(new(@"C:\npm\copilot.cmd", ["-i", new string('a', 9000)], root),
             "fixture-pipe", false, out problem));
         Assert.Contains("cmd.exe takes at most 8191", problem);

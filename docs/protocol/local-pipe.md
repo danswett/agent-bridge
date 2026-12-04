@@ -347,6 +347,8 @@ The app's hello offers `agent.adopt` when the host has a credential store.
 | `agent.credential` | `{}` | `{ "token", "principal", "scope", "expiresAt" }` |
 
 Adopt and revoke require the local app or this host's own CLI, with fresh caller classification.
+An authenticated agent or script connection never becomes a person, even after its credential is
+revoked or expires and even if its process later classifies as the app or CLI.
 Agents, untraced callers and partial ancestry cannot authorize either. Adopt requires the host's
 discovered process id and start time, never a caller-supplied process. Scope defaults to `read`;
 the person may pick `read+reply`, never `read+reply+launch`. Host-launched sessions cannot be adopted.
@@ -376,9 +378,16 @@ nonzero on refusal. The host must already be running; these commands create no i
 An explicit `--profile` requires one valid value; missing values or repeated flags are rejected before
 the person guard or pipe connection, never silently replaced with `default`.
 
-Adopting again, or revoking, ends the earlier credential and its open connections at once.
+Repeating an app adoption for the same process (id and exact start time) and scope preserves a
+live pending window or an issued, unexpired credential. It returns that window's or credential's
+existing `expiresAt`; it never extends the window, renews the credential, or opens another claim.
+An expired window needs a new person action. An explicit CLI re-adoption, an app adoption with
+a different process or scope, or revocation ends the earlier credential and its open connections at once.
 Adoption alone never makes a manual session a reply target. Known gap: a session nested inside
 an adopted one is covered by the same adoption and can claim it during the window.
+
+The session-card two-press opt-in and its result rendering remain a following AP3c slice
+([tracking issue](https://github.com/danswett/agent-bridge/issues/1299)); this host gate does not add that UI.
 
 ### `launch.status` (#3237)
 

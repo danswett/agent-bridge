@@ -43,6 +43,8 @@ public interface IReplyTargetGate
 public interface ILiteLaunches
 {
     string? PermissionsOf(string session);
+    // Permission text is not proof: only a live, verified isolation implementation may opt in.
+    bool HasForcedAskProof(string session) => false;
 }
 
 // Registers the delivery routine's forced-ask and allowlisted allow-all gates;
@@ -85,12 +87,13 @@ public static class LiteComposition
 
     internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn)
     {
+        var ask = new ForcedAskGate(launches);
         var all = new AllowlistedAllTargetsGate(launches, settings);
         return id =>
         {
             var admitted = launches.Capture(id);
             return () => modeOn() && settings().RemoteEnabled && admitted is not null && launches.Capture(id) == admitted
-                && (admitted.Permissions == LaunchProtocol.Ask || all.Allows(id));
+                && (ask.Allows(id) || all.Allows(id));
         };
     }
 
@@ -117,14 +120,14 @@ public static class LiteComposition
     }
 }
 
-// The default gate: only a session this host launched in forced-ask mode.
+// The launch log alone cannot prove isolation, including after a restart.
 public sealed class ForcedAskGate(ILiteLaunches launches) : IReplyTargetGate
 {
-    public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession) => Task.FromResult(launches.PermissionsOf(targetSession) switch
-    {
-        LaunchProtocol.Ask => GateDecision.Allow(),
-        _ => GateDecision.Refuse("the session was not launched here in forced-ask mode"),
-    });
+    public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession) =>
+        Task.FromResult(Allows(targetSession) ? GateDecision.Allow() : GateDecision.Refuse("forcedAskUnproven"));
+
+    internal bool Allows(string targetSession) =>
+        launches.PermissionsOf(targetSession) == LaunchProtocol.Ask && launches.HasForcedAskProof(targetSession);
 }
 
 // Either the all-launched switch or the existing master-plus-list grant, for live launches here.

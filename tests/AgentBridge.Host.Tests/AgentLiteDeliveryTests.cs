@@ -16,7 +16,8 @@ public sealed class AgentLiteDeliveryTests
     const string Target = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", Req = "22222222-2222-2222-2222-222222222222";
     static readonly string[] EmptyBox = ["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584", "\u2503", "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580", " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 / commands \u00B7 ? help \u00B7 tab next tab"];
 
-    sealed class Fixture : ISessionSource, ISessionReplier, IConsoleInjector
+    // Synthetic isolation keeps delivery-mechanism tests separate from production launch-record admission.
+    sealed class Fixture : ISessionSource, ISessionReplier, IConsoleInjector, ILiteLaunches
     {
         public SessionStatus Status = SessionStatus.Idle;
         public Background? Background;
@@ -64,7 +65,7 @@ public sealed class AgentLiteDeliveryTests
             Changed += (_, _) => Launches.Prune();
         }
         public LiteDeliver Build(DeliveryLaneScheduler? lane = null, LaneComposition? composition = null, LaneNoticeSink? notices = null) => new([
-            new ForcedAskGate(Launches),
+            new ForcedAskGate(this),
             new AllowlistedAllTargetsGate(Launches, () => new AgentMessagingSettings
             {
                 Remote = Remote,
@@ -78,6 +79,12 @@ public sealed class AgentLiteDeliveryTests
         },
             account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
+        string? ILiteLaunches.PermissionsOf(string session) => Launches.PermissionsOf(session);
+        bool ILiteLaunches.HasForcedAskProof(string session) => true;
+        public void LaunchGranted()
+        {
+            AllowAllTargets = true; AllowAllTargetSessions = [Target]; Launch(LaunchProtocol.AllowAll);
+        }
         public long Revision { get; set; } public SessionList List(string? cursor = null) => new([], Revision);
         public long? StopSafetyGeneration { get; set; } = 0;
         public event EventHandler<SessionChange>? Changed;
@@ -256,7 +263,7 @@ public sealed class AgentLiteDeliveryTests
         var folder = Path.Combine(Path.GetTempPath(), "ab-urgent-account-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
             using var lane = DurableComposition(f, folder);
             lane.ChangePriority("priority.issue",
                 System.Text.Json.JsonSerializer.SerializeToElement(new { principal = "SENDER/sess-9", hourly = 1, minutes = 60 }),
@@ -373,11 +380,40 @@ public sealed class AgentLiteDeliveryTests
         Assert.Empty(f.Typed);
     }
 
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    public async Task An_ask_launch_without_isolation_proof_never_types_a_message(AgentKind agent)
+    {
+        const string text = "private body not permitted in gate audits";
+        var f = new Fixture { Agent = agent, Rows = agent == AgentKind.Claude ? ClaudeBox : EmptyBox };
+        f.Launch(LaunchProtocol.Ask);
+        var deliver = new LiteDeliver([new ForcedAskGate(f.Launches)], f, f, f, f.Log.Add, f.Clock);
+        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await deliver.DeliverAsync(Envelope(text), text, default));
+        Assert.Empty(f.Typed);
+        Assert.Contains(f.Log, line => line.Contains("forcedAskUnproven", StringComparison.Ordinal));
+        Assert.DoesNotContain(f.Log, line => line.Contains(text, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Recovery_cannot_authorize_an_ask_target_from_persisted_permission_text()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var saved = new DeliveryQueueItem(Guid.Parse(Req), Target, Target, new("sender"), "hi", f.Account,
+            new(f.ProcessId, f.ProcessAt), f.Clock.GetUtcNow());
+        var fence = LiteComposition.RecoveryFence(f,
+            LiteComposition.TargetFence(f.Launches, () => new AgentMessagingSettings { Remote = f.Remote }, () => true),
+            () => f.Account)(saved);
+        Assert.False(fence.Current());
+        Assert.Empty(f.Typed);
+    }
+
     static LaneComposition DurableComposition(Fixture f, string folder, Func<DeliveryJournal>? open = null, Func<bool>? enabled = null) => new(
         () => new AgentMessagingSettings { LaneDelivery = enabled?.Invoke() ?? true }, () => true, new DeliveryGate(f.Clock), f,
         new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((f.Status == SessionStatus.Idle, true)), f.Clock),
         folder, f.Log.Add, f.Clock, open: open, recovery: LiteComposition.RecoveryFence(f,
-            LiteComposition.TargetFence(f.Launches, () => new AgentMessagingSettings { Remote = f.Remote }, () => true),
+            LiteComposition.TargetFence(f.Launches, () => new AgentMessagingSettings
+            { Remote = f.Remote, AllowAllTargets = f.AllowAllTargets, AllowAllTargetSessions = f.AllowAllTargetSessions }, () => true),
             () => f.Account)) { ReceivingAccount = () => f.Account };
 
     [Fact]
@@ -387,7 +423,7 @@ public sealed class AgentLiteDeliveryTests
         var folder = Path.Combine(Path.GetTempPath(), "ab-lane-attribution-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var f = new Fixture { Status = SessionStatus.Working, Drivers = new SessionDrivers() }; f.Launch(LaunchProtocol.Ask);
+            var f = new Fixture { Status = SessionStatus.Working, Drivers = new SessionDrivers() }; f.LaunchGranted();
             using var lane = DurableComposition(f, folder);
             var driver = f.Drivers.For(Target);
             driver.Observe(Shown(1, SessionStatus.Working, "first"), f.Clock.GetUtcNow(), f.Drivers.Arm);
@@ -417,7 +453,7 @@ public sealed class AgentLiteDeliveryTests
         try
         {
             using var key = AgentBridge.Transport.P256KeyPair.Generate();
-            var f = new Fixture(folder, key) { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+            var f = new Fixture(folder, key) { Status = SessionStatus.Working }; f.LaunchGranted();
             Guid[] ids = [Guid.Parse(Req), Guid.NewGuid()];
             using (var first = DurableComposition(f, folder))
             {
@@ -426,7 +462,7 @@ public sealed class AgentLiteDeliveryTests
                 Assert.Empty(f.Typed);
             }
             var path = Path.Combine(folder, LiteLaunchLog.FileName); var evidence = File.ReadAllBytes(path);
-            if (restart) { f = new Fixture(folder, key, processKnown: false); }
+            if (restart) { f = new Fixture(folder, key, processKnown: false) { AllowAllTargets = true, AllowAllTargetSessions = [Target] }; }
             f.ProcessKnown = false; f.Status = SessionStatus.Idle;
             DeliveryJournal? witness = null;
             using var reopened = DurableComposition(f, folder, open: () =>
@@ -468,7 +504,7 @@ public sealed class AgentLiteDeliveryTests
         var folder = Path.Combine(Path.GetTempPath(), "ab-lane-deferred-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
             using (var first = DurableComposition(f, folder))
             { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
             var enabled = false;
@@ -493,7 +529,7 @@ public sealed class AgentLiteDeliveryTests
         var folder = Path.Combine(Path.GetTempPath(), "ab-lane-start-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
             using (var first = DurableComposition(f, folder))
             { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
             await HostHandover.RunAsync(async handover =>
@@ -524,7 +560,7 @@ public sealed class AgentLiteDeliveryTests
         var folder = Path.Combine(Path.GetTempPath(), "ab-lane-restart-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
             List<Guid> ids = [Guid.Parse(Req)]; var sender = new DeliverySender("SENDER/sess-9");
             using (var first = DurableComposition(f, folder))
             {
@@ -572,7 +608,7 @@ public sealed class AgentLiteDeliveryTests
         var folder = Path.Combine(Path.GetTempPath(), "ab-lane-fence-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
             using (var first = DurableComposition(f, folder))
             { Assert.Equal(LiteKind.Queued, (await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default)).Outcome); }
             if (change == "grant") { f.Remote = AgentMessagingSettings.Off; }
@@ -604,7 +640,7 @@ public sealed class AgentLiteDeliveryTests
         var folder = Path.Combine(Path.GetTempPath(), "ab-lane-once-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var f = new Fixture { Outcome = outcome }; f.Launch(LaunchProtocol.Ask);
+            var f = new Fixture { Outcome = outcome }; f.LaunchGranted();
             using (var first = DurableComposition(f, folder))
             {
                 Assert.Equal(LiteKind.Queued, (await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
@@ -631,7 +667,7 @@ public sealed class AgentLiteDeliveryTests
         var folder = Path.Combine(Path.GetTempPath(), "ab-lane-write-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+            var f = new Fixture(); f.LaunchGranted();
             using var lane = DurableComposition(f, folder,
                 payload ? null : () => new DeliveryJournal(new byte[32], _ => throw new IOException("write failed"), f.Log.Add));
             Assert.Equal(LaneStatus.Ready, lane.Resolve().Status);
@@ -1507,7 +1543,7 @@ public sealed class AgentLiteDeliveryTests
         source.PendingCopilotLaunches = () => [new(Req, 43, at, at.AddMinutes(10))];
         await source.RefreshAsync();
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
-        var deliver = new LiteDeliver([new ForcedAskGate(f.Launches)], source, f, f, f.Log.Add, f.Clock);
+        var deliver = new LiteDeliver([new ForcedAskGate(f)], source, f, f, f.Log.Add, f.Clock);
         var envelope = Envelope("hi", target: Node);
         Assert.Equal(new LiteDelivery(true, null), await deliver.DeliverAsync(envelope, "hi", default));
         Assert.Equal(Target, Assert.Single(f.Typed).Id);
@@ -2107,7 +2143,7 @@ public sealed class AgentLiteDeliveryTests
         var replier = new ReplyService(gate, f, home.Processes, new NoBridge(), new NoGuard(), f,
             new ReplyOptions { CopilotHome = home.CopilotHome, PlatformSupported = true, PreRead = false,
                 ConfirmTimeout = TimeSpan.FromSeconds(1), PollInterval = TimeSpan.FromMilliseconds(10) });
-        var deliver = new LiteDeliver([new ForcedAskGate(f.Launches)], f, replier, f, f.Log.Add);
+        var deliver = new LiteDeliver([new ForcedAskGate(f)], f, replier, f, f.Log.Add);
         await gate.WaitToTypeAsync();
         Task<LiteDelivery>? delivery = null;
         Task<ReplyResult>? reply = null;
