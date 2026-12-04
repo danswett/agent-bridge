@@ -44,6 +44,15 @@ fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the ag
 
 ## Request ids
 
+The dormant recovery foundation records positive agent-launch origin separately
+from credential depth, including across restart and proven-origin resume. Its
+durable tree holds and held-process-tree helpers are preparation only: no end
+path invokes them, and existing end behavior is unchanged. Recovery for errored
+or hung sessions in https://github.com/danswett/agent-bridge/issues/5137 remains
+unshipped until the separately reviewed activation slice.
+Newer or unreadable unrelated processes in a captured system-wide snapshot can
+prevent proof of tree exit indefinitely; unresolved holds must then persist.
+
 - `--request` is a UUID the **caller generates fresh for each new operation**.
   Required; a missing or non-UUID value exits 2.
 - Never reuse an id for a different payload; the receiver binds id to caller, grant,
@@ -61,7 +70,8 @@ fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the ag
 ## Input shapes
 
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
-fields, enum values and versions exit 2.
+fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
+emits a structured `bad-argument` refusal (exit 2) without contacting the host.
 
 ```json
 {
@@ -89,8 +99,9 @@ fields, enum values and versions exit 2.
   the grant-policy intersection (as the Fleet/Grants evaluator computes it), else it
   refuses `scope`; it never resolves to `allowAll` unless
   [allowAllLaunch](#allowalllaunch) permits it.
-- `name` passes the existing fixed name gate (`FleetLaunchNames`), a format and
-  collision rule, not identity proof. Resume, restore and transfer are out of version 1.
+- `name` passes the generic name gate (`FleetLaunchNames`): 1-64 ASCII `A-Za-z0-9 _.+()-`,
+  no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check), and
+  no pending/live collision. This is not identity proof. Resume, restore and transfer are out of version 1.
 
 `fleet end`:
 
@@ -140,6 +151,11 @@ One JSON object on stdout for every exit, including refusals.
 - `uncertain` is true exactly when `outcome` is `accepted` or `unconfirmed`.
 - `remaining` comes from the receiver's durable counters, never the caller's. It is
   absent when the grant was not resolved.
+- A launch receipt missing `result.outcome`, or supplying incomplete usage counters
+  (`hourly`, `daily`, `live`), is unconfirmed (exit 7), with no `remaining`.
+  Raw peer fields are checked before the sender normalizes a remote receipt.
+  Receipt field names are case-insensitive, but duplicate names differing only in case are rejected in the receipt root, `result` and `usage` objects.
+  Submission may already have acted; the CLI does not retry.
 - Prompt text, tokens, secrets and raw command lines never appear in output or audit.
 
 `grants list --json` returns `{ "version": 1, "grants": [ { "id", "generation",
@@ -172,12 +188,13 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `grant-revoked` | A tombstone exists |
 | `grant-exhausted` | Hourly, daily or live cap (including reservations) would be exceeded |
 | `scope` | Workspace, agent, model, launch profile, effort, context, permission, stop target or action outside the grant or narrowed by host policy |
-| `name-gate` | The fixed name gate refused: invalid or colliding name |
+| `name-gate` | The generic name gate refused: invalid or colliding name |
 | `duplicate-id` | Same request id with a different binding |
 | `duplicate-store-full` | The 4096-id store is full of unexpired bindings |
-| `target-offline` | The target node is unreachable; nothing was sent that could have acted |
+| `target-offline` | The target node is unreachable (`fleet launch` and a remote `fleet end`); nothing was sent that could have acted |
 | `kill-switch` | Account-wide kill switch, `launch.enabled` off or equivalent off state |
-| `peer-not-trusted` | The target is not a trusted own peer (same-account relay presence bound to the device key) |
+| `diskLow` | Under 1 GiB free on the profile's disk; nothing was started (free space that cannot be read does not refuse). Written camelCase as agent-launch-scope.md names it; a CLI older than this change rejects an unknown reason as an invalid receipt |
+| `peer-not-trusted` | The target is not a trusted own peer (same-account relay presence bound to the device key), for a launch or a remote `fleet end`; the sender refuses before anything is sent |
 | `person-required` | The existing stopper needs person confirmation; the agent never obtains `--confirm` |
 | `audit-unavailable` | Audit intent could not be written; no action taken |
 | `policy` | Another receiving-host launch safety gate refused |

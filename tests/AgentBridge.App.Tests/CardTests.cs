@@ -43,6 +43,88 @@ public sealed class CardTests : IAsyncLifetime
 
     QuestionViewModel Question(Question q, IReadOnlyList<string>? caps = null) => new(q, "s1", AgentKind.Copilot, caps ?? connection.Capabilities, deliveries, "Test PC");
 
+    [Fact]
+    public async Task Queue_reads_opt_in_without_replacing_the_sessions_subscription_record()
+    {
+        host.On(Ops.SessionGet, data => Make.Session() with { Queue = new SessionQueue(true, 4, []) });
+        var card = new SessionCardViewModel(Make.Session(), Context());
+        try
+        {
+            await card.Queue.RefreshAsync();
+            Assert.Equal("4", card.Queue.Badge);
+            Assert.Contains("4 queued messages", card.RowLabel);
+            Assert.Null(card.Session.Queue);
+            var sent = Assert.Single(host.Sent(Ops.SessionGet));
+            Assert.Equal(card.Id, sent.GetProperty("id").GetString());
+            Assert.Equal("queue", sent.GetProperty("include").GetString());
+            card.Update(Make.Session());
+            Assert.True(card.Queue.ShowBadge);
+            await connection.CallAsync(FakeHost.Barrier);
+            Assert.Single(host.Sent(Ops.SessionGet));
+        }
+        finally { card.Detach(); }
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    public async Task Queue_malformed_reads_clear_previous_snapshot_and_allow_explicit_refresh(string malformed)
+    {
+        var snapshot = Make.Session() with
+        {
+            Queue = new SessionQueue(true, 2, [new("request", "Agent", Make.T0, 1, "normal", 4, "Text")])
+        };
+        object response = snapshot;
+        host.On(Ops.SessionGet, _ => response);
+        var card = new SessionCardViewModel(Make.Session(), Context());
+        try
+        {
+            await card.Queue.RefreshAsync();
+            Assert.Equal("2", card.Queue.Badge);
+            Assert.Single(card.Queue.Messages);
+            response = JsonSerializer.Deserialize<JsonElement>(malformed);
+            await card.Queue.RefreshAsync();
+            Assert.False(card.Queue.ShowBadge);
+            Assert.Empty(card.Queue.Messages);
+            Assert.Contains("Couldn't load", card.Queue.Note);
+            response = snapshot;
+            await card.Queue.RefreshAsync();
+            Assert.Equal("2", card.Queue.Badge);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task Queue_groundwork_does_not_read_or_change_unopted_cards()
+    {
+        host.On(Ops.SessionGet, _ => Make.Session() with { Queue = new SessionQueue(true, 9, []) });
+        var ctx = Context();
+        var current = true;
+        ctx.Current = () => current;
+        var session = Make.Session();
+        var card = new SessionCardViewModel(session, ctx);
+        try
+        {
+            const string label = "A session, Idle, danswett/agent-bridge, 5m, Test PC";
+            Assert.Equal(label, card.RowLabel);
+            await connection.CallAsync(FakeHost.Barrier);
+            Assert.Empty(host.Sent(Ops.SessionGet));
+            foreach (var confirmed in new[] { false, true, true })
+            {
+                current = confirmed;
+                card.Update(session);
+                card.CurrentChanged();
+                clock.Advance(TimeSpan.FromSeconds(1));
+                card.RefreshTimes();
+                await connection.CallAsync(FakeHost.Barrier);
+                Assert.Empty(host.Sent(Ops.SessionGet));
+                Assert.False(card.Queue.ShowBadge);
+                Assert.Equal(label, card.RowLabel);
+            }
+        }
+        finally { card.Detach(); }
+    }
+
     [Theory]
     [InlineData(false, false, false, false, false)]
     [InlineData(false, true, false, false, true)]
@@ -374,6 +456,24 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Equal("\"Count\": expected a number.", q.Error);
         Assert.True(q.Fields[1].Invalid);
         Assert.Empty(host.Sent(Ops.SessionAnswer));
+    }
+
+    // Owner decision (Nov 23): a required multi-select needs at least one choice, for every agent.
+    [Fact]
+    public void A_required_multi_with_nothing_ticked_is_not_sent_and_names_the_field_and_one_ticked_is_built()
+    {
+        var q = Question(Make.Form(new Field { Name = "toppings", Title = "toppings", Type = FieldType.Multi, Options = [new Option("x"), new Option("y")], Required = true }));
+
+        q.Send();
+
+        Assert.Equal("\"toppings\" needs an answer.", q.Error);
+        Assert.True(q.Fields[0].Invalid);
+        Assert.Empty(host.Sent(Ops.SessionAnswer));
+
+        q.Fields[0].Options[1].IsSelected = true;
+        var (answer, problem, _) = q.Build();
+        Assert.Null(problem);
+        Assert.Equal("""["y"]""", answer.Fields!["toppings"].GetRawText());
     }
 
     [Fact]

@@ -960,6 +960,280 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(4, SignInsSent());
     }
 
+    // Stuck-prompt owner decision B1 (fleet-session-registry.md, "Host-side evidence producer"): a launched agent waiting on a folder-trust
+    // answer is told to the owner by the host itself after TrustWaitAfter (2 minutes), once per question, in the existing needs-you class and
+    // question kind, in host-built words with nothing the agent said and no folder.
+    static TrustQuestion TrustAsk(string id, DateTimeOffset? at = null) => new()
+    {
+        Id = id, Agent = "claude", Kind = AgentKind.Claude, Label = "Claude", Workspace = "App", Folder = @"C:\private\folder",
+        Warning = "private agent warning", AskedAt = at ?? T, Answerable = false,
+    };
+
+    [Fact]
+    public async Task A_folder_trust_question_waiting_two_minutes_sends_one_host_built_needs_you_notice_per_device_and_not_again()
+    {
+        Start();
+        Subscribe(Phone);
+        Subscribe(Laptop);
+        var asks = new List<TrustQuestion> { TrustAsk("t1") };
+        notifier.TrustQuestions = () => asks;
+        await After(TimeSpan.FromSeconds(119));
+        Assert.Empty(sender.Sent);
+
+        await After(TimeSpan.FromSeconds(1));
+
+        var sent = Received();
+        Assert.Equal([Phone, Laptop], sent.Select(r => r.Device).Order());
+        var (_, n, ttl, urgency, topic) = sent.Single(r => r.Device == Phone);
+        Assert.Equal(("Claude on DEV needs a folder-trust answer", "A launched session is waiting for a folder-trust answer"),
+            (n.GetProperty("title").GetString(), n.GetProperty("body").GetString()));
+        var data = n.GetProperty("data");
+        Assert.Equal(("question", "needsYou", Machine), (Kind(n), data.GetProperty("class").GetString(), data.GetProperty("machine").GetString()));
+        Assert.Equal($"https://danswett.github.io/agent-bridge/app/?host={Machine}&needsyou=1", n.GetProperty("navigate").GetString());
+        Assert.Equal((86400, "high"), (ttl, urgency));
+        // Nothing the agent said and nothing of the folder, in the notice or its tag.
+        Assert.DoesNotContain("private", n.GetRawText(), StringComparison.Ordinal);
+        Assert.False(n.TryGetProperty("silent", out _));
+
+        await After(TimeSpan.FromHours(3));
+        Assert.Equal(2, sender.Sent.Count);
+    }
+
+    // #4742: a question the host no longer reads stays listed for hours. It is told once or not at all: nagging is worse than silence.
+    [Fact]
+    public async Task A_question_that_stays_listed_after_the_host_stopped_reading_it_sends_no_further_notice()
+    {
+        Start();
+        Subscribe(Phone);
+        var asks = new List<TrustQuestion> { TrustAsk("t1") };
+        notifier.TrustQuestions = () => asks;
+        await After(TimeSpan.FromMinutes(2));
+        Assert.Single(sender.Sent);
+
+        // The same question, now unread, and one never listed while it was followed (Bypass Permissions, hooks review).
+        asks = [TrustAsk("t1") with { WasAskingAt = T }, TrustAsk("w1", T.AddSeconds(1)) with { WasAskingAt = T }];
+        await After(TimeSpan.FromHours(3));
+
+        Assert.Single(sender.Sent);
+    }
+
+    // #4742: a window that can't be read in full gives its question a new id on every look. The notice is the launch's, not the id's.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_launch_whose_question_has_a_new_id_on_every_look_is_told_once_even_across_a_look_that_missed_it(bool connected)
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Connected = connected;
+        var (look, seen) = (0, true);
+        notifier.TrustQuestions = () => seen ? [TrustAsk($"look-{++look}")] : [];
+        for (var minute = 0; minute < 10; minute++) { await After(TimeSpan.FromMinutes(1)); }
+        seen = false;
+        await After(TimeSpan.FromMinutes(1));
+        (seen, sender.Connected) = (true, true);
+        for (var minute = 0; minute < 10; minute++) { await After(TimeSpan.FromMinutes(1)); }
+
+        Assert.Single(sender.Sent);
+    }
+
+    // Session watch S2 (docs/design/session-watch.md): ONE host-built digest per machine per pass, in the existing needs-you class and
+    // question kind (the pair the folder-trust notice uses), visible and never silent, one slot per device so a newer digest replaces
+    // an older one that has not gone yet.
+    [Fact]
+    public async Task A_watch_digest_sends_one_visible_needs_you_notice_per_device_in_the_question_kind()
+    {
+        Start();
+        Subscribe(Phone);
+        Subscribe(Laptop);
+
+        notifier.NotifyWatch("2 sessions need you", "2 waiting at a prompt: a, b");
+        await After(TimeSpan.FromSeconds(1));
+
+        var sent = Received();
+        Assert.Equal([Phone, Laptop], sent.Select(r => r.Device).Order());
+        var (_, n, ttl, urgency, topic) = sent.Single(r => r.Device == Phone);
+        Assert.Equal(("2 sessions need you", "2 waiting at a prompt: a, b"), (n.GetProperty("title").GetString(), n.GetProperty("body").GetString()));
+        var data = n.GetProperty("data");
+        Assert.Equal(("question", "needsYou", Machine), (Kind(n), data.GetProperty("class").GetString(), data.GetProperty("machine").GetString()));
+        Assert.Equal($"https://danswett.github.io/agent-bridge/app/?host={Machine}&needsyou=1", n.GetProperty("navigate").GetString());
+        Assert.Equal("high", urgency);
+        Assert.False(n.TryGetProperty("silent", out _));
+    }
+
+    [Fact]
+    public async Task A_device_that_does_not_want_questions_gets_no_watch_digest()
+    {
+        Start();
+        Subscribe(Phone, notify: Filters(questions: false));
+        Subscribe(Laptop);
+
+        notifier.NotifyWatch("1 session needs you", "1 waiting at a prompt: a");
+        await After(TimeSpan.FromSeconds(1));
+
+        Assert.Equal(Laptop, Assert.Single(Received()).Device);
+    }
+
+    [Fact]
+    public async Task A_newer_watch_digest_replaces_one_that_has_not_gone_yet()
+    {
+        Start();
+        Subscribe(Phone);
+
+        notifier.NotifyWatch("1 session needs you", "1 waiting at a prompt: a");
+        notifier.NotifyWatch("2 sessions need you", "2 waiting at a prompt: a, b");
+        await After(TimeSpan.FromSeconds(1));
+
+        Assert.Equal("2 sessions need you", Assert.Single(Received()).Notification.GetProperty("title").GetString());
+    }
+
+    // Quality, #4335 (mutation survivors): the digest's own slot, tag, topic and time to live, its right to be sent at all, and that it wakes the pump.
+    [Fact]
+    public async Task A_watch_digest_has_its_own_tag_topic_and_the_question_time_to_live_and_a_newer_one_keeps_the_same_slot()
+    {
+        Start();
+        Subscribe(Phone);
+
+        notifier.NotifyWatch("1 session needs you", "1 waiting at a prompt: a");
+        await After(TimeSpan.FromSeconds(1));
+        notifier.NotifyWatch("2 sessions need you", "2 waiting at a prompt: a, b");
+        await After(TimeSpan.FromSeconds(1));
+
+        var sent = Received();
+        Assert.Equal(2, sent.Count);
+        Assert.All(sent, r => Assert.Equal(($"{Machine}:~watch", 86400, PushNotice.Topic(Machine, "~watch")), (r.Notification.GetProperty("tag").GetString(), r.Ttl, r.Topic)));
+        Assert.NotEqual(PushNotice.Topic(Machine, "~needsyou"), sent[0].Topic);
+    }
+
+    // A digest never replaces a notice that has not gone yet: the folder-trust one (its own key) and a session question (its own key).
+    [Fact]
+    public async Task A_watch_digest_never_replaces_a_pending_folder_trust_or_question_notice()
+    {
+        Start();
+        Subscribe(Phone);
+        notifier.TrustQuestions = () => [TrustAsk("t1")];
+        source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
+        await After(TimeSpan.FromSeconds(2));
+        sender.Connected = false;
+        source.Upsert(S("s2", SessionStatus.Waiting, question: Q("q2")));
+        await After(TimeSpan.FromMinutes(2));
+        var queued = notifier.Pending;
+        Assert.True(queued >= 2, "the trust notice and the second question are waiting");
+
+        notifier.NotifyWatch("1 session needs you", "1 waiting at a prompt: a");
+        Assert.Equal(queued + 1, notifier.Pending);
+        sender.Connected = true;
+        await After(TimeSpan.FromMinutes(1));
+
+        var titles = Received().Select(r => r.Notification.GetProperty("title").GetString()).ToList();
+        Assert.Contains("1 session needs you", titles);
+        Assert.Contains("Claude on DEV needs a folder-trust answer", titles);
+        Assert.Equal(2, titles.Count(x => x == "Fix the login"));
+    }
+
+    [Fact]
+    public async Task A_watch_digest_is_not_queued_for_a_device_whose_person_grant_has_been_revoked()
+    {
+        using var host = P256KeyPair.Generate();
+        using var person = P256KeyPair.Generate();
+        var pins = Enforce(host, person).Store;
+        Start();
+        var peer = PinnedPeer(person);
+        Subscribe(peer.Device, peer: peer);
+        Assert.Single(store.All);
+
+        pins.Revoke(person.Public);
+        notifier.NotifyWatch("1 session needs you", "1 waiting at a prompt: a");
+        Assert.Equal(0, notifier.Pending);
+        await notifier.PumpAsync();
+
+        Assert.Equal(0, notifier.Pending);
+        Assert.Empty(sender.Sent);
+    }
+
+    [Fact]
+    public async Task A_watch_digest_wakes_the_running_pump_by_itself()
+    {
+        Start();
+        Subscribe(Phone);
+        notifier.Start();
+        await Task.Delay(300);
+
+        notifier.NotifyWatch("1 session needs you", "1 waiting at a prompt: a");
+        for (var i = 0; i < 100 && sender.Sent.Count == 0; i++) { await Task.Delay(50); }
+
+        Assert.Single(sender.Sent);
+        await notifier.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A_trust_question_answered_in_time_sends_nothing_and_a_later_question_is_a_new_episode()
+    {
+        Start();
+        Subscribe(Phone);
+        var asks = new List<TrustQuestion> { TrustAsk("t1") };
+        notifier.TrustQuestions = () => asks;
+        await After(TimeSpan.FromSeconds(90));
+        asks.Clear();
+        await After(TimeSpan.FromMinutes(5));
+        Assert.Empty(sender.Sent);
+
+        asks.Add(TrustAsk("t2", time.GetUtcNow()));
+        await After(TimeSpan.FromSeconds(119));
+        Assert.Empty(sender.Sent);
+        await After(TimeSpan.FromSeconds(1));
+        Assert.Single(sender.Sent);
+    }
+
+    [Fact]
+    public async Task With_no_device_to_tell_a_waiting_trust_question_says_nothing_and_the_first_device_to_subscribe_hears_it()
+    {
+        Start();
+        notifier.TrustQuestions = () => [TrustAsk("t1")];
+        await After(TimeSpan.FromMinutes(10));
+        Assert.Empty(sender.Sent);
+
+        Subscribe(Phone);
+        await After(TimeSpan.Zero);
+
+        Assert.Single(Received(), r => r.Device == Phone);
+    }
+
+    // The pump's return value is how long the host's loop sleeps before looking again. A trust question raises no session event, so the loop must wake
+    // on its own, every half minute, but only while this host can launch (the hook is set): otherwise an idle notifier sleeps until something happens.
+    [Fact]
+    public async Task The_pump_asks_to_be_woken_within_half_a_minute_only_while_the_trust_hook_is_set()
+    {
+        Start();
+        Assert.Equal(Timeout.InfiniteTimeSpan, await notifier.PumpAsync());
+        notifier.TrustQuestions = () => [];
+        Assert.Equal(TimeSpan.FromSeconds(30), await notifier.PumpAsync());
+        notifier.TrustQuestions = null;
+        Assert.Equal(Timeout.InfiniteTimeSpan, await notifier.PumpAsync());
+    }
+
+    [Fact]
+    public async Task A_trust_question_that_raises_no_session_event_is_told_by_a_loop_that_sleeps_only_as_long_as_the_pump_asks()
+    {
+        Start();
+        Subscribe(Phone);
+        var asks = new List<TrustQuestion>();
+        notifier.TrustQuestions = () => asks;
+        var wait = await notifier.PumpAsync();
+        asks.Add(TrustAsk("t1", time.GetUtcNow()));
+        var asked = time.GetUtcNow();
+        // The host's loop, on the fake clock: sleep what the pump says, pump again, with no session event at all.
+        while (sender.Sent.Count == 0 && time.GetUtcNow() - asked < TimeSpan.FromMinutes(5))
+        {
+            Assert.InRange(wait, TimeSpan.Zero, TimeSpan.FromSeconds(30));
+            time.Advance(wait);
+            wait = await notifier.PumpAsync();
+        }
+        Assert.Single(sender.Sent);
+        // Not before two minutes, and no later than the two minutes plus one sleep.
+        Assert.InRange(time.GetUtcNow() - asked, TimeSpan.FromMinutes(2), TimeSpan.FromSeconds(150));
+    }
+
     [Fact]
     public async Task Once_every_session_is_signed_in_again_a_waiting_sign_in_notice_is_withdrawn_and_the_next_failure_notifies_at_once()
     {

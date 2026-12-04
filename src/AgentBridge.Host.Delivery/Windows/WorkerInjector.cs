@@ -325,7 +325,7 @@ public sealed class WorkerInjector : IConsoleInjector
 
     internal sealed class ReplyWriteEvidence(KeyPlan plan)
     {
-        readonly bool supported = plan.Sends is [{ Submit: SubmitKey.None }, { Text.Length: 0, Submit: SubmitKey.Enter or SubmitKey.Queue }];
+        readonly bool supported = plan.Sends is [{ Submit: SubmitKey.None }, { Text.Length: 0, Submit: SubmitKey.Enter or SubmitKey.Queue or SubmitKey.Tab }];
         int? text;
         bool? enter = false;
         bool writingText, writingEnter;
