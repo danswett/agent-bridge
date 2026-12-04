@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using AgentBridge.Host.Core;
@@ -821,6 +822,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return result with
         {
             Trust = null,
+            Code = null,
             Reason = result.Outcome == LaunchOutcome.Busy
                 ? "a launch on this machine is waiting for a person at the machine; try again in a few minutes"
                 : result.Trust is not null ? "the launched session is waiting for a person at the machine"
@@ -1474,8 +1476,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 if (credentialIssued) { credentials!.Abandon(launchId); }
                 provenance.Abandon(key);
-                log($"launch {Short(key)}: {plan.Launcher.Label} could not be started: {e.GetType().Name}");
-                return new LaunchResult(LaunchOutcome.Failed, $"{plan.Launcher.Label} couldn't be started") { Launched = launched };
+                var (code, detail) = e switch
+                {
+                    Win32Exception { NativeErrorCode: 2 } or FileNotFoundException =>
+                        ("executableNotFound", ": the launch executable was not found"),
+                    Win32Exception { NativeErrorCode: 3 or 267 } or DirectoryNotFoundException =>
+                        ("pathNotFound", ": a launch path was not found"),
+                    Win32Exception { NativeErrorCode: 5 } or UnauthorizedAccessException =>
+                        ("accessDenied", ": access to a launch resource was denied"),
+                    _ => ("processStartFailed", ""),
+                };
+                log($"launch {Short(key)}: {plan.Launcher.Label} could not be started: code={code}");
+                return new LaunchResult(LaunchOutcome.Failed, $"{plan.Launcher.Label} couldn't be started{detail}") { Code = code, Launched = launched };
             }
             if (credentialIssued) { credentials!.Bind(launchId, started.ProcessId, started.StartedAt); }
             if (claim is not null) { attachments!.Consume(claim); handed.Value = true; }
