@@ -695,7 +695,7 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         Assert.False(evidence.Passed);
     }
 
-    // HA retirement row 5 (approvals): only a device that holds a current person pin can answer. A device with no
+    // HA retirement row 5 (approvals), with pin enforcement enabled: only a current person pin can answer. A device with no
     // current pin (never pinned, pin revoked, pin expired) has its channel closed by the host; a service pin gets
     // the role refusal. Nothing is typed in either case. The person case is the control: the same request is
     // delivered, so the refusals are the pin and not a broken fixture.
