@@ -262,6 +262,9 @@ security boundary. An agent or credentialed connection, including a revoked one,
 one outstanding per script, voided by any change to the script's credentials (see
 [script-credentials.md](../design/script-credentials.md) section 5). `scripts.list` returns each script's name, scope, latest expiry,
 live count, `launch:fleet` tick and, when it has authenticated since the host started, `lastUse`; never a token, hash, path or id.
+`scripts.add` from the app may also carry `"task"` (such as `\Slipgates\dispatcher`), `"files"` (the extra files to pin) and `"shown"` (every file the person was shown, in pin order: the launcher,
+the program, its script, then the extras): the host pins through the task reader and refuses unless the files it reads now are exactly `"shown"` (a task press with no
+`"shown"` is refused). The host command line cannot bind a task. See [script-credentials-run.md](../design/script-credentials-run.md) sections 4 and 8.
 See [host-config.md](../host-config.md#script-credentials-at-the-machine) for names, limits and exit codes. Add returns
 `{ "id", "principal", "scope", "expiresAt", "path" }`, never a token. Revoke returns `{ "name", "revoked": true }` after removing both
 rotations from the running and persisted store; an unknown name is an error. An `attempted` audit entry precedes each accepted press;
@@ -284,15 +287,34 @@ It is accepted only when the token matches a live credential (compared in consta
 caller's ancestry was read in full, and the credential's root process, with the same start time,
 is among the caller's ancestors. Anything else is refused, and a token presented from outside its
 session is logged as `credential presented from outside its session`. `AGENT_BRIDGE_SESSION` is
-never proof. The reply is `{ "principal": "agent:<machine>/<session>", "scope": "read" }`.
+never proof. The reply is
+`{ "principal": "agent:<machine>/<session>", "scope": "read", "expiresAt": "<time>" }`; `expiresAt` is when this credential
+stops being accepted unless renewed, below (additive: an older host sends none).
+
+A token no live record holds is refused `refused: no live credential matches that token`, the same words whether the host
+never knew it or knows how it ended: a caller learns nothing more. The host log line for that refusal adds the caller's chain
+(pids and image file names) and, when known, how the record ended (expired, replaced at a resume, relaunch, adoption or
+rotation, its process had ended, or revoked), its time, credential id and principal, never the token or its hash. Those
+endings are the newest 256, kept in `agent-credentials-ended.json` beside the store: it admits nothing, and the store carries
+on if it fails. If it can't be read at host start the list starts empty, so a refusal for an earlier ending logs the shorter
+line. If it can't be written, new endings stay in memory and are logged in full; a later write that succeeds saves the whole
+list (still the newest 256), and what no write has saved is lost when the host restarts. When the token's session record is
+still held and unexpired and its bound session process has ended, a hello that passes the ancestry check is refused
+`...: the session's process has ended` and the record removed. An expired record is removed first, and a record may already
+be gone (issuing a session credential removes those whose process has ended, as does the next request on that session's open
+connection that checks its credential): the answer is then `refused: no live credential matches that token`. A hello whose
+bound session process the host only cannot read is refused `...: the session's process could not be read` and the record kept.
 
 A script credential (`kind` `script`) refuses an agent in its caller's ancestry. Unbound, it needs
-that ancestry read in full, so a scheduled task (SYSTEM service host) is refused. Minted with
-`--task`, it needs the Scheduler-reported engine of a running instance of that task (same pid and
-start) among the ancestors, read in full up to it, and the task and files unchanged and writable
-only elevated; that chain is read again at `agent.hello`, not taken from connect
+that ancestry read in full, so a scheduled task (SYSTEM service host) is refused. The app's
+confirmed `scripts.add` press can bind one with `task`, `files` and `shown`, as above; the host
+command line cannot bind a task. The Windows host uses `WindowsScriptTaskReader` to pin an
+administratively locked, `InteractiveToken` task and its files, refusing if the pinned list
+differs from what the person was shown. A bound credential is accepted only with the
+Scheduler-reported engine of a running instance of that task (same pid and start) among the
+ancestors, read in full up to it, and the task and files unchanged and writable only elevated.
+Those checks and the ancestry read run again at `agent.hello`, not just at connect
 ([design/script-credentials.md §6](../design/script-credentials.md#6-limits-and-what-holds-them), rule 3).
-Until the Windows Scheduler reader and `--task` land, every bound credential is refused.
 
 This is a safety rail, not a boundary: a same-user process that spoofs its parent or joins the
 session's Job object gets through (design/agent-principals.md §3.4). A new credential for a
@@ -300,6 +322,19 @@ session replaces its old one, so a resumed session's old token is dead. This sli
 holds a credential; what each scope may do, and minting at launch, follow in later slices. Until
 then an agent connection is refused the acting ops exactly as before.
 
+### Renewing: `agent.renew`
+
+`{ "id": 3, "op": "agent.renew", "data": {} }` after `agent.hello` replies `{ "principal", "scope", "expiresAt", "renewed" }`,
+never a token; `data` is not read (any shape, nothing widened). Rules: design/agent-principals.md §3.3. `renewed` is `false`,
+nothing written, when there is too little to gain. Refused with nothing changed: `this connection has no agent credential`,
+`this scope is not renewable`, `the credential is no longer live`, `the credential store is unavailable`, `the caller could not
+be read again`, the `agent.hello` binding reasons, `the session's process has ended or could not be read`, `the renewal policy
+could not be read`, `the renewal could not be saved`, or an unwritable audit log. It removes no ended record; an older host
+refuses the op. host.log records a renewal (id, principal, old and new expiry) and a refusal (reason, id, principal); the audit
+log gets `attempted` before the store is written, then `accepted`, or `refused` on a connection that said hello. A script never
+reaches the op: the script scope gate answers first, `refused: script credentials have read+reply scope: only fleet.list,
+fleet.find and agent.send are allowed; a script cannot raise its own scope`, with host.log `refused script.operation from
+<principal>: ...` and a refused `script.operation` audit row.
 ### Adopting a session the host did not launch
 
 Windows only, local pipe only: none of these ops is served or offered over the relay.
@@ -357,6 +392,32 @@ one that expired, one never sent) is refused. A pipe launch that was launching w
 is `failed` with code `restarted`, and one still queued is `failed` with code `unconfirmed`
 (`AgentPipeLaunch.Restore`, at host start), so neither is ever launched again.
 
+### `fleet.resume` (#4318)
+
+**On HOLD:** a person's supported ticked launch can mint the required depth-0 `read+reply+launch` credential, but
+`agents.resume.roles` must stay unset/empty until trusted own-lane enforcement exists; the tick grants no lane isolation.
+No enabling step is authorized. See [agent-resume.md](../design/agent-resume.md).
+
+`{ "version": 1, "request": "<uuid>", "session": "<full session id>" }`, only from a live agent session credential (not a script, the
+app or the CLI), at depth 0 and not adopted, whose own recorded launch role is listed in `agents.resume.roles`. It resumes an ended
+fleet worker in place with its recorded launch settings; a running session is refused, never restarted. Receipt:
+`{ request, outcome, reason?, sessionId? }`, `outcome` being `resumed`, `refused` or `unconfirmed`. Reasons:
+
+| Reason | When |
+|---|---|
+| `bad-argument` | The request is not that shape |
+| `policy` | The caller fails the credential or role check, the host settings are unreadable or have problems, there are no recorded launch settings, or the launcher refused |
+| `kill-switch` | `delivery.readOnly` is set, or `agents.enabled` or `launch.enabled` is off. A host held because agent-ha-bridge is active answers `policy` |
+| `scope` | The caller's own session; a caller or session excluded by its id; an excluded workspace; a workspace not approved; or not a fleet-launched session |
+| `running` | The session is running |
+| `busy` | The launcher is busy; a repeat of the same request id is tried again |
+| `failed` | With `unconfirmed`: the launcher did not confirm the start |
+| `audit-unavailable` | With `unconfirmed`: the audit row or a file could not be written or read |
+
+A repeat of a request id returns the remembered first answer (the host keeps the last 256) and writes no new audit row. A `busy`
+or `bad-argument` answer is not remembered. If the first reply was `audit-unavailable` because the audit row could not be written,
+the repeat returns the outcome the resume really had. A refusal is returned even if its audit row cannot be written.
+
 ### `fleet.list` and `fleet.find`
 
 Agent-only reads of the account's cross-machine session list, on a connection that has passed `agent.hello` with at least the `read` scope. Described in [agent-operations.md](agent-operations.md).
@@ -374,7 +435,9 @@ reauthenticate to widen scope, or fall back to person authority after expiry or 
 The sender is always the connection's credential (a non-Windows host, or one without agent credentials, answers
 `refused: agent.send isn't available on this host`; with the mode off or no sender wired, an agent
 connection gets the `off` outcome below): any `principal` or other extra field in the request is
-ignored.
+ignored. Optional `priority: "urgent"` requires a nonblank `reason` of at most 256
+characters without controls; absent priority means normal. These fields are
+forwarded, never trusted as authority. See the [product send command](agent-lite.md#product-send-command-partial-urgent-slice).
 
 ```json
 { "id": 2, "op": "agent.send", "data": { "machine": "<device ID>", "session": "<session node>", "text": "..." } }
@@ -406,6 +469,13 @@ sender, which answers
 | `unconfirmed` | sent, but no acknowledgement; it may or may not have arrived, and a queued prompt may still be taken later | terminal: never resent, no Home Assistant fallback (docs/message-delivery.md, "Busy sends to Claude") |
 | `off` | the mode is off, killed, or no sender is wired; no channel was opened | legacy fallback to Home Assistant |
 
+`refused` with `laneStopped` means the enabled lane's pump is stopped or globally
+faulted and this call accepted no new offer, whether cold or already built. The receiver
+forwards this code unchanged. It is final: never retry or fall back to Home
+Assistant, which would bypass the stopped lane. An already built lane preserves
+authenticated prior UUID outcomes; a cold stopped lane does not open history,
+so its refusal says nothing about an earlier attempt.
+
 A script's credential is checked against the host's stable machine ID even while the
 relay is detached. A live, correctly bound script sending to a pinned peer then receives
 `undeliverable`, not `refused/credential`; expired, revoked or misbound credentials remain refused.
@@ -430,6 +500,39 @@ is recorded as `unconfirmed` before being rethrown, without logging exception te
 delivery cannot be established. If that terminal append fails, `auditUnwritable`
 takes precedence over the sender error.
 See [the audit log](../host-config.md#the-agent-audit-log).
+
+### `agent.receipt` (AP5-lite)
+
+Pipe foundation A is merged; sender B is **NOT YET BUILT**, so normal hosts refuse this op as unavailable.
+The lookup/result contract below specifies the separate sender slice, not rollout clearance.
+
+Windows only, pipe only, after `agent.hello` with a live session credential;
+script credentials are refused. The connection alone selects the principal:
+extra body fields cannot select a caller, target or text. Missing credentials,
+receipt support or Windows support refuses `agent.receipt isn't available on this host`;
+a connection without a live hello credential is refused before lookup.
+
+```json
+{ "id": 3, "op": "agent.receipt", "data": { "request": "<agent.send request UUID>" } }
+```
+
+`request` must be a canonical lowercase hyphenated GUID, else `refused: badRequest`.
+Sender B must look up only this credential's still-retained unconfirmed send; an
+unknown, expired or other credential's id is refused locally as `refused: unknownRequest`.
+No text may be retained or resent. Reply: `{ "outcome", "code", "request" }`, with
+`delivered`, `refused` (the recorded nonempty refusal code), `pending`, `queued`,
+`unconfirmed`, `in-flight` or `unknown`. A lookup failure must return `unknown` with
+`lookup:<reason>`; a receiver with no record returns `unknown` without a code.
+Neither is a recorded refusal, proof of non-delivery or permission to resend,
+reoffer or fall back to Home Assistant. See [receipt semantics](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3).
+
+With receipt support supplied, after caller/input validation an `attempted` audit
+must succeed before lookup. A terminal audit records the reply outcome, `refused`
+for no own record, or `unknown` before rethrowing an exception/cancellation.
+Both use the same local attempt id and connection principal; neither stores text.
+An unwritable attempt or terminal audit fails closed as `refused: auditUnwritable`,
+never a successful receipt. Older hosts with no op also fail closed; absence of
+support learns nothing about delivery. Fleet-tool slice 3 remains **DEFERRED**.
 
 ### The MCP server (`mcp/`)
 
@@ -467,8 +570,8 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `host.signIn.cancel` | none | `SignInStatus` as it is; the flow then ends, reported by a `host.status` event |
 | `host.settings` | `{ "remoteApproval"?: bool, "remoteFolderTrust"?: bool, "remoteFolderTrustDevices"?: [device id], "remoteFolderTrustDevicesWas"?: [device id], "devBoxKeepAwake"?: bool, "phoneSignIn"?: bool, "name"?: string }` (`remoteFolderTrust`, `remoteFolderTrustDevices`, which replaces the whole list, and `devBoxKeepAwake` (`devBox.keepAwake`, on a Dev Box) apply at once; the rest at the next start). A `devBoxKeepAwake` change is refused, leaving the file as it was, when the saved `config.json` would not read back with it (another setting the host rejects reads as keep-awake off). `remoteFolderTrustDevicesWas` is the list the new one was made from. If the saved list differs (as a set), because another app or a person's terminal changed it in the meantime, nothing in the request is changed and `conflict` is true. A device revoked elsewhere is therefore never approved again from a list read before. On a conflict, read the list again and make the change from that | `{ "settings": HostSettingsView, "restartRequired": bool, "conflict"?: bool }`. Written to the profile's `config.json`; read when the host starts. `name: ""` removes the name |
 | `host.restart` | none | `{ "restarting": true }`, then the host stops, and once it has finished (every disposal done, the profile's lock let go, however long that takes) is replaced and exits. Started any earlier, the replacement could give up waiting for the lock and leave no host at all (#239). A host run by the logon task's launcher (`agent-bridge-hostw`) exits with code 75 and the launcher starts the replacement, which it keeps watching for crashes (#106); any other host starts its own replacement |
-| `host.stop` | none | `{ "stopping": true }`, then the host exits |
-| `host.probes.hold` | none | `{ "busy": bool, "why"?: string }`. The app is about to stop the host, or replace it with an update (#238): for the next 15 minutes, extended by each call, the host starts no usage probe whose process goes with it (Codex's standalone app-server), and `busy` says whether one is still answering or within its grace after the last answer. The app stops the host only once it is not, so the probe's standard input is never cut mid-refresh; a failed or refused call, or a host still busy after 11 minutes, is not stopped at all. Only `unknown op` (an older host, which runs no such probe) lets the stop go on. Refused to anything but the app |
+| `host.stop` | `{ "abandonUsageProbes"?: bool }` (default false) | `{ "stopping": true }`, then the host exits. Only an update sets `abandonUsageProbes`: after the delivery/typing stop lease is acquired, shutdown skips waiting for standalone usage probes. Ordinary Stop retains its drain. Older hosts ignore this field and can still exceed the app's 10 s exit timeout while a probe drains |
+| `host.probes.hold` | none | `{ "busy": bool, "why"?: string }`. For the next 15 minutes, extended by each call, the host starts no usage probe whose process goes with it (Codex's standalone app-server), and `busy` says whether one is still answering or within its grace after the last answer. Ordinary Stop, Restart and nonlocal installs wait until it is not; a failed or refused call, or a host still busy after 11 minutes, is not stopped at all. Only `unknown op` (an older host, which runs no such probe) lets that stop go on. Local Restart to update skips this call, including other profiles' probe holds; older hosts' shutdown drain can still make an install fail and retry ([app-windows.md](../app-windows.md)). Refused to anything but the app |
 | `host.relay.account` | `{ "device"?: device id }`: the app's own relay device id, so the host never accepts a management command from the app beside it (#801); an older app sends nothing | `{ "relay", "token", "accountId", "login" }`: the account this host signed in to, and the relay that issued it, so the app can reach the account's other machines through the relay as a device of its own (kind `app`, with its own key) without a second sign-in. `token` is a bearer credential for that relay only. Fails with `this host is not signed in to the relay` before a sign-in, and on a `--local-only` host |
 | `manage.*` | any | Refused to every caller, the app included: `managing a machine from another device goes through the relay; on this machine, use the app's Settings`. Managing a machine from another device ([v1-sessions.md](v1-sessions.md#managing-a-machine)) is through the relay only, so the #67 guard on `host.restart` and `host.stop` gains no way around it |
 | `host.update.report` | `{ "state": UpdateState, "taken"?: [request], "carriesUpdateNow"?: bool }`: what the app's updater is doing, the presses in `updateAsks` it has taken on, and whether it can carry out an Update now (#1159; absent from an older app, whose machine then offers none, `updateNowWhy` `old-app`) ([v1-update.md](v1-update.md)) | `{ "ok": true }`. The host serves the state to the account's other devices (`update.*`) until the app's connection closes, then says the app is not running, and drops the presses taken from `updateAsks`. `canUpdateNow`, `updateNowWhy`, `updateNowAt` and `busy` are the host's own, and dropped from what the app reports. Refused to anything but the app: `only the Slipgates app beside this host reports its updates, and takes other devices' presses of Install` |

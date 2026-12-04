@@ -16,7 +16,7 @@ public sealed class McpToolException(string message, McpFailure kind = McpFailur
 // The MCP server's one connection to the host's local pipe, with the authority of the agent session that started it and nothing more:
 // it says hello and, with that session's own AGENT_BRIDGE_TOKEN, agent.hello. It never uses the app's or a person's authority; the host
 // classes it by ancestry as an agent, and refuses the app-only ops. It holds no relay credential and writes nothing to disk.
-public sealed class McpHost : IMcpCalls, IAsyncDisposable
+public sealed class McpHost : IMcpConnection, IAsyncDisposable
 {
     public static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
     // What of the host's own words reaches an agent in an exception message (#4450): at most this many characters, flattened, with anything token-shaped redacted.
@@ -43,6 +43,7 @@ public sealed class McpHost : IMcpCalls, IAsyncDisposable
     // The agent principal the host accepted, or null: an unattributed connection, for which the host decides what is allowed.
     public string? Principal { get; }
     public bool Has(string capability) => capabilities.Contains(capability);
+    public bool IsOpen => channel.IsOpen;
 
     public static string? TokenFrom(Func<string, string?> env) => env("AGENT_BRIDGE_TOKEN") is { } t && !string.IsNullOrWhiteSpace(t) ? t.Trim() : null;
 
@@ -127,7 +128,7 @@ public sealed class McpHost : IMcpCalls, IAsyncDisposable
     static readonly System.Text.RegularExpressions.Regex AnsiSequence = new(@"\u001B\[[0-9;?]*[ -/]*[@-~]", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     static readonly System.Text.RegularExpressions.Regex TokenShaped = new(@"abat1_[A-Za-z0-9_\-]+|[A-Za-z0-9_\-+/]{32,}={0,2}", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-    static readonly System.Text.RegularExpressions.Regex Uuid = new(@"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    internal static readonly System.Text.RegularExpressions.Regex Uuid = new(@"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     static McpToolException Unreachable() => new($"The {Product.HostName} is not reachable.", McpFailure.Unavailable);
 

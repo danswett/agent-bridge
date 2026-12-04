@@ -66,6 +66,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-pages-quality-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/AgentBridge.Quality/*.csproj', '**/Directory.*', '**/nuget.config', '**/global.json') }}
+      - name: Build the native FULL-run boundary
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - id: decide
         shell: pwsh
         env:
@@ -82,11 +91,15 @@ jobs:
             foreach ($r in $runs) { $r | Add-Member -NotePropertyName jobs -NotePropertyValue @((Read-Api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($r.id)/jobs?filter=latest&per_page=100").jobs) }
             # The PWA jobs are in full.yml (S2, #4104) and a Pages deploy is a release, so it waits for FULL: a commit's FULL run is
             # found by its head_sha with the release train's own helpers, and read only when the push run lacks some of the jobs.
-            . ./build/select-release-commit.ps1
+            $quality = 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
             $getFull = {
               param($sha)
-              $found = @(@((Read-Api (Get-FullRunsPath $env:GITHUB_REPOSITORY $sha)).workflow_runs) | Where-Object { $_ } | ForEach-Object { "$($_.id)`t$($_.conclusion)`t$($_.head_sha)`t$($_.event)`t$($_.head_branch)" })
-              $row = Select-FullRunRow $found $sha
+              $path = & dotnet $quality release-full-run --repository $env:GITHUB_REPOSITORY --sha $sha
+              if ($LASTEXITCODE) { throw 'pages-full-lookup-unavailable' }
+              $found = @(@((Read-Api $path).workflow_runs) | Where-Object { $_ } | ForEach-Object { "$($_.id)`t$($_.conclusion)`t$($_.head_sha)`t$($_.event)`t$($_.head_branch)" })
+              $json = & dotnet $quality release-full-run --sha $sha --rows (ConvertTo-Json -InputObject $found -Compress)
+              if ($LASTEXITCODE) { throw 'pages-full-selection-unavailable' }
+              $row = $json | ConvertFrom-Json
               if (-not $row) { return $null }
               [pscustomobject]@{ Id = $row.Id; Conclusion = $row.Conclusion; jobs = @((Read-Api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($row.Id)/jobs?filter=latest&per_page=100").jobs) }
             }
@@ -99,10 +112,19 @@ jobs:
             try {
               $history = Read-Api "repos/$env:GITHUB_REPOSITORY/actions/workflows/pages.yml/runs?branch=main&event=workflow_dispatch&per_page=100"
               if ($null -eq $history.workflow_runs -or $null -eq $history.total_count) { throw 'rollback-history-unavailable' }
-              $rollback = & quality/pages-rollback.ps1 -Runs @($history.workflow_runs) -TotalCount $history.total_count
             } catch {
               Write-Warning 'rollback-history-unavailable'
-              $rollback = & quality/pages-rollback.ps1 -Unreadable
+              $history = @{ unreadable = $true }
+            }
+            $historyFile = New-TemporaryFile
+            try {
+              $history | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $historyFile.FullName
+              $rollbackJson = & dotnet $quality pages-rollback --history $historyFile.FullName
+              # Exit 2 supplies a loud held decision, not permission to clear the fence.
+              if ($LASTEXITCODE -notin @(0, 2)) { throw 'pages-rollback-evaluation-failed' }
+              $rollback = $rollbackJson | ConvertFrom-Json
+            } finally {
+              Remove-Item -LiteralPath $historyFile.FullName
             }
             Write-Host $rollback.reason
             $rollbackStatus = if ($rollback.held) { '' } else { 'ahead' }

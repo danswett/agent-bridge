@@ -100,11 +100,29 @@ public sealed class LaunchSettingsTests : IDisposable
         Write(new { launch = new { workspaces = new[] { new { path = a, label = "A" } } } });
         var baseline = WorkspaceApproval.List(folder).Baseline;
         using var held = new Mutex(false, WorkspaceApproval.GateName(folder));
-        var other = Task.Run(() => { held.WaitOne(); Thread.Sleep(1500); held.ReleaseMutex(); });
-        await Task.Delay(200);
+        using var release = new ManualResetEventSlim();
+        var acquired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var other = Task.Run(() =>
+        {
+            held.WaitOne();
+            try
+            {
+                acquired.SetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(30))) { throw new TimeoutException("The test did not release the workspace gate."); }
+            }
+            finally { held.ReleaseMutex(); }
+        });
 
-        Assert.Equal(WorkspaceApproval.Busy, WorkspaceApproval.Remove(folder, a, baseline, TimeSpan.FromMilliseconds(100)).Code);
-        await other;
+        try
+        {
+            await acquired.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal(WorkspaceApproval.Busy, WorkspaceApproval.Remove(folder, a, baseline, TimeSpan.FromMilliseconds(100)).Code);
+        }
+        finally
+        {
+            release.Set();
+            await other.WaitAsync(TimeSpan.FromSeconds(30));
+        }
         Assert.Single(WorkspaceApproval.List(folder).Workspaces);
     }
 }

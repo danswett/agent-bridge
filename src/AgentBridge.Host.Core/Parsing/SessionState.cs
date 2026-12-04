@@ -9,6 +9,8 @@ internal sealed class SessionState
     public string? FirstUserMessage;
     // A title the agent generated itself (Claude's ai-title), better than the first message.
     public string? AgentTitle;
+    // The session's set name (Claude's custom-title: a rename, a hook's or a branch's): beats ai-title.
+    public string? CustomTitle;
     public string? UserMessage;
     // Who wrote UserMessage when it was not the person, and its label (activity.userMessageFrom,
     // #489). Only Copilot's transcripts say so; null is the person.
@@ -26,6 +28,7 @@ internal sealed class SessionState
     // drawing the latest turn must not put that reply under the new prompt.
     public string? ResponseTurn;
     public string? ResponseId;
+    public Transcripts.MainTextPublication? MainText;
     public HistoryTurn? Notice;
     public string? Reasoning;
     // The sub-agent that wrote Response or Reasoning, null for the main agent's own.
@@ -134,9 +137,10 @@ internal sealed class SessionState
     public void Reset()
     {
         FirstUserMessage = null;
-        AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
+        CustomTitle = null; AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
         ResponseBy = null; ReasoningBy = null; OwnResponse = null; OwnResponseCut = false; OwnReasoning = null; OwnAt = null;
         Notice = null; ResponseId = null;
+        MainText = null;
         Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null;
         Prompts = 0; LastPromptAt = null; Compactions = 0; Seen = false; UncountedTurn = false;
         Status = SessionStatus.Idle; StatusSince = null; EffectiveSince = null;
