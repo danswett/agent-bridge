@@ -7,7 +7,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 | `agent.send` | read+reply | Sends text to one session; see [local-pipe.md](local-pipe.md#agentsend-ap5-lite). |
 | `agent.receipt` | agent.send caller rules; no scripts | Pipe foundation only; sender B is not yet built. Prospective own-unconfirmed-send lookup without text; see [local-pipe.md](local-pipe.md#agentreceipt-ap5-lite). |
 | `fleet.list` | read | Lists the sessions and online/offline machines of the agent's own account, with optional machine display names. |
-| `fleet.find` | read | Finds one live session of the agent's own account by session ID; unsigned matches answer `unverified` except for messaging-only `trust: "own-account"` below. |
+| `fleet.find` | read | Looks up an exact session ID under the trust rules below, or discovers display-role candidates without routing; own-account scope only. |
 
 ## `fleet.list`
 
@@ -62,7 +62,7 @@ Each reply is `sessions`, the full `machines` list, and `"page": { "snapshot", "
 
 ## `fleet.find`
 
-The table lists implemented selector branches. The [own-account lite exception](agent-lite.md) allows fresh present-host matches to route messaging with `trust: "own-account"`, without roster verification; off or kill refuses this routing. Other unsigned matches stay `unverified` (or `incomplete`). Engineering approved the
+The table lists the exact-ID selector's results. The [own-account lite exception](agent-lite.md) allows fresh present-host ID matches to route messaging with `trust: "own-account"`, without roster verification; off or kill refuses this routing. Other unsigned ID matches stay `unverified` (or `incomplete`). Engineering approved the
 [#2360 replacement contract](../design/fleet-session-registry.md#approved-replacement-contract-2360-not-implemented)
 as a future change; signed replacement selection remains unimplemented.
 
@@ -89,6 +89,32 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 - Until #1776's signing and trusted reader integration lands no record is roster-verified. The temporary own-account exception returns `session.trust: "own-account"` (also `trust` on fresh `fleet.list` session rows) for messaging only; it never grants launches, stop or remote manage. Registry account and presence come from one connection snapshot and must still agree with the host's current identity account when the read completes; a switch refuses `notSameAccount`. Actual sends still check the same account and channel key matching the device id. Other unsigned matches remain `unverified`, without a routable node.
 - IDs are exact and untrimmed. A rename or successor reusing a name cannot retarget a lookup; names remain display text. Invalid selectors refuse before auditing or reading the roster. The historical role-ID pause is superseded for display-role metadata, canonical successor-stable role-ID/presentation binding and role-addressed routing by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026). Binding and routing remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
 - Same account, scope and refusal rules as `fleet.list`. Each accepted call invokes the same `AuditFleetList` hook.
+
+### Display-role discovery (never routing)
+
+```json
+{ "id": 6, "op": "fleet.find", "data": { "displayRole": "builder", "state": "idle", "include": "content" } }
+```
+
+`displayRole` is an exclusive, exact normalized string: `lead`, `builder`, `reviewer` or
+`helper`, never trimmed, case-folded or inferred. Optional `state` is exactly `working`,
+`waiting`, `idle` or `ending`. Combining this selector with `sessionId`, `machine`,
+`name` or `machineName` refuses before the roster read. `include: "content"` exposes
+candidate names under the same gate as `fleet.list`; otherwise `name` is omitted.
+
+The reply is `{ result: "candidates", fleetScope, candidates, machines }`.
+Each candidate is `{ node, state, displayRole, name? }`, ordered ordinally by node,
+machine ID, state and name. Only online, nonstale rows in the supported states qualify.
+No matches yields `candidates: []`, including an empty authenticated roster.
+`machines` is the usual `fleet.list` completeness projection: an offline machine,
+one without a registry record, or a truncated machine has `complete: false` and
+never suppresses another machine's candidates. An empty list does not prove absence
+on incomplete machines. Scope, fresh-read, audit and completion fences still apply.
+
+This is a linear filter over the roster projection, not a holder, class, seat or
+assignment resolver. Even one candidate is never `found`, verified or routing
+authority. A send still requires an explicit node ID and its normal checks.
+The Fleet `Get-FleetList` adapter and discovery index are separate follow-ups.
 
 ### Historical name enrollment and replacement proposal (#2360)
 
