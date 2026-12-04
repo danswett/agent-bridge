@@ -368,6 +368,10 @@ deadline_cases() {
   export PLAYWRIGHT_APT_PREFETCH=true APT_VERIFY_URI="$a" PLAYWRIGHT_APT_DEADLINE=12 CURL_SLOW_OK=14
   dl
   expect "a prefetch that finished all packages past the deadline still succeeds" '[ "$DL_CODE" -eq 0 ] && grep -q "fetched 1 of 1 planned" "$work/out" && [ "$(curls "liba")" -ge 1 ]'
+  reset "$azure" "$canonical"; a=$(deb liba_1_amd64.deb 'package a'); b=$(deb libb_1_amd64.deb 'package b')
+  export PLAYWRIGHT_APT_PREFETCH=true APT_VERIFY_URI="$a"$'\n'"${b/SHA256:/MD5:}" PLAYWRIGHT_APT_DEADLINE=12 CURL_SLOW_OK=14
+  dl
+  expect "a rejected plan record prevents an otherwise complete prefetch from starting apt after the deadline" '[ "$DL_CODE" -eq 124 ] && grep -q "left to apt.*libb_1_amd64.deb" "$work/out" && grep -q "^::error::apt download failed.*deadline" "$work/out" && [ "$(grep -c -- "--download-only" "$APT_LOG")" -eq 1 ] && ! grep -q -- "--no-download" "$APT_LOG"'
   unset CURL_SLOW_OK
   reset "$azure" "$canonical"; a=$(deb liba_1_amd64.deb 'package a'); b=$(deb libb_1_amd64.deb 'package b')
   export PLAYWRIGHT_APT_PREFETCH=true APT_VERIFY_URI="$a"$'\n'"$b" PLAYWRIGHT_APT_DEADLINE=0

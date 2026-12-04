@@ -334,6 +334,7 @@ prefetch() {
   while read -r uri file size hash extra; do
     [[ "$uri" == \'* ]] || continue
     if [[ ! "$file" =~ ^[[:alnum:]][[:alnum:].+%_~:-]*\.deb$ ]] || [[ ! "$size" =~ ^[0-9]+$ ]] || [[ ! "$hash" =~ ^SHA256:[[:xdigit:]]{64}$ ]] || [ -n "${extra:-}" ]; then
+      left+=("$file")
       continue
     fi
     planned=$((planned + 1))
