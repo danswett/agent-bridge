@@ -33,7 +33,7 @@ public class ClaudeReplyRefTests
         await Step(Claude.AssistantMessage("m2", 3, null, Claude.ToolUse("b1", "Bash", new JsonObject { ["command"] = "echo" })), Claude.ToolResult("b1", 4));
         await Step(Claude.AssistantMessage("m3", 5, null, Claude.Text("Second reply")));
         await Step(Claude.AssistantMessage("m3", 6, null, Claude.ToolUse("b2", "Bash", new JsonObject { ["command"] = "echo" })), Claude.ToolResult("b2", 7));
-        await Step(Claude.AssistantMessage("m4", 8, "end_turn", Claude.Text("Third reply")));
+        await Step("{ this line is not json", Claude.AssistantMessage("m4", 8, "end_turn", Claude.Text("Third reply")));    // reopen the gap after reply identity recovered
         await Step(Claude.AssistantMessage("m4", 9, "end_turn", Claude.Text("Third reply, more")));                        // the same message growing
 
         var replies = seen.Where(s => !string.IsNullOrEmpty(s.Text)).ToList();

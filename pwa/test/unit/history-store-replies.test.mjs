@@ -151,20 +151,29 @@ test('a stored part that follows an id-less live reply stays deferred in the liv
   await store.open('h', ID);
   assert.equal(currentReply(store.get('h', ID), live), 'Live words.');
 });
-test('a stored page replaces the id-less live parts without duplicating them', async () => {
+test('a stored page adopts ref-only replies without losing the live cutoff or duplicating replayed updates', async () => {
   let page = [];
   const store = new HistoryStore({ current: () => ({ client: {
     capabilities: [HISTORY.capability],
     history: async () => readHistoryResult({ turns: page }),
   } }) });
   await store.open('h', ID);
-  store.live('h', saySession('a', 'First reply.'));
-  store.live('h', saySession(null, 'Second reply.'));
-  page = [{ id: turn(6), at: '2026-11-21T22:00:00Z', parts: [['a', 'First reply.'], ['b', 'Second reply.']].map(([id, text]) => ({
+  store.live('h', sayRef(null, 'Same reply.', 'r1'));
+  const live = sayRef(null, 'Same reply.', 'r2');
+  store.live('h', live);
+  page = [{ id: turn(6), at: '2026-11-21T22:00:00Z', parts: [['a', 'Same reply.'], ['b', 'Same reply.'], ['c', 'Deferred reply.']].map(([id, text]) => ({
     id, kind: 'response', text, at: '2026-11-21T22:00:01Z',
   })) }];
   await store.open('h', ID);
-  assert.deepEqual(replyTexts(store), ['First reply.', 'Second reply.']);
+  assert.deepEqual(replyTexts(store), ['Same reply.', 'Same reply.', 'Deferred reply.']);
+  assert.equal(currentReply(store.get('h', ID), live), 'Same reply.\n\nSame reply.');
+  await store.open('h', ID);
+  store.live('h', live);
+  const grown = sayRef(null, 'Same reply. More.', 'r2');
+  store.live('h', grown);
+  assert.equal(currentReply(store.get('h', ID), grown), 'Same reply.\n\nSame reply. More.');
+  for (const ref of ['r3', 'r4']) { store.live('h', sayRef(null, 'Deferred reply.', ref)); }
+  assert.deepEqual(replyTexts(store), ['Same reply.', 'Same reply. More.', 'Deferred reply.', 'Deferred reply.']);
 });
 test('an old hosts missing reply identity keeps the legacy single streaming slot', async (t) => {
   const { store } = await setup(t);

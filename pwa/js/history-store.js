@@ -59,13 +59,21 @@ function keepReplies(parts) {
   const kept = new Set(parts.filter((p) => p.kind === 'response').slice(-50));
   return parts.filter((p) => p.kind !== 'response' || kept.has(p));
 }
-const adopt = (page, held) => ({
-  ...page, ...(held.live ? { live: held.live } : {}),
-  // An id-less live part (#3649) has no id to be replaced by: it goes once a stored reply says the same words.
-  parts: page.truncated || held.truncated || page.partsMore || held.partsMore ? page.parts
-    : mergeParts(held.parts.filter((p) => p.kind === 'response' && p.text && !(p.live && page.parts.some((q) => q.kind === 'response' && q.text?.trim() === p.text.trim()))), page.parts),
-  ...(held.carried ? { carried: true, prompt: page.prompt ?? held.prompt, kind: page.kind ?? held.kind } : {}),
-});
+function adopt(page, held) {
+  const unmatched = held.parts.filter((p) => p.ref);
+  const parts = page.parts.map((p) => {
+    if (p.kind !== 'response') { return p; }
+    let at = unmatched.findIndex((q) => q.id === p.id);
+    if (at < 0) { at = unmatched.findIndex((q) => q.live && q.text?.trim() === p.text?.trim()); }
+    return at < 0 ? p : { ...p, ref: unmatched.splice(at, 1)[0].ref };
+  });
+  return { ...page, ...(held.live ? { live: held.live } : {}),
+    // Keep each ref on the adopted stored part so the current reply still has a cutoff.
+    parts: page.truncated || held.truncated || page.partsMore || held.partsMore ? parts
+      : mergeParts(held.parts.filter((p) => p.kind === 'response' && p.text && !(p.live && (p.ref ? !unmatched.includes(p) : page.parts.some((q) => q.kind === 'response' && q.text?.trim() === p.text.trim())))), parts),
+    ...(held.carried ? { carried: true, prompt: page.prompt ?? held.prompt, kind: page.kind ?? held.kind } : {}),
+  };
+}
 
 function nextLiveId(turnId, parts) {
   let id = `${turnId}:live`;
@@ -577,12 +585,13 @@ export class HistoryStore {
     // The same words as the last stored reply are that reply restated (after a page adopted it), not a new one.
     if (!a.responseId && voice.response && target >= 0) {
       const held = turns[target].parts;
-      const at = held.findLastIndex((p) => p.kind === 'response');
+      const byRef = a.responseRef ? held.findLastIndex((p) => p.ref === a.responseRef) : -1;
+      const at = byRef >= 0 ? byRef : held.findLastIndex((p) => p.kind === 'response');
       const text = { text: voice.response, truncated: voice.responseTruncated };
       // A reply with a responseRef different from the one this live part was made under is another reply (#4245); with no ref, or none kept, it is the one slot as before.
       const ref = a.responseRef ? { ref: a.responseRef } : {};
-      const parts = at >= 0 && !held[at].live && held[at].text === voice.response ? held
-        : at >= 0 && held[at].live && (!a.responseRef || held[at].ref === undefined || held[at].ref === a.responseRef) ? held.map((p, k) => (k === at ? { ...p, ...text, ...ref } : p))
+      const parts = at >= 0 && !held[at].live && (!a.responseRef || !held[at].ref) && held[at].text === voice.response ? held.map((p, k) => (k === at ? { ...p, ...ref } : p))
+        : at >= 0 && (byRef >= 0 || held[at].live && (!a.responseRef || held[at].ref === undefined || held[at].ref === a.responseRef)) ? held.map((p, k) => (k === at ? { ...p, ...text, ...ref } : p))
         : [...held, { id: nextLiveId(turns[target].id, held), kind: 'response', live: true, ...text, ...ref }];
       if (!same(parts, held)) { turns[target] = { ...turns[target], parts: keepReplies(parts) }; changed = true; }
     }
