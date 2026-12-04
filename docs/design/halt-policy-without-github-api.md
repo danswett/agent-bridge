@@ -141,7 +141,11 @@ come from `github.com` and must match the listed digest, and an older release ne
 one. This is the same class of risk as the relay withholding an update. It relaxes this document's
 "a compromised CDN cannot renew freshness" rule only inside that grace, and only when GitHub's own policy read fails.
 
-**The signed anchor** (slices 2 and 3 below) stays the real fix and removes this path. [halt-list-signing.md](halt-list-signing.md) (#3893) designs the signing itself: a pinned public key and a signed `issuedAt` instead of the relay's unsigned `Age`, key rotation and revocation, and the owner decisions on key custody it needs before any code.
+**The signed anchor** (slices 2 and 3 below) stays the proposed real fix. [halt-list-signing.md](halt-list-signing.md)
+([#3893](https://github.com/danswett/agent-bridge/issues/3893)) compares this accepted existing-signer direction with an
+unapproved pinned-key v2 alternative; it does not replace the no-new-key decision. The owner's
+[Later hold](https://github.com/danswett/agent-bridge/pull/3934#issuecomment-7107227181) keeps the digest path and 72-hour cap
+in place; no signing implementation or activation is authorized.
 
 ## Choice: A, signed browser-download policy, with a fixed current anchor
 

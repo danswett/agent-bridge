@@ -1,27 +1,29 @@
 # Halt list: real signing
 
-Status: proposed, design only; follow-up #3893 (owner decision, recorded on #2225), Nov 23, 2026 PT.
-Sensitive: update trust, keys and publication. Two independent model families through Quality.
+Status: unapproved alternative, design only; follow-up [#3893](https://github.com/danswett/agent-bridge/issues/3893),
+part of [#2225](https://github.com/danswett/agent-bridge/issues/2225); revised Dec 3, 2026 PT.
 This document changes no runtime behavior, signing configuration, workflow, relay deployment or key. **It needs an owner decision on key
 custody (below) before any code**, and no agent holds, generates, copies or handles a private key at any step.
 
-Builds on [halt-policy-without-github-api.md](halt-policy-without-github-api.md), which chose a signed anchor (its candidate A) and
-described it with Authenticode catalog signing. This document compares that mechanism with the one the issue names, a **pinned public
-key**, and recommends one.
+**The owner's [Later hold](https://github.com/danswett/agent-bridge/pull/3934#issuecomment-7107227181) remains in force:**
+the digest path and 72-hour cap stay, and no signing implementation starts. The Nov 21 existing-signer, fixed-anchor,
+no-new-key decision in [halt-policy-without-github-api.md](halt-policy-without-github-api.md) remains authoritative.
+This document compares that choice with a pinned-key alternative; it does not supersede it or authorize a new key.
 
 ## What exists, and the gap
 
 - The halt policy is a small list of halted release versions that stops an update to a known-bad release (`HaltPolicy.cs`,
   `GitHubHaltListSource`). The app and the host verify it, and an unverified or stale policy holds installs nobody asked for.
 - Its only trust root today is **GitHub**: the list's release names a `halts.json` asset with a size and a sha256 digest, and the client
-  downloads that asset from `github.com` and checks the digest. There is no signature code.
+  downloads that asset from `github.com` and checks the digest. `HaltPolicyReader` and `HaltPolicyStore` already implement
+  catalog-verification seams, strict v1 parsing and durable freshness/rollback checks, but no signed-policy path is activated.
 - #3778 and #3862 let a machine renew the policy from the **relay's copy** of the same release list when GitHub's own read fails. The relay
   is unsigned transport, so a relay-delivered list is trusted only because its carrier asset is fetched from `github.com` and matches the
   digest the list names. #3862 caps the relay's grace extensions at 72 hours since GitHub last answered, and a relay list never removes a
   known halt.
 - **The gap (residual recorded in #3862):** a compromised relay can keep serving an older but digest-consistent list and hide a NEWER
   halt for up to 72 hours while GitHub's API is unreachable. Its `Age` header is outside every digested payload, so it is a staleness
-  hint, not a bound. Real signing closes this: authenticity and issue time are proven by a signature the relay cannot forge.
+  hint, not a bound. Signing would bound this replay by signed validity with an honest clock, not ensure delivery of the newest halt.
 
 ## Goals and non-goals
 
@@ -29,21 +31,20 @@ Goals: a list whose **origin and issue time are cryptographically proven** whate
 a key lifecycle (rotation, revocation, compromise) that does not depend on the list it protects being readable; a release-train step that
 no agent can influence beyond requesting it.
 
-Non-goals: a new transport (the relay and the fixed anchor stay as designed); signing the app packages (already handled by the
-publisher's identity, [app-windows.md](../app-windows.md#signing)); any key handling by an agent; building anything before the custody
-decision.
+Non-goals: a new transport service; implementing app-package signing, which is **off pending owner provisioning**
+([app-windows.md](../app-windows.md#signing)); any key handling by an agent; building anything while the hold remains.
 
 ## Threats
 
 | Threat | What it does | Closed by |
 |---|---|---|
 | Compromised or stale relay/CDN | Serves an older (or edited) list; spoofs `Age` | Signature over the exact bytes including `issuedAt`; freshness from the signed time, never a header |
-| Rollback | An old validly signed list replaces a newer one | Monotonic signed `sequence`, persisted by the client; a lower one is refused |
+| Rollback | An old validly signed list replaces a newer one | Release-authorized epoch plus a persisted sequence floor within that epoch |
 | Replay past expiry | A once-valid list is served long after | Signed `expiresAt`; an expired list renews nothing |
 | GitHub release/account compromise | Replaces the asset and its digest together | The signature: the attacker has no private key |
-| Private key compromise | The attacker signs lists, including ones that clear halts | Revocation and rotation (below); containment by never letting a *clearing* list be accepted from a lone new key |
-| Key loss | No one can sign: policy ages out everywhere | Offline recovery key and a documented break-glass release (below) |
-| Clock skew | A client rejects good lists or accepts old ones | Bounded skew allowance; the signed times are compared with the local clock, and a future `issuedAt` is refused |
+| Private key compromise | The attacker signs lists, clears halts or poisons the sequence floor | Independently authorized recovery release; a trusted compromised signer can forge policy until then |
+| Key loss | No one can sign: policy ages out everywhere | A manually installed, independently verified recovery release, not an online key-addition message |
+| Clock skew | A client rejects good lists or accepts old ones | Future issuance and detected backwards time make protection unavailable; no skew extends expiry |
 | Torn publication | An unverifiable pair clears nothing | Fail closed: unverifiable means unrenewed, never an empty list |
 
 ## Mechanism: two options, one recommendation
@@ -60,101 +61,138 @@ compiled into the app and the host. For: portable (`ECDsa` P-256 with SHA-256 is
 use here for the Noise handshake), no vendor service in the verification path, rotation and revocation under our control, the whole
 verification is a small pure function with test vectors. Against: we own a key and its lifecycle (the custody decision).
 
-**Recommendation: Option 2, ECDSA P-256 with SHA-256, pinned keys.** Keep Option 1's anchor structure (the fixed `halt-policy-v1`
-release carrying the signed pair, re-published on every halt change and at least daily) and its strict envelope. Option 1 stays a fallback
-if the owner decides against holding a key. The algorithm is a recommendation, not a decision; Ed25519 would be preferable where available
-but is not in the base library today.
+**Unapproved alternative: Option 2, ECDSA P-256 with SHA-256, pinned keys.** It would require the owner to replace the no-new-key
+decision and approve separate policy-signing custody and recovery authority. Option 1 remains the accepted direction, not a fallback
+that this document may silently replace. Both require the hold to be lifted and the signing prerequisites to be proved.
 
 ## The signed envelope
 
-One JSON file, `halt-policy.json`, plus its detached signature `halt-policy.sig` (raw r||s, base64url). Strict schema v1, canonical
-bytes (the file's own exact bytes are signed; the client never re-serializes):
+Option 2 uses a **new strict schema v2**, not an extension of existing v1. One `halt-policy.json` plus
+`halt-policy.sig` (base64url of the 64-byte IEEE P1363 r||s ECDSA signature). Sign the file's exact UTF-8 bytes;
+there is no reserialization or implied JSON canonicalization. Illustrative v2 body (times on the wire are UTC):
 
 ```json
-{ "v": 1, "purpose": "update-halt-policy", "repository": "danswett/agent-bridge",
-  "keyId": "<first 8 bytes of sha256 of the public key, hex>",
-  "sequence": 1042, "issuedAt": "2026-11-23T20:00:00Z", "expiresAt": "2026-11-24T20:00:00Z",
-  "halted": ["0.1.2349"], "revokedKeys": [] }
+{ "v": 2, "purpose": "update-halt-policy", "repository": "danswett/agent-bridge",
+  "keyId": "<64 lowercase hex characters: sha256 of DER SubjectPublicKeyInfo>",
+  "epoch": 1, "sequence": 1042,
+  "issuedAt": "2026-12-03T20:00:00Z", "expiresAt": "2026-12-04T02:00:00Z",
+  "halted": ["0.1.2349"], "releases": [] }
 ```
 
-Rejected: duplicate or unknown fields, a wrong `purpose` or `repository`, a noncanonical version, a bad time, `expiresAt <= issuedAt`
-or longer than a stated maximum window, depth or size over the cap (64 KiB, enforced while streaming). **`issuedAt` and `expiresAt` are
-inside the signed bytes**: this is what makes the relay's `Age` header unnecessary as a security input.
+`epoch` and `sequence` are positive signed 64-bit integers. `keyId` selects a compiled public key, never supplies one.
+There is **no `revokedKeys`, key-addition or recovery-key operation** in a policy envelope; unknown fields are rejected.
+`releases` retains v1's signed discovery projection: at most four descriptors with exactly `tag`, `channel`, `prerelease`,
+`feed`, `sha256` and `size`, with the same canonical repository URLs, channels, bounds and conflicting-identity checks.
+An empty projection offers no update candidate; it is not permission to fall back to unsigned discovery.
+
+Retain v1's duplicate/unknown-field, purpose/repository, canonical version, time and depth checks, 1024-halt limit,
+64 KiB streaming JSON cap, reviewed redirect origins and 10-second deadlines. Bound the signature asset to 1 KiB.
+Require `0 < expiresAt - issuedAt <= 6 hours`; refuse future `issuedAt` without an allowance.
+Signed time, not `Age` or a local fetch timestamp, determines freshness.
 
 ## Verification rules (client, app and host)
 
-1. The file's size is within the cap; the signature verifies over its exact bytes with a key in the **pinned set** whose `keyId` matches;
-   a key listed in the client's own revoked set, or in the list's `revokedKeys` signed by a *different* still-trusted key, is refused.
-2. `purpose` and `repository` match; `issuedAt` is not more than a small skew in the future; `now < expiresAt`.
-3. `sequence` is **strictly greater than the highest verified sequence stored** on this machine (the existing state file gains a
-   `haltSequence`). Equal is accepted only for the identical bytes (a re-fetch); lower is refused.
-4. Freshness for the grace and for six-hour action-time freshness is `now - issuedAt`, from the signed time. The relay's `Age` is ignored.
-5. A halt already known is **retained unless a signed list with a higher `sequence` removes it**: with authenticity proven, clearing
-   no longer needs GitHub's own answer, but it needs a higher signed sequence and a key that has been trusted for the minimum overlap.
-6. Any failure leaves the policy unrenewed (as today); it never becomes an empty list.
+1. Verify the bounded exact body and signature with an allowed policy key in the installed release's trust manifest.
+   The manifest supplies the epoch and allowed key IDs/public keys; a policy cannot edit it or revoke another key.
+2. Require the exact installed epoch and matching purpose/repository; require `issuedAt <= now < expiresAt` and six-hour maximum validity.
+3. Within that epoch require a sequence above the durably verified floor, or identical bytes at the same sequence (idempotent).
+   Lower sequences and same-sequence/different-body equivocation are unavailable; neither expiry nor a key switch resets the floor.
+4. Persist the epoch, body/hash, sequence, signed validity, known halts and channel floors atomically under the existing installation lock.
+   Preserve observed-expiry and backwards-clock checks across restart; failed persistence never establishes freshness.
+5. Only a higher verified sequence in the installed epoch may clear a known halt. A recovery transition itself clears nothing.
+   At acceptance, download, install and departure, recheck freshness and halts: known halts always refuse, even a person's press.
+6. Every failure is explicit unavailable/stale protection, never an empty checked list. Automatic/batch/null protection fails closed.
+   Only the existing confirmed, warned, signed and audited single-machine person exception applies when policy is unavailable.
 
 ## Transport
 
-Unchanged: the fixed anchor release asset pair is the source of truth, fetched from `github.com` browser downloads (no API quota); the
-relay serves the same bytes as plain transport. **The relay path no longer needs the digest-of-carrier or the grace cap for safety**,
-because a relay can no longer forge or age a list; it can only withhold one, which the signed `expiresAt` bounds.
+The existing v1 catalog pair at `halt-policy-v1` must remain unchanged for v1 readers. If approved, Option 2 uses a separate fixed
+`halt-policy-v2` anchor for its JSON/signature pair; this new anchor also needs owner approval. Browser downloads spend no API quota;
+the relay may mirror the same bytes as plain transport. Withholding can hide a new halt for the remaining signed lifetime, at most
+six hours with an honest clock, then automatic installs hold. No availability or immediate-revocation guarantee is claimed.
 
 ## Key lifecycle
 
-- **Pinned set.** The app and the host embed a list of public keys: the current key and a *next* key. Rotation = signing with the next key
-  after a release has shipped it to the fleet; the old key then moves to the revoked set in a later release. The overlap is at least two
-  full release cycles, so a machine one update behind still verifies.
-- **Revocation.** (a) The signed list's `revokedKeys` revokes any pinned key *other than the signer*; (b) an app/host release removes a pin.
-  Neither relies on the revoked key's cooperation. A client that cannot reach a release carrying the revocation stays exposed: this is why
-  the private key's custody is the central decision.
-- **Compromise response.** Revoke through the next key and ship an urgent release; because a compromised key could sign a *clearing*
-  list, rule 5's overlap requirement stops a lone, newly introduced key from clearing a halt until it has been in a shipped release.
-- **Loss.** A recovery key, held offline, is also in the pinned set from day one and can sign only a list that adds a key. Break-glass:
-  a release with a new pin set, installed by a person's press (the policy-unknown hold does not stop a press).
+- **Roles and authority.** Online keys sign policy only. The independently controlled software-release authority alone authorizes
+  a compiled trust manifest `(epoch, allowed public keys)`; policy-signing custody cannot authorize software or trust-manifest releases.
+  That separation must be proved before Option 2 implementation; the currently off app-signing path is not a recovery authority yet.
+- **Rotation.** Ship current/next public pins before using the next key, with at least two full release cycles of overlap.
+  Both are policy keys with the same epoch/floor; switching keys never permits rollback. A new release removes an old pin.
+  Clients missing that release remain exposed to the old key. There is no policy-signed revocation or offline recovery key.
+- **Compromise and poisoned sequence.** Even `long.MaxValue` signed by a compromised key must not block recovery forever.
+  A manually installed recovery release, authenticated by the independent software-release authority, carries a strictly newer epoch
+  and a manifest excluding the compromised key. Only that release transition may initialize a new epoch's sequence floor.
+  No online policy, expiry, fresh timestamp or key switch may advance an epoch or reset its floor.
+- **Durable transition.** Under the installation lock, atomically persist the higher epoch, its authorized manifest identity and a new
+  zero sequence floor, retaining known halts, installed-version lower bounds and clock observations. Replace the old epoch's
+  policy-derived discovery floors with independently release-authorized per-channel baselines in the recovery manifest, never below
+  the installed version. Otherwise a compromised signer could poison a channel floor with `v0.1.9223372036854775807` too.
+  Ordinary policies/key switches cannot reset either floor; same-epoch discovery floors only rise. Invalidate old policy freshness.
+  Require a fresh policy signed by a remaining allowed key at the new epoch before renewing or clearing halts.
+  A failed transition is unavailable; an older release/manifest cannot lower the saved epoch. Epoch exhaustion requires a new
+  owner-approved protocol, never wraparound. Same-user disk rollback remains outside the existing threat boundary.
+- **Loss.** The sole key-loss recovery is that manually installed, independently verified release with replacement public pins and a
+  newer epoch; there is no key-addition envelope to accept. Normal known-halt checks still apply to the recovery target.
+  If no eligible non-halted recovery release can be authenticated, recovery is blocked; a person's press never overrides a known halt.
+  A compromised signer can halt recovery candidates too: this design preserves that refusal and makes **no guaranteed recovery
+  availability claim**. The independent publisher must supply an eligible non-halted target; a hostile signer can still deny service.
 - **Provisioning is not an agent task.** Key generation, storage, backup and rotation are owner/SRE operations. This design specifies
   only what the software must accept; no agent receives, derives or copies key material, and no key appears in a repository, log,
   issue or message.
 
 ## The release-train signing step
 
-A protected publisher job (the existing release publisher's protected environment) requests a signature for the new envelope: it computes
+A proposed protected, current-main-only publisher job requests a signature for the new envelope: it computes
 the bytes, asks a **non-exportable signing service** (a managed HSM or key vault *sign* operation, or an owner-held hardware key) to sign
 them, verifies the signature against the pinned public key itself, and uploads the pair to the fixed anchor. The runner never holds the
-key. It re-signs with an incremented `sequence` and a fresh `issuedAt`/`expiresAt` on every release, every halt change, and on a schedule.
-**Cadence is a decision:** a 24-hour `expiresAt` re-signed every 6 hours bounds a withheld list to a day and costs four short runs a
-day, against an hourly cadence's shorter bound and higher cost (Actions capacity is being conserved until Dec 1).
+key. Neither its environment nor a provisioned signing service is assumed to exist. Serialize publication, reread reviewed current-main
+halts and allocate the next sequence from the verified generation **in the independently authorized active epoch only**.
+Start at 1 for a new epoch, ignoring old-epoch sequence values; within one epoch increment without reset or wraparound.
+At exhaustion, fail publication pending an independently authorized newer epoch. Delayed jobs must not overwrite newer epochs/generations.
+Re-sign on every release and halt change, and **hourly with at most six-hour validity**, matching v1's freshness bound.
+That leaves publication/download margin; no 24-hour expiry or six-hour cadence is proposed. Verify the uploaded pair too;
+torn or failed publication renews nothing. Recovery epochs come only from the independently authorized release manifest.
+This is v2-only; the sibling design's v1 publisher remains a single sequence with no epoch-reset operation.
 
 ## What it replaces, and what stays
 
-- Once signed lists are accepted everywhere, the **digest-only relay check and its carrier download are retired**.
-- The **72-hour cap stays as defence in depth** for one release cycle after retirement, then the owner decides whether to keep it: with a
-  signed `expiresAt` the cap is redundant, but it also bounds the damage of a signing-side mistake (an over-long `expiresAt`).
-- The never-clears-a-known-halt rule for the *relay* path is superseded by rule 5 (signed higher sequence), which applies to every transport.
+- Nothing is retired by this document. The digest-only relay path and **72-hour cap stay under the Later hold**.
+- After approved rollout, retirement needs a separate owner decision and fleet compatibility evidence; six-hour signed validity is
+  enforced by the reader, never extended by a transport header or an over-long publisher expiry.
+- Only an activated, verifying signed path could replace relay never-clears behavior with rule 5; unsigned relay behavior stays unchanged.
 
-## Ordered slices (each at most 400 whole lines, tests first, sensitive)
+## Conditional migration slices (only after the hold and mechanism decisions)
 
-1. **Verifier and vectors (no key).** A pure `HaltListVerifier` in Host.Core with fixed test vectors made from a **throwaway test
-   key generated inside the test**, never a real one: valid, wrong key, tampered byte, wrong purpose, past/future time, lower sequence,
-   revoked key, oversize, duplicate field. No wiring.
-2. **State and wiring, dual-accept.** `haltSequence` in the state file; the policy read prefers a verifying signed pair from the anchor
-   and the relay, and **falls back to the current digest path** when no signed pair exists. Signed freshness replaces `Age`.
-3. **Publisher step.** The protected job and its dry-run, **after the custody decision and an SRE-provisioned key**; verified by the job
-   checking its own signature against the pinned key before upload.
-4. **Pin the real key and retire.** Ship the real pins, then retire the digest-only path after the owner confirms the fleet has updated.
+1. **Versioned verifier/vectors.** Preserve `HaltPolicyReader` v1/catalog parsing and existing reader/store vectors unchanged.
+   Add a separate v2 verifier using throwaway keys generated only in tests, including signature encoding, strict schema,
+   epoch/sequence and the full signed discovery projection. No real key, wiring or changed v1 acceptance.
+2. **Durable state and migration.** Extend the existing store, not a second unrelated counter. Only an independently authorized
+   release may admit v2 and its epoch; carry known halts, installed-version bounds and clock/expiry evidence without inheriting freshness.
+   Initialize v2 policy-derived channel floors only from the independently authorized migration/recovery manifest.
+   Retain separate v1 state; an old v1 binary cannot enforce v2's epoch floor. Before opt-in, the managed install/rollback paths must
+   refuse old binaries/manifests after a saved v2 epoch. Arbitrary same-user binary/state rollback is outside this guarantee.
+3. **Publication and opt-in wiring.** After owner/SRE provisioning, publish v1 and v2 separately for compatible clients.
+   Before a release explicitly opts into v2, retain existing behavior. After opt-in, persist signing-required mode atomically:
+   missing/invalid/expired v2 never falls back to v1 or the digest path. Failure holds automatic installs, retaining known halts.
+4. **Retirement.** Only after owner-confirmed compatibility evidence, remove legacy publication/acceptance as separately admitted work.
 
 ## Failure matrix to test
 
-Unsigned list during dual-accept (digest path, unchanged); signed list with a bad signature (refused, digest path not used for it);
-signed list valid but older sequence (refused); expired (refused, policy goes stale as today); future `issuedAt` (refused); signing key
-revoked by a later list; relay withholds the signed list for longer than `expiresAt` (policy stale, installs hold); GitHub unreachable
-and relay serves a valid signed list (renews, no grace cap needed); torn pair (unrenewed, nothing cleared).
+Required before wiring: unchanged v1 fixtures; v1 rejects v2; valid v2 with discovery descriptors; malformed/unknown/duplicate fields;
+wrong key/encoding; tampered bytes; future issuance, exact expiry and over-six-hour validity; hourly publication delay inside remaining
+validity; same-sequence/different-body and lower-sequence refusal; `long.MaxValue` policy followed by an independently authorized
+new-epoch recovery; policy-signed epoch/reset/revocation/key addition refused; old-manifest downgrade refused after restart;
+poisoned channel floor resets only to a release-authorized baseline above installed version; publisher starts new epoch at 1 despite
+old-epoch `long.MaxValue`; failed atomic transition retains halts and installed-version bounds; key loss with no eligible recovery target
+remains blocked; known-halted recovery
+target refuses a person's press; opted-in missing/bad/torn v2 cannot downgrade to legacy; relay withholding expires protection;
+signed discovery makes zero GitHub API calls. These are future implementation vectors, not tests run or behavior shipped by this PR.
 
 ## Owner decisions needed before any code
 
-1. **Key custody:** where the private key lives (a managed HSM / key vault signing operation, or an owner-held hardware key) and who may
-   authorize a signature, a rotation and an emergency revocation.
-2. **Mechanism:** Option 2 (pinned ECDSA key, recommended) or Option 1 (the publisher's Authenticode identity, which needs the provider
-   compatibility proof first).
-3. **Cadence and window:** the re-sign interval and maximum `expiresAt` window (recommended: re-sign every 6 hours, 24-hour window).
-4. **Recovery key:** whether an offline recovery key is held, and by whom.
-5. **After retirement:** keep or drop the 72-hour cap.
+1. **Hold and mechanism:** explicitly lift Later; retain the accepted existing-signer/catalog direction with provider proof, or
+   explicitly replace the no-new-key/fixed-v1-anchor decision to admit Option 2 and its separate v2 anchor.
+2. **Custody and recovery authority:** provision signing only through owner/SRE; for Option 2 prove independently authorized
+   software recovery, online-key isolation, backup and the manual recovery-release procedure before code starts.
+3. **Publication:** approve hourly re-signing with maximum six-hour validity and serialized, post-upload verification.
+4. **Migration/retirement:** approve the release-gated v2 transition and later legacy retirement; the 72-hour cap stays until decided.
