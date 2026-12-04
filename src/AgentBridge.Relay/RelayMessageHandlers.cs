@@ -79,7 +79,10 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
     async Task RequireApprovalAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (peer.Kind != "host" || !await peer.ApprovedAsync(ct)) { throw new RelayQueueException("not-approved"); }
+        if (peer.Kind != "host") { throw new RelayQueueException("not-approved"); }
+        var approved = await peer.ApprovedAsync(ct).WaitAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        if (!approved) { throw new RelayQueueException("not-approved"); }
     }
 
     public async Task ReconcileAsync(CancellationToken ct = default)
@@ -89,8 +92,14 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
         await reconcile.WaitAsync(lifetime.Token);
         try
         {
-            try { await RequireApprovalAsync(lifetime.Token); }
-            catch (Exception e) when (e is IOException or TimeoutException)
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5), clock);
+                using var approval = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, timeout.Token);
+                await RequireApprovalAsync(approval.Token);
+            }
+            catch (Exception e) when (e is IOException or TimeoutException ||
+                e is OperationCanceledException && !lifetime.IsCancellationRequested)
             { log.LogWarning("Relay message approval check unavailable"); return; }
             var heads = await queue.PendingAsync(peer.Account, peer.Device, lifetime.Token);
             var live = heads.Select(d => d.Message.Request).ToHashSet();
@@ -129,7 +138,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
         {
             while (await timer.WaitForNextTickAsync(lifetime.Token)) { await ReconcileAsync(lifetime.Token); }
         }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || peer.Disconnected.IsCancellationRequested) { }
     }
 
     static string? Text(JsonElement message, string name) =>

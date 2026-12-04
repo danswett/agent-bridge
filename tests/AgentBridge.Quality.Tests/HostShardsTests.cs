@@ -61,6 +61,30 @@ public sealed class HostShardsTests
             Assert.Throws<ArgumentException>(() => Filter(shard, of)).Message);
 
     [Theory]
+    [InlineData(65)]
+    [InlineData(int.MaxValue)]
+    public void Excessive_shard_counts_are_refused_before_reading_weights(int of) =>
+        Assert.Equal("Shard count must be 1..64.",
+            Assert.Throws<ArgumentException>(() =>
+                Filter(1, of, Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.missing"))).Message);
+
+    [Fact]
+    public void The_64_shard_boundary_runs_each_listed_and_new_class_exactly_once()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"host-weights-{Guid.NewGuid():N}.json");
+        try
+        {
+            var classes = Enumerable.Range(0, 64).Select(i => $"Class{i:D2}Tests").ToArray();
+            File.WriteAllText(file, JsonSerializer.Serialize(new { classes = classes.ToDictionary(c => c, _ => 1) }));
+            var filters = Enumerable.Range(1, 64).Select(s => Filter(s, 64, file)).ToArray();
+            Assert.All(classes.Append("NewTests"), name =>
+                Assert.Single(filters, f => Runs(f, $"{name}.Works")));
+            Assert.True(Runs(filters[^1], "NewTests.Works"));
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Theory]
     [InlineData("--weights", "--weights needs a value.")]
     [InlineData("--other", "Unexpected argument '--other'.")]
     public void Command_options_are_validated_before_reading_weights(string option, string expected) =>

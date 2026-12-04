@@ -62,6 +62,8 @@ public sealed class SubmitDeferralLog(TimeProvider time, Action<string> log)
         }
         static string Reading(bool? value) => value?.ToString().ToLowerInvariant() ?? "unknown";
         var target = string.Concat(session.Take(64).Where(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'));
-        log($"submit deferred: target {target} reason={SubmitGuard.Cause(idle, empty)} idle={Reading(idle)} composerEmpty={Reading(empty)} footer={footer}");
+        var cause = footer is "targetEnded" or "noBinding" ? footer : SubmitGuard.Cause(idle, empty);
+        if (cause == "other") { cause = "screenUnreadable"; }
+        log($"submit deferred: target {target} reason={cause} idle={Reading(idle)} composerEmpty={Reading(empty)} footer={footer}");
     }
 }
