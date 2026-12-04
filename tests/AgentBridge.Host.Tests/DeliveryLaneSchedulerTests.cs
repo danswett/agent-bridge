@@ -33,7 +33,8 @@ public sealed class DeliveryLaneSchedulerTests
         public bool LastRequireIdle;
         public ReplyResult DispatchResult = new(AnswerOutcome.Delivered);
         public Fake(IEnumerable<DeliveryJournalRecord>? reservations = null, bool dispatch = false,
-            IPriorityAnchor? anchor = null, DeliveryQueueStore? store = null, bool batch = false)
+            IPriorityAnchor? anchor = null, DeliveryQueueStore? store = null, bool batch = false,
+            Func<string, string?>? targetFailure = null)
         {
             Gate = new(Clock);
             Journal = new(new byte[32], b =>
@@ -51,6 +52,7 @@ public sealed class DeliveryLaneSchedulerTests
             {
                 BatchDispatch = batch,
                 QueueStore = store,
+                TargetFailure = targetFailure,
                 Dispatch = dispatch ? async (request, cancellation) =>
                 {
                     var attempt = Guid.Parse(request.Request);
@@ -97,6 +99,38 @@ public sealed class DeliveryLaneSchedulerTests
         public DeliveryJournalRecord[] Records => Disk.Select(b =>
             JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)!).ToArray();
         public void Dispose() => Journal.Dispose();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Ended_target_settlement_removes_only_flushed_items_from_both_lanes_even_if_a_later_append_fails(bool fail)
+    {
+        using var f = new Fake(dispatch: true, targetFailure: id => id == "target" ? "targetEnded" : null);
+        var first = Guid.NewGuid(); var last = Guid.NewGuid(); var urgent = Guid.NewGuid(); var other = Guid.NewGuid();
+        var agent = new DeliverySender("agent");
+        f.Scheduler.Offer(first, "target", agent, "first", () => true);
+        f.Scheduler.Offer(last, "target", agent, "last", () => true);
+        f.Scheduler.Offer(urgent, "target", Person, "urgent", () => true);
+        f.Scheduler.Offer(other, "other", agent, "other", () => true);
+        if (fail)
+        {
+            f.FailAtWrite = f.Disk.Count + 2;
+            await Assert.ThrowsAsync<IOException>(() => f.Next());
+        }
+        else { Assert.Equal(LaneResult.Waiting, await f.Next()); }
+        Assert.Equal("targetEnded", f.Scheduler.Query(first, "target", agent).Code);
+        Assert.Equal("targetEnded", f.Scheduler.Query(urgent, "target", Person).Code);
+        Assert.Equal(fail ? DeliveryOfferState.Pending : DeliveryOfferState.Dropped, f.Scheduler.Query(last, "target", agent).State);
+        Assert.Equal(fail ? new[] { last.ToString() } : [], f.Scheduler.ReadQueue("target").Messages.Select(m => m.Request));
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(other, "other", agent).State);
+        var settled = fail ? new[] { first, urgent } : [first, last, urgent];
+        Assert.Equal(settled.Select(id => id.ToString()).Order(), f.Causes.Select(n => n.Id).Order());
+        Assert.All(f.Causes, n => Assert.Equal(DeliveryNoticeCause.TargetEnded, n.Cause));
+        Assert.Equal(settled.Length, f.Records.Count(r => r.State == "dropped"));
+        var writes = f.Disk.Count;
+        f.Clock.Advance(TimeSpan.FromMinutes(10)); await f.Next();
+        Assert.Equal(writes, f.Disk.Count); Assert.Empty(f.Sent); Assert.Equal(0, f.Dispatches);
     }
 
     [Theory]
@@ -593,6 +627,112 @@ public sealed class DeliveryLaneSchedulerTests
 
     static DeliveryQueueItem Saved(Guid id, string body, DeliverySender sender) =>
         new(id, "target", "target", sender, body, "account", new(42, DateTimeOffset.UnixEpoch), DateTimeOffset.UnixEpoch);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Two_senders_to_one_session_never_swap_or_lose_a_message(bool restart)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-two-senders-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new DeliveryQueueStore(folder);
+            using var original = new Fake(dispatch: true, store: store) { Screen = (false, true) };
+            DeliveryQueueItem[] messages =
+            [
+                Saved(Guid.NewGuid(), "first sender payload", new("sender-a")),
+                Saved(Guid.NewGuid(), "second sender payload", new("sender-b")),
+            ];
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var ready = messages.Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+            var offers = messages.Select((message, index) => Task.Run(async () =>
+            {
+                ready[index].SetResult();
+                await start.Task;
+                return original.Scheduler.Offer(message.Request, message.Target, message.Sender,
+                    message.Body, () => true, durable: message);
+            })).ToArray();
+            try { await Task.WhenAll(ready.Select(signal => signal.Task)).WaitAsync(TimeSpan.FromSeconds(5)); }
+            finally { start.TrySetResult(); }
+            Assert.All(await Task.WhenAll(offers).WaitAsync(TimeSpan.FromSeconds(5)),
+                status => Assert.Equal(DeliveryOfferState.Queued, status.State));
+            Assert.Equal(LaneResult.Waiting, await original.Next());
+            Assert.Empty(original.Sent);
+            var enqueued = original.Records.Where(record => record.State == "enqueued").ToArray();
+            Assert.Equal(2, enqueued.Length);
+            Assert.All(messages, message =>
+            {
+                var record = Assert.Single(enqueued, record => record.Header.Id == message.Request.ToString());
+                Assert.Equal(message.Target, record.Session);
+                Assert.Equal(message.Sender.From, record.Header.From);
+                Assert.True(original.Journal.MatchesOffer(record, message.Body));
+            });
+            var saved = store.ReadAll(Assert.Fail);
+            Assert.Equal(messages.OrderBy(message => message.Request), saved.OrderBy(message => message.Request));
+            using var recovered = restart ? new Fake(original.Records, dispatch: true) : null;
+            if (recovered is not null)
+            {
+                var recoveryInput = enqueued.Reverse()
+                    .Select(record => saved.Single(message => message.Request.ToString() == record.Header.Id)).ToArray();
+                Assert.False(enqueued.Select(record => record.Header.Id)
+                    .SequenceEqual(recoveryInput.Select(message => message.Request.ToString())));
+                recovered.Scheduler.Restore(recoveryInput, _ => (() => true, () => false));
+            }
+            var receiver = recovered ?? original;
+            var delivered = new List<DeliveryEntry>();
+            receiver.Sending = () =>
+            {
+                delivered.Add(Assert.Single(DeliveryEnvelope.Parse("target", receiver.LastFrame!, receiver.Journal.VerifyHandoff)));
+                return Task.CompletedTask;
+            };
+            receiver.Screen = (true, true);
+            foreach (var record in enqueued)
+            {
+                Assert.Equal(LaneResult.HandedOff, await receiver.Next());
+                Assert.Equal(record.Header.Id, receiver.Sent[^1].Id);
+            }
+            Assert.Equal(new[] { "q1", "q2" }, delivered.Select(entry => entry.Header!.Seq));
+            Assert.All(messages, message =>
+            {
+                var entry = Assert.Single(delivered, entry => entry.Header?.Id == message.Request.ToString());
+                Assert.Equal(message.Sender.From, entry.Header!.From);
+                Assert.Equal(message.Body, entry.Text);
+                Assert.Equal(DeliveryOfferState.Delivered, receiver.Scheduler.Query(message.Request, message.Target, message.Sender).State);
+                Assert.Equal(DeliveryOfferState.Refused, receiver.Scheduler.Query(message.Request, message.Target,
+                    messages.Single(other => other.Request != message.Request).Sender).State);
+                Assert.Equal(DeliveryOfferState.Delivered, receiver.Scheduler.Offer(message.Request, message.Target,
+                    message.Sender, message.Body, () => true).State);
+            });
+            Assert.Equal(LaneResult.Waiting, await receiver.Next());
+            Assert.Equal(2, receiver.Dispatches);
+            Assert.Empty(receiver.Notices);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    [Fact]
+    public async Task A_refused_journal_write_reports_failure_to_the_sender_without_accepting_its_message()
+    {
+        using var f = new Fake(dispatch: true) { Screen = (false, true) };
+        var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        var firstSender = new DeliverySender("sender-a"); var secondSender = new DeliverySender("sender-b");
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(first, "target", firstSender, "first", () => true).State);
+        f.FailWrite = true;
+        var error = Assert.Throws<IOException>(() => f.Scheduler.Offer(second, "target", secondSender, "second", () => true));
+        Assert.Equal("full", error.Message);
+        Assert.True(f.Journal.Uncertain);
+        Assert.Equal(first.ToString(), Assert.Single(f.Records).Header.Id);
+        Assert.Null(f.Journal.State("target", second.ToString()));
+        var status = f.Scheduler.Query(second, "target", secondSender);
+        Assert.Equal(DeliveryOfferState.Refused, status.State);
+        Assert.False(string.IsNullOrWhiteSpace(status.Reason));
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(first, "target", firstSender).State);
+        f.FailWrite = false; f.Screen = (true, true);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Empty(f.Sent);
+        Assert.Throws<InvalidOperationException>(() => f.Scheduler.Offer(second, "target", secondSender, "second", () => true));
+    }
 
     [Fact]
     public async Task Quarantined_handoff_followed_by_authentic_enqueue_never_restores_or_submits_again()
