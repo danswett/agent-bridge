@@ -1,0 +1,193 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentBridge.Host;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using AgentBridge.Relay;
+using AgentBridge.Roster;
+using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+public sealed class MachineHealthTests
+{
+    static readonly DateTimeOffset Start = new(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
+    readonly FakeTimeProvider time = new(Start);
+    readonly World world = new();
+    readonly RosterVerifier roster;
+    readonly UpdateService updates;
+    readonly Chan app = new();
+    JsonElement sent;
+
+    public MachineHealthTests()
+    {
+        world.Genesis("P");
+        world.AddHostV2("H", "P", "H", "G");
+        roster = new(world.AccountId, world.GenerationId, () => world.Now) { AcceptHostSign = true };
+        Assert.All(world.Feed(roster, "G", "H"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
+        updates = new("0.1.123", time: time);
+    }
+
+    FleetPublication Publisher(FleetPublisherTests.Source? source = null, bool share = true, Action? signed = null) =>
+        new(source ?? new(), world.Id("H"), share, name: _ => new string('n', 64), time: time, health: updates.RosterHealth,
+            sign: record => { signed?.Invoke(); return FleetRecordSigning.Sign(record, World.Keys("H").Sign.Sign); });
+
+    Task Put(JsonElement record, CancellationToken ct)
+    {
+        Assert.Null(RosterFields.Check(record, world.Id("H"), out _, out _, out _));
+        sent = record.Clone();
+        return Task.CompletedTask;
+    }
+
+    JsonElement Frame(JsonElement? record = null, bool online = true) =>
+        JsonSerializer.SerializeToElement(new { machine = world.Id("H"), online, record = record ?? sent });
+    MachineHealth? Listed(RelayFleetRoster reader, JsonElement frame) =>
+        Assert.Single(FleetList.Pack("test", reader.Read([frame]), false, time.GetUtcNow())[0].Machines).Health;
+
+    [Theory]
+    [InlineData(UpdatePhase.Idle, UpdateOutcome.Current, null, "current")]
+    [InlineData(UpdatePhase.Checking, UpdateOutcome.Current, null, "current")]
+    [InlineData(UpdatePhase.Idle, UpdateOutcome.Current, "0.2.0", "pending")]
+    [InlineData(UpdatePhase.Downloading, UpdateOutcome.Failed, "0.2.0", "pending")]
+    [InlineData(UpdatePhase.Idle, UpdateOutcome.Failed, "0.2.0", "failed")]
+    public async Task Host_observations_are_signed_relay_accepted_and_projected_per_machine(
+        UpdatePhase phase, UpdateOutcome outcome, string? available, string expected)
+    {
+        updates.Report(app, new UpdateReport(new UpdateState
+        {
+            Current = "0.1.123", Phase = phase, Available = available,
+            Last = new() { Outcome = outcome, At = Start, Reason = "private diagnostic text" },
+        }));
+        await Publisher().PollAsync(Put, relaySupportsHealth: true);
+        Assert.True(FleetRecordSigning.Verify(sent, World.Keys("H").Sign.Public));
+        var health = Assert.IsType<MachineHealth>(Listed(new(() => roster, time), Frame()));
+        Assert.Equal(new("0.1.123", Start), health.HostVersion);
+        Assert.Equal(new(expected, Start), health.UpdateState);
+        Assert.DoesNotContain("private", sent.GetRawText());
+        time.Advance(TimeSpan.FromMinutes(5));
+        await Publisher().PollAsync(Put, relaySupportsHealth: true);
+        Assert.Equal(new(expected, time.GetUtcNow()), Listed(new(() => roster, time), Frame())!.UpdateState);
+        app.Close();
+        await Publisher().PollAsync(Put, relaySupportsHealth: true);
+        Assert.Null(Listed(new(() => roster, time), Frame())!.UpdateState);
+    }
+
+    [Fact]
+    public async Task Older_relays_sharing_off_and_unknown_update_state_do_not_publish_invented_health()
+    {
+        var publication = Publisher();
+        await publication.PollAsync(Put);
+        Assert.False(sent.TryGetProperty("health", out _));
+        await publication.PollAsync(Put, force: true, relaySupportsHealth: true);
+        Assert.False(sent.GetProperty("health").TryGetProperty("updateState", out _));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.False(await publication.PollAsync(Put, relaySupportsHealth: true));
+        time.Advance(TimeSpan.FromSeconds(19));
+        Assert.True(await publication.PollAsync(Put, relaySupportsHealth: true));
+        Assert.Equal(time.GetUtcNow(), sent.GetProperty("health").GetProperty("hostVersion").GetProperty("observedAt").GetDateTimeOffset());
+        await Publisher(share: false).PollAsync(Put, relaySupportsHealth: true);
+        Assert.False(sent.TryGetProperty("health", out _));
+    }
+
+    [Fact]
+    public async Task Unsigned_tampered_cross_machine_unpinned_and_offline_health_is_ignored()
+    {
+        await Publisher().PollAsync(Put, relaySupportsHealth: true);
+        Assert.Null(Listed(new(time: time), Frame()));
+        Assert.Null(Listed(new(() => roster, time), Frame(online: false)));
+        foreach (var mutation in new[] { "unsigned", "tampered", "cross-machine" })
+        {
+            var changed = JsonNode.Parse(sent.GetRawText())!.AsObject();
+            if (mutation == "unsigned") { changed.Remove("sig"); }
+            if (mutation == "tampered") { changed["health"]!["hostVersion"]!["value"] = "9.9.9"; }
+            if (mutation == "cross-machine")
+            {
+                changed["machine"] = new string('a', 32);
+                changed = JsonNode.Parse(FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(changed), World.Keys("H").Sign.Sign).GetRawText())!.AsObject();
+            }
+            Assert.Null(Listed(new(() => roster, time), Frame(JsonSerializer.SerializeToElement(changed))));
+        }
+    }
+
+    [Fact]
+    public async Task Stale_fields_records_and_replays_never_read_as_current_health()
+    {
+        updates.Report(app, new UpdateReport(new UpdateState { CheckedAt = Start }));
+        var publication = Publisher();
+        await publication.PollAsync(Put, relaySupportsHealth: true);
+        var old = sent;
+        var reader = new RelayFleetRoster(() => roster, time);
+        Assert.NotNull(Listed(reader, Frame()));
+        time.Advance(TimeSpan.FromSeconds(61));
+        Assert.Null(Listed(reader, Frame()));
+        await publication.PollAsync(Put, relaySupportsHealth: true);
+        var health = Assert.IsType<MachineHealth>(Listed(reader, Frame()));
+        Assert.NotNull(health.HostVersion);
+        Assert.Equal(new("current", time.GetUtcNow()), health.UpdateState);
+        Assert.Null(Listed(reader, Frame(old)));
+        var stale = JsonNode.Parse(sent.GetRawText())!.AsObject();
+        stale["health"]!["hostVersion"]!["observedAt"] = Start.ToString("O");
+        var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(stale), World.Keys("H").Sign.Sign);
+        Assert.Null(Listed(new(() => roster, time), Frame(signed))!.HostVersion);
+        stale["health"]!["updateState"]!["observedAt"] = Start.ToString("O");
+        signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(stale), World.Keys("H").Sign.Sign);
+        Assert.Null(Listed(new(() => roster, time), Frame(signed)));
+    }
+
+    [Fact]
+    public async Task Future_observations_and_a_host_removed_from_the_serving_roster_are_ignored()
+    {
+        await Publisher().PollAsync(Put, relaySupportsHealth: true);
+        var future = JsonNode.Parse(sent.GetRawText())!.AsObject();
+        future["health"]!["hostVersion"]!["observedAt"] = Start.AddSeconds(61).ToString("O");
+        var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(future), World.Keys("H").Sign.Sign);
+        Assert.Null(Listed(new(() => roster, time), Frame(signed)));
+        world.Remove("-H", "P", "H", "H");
+        Assert.All(world.Feed(roster, "-H"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
+        Assert.Null(Assert.Single(RelayFleetRoster.Parse([Frame()], healthRoster: roster)).Health);
+    }
+
+    [Theory]
+    [InlineData("""{"hostVersion":{"value":"0.1.0","observedAt":"2026-12-01T12:00:00Z","path":"private"}}""")]
+    [InlineData("""{"hostVersion":{"value":"C:\\private","observedAt":"2026-12-01T12:00:00Z"}}""")]
+    [InlineData("""{"updateState":{"value":"unknown","observedAt":"2026-12-01T12:00:00Z"}}""")]
+    [InlineData("""{"updateState":{"value":"current","value":"failed","observedAt":"2026-12-01T12:00:00Z"}}""")]
+    [InlineData("""{"hostVersion":{"value":7,"observedAt":true}}""")]
+    [InlineData("""{"hostVersion":{"value":"0.1.0","observedAt":"not-a-time"}}""")]
+    [InlineData("""{"prompt":"private"}""")]
+    [InlineData("{}")]
+    public async Task Malformed_or_unlisted_health_members_refuse_the_whole_relay_record(string json)
+    {
+        await Publisher().PollAsync(Put, relaySupportsHealth: true);
+        var record = JsonNode.Parse(sent.GetRawText())!.AsObject();
+        record["health"] = JsonNode.Parse(json);
+        Assert.Equal("bad-record", RosterFields.Check(JsonSerializer.SerializeToElement(record), world.Id("H"), out _, out _, out _));
+    }
+
+    [Fact]
+    public async Task Health_fits_before_a_single_signer_call_and_survives_session_truncation()
+    {
+        var source = new FleetPublisherTests.Source();
+        source.Sessions = Enumerable.Range(1, 64).Select(i => source.Sessions[0] with { Id = $"{i:x8}-0000-0000-0000-000000000000" }).ToList();
+        var calls = 0;
+        await Publisher(source, signed: () => calls++).PollAsync(Put, relaySupportsHealth: true, relaySupportsEvidence: true, relaySupportsSessionId: true);
+        Assert.Equal(1, calls);
+        Assert.True(sent.GetProperty("truncated").GetBoolean());
+        Assert.True(Encoding.UTF8.GetByteCount(sent.GetRawText()) <= 16 * 1024);
+        Assert.NotNull(Listed(new(() => roster, time), Frame()));
+    }
+
+    sealed class Chan : IProtocolChannel
+    {
+        readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string PeerId => "fixture";
+        public string PeerName => "fixture";
+        public string PeerKind => "fixture";
+        public bool IsOpen => !closed.Task.IsCompleted;
+        public Task Closed => closed.Task;
+        public void Close() => closed.TrySetResult();
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
+    }
+}
