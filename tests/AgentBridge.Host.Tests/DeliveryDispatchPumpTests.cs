@@ -14,9 +14,13 @@ public sealed class DeliveryDispatchPumpTests
     sealed class Source : ISessionSource
     {
         public long Revision { get; private set; }
+        public readonly HashSet<string> Removed = [];
         public event EventHandler<SessionChange>? Changed;
-        public void Change(string id = "t", bool removed = false) =>
+        public void Change(string id = "t", bool removed = false)
+        {
+            if (removed) { Removed.Add(id); } else { Removed.Remove(id); }
             Changed?.Invoke(this, new(removed ? SessionChangeKind.Removed : SessionChangeKind.Upserted, id, null, ++Revision));
+        }
         public IReadOnlyList<Session> Snapshot() => [];
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
@@ -47,7 +51,8 @@ public sealed class DeliveryDispatchPumpTests
             Flag = flag;
             Gate = new(Clock);
             Lane = new(() => { SettingsReads++; return new AgentMessagingSettings { LaneDelivery = Flag }; }, () => true, Gate, this,
-                new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, true); }, Clock),
+                new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, true); }, Clock)
+                { TargetFailure = id => Sessions.Removed.Contains(id) ? "targetEnded" : null },
                 "unused", Logs.Add, Clock, () => { Opens++; return Journal = new(new byte[32],
                     _ => { if (FailWrite) { throw new IOException("fake disk"); } Interlocked.Increment(ref Writes); }, _ => { }); },
                 () => new(new byte[32], _ => { }, _ => { }),
@@ -308,12 +313,15 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(stop ? 0 : 1, f.Sent.Count);
     }
 
-    [Fact]
-    public async Task Journal_uncertainty_stops_all_sessions_and_survives_pump_recreation()
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Journal_uncertainty_stops_all_sessions_and_survives_pump_recreation(bool ended)
     {
         await using var f = new Fake { Idle = false };
-        f.Offer(); f.Offer("other"); await f.Pump.WhenIdleAsync();
-        f.FailWrite = true; f.Idle = true; f.Pump.Wake("t"); await f.Pump.WhenIdleAsync();
+        var first = f.Offer(); f.Offer("other"); await f.Pump.WhenIdleAsync();
+        f.FailWrite = true; f.Idle = true;
+        if (ended) { f.Sessions.Change(removed: true); } else { f.Pump.Wake("t"); }
+        await f.Pump.WhenIdleAsync();
+        if (ended) { Assert.True(f.Lane.HasPending("t")); Assert.Null(f.Lane.Status(first, "t", new("agent"))!.Code); }
         Assert.Empty(f.Sent); Assert.True(f.Lane.JournalUncertain);
         Assert.Contains(f.Logs, s => s.Contains("IOException"));
         f.FailWrite = false; f.Pump.Wake("other"); f.Clock.Advance(TimeSpan.FromSeconds(20));
@@ -324,16 +332,21 @@ public sealed class DeliveryDispatchPumpTests
     }
 
     [Fact]
-    public async Task Disabled_and_removed_sessions_have_no_retry_timer_or_new_journal()
+    public async Task Disabled_targets_open_no_journal_and_removed_targets_settle_once_without_retrying()
     {
         await using var f = new Fake { Flag = false };
         f.Pump.Wake("t"); await f.Pump.WhenIdleAsync(); Assert.Equal(0, f.Opens);
-        f.Flag = true; f.Idle = false; f.Offer(); await f.Pump.WhenIdleAsync();
+        f.Flag = true; f.Idle = false; var id = f.Offer(); var second = f.Offer(); await f.Pump.WhenIdleAsync();
         var reads = f.Reads; f.Sessions.Change(removed: true);
-        f.Clock.Advance(TimeSpan.FromSeconds(20)); await f.Pump.WhenIdleAsync();
-        Assert.Equal(reads, f.Reads);
+        await f.Pump.WhenIdleAsync();
+        Assert.Equal(reads + 1, f.Reads);
+        Assert.Equal("targetEnded", f.Lane.Status(id, "t", new("agent"))!.Code);
+        Assert.Equal("targetEnded", f.Lane.Status(second, "t", new("agent"))!.Code);
+        var writes = f.Writes;
+        f.Clock.Advance(TimeSpan.FromMinutes(10)); await f.Pump.WhenIdleAsync();
+        Assert.Equal(reads + 1, f.Reads); Assert.Equal(writes, f.Writes);
         f.Idle = true; f.Sessions.Change(); await f.Pump.WhenIdleAsync();
-        Assert.Single(f.Sent);
+        Assert.Empty(f.Sent); Assert.False(f.Lane.HasPending("t"));
     }
 
     [Fact]
