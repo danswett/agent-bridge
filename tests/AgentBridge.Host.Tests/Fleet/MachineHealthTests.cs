@@ -171,6 +171,31 @@ public sealed class MachineHealthTests
     }
 
     [Fact]
+    public async Task Messaging_health_verification_does_not_filter_own_account_sessions_and_rechecks_held_authority()
+    {
+        await Publisher().PollAsync(Put, relaySupportsHealth: true);
+        RosterVerifier? pin = roster;
+        var reader = new RelayFleetRoster(time: time, verifiedHealth: () => pin);
+        reader.AttachRegistry(new LocalFleetRegistryTests.Connection
+        {
+            RegistrySnapshot = new("0123456789abcdef", 1, [Frame()]),
+            Snapshot = new([new(world.Id("H"), "fixture", "host", Start)], []),
+        });
+        var snapshot = await reader.ReadScopedAsync(default);
+        MachineHealth? Health() => Assert.Single(FleetList.Pack("held", snapshot.Machines, false, time.GetUtcNow())[0].Machines).Health;
+        Assert.NotNull(snapshot.CompleteRead(() => Health()!));
+        time.Advance(TimeSpan.FromSeconds(1));
+        world.AddHostV2("J", "P", "J", "G", hostSignOf: "H");
+        Assert.All(world.Feed(roster, "J"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
+        reader.Refresh();
+        Assert.Null(snapshot.CompleteRead(() => Health()!));
+        pin = null;
+        reader.Refresh();
+        Assert.Equal(snapshot.Machines.Single().Sessions.Select(s => s.Node), Assert.Single(await reader.ReadAsync(default)).Sessions.Select(s => s.Node));
+        Assert.Null(Health());
+    }
+
+    [Fact]
     public async Task Health_fits_before_a_single_signer_call_and_survives_session_truncation()
     {
         var source = new FleetPublisherTests.Source();

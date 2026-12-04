@@ -215,7 +215,7 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   (paged or unpaged) only from a matching machine record signed by its pinned, serving,
   noncolliding roster hostSign key with AcceptHostSign enabled. Offline, replayed or
   older-than-60-second records and observations are omitted; an observation more than
-  60 seconds ahead is omitted too. Health is informational, never authorization.
+  60 seconds ahead is omitted too. Authority and age are rechecked on every page; health is informational, never authorization.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

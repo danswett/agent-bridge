@@ -12,7 +12,7 @@ public sealed class LocalFleetRegistryTests
         machine = "M", online = true, record = new { epoch = "0123456789abcdef", seq, at = Now,
             sessions = new[] { new { node = "agent_bridge_aaaaaaaaaaaaaaaa", name = "session", state = "idle", since = Now } } },
     });
-    sealed class Connection : ILocalFleetRegistry
+    internal sealed class Connection : ILocalFleetRegistry
     {
         public string AccountId { get; init; } = "account";
         public RelayRegistrySnapshot? RegistrySnapshot { get; set; } = new("0123456789abcdef", 1, [Frame()]);
