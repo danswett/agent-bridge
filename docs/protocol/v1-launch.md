@@ -145,7 +145,7 @@ host also refuses a prompt that does not fit the agent's command line on that ma
 256 bytes; `model`, `effort` and `context` must look like an agent's own values (letters,
 digits, `.` `_` `-` `:` `[` `]`, not starting with `-`), since they reach a command line. A `role` is letters, digits and hyphens, not starting with a hyphen, at most 64.
 
-Result: `{ "outcome", "reason", "session", "launched" }`:
+Result: `{ "outcome", "reason", "code", "session", "launched" }`:
 
 | `outcome` | Meaning | Started? |
 |---|---|---|
@@ -162,6 +162,29 @@ context, permissions, transfer }`, where `cwd` is where the agent starts (a new 
 isolated workspace, with `worktree: true`), and `transfer`, for a session brought from another
 machine, is `{ from, session, bytes }` with `resume` its new id here. A client treats an outcome it does not know as
 `unconfirmed`: something may have started.
+
+When the process starter throws, `failed` also carries an optional machine-readable
+`code` alongside the human `reason`. This does not change successful launches or
+their serialized result; `code` is omitted when unset. The startup codes are:
+
+| `code` | Cause |
+|---|---|
+| `executableNotFound` | The starter reported a missing executable (Win32 error 2 or `FileNotFoundException`) |
+| `pathNotFound` | The starter reported a missing path or invalid directory (Win32 error 3/267 or `DirectoryNotFoundException`) |
+| `accessDenied` | The starter reported access denied (Win32 error 5 or `UnauthorizedAccessException`) |
+| `processStartFailed` | Another startup exception, including an unsuccessful console handshake; no more specific cause is known |
+
+On Windows the host directly creates the console bootstrap. An error creating the
+agent inside that bootstrap currently reaches the host as a failed pipe handshake,
+so it gets `processStartFailed`, not a reconstructed native cause. Agent-facing
+replay retains its existing redaction and omits `code` as well as detailed reasons.
+
+These codes, their human detail and the startup failure diagnostic never use
+exception messages, file names, prompts or credentials. A code is not a retry
+instruction. Other failures may still have no code; clients must continue to
+handle their outcome and reason. This applies to the existing host launch result,
+not the separate durable native launch status/replay contract being designed in
+[the native launcher proposal](https://github.com/danswett/agent-bridge/pull/5313).
 
 For `oneShot: true`, `launched.oneShot` is `true`. A fresh, readable transcript
 showing this session's own activity since process start, with no open question or
