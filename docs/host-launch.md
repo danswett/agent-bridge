@@ -1,5 +1,16 @@
 # How the host launches sessions
 
+## Showing a session window
+
+`sessions.window.show` advertises `session.window.show { id }`. The local app or a
+remote device with a current person pin may show that session's console on the host
+machine; agents, scripts, host/service peers and unpinned relay devices cannot.
+Discovery supplies both PID and creation time, checked again by a disposable console
+helper. The serving host never attaches to the agent console; WorkerInjector is unchanged.
+Missing or changed processes are refused; failures are explicit. `shown` may include a
+reason when Windows refused foreground activation: select the visible window in the
+host machine's taskbar. No terminal output is streamed.
+
 ## Host CLI: read launch status
 
 `agent-bridge-host launches status --request <guid> [--json] [--profile <name>]` reads
@@ -17,6 +28,41 @@ UUID query returns unknown. Invalid status records are logged, never abort launc
 Corruption reads empty with a log warning. Deduplication, provenance and authorization
 are unchanged; unknown never authorizes a relaunch.
 The launch ledger retains used request IDs for 30 days (4096 entries); at capacity it refuses new IDs rather than evicting unexpired ones.
+
+## Opt-in one-shot Copilot launches
+
+`session.launch` accepts `oneShot: true` for a new direct Copilot session with a
+prompt, only when `launch.options.agents[].oneShot` advertises support. It selects
+Copilot's non-interactive `-p` mode and `--no-ask-user`; ordinary launches remain
+interactive. Agency, Claude, Codex, resumes, transfers, `fleetName` and configured
+`extraArgs` are not supported in this mode; `fleetName` is refused before a process
+starts because a completed turn may never be listed for naming. Local-agent options
+do not advertise this mode while their launch route is held. This is not a host stop-on-idle timer: the CLI
+exits itself when the turn ends.
+
+The launch follower uses fresh unblocked transcript activity instead of an
+interactive-ready screen, including after process exit. Discovery still retires
+exited sessions normally, without a synthetic live registry entry or a stop.
+The retained launch outcome stays `started`; a status read can correctly show
+`registered: false` once the session has exited. This does not certify the work
+or verdict delivery, nor does it suppress actual agent errors.
+Provenance retains the known launched process even without discovery; a running
+launch is still followed for discovery's process binding. An undiscovered exit
+leaves no unfinished record to block an ordinary resume.
+Once proved, launch stays `started` even if later transcript reads fail or show a
+question. Transcript proof is not registry registration: a running undiscovered
+process keeps its pending-launch discovery exemption until it registers or
+following ends.
+
+Reviewer activation and role defaults remain **held**, pending a separate
+delivery/completion gate and an authorized canary. Neither the fleet wrapper nor
+`-BriefRole reviewer` selects this mode yet. The follow-on gate must require a
+verdict send to Quality returning 0 (delivered) or 6 (accepted in Quality's durable
+queue), and a verdict handoff file before exit; any other result or no send must
+keep the reader alive and flag the failure. A prompt instruction alone is not
+that gate. Builders and standing leads remain interactive by default.
+
+## Remote launch route
 
 `session.launch` and `launch.options` ([contract](protocol/v1-launch.md)) start or resume an
 agent session from another device, the way agent-ha-bridge's launch card does. A session from
@@ -36,6 +82,16 @@ errors log only the exception type, never its potentially credential-bearing mes
 Non-HA launches and all credential handling stay unchanged;
 providing this URL does not itself establish that an HA agent credential is available.
 
+## Terminal process isolation
+
+For incident triage, see [Distinguishing a terminal-wide incident from a host incident](runbooks/session-terminal-crash.md).
+
+Windows launches, restore and `fleet.resume` use `conhost.exe -ForceNoHandoff`, never shared Terminal.
+The bootstrap authenticates both pipe ends, preserves commands/cwd/environment/titles, and suspends the client until its startup record is published.
+Pipe connection waits never lock discovery; only client creation through startup-record publication delays a scan, without locking existing session state. Console exit cancels startup, with no fallback. The bootstrap exits immediately after registration and resuming its client; it never waits for a launcher or owns a session job, so launcher handoffs survive and the bootstrap does not pin the app package for the session's lifetime.
+Machine setting: `launch.hiddenConsole` (default true; a person at the machine can run `agent-bridge-host config set launch.hiddenConsole false` and restart the host for visible consoles). CLI sign-in stays visible.
+Session jobs/resource caps, show-window controls and hidden-console injection qualification remain [separate work](https://github.com/danswett/agent-bridge/issues/5047).
+
 ## Fleet launch provenance
 
 The host's fleet launch route persists `grant: "fleet"` in `launch-provenance.json`
@@ -45,19 +101,88 @@ proof survives reopening the store, but conflicting person/process records, unfi
 launches and corrupt storage fail closed. Names and caller-supplied fields are not proof.
 This reconciles the predecessor provenance work for
 [agent stopping](https://github.com/danswett/agent-bridge/issues/2741) with the current
-host-owned fleet grant; it does not itself enable stopping or fleet launch admission.
+host-owned fleet grant; it does not itself enable fleet launch admission.
 
-## Answering `launch.options` without waiting for Agency (#1527)
+The same record keeps each launch's `depth`, and the session's credential is issued with it: 0 only
+for a person's new session, or a resume of one whose every record says 0; anything else, and anything
+unknown, is 1 ([agent-launch-scope.md](design/agent-launch-scope.md) §4).
+
+Stopping (#2741): `fleet.end` with the all-zero grant id ends a session with no grant, only when
+`IsFleetWorker` holds, that is, this launch record shows an agent started this exact process through the
+fleet route. A person-started session, no record, an unfinished or unreadable record, a derived (16-hex)
+or unknown id, a held host, a kill switch or an excluded workspace refuses (`scope`, `policy`,
+`kill-switch`) before anything is typed. The same gates apply as for a grant: one press, never
+`person-required` confirmation, audited under the agent's principal. The plain `session.stop` stays
+person-only.
+
+Who may call: the caller must be a live agent session credential with `read+reply+launch` scope at depth 0
+and not adopted (the same subject check as a granted launch). Any such session may end any agent-launched
+session on this host (owner, Nov 16 on #2741): the record keeps no launcher principal, so a stop is not
+limited to the sessions that caller started. It cannot end its own session.
+
+Work is never ended over: the host reads git in the session's folder, once per request, and refuses with
+`policy` on uncommitted or untracked files (whatever `status.showUntrackedFiles` says), a stash, a commit
+on any local branch that has not been pushed, a local branch with no upstream, or git that cannot be read
+or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer). An open pull request is GitHub's to say and the host
+makes no GitHub call, so a caller that must not end such a session checks it first (follow-up for program C).
+
+What the check does not count, by design: files git is told to hide are the repository's own decision about what
+is work, so `.git/info/exclude`, `core.excludesFile` and `.gitignore` matches, and files marked `assume-unchanged` or
+`skip-worktree`, are not pending. Submodule changes are counted whatever `diff.ignoreSubmodules` says. The git child
+runs with no inherited `GIT_*` variable (a `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE` of the host's own would aim it
+at another repository), is pointed at the session's folder with `-C`, and its machine-readable output is NUL-separated.
+
+Resume (#4318, [agent-resume.md](design/agent-resume.md)): `fleet.resume {version:1, request, session}` on the agent's pipe
+resumes a fleet worker in place for a coordinator, the same pipe guard as `fleet.end`. The caller's own recorded launch role
+must be listed in `agents.resume.roles` (the person sets it; empty = off); the session must be one the launch record shows
+a fleet launch, ended, and not the caller's own; it restarts with the settings the host recorded for it (none recorded
+refuses; a setting the machine no longer offers falls back to its default). It can still be wider than the original: the
+recorded settings hold no launch `role`, so a direct Copilot worker's `launch.workerMcp` narrowing is not applied again; the
+machine's current `extraArgs` are passed (an `--add-dir` gets through, which a fleet-route launch does not allow); and the
+agent worktree check is not repeated. The host holds the recorded settings while the session lives, for 60 seconds
+after it ends, and while a restore is owed. After a host restart, settings reloaded from the last restore file can stay
+until the next restart or the bound of 256 launches not yet seen, if the new run never sees the session running again;
+once it is seen running and then gone, the usual 60-second drop applies. The launch record keeps one fleet record per session: the resume's
+replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
+`busy`; the handler writes an audit row for each request it evaluates (none for a remembered repeat; if the row cannot be written a
+refusal is still answered, and one made before the launcher is then recorded nowhere). Only the caller needs a recorded role. The other conditions on the session resumed are in
+[agent-resume.md](design/agent-resume.md). A person's ticked new supported launch can now receive the required
+`read+reply+launch` scope at depth 0, but default-empty `agents.resume.roles` keeps resume off and on HOLD until trusted
+own-lane enforcement exists. No enabling step is supplied.
+
+## Answering `launch.options` without a sessions scan of its own (#1527)
 
 Agency's `hub list-local-sessions --json` took 18.5 s on a cold run against its 20 s cap, so
-`launch.options` no longer waits for it. It answers at once from the last good scan; a host that
-has not scanned yet answers with its other choices and `resumablePending: true`. The scan runs in
-the background when the host starts and when a session registers or ends (data events, never a
-timer, owner rule #1511), one at a time, and an event during a scan asks for one more after it.
-A scan that times out or fails keeps the last good list. `session.launch` and a restore still wait
-for a real scan, so the host validates every launch. Each call logs one line of phase times
-(launcher lookup, profiles, resumable) and each scan one line (count or timed out, milliseconds):
-counts and milliseconds only.
+`launch.options` no longer waits for a scan of its own. It takes the sessions from the last scan
+that worked. With `launch.resumeCount` above 0 and Agency installed, while none has worked it
+answers with its other choices and `resumablePending: true`; at 0 it lists nothing to resume, sends
+no `resumablePending` and starts no scan. It is not always immediate: where Agency is installed its
+profile lookup shares the scan's turn, so it waits behind a scan a resume is waiting for, and asks
+Agency for the profiles itself when the copy it keeps is old. The scan runs in the background when
+the host starts and when a session registers or ends (data events, never a timer, owner rule #1511),
+and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one at
+a time, and an event during a scan asks for one more after it. A scan that times out or fails keeps
+the last good list. A resume, a restore and handing a session to another machine wait for a scan
+(its cap is 20 s), unless one was waited for within the last minute, and are validated against the
+list held then, the one `launch.options` answers with (#4104). That is the result of the working
+scan that finished last, not the one that started last: a slower, earlier scan can replace a newer
+result until another scan. With `launch.resumeCount` 0 there is no resume list: only a resume the
+host runs itself (a restore, `fleet.resume`, the deaf-session resume), which looks its session up by
+id, waits for a scan, and a resume from Launch or a hand-over is refused as not listed. While no
+scan has worked for this Agency executable, Agency adds nothing: the next resume that waits for a
+scan scans again, and so does the next `launch.options` when `launch.resumeCount` is above 0; a
+resume the host runs itself waits for one such scan, not two (with resume lists on, its second,
+by-id lookup does not wait, though it can start a background scan). Sessions seen running, or
+started here and still starting, are left out whichever list is used. While scans fail, the held
+list ages: a session Agency has since dropped, or moved to another folder, can still be resumed, in
+the folder the list has, if that folder is approved. A scan that exits 0 with output that cannot be
+read counts as an empty list. A launch that resumes nothing builds no resume list at all (no scan of
+its own, no transcript reads, no resume folder checks), but where Agency is installed its profile
+lookup shares the scan's turn, so it can wait behind other requests' scans even when the profiles
+are already cached: while no scan has worked, each queued resume that waits for a scan runs its own,
+so at most about 20 s of scanning for each. Each `launch.options` call logs one line of phase times
+(launcher lookup, profiles, resumable) and each scan one line (count, timed out or failed,
+milliseconds): counts and milliseconds only.
 
 ## Agent launch readback and cap tuning (#2173, staged C1)
 
@@ -72,7 +197,7 @@ An authenticated local agent repeats the same `session.launch` request, includin
 original settings, to read its own remembered outcome. This only reads: a new request,
 changed content or another principal's request still meets the existing refusal path.
 No new launch operation or agent launch authority is enabled here. Outcomes remain
-in memory for 25 minutes after settling; durable caps and results belong to C2.
+in memory for 25 minutes after settling. The launch caps are under "Tuning the limits".
 Readback removes working-directory, resume, transfer, profile and trust-question data.
 A reason outside the fixed safe list becomes a generic sentence; host paths stay private.
 A busy startup question is never answered, and its details are not disclosed.
@@ -82,14 +207,69 @@ and isolated, approved workspace labels in that grant. It retains offered models
 efforts and contexts, but no paths, resumable sessions, profiles or trust questions.
 The read scope is sufficient; missing or revoked credentials cannot read these choices.
 
-Only the person at the machine changes `agents.limits` in the host's config.
-The hourly defaults and ceilings are 3 launches per agent, 10 per machine and 20
-attempts per agent; they may be lowered, never made unlimited. The gate reads changes
+## Fleet launch caps (#2770)
+
+The fleet route is a script credential with the `launch:fleet` grant, in a ticked, isolated workspace. **The F7 dispatcher starts its workers through this route**, so
+these caps are the dispatcher's: it stays at **6 workers running and 8 launches an hour until the owner raises them**. Three settings, all in the host's config, for the
+person at the machine to set (never read from a wire request; who else can change the files is under "Tuning the limits"):
+
+- `agents.fleetLaunch.enabled`: the route itself, **off by default**. Off, every fleet launch is refused whatever else is right.
+- `agents.limits.fleetPerHour` (default 8) and `agents.limits.liveFleetWorkers` (default 6): the owner can raise them to a hard ceiling of **60** each. A larger
+  number is read as 60 (not an error, so it never turns the route off), and zero, a negative or anything that is not a whole number is read as the default: never unlimited.
+
+Admission is atomic and survives a restart: the hourly count and the live count are taken from the host's durable launch record inside its own lock, and a new fleet
+launch reserves its slot in the same step, so two launches at once cannot both take the last one. A fleet launch refused for a cap says which cap and its number in the
+refusal reason it returns to the caller. A reservation is never held forever: when the worker exits before its session registers, the launch fails and the slot is released at once; a reservation
+whose host crashed before the worker registered stops counting after 40 minutes (the longest follow window, a folder-trust question, is 30 minutes, plus 10), so a
+run of failed workers cannot starve the dispatcher. The unregistered record itself stays, so a process that is somehow still running is never adopted.
+Agent-started sessions and coordinators have their own caps above and are not counted here, so a full fleet never blocks a coordinator.
+
+## Tuning the limits (#2768)
+
+All of these live under `agents.limits` in `config.json` in the profile folder. To change one, a person at the machine edits that file. The launch limits are read
+afresh for each check, so a change applies at the next launch with no restart.
+
+**Who can change them.** The host's commands and pipe do not let an agent session change them: the command line refuses every config change from inside one (exit 4,
+#67), `config set` has no key for them, and no pipe or relay request writes them. That is **a safety rail, not a security boundary**
+([agent principals](design/agent-principals.md), 1.3): `config.json` and `limit-raise.json` (below) are ordinary files of the same user. Any process of that user that
+can write files, an agent session included (a fleet worker can run with Allow all), can edit `agents.limits` directly, or delete or edit `limit-raise.json` and so give
+a lapsed raise a new 4 hours.
+
+| Limit | Default | Bounds | What to watch |
+|---|---|---|---|
+| `launchesPerOriginPerHour`, `launchesPerMachinePerHour` | 3, 10 | 1 to 60 each | `rate-limited` refusals and their retry delay in the launch audit |
+| `launchAttemptsPerOriginPerHour` | 20 | 1 to 120 | the same `rate-limited` refusals: every distinct request spends an attempt |
+| `liveAgentLaunched` | 6 | 1 to 60 | `live-limit` refusals |
+| `agentLaunchedIdleHours` | 2 | 1 to 24 | nothing yet: the idle end is not wired, so no session is ended for idling |
+| `fleetPerHour`, `liveFleetWorkers` | 8, 6 | 1 to 60 (the owner can raise them) | the cap refusal ("fleet launch limit: ... limits in force: ...") and its `fleet.launch.cap` audit row; how many workers run |
+
+The same key also holds the message limits (`maxDepth` 3, `conversationMessages` 20, `conversationMinutes` 60, `perPairPerMinute` 6, `perTargetPerMinute` 12; each can only
+be lowered, see [host-config.md](host-config.md)). `capRebuilding`, in [the launch design](design/agent-launch-scope.md), is not reported by this host yet.
+
+**A temporary raise of the fleet caps.** To lift `fleetPerHour` and `liveFleetWorkers` for a while, write `agents.limits.raise` with the values wanted
+(for example `{ "fleetPerHour": 20, "liveFleetWorkers": 12 }`). The raise lasts **4 hours from the moment the serving host first reads that block**, then lapses by itself
+and the base limits apply again. The host reads it when it starts, once a minute while it runs, and at each fleet launch it checks, whether or not the route is on. A
+block written while the host is stopped therefore starts its 4 hours at the next start, and one in a `config.json` that does not parse, or in an `agents` section the
+host rejects as a whole, has not started. The expiry is the host's own stamp (`limit-raise.json` in the profile folder), not a value in the config, so a restart keeps
+the same expiry and reading it again never extends it. A different value starts a new 4 hours, and so does changing back to an earlier one once the host has read the
+other; removing the block and writing the same values again does not. A raise above 60 is 60, and a raise below the base limit never lowers it. Starting and lapsing
+are each an audit row (`fleet.limit.raise`, best effort; the lapse is written at the first read after the expiry, if the block is still there), and a cap refusal while
+it lasts names it ("limits in force: 20 an hour, 12 live; temporary raise until 14:00 UTC"). Once the host has recorded the lapse, setting the clock back does not bring
+the raise back; setting it back before then can make the raise last longer. If the stamp cannot be read or written, the raise is ignored; a damaged `limit-raise.json`
+is left for the person to delete. The agent-launch limits above have no temporary raise block.
+
+The defaults remain 3 launches per agent, 10 per machine and 20 attempts per agent.
+A person can configure higher values within the table's finite ceilings; invalid values
+refuse agent launch, never clamp or become unlimited. Raise the attempt budget too when
+more than 20 launches per origin per hour are intended. Existing grants keep their own
+person-approved caps: raising host policy never widens them. These are authorization bounds,
+not launch targets or a new automatic machine-health admission gate. The gate reads changes
 on its next check and records `rate-limited` refusals with the retry delay and caps in
 force. Watch refusal counts and retry delays in the launch audit before and after a
 change. Refusal audit records share the pipe's per-principal windowing: 60 per hour,
-then counted summaries at most once a minute. Live limits, idle ending, restart durability
-and temporary raises are C2 work, not guarantees of this staged readback.
+then counted summaries at most once a minute. These caps, the live limit included, apply to agent grant launches only; the
+gate's counts reset on restart, while each grant's own counts are kept on disk ([host-config.md](host-config.md),
+`agents.limits.*`). Idle ending is not enforced. The owner's temporary raise covers the fleet caps only (above).
 
 ## Dispatch facts seam (#2788, not wired)
 
@@ -118,7 +298,7 @@ From `hooks/daemon-launch.ps1` (`Use-DaemonLaunchRequest`, `Resolve-DaemonReques
   daemon runs unelevated in the user's logon session (a logon task, hidden through a `.vbs`),
   so the agent's console is a normal window on the person's desktop. No window title is set
   on Windows.
-* **Width.** The host's launches (Windows) open the agent's console in a normal window, shown
+* **Width (historical, before dedicated conhost above).** The host's launches (Windows) opened the agent's console in a normal window, shown
   as any program started from the desktop is. When Windows Terminal is the
   default terminal it takes the console over (tabs, scrollbars, a live title), and the person
   can type into it at the machine; otherwise the console host shows it. The width is whatever
@@ -208,11 +388,12 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    agent on the desktop (`refused`); `LaunchProtocol.Check` (`refused`).
 3. A trust question waiting (`busy`). A resume not on the list while discovery is held
    (`busy`).
-4. The options as `launch.options` would give them, and the request against them: the
-   launcher installed; a resume on the list, its launcher of its kind, its folder still
-   approved; otherwise an approved workspace, existing; profile, model, effort and context
-   among those offered, the machine's default for each left out; permissions (`refused`,
-   naming what is offered).
+4. The machine's options, resolved for this launch, and the request against them: the
+   launcher installed; a resume on the resume list (built only for a resume, above; the session of a
+   resume the host runs itself is also looked up by its id, past `launch.resumeCount`), its
+   launcher of its kind, its folder still approved; otherwise an approved workspace, existing;
+   profile, model, effort and context among those offered, the machine's default for each left
+   out; permissions (`refused`, naming what is offered).
    An unoffered agent, model or workspace names this host's display name, the one refused
    cause and the offered list used here: `model not offered by <machine>: '<model>' for
    <agent>; it offers <choices>`. The displayed list is capped at 512 UTF-8 bytes, with a
@@ -226,7 +407,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    workspace gets its worktree (below), a resume in one of this host's worktrees reuses it;
    either is locked until the session registers. Attachments are staged. The command line is
    built and checked for length (`refused`). The agent is started (`failed` if Windows will
-   not): a new console in a normal window (Width, above), the workspace as working directory, the host's environment.
+   not): a dedicated conhost with visibility from `launch.hiddenConsole` (hidden by default;
+   see [Terminal process isolation](#terminal-process-isolation)), the workspace as working directory, the host's environment.
 7. The launch is followed: every 500 ms, a discovery pass (during the first 60 s) and a look
    for its session; its window read every second for a startup question; its process checked.
    Registered: `started`, except for Copilot, which registers (its `inuse.<pid>.lock`) before
@@ -239,7 +421,9 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    to two minutes. Codex's hook review: `unconfirmed`. Nothing in 60 s: `unconfirmed`. It is
    followed for up to 10 minutes in all (30 while a trust question a person may answer from
    their devices waits); its worktree lock is lifted once it registers, and left for a person
-   to look at if it never does.
+   to look at if it never does. If following stops while the last window read showed a startup
+   question, the process still runs and no session has registered, the launch stays listed for a
+   person ([left waiting](protocol/v1-launch.md#left-waiting-at-a-question)).
 8. A trust question answered from a person's device (`launch.trust.answer`, with
    `launch.remoteFolderTrust` on): the host checks the signed command and that its signer is a
    person's device on the relay that was approved at the machine (`launch.remoteFolderTrustDevices`), reads the agent's window again, and types only into that
@@ -251,11 +435,14 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
 
 ### The PWA keeps the last choices
 
-`launch.options` resolves the agent, profiles and resumable sessions afresh on every call, which
-can take up to a minute on a loaded machine. The PWA therefore keeps the last answer from each
-machine (memory only) and shows it at once, with its age, while it asks again in the background
-(#1527). The kept copy is only for display: the host still checks every launch against its own
-options, so a stale choice is refused there, never launched.
+`launch.options` puts the agents, profiles and resumable sessions together on each call (Agency's
+profiles kept for up to 10 minutes, its sessions from the last scan that worked, above), which can
+be slow on a loaded machine (its 60 s budget bounds only the resume folder checks). The PWA
+therefore keeps the last answer from each machine (memory only) and shows it at once, with its age,
+while it asks again in the background (#1527). The kept copy is only for display: the host checks a
+launch's agent, workspace and settings against what it offers then, so a stale choice of those is
+refused there, never launched. A resume is checked against the host's resume list, which can itself
+be old while Agency's scans fail (above).
 
 ## Isolation
 
@@ -287,8 +474,12 @@ For a host-supplied `agent:` principal, the launcher checks only the result of t
 launch's `Worktrees.Create`, immediately after creation and before reservation, credentials
 or process start. Existing trees, resumes and transfers cannot take this path. W1's check
 requires isolation, host provenance, the approved repository/subdirectory, detached HEAD
-and clean state, and refuses Claude project configuration or links. Only Claude's list is
-confirmed; other agents fail closed. A missing or thrown check also refuses.
+and clean state, and refuses links and the agent's project configuration. Claude's and
+Codex's lists are confirmed ([agent-launch-scope.md §3](design/agent-launch-scope.md#3-what-an-agent-launch-may-contain),
+which also says what the check cannot guarantee for Codex); other agents fail closed. A
+missing or thrown check also refuses. A Codex launch that passes is still refused, on every
+`agent:` route (a grant's and `fleet.launch` included), unless a worker credential was issued
+for it; none is yet.
 
 A refusal removes only the new tree, using an in-memory creation receipt bound to this
 request and the immutable creation commit, using protected, nonrecursive removal.
@@ -302,8 +493,7 @@ ignored or otherwise unsafe data are retained with a readable cleanup reason, ne
 force-deleted. The refusal writes one agent audit
 record; an unavailable audit is reported explicitly. Repeating the request returns its
 remembered result without another tree or audit, and a removed tree spends no worktree slot.
-The start turn is released on refusal. Hourly caps and pipe activation remain separate work:
-the local pipe still refuses agent launches. Person launches and folder-trust handling are
+The start turn is released on refusal. Person launches and folder-trust handling are
 unchanged; user-profile agent settings still apply.
 
 ## Reclaiming finished worktrees
@@ -450,8 +640,8 @@ cannot restore one more than once. A host that stops while a restore waits its t
 running; one still being judged is never let go) unless it is resumed or seen live again, and said in `hello`'s `machine.restore` ([v1-sessions.md](protocol/v1-sessions.md#hello)) for
 this run, at most 24 hours, and in one `restored` notification, sent when every session is judged and
 restored, or 10 minutes after start, and only if this start found any that died. The notification
-says how many were restored (a session restored and then offered as a loop is counted once, as a loop) and counts those offered, and names only those, restored or not, that went mid-turn or with a question waiting; the rest are left to Launch, where they are offered; one an earlier start offered is offered still in
-`hello`, not notified again, and is not restored by a later start: a person resumes it from Launch.
+says how many were restored (a session restored and then offered as a loop is counted once, as a loop) and counts those offered, and names only those, restored or not, that went mid-turn or with a question waiting; the rest are left to Launch, which offers those its resume list holds (the newest `launch.resumeCount`; none at 0); one an earlier start offered is offered still in
+`hello`, not notified again, and is not restored by a later start: a person can resume it from Launch while that list holds it.
 One an earlier start was still judging is judged now, as of this start's cause. Beside agent-ha-bridge,
 or while the machine is read-only or launching is off, nothing is restored: the sessions are only
 offered (design G5), and are restored if the machine takes launches again while this run lasts.
@@ -520,6 +710,9 @@ launch 2b6e1f0a: Agency in Bridge registered as session 0f3c1a2b after 3.4 s
 launch 2b6e1f0a: started session 0f3c1a2b
 ```
 
+Following that stops at a startup question logs `…: pid 41208 was still at a folder-trust question
+when last read; stopped watching` (or a Bypass Permissions or hooks-review question).
+
 A trust question logs `… is asking whether to trust the folder; left for a person at the
 machine` (or `a person can answer it here or from their devices`) and `…: unconfirmed session …
 (Copilot started, and is asking whether to trust …)`; a later press while it shows, `…: busy
@@ -534,10 +727,17 @@ Prompts and attachment names are never logged, only their length and count.
 A person at the machine may run `agent-bridge-host scripts grant-fleet <name>` or
 `scripts revoke-fleet <name>` (optionally `--profile <name>`); agents and script connections cannot.
 The separate `launch:fleet` grant is off for each newly minted credential.
-Activation remains closed until atomic, durable fleet hourly/live admission is wired (#2770);
-enabling a credential's grant does not yet enable dispatch.
+Dispatch also needs the owner's route switch, `agents.fleetLaunch.enabled` (off by default), and is bounded by the fleet caps (see "Fleet launch caps" below);
+enabling a credential's grant alone does not enable dispatch.
 Set `agents.enabled` true and list workspace labels in `agents.fleet.workspaces`
 (empty by default). Fleet launches require an explicitly named agent, permissions and
 an approved isolated workspace; they refuse inherited extra arguments, profiles, resumes,
 transfers and attachments. A fresh worktree is checked before starting; its worker receives
 only `read+reply`, and the durable launch audit records `grant: fleet`.
+
+**`diskLow` (runbook, #2771).** With under 1 GiB free on the profile's disk the host refuses to turn the fleet grant on
+(`grants issue`, `scripts grant-fleet`) and refuses every fleet launch (a script's and a grant's), with code `diskLow`, and `host.status` shows
+`diskLow: ... MiB free`. Free some space on the profile's drive; the next launch goes through, with no restart. If the free space cannot be read at all
+the launch is **not** refused: it is allowed, the log says so once, and `host.status` shows `disk unknown`. Fleet workers are not ended for idling:
+a grant-launched fleet worker takes a live slot like any agent-started session. No session is ended for idling today: the
+2 hour `agentLaunchedIdleHours` list (`AgentLimits.IdleSessions`, which skips sessions bound with `fleet`) has no caller.

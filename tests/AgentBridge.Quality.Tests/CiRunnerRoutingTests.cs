@@ -1,4 +1,5 @@
 using Xunit;
+using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
@@ -9,6 +10,83 @@ namespace AgentBridge.Quality.Tests;
 public sealed class CiRunnerRoutingTests
 {
     const string Guard = "vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)";
+
+    [Theory]
+    [InlineData("push", 1, "true", "", false, "windows-latest", "ab-ci")]
+    [InlineData("push", 4, "true", "", false, "windows-latest", "ab-ci")]
+    [InlineData("pull_request", 1, "true", "true", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 2, "true", "true", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 3, "true", "true", false, "windows-latest", "ab-ci")]
+    [InlineData("pull_request", 4, "true", "true", false, "windows-latest", "ab-ci")]
+    [InlineData("pull_request", 4, "true", "true", true, "windows-latest", "windows-latest")]
+    [InlineData("push", 4, "false", "", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 4, "false", "true", false, "windows-latest", "windows-latest")]
+    [InlineData("push", 4, "true", "", false, "ubuntu-latest", "ubuntu-latest")]
+    [InlineData("push", 1, "true", "", false, "windows-11-arm", "windows-11-arm")]
+    // Main has ab-ci to itself unless the owner turns AB_CI_PR_SHARDS on: every PR shard runs hosted, none skipped.
+    [InlineData("pull_request", 3, "true", "", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 4, "true", "", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 4, "true", "false", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 4, "true", "1", false, "windows-latest", "windows-latest")]
+    // #5034, with AB_CI_RUNNER_POOLS on: main and opted-in PR shards each take their own pool, only while idle.
+    [InlineData("push", 1, "true", "", false, "windows-latest", "ab-ci-main", "true")]
+    [InlineData("push", 4, "true", "", false, "windows-latest", "windows-latest", "true", false)]
+    [InlineData("pull_request", 3, "true", "true", false, "windows-latest", "ab-ci-pr", "true")]
+    [InlineData("pull_request", 4, "true", "true", false, "windows-latest", "windows-latest", "true", false)]
+    [InlineData("pull_request", 1, "true", "true", false, "windows-latest", "windows-latest", "true")]
+    [InlineData("pull_request", 3, "true", "", false, "windows-latest", "windows-latest", "true")]
+    [InlineData("pull_request", 4, "true", "true", true, "windows-latest", "windows-latest", "true")]
+    [InlineData("push", 4, "false", "", false, "windows-latest", "windows-latest", "true")]
+    public void Windows_product_uses_both_pools_without_admitting_forks_or_ignoring_the_off_switch(
+        string eventName, int shard, string enabled, string prShards, bool fork, string os, string expected, string reserved = "", bool idle = true)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        var route = ((YamlMappingNode)jobs["product"])["runs-on"].ToString()[3..^2]
+            .Replace("contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard)", "poolReady == 'true'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]'", "'ab-ci'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'", "'ab-ci-main'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'", "'ab-ci-pr'", StringComparison.Ordinal)
+            .Replace("fromJSON(", "(", StringComparison.Ordinal);
+        Assert.DoesNotContain("fromJSON", route, StringComparison.Ordinal);
+        Assert.Equal(expected, MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
+        {
+            ["github.event_name"] = eventName, ["matrix.shard"] = shard.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ["matrix.os"] = os, ["vars.AB_CI_SELF_HOSTED"] = enabled, ["vars.AB_CI_PR_SHARDS"] = prShards,
+            ["github.repository"] = "owner/repo",
+            ["github.event.pull_request.head.repo.full_name"] = fork ? "fork/repo" : "owner/repo",
+            ["vars.AB_CI_RUNNER_POOLS"] = reserved, ["poolReady"] = idle ? "true" : "false",
+        }));
+    }
+
+    [Theory]
+    [InlineData("\"ab-ci-main\"", "\"ab-ci\"")]
+    [InlineData("\"ab-ci-pr\"", "\"ab-ci\"")]
+    [InlineData(" && " + RunnerRouting.ProductCapacity, "")]
+    public void Routing_lint_pins_the_reserved_pools_and_hosted_overflow(string pinned, string edit)
+    {
+        var yaml = RepositoryWorkflow();
+        Assert.Contains(pinned, yaml, StringComparison.Ordinal);
+        Assert.Contains(RunnerRouting.Violations(yaml.Replace(pinned, edit, StringComparison.Ordinal), "ci.yml"),
+            p => p.Contains("hybrid", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    // Back to sending every PR shard to the pool, or back to PR shards 3-4 there without the owner's switch.
+    [InlineData(" && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4')))", "")]
+    [InlineData("vars.AB_CI_PR_SHARDS == 'true' && ", "")]
+    public void Routing_lint_rejects_giving_PR_shards_the_self_hosted_pool_without_the_switch(string pinned, string edit)
+    {
+        var yaml = RepositoryWorkflow();
+        Assert.Contains(pinned, yaml, StringComparison.Ordinal);
+        Assert.Empty(RunnerRouting.Violations(yaml, "ci.yml"));
+        Assert.Contains(RunnerRouting.Violations(yaml.Replace(pinned, edit, StringComparison.Ordinal), "ci.yml"),
+            p => p.Contains("hybrid", StringComparison.Ordinal));
+    }
+
+    static string RepositoryWorkflow() => File.ReadAllText(Path.Combine(
+        ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
 
     static string Workflow(string runsOn, string triggers = "on: [push, pull_request]", string extra = "") => $$"""
         name: ci
@@ -60,7 +138,9 @@ public sealed class CiRunnerRoutingTests
         var spaced = Workflow("${{ vars.AB_CI_SELF_HOSTED   ==  'true' &&   (github.event_name == 'push'    ||   github.event.pull_request.head.repo.full_name == github.repository) && 'ab-ci' || 'windows-latest' }}");
         Assert.Empty(RunnerRouting.Violations(spaced, "ci.yml"));
 
-        var inner = Workflow($"${{{{ (matrix.os == 'windows-latest' && {Guard}) && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]') || matrix.os }}}}");
+        // The fallback matrix.os must resolve to hosted labels (fail closed), so this matrix is spelled out.
+        var inner = Workflow($"${{{{ (matrix.os == 'windows-latest' && {Guard}) && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]') || matrix.os }}}}",
+            extra: "strategy: { matrix: { os: [ubuntu-latest, windows-latest] } }");
         Assert.Empty(RunnerRouting.Violations(inner, "ci.yml"));
     }
 
@@ -124,7 +204,7 @@ public sealed class CiRunnerRoutingTests
         var root = AppContext.BaseDirectory;
         while (!File.Exists(Path.Combine(root, "AgentBridge.slnx"))) { root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output."); }
 
-        var violations = Directory.EnumerateFiles(Path.Combine(root, ".github", "workflows"), "*.yml")
+        var violations = Directory.EnumerateFiles(Path.Combine(root, ".github", "workflows"), "*.y*ml").Where(f => f.EndsWith(".yml", StringComparison.Ordinal) || f.EndsWith(".yaml", StringComparison.Ordinal))
             .SelectMany(file => RunnerRouting.Violations(File.ReadAllText(file), Path.GetFileName(file))).ToList();
 
         Assert.Empty(violations);
