@@ -9,6 +9,20 @@ public sealed partial class FleetFindTests
     static FleetMachine DiscoveryMachine(string machine, params FleetSession[] sessions) =>
         new(machine, true, sessions, HasRegistryRecord: true);
 
+    [Fact]
+    public async Task Display_role_discovery_without_a_session_id_reads_the_full_scoped_roster()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var row = new FleetSession(Node, "Builder", "idle", Started, DisplayRole: "builder");
+        var roster = new DiscoveryRoster(new("account-a", [DiscoveryMachine("a", row)]));
+        var op = new FleetList(store, roster, audit: new AgentAuditLog(root));
+        var result = await Find(op, new { displayRole = "builder" });
+
+        Assert.Equal("candidates", result.GetProperty("result").GetString());
+        Assert.Equal(Node, Assert.Single(result.GetProperty("candidates").EnumerateArray()).GetProperty("node").GetString());
+        Assert.Equal(1, roster.Reads);
+    }
+
     [Theory, InlineData(false), InlineData(true)]
     public async Task Display_role_discovery_returns_ordered_candidates_despite_an_incomplete_neighbor(bool content)
     {
@@ -105,6 +119,7 @@ public sealed partial class FleetFindTests
         public int Reads;
         public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => throw new NotSupportedException();
         public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) { Reads++; return Task.FromResult(snapshot); }
+        public Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct) => throw new InvalidOperationException("unexpected exact-ID read during discovery");
     }
 
     [Theory, InlineData(false), InlineData(true)]
