@@ -75,6 +75,7 @@ public sealed class RelayOptions
 
     // Hourly request counts and latency per route group (HourlyStats.cs), kept in the roster's store.
     public StatsOptions Stats { get; set; } = new();
+    public PublicFleetOptions PublicFleet { get; set; } = new();
 
     // Test hooks. Tap observes every forwarded payload; Route lets a test play a hostile
     // relay that redirects or forges routing.

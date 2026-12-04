@@ -30,6 +30,11 @@ once, and shows each machine's updates with Check, Install and Check all, per
 [v1-update.md](../docs/protocol/v1-update.md).
 Larger files come next.
 
+On hosts offering `sessions.window.show`, a session's Details includes **Show window**.
+It shows that console on its host machine, not in the browser; stale sessions cannot
+be acted on. The status reports connection failures, refusals and windows that became
+visible but could not take foreground focus. No terminal output is streamed.
+
 The app was called Agent Bridge before it became Slipgates (#538). The app shows the new name
 as soon as it updates, and an installed app takes the new name and icon too, except that an
 installed iPhone/iPad app keeps its old icon until you choose to reinstall it, with the name
@@ -71,7 +76,7 @@ the history store keeps the held turns and reports a recoverable earlier-load er
 | `js/groups.js` | Groups helpers over the existing `SessionOrder` (#2073): `new Groups(order)` validates a name without writing and counts the current unpinned live rows, including empty groups. Create, rename, delete and membership stay on `SessionOrder` and its existing storage key. Both use `validateGroupName`: trimmed 1-40 Unicode code points, unique ignoring case, with `GroupNameError` (`RangeError`) codes `length` and `duplicate`. `validateName(name, groupId)` excludes that group for rename |
 | `js/status.js` | What a session says about itself: [ui.md](../docs/design/ui.md) §2.2's rules, as its glyph, its words, the colour role of the words, and the glyph's accessible name (§9). Rules 1-6 first match wins, 8 refining 4, and 7 (an agent driving) as an overlay. Pure, and tested rule by rule in `test/unit/status.test.mjs` |
 | `js/attribution.js` | Who said what (#176): the main agent's own response and reasoning, never a delegate's (`activity.source` and `activity.own`, [v1-sessions.md](../docs/protocol/v1-sessions.md) Activity), and the delegates as a card lists them: running first, then idle, each under its parent, with its glyph and words, and the finished folded apart; the delegates one started, at any depth; the conversation's "Started N delegates" and "Delegate *name* reported back" lines; the words "Ask main agent to stop it" puts in the reply box; and a host's background counts where it lists none. Pure, and tested in `test/unit/attribution.test.mjs` |
-| `js/prompt-origin.js` | A prompt the person didn't type (#489, [ui.md](../docs/design/ui.md) §6.4): who sent it (`activity.userMessageFrom`: a schedule, an agent, or other; absent is the person), its label line's words and spoken name, its label cleaned and cut to 64 bytes, its hidden characters as escapes, and `PromptMemory`, which folds a schedule's repeat ("same as last time") and dates a prompt by its turn. Pure, and tested in `test/unit/prompt-origin.test.mjs` |
+| `js/prompt-origin.js` | A prompt the person didn't type (#489, [ui.md](../docs/design/ui.md) §6.4): who sent it (`activity.userMessageFrom`: a schedule, an agent, or other; absent is the person, unless the text is a strict relay envelope, which shows as an unverified sender and never as the agent), its label line's words and spoken name, its label cleaned and cut to 64 bytes, its hidden characters as escapes, and `PromptMemory`, which folds a schedule's repeat ("same as last time") and dates a prompt by its turn. Pure, and tested in `test/unit/prompt-origin.test.mjs` |
 | `js/needs-you.js` | The Needs you lane (#165): one entry per pending question across the machines shown, oldest first; what each says (title, machine, agent, age, first line or an approval's whole prompt, a delegate by name) and offers (Approve once and Deny, open the session, or answer at the machine); and the app badge with its count |
 | `js/answers.js` | An answer as the form holds it, as the request sends it, and checked first: `checkAnswer` mirrors the C# `Answers.Check` case for case, with its wording |
 | `js/answer-service.js` | Sending answers, one outcome each: a fresh request UUID per answer, resent with the **same** request after a lost response or a reconnect; how far each has got where the machine says (`sessions.progress`: received, typed, queued) |
@@ -168,6 +173,7 @@ a session panel in full (agent, the whole folder path, the repository root it ap
 agent's own warning); with `launch.trust` and where the machine allows it (`answerable`), Trust
 and Quit answer it with `launch.trust.answer` and a command this device signs for that choice.
 Otherwise it says to answer at the machine, and how to allow it there (or approve this device).
+A launch left waiting (`wasAskingAt`) says only that, with the machine and when it was asking, and offers no answer.
 A machine that does not take launches now (read-only, agent-ha-bridge) still shows a waiting
 question, read-only. It is asked for one again when it reconnects, and on updates at most every
 30 seconds. With every machine shown it is offered only when no machine takes launches, and then

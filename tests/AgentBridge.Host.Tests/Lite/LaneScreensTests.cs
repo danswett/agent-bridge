@@ -1,4 +1,6 @@
 using AgentBridge.Host.Lite;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -63,10 +65,57 @@ public sealed class LaneScreensTests
     [Fact]
     public void The_screen_is_empty_only_for_the_main_box_without_a_draft_and_idle_only_when_no_turn_runs()
     {
-        Assert.Equal((true, true), LaneScreens.Map(true, Box));
-        Assert.Equal((false, true), LaneScreens.Map(false, Box));
-        Assert.Equal((true, false), LaneScreens.Map(true, Draft));
-        Assert.Equal((false, false), LaneScreens.Map(true, Working));
-        Assert.Equal((null, null), LaneScreens.Map(true, ["nothing here"]));
+        var idle = new Session { Id = "t", Agent = AgentKind.Copilot, Status = SessionStatus.Idle,
+            StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new() };
+        Assert.Equal((true, true), LaneScreens.Map(idle, Box));
+        Assert.Equal((false, true), LaneScreens.Map(idle with { Status = SessionStatus.Working }, Box));
+        Assert.Equal((true, false), LaneScreens.Map(idle, Draft));
+        Assert.Equal((false, null), LaneScreens.Map(idle, Working));
+        Assert.Equal((null, null), LaneScreens.Map(idle, ["nothing here"]));
+    }
+
+    [Fact]
+    public void Deferral_logs_are_closed_readings_and_keep_the_minute_budget_across_recovery_and_reason_changes()
+    {
+        var lines = new List<string>();
+        var log = new SubmitDeferralLog(clock, lines.Add);
+        log.Note("t", false, true, "turn");
+        log.Note("t", true, false, "idle");
+        log.Note("t", true, true, "idle");
+        clock.Advance(TimeSpan.FromSeconds(59));
+        log.Note("t", null, null, "unreadable");
+        Assert.Single(lines);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        log.Note("t", true, false, "idle");
+        Assert.Contains("reason=busy idle=false composerEmpty=true footer=turn", lines[0]);
+        Assert.Contains("reason=composerNotEmpty idle=true composerEmpty=false footer=idle", lines[1]);
+        log.Note("other", null, null, "unreadable");
+        Assert.Contains("reason=other idle=unknown composerEmpty=unknown footer=unreadable", lines[2]);
+    }
+
+    [Theory]
+    [InlineData("interrupt")]
+    [InlineData("enqueue")]
+    [InlineData("no-background")]
+    [InlineData("working")]
+    [InlineData("draft")]
+    [InlineData("shell")]
+    [InlineData("vim")]
+    [InlineData("narrow")]
+    [InlineData("dialog")]
+    public void Idle_background_evidence_never_overrides_an_active_turn_or_unsafe_composer(string change)
+    {
+        var session = new Session { Id = "t", Agent = AgentKind.Copilot, Status = change == "working" ? SessionStatus.Working : SessionStatus.Idle,
+            StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch,
+            Activity = new() { Background = Background.Of(0, change == "no-background" ? 0 : 1) } };
+        var footer = "Interactive \u00B7 ctrl+c stop agents";
+        if (change == "interrupt") footer += " ctrl+c interrupt";
+        if (change == "enqueue") footer += " ctrl+q enqueue";
+        if (change == "shell") footer += " \u00B7 Shell";
+        if (change == "vim") footer += " \u00B7 -- NORMAL --";
+        string[] rows = [new('\u2500', change == "narrow" ? 79 : 96), change == "draft" ? "\u276F private draft" : "\u276F ",
+            new('\u2500', change == "narrow" ? 79 : 96), footer, change == "dialog" ? "Enter to confirm" : ""];
+        var read = LaneScreens.Map(session, rows);
+        Assert.False(read.Idle == true && read.Empty == true);
     }
 }

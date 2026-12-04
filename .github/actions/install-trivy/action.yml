@@ -7,7 +7,7 @@ inputs:
   vulnerability-db:
     description: >
       'true' to also download the vulnerability database into TRIVY_CACHE_DIR, from mirror.gcr.io or,
-      failing that, ghcr.io (download-db.ps1 says why Trivy's own fallback is not enough), and fail
+      failing that, ghcr.io (the quality CLI's trivy-db handles bare layer 404s), and fail
       if neither serves it. For vulnerability scans, which then run with --skip-db-update. SBOMs
       need no database.
     required: false
@@ -23,6 +23,10 @@ inputs:
 runs:
   using: composite
   steps:
+    - if: inputs.vulnerability-db == 'true'
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        dotnet-version: '10.0.x'
     # Main's last verified archive and, for scans, its last database, so a GitHub release or
     # registry outage costs nothing once main has saved them. Only main writes either. The archive
     # is hash-checked below however it arrived; the database is used only when both registries fail.
@@ -113,26 +117,10 @@ runs:
         Add-Content -Path $env:GITHUB_ENV -Value "TRIVY_CACHE_DIR=$cache"
         if ($env:VULNERABILITY_DB -eq 'true') {
           $env:PATH = "$dir$([IO.Path]::PathSeparator)$env:PATH"
-          . (Join-Path $env:GITHUB_ACTION_PATH 'download-db.ps1')
           $fallback = Join-Path $env:RUNNER_TEMP 'trivy-db-fallback'
-          try {
-            Save-TrivyDb -CacheDir $cache
-            Add-Content -Path $env:GITHUB_OUTPUT -Value 'db-fresh=true'
-          } catch {
-            # Both registries failed: the database main last saved, if under two days old, beats no scan.
-            $saved = Join-Path $fallback 'db'
-            $meta = Join-Path $saved 'metadata.json'
-            if ((Test-Path -LiteralPath (Join-Path $saved 'trivy.db')) -and (Test-Path -LiteralPath $meta) -and
-                ((Get-Date) - (Get-Item -LiteralPath $meta).LastWriteTime).TotalHours -lt 48) {
-              Write-Warning "$($_.Exception.Message); using main's cached vulnerability database"
-              New-Item -ItemType Directory -Force (Join-Path $cache 'db') | Out-Null
-              Copy-Item -Path (Join-Path $saved '*') -Destination (Join-Path $cache 'db') -Recurse -Force
-              # Save-TrivyDb's failed native calls left their exit code, which would end this step.
-              $global:LASTEXITCODE = 0
-            } else {
-              throw
-            }
-          }
+          $project = Join-Path $env:GITHUB_ACTION_PATH '..' '..' '..' 'tools' 'AgentBridge.Quality'
+          dotnet run --project $project -c Release -- trivy-db --cache-dir $cache --fallback-dir $fallback --output $env:GITHUB_OUTPUT
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
         }
     - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.archive.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
