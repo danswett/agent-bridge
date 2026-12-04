@@ -97,7 +97,14 @@ if ($Shard -and $wrote) {
     try { $wrongShard = (Get-Content $Result -Raw | ConvertFrom-Json).shard -ne $Shard } catch { $wrongShard = $true }
 }
 $failedChecks = @(if ($wrote) { try { @((Get-Content $Result -Raw | ConvertFrom-Json).failed | Where-Object { $_ }) } catch { @() } })
-. (Join-Path $PSScriptRoot 'app-self-test-trace.ps1')
+# #3982: where the posted native wheel went, in the step output on every run that drew the history (window handles and
+# class names only, no titles). Diagnosis: it never changes the verdict.
+if ($wrote) {
+    try {
+        $wheel = (Get-Content $Result -Raw | ConvertFrom-Json).historyWheelFill.wheelDiagnosis
+        if ($wheel) { Write-Host "self-test $($wheel.Line)" }
+    } catch { Write-Host 'self-test native wheel: no diagnosis in this result' }
+}
 $evidence = [ordered]@{
     processId = $p.Id; exitCode = $code; failedChecks = $failedChecks; bounceTrace = $null
     failed = ($null -eq $code -or $code -ne 0 -or -not $wrote -or [bool]$unfinished -or $wrongShard)
@@ -169,7 +176,28 @@ catch {
 if ($code -eq 1 -and $failedChecks.Count -gt 0 -and -not $unfinished) { Write-Output "::error::the self-test failed $($failedChecks.Count) check(s), and the app exited normally with code 1 (no crash, so no Windows event): $($failedChecks -join ' | ')" }
 elseif ($evidence.events.Count -eq 0) { Write-Output '::error::no Windows event cause correlated to the app process was captured' }
 # The bottom-bounce trace, when the app wrote one beside the result: which frame and which term made its surface invalid.
-$bounce = Get-BounceTraceSummary -Path ([IO.Path]::ChangeExtension($Result, '.history-bottom-bounce.json'))
+$bounce = $null
+try {
+    # Keep this optional diagnostic on the exit-code path, even if the caller enables native errors.
+    $PSNativeCommandUseErrorActionPreference = $false
+    $quality = Join-Path $PSScriptRoot '..\tools\AgentBridge.Quality'
+    dotnet build $quality -c Release --nologo -v q | Out-Host
+    $traceCode = $LASTEXITCODE
+    if ($traceCode -eq 0) {
+        $traceJson = dotnet (Join-Path $quality 'bin\Release\net10.0\agent-bridge-quality.dll') app-self-test-trace-summary --path ([IO.Path]::ChangeExtension($Result, '.history-bottom-bounce.json'))
+        $traceCode = $LASTEXITCODE
+        if ($traceCode -eq 0) {
+            $trace = $traceJson | ConvertFrom-Json
+            if ($null -eq $trace -or -not $trace.PSObject.Properties['summary']) { throw [ArgumentException]::new('Invalid trace-summary envelope.') }
+            $bounce = $trace.summary
+        }
+    }
+    if ($traceCode -ne 0) { Write-Output "::warning::bottom bounce trace summary failed (exit $traceCode)" }
+}
+catch [System.Management.Automation.CommandNotFoundException], [System.Management.Automation.ApplicationFailedException],
+      [ArgumentException] {
+    Write-Output '::warning::bottom bounce trace summary could not run or parse its output'
+}
 if ($null -ne $bounce) {
     $evidence.bounceTrace = $bounce
     Write-Output '--- bottom bounce trace'

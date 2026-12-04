@@ -159,7 +159,7 @@ public sealed class LaunchHaEnvironmentFlowTests : LaunchFlowFixture
 
     sealed class HaTestCredentials(Exception? error = null) : ILaunchCredentials
     {
-        public string? Prepare(string session, string launchId) => error is null ? "synthetic-agent-principal" : throw error;
+        public string? Prepare(string session, string launchId, int depth) => error is null ? "synthetic-agent-principal" : throw error;
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) { }
         public void Abandon(string launchId) { }
     }
