@@ -639,7 +639,11 @@ public sealed class DeliveryLaneSchedulerTests
             using var recovered = restart ? new Fake(original.Records, dispatch: true) : null;
             if (recovered is not null)
             {
-                recovered.Scheduler.Restore(saved.Reverse(), _ => (() => true, () => false));
+                var recoveryInput = enqueued.Reverse()
+                    .Select(record => saved.Single(message => message.Request.ToString() == record.Header.Id)).ToArray();
+                Assert.False(enqueued.Select(record => record.Header.Id)
+                    .SequenceEqual(recoveryInput.Select(message => message.Request.ToString())));
+                recovered.Scheduler.Restore(recoveryInput, _ => (() => true, () => false));
             }
             var receiver = recovered ?? original;
             var delivered = new List<DeliveryEntry>();
