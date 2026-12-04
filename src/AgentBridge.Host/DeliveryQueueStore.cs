@@ -104,6 +104,16 @@ internal sealed class DeliveryQueueStore
     }
 
     internal void Remove(Guid request) => File.Delete(FileOf(request));
+    internal DeliveryQueueItem? Find(Guid request, Action<string> log)
+    {
+        try { return Read(FileOf(request)); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        catch (Exception e) when (Unavailable(e))
+        {
+            log($"queued payload unavailable ({e.GetType().Name}); no recovery or delivery claim");
+            return null;
+        }
+    }
 
     static byte[] Protect(byte[] bytes, bool unprotect)
     {
