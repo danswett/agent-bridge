@@ -18,7 +18,8 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     (string Exe, IReadOnlyList<ResumeEntry> Entries)? scanned;
     bool scanning, again;
     (string Exe, DateTimeOffset At, IReadOnlyList<string>? Names)? profiles;
-    (string Exe, DateTimeOffset At, IReadOnlyList<ResumeEntry> Entries)? sessions;
+    // When a scan was last waited for with a list to answer with after it.
+    (string Exe, DateTimeOffset At)? asked;
 
     // Every profile Agency lists, or null when it could not be asked. Kept 10 minutes.
     public async Task<IReadOnlyList<string>?> ProfilesAsync(string agency, CancellationToken ct = default)
@@ -40,21 +41,28 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         finally { gate.Release(); }
     }
 
-    // Agency's resumable sessions (`agency hub list-local-sessions --json`, can_resume only).
-    // Kept a minute; empty when it could not be asked.
+    // Agency's resumable sessions (`agency hub list-local-sessions --json`, can_resume only):
+    // always the last good list as it is now, the one launch.options offers, so a scan that times
+    // out or fails does not refuse a session just offered. Scans first unless one was waited for
+    // within the last minute; a background scan since then still shows. Empty only if no scan ever
+    // worked, and then the next ask scans again. Which of these are running is the caller's to check.
     public async Task<IReadOnlyList<ResumeEntry>> SessionsAsync(string agency, CancellationToken ct = default)
     {
         await gate.WaitAsync(ct);
         try
         {
-            if (sessions is { } s && s.Exe == agency && time.GetUtcNow() - s.At < TimeSpan.FromMinutes(1)) { return s.Entries; }
-            var found = await ScanAsync(agency, ct);
-            if (found is not null) { lock (scanLock) { scanned = (agency, found); } }
-            var entries = found ?? [];
-            sessions = (agency, time.GetUtcNow(), entries);
+            if (asked is { } a && a.Exe == agency && time.GetUtcNow() - a.At < TimeSpan.FromMinutes(1) && Held(agency) is { } kept) { return kept; }
+            if (await ScanAsync(agency, ct) is { } found) { lock (scanLock) { scanned = (agency, found); } }
+            if (Held(agency) is not { } entries) { return []; }
+            asked = (agency, time.GetUtcNow());
             return entries;
         }
         finally { gate.Release(); }
+    }
+
+    IReadOnlyList<ResumeEntry>? Held(string agency)
+    {
+        lock (scanLock) { return scanned is { } s && s.Exe == agency ? s.Entries : null; }
     }
 
     // The last scan's sessions at once, never waiting on Agency: launch.options took 18.5 s here

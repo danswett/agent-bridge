@@ -20,12 +20,16 @@ public static class LocalApi
 
     public static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log = null,
         RemoteAuthorization? authorization = null, AgentCredentials? credentials = null, AgentBridge.Host.Lite.ILiteSender? lite = null, AgentBridge.Host.Fleet.FleetList? fleet = null,
-        AgentAuditLog? audit = null, TimeProvider? auditTime = null, AgentPipeLaunch? agentLaunch = null,         SamePcPinHandoff? samePcPin = null, AgentPipeLaunch? grantLaunch = null, FleetStopCommands? fleetStop = null) =>
-                Handler(sessions, control, callers, log, authorization, credentials, lite, fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop);
+        AgentAuditLog? audit = null, TimeProvider? auditTime = null, AgentPipeLaunch? agentLaunch = null,         SamePcPinHandoff? samePcPin = null, AgentPipeLaunch? grantLaunch = null, FleetStopCommands? fleetStop = null, FleetResumeCommands? fleetResume = null,
+        AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null, ScriptAdmission? scriptAdmission = null, ClaudeApprovalWait? approvalWait = null,
+        Func<string, JsonElement, Func<bool>, object>? priority = null) =>
+                Handler(sessions, control, callers, log, authorization, credentials, lite, fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority);
 
     static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log,
         RemoteAuthorization? authorization, AgentCredentials? credentials, AgentBridge.Host.Lite.ILiteSender? lite, AgentBridge.Host.Fleet.FleetList? fleet,
-        AgentAuditLog? audit, RefusalAudits refusals, AgentPipeLaunch? agentLaunch, SamePcPinHandoff? samePcPin, AgentPipeLaunch? grantLaunch, FleetStopCommands? fleetStop) => async (channel, op, data) =>
+        AgentAuditLog? audit, RefusalAudits refusals, AgentPipeLaunch? agentLaunch, SamePcPinHandoff? samePcPin, AgentPipeLaunch? grantLaunch, FleetStopCommands? fleetStop, FleetResumeCommands? fleetResume,
+        AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch, ScriptAdmission? scriptAdmission, ClaudeApprovalWait? approvalWait,
+        Func<string, JsonElement, Func<bool>, object>? priority) => async (channel, op, data) =>
     {
         try
         {
@@ -48,7 +52,7 @@ public static class LocalApi
             if (data.ValueKind != JsonValueKind.Object || System.Text.Encoding.UTF8.GetByteCount(data.GetRawText()) > LaunchProtocol.MaxRequest
                 || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)
                 || data.EnumerateObject().Any(p => p.Name is not ("request" or "agent" or "workspace" or "permissions"
-                    or "model" or "effort" or "context" or "prompt" or "role" or "fleetName")))
+                    or "model" or "effort" or "context" or "prompt" or "role" or "sessionRole" or "displayRole" or "fleetName")))
             { throw FleetRefusal("fleet launch contains unsupported fields or exceeds its size limit"); }
             LaunchRequest request;
             try { request = data.Deserialize<LaunchRequest>(ProtocolJson.Options) ?? throw new ArgumentException("fleet launch needs a request"); }
@@ -70,6 +74,26 @@ public static class LocalApi
             { throw Refuse(op, caller, "only the local app may read or change workspace fleet workers", log); }
             return control.WorkspaceFleetWorkers(data);
         }
+        if (op == SessionWindows.Show)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (channel is not LocalChannel || caller.Kind != CallerKind.App || credentials?.Of(channel) is not null)
+            { throw Refuse(op, caller, "showing a session window is for the person in the app", log); }
+        }
+        if (op == HostOps.WorkspaceAdd)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (channel is not LocalChannel || caller.Kind != CallerKind.App || credentials?.Of(channel) is not null)
+            { throw Refuse(op, caller, "person-only: only the person in the local app may approve a folder", log); }
+            return control.WorkspaceAdd(data);
+        }
+        if (op is HostOps.WorkspaceList or HostOps.WorkspaceRemove)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (channel is not LocalChannel || caller.Kind != CallerKind.App || credentials?.Of(channel) is not null)
+            { throw Refuse(op, caller, "person-only: only the person in the local app may see or remove an approved folder", log); }
+            return op == HostOps.WorkspaceList ? control.WorkspaceList() : control.WorkspaceRemove(data);
+        }
         if (op == SamePcPinProtocol.Op)
         {
             // Ruling item 3 (#3450): the person's signed-in app on this machine, never an agent, script, CLI or relay peer.
@@ -80,6 +104,20 @@ public static class LocalApi
         }
         if (op is "scripts.add" or "scripts.revoke" or "scripts.grant-fleet" or "scripts.revoke-fleet" or "scripts.list" or "scripts.confirm")
         { return Cli.ScriptCredentialCommands.Handle(channel, op, data, callers, credentials, audit); }
+        if (op is "priority.issue" or "priority.revoke")
+        {
+            bool Person() => channel is LocalChannel local && callers.Classify(channel, fresh: true).Kind == CallerKind.HostCli
+                && credentials?.IsCredentialed(channel) != true && GrantCommands.PersonInvocation(
+                    local.Peer?.Ancestry ?? ProcessAncestry.Unknown, () => KnownAgents.Running(new AgentBridge.Host.Core.Processes.SystemProcessInspector()));
+            if (!Person() || priority is null) { throw Refuse(op, callers.Classify(channel), "person-invoked host CLI required", log); }
+            return priority(op, data, Person);
+        }
+        // The scheduled-task launcher (#3305 S1a): judged by the host with the hello rule, from its own process chain, never by what it says about itself.
+        if (op is ScriptAdmission.AdmitOp or ScriptAdmission.FinishedOp)
+        {
+            if (scriptAdmission is null || channel is not LocalChannel caller) { throw new InvalidOperationException("refused: refused"); }
+            return scriptAdmission.Handle(op, data, caller.Peer?.Ancestry ?? ProcessAncestry.Unknown);
+        }
         if (op is AgentProtocol.Adopt or AgentProtocol.Revoke or AgentProtocol.Credential)
         {
             if (credentials is null || !OperatingSystem.IsWindows() || channel is not LocalChannel local)
@@ -132,6 +170,11 @@ public static class LocalApi
             }
             return await sessions.RenameFleetSessionAsync(data, fleet?.WarningRoster, channel.Closed);
         }
+            if (op == ClaudeApprovalWait.Op)
+            {
+                if (approvalWait is null || credentials is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: approval.wait isn't available on this host"); }
+                return await approvalWait.HandleAsync(credentials, callers, channel, data);
+            }
             if (op == AgentBridge.Host.Lite.LiteAgentSend.Op)
             {
                 var attempted = false;
@@ -143,6 +186,7 @@ public static class LocalApi
                     throw;
                 }
             }
+            if (op == AgentBridge.Host.Lite.LiteAgentReceipt.Op) { return await AgentBridge.Host.Lite.LiteAgentReceipt.HandleAsync(credentials, lite as AgentBridge.Host.Lite.ILiteReceipts, channel, data, appendAttempt: audit is null ? null : audit.Append); }
             if (op == AgentBridge.Host.Fleet.FleetList.Op) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).HandleAsync(channel, data, auditLog: audit); }
             if (op == AgentBridge.Host.Fleet.FleetList.FindOp) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).FindAsync(channel, data, auditLog: audit); }
             // Pipe only, and Windows only for now (§3.4): a relay channel never reaches this handler.
@@ -163,6 +207,16 @@ public static class LocalApi
                 }
                 AuditScriptAction(scriptPrincipal, op, "accepted", audit);
                 return credentials.Accept(channel, credential);
+            }
+            // The credential this connection said hello with, judged again; no data is read and no token is answered.
+            if (op == AgentProtocol.Renew)
+            {
+                if (credentials is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: agent.renew isn't available on this host"); }
+                var caller = (channel as LocalChannel)?.Peer?.Ancestry ?? ProcessAncestry.Unknown;
+                var renewal = credentials.Renew(channel, caller, held => AuditAgentAction(credentials, held, op, credentials.PrincipalOf(held), "attempted", audit));
+                if ((renewal.Renewed || renewal.Refusal is not null) && credentials.PrincipalOn(channel) is { } on) { AuditRenewal(on, renewal.Renewed ? "accepted" : "refused", audit, log); }
+                if (renewal.Credential is not { } extended) { throw new InvalidOperationException($"refused: {renewal.Refusal}"); }
+                return new AgentRenewResult(credentials.PrincipalOf(extended), extended.Scope, extended.ExpiresAt, renewal.Renewed);
             }
         // Managing a machine from another device (#801) is for the relay alone. Refused here for
         // every caller, the app included, so nothing on this machine, an agent least of all, can
@@ -207,11 +261,24 @@ public static class LocalApi
             { throw Refuse(op, ending, "fleet end needs a live agent session credential", log); }
             return await fleetStop.HandleAsync(ender, data);
         }
+        if (op == FleetResumeCommands.Op)
+        {
+            // Only a live agent session credential, as for fleet.end; the handler decides whether it is a coordinator's.
+            var resuming = callers.Classify(channel, fresh: true);
+            if (fleetResume is null || credentials is null || resuming.Kind != CallerKind.Agent || credentials.Of(channel) is not { Kind: "session" } coordinator)
+            { throw Refuse(op, resuming, "fleet resume needs a live agent session credential", log); }
+            return await fleetResume.HandleAsync(coordinator, data);
+        }
         if (grantLaunch is not null && op == LaunchProtocol.Launch && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("grant", out _)
             && credentials is { } grantIssuer && callers.Classify(channel, fresh: true) is { Kind: CallerKind.Agent } granted
             && grantIssuer.Of(channel) is { Kind: "session" } grantee)
         {
             if (!grantIssuer.IsLive(grantee)) { throw Refuse(op, granted, "the credential is no longer live", log); }
+            if (FleetGrantLaunch.TryParse(data) is { Target: "auto" } automatic && sessions.FleetAutoLaunch is { } placement)
+            { return await placement.RunAsync(grantee, automatic); }
+            // G9c2: a target that is another host goes to the remote sender (one signed send, no HA); anything else stays local.
+            if (remoteLaunch is not null && FleetGrantLaunch.TryParse(data) is { } named && remoteLaunch.IsRemote(named.Target))
+            { return await remoteLaunch.SendAsync(grantee, named, CancellationToken.None); }
             return await grantLaunch.LaunchGrantedAsync(grantee, data);
         }
         if (op is LaunchProtocol.Launch or LaunchProtocol.Options
@@ -275,6 +342,12 @@ public static class LocalApi
         {
             throw Refuse(op, reader, "reading a session's history is for the person, from the app or a phone", log);
         }
+        if (op == Ops.SessionGet && data.ValueKind == JsonValueKind.Object
+            && data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "queue"
+            && callers.Classify(channel) is { Kind: CallerKind.Agent } queueReader)
+        {
+            throw Refuse(op, queueReader, "reading pending messages is for the person, from the app or a phone", log);
+        }
         var replyCaller = op == Ops.SessionReply && channel is LocalChannel && credentials?.Of(channel) is null
             ? callers.Classify(channel, fresh: true).Kind : CallerKind.Other;
         ReplyIntent ReplyIntentNow() => replyCaller is (CallerKind.App or CallerKind.HostCli)
@@ -283,7 +356,8 @@ public static class LocalApi
         // Shaped inside the service, so hello.changed compares what this caller is told (#651).
         return await sessions.HandleAsync(channel, op, data, hello => callers.Classify(channel).Kind switch
         {
-            CallerKind.App => hello with { Capabilities = [.. hello.Capabilities, HostOps.Capability,
+            CallerKind.App => hello with { Capabilities = [.. hello.Capabilities.Where(c => c != SessionWindows.Capability
+                || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
                 .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability } : [],
@@ -291,7 +365,7 @@ public static class LocalApi
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },
             CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains)] },
-            _ => hello,
+            _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c != SessionWindows.Capability)] },
         }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
             replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null);
@@ -361,6 +435,13 @@ public static class LocalApi
         try { written = audit?.Append(entry) == true; }
         catch (Exception) { throw AgentActionAuditUnavailable(); }
         if (!written) { throw AgentActionAuditUnavailable(); }
+    }
+
+    static void AuditRenewal(string principal, string outcome, AgentAuditLog? audit, Action<string>? log)
+    {
+        try { if (audit?.Append(new("local", Guid.NewGuid().ToString("D"), principal, [], AgentProtocol.Renew, principal, outcome)) == true) { return; } }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+        log?.Invoke($"local pipe: the audit row for agent.renew ({outcome}) for {principal} could not be written");
     }
 
     static void AuditScriptAction(string? principal, string op, string outcome, AgentAuditLog? audit, string? refusal = null)
