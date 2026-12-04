@@ -10,7 +10,7 @@ namespace AgentBridge.Relay;
 
 // Routes opaque frames between the devices of one account. It sees routing ids, sizes and
 // timing, and nothing a session says: payloads are Noise ciphertext end to end.
-public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log, AccountRecordService records)
+public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log, AccountRecordService records, RelayMessageIngress messages)
 {
     static readonly HashSet<string> Kinds = ["host", "app", "pwa", "phone", "test"];
     // WebSocket 1013, try again later: a registry subscriber that stopped reading.
@@ -379,6 +379,12 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     && recordType.ValueKind == JsonValueKind.String && recordType.GetString() is "records.get" or "records.put")
                 {
                     await conn.SendJsonAsync(await records.HandleAsync(conn.Account.Id, conn.DeviceId, PersonKinds.Contains(conn.Kind), m, aborted));
+                    continue;
+                }
+                if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var messageType)
+                    && messageType.ValueKind == JsonValueKind.String && messageType.GetString() is "message-put" or "message-subscribe" or "message-ack")
+                {
+                    await conn.SendJsonAsync(await messages.HandleAsync(conn.Account.Id, conn.DeviceId, conn.Kind == "host" && !conn.Pending, m, aborted));
                     continue;
                 }
                 // A pending device (enforce) gets no push, blobs, feedback, roster, forget or registry.

@@ -46,6 +46,7 @@ public sealed record FleetRosterSnapshot(string FleetScope, IReadOnlyList<FleetM
 public interface IScopedFleetRoster : IFleetRoster
 {
     Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct);
+    Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct) => ReadScopedAsync(ct);
 }
 
 // Reads locally published views of the host's relay connection, which is the host's own account: the relay
@@ -153,7 +154,8 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             var epoch = connectionEpoch;
             var view = Volatile.Read(ref published);
             return current is null ? null : new(current.AccountId, view?.Presence.Presence ?? [],
-                ct => ReadViewAsync(current, view, ct), () => epoch == Volatile.Read(ref connectionEpoch) && ReferenceEquals(current, Volatile.Read(ref relay)));
+                ct => ReadViewAsync(current, view, ct), () => epoch == Volatile.Read(ref connectionEpoch) && ReferenceEquals(current, Volatile.Read(ref relay)),
+                (id, machine, ct) => ReadViewAsync(current, view, ct, id, machine));
         }
     }
 
@@ -401,7 +403,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         if (RoutingRoster is not IScopedFleetRoster scoped) { throw new InvalidOperationException("refused: fleet.find needs an authenticated account-scoped registry"); }
         using var fresh = RegistryReads.Scope(IsFresh(data));
         FleetRosterSnapshot snapshot;
-        try { snapshot = await scoped.ReadScopedAsync(ct); }
+        try { snapshot = await scoped.ReadForIdAsync(sessionId, machine, ct); }
         catch (Exception e) when (e is JsonException or FormatException or KeyNotFoundException or InvalidDataException or IOException or HttpRequestException or TimeoutException
             || e is InvalidOperationException && !e.Message.StartsWith("refused:", StringComparison.Ordinal))
         { throw new InvalidOperationException($"fleet.find registry-get: {e.Message}", e); }

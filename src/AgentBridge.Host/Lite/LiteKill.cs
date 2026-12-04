@@ -220,11 +220,12 @@ public sealed class LiteKill : ILiteMode
             {
                 ch = await hub.OpenAsync(peer, TimeSpan.FromSeconds(10));
                 if (LiteChannel.Of(ch).Untrusted is { } why) { log($"lite: did not tell {Short(peer)} of the kill ({why})"); return false; }
-                // Told once the peer holds this epoch, or refused us as untrusted (no epoch); a clock refusal is tried again.
+                // A refusal without an epoch proves no kill; retry after the peer's presence/trust view recovers.
                 var answer = await ch.RequestAsync(Op, new { epoch }, TimeSpan.FromSeconds(10), token);
                 if (answer.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True && answer.TryGetProperty("result", out var result)
                     && result.ValueKind == JsonValueKind.Object && result.TryGetProperty("applied", out var judged) && judged.ValueKind is JsonValueKind.True or JsonValueKind.False
-                    && (!result.TryGetProperty("epoch", out var known) || (known.TryGetInt64(out var at) && at >= epoch))) { return true; }
+                    && result.TryGetProperty("epoch", out var known) && known.ValueKind == JsonValueKind.Number
+                    && known.TryGetInt64(out var at) && at >= epoch) { return true; }
                 log($"lite: {Short(peer)} did not take the kill");
                 return false;
             }

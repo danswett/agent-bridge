@@ -6,6 +6,11 @@ when something is broken: a benchmark throws, or the hook answers wrongly. `perf
 on every push to `main` and on demand (Actions, Perf, Run workflow), on `ubuntu-latest` and
 `windows-latest`, and keeps the results as the run's `perf-<os>` artifact for 90 days.
 
+The `bench-micro` workflow step uses Bash to invoke the native benchmark command
+and append its reports. Native failures still fail the step; this retires only
+that PowerShell caller, not the separate `perf-hook` step. Its shell-contract
+tests use a fake `dotnet` function and synthetic reports, never a benchmark run.
+
 ## perf-hook: the hook every agent waits on
 
 `tests/AgentBridge.PerfHook` starts a published `agent-bridge-host-hook` as an agent does: the
