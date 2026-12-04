@@ -274,7 +274,7 @@ static class MergeRuleCommand
         public int GraphQLPoints { get; private set; }
         public int? GraphQLRemaining { get; private set; }
         public int RestCalls { get; private set; }
-        public System.Collections.Concurrent.ConcurrentDictionary<string, (List<string> Files, bool Complete)> FilesBySha { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public System.Collections.Concurrent.ConcurrentDictionary<string, (List<string> Files, bool Complete, long? Whole)> FilesBySha { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// Main's job lists of COMPLETED runs, one read per run for the whole evaluation (#4604): each reliance hop walks main's history again from
@@ -1468,8 +1468,8 @@ static class MergeRuleCommand
     static PullRequestFacts FetchFull(Session session, int number)
     {
         var facts = FetchOne(session, number, checks: true, history: true);
-        var (files, complete) = FilesOf(session, facts.HeadSha);
-        return facts with { Files = files, FilesComplete = complete };
+        var (files, complete, whole) = FilesOf(session, facts.HeadSha);
+        return facts with { Files = files, FilesComplete = complete, Whole = whole };
     }
 
     /// <summary>
@@ -1477,24 +1477,33 @@ static class MergeRuleCommand
     /// request's own diff does. GitHub lists at most 300 files there, so 300 means "maybe more",
     /// which counts as incomplete, as a missing list does. Renamed files' old paths count too.
     /// </summary>
-    static (List<string> Files, bool Complete) FilesOf(Session session, string sha)
+    static (List<string> Files, bool Complete, long? Whole) FilesOf(Session session, string sha)
     {
         if (session.FilesBySha.TryGetValue(sha, out var known))
             return known;
         using var doc = session.Rest($"repos/{session.Slug}/compare/{Uri.EscapeDataString(session.Config.Base)}...{sha}");
         var files = new List<string>();
+        long? whole = 0;
         var complete = doc.RootElement.TryGetProperty("files", out var list) && list.ValueKind == JsonValueKind.Array;
         if (complete)
         {
             foreach (var file in list.EnumerateArray())
             {
                 files.Add(file.GetProperty("filename").GetString()!);
+                // The three-dot compare is the own delta, not the commits' cumulative stats.
+                if (whole is not null && file.TryGetProperty("additions", out var added) && added.TryGetInt64(out var additions)
+                    && file.TryGetProperty("deletions", out var removed) && removed.TryGetInt64(out var deletions)
+                    && additions >= 0 && deletions >= 0 && additions <= long.MaxValue - deletions
+                    && whole.Value <= long.MaxValue - additions - deletions)
+                    whole += additions + deletions;
+                else
+                    whole = null;
                 if (file.TryGetProperty("previous_filename", out var previous) && previous.GetString() is { } old)
                     files.Add(old);
             }
             complete = list.GetArrayLength() < 300;
         }
-        return session.FilesBySha[sha] = (files, complete);
+        return session.FilesBySha[sha] = (files, complete, complete ? whole : null);
     }
 
     /// <summary>

@@ -207,6 +207,147 @@ public class MergeRuleTests
 
     static readonly MergeRuleConfig Config = MergeRuleConfig.Parse(ConfigYaml);
 
+    const string SizeYaml = """
+
+        size_cap:
+          sensitive: { soft: 400, hard: 460 }
+          non_sensitive: { soft: 800, hard: 920 }
+          exceptions: []
+        """;
+
+    [Theory]
+    [InlineData(true, 399, "success", 0)]
+    [InlineData(true, 400, "success", 0)]
+    [InlineData(true, 401, "success", 1)]
+    [InlineData(true, 460, "success", 60)]
+    [InlineData(true, 461, "failure", 0)]
+    [InlineData(false, 799, "success", 0)]
+    [InlineData(false, 800, "success", 0)]
+    [InlineData(false, 801, "success", 1)]
+    [InlineData(false, 920, "success", 120)]
+    [InlineData(false, 921, "failure", 0)]
+    public void Size_bands_gate_both_classes_and_report_exact_numbers(bool sensitive, long whole, string state, int overage)
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + SizeYaml);
+        var pr = Pr(files: [sensitive ? ".github/test" : "docs/test"], statuses: [First(), Second()]) with { Whole = whole };
+        var verdict = MergeRule.Evaluate(config, MainGreen, pr)!;
+        var numbers = $"size WHOLE={whole} class={(sensitive ? "sensitive" : "non-sensitive")} soft={(sensitive ? 400 : 800)} hard={(sensitive ? 460 : 920)} head={Head}";
+        Assert.Equal(state, verdict.State);
+        if (state == "failure")
+        {
+            Assert.Equal(numbers, Assert.Single(verdict.Reasons));
+            Assert.Equal("S" + numbers[1..], verdict.Description);
+        }
+        if (overage > 0)
+        {
+            Assert.StartsWith(numbers, verdict.Description, StringComparison.Ordinal);
+            Assert.Contains($"over soft by {overage}", verdict.Description, StringComparison.Ordinal);
+            Assert.Contains($"{numbers}: over soft by {overage}", verdict.Reasons);
+        }
+        else if (state == "success")
+            Assert.Empty(verdict.Reasons);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_band_decision_needs_only_config_changes(bool sensitive)
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + SizeYaml);
+        var band = sensitive ? config.SizeCap!.Sensitive : config.SizeCap!.NonSensitive;
+        (band.Soft, band.Hard) = (10, 15);
+        var pr = Pr(files: [sensitive ? ".github/test" : "docs/test"], statuses: [First(), Second()]);
+        Assert.Equal("success", MergeRule.Evaluate(config, MainGreen, pr with { Whole = 15 })!.State);
+        Assert.Equal("failure", MergeRule.Evaluate(config, MainGreen, pr with { Whole = 16 })!.State);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_committed_rules_enforce_size_not_only_the_test_config(bool sensitive)
+    {
+        var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
+        var cap = Assert.IsType<SizeCapConfig>(config.SizeCap);
+        var band = sensitive ? cap.Sensitive : cap.NonSensitive;
+        var pr = Pr(files: [sensitive ? "quality/test" : "docs/test"], statuses: [First(), Second()]);
+        Assert.Equal("success", MergeRule.Evaluate(config, MainGreen, pr with { Whole = band.Soft })!.State);
+        Assert.Contains(MergeRule.Evaluate(config, MainGreen, pr with { Whole = band.Hard + 1 })!.Reasons,
+            r => r.Contains($"soft={band.Soft} hard={band.Hard} head={Head}", StringComparison.Ordinal));
+        Assert.Equal("failure", MergeRule.Evaluate(config, MainGreen, pr with { Whole = band.Hard + 1 })!.State);
+    }
+
+    [Fact]
+    public void Size_failure_keeps_main_draft_and_hold_visible_alongside_exact_numbers()
+    {
+        var config = MergeRuleConfig.Parse(ConfigYaml + SizeYaml);
+        var verdict = MergeRule.Evaluate(config, new("failure", "main is red"), Pr(
+            files: [".github/test"], statuses: [First(), Second()], draft: true, labels: ["hold"]) with { Whole = 461 })!;
+        Assert.Equal("failure", verdict.State);
+        Assert.Equal($"main failure; draft; held; Size WHOLE=461 class=sensitive soft=400 hard=460 head={Head}", verdict.Description);
+        Assert.Equal("main is red", verdict.Reasons[0]);
+        Assert.Contains("draft: mark it ready for review", verdict.Reasons);
+        Assert.Contains("held by the label 'hold'", verdict.Reasons);
+    }
+
+    [Theory]
+    [InlineData(42, true, "success")]
+    [InlineData(42, false, "failure")]
+    [InlineData(43, true, "failure")]
+    public void Size_exceptions_lift_only_the_named_PR_and_exact_head(int number, bool sameHead, string state)
+    {
+        var config = MergeRuleConfig.Parse((ConfigYaml + SizeYaml).Replace("exceptions: []",
+            $"exceptions: [{{ pr: 42, head: {Head}, reason: Chief written ruling }}]", StringComparison.Ordinal));
+        var pr = Pr(files: [".github/test"], statuses: [First(), Second()]) with
+        { Number = number, HeadSha = sameHead ? Head : Older, Whole = 1000 };
+        var verdict = MergeRule.Evaluate(config, MainGreen, pr)!;
+        Assert.Equal(state, verdict.State);
+        if (state == "success")
+        {
+            Assert.Contains(verdict.Reasons, r => r.Contains("written exception: Chief written ruling", StringComparison.Ordinal));
+            Assert.Equal("failure", MergeRule.Evaluate(config, MainGreen, pr with { FilesComplete = false })!.State);
+            Assert.Equal("failure", MergeRule.Evaluate(config, MainGreen, pr with { IsDraft = true })!.State);
+        }
+    }
+
+    [Theory]
+    [InlineData("soft: 400", "soft: 0")]
+    [InlineData("hard: 460", "hard: 399")]
+    [InlineData("non_sensitive: { soft: 800, hard: 920 }", "non_sensitive: null")]
+    [InlineData("exceptions: []", "exceptions: [{ pr: 42, head: short, reason: ruling }]")]
+    [InlineData("exceptions: []", "exceptions: [null]")]
+    public void Invalid_size_bands_and_unbound_exceptions_refuse_config(string before, string after) =>
+        Assert.Throws<FormatException>(() => MergeRuleConfig.Parse((ConfigYaml + SizeYaml).Replace(before, after, StringComparison.Ordinal)));
+
+    [Theory]
+    [InlineData(200, 201, false, false, "success", "over soft by 1")]
+    [InlineData(200, 261, false, false, "failure", "WHOLE=461")]
+    [InlineData(200, 201, true, false, "failure", "WHOLE=unknown")]
+    [InlineData(200, 201, false, true, "failure", "WHOLE=unknown")]
+    [InlineData(-1, 0, false, false, "failure", "WHOLE=unknown")]
+    [InlineData(long.MaxValue, 1, false, false, "failure", "WHOLE=unknown")]
+    public void Size_uses_the_merge_base_delta_once_including_rename_sensitivity_and_fails_closed(
+        long additions, long deletions, bool missingCount, bool truncated, string state, string detail)
+    {
+        var file = new Dictionary<string, object> { ["filename"] = "docs/moved", ["previous_filename"] = "docs/old.md",
+            ["additions"] = additions, ["deletions"] = deletions };
+        if (missingCount) file.Remove("deletions");
+        var files = truncated ? Enumerable.Repeat(file, 300) : [file];
+        // Commit/main-merge totals are deliberately huge; only the exact-head compare's own files count.
+        var github = new FakeGitHub(GraphQLPullRequest(Head), files: JsonSerializer.Serialize(new
+        { additions = 99999, deletions = 99999, files })) { RespectLightQueries = true };
+        var config = WriteConfig();
+        File.AppendAllText(config, SizeYaml);
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], output, github, OnMain);
+            Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Contains(detail, output.ToString(), StringComparison.Ordinal);
+            Assert.Equal(1, github.RestPaths.Count(p => p == $"repos/danswett/agent-bridge/compare/main...{Head}"));
+        }
+        finally { File.Delete(config); }
+    }
+
     static readonly MainFact MainGreen = new("success", "main's CI 2222222 passed");
 
     // Bodies as Copilot posted them on this repository's pull requests.
@@ -244,7 +385,7 @@ public class MergeRuleTests
         RunFact? codeqlCheck = null,
         bool noCodeqlRun = false) =>
         new(42, "OPEN", draft, "main", Head, labels ?? [], files ?? ["docs/status.md"], filesComplete,
-            reviews ?? [Copilot], statuses ?? [], noCodeqlRun ? null : codeqlRun ?? Green, codeqlCheck);
+            reviews ?? [Copilot], statuses ?? [], noCodeqlRun ? null : codeqlRun ?? Green, codeqlCheck) { Whole = 1 };
 
     static StatusFact Receipt(string state, string creator = "danswett", int minute = 0) =>
         new("independent-review", state, $"sec-42 {state}", creator, new DateTimeOffset(2026, 11, 3, 12, minute, 0, TimeSpan.Zero));
@@ -1411,7 +1552,7 @@ public class MergeRuleTests
         var github = new FakeGitHub(GraphQLPullRequest(Head, extraStatuses:
         [
             new { context = "external-policy", state = "FAILURE", description = "Policy failed", createdAt = "2026-11-03T20:01:00Z", creator = new { login = "external-app" } },
-        ]));
+        ])) { RespectLightQueries = false };
         var config = WriteConfig();
         try
         {
@@ -4266,7 +4407,7 @@ public class MergeRuleTests
     {
         var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
         using var doc = JsonDocument.Parse(WaiverPullRequest(name, result, workflow, gate, receipt, runResult, slug));
-        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true);
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true) with { Whole = 1 };
         Assert.Equal(state, MergeRule.Evaluate(config, MainGreen, facts)!.State);
     }
 
@@ -4275,7 +4416,7 @@ public class MergeRuleTests
     {
         var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
         using var doc = JsonDocument.Parse(WaiverPullRequest(extraJobs: [Job(5002, "app-installer (win-arm64)", "COMPLETED", "FAILURE")]));
-        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true);
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true) with { Whole = 1 };
         Assert.Equal("success", MergeRule.Evaluate(config, MainGreen, facts)!.State);
     }
 
@@ -4284,7 +4425,7 @@ public class MergeRuleTests
     {
         var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
         using var doc = JsonDocument.Parse(WaiverPullRequest());
-        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true);
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true) with { Whole = 1 };
         var named = First() with { Description = "CLEAN claude-opus-5.5 500" };
         StatusFact[][] invalid = [[], [named with { Creator = "github-actions" }], [named with { State = "failure" }],
             [First(), Second() with { Description = "CLEAN gpt-6.1-sol 500" }],
@@ -4300,11 +4441,11 @@ public class MergeRuleTests
         var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
         config.Arm64Waiver!.Jobs.Add("app (win-x64)");
         using var x64 = JsonDocument.Parse(WaiverPullRequest(name: "app (win-x64)"));
-        var facts = MergeRuleCommand.ParseFacts(x64.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true);
+        var facts = MergeRuleCommand.ParseFacts(x64.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true) with { Whole = 1 };
         Assert.Equal("failure", MergeRule.Evaluate(config, MainGreen, facts)!.State);
         config.Arm64Waiver = null;
         using var arm = JsonDocument.Parse(WaiverPullRequest());
-        facts = MergeRuleCommand.ParseFacts(arm.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true);
+        facts = MergeRuleCommand.ParseFacts(arm.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true) with { Whole = 1 };
         Assert.Equal("failure", MergeRule.Evaluate(config, MainGreen, facts)!.State);
     }
 
@@ -4315,7 +4456,7 @@ public class MergeRuleTests
     {
         var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
         using var doc = JsonDocument.Parse(WaiverPullRequest(extraJobs: [Job(5002, name, "COMPLETED", "FAILURE")]));
-        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true);
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config, arm64Waiver: true) with { Whole = 1 };
         Assert.Equal("failure", MergeRule.Evaluate(config, MainGreen, facts)!.State);
         Assert.Contains(facts.Checks, c => c.Name == "CI" && c.State == "failure");
     }
@@ -4460,7 +4601,7 @@ public class MergeRuleTests
         using var doc = JsonDocument.Parse(WaiverPullRequest("pwa-ui (webkit 1/3)", gate: gate,
             extraJobs: alsoFailed is null ? [] : [Job(5002, alsoFailed, "COMPLETED", "FAILURE")]));
         var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), config,
-            postMerge: postMerge ? new HashSet<string> { "pwa-ui (webkit 1/3)" } : null);
+            postMerge: postMerge ? new HashSet<string> { "pwa-ui (webkit 1/3)" } : null) with { Whole = 1 };
         var verdict = MergeRule.Evaluate(config, MainGreen, facts)!;
         Assert.Equal(state, verdict.State);
         Assert.Equal(postMerge, verdict.Reasons.Contains("post-merge, not counted: pwa-ui (webkit 1/3) failure"));
@@ -4920,6 +5061,7 @@ public class MergeRuleTests
 
     sealed class FakeGitHub(string one, string[]? listed = null, string statuses = "[]", IReadOnlyDictionary<int, string>? byNumber = null, string? files = null, bool failChecks = false, bool listFailsAfterFirstPage = false, bool failStatuses = false, string? mainRuns = null, bool failMain = false, string? mainJobs = null, string? mainHead = null, string[]? mainJobPages = null, IReadOnlyDictionary<long, string>? jobsByRun = null, string[]? mainRunPages = null, string annotations = "[]", IReadOnlyDictionary<long, string>? unreadableRuns = null, IReadOnlyDictionary<long, int>? unreadableTimes = null, int restDelayMs = 0, Func<string, int>? restDelayFor = null, int overlapOf = 0, Func<string, bool>? overlapOn = null, IReadOnlyDictionary<long, string>? planRecords = null, (string Sha, string Runs)? changeAfterLookup = null, Action<string>? beforeRest = null, Action<string>? onPost = null) : IGitHub
     {
+        public bool RespectLightQueries { get; init; } = true;
         public List<string> Posted { get; } = [];
         public List<(string Sha, string State, string Generation)> Checkpoints { get; } = [];
         public string? CurrentRuns { get; set; }
@@ -4975,7 +5117,21 @@ public class MergeRuleTests
         public JsonDocument GraphQL(string query, IReadOnlyDictionary<string, object> variables)
         {
             lock (this)
-                return GraphQLCore(query, variables);
+            {
+                var result = GraphQLCore(query, variables);
+                if (!RespectLightQueries || query.Contains("checkSuites", StringComparison.Ordinal))
+                    return result;
+                using (result)
+                {
+                    var node = System.Text.Json.Nodes.JsonNode.Parse(result.RootElement.GetRawText())!;
+                    var repo = node["data"]!["repository"]!;
+                    IEnumerable<System.Text.Json.Nodes.JsonNode?> prs = variables.ContainsKey("number")
+                        ? new[] { repo["pullRequest"] } : repo["pullRequests"]!["nodes"]!.AsArray();
+                    foreach (var pr in prs)
+                        pr!["commits"]!["nodes"]![0]!["commit"]!.AsObject().Remove("checkSuites");
+                    return JsonDocument.Parse(node.ToJsonString());
+                }
+            }
         }
 
         JsonDocument GraphQLCore(string query, IReadOnlyDictionary<string, object> variables)
@@ -5104,7 +5260,7 @@ public class MergeRuleTests
                 throw new InvalidOperationException("gh: HTTP 502");
             return JsonDocument.Parse(path.Contains("/statuses", StringComparison.Ordinal)
                 ? statuses
-                : files ?? """{"files": [{"filename": "docs/status.md"}, {"filename": "docs/new.md", "previous_filename": "docs/old.md"}]}""");
+                : files ?? """{"files": [{"filename": "docs/status.md", "additions": 1, "deletions": 0}, {"filename": "docs/new.md", "previous_filename": "docs/old.md", "additions": 1, "deletions": 0}]}""");
         }
 
         public void PostStatus(string slug, string sha, string state, string context, string description, string? targetUrl)
