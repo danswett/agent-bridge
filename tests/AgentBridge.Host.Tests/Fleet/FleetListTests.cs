@@ -31,7 +31,8 @@ public sealed partial class FleetListTests : IDisposable
         return chan;
     }
 
-    FleetList Op() => new(store, roster, new FixedTime(Started.AddSeconds(90)), new AgentAuditLog(root)) { AuditFleetList = audited.Add };
+    FleetList Op(Func<string, bool>? launchReadReady = null) => new(store, roster, new FixedTime(Started.AddSeconds(90)), new AgentAuditLog(root))
+    { AuditFleetList = audited.Add, LaunchReadReady = launchReadReady };
 
     static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
@@ -477,6 +478,45 @@ public sealed partial class FleetListTests : IDisposable
     sealed class FixedTime(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    // Every timestamp read moves the clock one step, so each stage of a call takes a known time.
+    sealed class SteppingTime(DateTimeOffset now, TimeSpan step) : TimeProvider
+    {
+        long ticks;
+        public override DateTimeOffset GetUtcNow() => now;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => ticks += step.Ticks;
+    }
+
+    [Fact]
+    public async Task A_failed_audit_still_logs_its_duration_and_preserves_the_refusal()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var said = new List<string>();
+        var op = new FleetList(store, roster, new SteppingTime(Started, TimeSpan.FromMilliseconds(300)),
+            new AgentAuditLog(root, log: said.Add, maxBytes: 0)) { AuditFleetList = audited.Add };
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")));
+        Assert.StartsWith("refused: auditUnwritable:", error.Message);
+        Assert.Empty(audited);
+        Assert.Empty(roster.SeenFresh);
+        Assert.Equal("fleet.list slow: total=600ms audit=300ms mode=list failed held=0",
+            Assert.Single(said, l => l.StartsWith("fleet.list slow:", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task A_slow_listing_logs_its_stage_timings_once_per_window_and_no_identity_or_content()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = Frames("build-box");
+        var said = new List<string>();
+        var op = new FleetList(store, roster, new SteppingTime(Started.AddSeconds(90), TimeSpan.FromMilliseconds(100)), new AgentAuditLog(root, log: said.Add));
+        var chan = Hello(AgentProtocol.ScopeRead);
+        await op.HandleAsync(chan, Body("""{"include":"content"}"""));
+        await op.HandleAsync(chan, Body("""{"page":{}}"""));
+        var line = Assert.Single(said, l => l.StartsWith("fleet.list slow:", StringComparison.Ordinal));
+        Assert.Matches(@"^fleet\.list slow: total=\d+ms audit=100ms read=100ms project=100ms complete=100ms mode=list ok held=0$", line);
+        foreach (var secret in new[] { "build-box", "my project", "sess-1", "launch-1", "machine1" }) { Assert.DoesNotContain(secret, line); }
     }
 
     sealed class Chan : IProtocolChannel

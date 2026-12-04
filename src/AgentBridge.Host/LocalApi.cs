@@ -21,13 +21,15 @@ public static class LocalApi
     public static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log = null,
         RemoteAuthorization? authorization = null, AgentCredentials? credentials = null, AgentBridge.Host.Lite.ILiteSender? lite = null, AgentBridge.Host.Fleet.FleetList? fleet = null,
         AgentAuditLog? audit = null, TimeProvider? auditTime = null, AgentPipeLaunch? agentLaunch = null,         SamePcPinHandoff? samePcPin = null, AgentPipeLaunch? grantLaunch = null, FleetStopCommands? fleetStop = null, FleetResumeCommands? fleetResume = null,
-        AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null, ScriptAdmission? scriptAdmission = null, ClaudeApprovalWait? approvalWait = null) =>
-                Handler(sessions, control, callers, log, authorization, credentials, lite, fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait);
+        AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null, ScriptAdmission? scriptAdmission = null, ClaudeApprovalWait? approvalWait = null,
+        Func<string, JsonElement, Func<bool>, object>? priority = null) =>
+                Handler(sessions, control, callers, log, authorization, credentials, lite, fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority);
 
     static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log,
         RemoteAuthorization? authorization, AgentCredentials? credentials, AgentBridge.Host.Lite.ILiteSender? lite, AgentBridge.Host.Fleet.FleetList? fleet,
         AgentAuditLog? audit, RefusalAudits refusals, AgentPipeLaunch? agentLaunch, SamePcPinHandoff? samePcPin, AgentPipeLaunch? grantLaunch, FleetStopCommands? fleetStop, FleetResumeCommands? fleetResume,
-        AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch, ScriptAdmission? scriptAdmission, ClaudeApprovalWait? approvalWait) => async (channel, op, data) =>
+        AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch, ScriptAdmission? scriptAdmission, ClaudeApprovalWait? approvalWait,
+        Func<string, JsonElement, Func<bool>, object>? priority) => async (channel, op, data) =>
     {
         try
         {
@@ -102,6 +104,14 @@ public static class LocalApi
         }
         if (op is "scripts.add" or "scripts.revoke" or "scripts.grant-fleet" or "scripts.revoke-fleet" or "scripts.list" or "scripts.confirm")
         { return Cli.ScriptCredentialCommands.Handle(channel, op, data, callers, credentials, audit); }
+        if (op is "priority.issue" or "priority.revoke")
+        {
+            bool Person() => channel is LocalChannel local && callers.Classify(channel, fresh: true).Kind == CallerKind.HostCli
+                && credentials?.IsCredentialed(channel) != true && GrantCommands.PersonInvocation(
+                    local.Peer?.Ancestry ?? ProcessAncestry.Unknown, () => KnownAgents.Running(new AgentBridge.Host.Core.Processes.SystemProcessInspector()));
+            if (!Person() || priority is null) { throw Refuse(op, callers.Classify(channel), "person-invoked host CLI required", log); }
+            return priority(op, data, Person);
+        }
         // The scheduled-task launcher (#3305 S1a): judged by the host with the hello rule, from its own process chain, never by what it says about itself.
         if (op is ScriptAdmission.AdmitOp or ScriptAdmission.FinishedOp)
         {
@@ -264,6 +274,8 @@ public static class LocalApi
             && grantIssuer.Of(channel) is { Kind: "session" } grantee)
         {
             if (!grantIssuer.IsLive(grantee)) { throw Refuse(op, granted, "the credential is no longer live", log); }
+            if (FleetGrantLaunch.TryParse(data) is { Target: "auto" } automatic && sessions.FleetAutoLaunch is { } placement)
+            { return await placement.RunAsync(grantee, automatic); }
             // G9c2: a target that is another host goes to the remote sender (one signed send, no HA); anything else stays local.
             if (remoteLaunch is not null && FleetGrantLaunch.TryParse(data) is { } named && remoteLaunch.IsRemote(named.Target))
             { return await remoteLaunch.SendAsync(grantee, named, CancellationToken.None); }

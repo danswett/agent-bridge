@@ -34,7 +34,7 @@ public sealed class ConversationEndPinTests
             if (input == "wheel") { view.Scroller.Wheel(); }
             else if (input == "bar") { view.Scroller.Press(new Microsoft.UI.Xaml.Controls.Primitives.ScrollBar { Parent = view.Scroller }); }
             else if (input == "navigation") { view.Scroller.Bring(new Microsoft.UI.Xaml.FrameworkElement()); }
-            else { view.FollowState.PointerOver(7); }
+            else { view.FollowState.TouchDown(7); }
             view.Moved(100);
         };
         view.ReplyForProbe();
@@ -71,7 +71,7 @@ public sealed class ConversationEndPinTests
     }
 
     [Theory, InlineData("hover"), InlineData("touch"), InlineData("press"), InlineData("pan")]
-    public void Native_anchoring_follows_a_pin_but_yields_to_each_real_hold_and_to_UIA_retreat(string hold)
+    public void Native_anchoring_follows_a_pin_under_hover_but_yields_to_each_real_hold_and_to_UIA_retreat(string hold)
     {
         var view = new SessionView();
         view.Moved(200);
@@ -82,7 +82,8 @@ public sealed class ConversationEndPinTests
         else if (hold == "press") { view.FollowState.Pressed(7); }
         else { view.FollowState.PanStarted(); }
         view.Follow();
-        Assert.Equal(Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
+        Assert.Equal(hold == "hover" ? Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepLastItemInView
+            : Microsoft.UI.Xaml.Controls.ItemsUpdatingScrollMode.KeepItemsInView, view.NativeMode);
         if (hold == "hover") { view.FollowState.PointerLeft(7); }
         else if (hold == "touch") { view.FollowState.TouchUp(7); }
         else if (hold == "press") { view.FollowState.Released(7); }
@@ -596,26 +597,37 @@ public sealed class ConversationEndPinTests
     }
 
     [Theory]
-    [InlineData("pointer")]
     [InlineData("touch")]
     [InlineData("cancel")]
     [InlineData("press")]
     public void A_held_conversation_defers_end_correction_until_the_hold_ends(string hold)
     {
         var view = new SessionView();
-        if (hold == "pointer") { view.FollowState.PointerOver(1); }
-        else if (hold == "press") { view.FollowState.Pressed(1); }
+        if (hold == "press") { view.FollowState.Pressed(1); }
         else { view.FollowState.TouchDown(1); }
         view.Follow();
         Assert.Empty(view.Scroller.Targets);
         view.Scroller.ScrollableHeight = 300;
         view.Follow();
         Assert.Empty(view.Scroller.Targets);
-        if (hold == "pointer") { view.FollowState.PointerLeft(1); }
-        else if (hold == "press") { view.FollowState.Released(1); }
+        if (hold == "press") { view.FollowState.Released(1); }
         else if (hold == "cancel") { view.FollowState.TouchCanceled(1); }
         else { view.FollowState.TouchUp(1); }
         Assert.Equal([300.0], view.Scroller.Targets);
+    }
+
+    // #4243: the owner's mouse rests over the transcript as a reply streams in; the pinned end is followed regardless.
+    [Fact]
+    public void A_pointer_over_the_conversation_does_not_hold_back_a_pinned_end()
+    {
+        var view = new SessionView();
+        view.FollowState.PointerOver(1);
+        view.Follow();
+        view.Scroller.Targets.Clear();
+        view.Scroller.ScrollableHeight = 300;
+        view.Follow();
+        Assert.Equal([300.0], view.Scroller.Targets);
+        Assert.True(view.Pinned);
     }
 
     [Fact]
@@ -636,10 +648,10 @@ public sealed class ConversationEndPinTests
     public void Ending_a_hold_does_not_repin_a_destination_chosen_while_held()
     {
         var view = new SessionView();
-        view.FollowState.PointerOver(1);
+        view.FollowState.TouchDown(1);
         view.Follow();
         view.Scroller.Bring(new Microsoft.UI.Xaml.UIElement { Parent = view.Scroller });
-        view.FollowState.PointerLeft(1);
+        view.FollowState.TouchUp(1);
         Assert.False(view.Pinned);
         Assert.Empty(view.Scroller.Targets);
     }

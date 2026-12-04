@@ -49,6 +49,7 @@ public sealed partial class SessionsPage : UserControl
         List.Loaded += (_, _) => WatchListScroll();
         List.GettingFocus += (_, e) => (focusItem, focusRow) = e.NewFocusedElement is ListViewItem item && (item.Content ?? List.ItemFromContainer(item)) is SessionCardViewModel card ? (item, card) : (null, null);
         List.LayoutUpdated += KeepFocusWithSession;
+        List.LayoutUpdated += (_, _) => SyncQueueRows();
     }
 
     // The list item given keyboard focus last, and the session it drew then. Taken as focus moves
@@ -326,6 +327,7 @@ public sealed partial class SessionsPage : UserControl
     void OnRowRecycled(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
         if (args.ItemContainer?.ContentTemplateRoot is not SessionRow row) { return; }
+        row.ListVisible = !args.InRecycleQueue && Layout is { ShowList: true, OnScreen: true } && IsCurrentRow(row);
         // A row put aside or given to another session shows that one as it is.
         Motion.Settle(args.ItemContainer);
         if (SelectionBar(args.ItemContainer) is { } bar) { Motion.Settle(bar); }
@@ -370,6 +372,15 @@ public sealed partial class SessionsPage : UserControl
             foreach (var inner in RowsUnder(child)) { yield return inner; }
         }
     }
+
+    bool IsCurrentRow(SessionRow row) => row.Card is { } card
+        && List.ContainerFromItem(card) is ListViewItem item && ReferenceEquals(item.ContentTemplateRoot, row);
+
+    void SyncQueueRows()
+    {
+        foreach (var row in RowsUnder(List)) { row.ListVisible = Layout is { ShowList: true, OnScreen: true } && IsCurrentRow(row); }
+    }
+
     // Alt+Up and Alt+Down on a row move it within its group (#164).
     void OnListKey(object sender, KeyRoutedEventArgs e)
     {
@@ -769,6 +780,7 @@ public sealed partial class SessionsPage : UserControl
     void OnLaneShown(object? sender, PropertyChangedEventArgs e)
     {
         if (Layout is null || e.PropertyName is not (nameof(PaneLayoutViewModel.ShowList) or nameof(PaneLayoutViewModel.OnScreen) or "" or null)) { return; }
+        SyncQueueRows();
         if (laneGuard.Shown(Layout.ShowList && Layout.OnScreen, DateTimeOffset.UtcNow)) { GuardLane(); }
     }
 

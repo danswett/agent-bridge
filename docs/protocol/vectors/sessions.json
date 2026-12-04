@@ -1344,13 +1344,14 @@
           }
         },
         {
-          "name": "wrong-type-available",
+          "name": "wrong-type-next",
           "json": {
-            "available": "yes",
+            "available": false,
             "count": 0,
             "messages": [],
             "truncated": false,
-            "durable": false
+            "durable": false,
+            "next": 42
           },
           "reads": {
             "available": false,
@@ -1358,6 +1359,59 @@
             "messages": [],
             "truncated": false,
             "durable": false
+          }
+        }
+      ],
+      "refused": []
+    },
+    "QueueDeferral": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "draft-blocked",
+          "json": {
+            "reason": "composerNotEmpty",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+            "oldestAgeSeconds": 150,
+            "draftBlocked": true
+          }
+        },
+        {
+          "name": "busy",
+          "json": {
+            "reason": "busy",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:43.182Z",
+            "oldestAgeSeconds": 0,
+            "draftBlocked": false
+          }
+        },
+        {
+          "name": "other",
+          "json": {
+            "reason": "other",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:43.182Z",
+            "oldestAgeSeconds": 0,
+            "draftBlocked": false
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "reason": 42,
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+            "oldestAgeSeconds": 150,
+            "draftBlocked": true
+          },
+          "reads": {
+            "reason": "",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+            "oldestAgeSeconds": 150,
+            "draftBlocked": true
           }
         }
       ],
@@ -3812,6 +3866,24 @@
             "statusSince": "2026-10-28T04:22:43.182Z",
             "updatedAt": "2026-10-28T04:22:43.182Z",
             "activity": {}
+          }
+        },
+        {
+          "name": "draft-blocked-queue",
+          "json": {
+            "id": "b7e1c2d3-0000-4000-8000-000000000001",
+            "agent": "claude",
+            "status": "idle",
+            "statusSince": "2026-10-28T04:22:43.182Z",
+            "updatedAt": "2026-10-28T04:22:43.182Z",
+            "activity": {},
+            "queueDeferral": {
+              "reason": "composerNotEmpty",
+              "since": "2026-10-28T04:22:43.182Z",
+              "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+              "oldestAgeSeconds": 150,
+              "draftBlocked": true
+            }
           }
         },
         {
@@ -10270,6 +10342,14 @@
     },
     {
       "vector": "ToolCall/missing-startedAt",
+      "issue": 446,
+      "differs": "pwa",
+      "step": "read",
+      "csharp": "reads it, the field its type's default",
+      "pwa": "reads it, the field absent or filled in from another"
+    },
+    {
+      "vector": "QueueDeferral/wrong-type-reason",
       "issue": 446,
       "differs": "pwa",
       "step": "read",

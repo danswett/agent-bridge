@@ -285,16 +285,73 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
 
     public async Task<object?> HandleAsync(IProtocolChannel channel, JsonElement data, CancellationToken ct = default, AgentAuditLog? auditLog = null)
     {
-        var caller = Authorize(channel, Op, auditLog ?? audit);
-        // Only include, fresh and page are read; a principal or account in the body is ignored. Names are what a
-        // person typed, so they come only when asked for (design §5.8).
-        var withNames = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("include", out var inc) && inc.ValueKind == JsonValueKind.String && inc.GetString() == "content";
-        // A fresh name fence needs the latest fully published local stream, never a network get.
-        using var fresh = RegistryReads.Scope(IsFresh(data));
-        AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
-        return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("page", out var page)
-            ? await PageAsync(channel, page, withNames, caller, ct)
-            : await ListAsync(withNames, caller, ct);
+        var laps = new Laps(time ?? TimeProvider.System);
+        var mode = "list";
+        var ok = false;
+        try
+        {
+            // The audit append is the only disk write a listing makes.
+            AgentCredential caller;
+            try { caller = Authorize(channel, Op, auditLog ?? audit); }
+            finally { laps.Lap("audit"); }
+            // Only include, fresh and page are read; a principal or account in the body is ignored. Names are what a
+            // person typed, so they come only when asked for (design §5.8).
+            var withNames = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("include", out var inc) && inc.ValueKind == JsonValueKind.String && inc.GetString() == "content";
+            // A fresh name fence needs the latest fully published local stream, never a network get.
+            using var fresh = RegistryReads.Scope(IsFresh(data));
+            AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
+            object? result;
+            if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("launchOptions", out var target))
+            { mode = "launchOptions"; result = await LaunchOptionsAsync(data, target, caller, ct); }
+            else if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("page", out var page))
+            { mode = "page"; result = await PageAsync(channel, page, withNames, caller, laps, ct); }
+            else { result = await ListAsync(withNames, caller, laps, ct); }
+            ok = true;
+            return result;
+        }
+        finally { SaySlow(laps, mode, ok, auditLog ?? audit); }
+    }
+
+    // A slow call gets one host.log line of stage times: stage names and milliseconds only, never a caller, session,
+    // machine or name. A burst says one line per window and counts the slow calls it held back.
+    static readonly TimeSpan SlowCall = TimeSpan.FromMilliseconds(250);
+    static readonly TimeSpan SlowLineEvery = TimeSpan.FromSeconds(10);
+    readonly object slowGate = new();
+    long? slowSaid;
+    int slowHeld;
+
+    sealed class Laps
+    {
+        readonly long started;
+        long last;
+        readonly StringBuilder stages = new();
+        public Laps(TimeProvider clock) { Clock = clock; started = last = clock.GetTimestamp(); }
+        public TimeProvider Clock { get; }
+        public TimeSpan Total => Clock.GetElapsedTime(started);
+        public void Lap(string stage)
+        {
+            var now = Clock.GetTimestamp();
+            stages.Append(CultureInfo.InvariantCulture, $" {stage}={(long)Clock.GetElapsedTime(last, now).TotalMilliseconds}ms");
+            last = now;
+        }
+        public override string ToString() => stages.ToString();
+    }
+
+    void SaySlow(Laps laps, string mode, bool ok, AgentAuditLog? sink)
+    {
+        var total = laps.Total;
+        if (total < SlowCall || sink is null) { return; }
+        string line;
+        lock (slowGate)
+        {
+            var now = laps.Clock.GetTimestamp();
+            if (slowSaid is { } said && laps.Clock.GetElapsedTime(said, now) < SlowLineEvery) { slowHeld++; return; }
+            line = string.Create(CultureInfo.InvariantCulture,
+                $"fleet.list slow: total={(long)total.TotalMilliseconds}ms{laps} mode={mode} {(ok ? "ok" : "failed")} held={slowHeld}");
+            slowSaid = now;
+            slowHeld = 0;
+        }
+        sink.Say(line);
     }
 
     static bool IsFresh(JsonElement data) => data.ValueKind == JsonValueKind.Object && data.TryGetProperty("fresh", out var f) && f.ValueKind == JsonValueKind.True;
@@ -393,11 +450,15 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     async Task<FleetRosterSnapshot> ReadAsync(CancellationToken ct) => RoutingRoster is IScopedFleetRoster scoped ? await scoped.ReadScopedAsync(ct)
         : new FleetRosterSnapshot("", await RoutingRoster!.ReadAsync(ct));
 
-    async Task<object> ListAsync(bool withNames, AgentCredential caller, CancellationToken ct)
+    async Task<object> ListAsync(bool withNames, AgentCredential caller, Laps laps, CancellationToken ct)
     {
         var snapshot = await ReadAsync(ct);
+        laps.Lap("read");
         var result = List(snapshot.Machines, withNames, (time ?? TimeProvider.System).GetUtcNow());
-        return snapshot.CompleteRead(() => Complete(caller, result));
+        laps.Lap("project");
+        var done = snapshot.CompleteRead(() => Complete(caller, result));
+        laps.Lap("complete");
+        return done;
     }
 
     static object List(IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now)
