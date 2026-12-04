@@ -87,6 +87,29 @@ public sealed class RunnerPoolPolicyTests
     }
 
     [Theory]
+    [InlineData("NODE_OPTIONS", "--import=data:text/javascript,void(0)")]
+    [InlineData("BASH_ENV", "./repository-script")]
+    [InlineData("APP_VERSION", "${{ github.event.pull_request.title }}")]
+    public void Inherited_workflow_environment_cannot_inject_code_into_the_token_job(string key, string value)
+    {
+        var yaml = Rewrite(s => Set((YamlMappingNode)Root(s)["env"], key, new YamlScalarNode(value)));
+        Assert.Contains(RunnerPoolPolicy.Violations(yaml), p => p.Contains("workflow env", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Missing_or_malformed_inherited_environment_is_not_a_pass(bool malformed)
+    {
+        var yaml = Rewrite(s =>
+        {
+            if (malformed) Set(Root(s), "env", new YamlScalarNode("unexpected"));
+            else Root(s).Children.Remove(new YamlScalarNode("env"));
+        });
+        Assert.Contains(RunnerPoolPolicy.Violations(yaml), p => p.Contains("workflow env", StringComparison.Ordinal));
+    }
+
+    [Theory]
     [InlineData("")]
     [InlineData("jobs: {}")]
     [InlineData("jobs: [runner-pool]")]

@@ -6,6 +6,11 @@ namespace AgentBridge.Quality;
 static class RunnerPoolPolicy
 {
     const string PoolKey = "AB_CI_AUTOMATION_APP_PRIVATE_KEY";
+    const string WorkflowEnvironment = """
+        APP_VERSION: 0.1.${{ github.run_number }}
+        APP_RELEASE: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
+        APP_SIGNING: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
+        """;
     // The App token survives until post-job revocation. Pin the entire job, not command-name fragments:
     // another action, script, environment or dependency could otherwise execute repository code beside it.
     const string Contract = """
@@ -79,6 +84,10 @@ static class RunnerPoolPolicy
             problems.Add("ci.yml runner-pool: the pool private key must stay in the isolated pool job");
 
         var expected = new YamlStream();
+        expected.Load(new StringReader(WorkflowEnvironment));
+        if (!root.Children.TryGetValue(new YamlScalarNode("env"), out var environment)
+            || Difference(environment, expected.Documents[0].RootNode, "env") is not null)
+            problems.Add("ci.yml runner-pool: preserve the pinned inherited workflow env (RunnerPoolPolicy)");
         expected.Load(new StringReader(Contract));
         pool.Children.Remove(new YamlScalarNode("name"));
         if (pool.Children.TryGetValue(new YamlScalarNode("steps"), out var steps) && steps is YamlSequenceNode sequence)
