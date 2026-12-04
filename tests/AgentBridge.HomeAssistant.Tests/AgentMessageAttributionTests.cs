@@ -6,8 +6,13 @@ using Xunit;
 
 public sealed class AgentMessageAttributionTests
 {
-    [Fact]
-    public Task Host_armed_reply_card_keeps_the_sending_session_principal() => AssertReply(false);
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public Task Host_armed_reply_cards_keep_sender_and_history_unless_ambiguous(bool multiple, bool historyReload, bool unusableCard) =>
+        AssertReply(multiple, historyReload: historyReload, unusableCard: unusableCard);
 
     [Fact]
     public Task Host_armed_reply_card_cleans_and_bounds_the_sending_session_principal() =>
@@ -17,28 +22,25 @@ public sealed class AgentMessageAttributionTests
     public Task Host_armed_reply_card_bounds_a_multibyte_sender_to_the_principal_byte_limit() =>
         AssertReply(false, new string('\u754c', 64), new string('\u754c', 42));
 
-    [Fact]
-    public Task Host_armed_reply_card_does_not_claim_two_matching_prompts_read_together() => AssertReply(true);
-
-    [Fact]
-    public Task Host_armed_reply_history_reload_keeps_the_sender_after_the_driver_and_prompt_change() =>
-        AssertReply(false, historyReload: true);
-
-    [Fact]
-    public Task An_unusable_card_does_not_clear_an_earlier_agent_message_waiting_to_be_read() =>
-        AssertReply(false, unusableCard: true);
-
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public Task A_refused_HA_send_is_forgotten_after_its_arm_is_superseded_or_consumed(bool consume, bool beforeDelivery) =>
-        AssertReply(false, refuse: true, consume: consume, beforeDelivery: beforeDelivery);
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public Task A_refused_HA_send_is_forgotten_after_its_arm_is_superseded_or_consumed(bool consume, bool beforeDelivery, bool replaceDriver) =>
+        AssertReply(false, refuse: true, consume: consume, beforeDelivery: beforeDelivery, replaceDriver: replaceDriver);
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task An_empty_HA_box_cannot_cancel_a_newer_sends_arm_or_attribution(bool published)
+    public Task A_failed_sending_publish_leaves_no_expectation_when_the_card_or_box_retries(bool box) =>
+        AssertReply(false, publishFailure: true, box: box);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [InlineData(false, "Box message")]
+    public async Task An_HA_box_preserves_both_sends_attribution_when_a_newer_send_arms(bool published, string? boxText = null)
     {
         using var f = new Fixture();
         var id = Guid.NewGuid().ToString();
@@ -50,15 +52,11 @@ public sealed class AgentMessageAttributionTests
         await using var source = f.Source(drivers: drivers);
         await source.RefreshAsync();
         var ha = new FakeHomeAssistant();
-        await using var connector = new HaConnector(new HaConnectorOptions
+        await using var connector = Connector(f, ha, source, drivers, (r, _) =>
         {
-            MachineName = "Fixture machine", Version = "0.1.0",
-            StateFile = Path.Combine(f.Root, "ha-connector.json"),
-            Drivers = drivers, AgentUserIds = ["agent-user"],
-            FieldPinDelay = TimeSpan.Zero, SelectDelay = TimeSpan.Zero, ReplyCommitWait = TimeSpan.Zero,
-        }, ha, source, () => null, time: f.Time,
-            answer: (_, _) => Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)),
-            reply: (_, _) => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)));
+            if (boxText is not null) { Fixture.Append(events, Copilot.User(r.Text!, 9)); }
+            return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        });
         await connector.TickAsync();
         if (published)
         {
@@ -75,20 +73,33 @@ public sealed class AgentMessageAttributionTests
             ha.AfterRead = null;
             drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Lite", "Newer message", "Lite");
         };
+        if (boxText is not null) { ha.Type(SessionEntities.Reply(node), boxText, "agent-user"); }
         connector.Observe(ha.Press(SessionEntities.Submit(node), "agent-user"));
         f.Time.Advance(TimeSpan.FromSeconds(1));
         await connector.TickAsync();
+        await connector.DeliveredAsync();
         Assert.Null(ha.AfterRead);
         Assert.Equal("Lite", drivers.For(id).Principal);
         Assert.NotNull(drivers.For(id).PendingAt);
+        await source.RefreshAsync();
+        if (boxText is not null) { Assert.Equal(HaContract.HomeAssistantPrincipal("agent-user"), source.Get(id)!.Activity.UserMessageLabel); }
         Fixture.Append(events, Copilot.User("Newer message", 10));
         await source.RefreshAsync();
         Assert.Equal("Lite", source.Get(id)!.Activity.UserMessageLabel);
         Assert.Equal("Lite", (await source.HistoryAsync(id, null, 1)).Turns![0].Prompt!.Label);
+        if (boxText is not null) { Assert.Equal(HaContract.HomeAssistantPrincipal("agent-user"), Assert.Single((await source.HistoryAsync(id, null, 20)).Turns!, t => t.Prompt?.Text == boxText).Prompt!.Label); }
     }
 
+    static HaConnector Connector(Fixture f, FakeHomeAssistant ha, ISessionSource source, SessionDrivers drivers,
+        Func<HaReply, CancellationToken, Task<ReplyResult>> reply) => new(new HaConnectorOptions
+        {
+            MachineName = "Fixture machine", Version = "0.1.0", StateFile = Path.Combine(f.Root, "ha-connector.json"),
+            Drivers = drivers, AgentUserIds = ["agent-user"],
+            FieldPinDelay = TimeSpan.Zero, SelectDelay = TimeSpan.Zero, ReplyCommitWait = TimeSpan.Zero,
+        }, ha, source, () => null, time: f.Time, answer: (_, _) => Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)), reply: reply);
+
     static async Task AssertReply(bool multiple, string sender = "SG Sender", string expectedPrincipal = "SG Sender", bool historyReload = false, bool unusableCard = false,
-        bool refuse = false, bool consume = false, bool beforeDelivery = false)
+        bool refuse = false, bool consume = false, bool beforeDelivery = false, bool replaceDriver = false, bool publishFailure = false, bool box = false)
     {
         using var f = new Fixture();
         var id = Guid.NewGuid().ToString();
@@ -99,17 +110,7 @@ public sealed class AgentMessageAttributionTests
         await using var source = f.Source(drivers: drivers);
         await source.RefreshAsync();
         var ha = new FakeHomeAssistant();
-        await using var connector = new HaConnector(new HaConnectorOptions
-        {
-            MachineName = "Fixture machine",
-            Version = "0.1.0",
-            StateFile = Path.Combine(f.Root, "ha-connector.json"),
-            Drivers = drivers,
-            FieldPinDelay = TimeSpan.Zero,
-            SelectDelay = TimeSpan.Zero,
-        }, ha, source, () => null, time: f.Time,
-            answer: (_, _) => Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)),
-            reply: async (reply, _) =>
+        await using var connector = Connector(f, ha, source, drivers, async (reply, _) =>
             {
                 if (refuse)
                 {
@@ -119,7 +120,11 @@ public sealed class AgentMessageAttributionTests
                         await source.RefreshAsync();
                         Assert.Null(drivers.For(id).PendingAt);
                     }
-                    else if (!beforeDelivery) { drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Lite", "Newer message", "Lite"); }
+                    else if (!beforeDelivery)
+                    {
+                        if (replaceDriver) { drivers.Forget(id); }
+                        drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Lite", "Newer message", "Lite");
+                    }
                     return new ReplyResult(AnswerOutcome.Busy);
                 }
                 Fixture.Append(events, Copilot.User(reply.Text!, 10), Copilot.TurnStart(11), Copilot.TurnEnd(12));
@@ -136,10 +141,25 @@ public sealed class AgentMessageAttributionTests
                 drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Lite", "Newer message", "Lite");
             };
         }
-        connector.Observe(ha.SendFromCard(HaContract.NodeId(id), "Agent message", driver: "agent", rid: "fixture-reply", sender: sender));
+        if (box)
+        {
+            expectedPrincipal = HaContract.HomeAssistantPrincipal("agent-user");
+            ha.Type(SessionEntities.Reply(HaContract.NodeId(id)), "Agent message", "agent-user");
+            connector.Observe(ha.Press(SessionEntities.Submit(HaContract.NodeId(id)), "agent-user"));
+        }
+        else { connector.Observe(ha.SendFromCard(HaContract.NodeId(id), "Agent message", driver: "agent", rid: "fixture-reply", sender: sender)); }
+        if (publishFailure) { ha.PublishFailsFor = (_, payload) => payload == "Sending..."; }
         f.Time.Advance(TimeSpan.FromSeconds(1));
         await connector.TickAsync();
         await connector.DeliveredAsync();
+        if (publishFailure)
+        {
+            Assert.DoesNotContain("Agent message", File.ReadAllText(events));
+            ha.PublishFailsFor = null;
+            f.Time.Advance(TimeSpan.FromSeconds(10));
+            await connector.TickAsync();
+            await connector.DeliveredAsync();
+        }
         if (refuse)
         {
             f.Time.Advance(TimeSpan.FromSeconds(1));

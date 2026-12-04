@@ -582,7 +582,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry ??= new Entry(tracker);
             entry.TranscriptRead = tracker.TranscriptRead;
             entry.TranscriptComplete = tracker.TranscriptComplete;
-            Commit(entry, full);
+            Commit(entry, full, readPrompts: true);
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
         if (release) { SetHeld(held); }
@@ -1376,7 +1376,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         catch (Exception) { return false; }
     }
 
-    void Commit(Entry entry, Session full)
+    void Commit(Entry entry, Session full, bool readPrompts = false)
     {
         entry.Full = full;
         DateTimeOffset? endingSince;
@@ -1422,7 +1422,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         string? agentLabel = null;
         if (_drivers is not null)
         {
-            var attributed = _drivers.For(full.Id).AttributePrompts(entry.Tracker.ReadPrompts, _time.GetUtcNow(), entry.Tracker.PromptsDiscarded);
+            var attributed = _drivers.For(full.Id).AttributePrompts(readPrompts ? entry.Tracker.ReadPrompts : [], _time.GetUtcNow(), readPrompts && entry.Tracker.PromptsDiscarded);
             lock (_gate)
             {
                 foreach (var (agentTurn, label) in attributed) { entry.AgentTurn(agentTurn, label); }

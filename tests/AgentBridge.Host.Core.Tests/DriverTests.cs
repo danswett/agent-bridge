@@ -391,8 +391,10 @@ public class DriverTests
         }
     }
 
-    [Fact]
-    public async Task Discarded_prompt_evidence_cannot_leave_a_send_armed_for_an_owner_prompt()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Discarded_prompt_evidence_cannot_leave_a_send_armed_for_an_owner_prompt(bool fresh)
     {
         using var f = new Fixture();
         var drivers = new SessionDrivers();
@@ -405,11 +407,16 @@ public class DriverTests
         Fixture.Append(events, Copilot.User("continue", 2));
         Fixture.Append(events, [.. Enumerable.Range(0, HistoryLimits.Kept).Select(i => Copilot.User("other " + i, 3 + i))]);
         await source.RefreshAsync();
+        if (fresh)
+        {
+            drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), "Fresh", "continue", "Fresh");
+            await Until(source, s => s.DriverPrincipal == "Fresh");
+        }
         f.Time.Advance(TimeSpan.FromMinutes(11));
         Fixture.Append(events, Copilot.User("continue", 600));
         await source.RefreshAsync();
-        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
-        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
+        Assert.Equal(fresh ? UserMessageFrom.Agent : (UserMessageFrom?)null, source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Equal(fresh ? UserMessageFrom.Agent : (UserMessageFrom?)null, (await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
     }
 
     [Theory]
@@ -502,12 +509,19 @@ public class DriverTests
         Assert.Empty(d.AttributePrompts([new("owner", "continue", null)], Fixture.T0));
     }
 
-    [Fact]
-    public void A_full_attribution_queue_refuses_a_new_arm_without_replacing_the_driver()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_full_attribution_queue_refuses_a_new_arm_unless_a_standalone_observer_consumes_it(bool observe)
     {
-        var d = new SessionDrivers().For(Id);
+        var drivers = new SessionDrivers();
+        var d = drivers.For(Id);
         for (var i = 0; i < HistoryLimits.Kept; i++)
-        { d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "queued " + i); }
+        {
+            d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "queued " + i);
+            if (observe) { d.Observe(At(i, SessionStatus.Working, "queued " + i), Fixture.T0, drivers.Arm); }
+        }
+        if (observe) { Assert.Equal(Principal, d.PromptSender.Label); d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "next"); return; }
         var saved = d.Save();
         var generation = d.Generation;
         Assert.Throws<InvalidOperationException>(() => d.ArmDriver(SessionDrivers.Agent, Fixture.T0, "another", words: "overflow"));

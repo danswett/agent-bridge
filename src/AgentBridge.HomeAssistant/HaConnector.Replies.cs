@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.Host.Core;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.HomeAssistant;
@@ -217,7 +218,7 @@ public sealed partial class HaConnector
 
     // The generation captured when arming, before any asynchronous card or box reads.
     sealed record ReplyDone(long Delivery, string SessionId, string Shown, bool Box, string? Text, IReadOnlyList<string> Images,
-        long Generation, ReplyResult Result, bool Failed, string? Rid = null, string? Sender = null);
+        SessionDriver Drive, long Generation, ReplyResult Result, bool Failed, string? Rid = null, string? Sender = null);
 
     readonly Func<HaReply, CancellationToken, Task<ReplyResult>>? reply;
     readonly ConcurrentQueue<ReplyDone> replies = new();
@@ -303,7 +304,7 @@ public sealed partial class HaConnector
         {
             case AnswerOutcome.Delivered:
                 // The arm's window starts when the words went in (Update-DaemonDriverPendingStamp).
-                p.Drive.CompleteReply(done.Generation, now);
+                done.Drive.CompleteReply(done.Generation, now);
                 if (!done.Box) { p.Reply.PayloadDeliveredAt = now; }
                 await TransientAsync(p, "Reply sent", new JsonObject
                 {
@@ -319,7 +320,7 @@ public sealed partial class HaConnector
                 break;
             default:
                 // No turn is coming, so the arm would only mark whatever is typed next.
-                p.Drive.CompleteReply(done.Generation, null);
+                done.Drive.CompleteReply(done.Generation, null);
                 // Home Assistant keeps it in its history: a draft left at the machine is said by its
                 // length only (ReplyReasons, #843 review).
                 var extra = new JsonObject { ["error"] = result.Reason is { } reason ? ReplyReasons.Shared(reason) : result.Outcome.ToString() };
@@ -525,14 +526,11 @@ public sealed partial class HaConnector
         }
         // Each said before the publish is marked used: if saying it fails, the next pass reads the
         // same publish again rather than finding it used with nothing done.
-        var generation = 0L;
-        if (usable)
-        {
-            generation = p.ArmDriver(attributes && Str(a, "driver") == "agent" ? "agent" : "human", time.GetUtcNow(), principal: Limits.KeepStart(sender, Limits.DriverPrincipal), words: text);
-        }
+        var drive = p.Drive;
+        var generation = usable ? drive.ArmDriver(attributes && Str(a, "driver") == "agent" ? "agent" : "human", time.GetUtcNow(), agentPrincipal: Limits.KeepStart(sender, Limits.DriverPrincipal), words: text) : 0;
         if (!usable || images.Count + files.Count != requested)
         {
-            if (usable) { p.DriverPendingAt = null; }
+            if (usable) { drive.CompleteReply(generation, null); }
             if (rid is not null) { p.Reply.Ack = MakeAck(rid, sender, "refused"); }
             await TransientAsync(p, "Reply NOT sent", new JsonObject { ["error"] = "The attachment metadata is incomplete; no reply was sent." }, ct);
             p.Reply.Handle(stamp);
@@ -541,7 +539,7 @@ public sealed partial class HaConnector
         // More than a reply carries is refused before anything is fetched, not after.
         if (images.Count + files.Count > AttachmentLimits.PerReply)
         {
-            p.DriverPendingAt = null;
+            drive.CompleteReply(generation, null);
             if (rid is not null) { p.Reply.Ack = MakeAck(rid, sender, "refused"); }
             await TransientAsync(p, "Reply NOT sent", new JsonObject { ["error"] = $"A reply carries at most {AttachmentLimits.PerReply} attachments; no reply was sent." }, ct);
             p.Reply.Handle(stamp);
@@ -555,13 +553,14 @@ public sealed partial class HaConnector
         try { await TransientAsync(p, "Sending...", [], ct); }
         catch
         {
+            drive.CompleteReply(generation, null);
             if (rid is not null) { p.Reply.ForgetRid(rid); }
             throw;
         }
         p.Reply.Handle(stamp);
         var shown = Preview(text, images.Count + files.Count);
         var request = RequestId(sessionId, "reply", "card:" + stamp);
-        Deliver(p, sessionId, shown, box: false, text: null, [.. images.Select(i => i.Id)], async token =>
+        Deliver(drive, sessionId, shown, box: false, text: null, [.. images.Select(i => i.Id)], async token =>
         {
             var staged = new List<HaReplyFile>();
             foreach (var (id, name, type) in images)
@@ -602,8 +601,9 @@ public sealed partial class HaConnector
         if (!press.Present || press.Value == p.Reply.HandledPress) { return; }
         var first = press.Value != p.Reply.PendingPress;
         // The arm as it was before this press, which arming for it replaces.
-        var before = p.Drive.Save();
-        var generation = first ? p.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), wordsToCome: true) : p.Drive.Generation;
+        var drive = p.Drive;
+        var before = drive.Save();
+        var generation = first ? drive.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), wordsToCome: true) : drive.Generation;
         var box = await ObserveAsync(SessionEntities.Reply(p.Node), ct);
         if (box.Kind == "unknown" && box.Snapshot is null) { return; }
         // The tap on Send is what commits the box, so the press usually arrives first: give its
@@ -623,13 +623,13 @@ public sealed partial class HaConnector
                 if (before.Pending is { } at && now - at < options.DriverArm && before.Driver == "agent"
                     && p.Reply.PayloadDeliveredAt is { } went && now - went < options.DriverArm)
                 {
-                    p.Drive.Restore(before, generation);
+                    drive.Restore(before, generation);
                     p.Reply.HandledPress = press.Value;
                     p.Reply.PendingPress = null;
                     log($"Home Assistant connector: send for {sessionId[..Math.Min(8, sessionId.Length)]} had an empty box because its payload had already gone; its arm kept as it was");
                     return;
                 }
-                p.Drive.CompleteReply(generation, null);
+                drive.CompleteReply(generation, null);
                 await TransientAsync(p, "Nothing to send", [], ct);
                 p.Reply.HandledPress = press.Value;
                 p.Reply.PendingPress = null;
@@ -651,13 +651,14 @@ public sealed partial class HaConnector
         var text = box.Value;
         // A press that waited for its words is armed again now: something else (an agent's
         // publish, say) may have armed the next turn meanwhile, and these words are the press's.
-        if (!first) { generation = p.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), words: text); }
-        else if (text is { } words) { p.Drive.Expect(words); }
-        await TransientAsync(p, "Sending...", [], ct);
+        if (!first) { generation = drive.ArmDriver(DriverOf(press.Snapshot?.UserId), now, PrincipalOf(press.Snapshot?.UserId), words: text); }
+        else if (text is { } words) { drive.Expect(words, generation); }
+        try { await TransientAsync(p, "Sending...", [], ct); }
+        catch { drive.CompleteReply(generation, null); throw; }
         p.Reply.HandledPress = press.Value;
         p.Reply.PendingPress = null;
         var request = RequestId(sessionId, "reply", "box:" + press.Value);
-        Deliver(p, sessionId, Preview(text, 0), box: true, text, [], async token =>
+        Deliver(drive, sessionId, Preview(text, 0), box: true, text, [], async token =>
             (await reply!(new HaReply(sessionId, request, text, []) { Sender = EnvelopeSender(press.Snapshot?.UserId) }, token), false), generation);
     }
 
@@ -665,7 +666,7 @@ public sealed partial class HaConnector
         Owner: !string.IsNullOrWhiteSpace(userId) && DriverOf(userId) != "agent");
 
     // Runs a delivery beside the passes; what came of it waits for the next one.
-    void Deliver(Published p, string sessionId, string shown, bool box, string? text, IReadOnlyList<string> images,
+    void Deliver(SessionDriver drive, string sessionId, string shown, bool box, string? text, IReadOnlyList<string> images,
         Func<CancellationToken, Task<(ReplyResult Result, bool Failed)>> send, long generation, string? rid = null, string? sender = null)
     {
         var number = Interlocked.Increment(ref deliveries);
@@ -677,7 +678,7 @@ public sealed partial class HaConnector
             try { outcome = await send(token); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { outcome = (new ReplyResult(AnswerOutcome.Unconfirmed, "the host stopped while the reply was being delivered"), false); }
             catch (Exception e) { outcome = (new ReplyResult(AnswerOutcome.Unconfirmed, $"delivery failed: {e.GetType().Name}"), false); }
-            replies.Enqueue(new ReplyDone(number, sessionId, shown, box, text, images, generation, outcome.Result, outcome.Failed, rid, sender));
+            replies.Enqueue(new ReplyDone(number, sessionId, shown, box, text, images, drive, generation, outcome.Result, outcome.Failed, rid, sender));
         }, CancellationToken.None);
         Track(task);
     }

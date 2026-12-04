@@ -36,14 +36,14 @@ driver arm. Every prompt read, including skimmed prompts, is matched by its stab
 turn id, so distinct close-together replies to a busy session retain their own sender labels.
 Only one expectation matching one prompt is attributed; duplicate or overlapping word matches
 are consumed without attribution. Native non-agent origins are never overwritten. Failed-send
-rollback removes only that send's expectation, even if a newer send has armed the session.
+rollback, including a failed pre-delivery publish, targets that send's original driver and generation.
 Complete transcript text requires a whole-word/attachment match; display truncation cannot
 override a raw mismatch. If a refresh discards prompt evidence beyond the bounded buffer,
-pending presentation expectations are conservatively invalidated before matching.
+pending expectations are invalidated once for that batch. Delayed box words retain their own send generation.
 
 This is presentation, not authority: the 600-second driver arm and approval rules are unchanged.
 Expectations expire after 24 hours and are bounded by `HistoryLimits.Kept`; a full queue refuses
-an additional arm before replacing driver state. Consumed turn labels survive transcript rereads
+an additional arm before replacing driver state. Standalone HA observation clears unused raw expectations. Turn labels survive transcript rereads
 and client history reloads within the host's bounded in-memory history. A host restart loses them.
 Verified-principal Lite sends, including newly offered lane messages, share this attribution path;
 recovered journal-only lane payloads still do not acquire verified-principal attribution (see above).

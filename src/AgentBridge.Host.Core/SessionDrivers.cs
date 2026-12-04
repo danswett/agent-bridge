@@ -193,23 +193,24 @@ public sealed partial class SessionDriver
     internal void ApplyIf(string by, DateTimeOffset? pending, long generation) => Apply(by, pending, null, null, false, null, false, generation);
 
     // The words the reply armed for is being sent with, once they are known (a press of Send arms
-    // before the box is read). For the arm pending now; a later arm forgets them.
-    public void Expect(string text)
+    // before the box is read). Bind delayed words to their captured generation, not a newer arm.
+    public void Expect(string text, long? forGeneration = null)
     {
         lock (gate)
         {
-            if ((pendingAt is not null || wordsToCome) && Collapse(text) is { Length: > 0 } said)
+            var target = forGeneration ?? generation;
+            if ((target != generation || pendingAt is not null || wordsToCome) && Collapse(text) is { Length: > 0 } said)
             {
-                var index = expectedPrompts.FindIndex(p => p.Generation == generation);
+                var index = expectedPrompts.FindIndex(p => p.Generation == target);
                 if (index >= 0)
                 {
                     // A delayed box read must not rewrite a newer send's known words.
                     if (expectedPrompts[index].Words is not null) { return; }
                     expectedPrompts[index] = expectedPrompts[index] with { Words = said };
                 }
-                else if (pendingAt is { } at && driver == SessionDrivers.Agent && openingPrompt is null)
+                else if (target == generation && pendingAt is { } at && driver == SessionDrivers.Agent && openingPrompt is null)
                 { ExpectPrompt(generation, at, said, armedLabel); }
-                (expected, wordsToCome) = (said, false);
+                if (target == generation) { (expected, wordsToCome) = (said, false); }
             }
         }
     }
@@ -294,6 +295,7 @@ public sealed partial class SessionDriver
             : "\n" + full.Activity.UserMessage;
         lock (gate)
         {
+            if (!owner.SourceObserves) { expectedPrompts.Clear(); }
             var before = ShownLocked();
             var added = prompts is { } count && lastPrompts is { } was ? count - was : 0;
             var waited = awaitingAgentPrompt;

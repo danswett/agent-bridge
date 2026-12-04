@@ -18,7 +18,7 @@ public sealed partial class SessionDriver
     void ExpectPrompt(long nextGeneration, DateTimeOffset now, string? words, string? label)
     {
         expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
-        expectedPrompts.RemoveAll(p => p.Generation == nextGeneration || p.Words is null);
+        expectedPrompts.RemoveAll(p => p.Generation == nextGeneration || (words is null && p.Words is null));
         if (expectedPrompts.Count >= HistoryLimits.Kept) { throw new InvalidOperationException("Too many pending agent prompt attributions"); }
         expectedPrompts.Add(new(nextGeneration, now, words, label));
     }
