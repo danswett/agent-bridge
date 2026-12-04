@@ -1,12 +1,80 @@
 using System.Text.Json.Nodes;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
 using Xunit;
 
 public sealed class SessionRosterRestartResumeTests : LaunchFlowFixture
 {
     private protected override bool UsesRelay => false;
+
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task A_fresh_host_rediscovers_the_same_live_binding_and_publishes_the_same_node_before_start_returns(AgentKind agent)
+    {
+        const string id = "88888888-8888-4888-8888-888888888888";
+        const int pid = 700;
+        if (agent == AgentKind.Copilot) { f.CopilotSession(id, pid); }
+        else if (agent == AgentKind.Claude) { f.ClaudeRegistration(id, pid, null); }
+        else { f.CodexRegistration(id, pid, null); }
+        f.Processes.Run(agent, pid);
+        var options = f.Options(stateFile: Path.Combine(f.Root, "restart-state.json"));
+        SessionProcess? binding = null;
+        for (var run = 0; run < 2; run++)
+        {
+            await using var source = new SessionSource(options, f.Processes, f.Time, hostId: "host-id");
+            var startupThread = Environment.CurrentManagedThreadId;
+            // A zero-delay background pass must not mask removal of StartAsync's eager discovery.
+            f.Processes.Queried = _ =>
+            {
+                if (Environment.CurrentManagedThreadId != startupThread)
+                { throw new InvalidOperationException("Background discovery is not released yet."); }
+            };
+            try
+            {
+                await source.StartAsync().WaitAsync(Patience);
+                Assert.Equal(id, Assert.Single(source.Snapshot()).Id);
+            }
+            finally { f.Processes.Queried = null; }
+            var live = Assert.IsType<SessionProcess>(source.ProcessOf(id));
+            Assert.Equal(new SessionProcess(pid, Fixture.T0.AddHours(-1)), live);
+            if (run == 0) { binding = live; }
+            else { Assert.Equal(binding, live); }
+            var publisher = new FleetPublisher(source, new string('a', 32), time: f.Time);
+            Assert.True(await publisher.PublishAsync((payload, _) =>
+            {
+                var row = Assert.Single(payload.GetProperty("sessions").EnumerateArray());
+                Assert.Equal("8888888888884888", row.GetProperty("id").GetString());
+                Assert.Equal("agent_bridge_8888888888884888", row.GetProperty("node").GetString());
+                Assert.Equal(id, row.GetProperty("sessionId").GetString());
+                return Task.CompletedTask;
+            }, relaySupportsSessionId: true));
+
+            f.Processes.Exit(agent, pid);
+            f.Processes.Unreadable(agent);
+            await source.RefreshAsync();
+            Assert.Contains(agent, Assert.IsType<DiscoveryHeld>(source.Held).Agents);
+            Assert.Equal(binding, source.ProcessOf(id));
+            Assert.Equal(id, Assert.Single(source.Snapshot()).Id);
+            f.Processes.Unreadable(agent, false);
+            f.Processes.Run(agent, pid);
+        }
+        var registration = agent switch
+        {
+            AgentKind.Copilot => Path.Combine(f.CopilotHome, "session-state", id, $"inuse.{pid}.lock"),
+            AgentKind.Claude => Path.Combine(f.ClaudeRegistrations, id + ".json"),
+            _ => Path.Combine(f.CodexRegistrations, id + ".json"),
+        };
+        File.Delete(registration);
+        f.Processes.Unreadable(agent);
+        await using var heldFresh = new SessionSource(options, f.Processes, f.Time, hostId: "host-id");
+        await heldFresh.StartAsync().WaitAsync(Patience);
+        Assert.Contains(agent, Assert.IsType<DiscoveryHeld>(heldFresh.Held).Agents);
+        Assert.Empty(heldFresh.Snapshot());
+    }
 
     [Theory]
     [InlineData(false)]

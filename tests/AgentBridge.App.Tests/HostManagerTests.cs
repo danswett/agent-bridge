@@ -316,6 +316,46 @@ public sealed class HostManagerTests : IAsyncLifetime
         Assert.True(await manager.IsRunningAsync());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_planned_stop_targets_only_the_host_pipe_recorded_launcher_and_profile_task(bool endLauncher)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        var m = new HostManager(manager.Layout, tasks, processes, ct =>
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            if (endLauncher) { throw new IOException("launcher between host runs"); }
+            return LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            StartTimeout = TimeSpan.FromSeconds(5), StopTimeout = TimeSpan.FromSeconds(1),
+            Poll = TimeSpan.FromMilliseconds(10), Time = clock,
+        };
+        Hermetic(m);
+        using var record = new AgentBridge.HostLauncher.LauncherFiles(manager.Layout.ProfileFolder, _ => { });
+        if (endLauncher)
+        {
+            m.SetStartAtSignIn(true);
+            tasks.StillRunningWhile = () => true;
+            Assert.True(record.HoldRecord(77, Make.T0.UtcDateTime));
+            processes.Alive.Add(77);
+            processes.Others.Add((77, Make.T0.UtcTicks));
+        }
+        else
+        {
+            host.StopsWhenAsked();
+            host.Start();
+        }
+
+        await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(endLauncher ? [77] : Array.Empty<int>(), processes.Killed);
+        Assert.Equal(endLauncher ? [m.TaskName] : Array.Empty<string>(), tasks.Ended);
+        Assert.All(host.Received, r => Assert.Contains(r.Op, new[] { Ops.Hello, HostOps.Status, HostOps.ProbeHold, HostOps.Stop }));
+        Assert.Equal(endLauncher ? 0 : 1, host.Received.Count(r => r.Op == HostOps.Stop));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_update_that_fails_to_apply_starts_the_host_again_once_its_task_run_has_ended()
