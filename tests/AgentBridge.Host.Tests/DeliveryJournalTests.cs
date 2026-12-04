@@ -46,6 +46,24 @@ public sealed class DeliveryJournalTests : IDisposable
     }
 
     [Fact]
+    public void Inline_batch_headers_require_an_authenticated_exact_length_predecessor_and_their_own_MAC()
+    {
+        using var journal = new DeliveryJournal(RandomNumberGenerator.GetBytes(32), _ => { }, _ => { });
+        var second = Header with { Id = "r-2", Seq = "q2", From = "agent:other" };
+        foreach (var header in new[] { Header, second })
+        {
+            journal.Write("session", header with { Seq = null }, "secret words", DeliveryState.Enqueued);
+            journal.Write("session", header, "secret words", DeliveryState.Handoff);
+        }
+        string Frame(DeliveryHeader h) => DeliveryEnvelope.Format(h, "secret words");
+        int Count(string turn) => DeliveryEnvelope.Parse("session", turn, journal.VerifyHandoff).Count(e => e.Header is not null);
+        Assert.Equal(2, Count(Frame(Header) + "  " + Frame(second)));
+        Assert.Equal(0, Count(Frame(Header with { From = "owner:forged" }) + "  " + Frame(second)));
+        Assert.Equal(1, Count(Frame(Header) + "  " + Frame(second with { From = "owner:forged" })));
+        Assert.Equal(0, Count("prefix " + Frame(Header) + "  " + Frame(second)));
+    }
+
+    [Fact]
     public void A_transcript_emoji_cannot_alias_a_handed_off_replacement_character()
     {
         var prepared = DeliveryEnvelope.Prepare(Header, "\uFFFD");
@@ -101,6 +119,7 @@ public sealed class DeliveryJournalTests : IDisposable
         using var journal = new DeliveryJournal(RandomNumberGenerator.GetBytes(32), _ => throw new IOException("full"), _ => { });
         Assert.Throws<IOException>(() => journal.Write("s", Header, "secret words", DeliveryState.Enqueued));
         Assert.Null(journal.State("s", Header.Id));
+        Assert.Empty(journal.PendingRecords("s"));
         Assert.Throws<InvalidOperationException>(() => journal.Write("s", Header, "secret words", DeliveryState.Acked));
     }
 
@@ -120,6 +139,7 @@ public sealed class DeliveryJournalTests : IDisposable
         fail = true;
         Assert.Equal(DeliveryState.Unconfirmed, journal.Write("s", Header, "secret words", DeliveryState.Typed));
         Assert.Equal(DeliveryState.Unconfirmed, journal.State("s", Header.Id));
+        Assert.Empty(journal.PendingRecords("s"));
         Assert.Equal(2, lines.Count);
         Assert.Single(logs);
         Assert.Throws<InvalidOperationException>(() => journal.Write("s", Header, "secret words", DeliveryState.Acked));
@@ -128,6 +148,42 @@ public sealed class DeliveryJournalTests : IDisposable
         Assert.Equal(DeliveryState.Unconfirmed, journal.Write("s", Header, "secret words", DeliveryState.Unconfirmed));
         Assert.Equal(DeliveryState.Delivered, journal.Write("s", Header, "secret words", DeliveryState.Delivered));
         Assert.Equal(DeliveryState.Acked, journal.Write("s", Header, "secret words", DeliveryState.Acked));
+    }
+
+    [Fact]
+    public void Session_pending_index_preserves_lane_entry_order_through_demotion_handoff_drop_and_replay()
+    {
+        var lines = new List<byte[]>();
+        using var journal = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail);
+        var first = Header with { Id = "first", Seq = null, Priority = "urgent" };
+        var second = Header with { Id = "second", Seq = null };
+        var third = Header with { Id = "third", Seq = null };
+        void Check(DeliveryJournal current, params string[] ids)
+        {
+            Assert.Equal(ids, current.PendingRecords("s").Select(r => r.Header.Id));
+            Assert.Equal(current.PendingRecords().Where(r => r.Session == "s"), current.PendingRecords("s"));
+            Assert.Single(current.PendingRecords("other"));
+            Assert.Empty(current.PendingRecords("missing"));
+        }
+        journal.Write("other", first, "secret words", DeliveryState.Enqueued);
+        journal.Write("s", first, "secret words", DeliveryState.Enqueued);
+        journal.Write("s", second, "secret words", DeliveryState.Enqueued);
+        Check(journal, "first", "second");
+        first = first with { Priority = "normal" };
+        journal.Write("s", first, "secret words", DeliveryState.Demoted, reason: "expired");
+        Check(journal, "second", "first");
+        using (var replay = new DeliveryJournal(new byte[32], _ => { }, Assert.Fail,
+            lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!)))
+        { Check(replay, "second", "first"); }
+        journal.ReserveHandoff("s", second, "secret words", 'q');
+        Check(journal, "first");
+        journal.Write("s", third, "secret words", DeliveryState.Enqueued);
+        journal.Write("s", first, "secret words", DeliveryState.Dropped);
+        Check(journal, "third");
+        journal.Write("s", third, "secret words", DeliveryState.Dropped);
+        Check(journal);
+        journal.Write("s", Header with { Id = "later" }, "secret words", DeliveryState.Enqueued);
+        Check(journal, "later");
     }
 
     [Fact]

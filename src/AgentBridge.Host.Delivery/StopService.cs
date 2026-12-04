@@ -24,16 +24,22 @@ public sealed record HeldOpen(IHeldProcess? Process, bool Gone, string? Refusal)
     public static HeldOpen Refused(string reason) => new(null, false, reason);
 }
 
+// Complete describes the held snapshot; exit additionally requires a successful rescan.
+public sealed record ProcessTreeTermination(bool Complete, string? Diagnostic);
+
 // A session's process, held so that its id cannot pass to another process while it is.
 public interface IHeldProcess : IDisposable
 {
     int Id { get; }
+    DateTimeOffset StartedAt => default;
 
     // True once the process has exited; false if it is still running after timeout.
     Task<bool> WaitForExitAsync(TimeSpan timeout);
 
     // Null once termination is asked for; otherwise a host-log diagnostic, not client text.
     string? Terminate();
+    ProcessTreeTermination CaptureTree() => new(false, "process-tree capture is unavailable");
+    ProcessTreeTermination TerminateTree(Func<bool> authorized) => new(false, "process-tree termination is unavailable");
 }
 
 // Opens the process with this id only if it is still the one that started at startedAt, runs
@@ -271,8 +277,8 @@ public sealed class StopService : ISessionStopper
         Task? pendingWorker = null;
         // Whether the handle outlives this stop, until every failed worker is proven gone.
         var hold = false;
-        var began = Environment.TickCount64;
-        using var deadline = new CancellationTokenSource(options.Grace);
+        var began = options.Time.GetTimestamp();
+        using var deadline = new CancellationTokenSource(options.Grace, options.Time);
         try
         {
             var typed = false;
@@ -330,7 +336,7 @@ public sealed class StopService : ISessionStopper
             }
             finally { if (ownsTyping && pendingWorker is null) { gate.DoneTyping(); } }
 
-            var remaining = options.Grace - TimeSpan.FromMilliseconds(Environment.TickCount64 - began);
+            var remaining = options.Grace - options.Time.GetElapsedTime(began);
             if (typed && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero))
             {
                 log($"ended {Short(session.Id)}: exited cleanly (pid {pid})");
@@ -340,6 +346,8 @@ public sealed class StopService : ISessionStopper
             {
                 return Failed($"{started}, so the host stopped short of terminating the session; check at the machine");
             }
+            // An agent cannot confirm interrupting work that began during the graceful wait.
+            if (!personConfirmation && CheckAgent() is { } terminationRefusal) { return terminationRefusal; }
             // A failed injector worker, this stop's or an earlier delivery's, may still be typing:
             // terminating would let the id pass to another process it could type into.
             if (pendingWorker is not null || gate.WorkerProof() is not null)
@@ -348,7 +356,6 @@ public sealed class StopService : ISessionStopper
                 log($"end of {Short(session.Id)} (pid {pid}) not terminated: an injector worker is not proven gone");
                 return Failed("a typing attempt may still be running, so the host kept the session's process held and did not end it; check at the machine");
             }
-            if (!personConfirmation) { return Failed("still-running"); }
             var refused = held.Terminate();
             if (refused is not null) { log($"end of {Short(session.Id)} (pid {pid}) could not terminate: {refused}"); }
             if (await held.WaitForExitAsync(options.TerminateWait))
@@ -356,6 +363,7 @@ public sealed class StopService : ISessionStopper
                 log($"ended {Short(session.Id)}: {(typed ? $"did not exit within {options.Grace.TotalSeconds:0} s; " : "")}terminated pid {pid}");
                 return Ended(true);
             }
+            if (!personConfirmation) { return Failed("still-running"); }
             return Failed(refused is not null
                 ? "the machine couldn't end the session"
                 : "the session's process was terminated but has not exited; check at the machine");
