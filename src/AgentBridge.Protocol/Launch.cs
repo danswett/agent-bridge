@@ -73,6 +73,8 @@ public static partial class LaunchProtocol
             if (DisplayRoles.Known(launch.DisplayRole) is null) { return "unknown displayRole"; }
             if (launch.Resume is not null || launch.Transfer is not null) { return "displayRole is only for a new session"; }
         }
+        if (launch.Claim is { } claim && (claim.Length is 0 or > 200 || claim.Any(char.IsControl)))
+        { return "claim must be 1 to 200 characters without control characters"; }
         if (launch.Resume is not null && launch.Workspace is not null)
         {
             return "a resumed session reopens in its own folder; name a workspace or a session to resume, not both";
@@ -171,6 +173,12 @@ public sealed record LaunchRequest
     // With sessions.transfer: a session from another machine, resumed here as one of its own
     // (docs/protocol/v1-transfer.md). Not with resume; needs workspace.
     public LaunchTransfer? Transfer { get; init; }
+    public string? Claim { get; init; }
+    public bool? EndWhenIdle { get; init; }
+    [JsonConverter(typeof(LaunchDeadlineConverter))]
+    public DateTimeOffset? QueueDeadline { get; init; }
+    [JsonConverter(typeof(LaunchDeadlineConverter))]
+    public DateTimeOffset? FollowingDeadline { get; init; }
 }
 
 // Session: the session's id, once known (always with started). Launched: what it was started

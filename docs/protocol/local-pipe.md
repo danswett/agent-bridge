@@ -392,6 +392,18 @@ one that expired, one never sent) is refused. A pipe launch that was launching w
 is `failed` with code `restarted`, and one still queued is `failed` with code `unconfirmed`
 (`AgentPipeLaunch.Restore`, at host start), so neither is ever launched again.
 
+### `launch.watch`
+
+After `agent.hello`, `{ "request": UUID, "deadline": timestamp }` waits on the same
+principal-scoped local record until terminal or the deadline, then returns the
+`launch.status` shape (possibly still pending). The live-session and scope rules,
+retention and refusal behavior are identical. Unknown, duplicate or malformed fields
+refuse. The host waits on durable record changes, not polling; disconnect cancels
+the wait and liveness is checked again before returning. Local clients derive the
+default timeout from the absolute deadline plus five seconds, not 15 seconds;
+an explicit timeout still wins. Expiry never cancels or repeats the launch.
+Remote continuation and new queue states are not implemented by this slice.
+
 ### `fleet.resume` (#4318)
 
 **On HOLD:** a person's supported ticked launch can mint the required depth-0 `read+reply+launch` credential, but
