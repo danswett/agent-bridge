@@ -113,6 +113,15 @@ Request `data`:
 | `oneShot` | Optional boolean, default off. `true` requires explicit `agent: "copilot"`, a non-empty flattened prompt and a new session (no `resume` or `transfer`); `fleetName` and configured `extraArgs` are refused before starting a process. A completed turn may never be listed for naming. Runs `-p` with `--no-ask-user` instead of `-i`, so the CLI exits after its turn. Send only when that agent advertises `oneShot: true`. This launch mode is separate from the roster's `sessionRole` and grants no ending authority |
 | `displayRole` | Optional explicit launcher claim: `lead`, `builder`, `reviewer` or `helper`, only on a new session (not resume/transfer). Also accepted by native `fleet.launch` grant input. This opts into relay-visible display metadata when fleet sharing is on. Same-session resume/restore keeps agreeing host-recorded metadata; no successor inherits it. Unknown/legacy sessions stay unknown. Separate from `sessionRole`, `role` and `coordinatorRole`: never grants lifecycle, routing, holder or launch authority |
 | `attachments` | Optional, for an agent with `attachments`: files the same device sent with `attachment.start` and `attachment.chunk` first, at most 10, as for a reply ([Attachments](v1-sessions.md#attachments)) |
+| `claim` | Optional opaque string, 1-200 characters without control characters. Accepted by local agent and native grant launches and stored on the principal-scoped request record. No claim reservation, uniqueness or authority is implemented yet |
+| `endWhenIdle` | Optional boolean, stored only on that record. It does not enable idle ending, authorize ending or change the launch |
+| `queueDeadline`, `followingDeadline` | Optional complete timestamps, stored only on that record; no queue, following timeout, abort or restart behavior changes yet |
+
+These staged fields also belong to native grant input version 1; unknown fields
+still refuse. Omitted fields preserve the existing binding. `displayRole` keeps its
+existing display behavior and is now retained on the request record too. The store
+retains metadata, never prompt text; this does not implement protected pending intent.
+For waiting on a local record, see [`launch.watch`](local-pipe.md#launchwatch).
 
 Friendly names remain in the existing host-local `fleet-names.json`, never imported
 from a workspace title or `workspace.yaml`. A same-session resume retains that
