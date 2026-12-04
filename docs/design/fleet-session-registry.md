@@ -808,7 +808,8 @@ Hosted failing-first red proof/output; no live changes; wrapper #605 separate. Q
   name can never become a name.
 * That the registry is memory-only and absent from the blob, logs and metrics.
 * Same-account fan-out, host-only put, and refusal of cross-account requests.
-* The name rules, the "untrusted display text" marking, that `fleet.find` never echoes a name, and
+* The name rules, the "untrusted display text" marking, that `fleet.find`'s exact-ID branch never
+  echoes a session name (display-role discovery exposes names only with `include: "content"`), and
   that no agent-written title (Claude `aiTitle`, Copilot `name:`) reaches the relay.
 * That name-only `found` requires one roster-verified or messaging-only own-account live match; #2360's future duplicate
   selection requires all matches verified and one provably newest signed start. Scope,
