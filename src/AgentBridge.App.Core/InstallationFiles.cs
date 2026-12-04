@@ -4,7 +4,9 @@ public static class InstallationFiles
 {
     public const string Unknown = "Windows file holders could not be checked";
     public static readonly TimeSpan ReleaseWait = TimeSpan.FromMinutes(2);
-    public static readonly string TimedOut = $"the Windows installation file check (Restart Manager) timed out after {ReleaseWait.TotalSeconds:0} s; no file holder was confirmed";
+    internal static readonly TimeSpan RetryScanWait = TimeSpan.FromSeconds(5);
+    public static readonly string TimedOut = TimeoutDetail(ReleaseWait);
+    static string TimeoutDetail(TimeSpan timeout) => $"the Windows installation file check (Restart Manager) timed out after {timeout.TotalSeconds:0} s; no file holder was confirmed";
 
     public static IReadOnlyList<string> LockedImages(string folder)
     {
@@ -38,13 +40,14 @@ public static class InstallationFiles
         internal Func<IReadOnlyList<string>>? LockedFiles { get; set; }
         Func<CancellationToken, string?>? clearProbe;
         HashSet<string>? clearFiles;
-        public async Task<string?> ProbeOnceAsync(Func<CancellationToken, string?>? probe, CancellationToken cancellation, bool fresh = false)
+        string? confirmed;
+        public async Task<string?> ProbeOnceAsync(Func<CancellationToken, string?>? probe, CancellationToken cancellation, bool fresh = false, TimeSpan? timeout = null)
         {
             if (probe is null) { return null; }
             // A clear scan serves the duplicate check right after the wait, not a deadline; a changed
             // lock footprint invalidates it. The last gate before stop and handoff scans fresh: an
             // outside holder of an image the app already holds changes no file name (#2884 review).
-            using var deadline = new CancellationTokenSource(ReleaseWait, Time);
+            using var deadline = new CancellationTokenSource(timeout ?? ReleaseWait, Time);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token);
             var token = stop.Token;
             try
@@ -61,7 +64,39 @@ public static class InstallationFiles
                     return held;
                 }, token).WaitAsync(token).ConfigureAwait(false);   // startup waits on this from the UI thread
             }
-            catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellation.IsCancellationRequested) { return TimedOut; }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellation.IsCancellationRequested) { return TimeoutDetail(timeout ?? ReleaseWait); }
+        }
+
+        internal async Task<string?> ProbeForInstallAsync(Func<CancellationToken, string?>? probe, CancellationToken cancellation,
+            bool fresh = false, Action<string>? log = null, Action<string>? waiting = null)
+        {
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var timeout = attempt == 0 ? ReleaseWait : RetryScanWait;
+                var timedOut = TimeoutDetail(timeout);
+                string? held;
+                try { held = await ProbeOnceAsync(probe, cancellation, fresh, timeout); }
+                catch (TimeoutException) { held = timedOut; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or InvalidOperationException)
+                {
+                    log?.Invoke($"installation file holders could not be checked: {e.Message}");
+                    held = Unknown;
+                }
+                if (held is null || (!string.IsNullOrWhiteSpace(held) && held != Unknown && held != TimedOut && held != timedOut))
+                {
+                    confirmed = held;
+                    return held;
+                }
+                log?.Invoke($"installation file check inconclusive (attempt {attempt + 1}/3): {held}");
+                waiting?.Invoke(Unknown);
+                if (attempt < 2) { await Task.Delay(TimeSpan.FromSeconds(1), Time, cancellation); }
+            }
+            cancellation.ThrowIfCancellationRequested();
+            // An inconclusive rescan cannot release a holder already confirmed in this attempt.
+            if (confirmed is not null) { return confirmed; }
+            log?.Invoke("installation file check inconclusive after 3 attempts; no file holder was confirmed; proceeding with install");
+            return null;
         }
     }
 
@@ -71,26 +106,14 @@ public static class InstallationFiles
         if (probe is null) { return null; }
         budget ??= new Budget(time);
         time = budget.Time;
-        var leftAtStart = budget.Remaining;
-        if (leftAtStart <= TimeSpan.Zero) { return Unknown; }
+        if (budget.Remaining <= TimeSpan.Zero) { return await budget.ProbeForInstallAsync(probe, cancellation, log: log, waiting: waiting); }
         var delay = TimeSpan.FromSeconds(1);
         var last = Unknown;
         while (budget.Elapsed < ReleaseWait)
         {
-            try
-            {
-                var held = await budget.ProbeOnceAsync(probe, cancellation);
-                if (held == TimedOut) { log?.Invoke(held); return held; }
-                if (held is null) { return null; }
-                last = string.IsNullOrWhiteSpace(held) ? Unknown : held;
-            }
-            catch (OperationCanceledException) { throw; }
-            catch (TimeoutException) { return TimedOut; }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or InvalidOperationException)
-            {
-                log?.Invoke($"installation file holders could not be checked: {e.Message}");
-                last = Unknown;
-            }
+            var held = await budget.ProbeForInstallAsync(probe, cancellation, log: log, waiting: waiting);
+            if (held is null) { return null; }
+            last = held;
             waiting?.Invoke(last);
             var left = budget.Remaining;
             if (left <= TimeSpan.Zero) { break; }
