@@ -165,12 +165,13 @@ public sealed class ReplyClearTests
             new AgentChain("root", 0, null, 0, 1, []), new AgentProvenance(null, default, null), "message",
             new AgentTarget("acct", "HOST", Id, null), hash, 0, 0), []);
         var launches = new LiteLaunchLog(h.Source.ProcessOf);
-        launches.Launched(Id, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.Ask });
+        launches.Launched(Id, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.AllowAll });
         using var journal = new DeliveryJournal(new byte[32], _ => { }, h.Log.Add);
         using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = laneOn }, () => true,
             h.Gate, h.Replier, LaneScreens.Create(h.Source, h, h.Clock), h.Folder, h.Log.Add, h.Clock, () => journal,
             openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
-        var deliver = new LiteDeliver([new ForcedAskGate(launches)], h.Source, h.Replier, h, h.Log.Add, h.Clock,
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
+            { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [Id] })], h.Source, h.Replier, h, h.Log.Add, h.Clock,
             _ => () => true, () => "acct") { Composition = lane, Drivers = h.Drivers };
         h.BeforeKeys = () =>
         {

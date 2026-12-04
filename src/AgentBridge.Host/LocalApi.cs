@@ -132,7 +132,7 @@ public static class LocalApi
                 return new AgentCredentialResult(token, credentials.PrincipalOf(issued), issued.Scope, issued.ExpiresAt);
             }
             var person = callers.Classify(channel, fresh: true);
-            if (person.Kind is not (CallerKind.App or CallerKind.HostCli))
+            if (credentials.IsCredentialed(channel) || person.Kind is not (CallerKind.App or CallerKind.HostCli))
             {
                 throw Refuse(op, person, "adopting a session, or ending its adoption, is for the person at this machine, from the app or the host's own command line", log);
             }
@@ -154,7 +154,8 @@ public static class LocalApi
                 {
                     throw new InvalidOperationException("refused: the host has no running process for that session to adopt");
                 }
-                var adoption = credentials.Adopt(adopt.Session, process.Id, started, adopt.Scope ?? AgentProtocol.ScopeRead);
+                var adoption = credentials.Adopt(adopt.Session, process.Id, started, adopt.Scope ?? AgentProtocol.ScopeRead,
+                    preserveExisting: person.Kind == CallerKind.App);
                 if (credentials.Problem is not null) { throw new InvalidOperationException("refused: the credential store is unavailable"); }
                 return new AgentAdoptResult(adoption.Session, adoption.Scope, adoption.ExpiresAt);
             }
