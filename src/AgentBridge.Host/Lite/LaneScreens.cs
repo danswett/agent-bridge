@@ -29,8 +29,16 @@ internal sealed class LaneScreens
         this.maxAge = maxAge ?? MaxAge;
     }
 
-    public static LaneScreens Create(ISessionSource source, IConsoleInjector injector, TimeProvider time) =>
-        new((session, cancellation) => ReadAsync(source, injector, session, cancellation), time);
+    public static LaneScreens Create(ISessionSource source, IConsoleInjector injector, TimeProvider time, Action<string>? log = null)
+    {
+        var diagnostics = new SubmitDeferralLog(time, log ?? (_ => { }));
+        return new(async (session, cancellation) =>
+        {
+            var value = await ReadAsync(source, injector, session, cancellation);
+            diagnostics.Note(session, value.Idle, value.Empty, value.Footer);
+            return (value.Idle, value.Empty);
+        }, time);
+    }
 
     // The snapshot is dated when its read began, so it is never younger than what it saw. A read that fails
     // leaves "unknown"; a cancelled one leaves the earlier snapshot to age out.
@@ -50,19 +58,21 @@ internal sealed class LaneScreens
         return age >= TimeSpan.Zero && age <= maxAge ? (snapshot.Idle, snapshot.Empty) : (null, null);
     }
 
-    static async Task<(bool? Idle, bool? Empty)> ReadAsync(ISessionSource source, IConsoleInjector injector, string session, CancellationToken cancellationToken)
+    static async Task<(bool? Idle, bool? Empty, string Footer)> ReadAsync(ISessionSource source, IConsoleInjector injector, string session, CancellationToken cancellationToken)
     {
-        if (source.GetForDelivery(session) is not { } found || source.ProcessOf(session) is not { } process) { return (null, null); }
-        var screen = await injector.ReadScreenAsync(process.Id, cancellationToken);
-        return screen.Rows is { } rows ? Map(found.Status == SessionStatus.Idle && found.Question is null, rows) : (null, null);
+        if (source.GetForDelivery(session) is not { } found || source.ProcessOf(session) is not { } process) { return (null, null, "unknown"); }
+        ConsoleScreen screen;
+        try { screen = await injector.ReadScreenAsync(process.Id, cancellationToken); }
+        catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { return (null, null, "unreadable"); }
+        if (screen.Rows is not { } rows) { return (null, null, "unreadable"); }
+        var read = SubmitGuard.ReadCopilot(rows);
+        var readings = read.Readings(found);
+        return (readings.Idle, readings.Empty, read.Footer);
     }
 
-    // Empty only when the reader found the main box empty, outside shell and vim normal mode; a draft, a shell
-    // box or a box it cannot place is not empty. Idle also needs the screen to show no turn running. A screen
-    // with no single box is unknown.
-    internal static (bool? Idle, bool? Empty) Map(bool sessionIdle, IReadOnlyList<string> rows)
+    // Unsafe/unreadable is unknown, never evidence of a person's draft.
+    internal static (bool? Idle, bool? Empty) Map(Session session, IReadOnlyList<string> rows)
     {
-        var box = CopilotInputBoxReader.Read(rows);
-        return box.State is { } state ? (sessionIdle && !state.Working, box.Box is not null) : (null, null);
+        return SubmitGuard.ReadCopilot(rows).Readings(session);
     }
 }
