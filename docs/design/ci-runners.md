@@ -18,6 +18,14 @@ secret and reads the runner inventory. It is its own hosted job with no checkout
 and no `GITHUB_TOKEN` permissions: the token action keeps the token in its job until the post-job
 revoke, so it must never share a job with PR code. Only the shard list leaves the job.
 
+`RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire
+three-step hosted job is pinned, including credential admission, read-only token scope,
+bounded fail-open inventory and shards-only output. Changes to the pool job deliberately
+update the reviewed policy contract too; comments, mapping order and step display names
+are not part of it. Mutation cases reject extra code, privileges, key references outside
+the pool job, weakened admission and capacity/fallback changes. This is a regression
+guard, not live runner or credential qualification.
+
 Only online, idle runners with every required label count. Product takes no more self-hosted shards
 than that snapshot permits; the rest use `windows-latest`. A missing secret (Dependabot runs too),
 token/API errors, timed-out checks, overlapping pools and zero eligible runners all select hosted,
