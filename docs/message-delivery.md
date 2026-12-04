@@ -250,6 +250,8 @@ cannot issue a Fleet grant. The existing nonempty host device GUID names exactly
 one host, and the complete target snapshot names exactly one scratch session.
 Unknown, personal and unrecognized host kinds refuse. The journal retains the
 approved host kind with the binding; changing either cannot reuse that approval.
+The host-owned trust adapter captures access, host kind and binding as one coherent
+immutable snapshot; issuance authorizes and journals that same snapshot, never a later kind read.
 Only SRE CLI on the approved disposable or Fleet run may consume by CAS.
 Every target field and binding id must be present and well formed, or issue refuses. A nonce is
 issued once: any journaled grant holding it, in any state and after restart, refuses a new approval id.

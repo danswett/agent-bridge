@@ -11,12 +11,19 @@ public sealed class QualificationGrantTests
     { int next; public override DateTimeOffset GetUtcNow() => times[Math.Min(next++, times.Length - 1)]; }
     internal sealed class Trust : IQualificationTrust
     {
-        public QualificationAccess Access { get; set; } = QualificationAccess.SreCli;
-        public QualificationHostKind HostKind { get; set; } = QualificationHostKind.Disposable;
-        public QualificationBinding Binding { get; set; } = new(new string('a', 40), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+        readonly object gate = new();
+        QualificationTrustSnapshot snapshot = new(QualificationAccess.SreCli, QualificationHostKind.Disposable,
+            new(new string('a', 40), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
             new(42, 100, "200:44:101", 7, @"C:\agent\cli.exe", "1.2", new string('a', 64),
                 @"C:\agent\injector.exe", "2.3", new string('b', 64), KeyPlan.Header),
-            "agent-bridge-qualify:" + new string('a', 64));
+            "agent-bridge-qualify:" + new string('a', 64)));
+        public QualificationTrustSnapshot Capture() { lock (gate) { return snapshot; } }
+        public QualificationAccess Access
+        { get => Capture().Access; set { lock (gate) { snapshot = snapshot with { Access = value }; } } }
+        public QualificationHostKind HostKind
+        { get => Capture().HostKind; set { lock (gate) { snapshot = snapshot with { HostKind = value }; } } }
+        public QualificationBinding Binding
+        { get => Capture().Binding; set { lock (gate) { snapshot = snapshot with { Binding = value }; } } }
     }
 
     internal sealed class Journal : IQualificationGrantJournal
@@ -97,6 +104,22 @@ public sealed class QualificationGrantTests
         run.Trust.HostKind = QualificationHostKind.Fleet;
         run.Trust.Access = QualificationAccess.OwnerApproval;
         return run;
+    }
+
+    [Theory]
+    [InlineData(false)][InlineData(true)]
+    public void Reclassification_during_issue_cannot_mint_a_fleet_grant_without_person_approval(bool atTimeCheckpoint)
+    {
+        var run = new Run();
+        Action reclassify = () => run.Trust.HostKind = QualificationHostKind.Fleet;
+        if (atTimeCheckpoint) { run.Journal.TimeRacing = reclassify; }
+        else { run.Journal.Racing = reclassify; }
+        var issued = run.Issue();
+        Assert.NotNull(run.Consume().Refusal);
+        Assert.Equal(QualificationAccess.SreCli, run.Trust.Access);
+        Assert.Equal(QualificationHostKind.Fleet, run.Trust.HostKind);
+        Assert.Equal(QualificationHostKind.Disposable, issued.HostKind);
+        Assert.Equal(issued, Assert.Single(run.Journal.Entries));
     }
 
     [Fact]
