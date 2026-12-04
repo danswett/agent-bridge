@@ -208,7 +208,7 @@ public sealed record EnvelopeBody(
         // the last entry: it need only be one of them.
         if (!chain.Via.Any(s => s.Account == account && s.Machine == principal.Machine && s.Session == principal.SenderId)) { throw new EnvelopeException(Refusal.Chain, "chain.via"); }
 
-        return new EnvelopeBody(request, account, generation, heads, principal, chain, provenance, action, target, dataSha256, issuedAt, expiresAt);
+        return new EnvelopeBody(request, account, generation, heads.AsReadOnly(), principal, chain, provenance, action, target, dataSha256, issuedAt, expiresAt);
     }
 
     static AgentPrincipal ReadPrincipal(JsonElement e)
@@ -273,7 +273,7 @@ public sealed record EnvelopeBody(
         // `depth` (which also counts the target) and never repeats a session.
         if (via.Count < 1 || via.Count > depth) { throw new EnvelopeException(Refusal.Chain, "chain.via"); }
         if (via.Select(v => (v.Account, v.Machine, v.Session)).Distinct().Count() != via.Count) { throw new EnvelopeException(Refusal.Chain, "chain.via"); }
-        return new AgentChain(root, rootAt, prev, (int)depth, (int)messages, via);
+        return new AgentChain(root, rootAt, prev, (int)depth, (int)messages, via.AsReadOnly());
     }
 
     static AgentProvenance ReadProvenance(JsonElement e)
@@ -312,7 +312,7 @@ public sealed record EnvelopeBody(
             _ => throw new EnvelopeException(Refusal.Type, "provenance.oEligible"),
         };
         var window = o.TryGetProperty("window", out _) ? Chars(o, "window", 1, 64, WindowChar, "provenance.window") : null;
-        return new AgentProvenance(origins, oEligible, window);
+        return new AgentProvenance(origins?.AsReadOnly(), oEligible, window);
     }
 
     static AgentTarget ReadTarget(JsonElement e, (Need Session, Need Instance) needs)
