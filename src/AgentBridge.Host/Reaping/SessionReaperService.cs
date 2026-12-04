@@ -131,10 +131,12 @@ public sealed class SessionReaperService : IAsyncDisposable
 
     void WriteReceipt(SessionReaperReceipt receipt, SessionReaperSettings? config)
     {
-        var directory = Path.Combine(folder, "reaper", "receipts");
+        var profile = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        var reaper = Path.Combine(profile, "reaper");
+        var directory = Path.Combine(reaper, "receipts");
+        RefuseLinkedReceiptDirectories(profile, reaper, directory);
         Directory.CreateDirectory(directory);
-        if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("receipt directory is a link");
+        RefuseLinkedReceiptDirectories(profile, reaper, directory);
         var target = Path.Combine(directory, receipt.Id + ".json");
         var temporary = Path.Combine(directory, receipt.Id + ".tmp");
         try
@@ -148,6 +150,19 @@ public sealed class SessionReaperService : IAsyncDisposable
             File.Move(temporary, target);
         }
         finally { if (File.Exists(temporary)) { File.Delete(temporary); } }
+    }
+
+    static void RefuseLinkedReceiptDirectories(params string[] directories)
+    {
+        foreach (var directory in directories)
+        {
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(directory); }
+            catch (FileNotFoundException) { continue; }
+            catch (DirectoryNotFoundException) { continue; }
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("receipt directory is a link");
+        }
     }
 
     void RetainReceipts(string directory, long incoming, DateTimeOffset now, SessionReaperSettings? config)
