@@ -110,13 +110,14 @@ public sealed class RosterSyncTests
     public async Task Peer_rows_from_a_host_in_the_signed_device_roster_appear_with_all_A1_fields()
     {
         var source = new FleetPublisherTests.Source();
+        source.Binding = id => id == source.Sessions[0].Id ? new(100, Start.AddMinutes(-5).AddMilliseconds(123)) : null;
         source.Sessions[0] = source.Sessions[0] with
         {
             Owner = new() { State = SessionEvidenceState.Known, Principal = "agent:fixture/one" },
             Pr = new() { State = SessionEvidenceState.Known, Number = 42 },
             Finished = new() { State = SessionEvidenceState.Known, Value = true },
         };
-        source.Sessions[1] = source.Sessions[1] with { Owner = new(), Pr = new() { State = SessionEvidenceState.None }, Finished = new() };
+        source.Sessions[1] = source.Sessions[1] with { Owner = new(), Pr = new() { State = SessionEvidenceState.None }, Finished = new(), StartedAt = Start.AddDays(-1) };
         // Malformed own evidence is left out rather than costing the whole record.
         source.Sessions[2] = source.Sessions[2] with { Owner = new() { State = SessionEvidenceState.Known }, Pr = new() { State = SessionEvidenceState.Known, Number = 0 } };
         var registry = new SessionRegistry(time);
@@ -127,22 +128,42 @@ public sealed class RosterSyncTests
         }));
         var record = JsonDocument.Parse(Assert.Single(registry.Read("account")).Json).RootElement.Clone();
         var host = Assert.Single(reader.Read([JsonSerializer.SerializeToElement(new { machine = world.Id("H"), online = true, record }), Frame("X", ids: ["c"])]));
-        JsonElement[] Rows(FleetMachine m) => [.. m.Sessions.Select(s => JsonSerializer.SerializeToElement(new FleetListSession(m.Id, s.Node, s.State, s.Since, 0, m.Online, null, null, s.Evidence), Web))];
+        JsonElement[] Rows(FleetMachine m) => [.. FleetList.Pack("fixture", [m], false, Start)
+            .SelectMany(page => page.Sessions).Select(s => JsonSerializer.SerializeToElement(s, Web))];
         // Newest state change first: sessions 3, 2, 1.
         var rows = Rows(host);
         Assert.Equal("agent:fixture/one", rows[2].GetProperty("owner").GetProperty("principal").GetString());
         Assert.Equal(42, rows[2].GetProperty("pr").GetProperty("number").GetInt32());
         Assert.True(rows[2].GetProperty("finished").GetProperty("value").GetBoolean());
+        Assert.Equal("2026-11-19T11:55:00Z", rows[2].GetProperty("startedAt").GetString());
+        Assert.Equal(world.Id("H"), rows[2].GetProperty("machine").GetString());
+        Assert.Equal("agent_bridge_" + source.Sessions[0].Id[..16], rows[2].GetProperty("node").GetString());
         Assert.Equal("none", rows[1].GetProperty("pr").GetProperty("state").GetString());
+        Assert.False(rows[1].TryGetProperty("startedAt", out _));
+        Assert.False(rows[0].TryGetProperty("startedAt", out _));
         // Unknown travels as absent, as from an older host: never as none or false.
         Assert.False(rows[1].TryGetProperty("owner", out _) || rows[1].TryGetProperty("finished", out _));
         Assert.False(rows[0].TryGetProperty("owner", out _) || rows[0].TryGetProperty("pr", out _));
         time.Advance(TimeSpan.FromMinutes(2));
         var stale = Rows(Assert.Single(reader.Read([Frame("H", online: false)])));
         Assert.True(stale[2].GetProperty("stale").GetBoolean() && stale[2].GetProperty("finished").GetProperty("value").GetBoolean());
-            }
+        Assert.Equal("2026-11-19T11:55:00Z", stale[2].GetProperty("startedAt").GetString());
+    }
 
-            [Fact]
+    [Theory]
+    [InlineData("null")]
+    [InlineData("42")]
+    [InlineData("\"2026-11-19T11:55:00+00:00\"")]
+    [InlineData("\"2026-11-19T11:55:00.123Z\"")]
+    [InlineData("\"2026-02-29T11:55:00Z\"")]
+    public void Malformed_peer_process_starts_are_refused_instead_of_becoming_start_evidence(string raw)
+    {
+        var frame = Frame("H", ids: ["a"]).GetRawText();
+        frame = frame.Replace("\"state\":\"idle\"", "\"state\":\"idle\",\"startedAt\":" + raw, StringComparison.Ordinal);
+        Assert.Throws<InvalidDataException>(() => reader.Read([Body(frame)]));
+    }
+
+    [Fact]
     public void A_record_with_missing_or_malformed_order_never_erases_the_cached_order()
     {
         Assert.Equal(["a"], Ids(Assert.Single(reader.Read([Frame("H", seq: 5, ids: ["a"])]))));
