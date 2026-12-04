@@ -284,6 +284,47 @@ public class EnvelopeVectorTests
     }
 
     [Theory]
+    [InlineData("heads", false)]
+    [InlineData("via", false)]
+    [InlineData("origins", false)]
+    [InlineData("heads", true)]
+    [InlineData("via", true)]
+    [InlineData("origins", true)]
+    public void Parsed_claim_sync_roots_cannot_diverge_from_the_signed_body(string field, bool afterVerification)
+    {
+        using var key = Sample.NewKey();
+        var wire = Envelope.Seal(Sample.Body(), new EcdsaEnvelopeSigner(key));
+        var envelope = Envelope.Parse(wire);
+        var verified = afterVerification ? envelope.Verify(Sample.Point(key), 1_800_000_030) : null;
+        var body = verified?.Body ?? envelope.Body;
+        var expected = envelope.BodyBytes;
+        object collection = field switch
+        {
+            "heads" => body.Heads,
+            "via" => body.Chain.Via,
+            _ => body.Provenance.Origins!,
+        };
+        if (collection is System.Collections.ICollection synchronized && synchronized.SyncRoot is System.Collections.IList backing)
+        {
+            object replacement = field switch
+            {
+                "heads" => Codec.Base64Url(new byte[32]),
+                "via" => body.Chain.Via[0] with { Session = "tampered" },
+                _ => body.Provenance.Origins![0] with { Category = "tampered" },
+            };
+            try { backing[0] = replacement; }
+            catch (NotSupportedException) { }
+            try { backing.Clear(); }
+            catch (NotSupportedException) { }
+        }
+        verified ??= envelope.Verify(Sample.Point(key), 1_800_000_030);
+        Assert.Equal(expected, verified.Body.Encode());
+        Assert.Equal(expected, verified.BodyBytes);
+        Assert.Equal(expected, envelope.Verify(Sample.Point(key), 1_800_000_030).Body.Encode());
+        Assert.Equal(wire, Envelope.Encode(envelope.BodyBytes, envelope.Signature));
+    }
+
+    [Theory]
     [InlineData("constructor")]
     [InlineData("with")]
     [InlineData("getter")]
