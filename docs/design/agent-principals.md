@@ -384,6 +384,11 @@ out of the session is useless once the process ends, and unusable from another s
   adoption dialog.
 * **Why not adopt automatically.** A manually started session may be one the person is using for
   something private. Decision 3 is explicit that those get nothing.
+* **App retries.** The host keeps an existing pending window or live adopted credential when
+  the app repeats the same process and scope; a retry never renews it or invalidates its open
+  connections. Explicit CLI re-adoption still replaces it. Credentialed pipe connections cannot
+  authorize adoption or revocation as a person, even after their credential ends. The session-card
+  confirmation UI remains the next [AP3c slice](https://github.com/danswett/agent-bridge/issues/1299).
 
 ### 3.6 How #45's MCP server fits
 
