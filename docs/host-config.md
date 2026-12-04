@@ -156,7 +156,9 @@ It reads every page before producing output and refuses incomplete online regist
 Only live, non-stale matches qualify. JSONL has one roster session per candidate,
 including the exact machine ID. Exit 3 means no match; exit 4 refuses ambiguity and
 lists every candidate. A device-ID pin can disambiguate. This is discovery only:
-names do not route actions, and `fleet.find` remains exact-ID-only.
+names do not route actions. Only `fleet.find`'s exact-ID branch can route; its
+[display-role branch](protocol/agent-operations.md#display-role-discovery-never-routing)
+returns discovery candidates, with names only under `include: "content"`.
 
 ## Host enrollment descriptor (dormant)
 
