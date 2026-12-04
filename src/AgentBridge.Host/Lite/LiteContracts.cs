@@ -3,7 +3,7 @@ using AgentBridge.AgentEnvelope;
 namespace AgentBridge.Host.Lite;
 
 // AP5-lite (#728) shared contracts: the one file every lite slice (L2b, L3, L4, L5, L6, L7, L8) codes against.
-public enum LiteKind { Delivered, Refused, Undeliverable, Unconfirmed, Off, Pending, Queued }
+public enum LiteKind { Delivered, Refused, Undeliverable, Unconfirmed, Off, Pending, Queued, Discarded }
 public sealed record LiteOutcome(LiteKind Kind, string? Code, string Request);          // Code = receiver's refusal code when Refused
 public sealed record LiteSendInput(string Machine, string Session, string Text, long? SentAt = null, string Priority = "normal", string? Reason = null); // Text max 4096 chars
 public interface ILiteMode { bool On { get; } long KillEpoch { get; } void TurnOff(string why); void RaiseEpoch(long epoch); } // wraps L1 settings; never turns itself ON from a peer
@@ -16,6 +16,7 @@ public sealed record LiteDelivery(bool Typed, string? Code)
 internal interface ILiteReplayQuery
 {
     Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct);
+    bool Discarded(VerifiedEnvelope envelope) => false;
 }
 public interface ILiteDeliver { Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct); } // L5 implements; L4 default stub returns (false, "notReplyTarget")
 public interface ILiteSender { Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct); }

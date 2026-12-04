@@ -97,6 +97,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (probe)
         {
             if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Refuse(Rate, body.Request); }
+            if (deliver is ILiteReplayQuery receipts && receipts.Discarded(verified))
+            { return new LiteAck("receipt", "discarded", body.Request, mode.KillEpoch); }
             return Replays.Peek(key, body.Principal.SenderId) is { } o ? new LiteAck("receipt", o.State == "refused" ? o.State + ":" + o.Code : o.State, body.Request, mode.KillEpoch)
                 : new LiteAck("unknown", null, body.Request, mode.KillEpoch);
         }
@@ -122,7 +124,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
         // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
         if (!replay && !result.Typed && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
-        if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
+        if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed or LiteKind.Discarded)
         { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch)); }
         var ack = result.Typed && result.Outcome is null or LiteKind.Delivered
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch)

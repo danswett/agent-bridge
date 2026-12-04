@@ -54,8 +54,7 @@ The person can apply [`session.queue.action`](protocol/v1-sessions.md#sessionque
 to one pending UUID: discard with a reason, promote to urgent, or deliver-now through
 existing urgent dispatch. Signed journal metadata binds action, person and body
 without recording text. Success follows durable append; recovery retains promotion
-or discard. Lite sender outcomes and receipt propagation are a dependent slice.
-Handoff and actions share the
+or discard and the sender's `discarded` outcome. Handoff and actions share the
 scheduler fence, so a handed-off/delivered item refuses and no text is replayed.
 Only the selected item moves; all other relative ordering and read bounds remain.
 No App UI, batch action, native queue qualification or flag activation is added.

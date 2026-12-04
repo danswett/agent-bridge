@@ -414,8 +414,8 @@ discard requires a nonblank reason. It has exactly the queue read's local-agent,
 trusted-person and enforcement-off legacy gates. Older hosts refuse the unknown
 operation; clients must not fall back to a fresh send.
 Only one loaded, durably recoverable pending message is changed. Discard removes
-it and durably audits the person/reason; Lite `discarded` sender outcomes and receipt
-propagation are deferred to a dependent slice. Promote and deliver-now move it to urgent, using existing
+it, durably audits the person/reason and gives its authenticated sender a `discarded`
+lane outcome on replay. Promote and deliver-now move it to urgent, using existing
 urgent dispatch at the next safe tool boundary; deliver-now returns `queued`, not
 proof of delivery. Existing composer, authority and typing fences still apply.
 Results have `outcome` and optional `reason`: `discarded`, `promoted`, `queued`,
