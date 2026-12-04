@@ -25,8 +25,10 @@ This does not make the name an identity or relax verification.
 
 **Binding decision.** Use the existing host-owned fleet name as the role label.
 The person assigns/clears it using the existing App/HostCli `session.rename` path,
-with its disclosure and caller refusals; the existing fixed new-session launch
-rule remains its narrow exception, not a new role-holder setter. An agent, script
+with its disclosure and caller refusals; the new-session launch rule accepts
+generic 1-64 ASCII `A-Za-z0-9 _.+()-` without surrounding whitespace, not a fixed SG list
+(`FleetNames.IsValidName` plus the launch trim check). This remains initial display naming,
+not a new role-holder setter. An agent, script
 or role holder acting as an agent cannot rename itself or claim a role.
 Workspace `name`, `user_named`, transcript titles, prompts and folder names
 are never role-binding sources. Same-user file tampering remains inside the
