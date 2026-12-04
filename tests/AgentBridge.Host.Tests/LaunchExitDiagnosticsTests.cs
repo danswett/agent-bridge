@@ -1,0 +1,130 @@
+using System.Text;
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Protocol;
+using Xunit;
+
+public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
+{
+    private protected override bool UsesRelay => false;
+
+    [Fact]
+    public async Task An_early_exit_reports_the_code_and_output_in_the_result_and_host_log()
+    {
+        var (result, fake) = await Exit("runtime module missing\nruntime resolution failed");
+        Assert.Equal(LaunchOutcome.Failed, result.Outcome);
+        Assert.Contains("exit code 42", result.Reason);
+        Assert.Contains("runtime resolution failed", result.Reason);
+        Assert.Contains(logged, line => line.Contains("exit code 42") && line.Contains("runtime module missing"));
+        Assert.All(logged, line => Assert.DoesNotContain('\n', line));
+        await fake.Released.Task.WaitAsync(Patience);
+    }
+
+    [Fact]
+    public async Task Diagnostics_remove_prompt_arguments_credentials_and_control_sequences_before_publication()
+    {
+        var (result, _) = await Exit("error: secret task instructions\n"
+            + "invalid --model private-model\nGITHUB_TOKEN=fixture-credential-value\n"
+            + "Bearer fixture-bearer-value\n\u001b[31mfailed\u001b[0m\n"
+            + "ghp_abcdefghijklmnopqrstuvwxyz0123456789\n"
+            + "secret task instruc\ntions", "secret task instructions", "private-model");
+        var published = result.Reason + string.Join('\n', logged.Where(line => line.Contains("exited before its session registered")));
+        foreach (var secret in new[] { "secret task", "instructions", "private-model", "fixture-credential-value",
+            "fixture-bearer-value", "ghp_abcdefghijklmnopqrstuvwxyz0123456789" })
+        { Assert.DoesNotContain(secret, published); }
+        Assert.DoesNotContain('\u001b', published);
+        Assert.Contains("failed", published);
+    }
+
+    [Fact]
+    public void Key_blocks_and_known_environment_secrets_are_redacted_before_tail_truncation()
+    {
+        var spec = new StartSpec("fixture.exe", ["-i", "privateword"], app,
+            new Dictionary<string, string?> { ["CUSTOM_API_KEY"] = "fixturevalue" });
+        var output = "-----BEGIN PRIVATE KEY-----\nshortkeymaterial\n-----END PRIVATE KEY-----\n"
+            + "fixture\nvalue\npri\nvateword\nnormal failure";
+        var result = LaunchExitDiagnostics.Describe((5, output), LaunchExitDiagnostics.PrivateWords(spec));
+        Assert.DoesNotContain("shortkeymaterial", result);
+        Assert.DoesNotContain("fixture", result);
+        Assert.DoesNotContain("\npri\n", result);
+        Assert.DoesNotContain("vateword", result);
+        Assert.Contains("normal failure", result);
+        result = LaunchExitDiagnostics.Describe((5, @"Cannot find module C:\runtime\missing.js"), ["a", "to", "c"]);
+        Assert.Contains("Cannot find module", result);
+    }
+
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task The_bootstrap_returns_fake_exit_diagnostics_and_stops_capture_on_disconnect()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var pipe = SessionConsole.Server(out var name);
+        var plan = ConsoleStartup.Command(new("fixture.exe", [], app), name, false, out _)!;
+        var identity = new Started(4242, DateTimeOffset.UtcNow);
+        var exchange = SessionConsole.ExchangeAsync(pipe, plan, _ => { }, CancellationToken.None, captureExit: true);
+        var exit = new TaskCompletionSource<(int?, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bootstrap = Task.Run(() => SessionConsole.Run(name, _ => identity, diagnostics: _ => exit.Task));
+        Assert.Equal(identity, await exchange.WaitAsync(Patience));
+        var read = SessionConsole.ReadExitAsync(pipe);
+        exit.SetResult((42, "fixture stderr"));
+        Assert.Equal(((int?)42, "fixture stderr"), await read.WaitAsync(Patience));
+        Assert.Equal(0, await bootstrap.WaitAsync(Patience));
+
+        using var second = SessionConsole.Server(out name);
+        exchange = SessionConsole.ExchangeAsync(second, plan, _ => { }, CancellationToken.None, captureExit: true);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bootstrap = Task.Run(() => SessionConsole.Run(name, _ => identity, diagnostics: async ct =>
+        {
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); return (0, ""); }
+            finally { cancelled.TrySetResult(); }
+        }));
+        await exchange.WaitAsync(Patience);
+        second.Dispose();
+        await cancelled.Task.WaitAsync(Patience);
+        Assert.Equal(0, await bootstrap.WaitAsync(Patience));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Diagnostics_keep_only_twenty_lines_and_four_KiB_of_UTF8(bool wide)
+    {
+        var output = wide ? new string('\u754c', 6000) + "\nlast failure"
+            : string.Join('\n', Enumerable.Range(0, 80).Select(n => $"error line {n}")) + "\nfinal failure";
+        var (result, fake) = await Exit(output);
+        Assert.Contains(wide ? "last failure" : "final failure", result.Reason);
+        var reason = Assert.IsType<string>(result.Reason);
+        var diagnostic = reason[(reason.IndexOf(":\n", StringComparison.Ordinal) + 2)..];
+        Assert.True(Encoding.UTF8.GetByteCount(diagnostic) <= 4096);
+        Assert.True(diagnostic.Split('\n').Length <= 20);
+        if (!wide) { Assert.DoesNotContain("error line 59", result.Reason); }
+        await fake.Released.Task.WaitAsync(Patience);
+    }
+
+    async Task<(LaunchResult, Exiting)> Exit(string output, string prompt = "", string model = "")
+    {
+        starter.Registers = false;
+        starter.ExitsAtOnce = true;
+        var fake = new Exiting(starter, output);
+        var launcher = Launcher(Config(c => c with
+        {
+            Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Models = [model] } },
+        }), wait: TimeSpan.FromSeconds(4), starterOverride: fake);
+        var result = await launcher.LaunchAsync(new LaunchRequest
+        {
+            Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App",
+            Prompt = prompt, Model = model.Length == 0 ? null : model,
+        }, "fixture");
+        return (result, fake);
+    }
+
+    sealed class Exiting(IAgentStarter inner, string output) : IAgentStarter
+    {
+        public readonly TaskCompletionSource Released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? Unavailable() => inner.Unavailable();
+        public string? CommandLine(StartSpec spec, out string? problem) => inner.CommandLine(spec, out problem);
+        public Started Start(StartSpec spec) { Assert.True(spec.CaptureExit); return inner.Start(spec); }
+        public bool Running(Started started) => inner.Running(started);
+        public Task<(int? Code, string Output)> ExitAsync(Started started) => Task.FromResult<(int?, string)>((42, output));
+        public void ReleaseDiagnostics(Started started) => Released.TrySetResult();
+    }
+}
