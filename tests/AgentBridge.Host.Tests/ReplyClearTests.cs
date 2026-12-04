@@ -23,6 +23,49 @@ public sealed class ReplyClearTests
     };
 
     [Theory]
+    [InlineData(false, "ctrl+c stop agents")]
+    [InlineData(true, "ctrl+c stop agents")]
+    [InlineData(true, "esc stop agents")]
+    public async Task Idle_with_background_controls_drains_through_the_real_shared_replier_once(bool queued, string control)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work(background: true); await h.EndTurn();
+        Assert.Equal(SessionStatus.Idle, h.Source.Get(Id)!.Status);
+        h.Footer = "Interactive \u00B7 " + control;
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true },
+            () => true, h.Gate, h.Replier, LaneScreens.Create(h.Source, h, h.Clock), "unused", h.Log.Add,
+            open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
+            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
+        var request = BackgroundRequest(h) with { RequireIdle = queued };
+        if (queued)
+        {
+            lane.Offer(Guid.NewGuid(), Id, new("agent"), "one handoff", () => true);
+            await lane.Screens.RefreshAsync(Id);
+            Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+            Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+        }
+        else Assert.Equal(AnswerOutcome.Delivered, (await h.Replier.ReplyAsync(request)).Outcome);
+        Assert.Equal(1, h.Replies); Assert.Equal(0, h.Clears);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Idle_background_controls_do_not_hide_generation_starting_before_paste_or_submit(bool beforeSubmit)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work(background: true); await h.EndTurn();
+        h.Footer = "Interactive \u00B7 ctrl+c stop agents";
+        Action generate = () => h.Footer += " ctrl+c interrupt";
+        if (beforeSubmit) h.BeforeEnter = generate; else h.BeforeKeys = generate;
+        var request = BackgroundRequest(h);
+        var result = await h.Replier.ReplyAsync(request);
+        Assert.Equal(beforeSubmit ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal(result, await h.Replier.ReplyAsync(request));
+        Assert.Equal(0, h.Replies); Assert.Equal(1, h.Attempts);
+    }
+
+    [Theory]
     [InlineData("own", AnswerOutcome.Delivered)]
     [InlineData("helper", AnswerOutcome.Unconfirmed)]
     [InlineData("missing", AnswerOutcome.Unconfirmed)]
@@ -550,6 +593,11 @@ public sealed class ReplyClearTests
         {
             Fixture.Append(events, Copilot.TurnStart(4));
             if (background) Fixture.Append(events, Copilot.SubagentStarted("task", "helper", 5));
+            await source.RefreshAsync();
+        }
+        public async Task EndTurn()
+        {
+            Fixture.Append(events, Copilot.TurnEnd(6));
             await source.RefreshAsync();
         }
         public async Task Person(string text)

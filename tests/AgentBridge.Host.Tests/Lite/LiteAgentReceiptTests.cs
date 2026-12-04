@@ -48,8 +48,7 @@ public sealed class LiteAgentReceiptTests : IDisposable
     public async Task The_pipe_with_an_ordinary_or_unwired_sender_refuses_without_signing_sending_or_audit(bool ordinary)
     {
         ILiteSender? sender = ordinary
-            ? new AgentLiteSender(null!, null!, _ => throw new InvalidOperationException("credential check must not run"),
-                () => throw new InvalidOperationException("signer must not run"), new byte[65]) : null;
+            ? new OrdinarySender() : null;
         var handle = LocalApi.Handler(null!, null!, new FixedCallerGuard(new(CallerKind.Agent, "fixture")),
             credentials: store, lite: sender, audit: audit);
         var e = await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -123,6 +122,12 @@ public sealed class LiteAgentReceiptTests : IDisposable
         var e = await Assert.ThrowsAsync<InvalidOperationException>(() => Ask(hello, Body(), append: (_, _) => false));
         Assert.Contains("auditUnwritable", e.Message);
         Assert.Empty(receipts.Calls);
+    }
+
+    sealed class OrdinarySender : ILiteSender
+    {
+        public Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct) =>
+            throw new InvalidOperationException("receipt lookup must not send a message");
     }
 
     sealed class Receipts : ILiteReceipts, ILiteSender

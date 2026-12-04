@@ -460,3 +460,24 @@ lineage preserves its acknowledgement, or conservatively rotate durably and allo
 normal notifications. Global restart invalidation is not a substitute for that
 proof when a qualified witness becomes available. Durable issuance, acknowledgement
 storage, notification consumption and the separate capacity fix remain later slices.
+
+S2a adds an internal `MainTextReadIssuer` store: account-bound, at most
+1500 entries and 1 MiB total serialized UTF-8 bytes, including ack/checkpoint.
+It reserves through private staging, disk flush and same-directory replacement
+before returning exact text; refusal preserves committed memory/disk and logs a
+sanitized reason. Qualified unchanged replay preserves ack without a write.
+S2bA optionally connects Tracker publications to that issuer, with an internal
+current envelope only after a successful complete-prefix read. Live appends reserve
+each occurrence; cold/reset reconstruction reserves only its final snapshot with
+UNKNOWN evidence. Each live epoch gets a fresh cryptorandom 32-byte checkpoint
+lineage, distinct from the parser epoch and the issuer's 16-byte generation.
+Lost provenance/read failure or final issuance refusal removes the envelope;
+unchanged observations do not retry issuance. This dormant seam is not an
+account-qualified Source capture; Source/serve stay unconfigured.
+Later B must pair immutable Session/account captures, invalidate Source catch/remove/
+replacement paths, handle cached/equal JSON and capture/save races, and bound
+repeat diagnostics before composition. Each live
+occurrence serializes and fsyncs the capped ledger; live tail appends are unbounded.
+No throughput or bounded-latency claim follows from the synthetic reservation tests.
+All native cold witnesses remain UNKNOWN.
+No wire boundary, mark operation, notification consumer, pruning or sync is enabled.

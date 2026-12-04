@@ -235,7 +235,8 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   subscribers. Generations belong to in-memory account stream state and change when it is replaced.
   They are unrelated to a publishing machine's record `epoch`/`seq`.
   A revisioned reader subscribes before fetching its baseline, buffers concurrent changes, and
-  discards same-generation changes at or below the complete baseline's watermark. Only contiguous
+  bounds that bootstrap buffer at 256 changes or 2 MiB (sixteen maximum registry frames).
+  It discards same-generation changes at or below the complete baseline's watermark. Only contiguous
   subsequent revisions may advance its published view. A gap, changed generation, incomplete
   baseline or disconnect invalidates that view; resync before answering from it. Old connections'
   callbacks cannot republish into a replacement connection. Full fetches are for connect/resync,
@@ -272,7 +273,7 @@ vector needs 73,417 signed bytes for 64 rows at maximum signature width,
 so all 64 rows fit under 96 KiB.
 
 A reader advertises the largest registry frame it takes in its `hello`, as
-`registry: { maxFrameBytes }` (the dependent Transport slice sends 131072). A reader that does not
+`registry: { maxFrameBytes }` (this client sends 131072). A reader that does not
 advertise keeps the legacy 65,561-byte frame, and the relay never sends it a larger
 or trimmed registry frame:
 

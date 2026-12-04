@@ -18,7 +18,8 @@ public sealed class SessionQueueViewModel(
     IUiDispatcher? dispatcher = null) : Observable, IDisposable
 {
     readonly IUiDispatcher ui = dispatcher ?? InlineDispatcher.Instance;
-    bool attempted, disposed, railVisible;
+    bool attempted, disposed;
+    readonly HashSet<object> railOwners = new(ReferenceEqualityComparer.Instance);
     Task? pending;
     long? snapshotConnection;
     SessionQueue? snapshot;
@@ -31,8 +32,14 @@ public sealed class SessionQueueViewModel(
     bool Current => !disposed && (current?.Invoke() ?? true);
     public bool RailVisible
     {
-        get => railVisible;
-        set { railVisible = value; if (value) { _ = EnsureLoadedAsync(); } }
+        get => railOwners.Count > 0;
+        set => SetRailVisible(this, value);
+    }
+
+    public void SetRailVisible(object owner, bool visible)
+    {
+        if (visible) { railOwners.Add(owner); _ = EnsureLoadedAsync(); }
+        else { railOwners.Remove(owner); }
     }
 
     public Task EnsureLoadedAsync() => attempted ? pending ?? Task.CompletedTask : RefreshAsync();
@@ -92,7 +99,7 @@ public sealed class SessionQueueViewModel(
             Note = "Queue unavailable: the session is not current or connected.";
             RaiseAll();
         }
-        if (railVisible && Current && !attempted) { _ = RefreshAsync(); }
+        if (RailVisible && Current && !attempted) { _ = RefreshAsync(); }
     }
 
     public void Dispose()

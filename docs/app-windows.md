@@ -11,6 +11,7 @@ The tray also lists its sessions, including hidden consoles, while the app windo
 closed. Each action goes to that session's own machine; it shows the console there,
 not inside the app. A tray notification or inline status reports refusals and partial
 foreground activation. Disconnected or stale sessions cannot be shown.
+Session consoles start at a fixed 160 columns by 50 rows, clamped to the display's largest console window, so hidden launches do not trip Copilot's under-80-column reply Narrow check.
 
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
@@ -41,13 +42,17 @@ has its hooks connected (`AppPreferences.GuidePending`, `SettingsViewModel.Guide
 only to a first install (no settings file existed, so upgraders never see it) and only to a launch that
 shows the window: a start at sign-in or a toast launch leaves it pending for the next one.
 
-## Queue snapshot groundwork
+## Queue rail badge
 
-Queue snapshot model/card support is inactive groundwork only. Ordinary card
-construction, updates and clock ticks do not request `session.get(include="queue")`
-or add queue facts to row names. Explicit model reads keep their own bounded,
-connection-scoped snapshot, separate from the subscribed session record.
-There is no rail badge, row visibility producer or Queue UI in this stage.
+Each attached, on-screen Sessions row in a visible list requests one bounded
+`session.get(include="queue")` snapshot. Its accessible count badge and row name
+show only a positive, available, current count; unsupported, unavailable, empty,
+stale or detached snapshots never claim zero. Rows wait for confirmation and read
+once after reconnecting, while hidden rows wait until shown. Ordinary updates and
+clock ticks do not refetch a current snapshot; there is no timer or queue subscription.
+The snapshot stays separate from the subscribed session record. A complete Queue
+inspector/tab and queue actions are not present in this stage
+([queued-messages issue](https://github.com/danswett/agent-bridge/issues/4891)).
 
 ## Local crash evidence
 
@@ -86,6 +91,12 @@ again, and a debugger attached never dumps. A disk with less than 1 GB free gets
 the newest three kept, and `app.log` names the path or says plainly that the dump was not written. A dump stays on the machine: nothing uploads it, and
 the watchdog never touches the host. `RecordHang` (the run marker's own hang evidence: a thread id and a redacted log tail) is not called by this
 slice; recovery UI and the existing feedback submission remain separate work.
+
+The Core recovery-feedback component can build and validate a strict structured-only
+bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
+It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
+No production caller, recovery consent/send UI or ordinary feedback activation is added;
+the Windows app still collects and sends nothing from its feedback dialog.
 
 ## Decisions
 
