@@ -43,6 +43,9 @@ Until a native off-host observer exists, retain the interim offline check.
 
 Host-local state is keyed by profile, host run, full session ID and launch
 incarnation, with PID/start-time identity retained by the existing stop path.
+The reaper rejects an all-zero session GUID as unknown identity. An all-zero
+entry in its protected-ID or recorded-stop list makes that evidence unreadable
+and keeps every local session; it is not an empty or nonmatching reservation.
 A bounded private journal stores state episodes, action intents and outcomes;
 it contains no credentials, prompt bodies, transcripts or display names used
 as identity. Use the existing authenticated ownership record, or keep ownership
