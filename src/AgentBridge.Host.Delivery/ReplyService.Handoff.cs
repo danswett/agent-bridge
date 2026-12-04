@@ -30,7 +30,14 @@ public sealed partial class ReplyService
             ],
         };
         var result = await injector.InjectAsync(pid, keys with { Sends = [submit] });
-        return result.Status == InjectionStatus.Typed ? result : result with { Status = InjectionStatus.Interrupted };
+        return result.Status == InjectionStatus.Typed ? result : result with
+        {
+            Status = InjectionStatus.Interrupted,
+            Detail = result.Detail is WorkerInjector.ScreenChanged or WorkerInjector.ScreenChangedPartway
+                ? WorkerInjector.ScreenChangedPartway : result.Status == InjectionStatus.NothingTyped
+                    ? "the final delivery check stopped Enter after the reply text was pasted; no further keys will be typed"
+                    : "the Enter attempt ended after the reply text was pasted; submission is uncertain and no further keys will be typed",
+        };
     }
 
     static bool Holds(string content, string words)

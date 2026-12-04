@@ -12,11 +12,15 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("", "")]
     [InlineData("leading", "")]
     [InlineData("separator", "")]
+    [InlineData("collapsed", "")]
     [InlineData("", "text")]
     [InlineData("", "shell")]
     [InlineData("", "authority")]
     [InlineData("", "question")]
     [InlineData("", "race")]
+    [InlineData("", "worker-screen")]
+    [InlineData("", "worker-error")]
+    [InlineData("", "worker-interrupted")]
     [InlineData("", "aged")]
     [InlineData("", "oversize")]
     [InlineData("", "narrow")]
@@ -50,9 +54,10 @@ public sealed partial class DeliveryLaneSchedulerTests
             ConfirmTimeout = TimeSpan.Zero,
         });
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        ReplyResult? reply = null;
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get,
             (_, _, _) => throw new InvalidOperationException(), _ => { }, fixture.Time)
-        { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct), BatchDispatch = true };
+        { Dispatch = async (request, ct) => reply = await replier.ReplyAsync(request, cancellationToken: ct), BatchDispatch = true };
         var sender = new DeliverySender("agent", Owner: beforeEnter.StartsWith("narrow", StringComparison.Ordinal)
             || beforeEnter.StartsWith("urgent", StringComparison.Ordinal));
         var ids = sender.Owner ? new[] { Guid.NewGuid() } : new[] { Guid.NewGuid(), Guid.NewGuid() };
@@ -79,6 +84,19 @@ public sealed partial class DeliveryLaneSchedulerTests
             scheduler.Query(request, id, sender).State));
         Assert.True(console.Text.Length > 100);
         Assert.Equal(safe ? 1 : 0, console.Submits);
+        if (!safe)
+        {
+            var reason = Assert.IsType<ReplyResult>(reply).Reason!;
+            Assert.DoesNotContain("nothing was typed", reason, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("before anything was typed", reason, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("try again", reason, StringComparison.OrdinalIgnoreCase);
+            if (beforeEnter == "worker-interrupted")
+            {
+                Assert.Contains("submission is uncertain", reason);
+                Assert.DoesNotContain("stopped Enter", reason);
+            }
+        }
+        if (ids.Length > 1) { Assert.Contains("  [ab:", console.Text); }
         if (success)
         {
             Assert.Equal(ids.Select(i => i.ToString()), DeliveryEnvelope.Parse(id, console.Text, journal.VerifyHandoff)
@@ -114,6 +132,9 @@ public sealed partial class DeliveryLaneSchedulerTests
         {
             if (pasted && beforeEnter == "race") Text += "x";
             if (pasted && beforeEnter is "narrow-race" or "working-race" or "urgent-working-race") working = true;
+            if (pasted && beforeEnter.StartsWith("worker", StringComparison.Ordinal))
+                return Task.FromResult(new InjectionResult(beforeEnter == "worker-interrupted" ? InjectionStatus.Interrupted : InjectionStatus.NothingTyped, beforeEnter == "worker-screen"
+                    ? AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged : "worker unavailable; try again"));
             if (plan.Proceed?.Invoke() is { } why) return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, why));
             foreach (var send in plan.Sends)
             {
@@ -135,7 +156,8 @@ public sealed partial class DeliveryLaneSchedulerTests
                 {
                     Submits++;
                     var recorded = recordedChange == "leading" ? " " + Text : recordedChange == "separator"
-                        ? Text.Replace(" [ab:", "  [ab:", StringComparison.Ordinal) : Text;
+                        ? Text.Replace(" [ab:", "  [ab:", StringComparison.Ordinal) : recordedChange == "collapsed"
+                            ? Text.Replace("  [ab:", " [ab:", StringComparison.Ordinal) : Text;
                     Fixture.Append(events, Copilot.User(recorded, 5));
                 }
             }

@@ -62,6 +62,7 @@ The core group now adds protected durable payload recovery and startup pump resu
 Offers without a positive process start stamp remain memory-only `pending`; no recovery guesses a process.
 Normalized blank and command-prefixed
 new replies are refused before enqueue, regardless of FIFO position; UUID history is checked first.
+Authenticated restored blank/command bodies are journal-dropped before authority lookup or FIFO admission.
 Per-sender abuse coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 

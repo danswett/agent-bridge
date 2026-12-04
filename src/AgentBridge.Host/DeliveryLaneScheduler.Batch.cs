@@ -18,7 +18,7 @@ internal sealed partial class DeliveryLaneScheduler
         ReferenceEquals(Head(session), batch[0]) && OrderedLane(session, batch[0]).Take(batch.Length).SequenceEqual(batch);
 
     static int FrameBytes(Item item) => Encoding.UTF8.GetByteCount(DeliveryEnvelope.Format(
-        item.Header with { Seq = "q9223372036854775807" }, item.Body)) + 2;
+        item.Header with { Seq = "q9223372036854775807" }, item.Body));
 
     Item[] BatchFor(string session, Item head, IEnumerable<Item>? candidates = null,
         int limit = Limits.ReplyText, bool checkAuthority = true)
