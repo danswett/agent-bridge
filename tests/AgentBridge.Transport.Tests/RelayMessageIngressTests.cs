@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using AgentBridge.Relay;
+using AgentBridge.Roster;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -107,6 +108,25 @@ public class RelayMessageIngressTests
     public void Enabled_ingress_without_durable_backend_fails_startup_instead_of_using_roster_memory()
     {
         Assert.Throws<InvalidOperationException>(() => RelayApp.Build([], o => o.Messages.Enabled = true));
+    }
+
+    [Theory]
+    [InlineData("H")]
+    [InlineData("T")]
+    public async Task Concurrent_person_capability_key_collision_refuses_host_custody(string host)
+    {
+        var store = new Store(); await using var app = await App(store);
+        await using var socket = await Socket.Open(app);
+        var cap = global::World.Keys(host).Dh;
+        var signed = World.AddV3("collision" + host, "G", "P", "G", cap);
+        var body = JsonNode.Parse(signed.Body)!;
+        body["device"]!["capSignProof"] = Codec.Base64Url(cap.Sign(CapSignKey.Binding("7", World.GenerationId, global::World.Keys("P").Dh.Public)));
+        var collision = signed with { Body = RosterFixture.Bytes(body) };
+        var results = await app.Services.GetRequiredService<DeviceRoster>().AppendAsync("7", [collision.Wire]);
+        Assert.NotNull(results);
+        Assert.Equal("accepted", Assert.Single(results).Verdict);
+        Refused(await socket.Ask(Put(Guid.NewGuid())), "not-approved");
+        Assert.Empty(store.Inner.Names);
     }
 
     [Theory]
