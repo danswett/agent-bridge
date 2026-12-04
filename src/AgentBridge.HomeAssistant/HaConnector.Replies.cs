@@ -623,13 +623,13 @@ public sealed partial class HaConnector
                 if (before.Pending is { } at && now - at < options.DriverArm && before.Driver == "agent"
                     && p.Reply.PayloadDeliveredAt is { } went && now - went < options.DriverArm)
                 {
-                    p.Drive.Restore(before);
+                    p.Drive.Restore(before, generation);
                     p.Reply.HandledPress = press.Value;
                     p.Reply.PendingPress = null;
                     log($"Home Assistant connector: send for {sessionId[..Math.Min(8, sessionId.Length)]} had an empty box because its payload had already gone; its arm kept as it was");
                     return;
                 }
-                p.DriverPendingAt = null;
+                p.Drive.CompleteReply(generation, null);
                 await TransientAsync(p, "Nothing to send", [], ct);
                 p.Reply.HandledPress = press.Value;
                 p.Reply.PendingPress = null;
