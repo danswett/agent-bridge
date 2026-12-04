@@ -100,6 +100,67 @@ public sealed class CopilotTallFormTests
     const string MiddleHints = " enter accept \u00B7 tab next \u00B7 shift+tab prev \u00B7 ctrl+d decline \u00B7 esc cancel";
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void A_permission_above_a_clipped_form_stops_the_answer(bool framed, bool headingVisible)
+    {
+        List<string> prompt = ["Allow Copilot to run this command?", " \u276F 1. Yes", "   2. No (Esc)", "",
+            " \u2191\u2193 to navigate \u00B7 enter to select \u00B7 esc to cancel"];
+        if (framed) { prompt = ["\u256D\u2500\u2500\u2500\u256E", .. prompt.Select(r => "\u2502 " + r + " \u2502"), "\u2570\u2500\u2500\u2500\u256F"]; }
+        List<string> rows = [.. prompt, "", .. (headingVisible ? Screen() : Screen().Skip(24))];
+        var form = Verified(Arguments());
+
+        Assert.Equal(FormCheck.Prompted, CopilotFormScreen.Diagnose(rows, form, 0).Check);
+        Assert.False(CopilotFormScreen.Untouched(rows, form, 0));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_middle_fields_colon_option_cannot_impersonate_another_middle_heading(bool selected)
+    {
+        var form = Verified(JsonSerializer.SerializeToElement(new { message = "Four decisions.", requestedSchema = new { properties = new
+        {
+            first = new { type = "boolean", title = "First" }, expected = new { type = "boolean", title = "Expected" },
+            actual = new { type = "string", title = "Actual", @enum = new[] { "Expected:", "Other value" } },
+            last = new { type = "boolean", title = "Last" },
+        } } }));
+        List<string> rows = [" Actual:", (selected ? " \u276F " : "   ") + "Expected:",
+            (selected ? "   " : " \u276F ") + "Other value", MiddleHints, new string('\u2500', 120)];
+
+        Assert.Null(CopilotFormScreen.Showing(rows, form, 2));
+        Assert.True(CopilotFormScreen.Untouched(rows, form, 2));
+        Assert.Equal(FormCheck.FieldHeading, CopilotFormScreen.Diagnose(rows, form, 1).Check);
+        Assert.False(CopilotFormScreen.Untouched(rows, form, 1));
+        Assert.Null(CopilotFormScreen.Showing(rows.Skip(1).ToList(), form, 2));
+        rows.Insert(0, " Expected:");
+        Assert.NotNull(CopilotFormScreen.Showing(rows, form, 1));
+        Assert.NotNull(CopilotFormScreen.Showing(rows, form, 2));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void A_clipped_list_keeps_numbered_options_and_an_offscreen_pointer(bool numbered, bool pointerVisible)
+    {
+        string[] labels = numbered ? ["1. Small", "2. Large", "3. Huge"] : ["Small", "Large", "Huge"];
+        var form = Verified(JsonSerializer.SerializeToElement(new { message = "Pick a size.", requestedSchema = new { properties = new
+        {
+            pick = new { type = "string", title = "Pick", @enum = labels },
+        } } }));
+        List<string> rows = [" Pick:", " \u276F " + labels[0], "   " + labels[1], "   " + labels[2], "",
+            " enter accept \u00B7 ctrl+d decline \u00B7 esc cancel", new string('\u2500', 120)];
+        if (!pointerVisible) { rows = [.. rows.Skip(2)]; }
+
+        Assert.Null(CopilotFormScreen.Showing(rows, form, 0));
+        Assert.True(CopilotFormScreen.Untouched(rows, form, 0));
+    }
+
+    [Theory]
     [InlineData(1, true)]
     [InlineData(2, true)]
     [InlineData(1, false)]

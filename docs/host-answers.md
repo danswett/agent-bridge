@@ -324,8 +324,13 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     main-agent call's own `events.jsonl` arguments and the question shown to the client.
     Only that verified form may use the clipped-screen path: a bottom rule without a
     matching visible top rule, nothing below it, and the keyboard model's field heading
-    and navigation hints. A list's heading may itself be offscreen; a visible conflicting
-    heading is refused. Text/number boxes still need their heading and readable input.
+    and navigation hints. A list's heading and selection pointer may themselves be offscreen;
+    its contiguous visible option rows and hints still follow the verified keyboard model.
+    A visible conflicting heading is refused. List headings are read at the form's heading
+    column immediately above the options, never from an option's label, even one ending in a colon.
+    A structurally recognized permission block above the input or below its hints
+    still refuses, bare or framed; numbered options inside the input are not permission prompts.
+    Text/number boxes still need their heading and readable input.
     A whole visible form retains the stricter checks above, including the message.
     The value/index keyboard walk, per-write call/prompt watches, screen-bound injection,
     typed-word checks and transcript confirmation remain unchanged. No console resizing,

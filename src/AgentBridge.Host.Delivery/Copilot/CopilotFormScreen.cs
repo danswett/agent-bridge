@@ -532,20 +532,37 @@ public static partial class CopilotFormScreen
         {
             return found.Fail(FormCheck.FieldHeading, inputEnd, NotForm);
         }
+        var anchor = Indent(rule) + 1;
+        var contentTop = inputTop;
+        if (!typed)
+        {
+            contentTop = inputEnd + 1;
+            while (contentTop > 0 && (Indent(frame[contentTop - 1]) >= anchor + 2
+                || Indent(frame[contentTop - 1]) == anchor && CaretRow().IsMatch(frame[contentTop - 1])))
+            {
+                contentTop--;
+            }
+            if (contentTop == inputEnd + 1) { return found.Fail(FormCheck.FieldHeading, -1, NotForm); }
+        }
+        // Numbered options belong to this input, not to a permission above it.
+        if (Enumerable.Range(1, Math.Max(0, contentTop)).Any(before => CopilotPermissionScreen.Ends(frame, before)))
+        {
+            return found.Fail(FormCheck.Prompted, -1, Prompted);
+        }
         var headings = new List<int>();
         for (var r = 0; r < start; r++)
         {
-            if (!typed && Indent(frame[r]) == Indent(rule) + 1 && form.Fields.Any(other =>
+            if (Indent(frame[r]) != anchor) { continue; }
+            if (!typed && r < contentTop && form.Fields.Where((_, i) => i != index).Any(other =>
             {
                 var after = r;
-                return other.Kind is (CopilotFieldKind.Text or CopilotFieldKind.Number) && other.Label is not null
-                    && Drawn(frame, ref after, Headed(other), width) && after <= start;
+                return other.Label is not null && Drawn(frame, ref after, Headed(other), width, anchor) && after <= contentTop;
             })) { return found.Fail(FormCheck.FieldHeading, r, NotForm); }
             var at = r;
-            if (!Drawn(frame, ref at, Headed(field), width) || at > start) { continue; }
+            if (!Drawn(frame, ref at, Headed(field), width, anchor) || at > start) { continue; }
             if (Ambiguous(frame, form, index, r, at, width)) { return found.Fail(FormCheck.FieldHeading, r, NotForm); }
-            // A question line is not the heading of a box farther down the screen.
-            if (!typed || at == inputTop) { headings.Add(at - 1); }
+            // Neither question text nor an indented option is the heading immediately above the input.
+            if (at == contentTop) { headings.Add(at - 1); }
         }
         if (headings.Count > 1) { return found.Fail(FormCheck.FieldHeading, headings[1], NotForm); }
         // A list may itself be taller than the window. Its heading then disappears too;
