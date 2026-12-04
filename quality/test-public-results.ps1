@@ -159,6 +159,14 @@ try {
     [IO.File]::WriteAllText((Join-Path $used 'left.txt'), 'x')
     & pwsh -NoProfile -NonInteractive -File $stage -Results (Join-Path $scratch 'one') -Out $used *> $null
     Require ($LASTEXITCODE -eq 1 -and @(Get-ChildItem -LiteralPath $used).Count -eq 1) 'An existing output folder must be refused and left alone.'
+    $to = Join-Path $scratch 'caller-owned'
+    New-Item -ItemType Directory $to | Out-Null
+    $sentinel = Join-Path $to 'keep.txt'
+    [IO.File]::WriteAllText($sentinel, 'caller data')
+    & $stage -Results (Join-Path $scratch 'one') -Out $used *> $null
+    Require ($LASTEXITCODE -eq 1) 'An in-process staging failure must remain a failure.'
+    Require ((Test-Path -LiteralPath $sentinel) -and [IO.File]::ReadAllText($sentinel) -ceq 'caller data') 'A staging failure before output creation must leave the caller-owned directory alone.'
+    Require ((Get-Content -Raw -LiteralPath (Join-Path $used 'left.txt')) -ceq 'x') 'Refused output must remain untouched in process too.'
     & (Join-Path $PSScriptRoot 'test-ci-diagnostics.ps1') -Trx $sample
     Write-Host 'PASS: published test results carry class, method, outcome and times only, and refuse what they cannot check.'
 }
