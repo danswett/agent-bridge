@@ -73,7 +73,7 @@ public sealed class LiteDeliver(
         var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId :
             $"{body.Principal.Machine}/{body.Principal.SenderId}");
         return (account is null || account() == body.Account) &&
-            (Lane ?? Composition?.Resolve().Scheduler)?.Discarded(Guid.Parse(body.Request), sender, body.Target.Session ?? "", body.Account) == true;
+            (Lane ?? Composition?.Resolve().Scheduler)?.Discarded(Guid.Parse(body.Request), sender, body.Target.Session ?? "", body.Account, log) == true;
     }
 
     async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, string target, CancellationToken ct, bool query = false)
@@ -130,6 +130,8 @@ public sealed class LiteDeliver(
         // The notice is kept by request id alone, so only a dropped or unconfirmed answer takes it: a refused reuse of the id learns nothing.
         LiteDelivery Told(DeliveryOfferStatus status)
         {
+            if (status.State == DeliveryOfferState.Discarded && lane?.Discarded(request, sender, target, body.Account, log) != true)
+            { return Refused(LiteCodes.NotReplyTarget); }
             if (status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped)
             { LiteRefusals.Log(log, target, body.Request, LiteRefusalCause.Lane); }
             return status.State is DeliveryOfferState.Dropped or DeliveryOfferState.Unconfirmed && Notices?.Describe(request) is { } notice

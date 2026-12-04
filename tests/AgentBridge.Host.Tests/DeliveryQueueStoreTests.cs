@@ -13,6 +13,13 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         "private queued words", "account", new(42, DateTimeOffset.UnixEpoch), DateTimeOffset.UnixEpoch);
 
     [Fact]
+    public void An_absent_payload_is_no_match_not_an_unavailable_payload_alarm()
+    {
+        var store = new DeliveryQueueStore(folder);
+        Assert.Null(store.Find(Guid.NewGuid(), Assert.Fail));
+    }
+
+    [Fact]
     public void Flushed_payload_reopens_protected_and_is_bound_to_the_same_UUID_and_offer()
     {
         if (!OperatingSystem.IsWindows()) { return; }

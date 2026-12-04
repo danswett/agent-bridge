@@ -56,6 +56,10 @@ existing urgent dispatch. Signed journal metadata binds action, person and body
 without recording text. Success follows durable append; recovery retains promotion
 or discard and the sender's `discarded` outcome. Handoff and actions share the
 scheduler fence, so a handed-off/delivered item refuses and no text is replayed.
+Discarded reoffers and receipt probes recheck the saved sender, address, account
+and body binding. An unreadable payload logs no durable match, leaving any cached
+receipt available. An observed cached discard stays terminal if lane delivery is
+disabled or an older delivery completes; the cache remains sender/account/target-bound.
 Only the selected item moves; all other relative ordering and read bounds remain.
 No App UI, batch action, native queue qualification or flag activation is added.
 

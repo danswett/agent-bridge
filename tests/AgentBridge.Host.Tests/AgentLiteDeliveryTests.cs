@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
@@ -8,6 +9,7 @@ using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
+using Codec = AgentBridge.Roster.Codec;
 
 namespace AgentBridge.Host.Tests;
 
@@ -164,6 +166,73 @@ public sealed class AgentLiteDeliveryTests
         Assert.False(receipt.Discarded(Envelope("", target: "other")));
         f.Account = "other";
         Assert.False(receipt.Discarded(Envelope("")));
+        Assert.Empty(f.Typed);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_discarded_reoffer_must_match_the_saved_account_even_after_the_current_account_changes(bool restart)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var disk = new global::Fixture();
+        var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+        using var first = DurableComposition(f, disk.Root);
+        var original = Envelope("hi");
+        Assert.Equal(LiteKind.Queued, (await f.Build(composition: first).DeliverAsync(original, "hi", default)).Outcome);
+        Assert.Equal("discarded", first.ActOnQueue(Target, Guid.Parse(Req), "discard", "person", "private reason").Outcome);
+        if (restart) { first.Dispose(); }
+        using var reopened = restart ? DurableComposition(f, disk.Root) : null;
+        var deliver = f.Build(composition: reopened ?? first);
+        Assert.Equal(LiteKind.Discarded, (await deliver.DeliverAsync(original, "hi", default)).Outcome);
+        f.Account = "other";
+        var switched = original with { Body = original.Body with
+            { Account = f.Account, Target = original.Body.Target with { Account = f.Account } } };
+        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await deliver.DeliverAsync(switched, "hi", default));
+        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await ((ILiteReplayQuery)deliver).QueryAsync(switched, "hi", default));
+        Assert.Empty(f.Typed);
+    }
+
+    sealed class ReceiptMode : ILiteMode
+    {
+        public bool On => true;
+        public long KillEpoch => 0;
+        public void TurnOff(string why) => throw new NotSupportedException();
+        public void RaiseEpoch(long epoch) => throw new NotSupportedException();
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task An_unreadable_retained_payload_falls_back_to_the_existing_in_memory_receipt(bool locked)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var disk = new global::Fixture();
+        var f = new Fixture { Status = SessionStatus.Working, Account = new string('a', 32) }; f.Launch(LaunchProtocol.Ask);
+        using var lane = DurableComposition(f, disk.Root);
+        var deliver = f.Build(composition: lane);
+        var receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var point = key.ExportParameters(false).Q;
+        byte[] peerStatic = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
+        var peer = AgentBridge.Transport.Wire.DeviceId(peerStatic);
+        var sender = new LiteSender(f.Account, peer, Codec.Base64Url(SHA256.HashData(peerStatic)),
+            "sess-9", Codec.Base64Url(new byte[12]), Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
+        var target = new LiteTarget(new string('a', 32), Target, Codec.Base64Url(new byte[12]));
+        var channel = new LiteChannel(peer, "host", peerStatic, target.Machine, f.Account, true);
+        JsonElement Request(bool probe)
+        {
+            var now = f.Clock.GetUtcNow().ToUnixTimeSeconds();
+            var bytes = probe ? LiteProfile.SealReceipt(sender, target, Req, now, new EcdsaEnvelopeSigner(key)) :
+                LiteProfile.Seal(sender, target, Req, Encoding.UTF8.GetBytes("hi"), now, new EcdsaEnvelopeSigner(key));
+            return JsonSerializer.SerializeToElement(new { envelope = Codec.Base64Url(bytes), text = probe ? "" : "hi",
+                signPoint = Codec.Base64Url([0x04, .. point.X!, .. point.Y!]) });
+        }
+        Assert.Equal("queued", (await receiver.ReceiveAsync(channel, Request(false), default)).Status);
+        Assert.Equal("discarded", lane.ActOnQueue(Target, Guid.Parse(Req), "discard", "person", "private reason").Outcome);
+        var path = Path.Combine(disk.Root, "delivery-queue", Guid.Parse(Req).ToString("N") + ".bin");
+        if (!locked) { File.WriteAllBytes(path, [1, 2, 3]); }
+        using var held = locked ? new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null;
+        var receipt = await receiver.ReceiveAsync(channel, Request(true), default);
+        Assert.Equal(("receipt", "queued", Req), (receipt.Status, receipt.Code, receipt.Request));
+        Assert.Equal(1, receiver.Replays.Count);
+        Assert.Contains(f.Log, l => l.StartsWith("queued payload unavailable (", StringComparison.Ordinal));
         Assert.Empty(f.Typed);
     }
 

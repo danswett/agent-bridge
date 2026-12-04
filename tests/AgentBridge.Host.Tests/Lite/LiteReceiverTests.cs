@@ -59,12 +59,12 @@ public class LiteReceiverTests
         public Task<LiteAck> Send(JsonElement data) => Receiver.ReceiveAsync(Channel, data, default);
 
         // A receipt lookup (#3875): a signed lite session.read envelope for an earlier request id, empty data.
-        public JsonElement Probe(string? id = null, byte[]? peerStatic = null, string text = "", string? session = null)
+        public JsonElement Probe(string? id = null, byte[]? peerStatic = null, string text = "", string? session = null, string? account = null, string? targetSession = null)
         {
             var stat = peerStatic ?? PeerStatic;
-            var sender = new LiteSender(Account, Wire.DeviceId(stat), Codec.Base64Url(SHA256.HashData(stat)), session ?? "agent-a1",
+            var sender = new LiteSender(account ?? Account, Wire.DeviceId(stat), Codec.Base64Url(SHA256.HashData(stat)), session ?? "agent-a1",
                 Codec.Base64Url(new byte[12]), Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
-            var sealedBytes = LiteProfile.SealReceipt(sender, new LiteTarget(Self, "agent-b2", Codec.Base64Url(new byte[12])), id ?? Id("1"),
+            var sealedBytes = LiteProfile.SealReceipt(sender, new LiteTarget(Self, targetSession ?? "agent-b2", Codec.Base64Url(new byte[12])), id ?? Id("1"),
                 Time.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(Key));
             return JsonSerializer.SerializeToElement(new { envelope = Codec.Base64Url(sealedBytes), text, killEpoch = 0, signPoint = Codec.Base64Url(Point) });
         }
@@ -462,6 +462,8 @@ public class LiteReceiverTests
     sealed class OverlappingReceipt(Task<LiteDelivery> older, bool replay) : ILiteDeliver, ILiteReplayQuery
     {
         int queries;
+        public bool WasDiscarded;
+        public bool Discarded(VerifiedEnvelope envelope) => WasDiscarded;
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
             replay ? Task.FromResult(new LiteDelivery(false, null) { Outcome = LiteKind.Pending }) : older;
         public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
@@ -491,6 +493,59 @@ public class LiteReceiverTests
         finally { older.SetResult(new LiteDelivery(false, null) { Outcome = stale }); await pending; }
         Assert.Equal(stale.ToString().ToLowerInvariant(), (await pending).Status);
         Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
+    }
+
+    [Theory]
+    [InlineData(false, LiteKind.Queued)]
+    [InlineData(true, LiteKind.Unconfirmed)]
+    [InlineData(true, LiteKind.Delivered)]
+    public async Task An_observed_discard_survives_lane_lookup_loss_and_older_completions(bool replay, LiteKind stale)
+    {
+        var older = new TaskCompletionSource<LiteDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivery = new OverlappingReceipt(older.Task, replay);
+        using var r = new Rig(custom: delivery);
+        var request = r.Request();
+        if (replay) { Assert.Equal("pending", (await r.Send(request)).Status); }
+        var pending = r.Send(request);
+        try
+        {
+            Assert.False(pending.IsCompleted);
+            delivery.WasDiscarded = true;
+            Receipt(await r.Send(r.Probe()), "discarded", Id("1"));
+            delivery.WasDiscarded = false;
+            Receipt(await r.Send(r.Probe()), "discarded", Id("1"));
+        }
+        finally
+        {
+            older.SetResult(stale == LiteKind.Delivered ? new LiteDelivery(true, null) : new(false, null) { Outcome = stale });
+            await pending;
+        }
+        Receipt(await r.Send(r.Probe()), "discarded", Id("1"));
+        Assert.Equal("unknown", (await r.Send(r.Probe(session: "other"))).Status);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_cached_discard_is_bound_to_its_account_and_target_and_expires_without_a_probe_adding_ids(bool changeAccount)
+    {
+        var delivery = new Querying();
+        using var r = new Rig(custom: delivery);
+        Assert.Equal("pending", (await r.Send(r.Request())).Status);
+        delivery.WasDiscarded = true;
+        Receipt(await r.Send(r.Probe()), "discarded", Id("1"));
+        Receipt(await r.Send(r.Probe(id: Id("2"))), "discarded", Id("2"));
+        Assert.Equal(1, r.Receiver.Replays.Count);
+        delivery.WasDiscarded = false;
+        if (changeAccount)
+        {
+            r.Channel = r.Channel with { Account = new string('b', 32) };
+            Assert.Equal("unknown", (await r.Send(r.Probe(account: r.Channel.Account))).Status);
+        }
+        else { Assert.Equal("unknown", (await r.Send(r.Probe(targetSession: "other"))).Status); }
+        r.Channel = r.Channel with { Account = Account };
+        Receipt(await r.Send(r.Probe()), "discarded", Id("1"));
+        r.Time.Advance(ReplayStore.Lifetime + TimeSpan.FromSeconds(1));
+        Assert.Equal("unknown", (await r.Send(r.Probe())).Status);
+        Assert.Equal("pending", (await r.Send(r.Request())).Status);
     }
 
     sealed class ReusedReceipt(Task<LiteDelivery> older, Task<LiteDelivery> replacement, bool replay) : ILiteDeliver, ILiteReplayQuery

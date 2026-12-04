@@ -232,7 +232,10 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    and 4,096 bounds; no text, no name. A refusal at the door, before an id is remembered (mode, channel, signature, lifetime), is not
    recorded, and a probe of it answers `unknown`. The journal entry also keeps the signed principal of the original request (the session,
    or a script's identity), so only the same sender on the same peer host can read it, not another session on that host.
-   Once recorded, `delivered` is terminal: an older overlapping delivery or replay result cannot replace that confirmation.
+   Once recorded, `delivered` or `discarded` is terminal: an older overlapping delivery or replay result cannot replace that confirmation.
+   A durable lane discard also answers probes after restart, only after rechecking the saved sender, address, account and body binding.
+   A probe records that observation only in an existing matching sender/account/target cache entry, never by adding a replay id.
+   If the payload is unreadable or lane delivery is disabled, any matching cached receipt remains available within its original lifetime.
    Every completion is bound to the admitted entry's generation, so an expired delivery or replay cannot change a fresh entry reusing the same peer/request key.
 2. **A probe that never types.** A lookup is a new signed lite envelope carrying the existing `session.read` action (in the lite profile
    it means only this; `LiteProfile.Check` still accepts only `session.reply`, and the probe check accepts only `session.read`, so
@@ -242,7 +245,7 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    own budget, 6 a minute per asking peer and request id, apart from the pair's delivery budget. An old host refuses the probe as
    `lite-action` (case b). A later change to the probe is a different action or answer status, never a silent reinterpretation.
 3. **The answer.** `status: "receipt"` with `code` the recorded outcome (`delivered`, `refused:<code>`, `pending`, `queued`,
-   `unconfirmed`, `in-flight`), or `status: "unknown"` with no code; `request` is the asked id. A receipt tells the same sender nothing the
+   `unconfirmed`, `in-flight`, `discarded`), or `status: "unknown"` with no code; `request` is the asked id. A receipt tells the same sender nothing the
    original acknowledgement did not already, and exposes no session or text.
 4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
    machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
