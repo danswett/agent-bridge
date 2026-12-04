@@ -21,6 +21,10 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     // When a scan was last waited for with a list to answer with after it.
     (string Exe, DateTimeOffset At)? asked;
 
+    // Safety probes must use the final launch scope, never the cached ambient catalogue.
+    public Task<CommandResult> ProbeAsync(string agency, IReadOnlyList<string> arguments, string directory, CancellationToken ct) =>
+        runner.RunAsync(agency, arguments, directory, TimeSpan.FromSeconds(20), ct);
+
     // Every profile Agency lists, or null when it could not be asked. Kept 10 minutes.
     public async Task<IReadOnlyList<string>?> ProfilesAsync(string agency, CancellationToken ct = default)
     {

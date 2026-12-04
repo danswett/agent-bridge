@@ -289,10 +289,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {
         if (Guid.TryParseExact(request, "D", out var id))
-        { statusLedger.Publish(new(id.ToString("D"), result.Outcome.ToString().ToLowerInvariant(), result.Session, result.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, SourceRequest = source.Request }); }
+        { statusLedger.Publish(new(id.ToString("D"), result.Outcome.ToString().ToLowerInvariant(), result.Session, result.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, SourceRequest = source.Request, Profile = result.Launched?.Profile }); }
     }
     void PublishStatus(string principal, Guid request, string outcome, LaunchResult? result = null) =>
-        statusLedger.Publish(new(request.ToString("D"), outcome, result?.Session, result?.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal });
+        statusLedger.Publish(new(request.ToString("D"), outcome, result?.Session, result?.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, Profile = result?.Launched?.Profile });
 
     public IReadOnlyList<Started> LaunchedProcesses()
     {
@@ -1330,6 +1330,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (token is not null) { (reservation, reserved) = (token, worktree); }
             }
 
+            if (plan.Launcher.Id == "agency" && (agentPrincipal is not null || plan.Resume is { } resumed && provenance.AgentOriginKept(resumed.Id)))
+            {
+                if (await WorkerMcp.AgencyRefusalAsync(agency, plan.Executable, directory, extras, ct) is { } why) { return Refused(why); }
+                plan = plan with
+                {
+                    Profile = WorkerMcp.AgencyProfile,
+                    Prompt = restoring ? plan.Prompt : $"Applied Agency profile: {WorkerMcp.AgencyProfile}; {plan.Prompt}"
+                };
+                extras = [.. extras, .. WorkerMcp.AgencyArguments];
+            }
             var prompt = plan.Prompt;
             if (claim is not null)
             {
