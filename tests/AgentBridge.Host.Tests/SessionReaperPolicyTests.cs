@@ -52,6 +52,26 @@ public sealed class SessionReaperPolicyTests
     public void An_id_that_is_not_a_whole_session_id_is_unknown(string id) =>
         Assert.False(Assert.Single(Plan(Builder(id))).Eligible);
 
+    [Theory]
+    [InlineData("target")]
+    [InlineData("protected")]
+    [InlineData("stops")]
+    public void Empty_session_ids_do_not_authorize_reaping(string field)
+    {
+        var empty = Guid.Empty.ToString("D");
+        var snapshot = Snapshot(Builder(field == "target" ? empty : First));
+        var decision = Assert.Single(SessionReaperPolicy.Plan(snapshot, Now,
+            field == "protected" ? [empty] : [], [], field == "stops" ? [empty] : []));
+
+        Assert.False(decision.Eligible);
+        Assert.Equal(field switch
+        {
+            "protected" => "protected session ids unreadable",
+            "stops" => "recorded stop intents unreadable",
+            _ => "unknown identity",
+        }, decision.Reason);
+    }
+
     [Fact]
     public void One_id_in_two_letter_cases_is_one_session_protected_or_already_stopped()
     {
