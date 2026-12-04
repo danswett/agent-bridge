@@ -179,8 +179,8 @@ public sealed class LiteDeliver(
         var composer = await ComposerAsync(session, pid, busyQueue, ct);
         if (composer.Idle != true || composer.Empty != true)
         {
-            // This wire code also forbids the sender's HA fallback; unknown must remain final.
-            return Refused(composer.Idle == false ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty,
+            // Preserve legacy status-based wire codes: an idle target's screen refusal forbids HA fallback.
+            return Refused(session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty,
                 composer.Idle == false ? LiteRefusalCause.State : composer.Empty == false ? LiteRefusalCause.Composer : LiteRefusalCause.Other);
         }
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.

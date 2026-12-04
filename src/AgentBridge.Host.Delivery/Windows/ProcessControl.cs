@@ -19,6 +19,20 @@ public sealed class WindowsProcessControl : IProcessControl
 {
     public HeldOpen Open(int processId, DateTimeOffset startedAt)
     {
+        var opened = OpenCore(processId, startedAt);
+        return opened.Process is { } process
+            ? HeldOpen.Of(new ProcessTree(process, Parents, id => OpenCore(id, null), AgentBridge.Hooks.Ancestry.ParentOf, ReadStart)) : opened;
+    }
+
+    static DateTimeOffset? ReadStart(int processId)
+    {
+        using var handle = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+        return !handle.IsInvalid && GetProcessTimes(handle, out var created, out _, out _, out _)
+            ? DateTimeOffset.FromFileTime(created) : null;
+    }
+
+    static HeldOpen OpenCore(int processId, DateTimeOffset? startedAt)
+    {
         if (processId <= 0) { return HeldOpen.Refused("the session's process is not known; end it at the machine"); }
         if (processId == Environment.ProcessId) { return HeldOpen.Refused("the session's process is this host; end it at the machine"); }
         var handle = OpenProcess(Synchronize | ProcessTerminate | ProcessQueryLimitedInformation, false, processId);
@@ -42,7 +56,7 @@ public sealed class WindowsProcessControl : IProcessControl
             }
             // The inspector read the same creation time through Process.StartTime; anything
             // more than rounding apart is another process that has taken the id.
-            if (Math.Abs((DateTimeOffset.FromFileTime(created).UtcTicks - startedAt.UtcTicks)) > TimeSpan.TicksPerMillisecond)
+            if (startedAt is { } expected && Math.Abs((DateTimeOffset.FromFileTime(created).UtcTicks - expected.UtcTicks)) > TimeSpan.TicksPerMillisecond)
             {
                 handle.Dispose();
                 return HeldOpen.Exited();
@@ -54,7 +68,7 @@ public sealed class WindowsProcessControl : IProcessControl
             var me = WindowsIdentity.GetCurrent().User;
             if (owner is null || me is null) { handle.Dispose(); return HeldOpen.Refused("the host could not read who runs the session; end it at the machine"); }
             if (owner != me) { handle.Dispose(); return HeldOpen.Refused("the session runs as another user; end it at the machine"); }
-            return HeldOpen.Of(new Held(handle, processId));
+            return HeldOpen.Of(new Held(handle, processId, DateTimeOffset.FromFileTime(created)));
         }
         catch
         {
@@ -83,8 +97,9 @@ public sealed class WindowsProcessControl : IProcessControl
         }
     }
 
-    sealed class Held(SafeProcessHandle handle, int id) : IHeldProcess
+    sealed class Held(SafeProcessHandle handle, int id, DateTimeOffset created) : IHeldProcess
     {
+        public DateTimeOffset StartedAt => created;
         public int Id => id;
 
         public async Task<bool> WaitForExitAsync(TimeSpan timeout)
@@ -109,6 +124,43 @@ public sealed class WindowsProcessControl : IProcessControl
 
         public void Dispose() => handle.Dispose();
     }
+
+    static Dictionary<int, int> Parents()
+    {
+        var snapshot = CreateToolhelp32Snapshot(2, 0);
+        if (snapshot == -1) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        try
+        {
+            var parents = new Dictionary<int, int>();
+            var entry = new ProcessEntry { Size = Marshal.SizeOf<ProcessEntry>() };
+            for (var more = Process32FirstW(snapshot, ref entry); more; more = Process32NextW(snapshot, ref entry))
+            { parents[(int)entry.ProcessId] = (int)entry.ParentProcessId; }
+            if (Marshal.GetLastWin32Error() != 18) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            return parents;
+        }
+        finally { CloseHandle(snapshot); }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct ProcessEntry
+    {
+        public int Size;
+        public uint Usage, ProcessId;
+        public nint DefaultHeapId;
+        public uint ModuleId, Threads, ParentProcessId;
+        public int PriorityClassBase;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string ExeFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern nint CreateToolhelp32Snapshot(uint flags, uint processId);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool Process32FirstW(nint snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool Process32NextW(nint snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(nint handle);
 
     // 0, not 1: Windows Terminal's default closeOnExit ("graceful") closes a tab only when its
     // process exited with 0, so a session the person ended with End session left a dead window
