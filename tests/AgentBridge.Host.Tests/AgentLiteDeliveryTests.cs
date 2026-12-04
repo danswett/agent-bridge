@@ -270,6 +270,28 @@ public sealed class AgentLiteDeliveryTests
         Assert.Single(f.Typed);
     }
 
+    [Theory]
+    [InlineData(SessionStatus.Idle, "draft", LiteCodes.ComposerNotEmpty)]
+    [InlineData(SessionStatus.Idle, "narrow", LiteCodes.ComposerNotEmpty)]
+    [InlineData(SessionStatus.Idle, "unreadable", LiteCodes.ComposerNotEmpty)]
+    [InlineData(SessionStatus.Idle, "turn", LiteCodes.ComposerNotEmpty)]
+    [InlineData(SessionStatus.Working, "draft", LiteCodes.Busy)]
+    [InlineData(SessionStatus.Working, "narrow", LiteCodes.Busy)]
+    [InlineData(SessionStatus.Working, "unreadable", LiteCodes.Busy)]
+    [InlineData(SessionStatus.Working, "turn", LiteCodes.Busy)]
+    public async Task A_legacy_Copilot_screen_refusal_keeps_its_status_based_wire_code(SessionStatus status, string screen, string code)
+    {
+        var width = screen == "narrow" ? 79 : 96;
+        var f = new Fixture { Status = status, Background = Background.Of(1, 0),
+            Rows = screen == "unreadable" ? [] : [new('\u2500', width),
+                screen == "draft" ? "\u276F half a thought" : "\u276F ", new('\u2500', width), "Working ctrl+c interrupt"] };
+        f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f, flag: false, realScreens: true);
+        var result = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
+        Assert.Equal(new LiteDelivery(false, code), result);
+        Assert.Empty(f.Typed);
+    }
+
     static LaneComposition DurableComposition(Fixture f, string folder, Func<DeliveryJournal>? open = null, Func<bool>? enabled = null) => new(
         () => new AgentMessagingSettings { LaneDelivery = enabled?.Invoke() ?? true }, () => true, new DeliveryGate(f.Clock), f,
         new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((f.Status == SessionStatus.Idle, true)), f.Clock),
