@@ -1,0 +1,5 @@
+{"Order":100,"Args":[],"Code":2,"Text":"validate-halt-list: expected --path FILE; use --help.","Usage":[
+  "  validate-halt-list --path FILE",
+  "      Validate release halt policy offline without changing the file.",
+  "      Exit 0 = valid, 1 = invalid/unreadable policy, 2 = invalid arguments."
+]}
