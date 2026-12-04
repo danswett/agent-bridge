@@ -1424,7 +1424,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             // From what the transcript says, not the ending override: a new turn decides who drives it.
             // Every pass, changed or not: an arm runs out with time.
-            _drivers.For(full.Id).Observe(full, _time.GetUtcNow(), _drivers.Arm, entry.Tracker.PromptKey, entry.Tracker.Prompts);
+            _drivers.For(full.Id).Observe(full, _time.GetUtcNow(), _drivers.Arm, entry.Tracker.PromptKey, entry.Tracker.Prompts, entry.Tracker.RawPrompt);
             driver = _drivers.Shown(full.Id);
             (agentsPrompt, agentLabel) = _drivers.For(full.Id).PromptSender;
         }

@@ -605,6 +605,7 @@ internal sealed class SessionTracker
     // Which prompt the session's userMessage is, for the driver (#489): its record where the parser
     // knows it, beside its words, so the same words sent again are another prompt.
     public string? PromptKey => _state.UserMessage is { } text ? (_state.UserMessageKey ?? "") + "\n" + text : null;
+    public string? RawPrompt => _state.UserMessage;
 
     // How many prompts the transcript has had, so the driver can tell when more than one came in one
     // read, and so cannot know which of them a reply's arm was for.

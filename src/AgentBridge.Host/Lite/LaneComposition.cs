@@ -27,6 +27,7 @@ internal sealed class LaneComposition : IDisposable
     readonly Func<AgentMessagingSettings> settings;
     readonly AsyncLocal<Lazy<AgentMessagingSettings>?> fenceSettings = new();
     readonly Func<bool> modeOn;
+    readonly Func<AgentMessagingSettings, bool>? modeWithSettings;
     readonly DeliveryGate gate;
     readonly ISessionReplier replier;
     readonly Func<DeliveryJournal> open;
@@ -50,10 +51,11 @@ internal sealed class LaneComposition : IDisposable
         LaneScreens screens, string folder, Action<string> log, TimeProvider? time = null,
         Func<DeliveryJournal>? open = null, Func<DeliveryJournal>? openPriority = null,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? recovery = null,
-        Func<DeliveryQueueStore>? openQueue = null)
+        Func<DeliveryQueueStore>? openQueue = null, Func<AgentMessagingSettings, bool>? modeWithSettings = null)
     {
         this.settings = settings;
         this.modeOn = modeOn;
+        this.modeWithSettings = modeWithSettings;
         this.gate = gate;
         this.replier = replier;
         Screens = screens;
@@ -82,7 +84,11 @@ internal sealed class LaneComposition : IDisposable
 
     public bool Enabled()
     {
-        try { return modeOn() && ReadSettings().LaneDelivery; }
+        try
+        {
+            var snapshot = ReadSettings();
+            return (modeWithSettings?.Invoke(snapshot) ?? modeOn()) && snapshot.LaneDelivery;
+        }
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
 

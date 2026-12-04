@@ -98,6 +98,7 @@ public sealed partial class SessionDriver
     // two prompts.
     string? agentPrompt;
     string? agentPromptLabel;
+    long? agentPromptGeneration;
     bool awaitingAgentPrompt;
     string? awaitingLabel;
     string? armedLabel;
@@ -106,6 +107,8 @@ public sealed partial class SessionDriver
     // that starts with them is the agent's. A prompt the person typed while it was on its way, read
     // in the same refresh, is then theirs rather than taken for the agent's.
     string? expected;
+    // Lite attribution compares the full source prompt with the sanitized text actually typed.
+    string? rawExpected;
     // An arm whose words are still to come (a press of Send, before the box is read): until they
     // are known, no prompt is taken for the agent's, so one the person typed meanwhile stays theirs.
     bool wordsToCome;
@@ -201,9 +204,9 @@ public sealed partial class SessionDriver
     // What the arm replaced and the generation it made, taken in the same step as the arm itself, so
     // Restore(saved, generation) puts back only while nothing armed or took the driver since.
     public (Saved Before, long Generation) ArmAgent(DateTimeOffset now, string? agentPrincipal, string words, string? label) =>
-        Swap(SessionDrivers.Agent, now, agentPrincipal, null, false, words, false, null, label);
+        Swap(SessionDrivers.Agent, now, agentPrincipal, null, false, words, false, null, label, words);
 
-    (Saved Before, long Generation) Swap(string by, DateTimeOffset? pending, string? agentPrincipal, string? opening, bool resumed, string? words, bool toCome, long? onlyAt, string? label = null)
+    (Saved Before, long Generation) Swap(string by, DateTimeOffset? pending, string? agentPrincipal, string? opening, bool resumed, string? words, bool toCome, long? onlyAt, string? label = null, string? rawWords = null)
     {
         bool changed;
         Saved was;
@@ -211,8 +214,9 @@ public sealed partial class SessionDriver
         lock (gate)
         {
             if (onlyAt is { } g && generation != g) { return default; }
-            was = new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel);
+            was = new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel, rawExpected);
             var before = ShownLocked();
+            rawExpected = rawWords;
             expected = words is null ? null : Collapse(words) is { Length: > 0 } said ? said : null;
             wordsToCome = toCome && expected is null;
             driver = by;
@@ -231,23 +235,32 @@ public sealed partial class SessionDriver
     }
 
     // The driver and its arm as they are, to be put back when an arm turns out to be for nothing.
-    public readonly record struct Saved(string Driver, string? Principal, DateTimeOffset? Pending, string? Expected = null, bool WordsToCome = false, string? Label = null);
+    public readonly record struct Saved(string Driver, string? Principal, DateTimeOffset? Pending, string? Expected = null, bool WordsToCome = false, string? Label = null, string? RawExpected = null);
 
-    public Saved Save() { lock (gate) { return new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel); } }
+    public Saved Save() { lock (gate) { return new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel, rawExpected); } }
 
     // onlyAt: put back only while the arm of that generation is still waiting for its prompt; one that was
-    // spent, or replaced by a later arm, is left as it is.
-    public void Restore(Saved saved, long? onlyAt = null)
+    // spent, or replaced by a later arm, is left as it is. A rejected Lite send can still remove
+    // the prompt label its own generation already consumed, without changing any newer arm.
+    public void Restore(Saved saved, long? onlyAt = null, bool rejectConsumedPrompt = false)
     {
         bool changed;
         lock (gate)
         {
-            if (onlyAt is { } g && (generation != g || pendingAt is null)) { return; }
             var before = ShownLocked();
-            (awaitingAgentPrompt, awaitingLabel) = (false, null);
-            (driver, principal, pendingAt, expected, wordsToCome, armedLabel) = (saved.Driver, saved.Principal, saved.Pending, saved.Expected, saved.WordsToCome, saved.Label);
-            generation++;
-            changed = before != ShownLocked();
+            var promptChanged = rejectConsumedPrompt && onlyAt is not null && agentPromptGeneration == onlyAt;
+            if (promptChanged) { (agentPrompt, agentPromptLabel, agentPromptGeneration) = (null, null, null); }
+            if (onlyAt is null || generation == onlyAt && (pendingAt is not null || rejectConsumedPrompt))
+            {
+                (awaitingAgentPrompt, awaitingLabel) = (false, null);
+                if (pendingAt is not null || onlyAt is null)
+                {
+                    (driver, principal, pendingAt, expected, wordsToCome, armedLabel, rawExpected) =
+                        (saved.Driver, saved.Principal, saved.Pending, saved.Expected, saved.WordsToCome, saved.Label, saved.RawExpected);
+                    generation++;
+                }
+            }
+            changed = promptChanged || before != ShownLocked();
         }
         if (changed) { owner.Raise(id); }
     }
@@ -259,7 +272,7 @@ public sealed partial class SessionDriver
     // prompt: which prompt the session's userMessage is (SessionTracker.PromptKey); without one, its
     // words stand for it.
     // prompts: the transcript's prompt count (SessionTracker.Prompts), where the source knows it.
-    public bool Observe(Session full, DateTimeOffset now, TimeSpan arm, string? prompt = null, int? prompts = null)
+    public bool Observe(Session full, DateTimeOffset now, TimeSpan arm, string? prompt = null, int? prompts = null, string? rawMessage = null)
     {
         // A turn is a prompt started: TurnCount counts those whose turn has finished, one fewer
         // while one is in progress, so an agent's turn ending is no new turn. The count alone: its
@@ -317,9 +330,10 @@ public sealed partial class SessionDriver
             // another after the one awaited began: which is the arm's cannot be told, so neither is.
             if (added > 1 || (waited && added > 0)) { awaitingAgentPrompt = false; }
             var said = Prompt(full, prompt);
-            if (awaitingAgentPrompt && said is not null && said != lastMessage && Sent(full))
+            if (awaitingAgentPrompt && said is not null && said != lastMessage && Sent(full, rawMessage))
             {
                 (agentPrompt, agentPromptLabel, awaitingAgentPrompt) = (said, awaitingLabel, false);
+                agentPromptGeneration = generation;
             }
             if (prompts is not null) { lastPrompts = prompts; }
             lastMessage = said;
@@ -352,7 +366,9 @@ public sealed partial class SessionDriver
     }
 
     // Whether the prompt shown is the one the arm expected, when it knows what to expect.
-    bool Sent(Session full) => expected is null ? !wordsToCome : Matches(expected, full.Activity.UserMessage);
+    bool Sent(Session full, string? rawMessage) => rawExpected is { } raw
+        ? string.Equals(raw, rawMessage ?? full.Activity.UserMessage, StringComparison.Ordinal)
+        : expected is null ? !wordsToCome : Matches(expected, full.Activity.UserMessage);
 
     // Whether a prompt shown is these words: exactly, or after the attachments delivery puts before
     // them ("@<path>" mentions, Codex's "[Image #n]" placeholders, which it runs together). Or,

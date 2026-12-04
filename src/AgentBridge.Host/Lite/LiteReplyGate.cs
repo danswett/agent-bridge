@@ -51,7 +51,8 @@ public interface ILiteLaunches
 // the routine never names a gate itself.
 public static class LiteComposition
 {
-    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null)
+    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null,
+        Func<AgentMessagingSettings, bool>? modeWithSettings = null)
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
@@ -61,11 +62,11 @@ public static class LiteComposition
         // wakes on the composition's Offered event, and S6 owns stopping it.
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
         Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
-        var targetFence = TargetFence(launches, fenceSettings, modeOn);
+        var targetFence = TargetFence(launches, fenceSettings, modeOn, modeWithSettings);
         if (gate is not null)
         {
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
-                recovery: RecoveryFence(source, targetFence, account)) { ReceivingAccount = account };
+                recovery: RecoveryFence(source, targetFence, account), modeWithSettings: modeWithSettings) { ReceivingAccount = account };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
@@ -86,15 +87,21 @@ public static class LiteComposition
         return (Current, Revoked);
     };
 
-    internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn)
+    internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn,
+        Func<AgentMessagingSettings, bool>? modeWithSettings = null)
     {
         var ask = new ForcedAskGate(launches);
         var all = new AllowlistedAllTargetsGate(launches, settings);
         return id =>
         {
             var admitted = launches.Capture(id);
-            return () => modeOn() && settings().RemoteEnabled && admitted is not null && launches.Capture(id) == admitted
-                && (ask.Allows(id) || all.Allows(id));
+            return () =>
+            {
+                var snapshot = settings();
+                return (modeWithSettings?.Invoke(snapshot) ?? modeOn()) && snapshot.RemoteEnabled
+                    && admitted is not null && launches.Capture(id) == admitted
+                    && (ask.Allows(id) || all.Allows(id, snapshot));
+            };
         };
     }
 
@@ -137,9 +144,10 @@ public sealed class AllowlistedAllTargetsGate(ILiteLaunches launches, Func<Agent
     public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession)
         => Task.FromResult(Allows(targetSession) ? GateDecision.Allow() : GateDecision.Refuse("the allow-all session is not a live launch here with an enabled grant"));
 
-    internal bool Allows(string targetSession)
+    internal bool Allows(string targetSession) => Allows(targetSession, currentSettings());
+
+    internal bool Allows(string targetSession, AgentMessagingSettings settings)
     {
-        var settings = currentSettings();
         return launches.PermissionsOf(targetSession) == LaunchProtocol.AllowAll
             && settings.RemoteEnabled
             && (settings.AllowAllLaunchedTargets || (settings.AllowAllTargets && settings.AllowAllTargetSessions.Contains(targetSession, StringComparer.Ordinal)));
