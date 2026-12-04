@@ -105,6 +105,15 @@ public sealed class TpmReadinessTests : IDisposable
         Assert.Equal(DeviceKeyNotReadyException.DeviceNotReady, error.HResult);
     }
 
+    [Fact]
+    public void Hardware_only_facts_report_not_ready_but_do_not_hide_permanent_probe_errors()
+    {
+        var waiting = new DeviceKeyNotReadyException(new CryptographicException(DeviceKeyNotReadyException.DeviceNotReady));
+        Assert.Equal(DeviceKeyNotReadyException.StatusDetail, new TpmFactAttribute(() => throw waiting).Skip);
+        var permanent = new CryptographicException(unchecked((int)0x80090016));
+        Assert.Same(permanent, Assert.Throws<CryptographicException>(() => new TpmFactAttribute(() => throw permanent)));
+    }
+
     void AssertUnchanged()
     {
         Assert.Equal(0, creates);

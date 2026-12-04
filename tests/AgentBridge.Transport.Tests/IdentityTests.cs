@@ -188,12 +188,21 @@ public sealed class IdentityTests : IDisposable
     }
     [WindowsFact("the choice is between the TPM and DPAPI, which exist only on Windows")]
     [SupportedOSPlatform("windows")]
-    public void A_new_profile_on_Windows_chooses_the_TPM_when_there_is_one_and_DPAPI_otherwise()
+    public void A_new_profile_on_Windows_chooses_the_TPM_or_DPAPI_or_refuses_a_not_ready_provider_without_writing_a_key()
     {
-        var id = Identity.Load("default-choice", null, root);
-
-        Assert.Equal(TpmP256.IsAvailable(out _) ? KeyStorage.Tpm : KeyStorage.Dpapi, id.Storage);
-        Assert.False(File.Exists(Path.Combine(id.Folder, "key.json")));
+        var folder = Path.Combine(root, "default-choice");
+        try
+        {
+            var id = Identity.Load("default-choice", null, root);
+            Assert.Equal(TpmP256.IsAvailable(out _) ? KeyStorage.Tpm : KeyStorage.Dpapi, id.Storage);
+            Assert.False(File.Exists(Path.Combine(id.Folder, "key.json")));
+        }
+        catch (DeviceKeyNotReadyException e)
+        {
+            Assert.Equal(DeviceKeyNotReadyException.DeviceNotReady, e.HResult);
+            Assert.Equal(DeviceKeyNotReadyException.StatusDetail, e.Message);
+            Assert.Empty(Directory.EnumerateFiles(folder));
+        }
     }
 
     [TpmFact]
