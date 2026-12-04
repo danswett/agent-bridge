@@ -88,6 +88,8 @@ public static class InstallationFiles
                     confirmed = held;
                     return held;
                 }
+                clearProbe = null;
+                clearFiles = null;
                 log?.Invoke($"installation file check inconclusive (attempt {attempt + 1}/3): {held}");
                 waiting?.Invoke(Unknown);
                 if (attempt < 2) { await Task.Delay(TimeSpan.FromSeconds(1), Time, cancellation); }

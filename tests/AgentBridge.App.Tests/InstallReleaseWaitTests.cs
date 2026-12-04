@@ -103,6 +103,63 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("deadline")]
+    [InlineData("timeout")]
+    [InlineData("io")]
+    [InlineData("access")]
+    [InlineData("native")]
+    [InlineData("invalid")]
+    [InlineData("footprint")]
+    public async Task Inconclusive_fresh_scans_invalidate_an_earlier_clear_before_the_host_stops(string failure)
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        var phase = 0;
+        var scans = 0;
+        var budget = new InstallationFiles.Budget(clock)
+        {
+            LockedFiles = () => phase == 1 && failure == "footprint" ? throw new IOException("fixture") : [],
+        };
+        string? Probe(CancellationToken _)
+        {
+            var scan = Interlocked.Increment(ref scans);
+            if (phase == 0) { return null; }
+            if (phase == 2) { return "fixture (pid 42) holding runtime.dll"; }
+            if (failure == "deadline")
+            {
+                clock.Advance(scan == 2 ? InstallationFiles.ReleaseWait : InstallationFiles.RetryScanWait);
+                return null;
+            }
+            throw failure switch
+            {
+                "timeout" => new TimeoutException("fixture"),
+                "io" => new IOException("fixture"),
+                "access" => new UnauthorizedAccessException("fixture"),
+                "native" => new System.ComponentModel.Win32Exception("fixture"),
+                _ => new InvalidOperationException("fixture"),
+            };
+        }
+        var manager = Manager(clock);
+        Assert.Null(await budget.ProbeForInstallAsync(Probe, default));
+        phase = 1;
+        await clock.FinishAsync(manager.CheckInstallationFilesAsync(Probe, budget, fresh: true));
+        phase = 2;
+        var begun = false;
+        var applied = false;
+        host.StopsWhenAsked();
+        host.Start();
+        processes.OnStart = () => host.Start();
+
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => manager.StopAndApplyAsync(
+            () => begun = true, () => applied = true, Probe, waitForFiles: false, fileBudget: budget));
+
+        Assert.Contains("pid 42", failed.Message, StringComparison.Ordinal);
+        Assert.False(begun);
+        Assert.False(applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Started);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Inconclusive_scans_are_retried_at_most_three_times_before_a_normal_stop_and_apply(bool alwaysUnknown)

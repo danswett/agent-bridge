@@ -924,7 +924,8 @@ controls consume that same contract; this extraction does not disable or remove 
     using the injected clock. A check begun within the confirmed-holder release wait may finish
     afterwards, by no more than one retry group. Without a confirmed holder after those attempts, log the inconclusive
     result and continue with the normal host stop and install, not a file-holder refusal.
-    This is not a clear scan: the fresh gates before stop and handoff still run. A previously
+    An inconclusive result invalidates any earlier cached clear scan, so the next gate cannot
+    reuse it even when the locked-file set is unchanged. The fresh gates before stop and handoff still run. A previously
     confirmed holder remains blocking until a completed clear scan releases it. A SYSTEM service
     is named even when its image is unreadable; refusals include process/service name and PID,
     never the absolute image path. Verify a confirmed external holder's association with one installation file
