@@ -4,6 +4,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
+[Trait("Category", "Process")]
 public sealed class WeeklyReportWorkflowTests
 {
     static readonly YamlMappingNode Workflow = Load();
