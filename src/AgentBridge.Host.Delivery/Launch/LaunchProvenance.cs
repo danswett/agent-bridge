@@ -21,7 +21,7 @@ internal sealed class LaunchProvenance
     readonly HashSet<Guid> superseding = [];
     bool unavailable;
     // Role: the launch's own role name (a coordinator's role, #4318), kept so a later caller is judged by what was recorded, never by a name.
-    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false);
+    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false);
 
     // How long a fleet reservation that never got a process counts against the caps: the longest follow window (a folder-trust question waits up to 30 minutes)
     // plus 10 minutes. After it the row stays (so an unregistered process that is still running is never adoptable) but no longer counts, which is also how a restart
@@ -57,7 +57,7 @@ internal sealed class LaunchProvenance
 
     // supersedes: a fleet worker resumed in place (#4318): its earlier records go when this one is bound, and only if every one of
     // them is a fleet launch (a session a person ever launched is never taken over).
-    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null)
+    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null, bool agentOrigin = false)
     {
         lock (gate)
         {
@@ -70,7 +70,7 @@ internal sealed class LaunchProvenance
                 { throw new InvalidOperationException("refused: only a fleet launch's own session is resumed in place"); }
                 superseding.Add(request);
             }
-            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope);
+            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet");
             Save();
         }
     }
@@ -91,7 +91,7 @@ internal sealed class LaunchProvenance
             { return $"fleet launch limit: {limits.PerHour} an hour on this machine; the next slot opens when the oldest of them is an hour old (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
             if (fleet.Count(o => o.RecoveryPending || o.Process is null || o.Session.Length > 0 && processOf(o.Session) == o.Process) >= limits.Live)
             { return $"fleet launch limit: {limits.Live} live fleet workers on this machine; one must end first (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
-            origins[request] = new(session, null, "fleet", role, now, Depth: 1, SessionRole: sessionRole, DisplayRole: displayRole);
+            origins[request] = new(session, null, "fleet", role, now, Depth: 1, SessionRole: sessionRole, DisplayRole: displayRole, AgentOrigin: true);
             Save();
             return null;
         }
@@ -122,7 +122,7 @@ internal sealed class LaunchProvenance
         {
             Check();
             var earlier = origins.GetValueOrDefault(request);
-            var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole, Scope: earlier?.Scope, RecoveryPending: earlier?.RecoveryPending ?? false);
+            var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole, Scope: earlier?.Scope, RecoveryPending: earlier?.RecoveryPending ?? false, AgentOrigin: earlier?.AgentOrigin ?? false);
             if (origins.GetValueOrDefault(request) == origin) { return; }
             origins[request] = origin;
             if (superseding.Remove(request))
@@ -130,6 +130,15 @@ internal sealed class LaunchProvenance
                 foreach (var old in origins.Where(e => e.Key != request && string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).Select(e => e.Key).ToList()) { origins.Remove(old); }
             }
             Save();
+        }
+    }
+
+    public bool Matches(Guid request, string session, SessionProcess process)
+    {
+        lock (gate)
+        {
+            Check();
+            return origins.TryGetValue(request, out var origin) && origin.Session == session && origin.Process == process;
         }
     }
 
@@ -157,7 +166,17 @@ internal sealed class LaunchProvenance
     public bool IsAgentLaunched(string session, SessionProcess? process)
     {
         lock (gate) { return Contains(session, process) && origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase))
-            .All(o => (o.Grant == "fleet" || o.Depth > 0) && o.Process == process); }
+            .All(o => (o.Grant == "fleet" || o.AgentOrigin) && o.Process == process); }
+    }
+
+    // Unknown resume depth is deliberately nonzero, but cannot establish who started the session.
+    public bool AgentOriginKept(string session)
+    {
+        lock (gate)
+        {
+            var mine = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
+            return !unavailable && mine.Length > 0 && mine.All(o => o.Process is not null && (o.Grant == "fleet" || o.AgentOrigin));
+        }
     }
 
     public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending)

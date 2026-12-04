@@ -53,7 +53,7 @@ public sealed class SessionService
     public SessionDrivers? Drivers { get; init; }
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Fleet.FleetNames? FleetNames { get; init; }
-    internal Func<string, SessionQueue>? PendingQueue { get; init; }
+    internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
@@ -128,6 +128,8 @@ public sealed class SessionService
     // Throws, so the caller refuses, when the record is unfinished or unreadable.
     internal bool IsFleetWorker(string session) => launcher?.IsFleetWorker(session, source.ProcessOf(session)) == true;
     internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
+    internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
+        new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal bool HoldRecoveryTree(Fleet.Grants.StopTarget target, bool pending) => launcher?.HoldRecoveryTree(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt), pending) == true;
     internal Fleet.Grants.StopTarget? GrantTarget(string session) => source.Get(session) is not null
@@ -369,7 +371,17 @@ public sealed class SessionService
                     var session = source.Get(id);
                     if (session is null) { return new { missing = true }; }
                     if (String(data, "include") != "queue") { return session; }
-                    var queue = PendingQueue?.Invoke(id) ?? SessionQueue.Unavailable;
+                    string? Option(string name)
+                    {
+                        if (!data.TryGetProperty(name, out var value) || value.ValueKind == JsonValueKind.Null) { return null; }
+                        if (value.ValueKind != JsonValueKind.String || value.GetString() is not { Length: > 0 and <= 256 } text)
+                        { throw new ArgumentException(name + " must be a nonempty string of at most 256 characters"); }
+                        return text;
+                    }
+                    var cursor = Option("queueCursor"); var request = Option("queueRequest");
+                    if (cursor is not null && request is not null || request is not null && !Guid.TryParseExact(request, "D", out _))
+                    { throw new ArgumentException("queueRequest must be a UUID and cannot accompany queueCursor"); }
+                    var queue = PendingQueue?.Invoke(id, cursor, request) ?? SessionQueue.Unavailable;
                     return SessionBudget.Fit(session, SessionBudget.MaxSessionBytes - ProtocolJson.ByteCount(queue) - 16)
                         with { Queue = queue };
                 }

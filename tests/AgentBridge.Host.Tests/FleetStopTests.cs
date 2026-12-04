@@ -109,6 +109,76 @@ public sealed class FleetStopTests : IDisposable
             signPoint = AgentBridge.Roster.Codec.Base64Url([4, .. q.X!, .. q.Y!]) }, ProtocolJson.Options);
     }
 
+    [Theory]
+    [InlineData("none")]
+    [InlineData("child")]
+    [InlineData("orphan")]
+    [InlineData("unknown")]
+    [InlineData("mixed-unrelated")]
+    public async Task Tree_exit_checks_held_children_and_rescans_after_termination_for_late_children(string late)
+    {
+        var root = new TreeMember(700, started);
+        var child = new TreeMember(701, started.AddTicks(1));
+        var newborn = new TreeMember(702, started.AddTicks(2));
+        var parents = new Dictionary<int, int> { [701] = 700, [800] = 799 };
+        using var tree = new ProcessTree(root, () => new(parents),
+            pid => HeldOpen.Of(pid == 701 ? child : newborn), pid => parents.GetValueOrDefault(pid),
+            pid => pid == 800 ? started.AddTicks(-1)
+                : late == "unknown" || pid == 703 ? null : started.AddTicks(2));
+        Assert.True(tree.CaptureTree().Complete);
+        root.Exited = true;
+        Assert.False(await tree.WaitForExitAsync(TimeSpan.Zero));
+        root.AfterTerminate = () =>
+        {
+            if (late != "none") { parents[702] = late == "child" ? 701 : 799; }
+            if (late == "mixed-unrelated") { parents[703] = 799; }
+        };
+        Assert.True(tree.TerminateTree(() => true).Complete);
+        Assert.Equal(late == "none", await tree.WaitForExitAsync(TimeSpan.Zero));
+        Assert.False(newborn.Exited);
+    }
+    sealed class TreeMember(int id, DateTimeOffset startedAt) : IHeldProcess
+    {
+        public int Id => id;
+        public DateTimeOffset StartedAt => startedAt;
+        public bool Exited;
+        public Action? AfterTerminate;
+        public Task<bool> WaitForExitAsync(TimeSpan timeout) => Task.FromResult(Exited);
+        public string? Terminate() { Exited = true; AfterTerminate?.Invoke(); return null; }
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task An_uncaptured_tree_keeps_ordinary_stop_root_only()
+    {
+        var root = new TreeMember(700, started);
+        using var tree = new ProcessTree(root, () => throw new Exception("must not enumerate"),
+            _ => throw new Exception("must not open children"), _ => null, _ => null);
+        Assert.False(await tree.WaitForExitAsync(TimeSpan.Zero));
+        Assert.False(((IHeldProcess)root).CaptureTree().Complete);
+        Assert.False(((IHeldProcess)root).TerminateTree(() => true).Complete);
+        Assert.Null(tree.Terminate());
+        Assert.True(await tree.WaitForExitAsync(TimeSpan.Zero));
+    }
+
+    [Theory]
+    [InlineData("unreadable")]
+    [InlineData("unknown-start")]
+    [InlineData("unknown-root")]
+    [InlineData("denied")]
+    public async Task An_incomplete_or_unauthorized_tree_never_terminates(string problem)
+    {
+        var root = new TreeMember(700, problem == "unknown-root" ? default : started);
+        var child = new TreeMember(701, problem == "unknown-start" ? default : started.AddTicks(1));
+        using var tree = new ProcessTree(root, () => new() { [701] = 700 },
+            _ => problem == "unreadable" ? HeldOpen.Refused("fixture") : HeldOpen.Of(child), _ => 700, _ => null);
+        Assert.False(tree.TerminateTree(() => problem != "denied").Complete);
+        Assert.False(root.Exited);
+        Assert.False(child.Exited);
+        root.Exited = child.Exited = true;
+        if (problem != "denied") { Assert.False(await tree.WaitForExitAsync(TimeSpan.Zero)); }
+    }
+
     [Fact]
     public async Task A_remote_end_without_a_grant_is_refused_even_when_the_launch_record_would_let_a_local_agent_end_it()
     {
@@ -917,18 +987,20 @@ public sealed class FleetStopTests : IDisposable
     void Hung(AttentionKind kind = AttentionKind.NotResponding) => source.Sessions[0] = source.Sessions[0] with
     { Status = SessionStatus.Working, Attention = new Attention { Kind = kind, Since = started, Agent = AgentKind.Copilot } };
     string ProvenancePath => Path.Combine(f.Root, "recovery-provenance.json");
-    FleetStopCommands Recorded(string kind = "fleet")
+    FleetStopCommands Recorded(string kind = "fleet", Action? committed = null)
     {
         var record = new LaunchProvenance(ProvenancePath, _ => { });
         var request = launch;
         if (kind != "missing")
         {
-            record.Preparing(request, id, kind == "fleet" ? "fleet" : null, depth: kind == "person" ? 0 : 1);
+            record.Preparing(request, id, kind == "fleet" ? "fleet" : null, depth: kind == "person" ? 0 : record.DepthKept(id),
+                agentOrigin: kind == "grant");
             if (kind != "unfinished") { record.Bound(request, id, new(kind == "mismatch" ? 701 : 700, started)); }
         }
         // Only provenance is exercised: no starter, locator or agent is invoked.
         var launcher = new LaunchService(deliveryGate, source, probe, injector, null!, null!, null!,
             new() { CopilotHome = f.CopilotHome, ClaudeHome = f.Root, CodexHome = f.Root, ProvenanceFile = ProvenancePath });
+        launcher.RegistryMetadataCommitted += committed;
         return Provenance((_, _) => false, launcher: launcher);
     }
     [Theory]
@@ -937,7 +1009,8 @@ public sealed class FleetStopTests : IDisposable
     [InlineData("missing", "refused")]
     [InlineData("unfinished", "refused")]
     [InlineData("mismatch", "refused")]
-    public async Task Recovery_uses_the_actual_grant_launch_depth_and_exact_durable_binding(string kind, string outcome)
+    [InlineData("unknown-resume", "refused")]
+    public async Task Recovery_requires_positive_agent_origin_and_exact_durable_binding(string kind, string outcome)
     {
         Own(); Hung();
         Assert.Equal(outcome, (await End(Recorded(kind))).Outcome);
@@ -952,36 +1025,73 @@ public sealed class FleetStopTests : IDisposable
         Assert.Equal(("unconfirmed", 1), (receipt.Outcome, counters.Read(grant.Id, 1).Usage!.Live));
     }
     [Theory]
-    [InlineData("none")]
+    [InlineData("ended")]
     [InlineData("child")]
-    [InlineData("orphan")]
-    [InlineData("unknown")]
-    public async Task Tree_exit_checks_held_children_and_rescans_after_termination_for_late_children(string late)
+    [InlineData("revoked")]
+    [InlineData("trust")]
+    [InlineData("excluded")]
+    [InlineData("pid")]
+    [InlineData("unproven")]
+    public async Task An_exited_root_leaving_discovery_keeps_held_child_cleanup_authorized_or_unconfirmed(string change)
     {
-        var root = new TreeMember(700, started);
-        var child = new TreeMember(701, started.AddTicks(1));
-        var newborn = new TreeMember(702, started.AddTicks(2));
-        var parents = new Dictionary<int, int> { [701] = 700 };
-        using var tree = new ProcessTree(root, () => new(parents),
-            pid => HeldOpen.Of(pid == 701 ? child : newborn), pid => parents.GetValueOrDefault(pid),
-            _ => late == "unknown" ? null : started.AddTicks(2));
-        Assert.True(tree.CaptureTree().Complete);
-        root.Exited = true;
-        Assert.False(await tree.WaitForExitAsync(TimeSpan.Zero));
-        root.AfterTerminate = () => { if (late != "none") { parents[702] = late == "child" ? 701 : 799; } };
-        Assert.True(tree.TerminateTree(() => true).Complete);
-        Assert.Equal(late == "none", await tree.WaitForExitAsync(TimeSpan.Zero));
-        Assert.False(newborn.Exited);
+        Own(); Hung();
+        control.ProvesRootExit = change != "unproven";
+        control.BeforeWait = () =>
+        {
+            source.Sessions.Clear(); source.Binding = _ => null;
+            f.Processes.Exit(AgentKind.Copilot, 700);
+            if (change == "revoked") { Assert.True(store.Revoke(grant.Id, 1).Usable); }
+            if (change == "trust") { stops.LaunchHeld = _ => "folder trust"; }
+            if (change == "excluded") { Settings(excluded: true); }
+            if (change == "pid") { source.Binding = _ => new(700, started.AddSeconds(1)); }
+        };
+        // The first wait must observe the still-live child before termination can end it.
+        control.TreeExited = false;
+        control.BeforeTree = () => control.TreeExited = change == "ended";
+        var request = Guid.NewGuid();
+        var receipt = await End(Recorded(), request);
+        Assert.Equal((change == "ended" ? "ended" : "unconfirmed", change == "ended" ? null : "still-running"),
+            (receipt.Outcome, receipt.Reason));
+        Assert.Equal((1, change is "ended" or "child" ? 1 : 0), (injector.Calls, control.Trees));
+        Assert.Contains(GateAuditProjection.Load(Folder).Rows, r => r.Request == request.ToString() && r.Gate?.Phase == "terminal" && r.Outcome == receipt.Outcome);
     }
-    sealed class TreeMember(int id, DateTimeOffset startedAt) : IHeldProcess
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Recovery_that_cannot_capture_or_audit_does_not_hold_capacity_without_dispatch(bool auditFailure)
     {
-        public int Id => id;
-        public DateTimeOffset StartedAt => startedAt;
-        public bool Exited;
-        public Action? AfterTerminate;
-        public Task<bool> WaitForExitAsync(TimeSpan timeout) => Task.FromResult(Exited);
-        public string? Terminate() { Exited = true; AfterTerminate?.Invoke(); return null; }
-        public void Dispose() { }
+        Own(); Hung();
+        var handler = Recorded();
+        control.TreeComplete = auditFailure;
+        var auditFolder = Path.Combine(Folder, AgentAuditLog.FolderName);
+        Directory.CreateDirectory(auditFolder);
+        using (var locked = auditFailure ? new FileStream(Path.Combine(auditFolder,
+            $"agents-{DateTimeOffset.UtcNow:yyyy-MM-dd}.jsonl"), FileMode.Open, FileAccess.Read, FileShare.Read) : null)
+        { Assert.Equal("refused", (await End(handler)).Outcome); }
+        Assert.Equal((0, 0), (injector.Calls, control.Trees));
+        new LaunchProvenance(ProvenancePath, _ => { }).Preparing(launch, id, "fleet");
+        Assert.True(counters.Reconcile(grant.Id, _ => new(null), _ => new(GrantProcessStatus.Exited)).Accepted);
+        Assert.Equal(0, counters.Read(grant.Id, 1).Usage!.Live);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Recovery_denied_after_its_durable_intent_is_unconfirmed_even_without_typing(bool question)
+    {
+        Own(); Hung();
+        var held = false;
+        var handler = Recorded(committed: () => held = true);
+        source.LookedUp = () =>
+        {
+            if (!held) { return; }
+            if (question) { stops.LaunchHeld = _ => "folder trust"; }
+            else { source.Sessions[0] = source.Sessions[0] with { Attention = null }; }
+        };
+        var receipt = await End(handler);
+        Assert.Equal(("unconfirmed", "still-running", 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
+        Assert.Throws<InvalidOperationException>(() => new LaunchProvenance(ProvenancePath, _ => { }).Preparing(launch, id, "fleet"));
+        Assert.True(counters.Reconcile(grant.Id, _ => new(null), _ => new(GrantProcessStatus.Exited)).Accepted);
+        Assert.Equal(1, counters.Read(grant.Id, 1).Usage!.Live);
     }
     [Theory]
     [InlineData(AttentionKind.Error, true)]
@@ -1040,15 +1150,26 @@ public sealed class FleetStopTests : IDisposable
             if (change == "background") { source.Sessions[0] = source.Sessions[0] with { BackgroundUnaged = new Background { Shells = 1 } }; }
         }
         if (change == "tree-check") { control.BeforeTree = Change; } else { control.BeforeWait = Change; }
-        Assert.Equal("refused", (await End(handler)).Outcome);
+        var receipt = await End(handler);
+        Assert.Equal(("unconfirmed", "still-running"), (receipt.Outcome, receipt.Reason));
         Assert.Equal((1, 0), (injector.Calls, control.Terminations));
     }
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Unproven_tree_exit_or_tree_failure_is_audited_unconfirmed_and_keeps_capacity(bool failure)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Unproven_tree_exit_or_tree_failure_is_audited_unconfirmed_and_keeps_capacity(bool failure, bool unbound)
     {
-        Own(); Hung();
+        if (unbound)
+        {
+            grant = grant with { Id = Guid.NewGuid(), StopTargets = [Target] };
+            Assert.True(store.Issue(grant).Usable);
+            Assert.True(counters.Reserve(grant.Id, 1, launch, grant.Subjects[0], new('b', 64)).Accepted);
+            if (failure) { Assert.True(counters.Abandon(launch, false).Accepted); }
+        }
+        else { Own(); }
+        Hung();
         control.ExitOnTyping = false;
         control.TreeExited = false;
         control.TerminationFailure = failure ? "fixture tree failure" : null;
@@ -1061,7 +1182,7 @@ public sealed class FleetStopTests : IDisposable
         followed.Bound(launch, id, new(700, started));
         Assert.Throws<InvalidOperationException>(() => followed.Preparing(launch, id, "fleet"));
         var restarted = new GrantCounters(new(Folder, key, new(Folder), grant.Scope));
-        Assert.True(restarted.Reconcile(grant.Id, _ => new(null), _ => new(GrantProcessStatus.Exited)).Accepted);
+        Assert.True(restarted.Reconcile(grant.Id, _ => new(Target), _ => new(GrantProcessStatus.Exited)).Accepted);
         Assert.Equal(1, restarted.Read(grant.Id, 1).Usage!.Live);
         Assert.Equal(GrantCounterProblem.Live, restarted.Reserve(grant.Id, 1, Guid.NewGuid(), grant.Subjects[0], new('c', 64), new(3, 3, 1)).Problem);
         Assert.Contains("1 live", new LaunchProvenance(ProvenancePath, _ => { }).ReserveFleet(Guid.NewGuid(), "next", null,
@@ -1069,7 +1190,7 @@ public sealed class FleetStopTests : IDisposable
     }
     [Theory]
     [InlineData(true, "ended")]
-    [InlineData(false, "unconfirmed")]
+    [InlineData(false, "refused")]
     public async Task Proven_tree_exit_overrides_a_termination_diagnostic_only_when_the_whole_tree_was_bound(bool complete, string outcome)
     {
         Own(); Hung();
@@ -1171,7 +1292,7 @@ public sealed class FleetStopTests : IDisposable
     {
         public bool Exited, GoneOnSecond, ExitOnTyping = true, ExitOnTermination = true;
         public int Terminations, Trees, Opens, Captures;
-        public bool TreeExited = true, TreeComplete = true;
+        public bool TreeExited = true, TreeComplete = true, ProvesRootExit = true;
         public Action? Before, BeforeWait, BeforeTree;
         public string? TerminationFailure;
         public HeldOpen Open(int pid, DateTimeOffset at)
@@ -1183,6 +1304,7 @@ public sealed class FleetStopTests : IDisposable
         sealed class Held(Control owner, int pid) : IHeldProcess
         {
             public int Id => pid;
+            public bool RootExited => owner.ProvesRootExit && owner.Exited;
             public Task<bool> WaitForExitAsync(TimeSpan timeout)
             { owner.BeforeWait?.Invoke(); return Task.FromResult(owner.Exited && (owner.Trees == 0 && owner.Captures == 0 || owner.TreeExited)); }
             public ProcessTreeTermination CaptureTree() { owner.Captures++; return new(owner.TreeComplete, null); }

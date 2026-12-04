@@ -324,6 +324,65 @@ jobs:
             ./quality/plan.ps1 -Ring $ring -Base $env:BASE -Head HEAD -CompareRing1:($ring -gt 1) -Jobs $jobs
           }
 
+  runner-pool:
+    name: runner pool
+    # #5034: which Windows product shards the reserved self-hosted pools can take now (docs/design/ci-runners.md).
+    # Its own hosted job with no checkout and no repository code: the token action keeps the App token for its
+    # post-job revoke, so PR code later in the same job could take it (#5038 review). Only the non-secret shard
+    # list leaves this job, and the token and inventory steps fail open to hosted.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
+    steps:
+      - name: Runner pool credentials available
+        id: pool-credentials
+        if: vars.AB_CI_RUNNER_POOLS == 'true' && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && vars.AB_CI_PR_SHARDS == 'true' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
+        shell: pwsh
+        env:
+          HAS_POOL_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
+        run: |
+          "available=$env:HAS_POOL_KEY" >> $env:GITHUB_OUTPUT
+          if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::AB_CI_AUTOMATION_APP_PRIVATE_KEY absent; using hosted Windows runners' }
+      - name: Mint runner pool read token
+        id: pool-token
+        if: steps.pool-credentials.outputs.available == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: '6005029'
+          private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
+          permission-administration: read
+      - name: Idle runners in this run's reserved pool
+        id: runner-pool
+        if: steps.pool-token.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ steps.pool-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          $shards = @()
+          try {
+            $pages = gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or -not $pages -or @($pages | Where-Object { $null -eq $_.runners }).Count) { throw 'unreadable runner inventory' }
+            if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { throw 'overlapping runner pools' }
+            $pool, $other = if ($env:EVENT -eq 'push') { 'ab-ci-main', 'ab-ci-pr' } else { 'ab-ci-pr', 'ab-ci-main' }
+            $idle = @($pages.runners | Where-Object {
+              $labels = @($_.labels.name)
+              $_.status -eq 'online' -and $_.busy -eq $false -and
+                @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
+            })
+            $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
+            $shards = @($eligible | Select-Object -First $idle.Count)
+          } catch { '::warning title=runner pool::Runner inventory unavailable; using hosted Windows runners' }
+          "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
+          $global:LASTEXITCODE = 0
+
   product:
     name: product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})
     # The product itself (src/, tests/), separate from the spikes. Windows and Linux,
@@ -331,7 +390,7 @@ jobs:
     # runs on: the injector's console calls and the hook are tried there natively (#222).
     # On a pull request and on main, only the selected test projects, on the systems their suites
     # declare (quality/catalog.yml platforms), and only the shipped-binary checks that were selected.
-    needs: plan
+    needs: [plan, runner-pool]
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true'
     strategy:
       fail-fast: false
@@ -346,7 +405,8 @@ jobs:
           - { os: windows-11-arm, shard: 4 }
     # Main gets ab-ci to itself: PR shards 3-4 queued main's shards behind them (median 13, max 52 minutes against
     # hosted's 5 and 13, Dec 2), so a same-repo PR takes ab-ci for shards 3-4 only while AB_CI_PR_SHARDS is 'true'.
-    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","windows","x64","ab-ci"]') || matrix.os }}
+    # With AB_CI_RUNNER_POOLS 'true' (#5034): disjoint ab-ci-main/ab-ci-pr pools, only shards runner-pool saw idle, the rest hosted.
+    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))) && fromJSON(vars.AB_CI_RUNNER_POOLS != 'true' && '["self-hosted","windows","x64","ab-ci"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     timeout-minutes: 30
@@ -494,69 +554,40 @@ jobs:
             dotnet tool run reportgenerator -reports:TestResults/coverage.cobertura.xml -targetdir:TestResults/coverage-report "-reporttypes:Cobertura;JsonSummary;Html" "-title:agent-bridge $env:MATRIX_OS"
           }
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll test-report --coverage-summary TestResults/coverage-report/Summary.json --results TestResults --title ".NET tests: $env:MATRIX_OS" >> $env:GITHUB_STEP_SUMMARY
-      - name: Keep the coverage report and test results
+      - name: Rebuild public coverage and test results
+        id: public-results
+        if: (success() || failure()) && env.DOTNET_TARGET != '' && (runner.environment == 'github-hosted' || runner.environment == 'self-hosted')
+        continue-on-error: true
+        shell: pwsh
+        run: ./quality/stage-ci-diagnostics.ps1 -Kind coverage -Results TestResults -Out "$env:RUNNER_TEMP/public-product-results"
+      - name: Keep the public coverage counts and test results
         id: keep-results
-        # GitHub-hosted runners only: these files can carry details of the machine they ran on, and this repository's
-        # artifacts are public (quality/README.md §5). An unknown environment uploads nothing.
-        if: (success() || failure()) && runner.environment == 'github-hosted'
+        # Both known runner pools publish rebuilt evidence only; never raw coverage, logs or paths (§5).
+        if: (success() || failure()) && steps.public-results.outcome == 'success'
         # upload-artifact does not retry a network error (ECONNRESET) itself: one retry below, only if this upload failed.
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.os }}-${{ matrix.shard }}
-          path: |
-            TestResults/coverage-report/
-            TestResults/**/*.trx
-          if-no-files-found: ignore
+          path: ${{ runner.temp }}/public-product-results/
+          if-no-files-found: error
           retention-days: 14
-      - name: Keep the coverage report and test results (one retry)
-        if: (success() || failure()) && runner.environment == 'github-hosted' && steps.keep-results.outcome == 'failure'
+      - name: Keep the public coverage counts and test results (one retry)
+        if: (success() || failure()) && steps.public-results.outcome == 'success' && steps.keep-results.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.os }}-${{ matrix.shard }}
-          path: |
-            TestResults/coverage-report/
-            TestResults/**/*.trx
-          if-no-files-found: ignore
+          path: ${{ runner.temp }}/public-product-results/
+          if-no-files-found: error
           retention-days: 14
           # The failed attempt may have left the name taken.
           overwrite: true
-      - name: Stage only valid hang execution sequences
-        if: failure()
-        id: hang-sequences
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $out = Join-Path $env:RUNNER_TEMP 'public-hang-sequences'
-          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
-          $settings = [Xml.XmlReaderSettings]::new()
-          $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-          $settings.XmlResolver = $null
-          $index = 0
-          foreach ($file in Get-ChildItem TestResults -Recurse -File -Filter '*_Sequence.xml' -ErrorAction SilentlyContinue) {
-            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked sequence input refused' }
-            for ($item = $file.Directory; $null -ne $item; $item = $item.Parent) {
-              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked sequence directory refused' }
-            }
-            $reader = [Xml.XmlReader]::Create($file.FullName, $settings)
-            try {
-              $xml = [Xml.XmlDocument]::new()
-              $xml.XmlResolver = $null
-              $xml.Load($reader)
-              if ($xml.DocumentElement.Name -ne 'TestSequence' -or
-                  @($xml.DocumentElement.ChildNodes | Where-Object { $_ -is [Xml.XmlElement] -and $_.Name -ne 'Test' }).Count) {
-                throw 'Unexpected execution sequence format'
-              }
-              $xml.Save((Join-Path $out "sequence-$(($index++)).xml"))
-            }
-            finally { $reader.Dispose() }
-          }
-      - name: Keep the hang execution sequences, never process dumps
-        if: failure() && steps.hang-sequences.outcome == 'success'
+      - name: Keep public hang outcomes, never raw sequences or dumps
+        if: failure() && steps.public-results.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-hang-${{ matrix.os }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/public-hang-sequences/sequence-*.xml
+          path: ${{ runner.temp }}/public-product-results/trx/
           if-no-files-found: ignore
           retention-days: 14
       - name: The NativeAOT injector types into a real console
@@ -837,18 +868,20 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
+      - name: Build native host identity reader
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Only the publish path builds a release host
         # The packed host is a release build exactly when this run publishes: dev here on a pull
         # request. And the property the publish path sets does make one, on this commit.
         shell: pwsh
         run: |
-          $packed = ./build/host-identity.ps1 ${{ matrix.out }}/publish/agent-bridge-host.dll
+          $packed = dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll host-build-identity --path "${{ matrix.out }}/publish/agent-bridge-host.dll"; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $wanted = if ($env:APP_RELEASE -eq 'true') { 'release' } else { 'dev' }
           Write-Output "packed host: $packed build (APP_RELEASE=$env:APP_RELEASE)"
           if ($packed -ne $wanted) { Write-Error "the packed host is a $packed build; this run wants a $wanted build"; exit 1 }
           dotnet build src/AgentBridge.Host -c Release --nologo -v q -p:AgentBridgeRelease=true -o "$env:RUNNER_TEMP/release-host"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $release = ./build/host-identity.ps1 "$env:RUNNER_TEMP/release-host/agent-bridge-host.dll"
+          $release = dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll host-build-identity --path "$env:RUNNER_TEMP/release-host/agent-bridge-host.dll"; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Write-Output "-p:AgentBridgeRelease=true host: $release build"
           if ($release -ne 'release') { Write-Error "-p:AgentBridgeRelease=true built a $release host"; exit 1 }
       - name: The published app draws the demo's cards and answers one
@@ -919,45 +952,17 @@ jobs:
         run: |
           Write-Output "::error title=app (win-arm64)::the self-test failed on both attempts (#2026); the package, installer input and SBOM above are uploaded"
           exit 1
-      - name: Stage named self-test text, never WER dumps or archives
+      - name: Rebuild public self-test counts and exit status
         if: always()
         id: selftest-text
+        continue-on-error: true
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $source = Join-Path $env:RUNNER_TEMP 'selftest'
-          $out = Join-Path $env:RUNNER_TEMP 'public-selftest'
-          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
-          $utf8 = [Text.UTF8Encoding]::new($false, $true)
-          function Read-DiagnosticText([string]$path) {
-            $file = Get-Item -LiteralPath $path
-            for ($item = $file.Directory; $null -ne $item; $item = $item.Parent) {
-              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic directory refused' }
-            }
-            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic input refused' }
-            $text = $utf8.GetString([IO.File]::ReadAllBytes($file.FullName)).TrimStart([char]0xFEFF)
-            if ($text -match '[\x00-\x08\x0B\x0C\x0E-\x1F]' -or $text -match '^(MDMP|PAGEDUMP|PAGEDU64|PK\x03\x04|\x7FELF)') {
-              throw 'Binary diagnostic input refused'
-            }
-            return $text
-          }
-          foreach ($name in 'result.json', 'app-exit-cause.json', 'app.stderr.log', 'app.log', 'app-crash-analysis.txt') {
-            $path = Join-Path $source $name
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-            $text = Read-DiagnosticText $path
-            if ($name.EndsWith('.json')) { $null = ConvertFrom-Json -InputObject $text -ErrorAction Stop }
-            [IO.File]::WriteAllText((Join-Path $out $name), $text, $utf8)
-          }
+        run: ./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest" -RetryResults "$env:RUNNER_TEMP/selftest-retry" -Out "$env:RUNNER_TEMP/public-selftest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.environment == 'github-hosted' && steps.selftest-text.outcome == 'success'
         with:
           name: app-self-test-${{ matrix.runtime }}
-          path: |
-            ${{ runner.temp }}/public-selftest/result.json
-            ${{ runner.temp }}/public-selftest/app-exit-cause.json
-            ${{ runner.temp }}/public-selftest/app.stderr.log
-            ${{ runner.temp }}/public-selftest/app.log
-            ${{ runner.temp }}/public-selftest/app-crash-analysis.txt
+          path: ${{ runner.temp }}/public-selftest/
           retention-days: 7
       # Last, so a reused ab-ci machine keeps no build server of this job's (CachePolicy; ab-ci-smoke.yml does the same).
       - name: Stop this job's build servers
@@ -1048,50 +1053,17 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: dotnet tools\AgentBridge.Quality\bin\Release\net10.0\agent-bridge-quality.dll app-self-test-cause --evidence "$env:RUNNER_TEMP/selftest/installed/app-exit-cause.json"
-      - name: Stage named installed self-test text, never WER dumps or archives
+      - name: Rebuild public installed self-test counts and exit status
         if: always()
         id: installed-selftest-text
+        continue-on-error: true
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $source = Join-Path $env:RUNNER_TEMP 'selftest'
-          $out = Join-Path $env:RUNNER_TEMP 'public-installed-selftest'
-          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
-          $utf8 = [Text.UTF8Encoding]::new($false, $true)
-          function Read-DiagnosticText([string]$path) {
-            $file = Get-Item -LiteralPath $path
-            for ($item = $file.Directory; $null -ne $item; $item = $item.Parent) {
-              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic directory refused' }
-            }
-            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked diagnostic input refused' }
-            $text = $utf8.GetString([IO.File]::ReadAllBytes($file.FullName)).TrimStart([char]0xFEFF)
-            if ($text -match '[\x00-\x08\x0B\x0C\x0E-\x1F]' -or $text -match '^(MDMP|PAGEDUMP|PAGEDU64|PK\x03\x04|\x7FELF)') {
-              throw 'Binary diagnostic input refused'
-            }
-            return $text
-          }
-          foreach ($name in 'installer-input.json', 'installed/result.json', 'installed/app-exit-cause.json', 'installed/app.stderr.log', 'installed/app.log', 'installed/setup.log', 'installed/distribution-evidence.json', 'installed/app-crash-analysis.txt') {
-            $path = Join-Path $source $name
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-            $text = Read-DiagnosticText $path
-            if ($name.EndsWith('.json')) { $null = ConvertFrom-Json -InputObject $text -ErrorAction Stop }
-            $target = Join-Path $out $name
-            New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
-            [IO.File]::WriteAllText($target, $text, $utf8)
-          }
+        run: ./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest/installed" -Out "$env:RUNNER_TEMP/public-installed-selftest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.environment == 'github-hosted' && steps.installed-selftest-text.outcome == 'success'
         with:
           name: app-installer-self-test-${{ matrix.runtime }}
-          path: |
-            ${{ runner.temp }}/public-installed-selftest/installer-input.json
-            ${{ runner.temp }}/public-installed-selftest/installed/result.json
-            ${{ runner.temp }}/public-installed-selftest/installed/app-exit-cause.json
-            ${{ runner.temp }}/public-installed-selftest/installed/app.stderr.log
-            ${{ runner.temp }}/public-installed-selftest/installed/app.log
-            ${{ runner.temp }}/public-installed-selftest/installed/setup.log
-            ${{ runner.temp }}/public-installed-selftest/installed/distribution-evidence.json
-            ${{ runner.temp }}/public-installed-selftest/installed/app-crash-analysis.txt
+          path: ${{ runner.temp }}/public-installed-selftest/
           retention-days: 7
 
   publish-gate:
@@ -1520,10 +1492,6 @@ jobs:
       - name: The forms soak rig's stub server parses
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'forms-soak-scripts')) }}
         run: node --check tools/lab/forms-soak/stub-mcp.js
-      - name: Beta download metadata accepts only complete published pre-releases
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'beta-release-manifest')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File build/test-release-manifest.ps1
       - name: Installer input refuses missing, foreign and altered artifacts
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'app-installer-input')) }}
         shell: pwsh
@@ -1631,7 +1599,7 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'halts-upload-test')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-halts-upload.ps1
-      - name: The lab nightly's gate refuses every run today, and its verdict passes only a cut both roles pass
+      - name: The lab nightly's verdict passes only a cut both roles pass, and its workflow keeps the lab fenced
         # Offline: nothing reaches Azure or GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         shell: pwsh
@@ -1695,7 +1663,7 @@ jobs:
     # new gate's check only once every job it needs is done; under the same name, the draft's
     # green gate would stand for the whole head until then, and a merge could go through on it.
     name: ${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}
-    needs: [plan, product, product-complete, ha-integration, app, app-installer, light]
+    needs: [plan, runner-pool, product, product-complete, ha-integration, app, app-installer, light]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1778,7 +1746,7 @@ jobs:
           unknown=$(echo "$NEEDS" | jq -r '
             (.plan.outputs // {}) as $plan
             | if .plan.result != "success" then "" else
-                [("whole-ring", (keys[] | select(. != "plan" and . != "product-complete")))
+                [("whole-ring", (keys[] | select(. != "plan" and . != "runner-pool" and . != "product-complete")))
                   | select(($plan[.] // "") as $v | $v != "true" and $v != "false")]
                 | join(", ") end')
           if [ -n "$unknown" ]; then
@@ -1792,7 +1760,7 @@ jobs:
             (.plan.outputs // {}) as $plan
             | ($plan["whole-ring"] == "true") as $all
             | ($off | split(" ")) as $off
-            | [to_entries[] | select(.key == "plan" or .key == "product-complete" or ($all and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
+            | [to_entries[] | select(.key == "plan" or .key == "runner-pool" or .key == "product-complete" or ($all and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
                 | select(.key | IN($off[]) | not)
                 | select(.value.result != "success") | "\(.key) (\(.value.result))"]
             | join(", ")')

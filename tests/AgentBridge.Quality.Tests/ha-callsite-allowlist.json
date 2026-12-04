@@ -52,6 +52,7 @@
   {"Path":"src/AgentBridge.Host/Shadow/ShadowCommand.cs","Sites":12,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"shadow run reads HA through the read-only handler"},
   {"Path":"src/AgentBridge.Local/HostOps.cs","Sites":1,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"The HomeAssistant field of the host status protocol"},
   {"Path":"src/AgentBridge.Protocol/Manage.cs","Sites":4,"Slice":"S2","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"The remote HA token set operation and its capability (parity rows 20, 34)"},
+  {"Path":"tools/AgentBridge.Quality/HaContractCommands.cs","Sites":3,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"Native HA contract drift compare/publish (ports the tools/ha-contract Test/Publish scripts); reads the HA connector fixtures and never contacts HA"},
   {"Path":"tools/AgentBridge.Quality/RingCommand.cs","Sites":3,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"Excludes the HomeAssistantIntegration test category from ring 0"},
   {"Path":"tools/AgentBridge.Rehearsal/AgentBridge.Rehearsal.csproj","Sites":2,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"Rehearsal references the HA connector project"},
   {"Path":"tools/AgentBridge.Rehearsal/Cli.cs","Sites":2,"Slice":"S7","Issue":"https://github.com/danswett/agent-bridge/issues/1396","Reason":"Rehearsal usage text for the ha and soak commands"},

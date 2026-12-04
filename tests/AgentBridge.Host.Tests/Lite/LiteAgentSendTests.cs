@@ -47,6 +47,8 @@ public sealed class LiteAgentSendTests : IDisposable
     [InlineData("\"urgent\"", "\" \"")]
     [InlineData("\"owner\"", "\"reason\"")]
     [InlineData("true", "\"reason\"")]
+    [InlineData("\"urgent\"", "\"control\\nreason\"")]
+    [InlineData("\"normal\"", "\"reason\"")]
     public async Task Invalid_priority_is_rejected_before_sender_or_audit(string priority, string reason)
     {
         await Assert.ThrowsAsync<ArgumentException>(() => Send(hello, Body[..^1] + $",\"priority\":{priority},\"reason\":{reason}}}"));

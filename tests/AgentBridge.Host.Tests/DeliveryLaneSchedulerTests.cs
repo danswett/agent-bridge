@@ -40,7 +40,7 @@ public sealed class DeliveryLaneSchedulerTests
             {
                 if (FailWrite || Disk.Count == FailAtWrite) { throw new IOException("full"); }
                 Disk.Add(b);
-            }, _ => { }, reservations, anchor);
+            }, _ => { }, reservations, anchor) { ReceivingAccount = () => Person.Id };
             Scheduler = new(Journal, Gate, _ => Screen, async (_, header, _) =>
             {
                 Assert.Equal(DeliveryState.Handoff, Journal.State("target", header.Id) ??
@@ -76,6 +76,15 @@ public sealed class DeliveryLaneSchedulerTests
                 new(sender == DeliveryClass.System ? "system" : sender == DeliveryClass.Owner ? "owner:user" : "agent:user",
                     id, null, Clock.GetUtcNow(), priority, 0), "body " + id, sender);
         public Task<LaneResult> Next(string session = "target") => Scheduler.DeliverNextAsync(session);
+        public async Task ObservingFor(TimeSpan remaining)
+        {
+            while (remaining > TimeSpan.Zero)
+            {
+                var step = remaining < TimeSpan.FromSeconds(2) ? remaining : TimeSpan.FromSeconds(2);
+                Clock.Advance(step); remaining -= step;
+                await Next();
+            }
+        }
         public PriorityCapability Grant(int hourly = 3)
         {
             var cap = new PriorityCapability(Guid.NewGuid(), "agent", new("person", Receiver.Device, "verified-person-proof",
@@ -88,6 +97,101 @@ public sealed class DeliveryLaneSchedulerTests
         public DeliveryJournalRecord[] Records => Disk.Select(b =>
             JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)!).ToArray();
         public void Dispose() => Journal.Dispose();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Screen_deferrals_follow_the_shared_guard_on_both_scheduler_paths(bool dispatch)
+    {
+        using var f = new Fake(dispatch: dispatch) { Screen = (false, null) };
+        void Add(string session)
+        {
+            if (dispatch) { f.Scheduler.Offer(Guid.NewGuid(), session, new("sender"), "private draft", () => true); }
+            else { Assert.True(f.Add(Guid.NewGuid().ToString(), session: session)); }
+        }
+        Add("target");
+        await f.Next();
+        Assert.Equal("busy", f.Scheduler.ReadDeferral("target")!.Reason);
+        f.Screen = (true, false); await f.Next();
+        await f.ObservingFor(TimeSpan.FromMilliseconds(59999));
+        Assert.Equal("composerNotEmpty", f.Scheduler.ReadDeferral("target")!.Reason);
+        Add("other");
+        await f.Next("other");
+        Assert.Equal("composerNotEmpty", f.Scheduler.ReadDeferral("other")!.Reason);
+        f.Clock.Advance(TimeSpan.FromMilliseconds(1)); await f.Next();
+        Assert.Equal(60L, f.Scheduler.ReadDeferral("target")!.OldestAgeSeconds);
+        f.Screen = (null, null); f.Clock.Advance(TimeSpan.FromMinutes(1)); await f.Next();
+        Assert.Equal("other", f.Scheduler.ReadDeferral("target")!.Reason);
+        Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
+    }
+
+    [Fact]
+    public async Task Draft_blocking_starts_at_two_minutes_and_a_fresh_empty_screen_drains_in_order()
+    {
+        using var f = new Fake(dispatch: true) { Screen = (true, false) };
+        var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", new("sender"), "first", () => true);
+        var oldest = f.Clock.GetUtcNow();
+        f.Clock.Advance(TimeSpan.FromSeconds(1));
+        f.Scheduler.Offer(second, "target", new("sender"), "second", () => true);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        var since = f.Clock.GetUtcNow();
+        await f.ObservingFor(TimeSpan.FromMilliseconds(119999));
+        Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
+        f.Clock.Advance(TimeSpan.FromMilliseconds(1)); await f.Next();
+        var state = f.Scheduler.ReadDeferral("target")!;
+        Assert.Equal(("composerNotEmpty", since, oldest, 121L, true),
+            (state.Reason, state.Since, state.OldestPendingAt, state.OldestAgeSeconds, state.DraftBlocked));
+        Assert.Empty(f.Sent);
+        f.Screen = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Null(f.Scheduler.ReadDeferral("target"));
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(new[] { first.ToString(), second.ToString() }, f.Sent.Select(h => h.Id));
+    }
+
+    [Fact]
+    public async Task Busy_readiness_and_a_new_queue_episode_reset_the_draft_clock()
+    {
+        using var f = new Fake(dispatch: true) { Screen = (true, false) };
+        var revoked = false;
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "first", () => true, () => revoked);
+        await f.Next(); await f.ObservingFor(TimeSpan.FromMinutes(2));
+        f.Screen = (false, false); await f.Next();
+        Assert.Equal("busy", f.Scheduler.ReadDeferral("target")!.Reason);
+        await f.ObservingFor(TimeSpan.FromMinutes(2));
+        Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
+        f.Screen = (null, null); await f.Next();
+        await f.ObservingFor(TimeSpan.FromMinutes(2));
+        Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
+        f.Screen = (true, false); await f.Next();
+        Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
+        await f.ObservingFor(TimeSpan.FromMinutes(2)); revoked = true; await f.Next();
+        Assert.Null(f.Scheduler.ReadDeferral("target"));
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "second", () => true);
+        await f.Next();
+        Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
+        f.Screen = (true, true); await f.Next();
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "third", () => true);
+        f.Screen = (true, false); await f.Next();
+        Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
+    }
+
+    [Fact]
+    public async Task A_gap_in_observation_expires_the_snapshot_and_restarts_the_continuous_draft_clock()
+    {
+        using var f = new Fake(dispatch: true) { Screen = (true, false) };
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "body", () => true);
+        await f.Next(); await f.ObservingFor(TimeSpan.FromMinutes(2));
+        Assert.True(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
+        f.Clock.Advance(TimeSpan.FromSeconds(11));
+        Assert.Null(f.Scheduler.ReadDeferral("target"));
+        await f.Next();
+        Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
+        Assert.Equal(f.Clock.GetUtcNow(), f.Scheduler.ReadDeferral("target")!.Since);
+        await f.ObservingFor(TimeSpan.FromMinutes(2));
+        Assert.True(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
     }
 
     [Theory]

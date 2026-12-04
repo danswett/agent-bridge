@@ -54,6 +54,8 @@ public interface ISessionLauncher
     IReadOnlyList<Started> LaunchedProcesses() => [];
 
     bool LaunchedSession(string session, SessionProcess? process) => false;
+    // Available while RequestRegistered handlers run, including transcript-confirmed late registration.
+    bool RegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
 
     // launch.trust.answer, for a person whose signed command the caller has checked: answers a
     // folder-trust question a launched agent is waiting on (trust, or quit).
@@ -233,6 +235,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly ILaunchCredentials? credentials;
     readonly ILaunchAccount? launchAccount;
     readonly List<Pending> pending = [];
+    readonly Dictionary<Guid, Started> registering = [];
     // Launches no longer followed whose process still runs with no session, at a question only a person at the
     // machine answers (#4742), each as it is listed from then on. Under pendingGate.
     readonly List<(Pending Launch, TrustQuestion Listed)> leftAsking = [];
@@ -297,6 +300,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public bool LaunchedSession(string session, SessionProcess? process) => provenance.Contains(session, process);
 
+    public bool RegisteredLaunch(Guid request, string session, SessionProcess? process)
+    {
+        Started? launch;
+        lock (pendingGate) { launch = registering.GetValueOrDefault(request); }
+        return launch is not null && process is { Id: > 0, StartedAt: not null }
+            && starter.Owns(launch, process.Id) == true && provenance.Matches(request, session, process);
+    }
+
     // agent-ha-bridge's $script:BridgeResumeCacheLimit: how many of the newest sessions in
     // approved folders it caches, and so decides the resume labels over.
     const int KindsAmong = 200;
@@ -345,6 +356,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public async Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => (await OptionsResolvedAsync(cancellationToken)).Options;
 
+    public async Task<LaunchOptions> NewLaunchOptionsAsync(CancellationToken cancellationToken = default) =>
+        (await ResolveAsync(cancellationToken, listResumable: false)).Options;
+
     // OptionsAsync with what was left out kept on the result (client-visible disclosure is #95 S2 to S4).
     internal async Task<Resolved> OptionsResolvedAsync(CancellationToken cancellationToken = default)
     {
@@ -374,13 +388,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var executables = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var l in Launchers.All)
         {
+            ct.ThrowIfCancellationRequested();
             if (locator.Find(l, Config.Agent(l.Id)) is { } exe) { executables[l.Id] = exe; }
         }
+        ct.ThrowIfCancellationRequested();
         var lookupMs = Lap();
         var live = source.Snapshot();
         var agents = new List<LaunchAgent>();
         foreach (var l in Launchers.All.Where(l => executables.ContainsKey(l.Id)))
         {
+            ct.ThrowIfCancellationRequested();
             var (models, efforts, contexts, defaults) = Tuning(l, live);
             IReadOnlyList<string>? profiles = null;
             string? profile = null;
@@ -406,6 +423,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             });
         }
 
+        ct.ThrowIfCancellationRequested();
         var workspaces = Config.Workspaces
             .Where(w => Folders.Physical(w.Path) is { } p && !options.IsSystemDirectory(p))
             .Select(w => new LaunchWorkspace { Label = w.Label, Path = w.Path, Isolate = w.Isolate ? true : null })
@@ -459,6 +477,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
             log($"launch.options: lookup {lookupMs} ms ({executables.Count} launchers), profiles {profilesMs} ms, resumable {resumableMs} ms ({result.Resumable.Count} sessions, {(pending ? "scan still running" : "from the last scan")})");
         }
+        ct.ThrowIfCancellationRequested();
         return new Resolved(result, executables, [.. entries.Select(e => e.Entry)], omitted);
     }
 
@@ -1400,6 +1419,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // Depth 0 only for a person's new session, or a resume of one the record shows is a person's: an agent's or the fleet's
             // launch is 1 (agent-launch-scope.md §4). Read before this launch writes its own row.
             var depth = agentPrincipal is not null ? 1 : plan.Resume is null ? 0 : provenance.DepthKept(sessionId);
+            var agentOrigin = plan.Resume is null ? agentPrincipal is not null : provenance.AgentOriginKept(sessionId);
             // A crash before registration must not turn an unbound launch into an adoptable process.
             if (fleet && !fleetResume)
             {
@@ -1411,7 +1431,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             else
             {
                 provenance.Preparing(key, sessionId, fleet ? "fleet" : null,
-                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope);
+                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin);
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;
@@ -1905,7 +1925,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Noted(p, id);
             Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
-            RequestRegistered?.Invoke(p.Key, id);
+            lock (pendingGate) { registering[p.Key] = p.Started; }
+            try { RequestRegistered?.Invoke(p.Key, id); }
+            finally { lock (pendingGate) { registering.Remove(p.Key); } }
         }
         if (result.Outcome == LaunchOutcome.Failed)
         {

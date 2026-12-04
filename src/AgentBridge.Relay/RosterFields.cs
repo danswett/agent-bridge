@@ -16,8 +16,15 @@ namespace AgentBridge.Relay;
 // a host that sends a prompt, question, path or token is broken and should hear about it.
 public static class RosterFields
 {
-    public const int MaxRecordBytes = 16 * 1024;
-    public const int MaxFrameBytes = 24 * 1024;
+    public const int MaxRecordBytes = RegistryStreamProtocol.MaxRecordBytes;
+    public const int MaxFrameBytes = RegistryStreamProtocol.MaxFrameBytes;
+    public static object Advertised => new { maxRecordBytes = MaxRecordBytes, maxFrameBytes = MaxFrameBytes };
+    // The largest registry frame this reader takes; one that does not say keeps the legacy frame bound.
+    public static int ReaderFrameMax(JsonElement hello) =>
+        RegistryStreamProtocol.ReadCap(hello, "maxFrameBytes", AgentBridge.Transport.Wire.MaxFrame, MaxFrameBytes);
+    // Envelope room around a record in a registry or registry-changed frame: ids, a 64-character
+    // device name and the watermark.
+    public const int FrameReserve = 1024;
     public const int MaxSessions = 64;
     public const int MaxNameLength = 64;
     // A host that has not published for this long is shown offline, whatever its socket says:

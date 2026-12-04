@@ -21,6 +21,7 @@ internal static class LiteRefusals
         LiteCodes.ComposerNotEmpty => LiteRefusalCause.Composer,
         LiteCodes.QueueHeld => LiteRefusalCause.QueueHeld,
         LiteCodes.StatusFull => LiteRefusalCause.StatusFull,
+        LiteCodes.LaneStopped => LiteRefusalCause.Lane,
         LiteReceiver.DeliveryFailed => LiteRefusalCause.Delivery,
         _ => LiteRefusalCause.Other,
     };
