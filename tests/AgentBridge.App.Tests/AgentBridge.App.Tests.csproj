@@ -45,6 +45,8 @@
     <None Include="..\fixtures\approvals\*" Link="fixtures\approvals\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\fixtures\updates\*" Link="fixtures\updates\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\fixtures\order-merge.json" Link="fixtures\order-merge.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\docs\protocol\vectors\order-records.json" Link="fixtures\order-records.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\docs\protocol\vectors\account-key.json" Link="fixtures\account-key.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Hooks;
+using AgentBridge.Host;
 using AgentBridge.Host.Core.Intake;
 using AgentBridge.Host.Core.Processes;
 using AgentBridge.Host.Migration;
@@ -201,8 +202,8 @@ sealed class FakeAgentHaBridge : IAsyncDisposable
     }
 
     // Every file under HOME and its hash, but for what the daemon and the hook change by
-    // running (the runtime folder), the hook a migration installs, which stays, and the lock a
-    // migrate or rollback holds while it runs.
+    // running (the runtime folder), the hook a migration installs, which stays, and the persistent
+    // migration and profile config writer locks.
     public SortedDictionary<string, string> Listing()
     {
         var listing = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -211,6 +212,7 @@ sealed class FakeAgentHaBridge : IAsyncDisposable
             if (file.StartsWith(Runtime + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) { continue; }
             if (file.StartsWith(HookFolder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) { continue; }
             if (Path.GetFileName(file) == "migration.lock") { continue; }
+            if (string.Equals(file, Path.Combine(Profile, HostSettings.FileName + ".lock"), StringComparison.OrdinalIgnoreCase)) { continue; }
             listing[Path.GetRelativePath(Home, file)] = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(file)));
         }
         return listing;
