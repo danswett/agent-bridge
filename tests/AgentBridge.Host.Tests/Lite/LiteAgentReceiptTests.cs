@@ -33,6 +33,50 @@ public sealed class LiteAgentReceiptTests : IDisposable
 
     static string Body(string request = Request) => JsonSerializer.Serialize(new { request });
 
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Missing_credentials_or_receipt_support_refuses_before_audit_or_lookup(bool missingCredentials)
+    {
+        var e = await Assert.ThrowsAsync<InvalidOperationException>(() => LiteAgentReceipt.HandleAsync(
+            missingCredentials ? null : store, missingCredentials ? receipts : null, hello,
+            JsonSerializer.SerializeToElement(new { request = Request }), windows: true, appendAttempt: audit.Append));
+        Assert.Contains("isn't available", e.Message);
+        Assert.Empty(receipts.Calls);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task The_pipe_with_an_ordinary_or_unwired_sender_refuses_without_signing_sending_or_audit(bool ordinary)
+    {
+        ILiteSender? sender = ordinary
+            ? new OrdinarySender() : null;
+        var handle = LocalApi.Handler(null!, null!, new FixedCallerGuard(new(CallerKind.Agent, "fixture")),
+            credentials: store, lite: sender, audit: audit);
+        var e = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            handle(hello, LiteAgentReceipt.Op, JsonSerializer.SerializeToElement(new { request = Request })));
+        Assert.Contains("isn't available", e.Message);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
+    }
+
+    [Fact]
+    public async Task The_pipe_passes_only_the_authenticated_caller_and_request_to_optional_receipt_support()
+    {
+        var handle = LocalApi.Handler(null!, null!, new FixedCallerGuard(new(CallerKind.Agent, "fixture")),
+            credentials: store, lite: receipts, audit: audit);
+        var operation = handle(hello, LiteAgentReceipt.Op,
+            JsonSerializer.SerializeToElement(new { request = Request, principal = "spoof", text = "must not be sent" }));
+        if (!OperatingSystem.IsWindows())
+        {
+            var e = await Assert.ThrowsAsync<InvalidOperationException>(() => operation);
+            Assert.Contains("isn't available", e.Message);
+            Assert.Empty(receipts.Calls);
+            return;
+        }
+        Assert.Equal(receipts.Next, Assert.IsType<LiteReceiptReply>(await operation));
+        var call = Assert.Single(receipts.Calls);
+        Assert.Equal("sess-1", call.Caller.Session);
+        Assert.Equal(Request, call.Request);
+    }
+
     [Fact]
     public async Task A_connection_that_has_not_passed_hello_or_a_host_that_is_not_windows_is_refused_and_asks_nothing()
     {
@@ -80,11 +124,19 @@ public sealed class LiteAgentReceiptTests : IDisposable
         Assert.Empty(receipts.Calls);
     }
 
-    sealed class Receipts : ILiteReceipts
+    sealed class OrdinarySender : ILiteSender
+    {
+        public Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct) =>
+            throw new InvalidOperationException("receipt lookup must not send a message");
+    }
+
+    sealed class Receipts : ILiteReceipts, ILiteSender
     {
         public List<(AgentCredential Caller, string Request)> Calls { get; } = [];
         public LiteReceiptReply? Next { get; set; } = new("delivered", null, Request);
         public Task<LiteReceiptReply?> ReceiptAsync(AgentCredential caller, string request, CancellationToken ct) { Calls.Add((caller, request)); return Task.FromResult(Next); }
+        public Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct) =>
+            throw new InvalidOperationException("receipt lookup must not send a message");
     }
 
     sealed class Chan : IProtocolChannel

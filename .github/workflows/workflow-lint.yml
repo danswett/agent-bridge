@@ -20,8 +20,9 @@ on:
       - '.github/workflows/**'
       - '.github/actions/**'
       - .zizmor.yml
-      - build/actionlint-findings.ps1
-      - build/test-actionlint-findings.ps1
+      - tools/AgentBridge.Quality/ActionlintFindings.cs
+      - tests/AgentBridge.Quality.Tests/ActionlintFindingsTests.cs
+      - tests/AgentBridge.Quality.Tests/CommandPins/actionlint-findings.json
 
 permissions: {}
 
@@ -42,11 +43,11 @@ jobs:
       ACTIONLINT_VERSION: 1.7.12
       # From the release's actionlint_1.7.12_checksums.txt, so a replaced asset fails here.
       ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-      # The actionlint finding let through only at ci.yml/publish and merge-rule.yml/evaluate's `queue: max`
-      # (build/actionlint-findings.ps1): GitHub supports concurrency's queue key
+      # The actionlint finding let through only at ci.yml/publish, merge-rule.yml/evaluate and full-red.yml/report's `queue: max`
+      # (native actionlint-findings command): GitHub supports concurrency's queue key
       # (https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
       # and actionlint 1.7.12 doesn't. The same error anywhere else, any other finding, and this
-      # once actionlint stops reporting either location fail the step. Remove it, with that script and its
+      # once actionlint stops reporting any location fail the step. Remove it, with that command and its
       # test, once actionlint knows queue (#951).
       ACTIONLINT_QUEUE_EXCEPTION: 'unexpected key "queue" for "concurrency" section. expected one of "cancel-in-progress", "group"'
       # Pinned rather than the runner image's copy, so a new image cannot change what the
@@ -58,6 +59,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build native Quality tool
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Install actionlint and shellcheck
         run: |
           mkdir -p "$RUNNER_TEMP/lint-tools"
@@ -73,19 +79,14 @@ jobs:
       - name: actionlint
         # Shellcheck is off here and reported by the shellcheck step instead. Pyflakes is off in
         # both: no step uses `shell: python`, and the runner's copy would be unpinned.
-        # actionlint-findings.ps1 judges the findings and annotates them. A message can quote the
+        # The native actionlint-findings command judges and annotates findings. A message can quote the
         # pull request's own YAML, so it escapes % and line breaks in it, and also : and , in the
         # file name, as workflow commands require; otherwise a crafted value could end the
         # annotation and start a command of its own.
         run: |
           code=0
           actionlint -shellcheck= -pyflakes= -format '{{json .}}' > "$RUNNER_TEMP/actionlint.json" || code=$?
-          pwsh -NoProfile -File build/actionlint-findings.ps1 -Findings "$RUNNER_TEMP/actionlint.json" -ExitCode "$code" -Allowed "$ACTIONLINT_QUEUE_EXCEPTION"
-      - name: actionlint's exception lets through only its finding
-        # Against made-up findings; actionlint doesn't run.
-        if: success() || failure()
-        shell: pwsh
-        run: pwsh -NoProfile -File build/test-actionlint-findings.ps1
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll actionlint-findings --findings "$RUNNER_TEMP/actionlint.json" --exit-code "$code" --allowed "$ACTIONLINT_QUEUE_EXCEPTION"
       - name: shellcheck, through actionlint
         # Runs after a failed actionlint step too, but not in a cancelled job: there is no one
         # left to read it.

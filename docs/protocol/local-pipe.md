@@ -394,8 +394,9 @@ is `failed` with code `restarted`, and one still queued is `failed` with code `u
 
 ### `fleet.resume` (#4318)
 
-**Not usable today:** it needs a session credential of `read+reply+launch` scope, which no session on this version can hold, and
-it enforces no per-coordinator lane. See [agent-resume.md](../design/agent-resume.md).
+**On HOLD:** a person's supported ticked launch can mint the required depth-0 `read+reply+launch` credential, but
+`agents.resume.roles` must stay unset/empty until trusted own-lane enforcement exists; the tick grants no lane isolation.
+No enabling step is authorized. See [agent-resume.md](../design/agent-resume.md).
 
 `{ "version": 1, "request": "<uuid>", "session": "<full session id>" }`, only from a live agent session credential (not a script, the
 app or the CLI), at depth 0 and not adopted, whose own recorded launch role is listed in `agents.resume.roles`. It resumes an ended
@@ -434,7 +435,9 @@ reauthenticate to widen scope, or fall back to person authority after expiry or 
 The sender is always the connection's credential (a non-Windows host, or one without agent credentials, answers
 `refused: agent.send isn't available on this host`; with the mode off or no sender wired, an agent
 connection gets the `off` outcome below): any `principal` or other extra field in the request is
-ignored.
+ignored. Optional `priority: "urgent"` requires a nonblank `reason` of at most 256
+characters without controls; absent priority means normal. These fields are
+forwarded, never trusted as authority. See the [product send command](agent-lite.md#product-send-command-partial-urgent-slice).
 
 ```json
 { "id": 2, "op": "agent.send", "data": { "machine": "<device ID>", "session": "<session node>", "text": "..." } }
@@ -466,6 +469,13 @@ sender, which answers
 | `unconfirmed` | sent, but no acknowledgement; it may or may not have arrived, and a queued prompt may still be taken later | terminal: never resent, no Home Assistant fallback (docs/message-delivery.md, "Busy sends to Claude") |
 | `off` | the mode is off, killed, or no sender is wired; no channel was opened | legacy fallback to Home Assistant |
 
+`refused` with `laneStopped` means the enabled lane's pump is stopped or globally
+faulted and this call accepted no new offer, whether cold or already built. The receiver
+forwards this code unchanged. It is final: never retry or fall back to Home
+Assistant, which would bypass the stopped lane. An already built lane preserves
+authenticated prior UUID outcomes; a cold stopped lane does not open history,
+so its refusal says nothing about an earlier attempt.
+
 A script's credential is checked against the host's stable machine ID even while the
 relay is detached. A live, correctly bound script sending to a pinned peer then receives
 `undeliverable`, not `refused/credential`; expired, revoked or misbound credentials remain refused.
@@ -491,11 +501,15 @@ delivery cannot be established. If that terminal append fails, `auditUnwritable`
 takes precedence over the sender error.
 See [the audit log](../host-config.md#the-agent-audit-log).
 
+<a id="agentreceipt-ap5-lite"></a>
+
 ### `agent.receipt` (receipt lookup)
 
-Same caller rules as `agent.send`: Windows only, pipe only, a connection that has passed `agent.hello` (otherwise `refused: agent.receipt is for
+Windows only, pipe only, a connection that has passed `agent.hello` (otherwise `refused: agent.receipt is for
 an agent connection that has passed agent.hello`; a host without agent credentials or a sender answers `refused: agent.receipt isn't
-available on this host`). A script credential is refused: its only allowed ops are `fleet.list`, `fleet.find` and `agent.send`, so a script that sends (the pump and the messenger tools run as scripts) gets no receipt lookup: its unconfirmed sends stay uncertain, as they are today. After caller and input
+available on this host`). No additional scope check is made: the credential must own a retained unconfirmed send.
+Only `request` is read; extra body fields cannot select a principal, target or text.
+A script credential is refused: its only allowed ops are `fleet.list`, `fleet.find` and `agent.send`, so a script that sends (the pump and the messenger tools run as scripts) gets no receipt lookup: its unconfirmed sends stay uncertain, as they are today. After caller and input
 validation, like `agent.send`, the host appends an `attempted` audit entry before asking, then the terminal outcome. Early caller and
 input refusals in the handler (not hello, `badRequest`) are not audited; a script credential's refusal is audited by the LocalApi script gate. If the `attempted` entry cannot be written nothing is asked
 (`auditUnwritable`); if the terminal entry cannot be written the lookup was already attempted (a probe may have been sent), so
@@ -505,7 +519,7 @@ input refusals in the handler (not hello, `badRequest`) are not audited; a scrip
 { "id": 3, "op": "agent.receipt", "data": { "request": "<the request id agent.send returned>" } }
 ```
 
-`request` must be the lower-case id of an `agent.send` that ended `unconfirmed` on this connection's credential. Lookup must start before
+`request` must be a canonical lowercase hyphenated GUID returned by an `agent.send` that ended `unconfirmed` on this connection's credential. Lookup must start before
 the original signed `issuedAt + 120 s`; the acknowledgement wait does not extend that deadline. The host keeps at most 64 records per credential and 256 total
 per sender, in memory; either cap drops the oldest remembered entry in its scope. Every record insertion and lookup prunes expired records
 across all credentials, and restart forgets them all. Anything else is refused locally, sent nowhere: `badRequest` for a malformed id,
@@ -514,12 +528,22 @@ across all credentials, and restart forgets them all. Anything else is refused l
 
 | `outcome` | Meaning |
 |---|---|
-| `delivered`, `pending`, `queued`, `unconfirmed`, `in-flight` | the target's recorded outcome of the first attempt; `code` is null |
+| `delivered`, `pending`, `queued`, `unconfirmed`, `in-flight` | the target's recorded outcome of the first attempt; `code` carries any recorded suffix (for example `deliveryFailed`), otherwise null |
 | `refused` | the first attempt was refused, with `code` set to its refusal code; **only an answered receipt can say this**, and only then was nothing typed |
 | `unknown` | the target has no record (`code` is null), or the lookup itself failed (`code` starts `lookup:`, e.g. `lookup: timeout`, `lookup: offline`, `lookup: refused:rate`); the send stays uncertain and must not be resent |
 
 A confirmed refusal requires a `status: "receipt"` acknowledgement with `code: "refused:<nonempty code>"`. Bare `refused` or `refused:`
 is unreadable and returns `unknown` with `lookup: unreadable acknowledgement`, never a definitive refusal.
+Neither `unknown` nor a lookup failure permits a resend, reoffer or Home Assistant fallback.
+See [receipt semantics and outstanding sender requirements](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3).
+
+With receipt support supplied, after caller/input validation an `attempted` audit
+must succeed before lookup. A terminal audit records the reply outcome, `refused`
+for no own record, or `unknown` before rethrowing an exception/cancellation.
+Both use the same local attempt id and connection principal; neither stores text.
+An unwritable attempt or terminal audit fails closed as `refused: auditUnwritable`,
+never a successful receipt. Older hosts with no op also fail closed; absence of
+support learns nothing about delivery. Fleet-tool slice 3 remains **DEFERRED**.
 
 ### The MCP server (`mcp/`)
 

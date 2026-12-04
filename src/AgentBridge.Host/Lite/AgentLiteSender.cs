@@ -74,6 +74,7 @@ public sealed class AgentLiteSender(
     public async Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
     {
         if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
+        DeliveryPriorityRequest.Validate(input.Priority, input.Reason);
         var request = Guid.NewGuid().ToString("D");
         long issuedAt = 0;
         LiteOutcome Out(LiteKind kind, string? code)
@@ -132,7 +133,7 @@ public sealed class AgentLiteSender(
         flight.CancelAfter(ackTimeout);
         try
         {
-            var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = input.Text, killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point), sentAt = Math.Min(input.SentAt ?? issuedAt, issuedAt) }, flight.Token);
+            var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = input.Text, killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point), sentAt = Math.Min(input.SentAt ?? issuedAt, issuedAt), priority = input.Priority, reason = input.Reason }, flight.Token);
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
             return ack.Status switch
@@ -253,6 +254,16 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
     public string Self => now?.Relay.DeviceId ?? localId;
     public string Account => now?.Relay.AccountId ?? localAccount?.Invoke() ?? "";
     public IReadOnlyList<PresenceEntry> Presence => now?.Relay.Presence ?? [];
+    public PresenceSnapshot? AuthenticatedPresence
+    {
+        get
+        {
+            var current = Volatile.Read(ref now);
+            var snapshot = current?.Relay.Snapshot;
+            return current is not null && !current.Relay.Completion.IsCompleted && snapshot?.Previous is not null
+                && ReferenceEquals(current, Volatile.Read(ref now)) ? snapshot : null;
+        }
+    }
 
     // G9c2: one request to a present host of this account on its own channel, judged by the same own-peer rule as a lite send.
     // Nothing is sent to a peer the rule refuses; the channel is always closed; a failure after the send is the caller's to treat as unconfirmed.
@@ -287,10 +298,7 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
                 JsonSerializer.SerializeToElement(request), ct);
         }
         var l = Volatile.Read(ref now) ?? throw new LitePeerOfflineException("not connected to the relay");
-        SecureChannel ch;
-        try { ch = await l.Hub.OpenAsync(peerId, TimeSpan.FromSeconds(10)); }
-        catch (IOException e) { throw new LitePeerOfflineException(e.Message); }
-        try
+        return await SendAfterOpenAsync(l.Hub.OpenAsync(peerId, TimeSpan.FromSeconds(10)), async ch =>
         {
             // The opened channel is judged by the same rule the receiver uses; nothing is sent to a peer it refuses.
             var c = LiteChannel.Of(ch);
@@ -298,7 +306,38 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
             var response = await ch.RequestAsync(LiteReceiver.Op, request, TimeSpan.FromSeconds(10), ct);
             if (!response.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True) { return new LiteAck("refused", "peerError", "", 0); }
             return response.GetProperty("result").Deserialize<LiteAck>() ?? throw new JsonException("empty acknowledgement");
+        }, ch => l.Hub.CloseAsync(ch), ct);
+    }
+
+    internal static async Task<LiteAck> SendAfterOpenAsync<T>(
+        Task<T> opening, Func<T, Task<LiteAck>> send, Func<T, Task> close,
+        CancellationToken ct, Action<AggregateException>? faultObserved = null)
+    {
+        async Task<LiteAck> SendOpenedAsync()
+        {
+            T channel;
+            try { channel = await opening; }
+            catch (IOException e) { throw new LitePeerOfflineException(e.Message); }
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                return await send(channel);
+            }
+            finally { await close(channel); }
         }
-        finally { await l.Hub.CloseAsync(ch); }
+
+        var sending = SendOpenedAsync();
+        try { return await sending.WaitAsync(ct); }
+        finally
+        {
+            // Opening cannot be cancelled. Its eventual channel must close, and faults after
+            // the caller stops waiting must still be observed even without a test callback.
+            _ = sending.ContinueWith(t =>
+            {
+                var failure = t.Exception!;
+                faultObserved?.Invoke(failure);
+            }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted |
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
     }
 }

@@ -9,6 +9,8 @@ internal interface ILineSink
     void Reset();
     void Skim(ReadOnlyMemory<byte> line);
     void Parse(ReadOnlyMemory<byte> line);
+    void Record(TranscriptRecord record) { }
+    void ProvenanceLost() { }
     // Bytes between the skimmed part and the window were never read at all.
     void Skipped() { }
     // A line longer than the tail reads was passed over; head is its first bytes.
@@ -40,6 +42,8 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
     readonly byte[] _anchor = new byte[AnchorBytes];
     int _anchorLength;
     bool _started;
+    Guid _readEpoch;
+    TranscriptReadKind _readKind;
     // The file's size and write time as they were just before the last read, and when they were
     // looked at. Every pass opened every transcript to find it unchanged, most of the host's
     // kernel time (#608); the same size and time, looked at well after that time, is unchanged.
@@ -70,7 +74,11 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         var before = Stamp(out var at);
         if (_started && before is { } now && _stamp is { } last && now == last && now.Written < _stampedAt - Racy) { return TailOutcome.Unchanged; }
         var outcome = Open(sink);
-        if (outcome is TailOutcome.Missing or TailOutcome.Unreadable) { _stamp = null; }
+        if (outcome is TailOutcome.Missing or TailOutcome.Unreadable)
+        {
+            _stamp = null;
+            sink.ProvenanceLost();
+        }
         else { (_stamp, _stampedAt) = (before, at); }
         return outcome;
     }
@@ -121,6 +129,8 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         }
         if (restart)
         {
+            _readKind = _started ? TranscriptReadKind.ResetReplay : TranscriptReadKind.ColdReplay;
+            _readEpoch = Guid.NewGuid();
             sink.Reset();
             Complete = true;
             _offset = 0;
@@ -128,6 +138,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
             _anchorLength = 0;
             _started = true;
         }
+        else { _readKind = TranscriptReadKind.Append; }
 
         var from = _offset;
         // Only the first read (or one after a restart) is bounded. An append, however
@@ -236,7 +247,11 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
                                 oversized = true;
                                 whole = ReadOnlyMemory<byte>.Empty;
                             }
-                            if (!whole.IsEmpty) { onLine(whole); }
+                            if (!whole.IsEmpty)
+                            {
+                                sink.Record(new(_readEpoch, consumed, position + i + newline + 1, _readKind, Complete));
+                                onLine(whole);
+                            }
                         }
                         if (oversized) { Complete = false; sink.Dropped(head.Line()); }
                     }
