@@ -68,7 +68,7 @@ Question/error/working evidence takes precedence over an idle display label.
 | Working | Current main turn, tools or background work observed; completion policies do not end it. |
 | Idle | Freshly quiescent, with no pending question or running work; role policy may propose an action. |
 | Waiting-on-question | Exact current question or trust/permission prompt pending; keep it, surface the existing exception, never answer. |
-| Agent-error | Current classified agent fault, not a quoted or previous-turn error; propose only approved bounded recovery. |
+| Agent-error | Current classified agent fault, not a quoted or previous-turn error; propose bounded recovery only through an implemented, separately authorized generic adapter. |
 | Unresponsive | Freshness/probe budget exhausted without a trustworthy response; mark unknown and request lead judgment, never infer exit. |
 | Ended | Same-process exit/quiescence verified through the lifecycle path; absence from a stale roster is insufficient. |
 
@@ -84,13 +84,16 @@ an accepted request is not a verified end or a completed recovery.
 
 Policies are configurable by recorded role, with mutation disabled by default.
 Timing below describes the target, not a relaxation of current reaper guards.
+Every effect below is conditional on an implemented and separately authorized
+generic effect adapter. A merged design, recovery implementation or journal
+does not by itself authorize effects or activate policy.
 
 | Policy | Proposed trigger | Required evidence and result |
 | --- | --- | --- |
 | Reviewer completion | First fresh idle observation after its attributable verdict | Explicit final verdict from that session's current review episode, no question/tools/open owned work, and all lifecycle guards; request end without the legacy aging delay. |
 | One-shot completion | First idle AFTER a verified started/completed main turn | A declared one-shot launch and attributable completion, not initial startup idle, an old reply or a delegate's response; all lifecycle guards still apply. |
-| Builder completion | Idle after its owned PR is verified merged or closed | Authenticated ownership plus current PR outcome, complete published/contained work and clean, unstashed, non-operation git state; closed alone does not prove work is disposable. |
-| Agent-error recovery | Fresh supported recoverable fault | Bounded existing recovery adapter; unknown fault or permission/sign-in question is not an automatic retry. On verified failure, propose end only with separate end authority and preservation evidence, then notify its lead. |
+| Builder completion | Idle after its owned PR is verified merged or closed | Authenticated ownership plus current PR outcome as lifecycle evidence only, complete published/contained work and clean, unstashed, non-operation git state; neither merged nor closed alone proves work is disposable or authorizes disposal. |
+| Agent-error recovery | Fresh supported recoverable fault | Bounded generic recovery adapter, only once implemented and separately authorized; unknown fault or permission/sign-in question is not an automatic retry. On verified failure, propose end only with separate end authority and preservation evidence, then notify its lead. |
 | Stale session | Currentness expires, then one bounded native probe fails | Mark unresponsive; tell the authenticated lead that a successor is needed. Requesting a successor does not launch one or transfer work. |
 | [Queue backlog][backlog] | Configured digest/notice/alarm threshold crossed | Emit one deduplicated exception through existing authorized delivery policy; no recursive wake, new owner pager or unbounded message retries. |
 
@@ -106,7 +109,9 @@ and a one-local-reviewer reserve. Those remain unchanged in S3b. The umbrella's
 immediate verdict-idle/one-shot target requires a separately reviewed policy
 migration, explicitly covering thresholds and reserve semantics; this design
 does not silently reinterpret the current policy or enable new defaults.
-Builder PR evidence is lifecycle input only, not a PR/CI management loop.
+Builder PR evidence is authenticated lifecycle input only, never effect authority.
+PR/CI interpretation, review, receipts, arming and merging remain repo-side,
+not an engine-owned automation loop.
 
 The engine's generic **notify session** hook is an interface only here: an
 authorized caller names an exact session and bounded notice through the existing

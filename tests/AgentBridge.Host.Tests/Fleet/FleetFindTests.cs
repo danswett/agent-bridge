@@ -571,7 +571,6 @@ public sealed partial class FleetFindTests : IDisposable
         Assert.Null(RosterFields.Check(sent[2], "fixture", out _, out _, out _));
     }
 
-    // #4745: as sessionId, sessionRole goes only to a relay that advertised it, and the relay takes only the known words.
     [Theory]
     [Trait("Category", "Network")]
     [InlineData(false, "builder", false)]
@@ -623,6 +622,7 @@ public sealed partial class FleetFindTests : IDisposable
         Assert.Equal("bad-record", RosterFields.Check(record, "fixture", out _, out _, out _));
     }
 
+    // #4745: as sessionId, sessionRole goes only to a relay that advertised it, and the relay takes only the known words.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

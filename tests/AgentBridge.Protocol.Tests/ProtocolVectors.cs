@@ -336,6 +336,11 @@ public static class ProtocolVectors
         f.Record<PendingMessage>(Host)
             .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
         f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
+        var draftDeferral = new QueueDeferral("composerNotEmpty", T0, T0.AddSeconds(-30), 150, true);
+        f.Record<QueueDeferral>(Host)
+            .Valid("draft-blocked", draftDeferral)
+            .Valid("busy", new("busy", T0, T0, 0, false))
+            .Valid("other", new("other", T0, T0, 0, false));
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })
@@ -446,6 +451,7 @@ public static class ProtocolVectors
         f.Record<Session>(Host)
             .Valid("full", FullSession)
             .Valid("minimal", MinimalSession)
+            .Valid("draft-blocked-queue", MinimalSession with { QueueDeferral = draftDeferral })
             .Valid("host-roster-with-unknown-outcomes", MinimalSession with { Machine = MachineId, Owner = new(), Pr = new(), Finished = new(), StartedAt = null })
             .Valid("transcript-file-size", MinimalSession with { TranscriptBytes = 52_428_801, TranscriptObservation = transcriptObservation })
             .Valid("transcript-unavailable", MinimalSession with { TranscriptBytesUnavailable = "not-found", TranscriptObservation = transcriptObservation })
@@ -1296,9 +1302,10 @@ public static class ProtocolVectors
             .Valid("a-release", host)
             .Valid("a-version-not-recorded", new DiagnosticsHost(null, Dev: true, T0.AddHours(-2), 7200, DiagnosticsMissing.NotRecorded))
             .Refused("a-version-left-out", j => j.Remove("version"));
-        // The last restart is this process's start; why it restarted is not recorded (#802).
+        // The last restart is this process's start; its cause only where the host that left recorded one (#1964).
         var restart = new DiagnosticsRestart(T0.AddHours(-2), DiagnosticsMissing.NotRecorded);
-        f.Record<DiagnosticsRestart>(Host).Valid("this-process", restart);
+        f.Record<DiagnosticsRestart>(Host).Valid("this-process", restart)
+            .Valid("a-planned-restart", new DiagnosticsRestart(T0.AddHours(-2), null, DiagnosticsRestartCause.Watchdog));
         var relay = new DiagnosticsRelay(DiagnosticsRelayState.Connected, T0.AddHours(-1));
         f.Record<DiagnosticsRelay>(Host)
             .Valid("connected", relay)

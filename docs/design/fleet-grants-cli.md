@@ -44,6 +44,15 @@ fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the ag
 
 ## Request ids
 
+The dormant recovery foundation records positive agent-launch origin separately
+from credential depth, including across restart and proven-origin resume. Its
+durable tree holds and held-process-tree helpers are preparation only: no end
+path invokes them, and existing end behavior is unchanged. Recovery for errored
+or hung sessions in https://github.com/danswett/agent-bridge/issues/5137 remains
+unshipped until the separately reviewed activation slice.
+Newer or unreadable unrelated processes in a captured system-wide snapshot can
+prevent proof of tree exit indefinitely; unresolved holds must then persist.
+
 - `--request` is a UUID the **caller generates fresh for each new operation**.
   Required; a missing or non-UUID value exits 2.
 - Never reuse an id for a different payload; the receiver binds id to caller, grant,
@@ -90,8 +99,9 @@ emits a structured `bad-argument` refusal (exit 2) without contacting the host.
   the grant-policy intersection (as the Fleet/Grants evaluator computes it), else it
   refuses `scope`; it never resolves to `allowAll` unless
   [allowAllLaunch](#allowalllaunch) permits it.
-- `name` passes the existing fixed name gate (`FleetLaunchNames`), a format and
-  collision rule, not identity proof. Resume, restore and transfer are out of version 1.
+- `name` passes the generic name gate (`FleetLaunchNames`): 1-64 ASCII `A-Za-z0-9 _.+()-`,
+  no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check), and
+  no pending/live collision. This is not identity proof. Resume, restore and transfer are out of version 1.
 
 `fleet end`:
 
@@ -178,7 +188,7 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `grant-revoked` | A tombstone exists |
 | `grant-exhausted` | Hourly, daily or live cap (including reservations) would be exceeded |
 | `scope` | Workspace, agent, model, launch profile, effort, context, permission, stop target or action outside the grant or narrowed by host policy |
-| `name-gate` | The fixed name gate refused: invalid or colliding name |
+| `name-gate` | The generic name gate refused: invalid or colliding name |
 | `duplicate-id` | Same request id with a different binding |
 | `duplicate-store-full` | The 4096-id store is full of unexpired bindings |
 | `target-offline` | The target node is unreachable (`fleet launch` and a remote `fleet end`); nothing was sent that could have acted |

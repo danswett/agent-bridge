@@ -27,7 +27,9 @@ every account session was present. No polling, host changes or HA reads were use
   clones the request unchanged and adds paging. Later pages retain that projection.
 - `FleetPublisher.cs` obtains names from `FleetNames.Get`, wired in `Program.cs`;
   that store is host-owned `fleet-names.json`, not an agent's `workspace.yaml`.
-  `FleetLaunchNames.cs` accepts only its historical fixed SG-name list.
+  At this historical baseline, `FleetLaunchNames.cs` accepted only a fixed SG-name list.
+  R3a replaces that limit with 1-64 ASCII `A-Za-z0-9 _.+()-`, no surrounding whitespace,
+  using `FleetNames.IsValidName` plus the launch trim check.
   Fleet `tools/launch-remote.ps1` also tells agents to set workspace titles;
   that instruction cannot populate the host's name store.
 - `LaunchProvenance.SessionRoleOf` emits a known word only for agreeing records
@@ -158,7 +160,7 @@ for every admitted seat's lane/open-PR capacity, preserving complete snapshots.
 R9 routing cannot enable before that contract and transport exist. Incomplete
 custody means unknown/HOLD, never an empty set or a side-store lookup.
 
-Keep existing 16 KiB signed-record, 64-session, 24 KiB registry-frame and 60,000-byte
+Keep the negotiated signed-record and registry-frame caps (roster.md), 64-session and 60,000-byte
 list-page limits; budget includes signatures/JSON overhead. Richer rows can reach
 the byte cap before 64 sessions: publisher keeps `truncated/total`, reader exposes
 `complete:false`, and counts/capacity decisions HOLD on incomplete scope. Paging

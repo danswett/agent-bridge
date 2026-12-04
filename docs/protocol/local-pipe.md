@@ -394,8 +394,9 @@ is `failed` with code `restarted`, and one still queued is `failed` with code `u
 
 ### `fleet.resume` (#4318)
 
-**Not usable today:** it needs a session credential of `read+reply+launch` scope, which no session on this version can hold, and
-it enforces no per-coordinator lane. See [agent-resume.md](../design/agent-resume.md).
+**On HOLD:** a person's supported ticked launch can mint the required depth-0 `read+reply+launch` credential, but
+`agents.resume.roles` must stay unset/empty until trusted own-lane enforcement exists; the tick grants no lane isolation.
+No enabling step is authorized. See [agent-resume.md](../design/agent-resume.md).
 
 `{ "version": 1, "request": "<uuid>", "session": "<full session id>" }`, only from a live agent session credential (not a script, the
 app or the CLI), at depth 0 and not adopted, whose own recorded launch role is listed in `agents.resume.roles`. It resumes an ended
@@ -434,7 +435,9 @@ reauthenticate to widen scope, or fall back to person authority after expiry or 
 The sender is always the connection's credential (a non-Windows host, or one without agent credentials, answers
 `refused: agent.send isn't available on this host`; with the mode off or no sender wired, an agent
 connection gets the `off` outcome below): any `principal` or other extra field in the request is
-ignored.
+ignored. Optional `priority: "urgent"` requires a nonblank `reason` of at most 256
+characters without controls; absent priority means normal. These fields are
+forwarded, never trusted as authority. See the [product send command](agent-lite.md#product-send-command-partial-urgent-slice).
 
 ```json
 { "id": 2, "op": "agent.send", "data": { "machine": "<device ID>", "session": "<session node>", "text": "..." } }
@@ -466,6 +469,13 @@ sender, which answers
 | `unconfirmed` | sent, but no acknowledgement; it may or may not have arrived, and a queued prompt may still be taken later | terminal: never resent, no Home Assistant fallback (docs/message-delivery.md, "Busy sends to Claude") |
 | `off` | the mode is off, killed, or no sender is wired; no channel was opened | legacy fallback to Home Assistant |
 
+`refused` with `laneStopped` means the enabled lane's pump is stopped or globally
+faulted and this call accepted no new offer, whether cold or already built. The receiver
+forwards this code unchanged. It is final: never retry or fall back to Home
+Assistant, which would bypass the stopped lane. An already built lane preserves
+authenticated prior UUID outcomes; a cold stopped lane does not open history,
+so its refusal says nothing about an earlier attempt.
+
 A script's credential is checked against the host's stable machine ID even while the
 relay is detached. A live, correctly bound script sending to a pinned peer then receives
 `undeliverable`, not `refused/credential`; expired, revoked or misbound credentials remain refused.
@@ -490,6 +500,39 @@ is recorded as `unconfirmed` before being rethrown, without logging exception te
 delivery cannot be established. If that terminal append fails, `auditUnwritable`
 takes precedence over the sender error.
 See [the audit log](../host-config.md#the-agent-audit-log).
+
+### `agent.receipt` (AP5-lite)
+
+Pipe foundation A is merged; sender B is **NOT YET BUILT**, so normal hosts refuse this op as unavailable.
+The lookup/result contract below specifies the separate sender slice, not rollout clearance.
+
+Windows only, pipe only, after `agent.hello` with a live session credential;
+script credentials are refused. The connection alone selects the principal:
+extra body fields cannot select a caller, target or text. Missing credentials,
+receipt support or Windows support refuses `agent.receipt isn't available on this host`;
+a connection without a live hello credential is refused before lookup.
+
+```json
+{ "id": 3, "op": "agent.receipt", "data": { "request": "<agent.send request UUID>" } }
+```
+
+`request` must be a canonical lowercase hyphenated GUID, else `refused: badRequest`.
+Sender B must look up only this credential's still-retained unconfirmed send; an
+unknown, expired or other credential's id is refused locally as `refused: unknownRequest`.
+No text may be retained or resent. Reply: `{ "outcome", "code", "request" }`, with
+`delivered`, `refused` (the recorded nonempty refusal code), `pending`, `queued`,
+`unconfirmed`, `in-flight` or `unknown`. A lookup failure must return `unknown` with
+`lookup:<reason>`; a receiver with no record returns `unknown` without a code.
+Neither is a recorded refusal, proof of non-delivery or permission to resend,
+reoffer or fall back to Home Assistant. See [receipt semantics](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3).
+
+With receipt support supplied, after caller/input validation an `attempted` audit
+must succeed before lookup. A terminal audit records the reply outcome, `refused`
+for no own record, or `unknown` before rethrowing an exception/cancellation.
+Both use the same local attempt id and connection principal; neither stores text.
+An unwritable attempt or terminal audit fails closed as `refused: auditUnwritable`,
+never a successful receipt. Older hosts with no op also fail closed; absence of
+support learns nothing about delivery. Fleet-tool slice 3 remains **DEFERRED**.
 
 ### The MCP server (`mcp/`)
 
@@ -673,7 +716,8 @@ With intake enabled, `incomplete` has `hooks.state` `failed`, and `completed` ke
 `hooks.state` `unknown`: setup completion is not evidence that hooks run in a new session.
 With intake off, both report `needsAction`. Clients use `hookSetup`, not `detail` text.
 
-`hookMigrated` (optional boolean; absent reads as `false`; owner-approved additive field, #783) is
+`hookMigrated` (optional boolean; absent reads as `false`; an additive field, owner-approved via Chief relay (ask_user),
+[agent-bridge #783 comment 7091078091](https://github.com/danswett/agent-bridge/issues/783#issuecomment-7091078091)) is
 `true` when `hookSetup` is `completed` because agent-ha-bridge's migration re-pointed this
 agent's hooks in this agent home (recorded in `migration.json`), not because this profile
 wrote an ownership record. Such an agent is Not tested yet until a hook is handled; clients

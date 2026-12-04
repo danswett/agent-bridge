@@ -1,0 +1,11 @@
+{
+  "Order": 100,
+  "Args": ["--help"],
+  "Code": 0,
+  "Text": "Report a finished main FULL run through gh",
+  "Usage": [
+    "  full-red --run-id N [--repository OWNER/REPO] [--summary FILE]",
+    "      Report a finished main FULL run through gh, using the workflow's existing token.",
+    "      One open issue per red job; later commits and recovery are comments."
+  ]
+}

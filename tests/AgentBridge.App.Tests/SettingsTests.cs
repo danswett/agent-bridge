@@ -9,7 +9,7 @@ using Xunit;
 // that install things, restarting and updating. Task Scheduler, processes, the Run entry and
 // Velopack are fakes.
 [Trait("Category", "Network")]
-public sealed class SettingsTests : IAsyncLifetime
+public sealed partial class SettingsTests : IAsyncLifetime
 {
     readonly FakeHost host = new();
     readonly FakeTasks tasks = new();
@@ -72,6 +72,7 @@ public sealed class SettingsTests : IAsyncLifetime
         host.Capabilities.Add(HostOps.AgentVerificationCapability);
         host.Capabilities.Add(LaunchProtocol.Capability);
         host.Capabilities.Add(HostOps.AgentSignInCapability);
+        host.Capabilities.Add(HostOps.WorkspacesCapability);
         host.Start();
         connection = host.Connect(ui);
         // Start and stop timeouts on a clock that never moves, as in AutoUpdaterTests: they wait
@@ -2852,6 +2853,19 @@ public sealed class SettingsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_host_the_app_cannot_start_is_asked_to_restart_itself_as_a_persons_request()
+    {
+        await Connected();
+        File.Delete(manager.Layout.HostExe);
+        host.On(HostOps.Restart, _ => new { });
+
+        await settings.RestartHostAsync();
+
+        Assert.Null(settings.Error);
+        Assert.True(Assert.Single(host.Sent(HostOps.Restart)).GetProperty("asked").GetBoolean());
+    }
+
+    [Fact]
     public async Task An_update_stops_the_host_before_the_app_restarts_into_the_new_version()
     {
         await Connected();
@@ -3387,6 +3401,97 @@ public sealed class SettingsTests : IAsyncLifetime
         Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
         Assert.Equal(0, settings.InstallWhenIndex);
         Assert.Equal(new TimeSpan(2, 0, 0), settings.InstallWindowStartTime);
+    }
+
+    [Theory]
+    [InlineData("00:00", false)]
+    [InlineData("12:34", false)]
+    [InlineData("00:00", true)]
+    public async Task Install_window_picker_round_trips_of_saved_all_day_preferences_never_recurse(string hour, bool held)
+    {
+        await Connected();
+        var file = Path.Combine(app, "install-window-settings.json");
+        (prefs with { InstallWindowStart = hour, InstallWindowEnd = hour, InstallHold = held }).Save(file);
+        prefs = AppPreferences.Load(file);
+        var before = prefs;
+        var saves = 0;
+        var rounds = 0;
+        var page = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => { saves++; prefs = p; }, "0.1.0", "https://relay.default");
+        void RoundTrip()
+        {
+            // Bound the old failure instead of overflowing the test runner's stack.
+            Assert.True(++rounds <= 8, "Time picker write-back recursed.");
+            page.InstallWindowStartTime = page.InstallWindowStartTime;
+            page.InstallWindowEndTime = page.InstallWindowEndTime;
+        }
+        page.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is "" or nameof(SettingsViewModel.InstallWindowStartTime) or nameof(SettingsViewModel.InstallWindowEndTime)) { RoundTrip(); }
+        };
+        try
+        {
+            RoundTrip();
+            page.Refresh();
+            Assert.Equal(2, rounds);
+            Assert.Equal(0, saves);
+            Assert.Equal(before, prefs);
+            Assert.Equal(held ? 2 : 1, page.InstallWhenIndex);
+        }
+        finally { page.Detach(); }
+    }
+
+    [Fact]
+    public async Task Install_window_picker_write_backs_cannot_change_any_time_or_hold()
+    {
+        await Connected();
+        settings.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is "")
+            {
+                settings.InstallWindowStartTime = settings.InstallWindowStartTime;
+                settings.InstallWindowEndTime = settings.InstallWindowEndTime;
+            }
+        };
+        settings.InstallWhenIndex = 1;
+        var anytime = prefs;
+        settings.InstallWindowStartTime = new TimeSpan(3, 0, 0);
+        settings.InstallWindowEndTime = new TimeSpan(6, 0, 0);
+        Assert.Equal(anytime, prefs);
+        Assert.Equal(1, settings.InstallWhenIndex);
+
+        settings.InstallWhenIndex = 0;
+        settings.InstallWindowStartTime = new TimeSpan(1, 30, 0);
+        settings.InstallWhenIndex = 2;
+        var held = prefs;
+        settings.InstallWindowStartTime = new TimeSpan(3, 0, 0);
+        settings.InstallWindowEndTime = new TimeSpan(6, 0, 0);
+        Assert.Equal(held, prefs);
+        settings.InstallWhenIndex = 0;
+        Assert.Equal(new TimeSpan(1, 30, 0), settings.InstallWindowStartTime);
+    }
+
+    [Theory]
+    [InlineData("05:00", null)]
+    [InlineData("00:00", "25:00")]
+    [InlineData("garbage", "02:00")]
+    public async Task Install_window_unreadable_saved_hours_can_be_shown_without_rewriting_preferences(string start, string? end)
+    {
+        await Connected();
+        var file = Path.Combine(app, "unreadable-install-window-settings.json");
+        (prefs with { InstallWindowStart = start, InstallWindowEnd = end, InstallWindowZone = "Nowhere/Never" }).Save(file);
+        prefs = AppPreferences.Load(file);
+        var before = prefs;
+        var page = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        try
+        {
+            Assert.Equal(new TimeSpan(2, 0, 0), page.InstallWindowStartTime);
+            Assert.Equal(new TimeSpan(5, 0, 0), page.InstallWindowEndTime);
+            page.InstallWindowStartTime = page.InstallWindowStartTime;
+            page.InstallWindowEndTime = page.InstallWindowEndTime;
+            Assert.Equal(before, prefs);
+            Assert.Equal(0, page.InstallWhenIndex);
+        }
+        finally { page.Detach(); }
     }
 
     [Fact]

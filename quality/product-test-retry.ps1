@@ -1,5 +1,4 @@
 #Requires -Version 5.1
-. (Join-Path $PSScriptRoot 'dotnet-test-command.ps1')
 . (Join-Path $PSScriptRoot 'watchdog.ps1')
 
 function Read-ProductTrx([string]$Directory, [switch]$AllowEmpty) {
@@ -169,7 +168,10 @@ function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$R
     $filterArgument = if ($Filter) { " --filter `"$Filter`"" } else { '' }
     # Said outright: how many projects run side by side must not rest on MSBuild reading the variable.
     $parallel = @(if ($Cap) { "-m:$Cap" })
-    $command = Add-DotnetCrashBlame "dotnet test `"$Target`" -c Release --no-build --nologo$(if ($Cap) { " -m:$Cap" }) --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory `"$ResultsDirectory`" --logger trx$filterArgument"
+    $tool = [IO.Path]::Combine((Split-Path $PSScriptRoot), 'tools', 'AgentBridge.Quality', 'bin', 'Release', 'net10.0', 'agent-bridge-quality.dll')
+    $command = dotnet $tool dotnet-test-command "dotnet test `"$Target`" -c Release --no-build --nologo$(if ($Cap) { " -m:$Cap" }) --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none --results-directory `"$ResultsDirectory`" --logger trx$filterArgument"
+    if ($LASTEXITCODE) { throw 'Building the crash-diagnostic test command failed.' }
+    $command = $command | ConvertFrom-Json
     dotnet tool run dotnet-coverage collect --nologo -s build/coverage.settings.xml -f cobertura -o "$ResultsDirectory/coverage.cobertura.xml" $command 2>&1 | Tee-Object -Variable firstOutput | Out-Host
     $firstExit = $LASTEXITCODE
     if ($firstExit -eq 0) { return 0 }
@@ -180,7 +182,8 @@ function Invoke-ProductTestAttempts([string]$Target, [string]$Filter, [string]$R
         throw "$($kill -join "`n")`nNot retried."
     }
     if ($firstExit -ne 1) { throw "Test/coverage command failed with exit $firstExit; not a retryable test exit." }
-    if (($firstOutput -join "`n") -match '(?im)^\s*(Error:|.*:\s*error(?:\s|:)|Test Run Aborted)') {
+    # Build diagnostics separate "error" from their code/colon; quoted "error:" and "::error::" do not.
+    if (($firstOutput -join "`n") -match '(?im)^\s*(Error:|.*:[ \t]+error[ \t]+(?:[a-z0-9]+[ \t]*)?:|Test Run Aborted)') {
         throw 'Test/coverage command reported a non-test error; refusing recovery.'
     }
     $rows = @(Read-ProductTrx $ResultsDirectory)
