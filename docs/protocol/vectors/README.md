@@ -11,6 +11,9 @@ are generated.
 not request or replay them yet; its Queue view remains deferred to
 https://github.com/danswett/agent-bridge/issues/4891.
 
+`QueueDeferral` covers coarse queue-blocking diagnostics, including a confirmed
+draft block within `Session`. Both C# and the PWA replay these vectors.
+
 **#2468 coverage gap:** `sessions.json` still has the legacy reply vectors. The
 new request/result `mode`, reply `stage` and interim `queued` progress are covered
 by C# `ReplyModeTests`, not new shared vectors or PWA replay coverage. Adding their
