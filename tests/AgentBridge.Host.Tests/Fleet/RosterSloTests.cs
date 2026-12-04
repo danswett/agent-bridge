@@ -30,6 +30,61 @@ public sealed class RosterSloTests(ITestOutputHelper output)
                 r.GetProperty("state").GetString() != state) ? Miss.Stale : null;
     }
 
+    static Miss? Lookup(FleetRosterSnapshot snapshot, string node, string machine, string state)
+    {
+        var found = Json(FleetList.Find(snapshot, node, null));
+        if (found.TryGetProperty("result", out var result) && result.GetString() == "incomplete") { return Miss.Truncated; }
+        return result.ValueKind == JsonValueKind.String && result.GetString() == "found" &&
+            found.GetProperty("session").GetProperty("node").GetString() == node &&
+            found.GetProperty("session").GetProperty("machine").GetString() == machine &&
+            found.GetProperty("session").GetProperty("state").GetString() == state ? null : Miss.Stale;
+    }
+
+    [Theory]
+    [InlineData(false, "none")]
+    [InlineData(false, "state")]
+    [InlineData(false, "machine")]
+    [InlineData(true, "none")]
+    [InlineData(true, "state")]
+    [InlineData(true, "machine")]
+    public async Task Lookup_faults_are_logged_as_stale_and_charged_to_the_error_budget(bool published, string fault)
+    {
+        var clock = new FakeTimeProvider(Start);
+        const string machine = "00000000000000000000000000000000";
+        const string node = "agent_bridge_0000000000000001";
+        IReadOnlyList<FleetMachine> machines =
+            [new(machine, true, [new(node, null, "idle", Start)], Verified: true)];
+        if (published)
+        {
+            var relay = new SessionRegistry(clock);
+            var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1)] };
+            Assert.True(await new FleetPublisher(source, machine, time: clock).PublishAsync((record, _) =>
+            {
+                Assert.Null(relay.Put("offline", machine, record));
+                return Task.CompletedTask;
+            }));
+            machines = new RelayFleetRoster(time: clock).Read(Frames(relay)).Select(m => m with { Verified = true }).ToArray();
+        }
+        var logs = new List<string>();
+        var measured = new RosterSloMeasurements(logs.Add);
+        var snapshot = new FleetRosterSnapshot("offline", machines);
+        measured.Read("fleet.find", () => Lookup(snapshot, node, fault == "machine" ? "other" : machine,
+            fault == "state" ? "working" : "idle"));
+        if (fault == "none")
+        {
+            Assert.Null(Assert.Single(measured.Reads).Cause);
+            Assert.Empty(logs);
+            Assert.True(measured.WithinBudget);
+        }
+        else
+        {
+            Assert.Equal(Miss.Stale, Assert.Single(measured.Reads).Cause);
+            Assert.Equal("miss read=1 op=fleet.find cause=stale", Assert.Single(logs));
+            Assert.Equal(0m, measured.Availability);
+            Assert.False(measured.WithinBudget);
+        }
+    }
+
     [Theory]
     [InlineData(1500)]
     [InlineData(5000)]
@@ -43,13 +98,7 @@ public sealed class RosterSloTests(ITestOutputHelper output)
         {
             var machine = machines[i % machines.Length];
             var target = machine.Sessions[^1];
-            measured.Read("fleet.find", () =>
-            {
-                var found = Json(FleetList.Find(snapshot, target.Node, null));
-                return found.GetProperty("result").GetString() == "found" &&
-                    found.GetProperty("session").GetProperty("node").GetString() == target.Node &&
-                    found.GetProperty("session").GetProperty("machine").GetString() == machine.Id ? null : Miss.Stale;
-            });
+            measured.Read("fleet.find", () => Lookup(snapshot, target.Node, machine.Id, target.State));
             measured.Read("fleet.list", () => Listing(machines, expected, Start));
         }
         output.WriteLine(measured.Report($"roster-core sessions={total} machines=10 samples=20; excludes auth/audit/transport/frame-admission"));
@@ -171,14 +220,8 @@ public sealed class RosterSloTests(ITestOutputHelper output)
             // Probe both newest (retained) and oldest (currently omitted) on every machine.
             var m = i % 10;
             var index = i < 10 ? (m + 1) * (total / 10) : m * (total / 10) + 1;
-            measured.Read("fleet.find", () =>
-            {
-                var node = $"agent_bridge_{index:x16}";
-                var found = Json(FleetList.Find(snapshot, node, null));
-                if (found.TryGetProperty("result", out var result) && result.GetString() == "incomplete") { return Miss.Truncated; }
-                return result.ValueKind == JsonValueKind.String && result.GetString() == "found" &&
-                    found.GetProperty("session").GetProperty("node").GetString() == node ? null : Miss.Stale;
-            });
+            var node = $"agent_bridge_{index:x16}";
+            measured.Read("fleet.find", () => Lookup(snapshot, node, $"{m:x32}", expected[node]));
             measured.Read("fleet.list", () => Listing(machines, expected, clock.GetUtcNow()));
         }
         output.WriteLine(measured.Report($"published sessions={total} machines=10 directed retained/omitted probes; synthetic verified trust"));
