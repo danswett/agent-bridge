@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using AgentBridge.HomeAssistant;
 using AgentBridge.Host.Core;
 using AgentBridge.Protocol;
@@ -23,7 +24,11 @@ public sealed class AgentMessageAttributionTests
     public Task Host_armed_reply_history_reload_keeps_the_sender_after_the_driver_and_prompt_change() =>
         AssertReply(false, historyReload: true);
 
-    static async Task AssertReply(bool multiple, string sender = "SG Sender", string expectedPrincipal = "SG Sender", bool historyReload = false)
+    [Fact]
+    public Task An_unusable_card_does_not_clear_an_earlier_agent_message_waiting_to_be_read() =>
+        AssertReply(false, unusableCard: true);
+
+    static async Task AssertReply(bool multiple, string sender = "SG Sender", string expectedPrincipal = "SG Sender", bool historyReload = false, bool unusableCard = false)
     {
         using var f = new Fixture();
         var id = Guid.NewGuid().ToString();
@@ -55,6 +60,13 @@ public sealed class AgentMessageAttributionTests
         f.Time.Advance(TimeSpan.FromSeconds(1));
         await connector.TickAsync();
         await connector.DeliveredAsync();
+        if (unusableCard)
+        {
+            connector.Observe(ha.SendFromCard(HaContract.NodeId(id), "", driver: "agent", rid: "invalid",
+                images: new JsonArray(new JsonObject())));
+            f.Time.Advance(TimeSpan.FromSeconds(1));
+            await connector.TickAsync();
+        }
         await source.RefreshAsync();
 
         if (multiple)

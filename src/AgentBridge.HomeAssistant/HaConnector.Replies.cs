@@ -534,7 +534,7 @@ public sealed partial class HaConnector
         }
         if (!usable || images.Count + files.Count != requested)
         {
-            p.DriverPendingAt = null;
+            if (usable) { p.DriverPendingAt = null; }
             if (rid is not null) { p.Reply.Ack = MakeAck(rid, sender, "refused"); }
             await TransientAsync(p, "Reply NOT sent", new JsonObject { ["error"] = "The attachment metadata is incomplete; no reply was sent." }, ct);
             p.Reply.Handle(stamp);

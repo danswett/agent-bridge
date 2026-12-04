@@ -201,7 +201,12 @@ public sealed partial class SessionDriver
             if ((pendingAt is not null || wordsToCome) && Collapse(text) is { Length: > 0 } said)
             {
                 var index = expectedPrompts.FindIndex(p => p.Generation == generation);
-                if (index >= 0) { expectedPrompts[index] = expectedPrompts[index] with { Words = said }; }
+                if (index >= 0)
+                {
+                    // A delayed box read must not rewrite a newer send's known words.
+                    if (expectedPrompts[index].Words is not null) { return; }
+                    expectedPrompts[index] = expectedPrompts[index] with { Words = said };
+                }
                 else if (pendingAt is { } at && driver == SessionDrivers.Agent && openingPrompt is null)
                 { ExpectPrompt(generation, at, said, armedLabel); }
                 (expected, wordsToCome) = (said, false);

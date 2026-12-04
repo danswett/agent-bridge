@@ -367,8 +367,8 @@ public class DriverTests
         Fixture.Append(events, User("the person's next task", 14));
         await source.RefreshAsync();
         Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
-        // Force transcript reconstruction, then request history as a reloaded client does.
-        File.WriteAllText(events, File.ReadAllText(events) + "\n");
+        // Shrinking below the read cursor forces reconstruction, unlike appending unchanged bytes.
+        File.WriteAllText(events, File.ReadAllText(events).Replace(padding, "short", StringComparison.Ordinal));
         await source.RefreshAsync();
         Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
         await CheckHistory();
@@ -490,6 +490,17 @@ public class DriverTests
         { d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, wordsToCome: true); }
         d.Expect("continue");
         Assert.Single(d.AttributePrompts([new("sent", "continue", null)], Fixture.T0));
+    }
+
+    [Fact]
+    public void Late_box_text_cannot_replace_a_newer_sends_known_words_and_sender()
+    {
+        var d = new SessionDrivers().For(Id);
+        d.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, wordsToCome: true);
+        d.ArmAgent(Fixture.T0, "verified", "verified message", "Lite");
+        d.Expect("owner message");
+        var matched = d.AttributePrompts([new("owner", "owner message", null), new("lite", "verified message", null)], Fixture.T0);
+        Assert.Equal(("lite", "Lite"), Assert.Single(matched));
     }
 
     // Read again from the start (the file was replaced), a Codex prompt now before the parsed window
