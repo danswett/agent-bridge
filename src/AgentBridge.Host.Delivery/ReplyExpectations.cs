@@ -1,0 +1,160 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host.Delivery;
+
+internal sealed record ReplyMarker(Guid Correlation, string Account, string Sender, SessionProcess Incarnation,
+    string AddresseeMachine, string Addressee, DateTimeOffset At);
+internal sealed record ReplyEvidence(Guid Request, string Account, string FromMachine, string FromSession,
+    string Target, SessionProcess Incarnation);
+
+internal sealed class ReplyExpectations : IDisposable
+{
+    const int MaxBytes = 4 * 1024 * 1024;
+    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        RespectRequiredConstructorParameters = true,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        AllowDuplicateProperties = false,
+    };
+    sealed record Entry(ReplyMarker Marker, Guid[] Delivered);
+    sealed record Snapshot(int Version, Entry[] Entries);
+    readonly Lock gate = new();
+    readonly string path;
+    readonly TimeProvider time;
+    readonly FileStream ownership;
+    Dictionary<Guid, Entry> entries;
+    bool disposed;
+
+    internal ReplyExpectations(string profileFolder, TimeProvider time)
+    {
+        this.time = time;
+        var folder = PrivateFolder.Ensure(Path.Combine(profileFolder, "reply-expectations"),
+            "the reply marker folder", "no reply marker is accepted or cleared");
+        path = Path.Combine(folder, "markers.json");
+        var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
+        ownership = new FileStream(path + ".lock", options);
+        try { entries = Read(); }
+        catch { ownership.Dispose(); throw; }
+    }
+
+    internal ReplyMarker Expect(string account, string sender, SessionProcess incarnation, string machine, string addressee)
+    {
+        lock (gate)
+        {
+            Ready();
+            var marker = new ReplyMarker(Guid.NewGuid(), account, sender, incarnation, machine, addressee, time.GetUtcNow());
+            if (!Valid(marker)) { throw new ArgumentException("A reply marker requires complete account, session and process bindings."); }
+            var next = new Dictionary<Guid, Entry>(entries) { [marker.Correlation] = new(marker, []) };
+            Commit(next);
+            return marker;
+        }
+    }
+
+    internal ReplyMarker[] All()
+    {
+        lock (gate) { Ready(); return [.. entries.Values.Select(e => e.Marker)]; }
+    }
+
+    // Only the verified delivery path supplies evidence. Queue acceptance, keys sent and a
+    // generic Working event are not delivery/consumption proofs, including after recovery.
+    internal bool Delivered(Guid correlation, ReplyEvidence evidence)
+    {
+        lock (gate)
+        {
+            Ready();
+            if (Match(correlation, evidence) is not { } entry) { return false; }
+            if (entry.Delivered.Contains(evidence.Request)) { return true; }
+            var next = new Dictionary<Guid, Entry>(entries)
+                { [correlation] = entry with { Delivered = [.. entry.Delivered, evidence.Request] } };
+            Commit(next);
+            return true;
+        }
+    }
+
+    // The caller must attribute this later Working observation to this exact delivered
+    // request, not to truncated display text or another turn that happened to be working.
+    internal bool Observe(Guid correlation, ReplyEvidence evidence, SessionStatus status)
+    {
+        lock (gate)
+        {
+            Ready();
+            if (status != SessionStatus.Working || Match(correlation, evidence) is not { } entry ||
+                !entry.Delivered.Contains(evidence.Request)) { return false; }
+            var next = new Dictionary<Guid, Entry>(entries);
+            next.Remove(correlation);
+            Commit(next);
+            return true;
+        }
+    }
+
+    // Person-only stop integration is deliberately separate from agent delivery evidence.
+    internal int PersonStopped(string account, string sender, SessionProcess incarnation)
+    {
+        lock (gate)
+        {
+            Ready();
+            var next = entries.Where(e => e.Value.Marker.Account != account || e.Value.Marker.Sender != sender ||
+                e.Value.Marker.Incarnation != incarnation).ToDictionary();
+            var removed = entries.Count - next.Count;
+            if (removed > 0) { Commit(next); }
+            return removed;
+        }
+    }
+
+    Entry? Match(Guid correlation, ReplyEvidence e)
+    {
+        if (e.Request == Guid.Empty || !entries.TryGetValue(correlation, out var found)) { return null; }
+        var m = found.Marker;
+        return m.Account == e.Account && m.AddresseeMachine == e.FromMachine && m.Addressee == e.FromSession &&
+            m.Sender == e.Target && m.Incarnation == e.Incarnation ? found : null;
+    }
+
+    static bool Valid(ReplyMarker? m) => m is { Correlation: var id, Account.Length: > 0 and <= 128,
+        Incarnation: { Id: > 0, StartedAt: not null } } && id != Guid.Empty &&
+        !string.IsNullOrWhiteSpace(m.Account) && FleetSessionId.IsCanonical(m.Sender) &&
+        FleetSessionId.IsCanonical(m.Addressee) && TransferProtocol.IsDeviceId(m.AddresseeMachine) &&
+        m.Incarnation.StartedAt > DateTimeOffset.UnixEpoch && m.At > DateTimeOffset.UnixEpoch;
+
+    Dictionary<Guid, Entry> Read()
+    {
+        FileStream stream;
+        try { stream = File.OpenRead(path); }
+        catch (FileNotFoundException) { return []; }
+        using (stream)
+        {
+            if (stream.Length is < 1 or > MaxBytes) { throw new InvalidDataException("Reply marker state exceeds its size bound."); }
+            var snapshot = JsonSerializer.Deserialize<Snapshot>(stream, Json);
+            if (snapshot is not { Version: 1, Entries: not null } || snapshot.Entries.Any(e =>
+                e is null || !Valid(e.Marker) || e.Delivered is null || e.Delivered.Contains(Guid.Empty) ||
+                e.Delivered.Distinct().Count() != e.Delivered.Length) ||
+                snapshot.Entries.Select(e => e.Marker.Correlation).Distinct().Count() != snapshot.Entries.Length)
+            { throw new InvalidDataException("Reply marker state is damaged; no markers are accepted or cleared."); }
+            return snapshot.Entries.ToDictionary(e => e.Marker.Correlation);
+        }
+    }
+
+    void Commit(Dictionary<Guid, Entry> next)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new Snapshot(1, [.. next.Values]), Json);
+        if (bytes.Length > MaxBytes) { throw new IOException("Reply marker state is full; existing markers are retained."); }
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = PrivateFolder.CreateNew(temp)) { stream.Write(bytes); stream.Flush(true); }
+            File.Move(temp, path, overwrite: true);
+            entries = next;
+        }
+        finally { if (File.Exists(temp)) { File.Delete(temp); } }
+    }
+
+    void Ready() => ObjectDisposedException.ThrowIf(disposed, this);
+    public void Dispose()
+    {
+        lock (gate) { if (!disposed) { ownership.Dispose(); disposed = true; } }
+    }
+}
