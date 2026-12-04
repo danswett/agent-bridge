@@ -3,6 +3,8 @@ using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
 using AgentBridge.Relay;
 using AgentBridge.Roster;
+using AgentBridge.Transport;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -148,6 +150,84 @@ public sealed class RosterSyncTests
         var stale = Rows(Assert.Single(reader.Read([Frame("H", online: false)])));
         Assert.True(stale[2].GetProperty("stale").GetBoolean() && stale[2].GetProperty("finished").GetProperty("value").GetBoolean());
         Assert.Equal("2026-11-19T11:55:00Z", stale[2].GetProperty("startedAt").GetString());
+    }
+
+    [Fact, Trait("Category", "Network")]
+    public async Task Four_hosts_read_peer_A1_fields_over_the_relay_without_HA_and_expire_silent_rows()
+    {
+        var membership = new World { AccountId = "1" };
+        membership.Genesis("P");
+        var parent = "G";
+        foreach (var label in new[] { "H", "J", "K", "L" })
+        {
+            membership.Add(label, "P", label, parent, kind: "host");
+            parent = label;
+        }
+        var verifier = new RosterVerifier(membership.AccountId, membership.GenerationId, () => membership.Now);
+        Assert.All(membership.Feed(verifier, "G", "H", "J", "K", "L"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "fixture");
+        var readers = new List<RelayFleetRoster>();
+        var devices = new List<Device>();
+        var keys = new List<P256KeyPair>();
+        try
+        {
+            foreach (var label in new[] { "H", "J", "K", "L", "X" })
+            {
+                var dh = World.Keys(label).Dh;
+                var scalar = new byte[32];
+                var d = dh.D.ToByteArray(isUnsigned: true, isBigEndian: true);
+                d.CopyTo(scalar, scalar.Length - d.Length);
+                var key = P256KeyPair.FromParameters(scalar, dh.Public[1..33], dh.Public[33..65]);
+                keys.Add(key);
+                var device = await relay.ConnectAsync(token, label, "host", key);
+                devices.Add(device);
+                var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(devices.Count)], Binding = _ => new(100, Start) };
+                source.Sessions[0] = source.Sessions[0] with
+                {
+                    Owner = new() { State = SessionEvidenceState.Known, Principal = "agent:fixture/one" },
+                    Pr = new() { State = SessionEvidenceState.Known, Number = 42 },
+                    Finished = new() { State = SessionEvidenceState.Known, Value = false },
+                };
+                Assert.True(await new FleetPublisher(source, device.Id, time: clock)
+                    .PublishAsync((record, ct) => device.Relay.RegistryPutAsync(record, ct)));
+                if (label == "X") { continue; }
+                var peerReader = new RelayFleetRoster(() => verifier, clock);
+                peerReader.Attach(device.Relay);
+                readers.Add(peerReader);
+            }
+            await Wait.UntilAsync(() => devices.Take(4).All(d => d.Relay.RegistrySnapshot?.Frames.Length == 5), "peer registry snapshots");
+            foreach (var peerReader in readers)
+            {
+                peerReader.Refresh();
+                var machines = await peerReader.ReadAsync(default);
+                Assert.Equal(4, machines.Count);
+                Assert.All(machines, m =>
+                {
+                    Assert.True(m.Online);
+                    var row = JsonSerializer.SerializeToElement(Assert.Single(FleetList.Pack("fixture", [m], false, Start)).Sessions.Single(), Web);
+                    Assert.Equal(m.Id, row.GetProperty("machine").GetString());
+                    Assert.Equal("2026-11-19T12:00:00Z", row.GetProperty("startedAt").GetString());
+                    Assert.Equal("idle", row.GetProperty("state").GetString());
+                    Assert.Equal("agent:fixture/one", row.GetProperty("owner").GetProperty("principal").GetString());
+                    Assert.Equal(42, row.GetProperty("pr").GetProperty("number").GetInt32());
+                    Assert.False(row.GetProperty("finished").GetProperty("value").GetBoolean());
+                    Assert.StartsWith("agent_bridge_", row.GetProperty("node").GetString());
+                });
+                Assert.DoesNotContain(machines, m => m.Id == membership.Id("X"));
+            }
+            clock.Advance(TimeSpan.FromSeconds(61));
+            Assert.All(await readers[0].ReadAsync(default), m => { Assert.False(m.Online); Assert.Single(m.Sessions); });
+            clock.Advance(TimeSpan.FromHours(24));
+            Assert.All(await readers[0].ReadAsync(default), m => Assert.Empty(m.Sessions));
+        }
+        finally
+        {
+            foreach (var peerReader in readers) { peerReader.Attach(null); }
+            foreach (var device in devices) { await device.DisposeAsync(); }
+            foreach (var key in keys) { key.Dispose(); }
+        }
     }
 
     [Theory]
