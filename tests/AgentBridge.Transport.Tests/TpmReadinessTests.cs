@@ -31,7 +31,7 @@ public sealed class TpmReadinessTests : IDisposable
             opens++;
             if (!ready) { throw new CryptographicException(DeviceKeyNotReadyException.DeviceNotReady); }
             return key;
-        }, _ => { creates++; throw new InvalidOperationException("must not create a key"); }));
+        }, (_, _) => { creates++; throw new InvalidOperationException("must not create a key"); }));
 
     [WindowsFact("Fake TPM provider exercises the Windows key-reference path only")]
     [SupportedOSPlatform("windows")]
@@ -91,7 +91,7 @@ public sealed class TpmReadinessTests : IDisposable
         var error = new CryptographicException(unchecked((int)0x80090016));
         await Assert.ThrowsAsync<CryptographicException>(() => Identity.LoadWhenReadyAsync(
             () => Identity.Load("p", null, root, (folder, prefer) =>
-                DeviceKeys.LoadOrCreate(folder, prefer, _ => throw error, _ => { creates++; return key; })),
+                DeviceKeys.LoadOrCreate(folder, prefer, _ => throw error, (_, _) => { creates++; return key; })),
             states.Enqueue, time, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Empty(states);
         AssertUnchanged();
@@ -112,6 +112,40 @@ public sealed class TpmReadinessTests : IDisposable
         Assert.Equal(DeviceKeyNotReadyException.StatusDetail, new TpmFactAttribute(() => throw waiting).Skip);
         var permanent = new CryptographicException(unchecked((int)0x80090016));
         Assert.Same(permanent, Assert.Throws<CryptographicException>(() => new TpmFactAttribute(() => throw permanent)));
+    }
+
+    [WindowsFact("Fake native creation and initialization; never a real TPM key")]
+    [SupportedOSPlatform("windows")]
+    public void Not_ready_after_native_creation_preserves_the_reference_and_reopens_the_same_key() => FreshCreation(true);
+
+    [WindowsFact("Fake native creation and initialization; never a real TPM key")]
+    [SupportedOSPlatform("windows")]
+    public void Not_ready_before_native_creation_retries_creation_without_a_false_reference() => FreshCreation(false);
+
+    [SupportedOSPlatform("windows")]
+    void FreshCreation(bool created)
+    {
+        string? nativeName = null;
+        DeviceKey LoadFresh() => DeviceKeys.LoadOrCreate(Folder, KeyStorage.Tpm,
+            name => { opens++; Assert.Equal(nativeName, name); return key; },
+            (name, persist) =>
+            {
+                creates++;
+                if (created || ready) { nativeName = name; persist(); }
+                if (!ready) { throw new CryptographicException(DeviceKeyNotReadyException.DeviceNotReady); }
+                return key;
+            });
+        Assert.Throws<DeviceKeyNotReadyException>(() => LoadFresh());
+        var reference = Path.Combine(Folder, "device-key.json");
+        Assert.Equal(created, File.Exists(reference));
+        ready = true;
+        var loaded = LoadFresh();
+        Assert.Same(key, loaded.Key);
+        Assert.Equal(nativeName, loaded.TpmKeyName);
+        Assert.Equal(created ? 1 : 2, creates);
+        Assert.Equal(created ? 1 : 0, opens);
+        Assert.False(File.Exists(Path.Combine(Folder, "key.json")));
+        Assert.False(File.Exists(Path.Combine(Folder, "device-key.dpapi")));
     }
 
     void AssertUnchanged()

@@ -50,6 +50,8 @@ No identity, capabilities, credentials or actions are offered. The relay roster 
 be authenticated until the original key opens; the host remains offline there.
 Recovery closes the startup pipe and continues normal serving in the same process,
 without a manual restart.
+For a fresh TPM key, its reference is saved immediately after native creation, before
+public-key export or secondary provider initialization; a not-ready retry reopens it.
 
 ## Framing
 

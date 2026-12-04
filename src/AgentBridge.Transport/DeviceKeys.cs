@@ -53,14 +53,14 @@ public static class DeviceKeys
     public static DeviceKey LoadOrCreate(string folder, KeyStorage? prefer = null) => LoadOrCreate(folder, prefer, null, null);
 
     internal static DeviceKey LoadOrCreate(string folder, KeyStorage? prefer,
-        Func<string, P256KeyPair>? openTpm, Func<string, P256KeyPair>? createTpm)
+        Func<string, P256KeyPair>? openTpm, Func<string, Action, P256KeyPair>? createTpm)
     {
         try { return LoadCore(folder, prefer, openTpm, createTpm); }
         catch (CryptographicException e) when (e.HResult == DeviceKeyNotReadyException.DeviceNotReady)
         { throw new DeviceKeyNotReadyException(e); }
     }
 
-    static DeviceKey LoadCore(string folder, KeyStorage? prefer, Func<string, P256KeyPair>? openTpm, Func<string, P256KeyPair>? createTpm)
+    static DeviceKey LoadCore(string folder, KeyStorage? prefer, Func<string, P256KeyPair>? openTpm, Func<string, Action, P256KeyPair>? createTpm)
     {
         Directory.CreateDirectory(folder);
         var refPath = Path.Combine(folder, RefFile);
@@ -84,9 +84,8 @@ public static class DeviceKeys
             case KeyStorage.Tpm when OperatingSystem.IsWindows():
                 {
                     var name = $"agent-bridge-device-{Guid.NewGuid():N}";
-                    var made = new DeviceKey(createTpm is null ? TpmP256.Create(name).ToKeyPair() : createTpm(name), KeyStorage.Tpm, name);
-                    File.WriteAllText(refPath, JsonSerializer.Serialize(new KeyRef("tpm", name)));
-                    return made;
+                    void Persist() => File.WriteAllText(refPath, JsonSerializer.Serialize(new KeyRef("tpm", name)));
+                    return new(createTpm is null ? TpmP256.Create(name, Persist).ToKeyPair() : createTpm(name, Persist), KeyStorage.Tpm, name);
                 }
             case KeyStorage.Dpapi when OperatingSystem.IsWindows():
                 {
@@ -158,13 +157,13 @@ public sealed class TpmP256 : IDisposable
     {
         this.key = key;
         Name = key.KeyName!;
-        Check(NCryptOpenStorageProvider(out provider, ProviderName, 0), "open provider");
         // BCRYPT_ECCPUBLIC_BLOB: magic, cbKey, X, Y.
         var blob = key.Export(CngKeyBlobFormat.EccPublicBlob);
         var pub = new byte[NoiseConst.PubLen];
         pub[0] = 0x04;
         blob.AsSpan(8, 64).CopyTo(pub.AsSpan(1));
         Public = pub;
+        Check(NCryptOpenStorageProvider(out provider, ProviderName, 0), "open provider");
     }
 
     // "TPM-Version:2.0 -Level:0-Revision:1.59-VendorID:'MSFT'-..." on a Hyper-V virtual
@@ -188,14 +187,23 @@ public sealed class TpmP256 : IDisposable
         ? throw new DeviceKeyNotReadyException(new CryptographicException(status)) : status;
 
     // A per-user key (not a machine key), so another user on the machine cannot use it.
-    public static TpmP256 Create(string name) => new(CngKey.Create(CngAlgorithm.ECDiffieHellmanP256, name, new CngKeyCreationParameters
+    public static TpmP256 Create(string name) => Create(name, () => { });
+
+    internal static TpmP256 Create(string name, Action created) => Initialize(CngKey.Create(CngAlgorithm.ECDiffieHellmanP256, name, new CngKeyCreationParameters
     {
         Provider = Provider,
         ExportPolicy = CngExportPolicies.None,
         KeyCreationOptions = CngKeyCreationOptions.None,
-    }));
+    }), created);
 
-    public static TpmP256 Open(string name) => new(CngKey.Open(name, Provider));
+    public static TpmP256 Open(string name) => Initialize(CngKey.Open(name, Provider));
+
+    static TpmP256 Initialize(CngKey key, Action? created = null)
+    {
+        // Native creation has committed; persist its reference before any further provider call.
+        try { created?.Invoke(); return new(key); }
+        catch { key.Dispose(); throw; }
+    }
 
     public static bool Exists(string name) => CngKey.Exists(name, Provider);
 
