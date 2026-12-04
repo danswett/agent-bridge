@@ -136,6 +136,7 @@ function Convert-Run([IO.FileInfo]$File) {
     $target
 }
 
+$to = $null
 try {
     $base = (Resolve-Path -LiteralPath $Results -ErrorAction SilentlyContinue)?.ProviderPath
     $files = @(if ($base) { Get-ChildItem -LiteralPath $base -Recurse -File -Filter *.trx | Sort-Object FullName })
