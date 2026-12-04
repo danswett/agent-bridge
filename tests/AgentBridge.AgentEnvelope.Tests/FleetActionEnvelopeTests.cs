@@ -34,6 +34,18 @@ public sealed class FleetActionEnvelopeTests : IDisposable
         Assert.Equal(body, Verify(Seal(body)));
     }
 
+    // G10: the receiver names the one action it serves; an envelope for the other action never verifies as it.
+    [Fact]
+    public void An_end_envelope_verifies_only_as_an_end_and_a_launch_envelope_only_as_a_launch()
+    {
+        var launch = Seal(Body());
+        var end = Seal(Body() with { Action = FleetActionEnvelope.EndAction });
+        Assert.Equal(FleetActionEnvelope.EndAction, FleetActionEnvelope.Verify(end, Point, "account", Source, Audience, Now, FleetActionEnvelope.EndAction).Action);
+        Assert.Throws<InvalidDataException>(() => Verify(end));
+        Assert.Throws<InvalidDataException>(() => FleetActionEnvelope.Verify(launch, Point, "account", Source, Audience, Now, FleetActionEnvelope.EndAction));
+        Assert.Throws<InvalidDataException>(() => FleetActionEnvelope.Verify(launch, Point, "account", Source, Audience, Now, "fleet.other"));
+    }
+
     [Fact]
     public void Wrong_audience_account_or_signer_refuses()
     {
@@ -156,5 +168,20 @@ public sealed class FleetActionEnvelopeTests : IDisposable
         Assert.True(cache.TryAdd(Body(), Now));
         Assert.False(cache.TryAdd(Body(), Now));
         Assert.True(cache.TryAdd(Body() with { ExpiresAt = Now.AddSeconds(150) }, Now.AddSeconds(91)));
+    }
+}
+
+public sealed class FleetActionSubjectDigestTests
+{
+    [Fact]
+    public void The_subject_digest_is_stable_and_changes_with_every_tuple_field()
+    {
+        var same = FleetActionEnvelope.SubjectDigest("a", "h", "s", "c", 7, 99);
+        Assert.Equal(same, FleetActionEnvelope.SubjectDigest("a", "h", "s", "c", 7, 99));
+        foreach (var other in new[] { FleetActionEnvelope.SubjectDigest("b", "h", "s", "c", 7, 99),
+            FleetActionEnvelope.SubjectDigest("a", "i", "s", "c", 7, 99), FleetActionEnvelope.SubjectDigest("a", "h", "t", "c", 7, 99),
+            FleetActionEnvelope.SubjectDigest("a", "h", "s", "d", 7, 99), FleetActionEnvelope.SubjectDigest("a", "h", "s", "c", 8, 99),
+            FleetActionEnvelope.SubjectDigest("a", "h", "s", "c", 7, 100), FleetActionEnvelope.SubjectDigest("ah", "", "s", "c", 7, 99) })
+        { Assert.NotEqual(same, other); }
     }
 }

@@ -42,7 +42,7 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
             TimeSpan.FromSeconds(5), null, TimeProvider.System, () =>
             {
                 if (advance()) { foreach (var clock in clocks) { clock.Advance(TimeSpan.FromSeconds(1)); } }
-                return Task.Delay(5);
+                return Task.Delay(Wait.Look);
             });
         await work;
     }
@@ -52,14 +52,14 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     [InlineData("Connected User Experiences and Telemetry (DiagTrack, pid 4242)")]
     public async Task A_holder_that_never_releases_is_waited_for_two_minutes_without_recording_or_stopping_the_install(string holder)
     {
-        var clock = new FakeTimeProvider(Make.T0);
+        var clock = new InstallationReleaseClock(Make.T0);
         var begun = false;
         var applied = false;
         var probes = 0;
         var update = Manager(clock).StopAndApplyAsync(() => begun = true, () => applied = true,
             _ => { Interlocked.Increment(ref probes); return holder; });
 
-        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => FinishAsync(update, () => true, clock));
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => clock.FinishAsync(update));
 
         Assert.True(clock.GetUtcNow() - Make.T0 >= TimeSpan.FromMinutes(2));
         Assert.True(probes > 1);
@@ -74,12 +74,12 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     [Fact]
     public async Task An_unreadable_holder_probe_is_never_treated_as_clear_or_as_permission_to_stop_the_host()
     {
-        var clock = new FakeTimeProvider(Make.T0);
+        var clock = new InstallationReleaseClock(Make.T0);
         var begun = false;
         var update = Manager(clock).StopAndApplyAsync(() => begun = true, () => begun = true,
             _ => throw new UnauthorizedAccessException("private-path must stay out of recovery text"));
 
-        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => FinishAsync(update, () => true, clock));
+        var failed = await Assert.ThrowsAsync<UpdateBlockedException>(() => clock.FinishAsync(update));
 
         Assert.True(clock.GetUtcNow() - Make.T0 >= TimeSpan.FromMinutes(2));
         Assert.DoesNotContain("private-path", failed.Message, StringComparison.Ordinal);
@@ -98,6 +98,44 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
 
         Assert.Contains("could not be checked", failed.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("private-path", failed.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Fake_release_time_does_not_expire_a_probe_that_has_not_finished()
+    {
+        var clock = new InstallationReleaseClock(Make.T0);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var exited = new ManualResetEventSlim();
+        var update = Manager(clock).StopAndApplyAsync(
+            () => Assert.Fail("blocked install began"), () => Assert.Fail("blocked install applied"), _ =>
+            {
+                entered.Set();
+                try
+                {
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(30)), "fixture probe was not released");
+                    return "acknowledged holder";
+                }
+                finally { exited.Set(); }
+            });
+        var finish = clock.FinishAsync(update);
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(30)), "fixture probe did not start");
+            Assert.False(finish.IsCompleted);
+            Assert.Equal(Make.T0, clock.GetUtcNow());
+            release.Set();
+            var failure = await Assert.ThrowsAsync<UpdateBlockedException>(() => finish);
+            Assert.Contains("acknowledged holder", failure.Message, StringComparison.Ordinal);
+            Assert.Empty(host.Sent(HostOps.Stop));
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(exited.Wait(TimeSpan.FromSeconds(30)), "fixture probe did not exit");
+            try { await finish; }
+            catch (UpdateBlockedException) { }
+        }
     }
 
     [Theory]
@@ -134,10 +172,11 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
     [Trait("Category", "Network")]
     public async Task A_real_held_file_that_releases_is_rechecked_before_the_host_stops_and_the_update_continues()
     {
-        var clock = new FakeTimeProvider(Make.T0);
+        var clock = new ArmedTimerClock(Make.T0);
         var file = Path.Combine(app, "runtime.dll");
         using var holder = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
         var probes = 0;
+        var probed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         string? Probe()
         {
             string? reason;
@@ -152,16 +191,60 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
         host.Start();
         var begun = false;
         var applied = false;
-        var update = Manager(clock).StopAndApplyAsync(() => begun = true, () => applied = true, _ => Probe());
-        await Wait.UntilAsync(() => Volatile.Read(ref probes) > 0, "the held file being checked");
+        // Signalled only from the update's own probe call, after the pre-call above, so it cannot be
+        // satisfied before the update has seen the held file; the wait keeps the helper's patience as its bound.
+        var update = Manager(clock).StopAndApplyAsync(() => begun = true, () => applied = true,
+            _ => { var reason = Probe(); probed.TrySetResult(); return reason; });
+        await probed.Task.WaitAsync(FakeHost.Patience);
         Assert.Empty(host.Sent(HostOps.Stop));
         holder.Dispose();
 
-        await FinishAsync(update, () => !begun, clock);
+        // The fake clock moves only while the update has a timer armed to move: a tick that lands between
+        // two of its waits moves nothing and used up one of FinishAsync's 250 pauses (#2558). FinishAsync's
+        // own bound stays, as the watchdog.
+        await FinishAsync(update, () => !begun && clock.TimersArmed > 0, clock);
 
         Assert.True(probes > 1);
         Assert.True(applied);
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Equal("the old install", File.ReadAllText(file));
+    }
+
+    // A fake clock that knows how many wait timers are armed (created and not yet disposed), so a test can
+    // advance it only when something is waiting on it. A timer due after the whole two-minute release
+    // wait is a scan's own deadline (CancellationTokenSource(ReleaseWait, Time)), armed for the length of
+    // every probe, so it says nothing about the update waiting: it is not counted.
+    sealed class ArmedTimerClock(DateTimeOffset start) : FakeTimeProvider(start)
+    {
+        int armed;
+
+        public int TimersArmed => Volatile.Read(ref armed);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var inner = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime >= InstallationFiles.ReleaseWait) { return inner; }
+            Interlocked.Increment(ref armed);
+            return new Counted(inner, () => Interlocked.Decrement(ref armed));
+        }
+
+        sealed class Counted(ITimer inner, Action disposed) : ITimer
+        {
+            int done;
+
+            public bool Change(TimeSpan dueTime, TimeSpan period) => inner.Change(dueTime, period);
+
+            public void Dispose()
+            {
+                inner.Dispose();
+                if (Interlocked.Exchange(ref done, 1) == 0) { disposed(); }
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 }

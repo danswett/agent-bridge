@@ -28,7 +28,7 @@ public sealed class PriorityAnchorTests
         public readonly List<byte[]> Disk = [];
         public readonly DeliveryJournal Journal;
         public Node(FakeAnchor anchor, IEnumerable<DeliveryJournalRecord>? replay = null) =>
-            Journal = new(new byte[32], Disk.Add, _ => { }, replay, anchor);
+            Journal = new(new byte[32], Disk.Add, _ => { }, replay, anchor) { ReceivingAccount = () => Person.Id };
         public DeliveryJournalRecord[] Records => Disk.Select(b => JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)!).ToArray();
         public PriorityCapability Cap() => new(Guid.NewGuid(), Agent.Id,
             new(Person.Id, Receiver.Device, "verified-person-proof", Clock.GetUtcNow(), new string('b', 64)),

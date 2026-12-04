@@ -40,10 +40,35 @@ public sealed class FleetGrantReadDataProofTests : IDisposable
     FleetGrantReadDataPage Page() => new(0, 0, 11, At, [Row()], -1, 1);
     FleetGrantReadDataResult Seal() => FleetGrantReadDataProof.Seal(Page(), context, new EcdsaEnvelopeSigner(key));
 
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    public void Indefinite_lifetime_is_explicit_unambiguous_and_bound_in_the_receiver_proof(bool untilRevoked, bool expires, bool allowed)
+    {
+        var page = Page(); var row = page.Grants[0]; var document = JsonNode.Parse(row.Document.GetRawText())!;
+        document["untilRevoked"] = untilRevoked;
+        if (!expires) { document["expiresAt"] = null; }
+        page = page with { Grants = [row with { Document = JsonSerializer.SerializeToElement(document) }] };
+        if (!allowed)
+        {
+            Assert.Throws<InvalidDataException>(() => FleetGrantReadDataProof.Seal(page, context, new EcdsaEnvelopeSigner(key)));
+            return;
+        }
+        var result = FleetGrantReadDataProof.Seal(page, context, new EcdsaEnvelopeSigner(key));
+        var parsed = FleetGrantReadDataProof.Parse(JsonSerializer.SerializeToElement(result, Wire));
+        Assert.True(FleetGrantReadDataProof.Verify(parsed, Point, context).Grants[0].Document.GetProperty("untilRevoked").GetBoolean());
+        document["untilRevoked"] = false; document["expiresAt"] = At.AddHours(1);
+        Assert.Throws<InvalidDataException>(() => FleetGrantReadDataProof.Verify(result with
+        { Page = page with { Grants = [row with { Document = JsonSerializer.SerializeToElement(document) }] } }, Point, context));
+    }
+
     [Fact]
     public void Initial_short_continuation_empty_final_and_sixteen_row_pages_round_trip_with_retained_selectors()
     {
-        var result = Seal();
+        var original = Page();
+        var result = FleetGrantReadDataProof.Seal(original, context, new EcdsaEnvelopeSigner(key));
+        Assert.Equal(original.Grants[0].Document.GetRawText(), result.Page.Grants[0].Document.GetRawText());
         var parsed = FleetGrantReadDataProof.Parse(JsonSerializer.SerializeToElement(result, Wire));
         Assert.Equal(11, FleetGrantReadDataProof.Verify(parsed, Point, context).Generation);
         foreach (var (offset, count, total) in new[] { (0, 0, 0), (0, 1, 3), (1, 1, 3), (3, 0, 3), (0, 16, 16) })

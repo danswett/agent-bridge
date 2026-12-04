@@ -10,13 +10,30 @@ how the host does it and what it refuses.
 `CopilotTurnErrors.CanRetry` accepts only the captured `session.error` data from
 #1843: `errorType: query` with the exact message "No response was returned. Send
 your message again to retry.", and no non-null `statusCode` or `remediation`.
-Any status or remediation, even an unknown or malformed one, refuses eligibility.
+Any status, remediation, code, error, retryable or retryAfter signal, even unknown
+or malformed, refuses eligibility. Unknown fields and duplicate property names
+also refuse; a later duplicate must not conceal a critical signal. A bare 429 or
+5xx is not evidence that a retry can recover; additional transient signatures
+require captured records first.
 Other types (including auth, quota, policy, hook and model-call errors), missing
 or reshaped fields, the session-host delivery wedge, and unknown messages are
 ineligible. Network wording is not guessed; adding a network signature needs a
 captured record and refusal tests first.
 
 This predicate does not send anything or grant permission to act.
+
+`CopilotTurnErrors.Observe` reduces a main-agent turn-ending error to immutable
+host-only identity, UTC time and closed classification. Time requires a complete
+ISO 8601 date and time through seconds, with `Z` or a numeric offset; missing,
+time-only, date-only or offset-free timestamps cannot identify a failure.
+Missing/ambiguous identity also prevents admission; a delegate, model-call or hook
+error produces no observation. Only the
+captured empty response is transient. Authorization/401/403, 402 and the known
+session-host wedge have critical causes; every other signature is critical/unknown.
+Neither arbitrary error words nor codes survive in this observation. This slice
+does not wire an observer, enable retrying, or close
+[the runtime follow-up](https://github.com/danswett/agent-bridge/issues/2127);
+[the related request](https://github.com/danswett/agent-bridge/issues/2877) remains.
 
 ### Inert retry episode contract (#1846)
 
@@ -64,6 +81,17 @@ its in-flight exclusion until that delivery settles.
 Nothing enables retries at runtime here. Production ownership, timers, owner Retry
 wiring, protocol visibility and staged healing remain #2127/#1846 follow-up work.
 Existing G5, #67 and replier guards are unchanged.
+
+### Inert durable recovery journal
+
+`RecoveryJournal` stores UUIDs, normalized 64-hex digests, times and closed outcomes; never agent words or answer keys.
+Observe before claiming. Distinct identical failures within 30 minutes stay repeated; rereading an event does not.
+One flushed claim/event and three/session/30 minutes survive restarts, progress and failed delivery.
+Unset/uncertain outcomes never replay; five-minute-old events cannot claim. An exclusive lease guards read/modify/atomic replacement.
+Validated no-op/refused accesses also flush advancing clock watermarks; failed persistence returns `Audit`.
+Missing/corrupt/locked/oversized/unwritable history or rollback refuses; full history never evicts live rows.
+Explicit create-new provisioning never resets missing history. No production caller/sends; runtime wiring is separate.
+[Home](https://github.com/danswett/agent-bridge/issues/2127) / [related](https://github.com/danswett/agent-bridge/issues/2877).
 
 ## Person CLI: ordinary approval (#2491 C3)
 
@@ -130,7 +158,9 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
   * multi: Up × (N−1) to the top row first, then one walk down the checkbox list, Space
     only on rows whose state must change (the default opens some ticked), each toggle its
     own send 350 ms apart; just the walk to the top and Enter when the defaults are the
-    answer. An empty answer only where `minItems` allows it. That Up stops at the first
+    answer. An empty answer only where the field is not required and `minItems` allows it: a
+    required multi needs at least one choice, for every agent (owner decision, Nov 23), and
+    `Answers.Check` refuses an empty list for one before any key is planned. That Up stops at the first
     row of a checkbox list, as it does in a single-choice list, is assumed rather than
     seen live: check it on the test VM.
   * text and number: the words (a number as plain decimal, below), then, only once the session's
@@ -765,6 +795,14 @@ therefore needs its Claude or Codex adapter installed (with its
 daemon stopped, or G5 refuses). Its Codex hook writes the approval marker only after
 reaching Home Assistant (`Enter-BridgeAdapterSession`); without that, an approval is seen
 at most in the rollout, and answered at the machine.
+
+A Claude question is over when the transcript has a `tool_result` with the call's id, read before or
+after the call's own entry (Claude Code can write a result first when calls run in parallel; a
+result read first is remembered, so the call is not asked when its entry follows). A second,
+timestamp-less copy of the same result, which Claude Code also writes, changes nothing. An answer
+sent after the result is refused `stale` and never typed (step 5), and a client drops the question
+when the host's next snapshot or update no longer lists it. The question's message lists each
+question's option descriptions under that question's own text, not in one list for all.
 
 ## Before and after typing
 

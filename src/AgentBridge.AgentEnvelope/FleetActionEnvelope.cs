@@ -15,6 +15,7 @@ public sealed record FleetActionSigned(string Body, string Signature);
 public static class FleetActionEnvelope
 {
     public const string LaunchAction = "fleet.launch";
+    public const string EndAction = "fleet.end";
     public const int MaxLifetimeSeconds = 120;
     const int MaxBody = 2048;
     static readonly byte[] Domain = Framing.Label("agent-bridge fleet action envelope v1");
@@ -22,6 +23,12 @@ public static class FleetActionEnvelope
         "generation", "requestId", "nonce", "expiresAt", "payloadSha256"];
 
     public static string NewNonce() => Codec.Base64Url(RandomNumberGenerator.GetBytes(16));
+    // The envelope `subject`: a digest of the agent principal tuple the grant names. The receiver finds the tuple among
+    // the grant's subjects, so the process instance is attested by the source host and never travels or is rechecked here.
+    public static string SubjectDigest(string account, string sourceHost, string session, string credential, int pid, long startedUtcTicks) =>
+        Codec.Base64Url(SHA256.HashData(Framing.F(Framing.Label("agent-bridge fleet action subject v1"), Framing.Utf8(account),
+            Framing.Utf8(sourceHost), Framing.Utf8(session), Framing.Utf8(credential), Framing.Utf8(pid.ToString()),
+            Framing.Utf8(startedUtcTicks.ToString()))));
     public static string PayloadSha256(ReadOnlySpan<byte> canonicalRequest) => Codec.Base64Url(SHA256.HashData(canonicalRequest));
 
     public static FleetActionSigned Seal(FleetActionBody body, IEnvelopeSigner signer)
@@ -43,7 +50,7 @@ public static class FleetActionEnvelope
     // expectedSource is the device whose key is trusted: the body's sourceDevice must be that device, so a valid signature
     // from one peer's key can never be presented as another device's action.
     public static FleetActionBody Verify(FleetActionSigned signed, ReadOnlySpan<byte> trustedSourceHostSign,
-        string expectedAccount, string expectedSource, string expectedAudience, DateTimeOffset now)
+        string expectedAccount, string expectedSource, string expectedAudience, DateTimeOffset now, string expectedAction = LaunchAction)
     {
         if (signed is null || !P256.IsPoint(trustedSourceHostSign)
             || signed.Body is not { Length: > 0 and <= MaxBody * 4 / 3 + 4 }
@@ -55,7 +62,7 @@ public static class FleetActionEnvelope
         { throw Bad(); }
         var body = Read(raw);
         var remaining = body.ExpiresAt - now;
-        if (!raw.AsSpan().SequenceEqual(Write(body)) || !Shape(body) || body.Action != LaunchAction
+        if (!raw.AsSpan().SequenceEqual(Write(body)) || !Shape(body) || body.Action != expectedAction || expectedAction is not (LaunchAction or EndAction)
             || body.Account != expectedAccount || body.SourceDevice != expectedSource || body.Audience != expectedAudience
             || remaining <= TimeSpan.Zero || remaining > TimeSpan.FromSeconds(MaxLifetimeSeconds)) { throw Bad(); }
         return body;

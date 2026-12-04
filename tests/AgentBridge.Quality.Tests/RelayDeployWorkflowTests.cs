@@ -1,0 +1,197 @@
+using System.Diagnostics;
+using YamlDotNet.RepresentationModel;
+
+namespace AgentBridge.Quality.Tests;
+
+public sealed class RelayDeployWorkflowTests
+{
+    [Fact]
+    public void Recovery_target_is_validated_before_production_changes_and_kept_under_the_same_lock()
+    {
+        var production = Job("production");
+        var steps = Steps(production);
+        var previous = Step(steps, "previous");
+        Assert.True(steps.IndexOf(previous) < steps.IndexOf(Step(steps, "roll")));
+        Assert.Contains("properties.template.containers[0].image", previous["run"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("./infra/rollback-target.sh \"$digest\"", previous["run"].ToString(), StringComparison.Ordinal);
+        Assert.Equal("relay-production", ((YamlMappingNode)production["concurrency"])["group"].ToString());
+        var rollback = Step(steps, "recover");
+        var env = (YamlMappingNode)rollback["env"];
+        Assert.Equal("${{ steps.previous.outputs.image }}", env["IMAGE_REF"].ToString());
+        Assert.Equal("${{ steps.previous.outputs.version }}", env["VERSION"].ToString());
+        Assert.Contains("./infra/roll-production.sh \"$IMAGE_REF\" \"$VERSION\"", rollback["run"].ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("smoke")]
+    [InlineData("smoke-domain")]
+    public void Either_production_smoke_failure_restores_the_replaced_image_without_hiding_failure(string id)
+    {
+        var steps = Steps(Job("production"));
+        var smoke = Step(steps, id);
+        Assert.False(smoke.Children.ContainsKey("continue-on-error"));
+        Assert.Contains("tools/AgentBridge.RelaySmoke", smoke["run"].ToString(), StringComparison.Ordinal);
+        var recovery = Step(steps, "recover");
+        Assert.Equal("failure() && steps.roll.outcome == 'success' && (steps.smoke.outcome == 'failure' || steps.smoke-domain.outcome == 'failure')",
+            recovery["if"].ToString());
+        Assert.True(steps.IndexOf(recovery) > steps.IndexOf(smoke));
+        Assert.Contains("::error::", recovery["run"].ToString(), StringComparison.Ordinal);
+        var verify = Step(steps, "verify-recovery");
+        Assert.Equal("failure() && steps.recover.outcome == 'success'", verify["if"].ToString());
+        Assert.Equal("${{ steps.previous.outputs.version }}", ((YamlMappingNode)verify["env"])["VERSION"].ToString());
+        Assert.Equal("${{ steps.recover.outputs.url }}", ((YamlMappingNode)verify["env"])["RELAY_URL"].ToString());
+        Assert.Contains("--expect-version \"$VERSION\"", verify["run"].ToString(), StringComparison.Ordinal);
+        Assert.False(recovery.Children.ContainsKey("continue-on-error"));
+        Assert.False(verify.Children.ContainsKey("continue-on-error"));
+    }
+
+    [Fact]
+    public void Manual_digest_rollback_stays_available_and_validated()
+    {
+        var rollback = Job("rollback");
+        Assert.Contains("inputs.rollback_to != ''", rollback["if"].ToString(), StringComparison.Ordinal);
+        var target = Step(Steps(rollback), "target");
+        Assert.Equal("${{ inputs.rollback_to }}", ((YamlMappingNode)target["env"])["DIGEST"].ToString());
+        Assert.Equal("./infra/rollback-target.sh \"$DIGEST\"", target["run"].ToString());
+    }
+
+    [Theory]
+    [InlineData("reg.azurecr.io/relay@sha256:", true)]
+    [InlineData("reg.azurecr.io/relay:", false)]
+    [InlineData("other.azurecr.io/relay@sha256:", false)]
+    [Trait("Category", "Process")]
+    public void Recovery_capture_accepts_only_the_current_production_digest(string prefix, bool valid)
+    {
+        var (code, output, _) = RunStep("previous", prefix + new string('a', 64));
+        Assert.Equal(valid, code == 0);
+        if (valid)
+        {
+            Assert.Contains($"image=reg.azurecr.io/relay@sha256:{new string('a', 64)}", output, StringComparison.Ordinal);
+            Assert.Contains($"version={new string('1', 40)}", output, StringComparison.Ordinal);
+        }
+        else
+            Assert.DoesNotContain("image=", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public void Recovery_captures_the_ready_revision_when_the_template_names_a_failed_candidate()
+    {
+        var serving = $"reg.azurecr.io/relay@sha256:{new string('a', 64)}";
+        var failed = $"reg.azurecr.io/relay@sha256:{new string('b', 64)}";
+        var (code, output, log) = RunStep("previous", failed, readyImage: serving);
+        Assert.Equal(0, code);
+        Assert.Contains($"image={serving}", output, StringComparison.Ordinal);
+        Assert.DoesNotContain($"image={failed}", output, StringComparison.Ordinal);
+        Assert.Contains("--revision rev-ready", log, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public void A_missing_ready_revision_refuses_rollout_without_guessing_from_the_template()
+    {
+        var (code, output, _) = RunStep("previous", $"reg.azurecr.io/relay@sha256:{new string('a', 64)}", readyRevision: "");
+        Assert.NotEqual(0, code);
+        Assert.Contains("::error::", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("image=", output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Process")]
+    public void Enabled_custom_domain_recovery_smoke_checks_the_restored_version_and_detects_failure(bool smokeFails)
+    {
+        var step = Step(Steps(Job("production")), "verify-recovery-domain");
+        Assert.Equal("failure() && steps.recover.outcome == 'success' && vars.RELAY_SLIPGATES_LIVE == 'true'", step["if"].ToString());
+        Assert.Equal("${{ steps.previous.outputs.version }}", ((YamlMappingNode)step["env"])["VERSION"].ToString());
+        Assert.False(step.Children.ContainsKey("continue-on-error"));
+        var (code, _, log) = RunStep("verify-recovery-domain", "", updateFails: smokeFails);
+        Assert.Equal(smokeFails ? 1 : 0, code);
+        Assert.Contains($"--relay https://relay.slipgates.com --origin https://app.example --expect-version {new string('1', 40)}", log, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Process")]
+    public void Recovery_rolls_the_captured_image_and_version_and_reports_a_failed_restore(bool updateFails)
+    {
+        var image = $"reg.azurecr.io/relay@sha256:{new string('a', 64)}";
+        var (code, output, log) = RunStep("recover", image, updateFails);
+        Assert.Equal(updateFails ? 1 : 0, code);
+        Assert.Contains($"--image {image} --set-env-vars Relay__Version={new string('1', 40)}", log, StringComparison.Ordinal);
+        Assert.Contains("This run remains failed.", output, StringComparison.Ordinal);
+        if (updateFails)
+            Assert.Contains("Automatic production rollback FAILED; SRE intervention required.", output, StringComparison.Ordinal);
+        else
+            Assert.Contains("url=https://relay.example", output, StringComparison.Ordinal);
+    }
+
+    private static (int Code, string Output, string Log) RunStep(string id, string image, bool updateFails = false,
+        string? readyImage = null, string readyRevision = "rev-ready")
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"relay-deploy-{Guid.NewGuid():N}")).FullName;
+        try
+        {
+            var bash = OperatingSystem.IsWindows()
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe")
+                : "/bin/bash";
+            var script = """
+                set -euo pipefail
+                az() {
+                  echo "$*" >> "$AZ_LOG"
+                  case "$*" in
+                    "config set"*) ;;
+                    "containerapp revision list"*)
+                      printf 'reg.azurecr.io/relay@sha256:%s\t%s\n' "$DIGEST_HEX" "$VERSION"
+                      printf 'reg.azurecr.io/relay@sha256:%s\t%s\n' "$FAILED_DIGEST_HEX" "$FAILED_VERSION" ;;
+                    "containerapp update"*) return "$UPDATE_EXIT" ;;
+                    *"latestReadyRevisionName"*) echo "$READY_REVISION" ;;
+                    "containerapp revision show"*) echo "$READY_IMAGE" ;;
+                    *"tags."*) echo infra ;;
+                    *"containers[0].image"*) echo "$CURRENT_IMAGE" ;;
+                    *"Relay__Version"*) echo "$VERSION" ;;
+                    *"ingress.fqdn"*) echo relay.example ;;
+                    *) echo "Unexpected Azure call" >&2; return 99 ;;
+                  esac
+                }
+                export -f az
+                dotnet() { echo "$*" >> "$AZ_LOG"; return "$UPDATE_EXIT"; }
+                """ + "\n" + Step(Steps(Job("production")), id)["run"];
+            var start = new ProcessStartInfo(bash, ["-c", script])
+            {
+                WorkingDirectory = ChangedFiles.RepoRoot(AppContext.BaseDirectory),
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (var (key, value) in new[] { ("RESOURCE_GROUP", "rg"), ("PRODUCTION_APP", "app"), ("REGISTRY", "reg"), ("IMAGE", "relay"),
+                ("CURRENT_IMAGE", image), ("IMAGE_REF", image), ("VERSION", new string('1', 40)), ("DIGEST_HEX", new string('a', 64)),
+                ("READY_IMAGE", readyImage ?? image), ("READY_REVISION", readyRevision), ("PWA_ORIGIN", "https://app.example"),
+                ("FAILED_DIGEST_HEX", new string('b', 64)), ("FAILED_VERSION", new string('2', 40)),
+                ("UPDATE_EXIT", updateFails ? "1" : "0"), ("GITHUB_OUTPUT", Path.Combine(dir, "out")),
+                ("GITHUB_STEP_SUMMARY", Path.Combine(dir, "summary")), ("AZ_LOG", Path.Combine(dir, "az.log")) })
+                start.Environment[key] = value;
+            using var process = Process.Start(start)!;
+            var output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            var outFile = Path.Combine(dir, "out");
+            return (process.ExitCode, output + (File.Exists(outFile) ? File.ReadAllText(outFile) : ""),
+                File.ReadAllText(Path.Combine(dir, "az.log")));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    private static YamlMappingNode Job(string name)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "relay.yml"))));
+        return (YamlMappingNode)((YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"])[name];
+    }
+
+    private static List<YamlMappingNode> Steps(YamlMappingNode job) =>
+        ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToList();
+
+    private static YamlMappingNode Step(List<YamlMappingNode> steps, string id) =>
+        Assert.Single(steps, step => step.Children.TryGetValue("id", out var value) && value.ToString() == id);
+}
