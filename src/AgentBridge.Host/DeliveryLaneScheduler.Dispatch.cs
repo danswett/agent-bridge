@@ -17,6 +17,7 @@ internal sealed partial class DeliveryLaneScheduler
     readonly HashSet<Guid> recoverable = [];
     sealed class TargetRateHeldException : Exception;
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
+    public Func<string, string?>? TargetFailure { private get; init; }
     internal DeliveryQueueStore? QueueStore { private get; init; }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
@@ -107,7 +108,8 @@ internal sealed partial class DeliveryLaneScheduler
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
                 state == DeliveryOfferState.Queued ? "Recoverable on this host; awaiting a safe point." :
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
-            return new(state, text.Length > 0 ? text : null);
+            return new(state, text.Length > 0 ? text : null,
+                state == DeliveryOfferState.Dropped && record.Reason == "targetEnded" ? "targetEnded" : null);
         }
     }
 
@@ -156,6 +158,17 @@ internal sealed partial class DeliveryLaneScheduler
                     Record(session, head.Header, head.Body, DeliveryState.Dropped, "revoked authority");
                     RemoveItem(session, head.Header.Id); fences.Remove((session, head.Header.Id));
                     notices.Add(new(session, head.Header, $"Target {session}: dropped id={head.Header.Id} reason=revoked authority.", DeliveryNoticeCause.RevokedAuthority));
+                    return LaneResult.Waiting;
+                }
+                if (TargetFailure?.Invoke(session) is { } failure)
+                {
+                    foreach (var pending in sessions[session].Urgent.Concat(sessions[session].Queueable).ToArray())
+                    {
+                        Record(session, pending.Header, pending.Body, DeliveryState.Dropped, "targetEnded");
+                        RemoveItem(session, pending.Header.Id); fences.Remove((session, pending.Header.Id));
+                        notices.Add(new(session, pending.Header, $"Target {session}: dropped id={pending.Header.Id} outcome=targetEnded reason={failure}.", DeliveryNoticeCause.TargetEnded));
+                    }
+                    NoteReadiness(session, (null, null), ready: true);
                     return LaneResult.Waiting;
                 }
                 if (GrantLapsed(session, head, authority.Sender))

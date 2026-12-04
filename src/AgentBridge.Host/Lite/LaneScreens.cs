@@ -22,6 +22,8 @@ internal sealed class LaneScreens
 
     sealed record Snapshot(bool? Idle, bool? Empty, long At);
 
+    public Func<string, string?> TargetFailure { get; init; } = _ => null;
+
     public LaneScreens(Func<string, CancellationToken, Task<(bool? Idle, bool? Empty)>> read, TimeProvider time, TimeSpan? maxAge = null)
     {
         this.read = read;
@@ -29,15 +31,29 @@ internal sealed class LaneScreens
         this.maxAge = maxAge ?? MaxAge;
     }
 
-    public static LaneScreens Create(ISessionSource source, IConsoleInjector injector, TimeProvider time, Action<string>? log = null)
+    public static LaneScreens Create(ISessionSource source, IConsoleInjector injector, TimeProvider time, Action<string>? log = null,
+        Func<SessionProcess, bool>? processEnded = null)
     {
         var diagnostics = new SubmitDeferralLog(time, log ?? (_ => { }));
+        string? Failure(string session)
+        {
+            if (source.Held is not null || source.StopSafetyGeneration is not { } generation) { return null; }
+            var revision = source.Revision;
+            var found = source.GetForDelivery(session);
+            var process = source.ProcessOf(session);
+            var cause = found is null ? "targetEnded" :
+                process is not { Id: > 0 } ? "noBinding" :
+                process.StartedAt is not null && processEnded?.Invoke(process) == true ? "targetEnded" : null;
+            // GuardForm can lag Tracker.Discovered even without a Revision change; only a completed stable pass is evidence.
+            return source.Held is null && source.Revision == revision && source.StopSafetyGeneration == generation ? cause : null;
+        }
         return new(async (session, cancellation) =>
         {
-            var value = await ReadAsync(source, injector, session, cancellation);
+            var value = Failure(session) is { } cause ? (Idle: (bool?)null, Empty: (bool?)null, Footer: cause) :
+                await ReadAsync(source, injector, session, cancellation);
             diagnostics.Note(session, value.Idle, value.Empty, value.Footer);
             return (value.Idle, value.Empty);
-        }, time);
+        }, time) { TargetFailure = Failure };
     }
 
     // The snapshot is dated when its read began, so it is never younger than what it saw. A read that fails
