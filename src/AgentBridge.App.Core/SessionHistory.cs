@@ -174,12 +174,17 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                         Text = voice.Response, Truncated = voice.ResponseTruncated ? true : null,
                     };
                     if (last < 0) { parts.Add(part); } else { parts[last] = part; }
-                    if (string.IsNullOrEmpty(a.ResponseId) && !string.IsNullOrEmpty(a.ResponseRef)) { liveRefs[part.Id] = a.ResponseRef; }
                     while (parts.Count(p => p.Kind == HistoryPartKind.Response) > HistoryLimits.TextsPerTurn)
                     {
                         parts.RemoveAt(parts.FindIndex(p => p.Kind == HistoryPartKind.Response));
                     }
                     Keep(turn with { Parts = parts }, before: true);
+                }
+                if (!finished && string.IsNullOrEmpty(a.ResponseId) && !string.IsNullOrEmpty(a.ResponseRef)
+                    && parts.LastOrDefault(p => p.Kind == HistoryPartKind.Response) is { } latest
+                    && latest.Id.StartsWith($"{a.ResponseTurn}:live", StringComparison.Ordinal))
+                {
+                    liveRefs[latest.Id] = a.ResponseRef;
                 }
                 if (mutable && current && (!voice.ResponseTruncated || !finished) && a.ResponseId is { } responseId)
                 {

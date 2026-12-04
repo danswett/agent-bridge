@@ -87,6 +87,30 @@ public sealed class SessionHistoryRepliesTests
     static Session SaidRef(string? id, string text, string? reference) =>
         Said(id, text) with { Activity = Said(id, text).Activity with { ResponseRef = reference } };
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("r1")]
+    public async Task The_current_card_renders_all_ref_identified_replies_while_history_omits_its_live_turn(string? reference)
+    {
+        await using var connection = HostConnection.ForProfile("not-connected", new LockedDispatcher());
+        var card = Card(connection, SaidRef(null, "First", reference));
+        try
+        {
+            _ = card.Stored;
+            card.Update(SaidRef(null, "First", "r1"));
+            card.Update(SaidRef(null, "Second", "r2"));
+            Assert.Equal(["First", "Second"], Replies(card.Stored!));
+            Assert.Empty(HistoryDraw.Rows(card.Stored!.Turns, card.UserMessage, liveTurn: card.LiveTurn));
+            Assert.Equal("First\n\nSecond", card.Response);
+            card.Update(SaidRef(null, "Second grows", "r2"));
+            Assert.Equal("First\n\nSecond grows", card.Response);
+            card.Update(SaidRef(null, "Legacy", null));
+            Assert.Equal(["First", "Legacy"], Replies(card.Stored));
+            Assert.Equal("Legacy", card.Response);
+        }
+        finally { card.Detach(); }
+    }
+
     [Fact]
     public async Task With_a_response_ref_two_id_less_replies_are_two_parts_and_the_second_still_grows_in_place()
     {
@@ -136,16 +160,18 @@ public sealed class SessionHistoryRepliesTests
         Assert.Equal(["one two", "Another"], Replies(history));
     }
 
-    [Fact]
-    public async Task A_live_part_seen_without_a_ref_is_updated_by_the_first_reply_that_has_one_and_then_a_new_ref_is_a_new_part()
+    [Theory]
+    [InlineData("")]
+    [InlineData(" More.")]
+    public async Task A_live_part_seen_without_a_ref_is_updated_by_the_first_reply_that_has_one_and_then_a_new_ref_is_a_new_part(string suffix)
     {
         await using var host = Serving(() => 0);
         var history = await OpenAsync(host);
         history.Observe(SaidRef(null, "First reply, as an older host said it.", null));
-        history.Observe(SaidRef(null, "First reply, as an older host said it. More.", "r1"));
-        Assert.Equal(["First reply, as an older host said it. More."], Replies(history));
+        history.Observe(SaidRef(null, "First reply, as an older host said it." + suffix, "r1"));
+        Assert.Equal(["First reply, as an older host said it." + suffix], Replies(history));
         history.Observe(SaidRef(null, "A different reply.", "r2"));
-        Assert.Equal(["First reply, as an older host said it. More.", "A different reply."], Replies(history));
+        Assert.Equal(["First reply, as an older host said it." + suffix, "A different reply."], Replies(history));
     }
 
     [Fact]
