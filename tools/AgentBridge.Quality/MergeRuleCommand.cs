@@ -611,9 +611,11 @@ static class MergeRuleCommand
             foreach (var (pr, verdict) in judged)
             {
                 output.WriteLine($"#{pr.Number} {MergeRule.Short(pr.HeadSha)} {verdict.State}: {verdict.Description} ({action})");
+                foreach (var reason in verdict.Reasons)
+                    output.WriteLine($"    reason: {MergeRule.Printable(reason)}");
                 foreach (var file in verdict.SensitiveFiles)
                     output.WriteLine($"    sensitive: {MergeRule.Printable(file)}");
-                rows.Add($"| #{pr.Number} | `{MergeRule.Short(pr.HeadSha)}` | {verdict.State} | {MergeRule.Cell(verdict.Description)} | {MergeRule.Cell(action)} |");
+                rows.Add($"| #{pr.Number} | `{MergeRule.Short(pr.HeadSha)}` | {verdict.State} | {MergeRule.Cell(verdict.Description)} | {string.Join("<br>", verdict.Reasons.Select(r => MergeRule.Cell(MergeRule.Printable(r))))} | {MergeRule.Cell(action)} |");
             }
             if (judged.Count > 1)
                 output.WriteLine($"    {judged.Count} pull requests share {MergeRule.Short(sha)}; its status is the worst verdict, {combined.State}: {combined.Description}");
@@ -639,8 +641,8 @@ static class MergeRuleCommand
             md.AppendLine();
             if (rows.Count > 0)
             {
-                md.AppendLine("| PR | Head | Verdict | Why | Status |");
-                md.AppendLine("|---|---|---|---|---|");
+                md.AppendLine("| PR | Head | Verdict | Why | Reasons | Status |");
+                md.AppendLine("|---|---|---|---|---|---|");
                 foreach (var row in rows)
                     md.AppendLine(row);
             }

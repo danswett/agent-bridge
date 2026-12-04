@@ -742,6 +742,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      At/below soft passes; over soft through hard passes with an exact overage note;
      the PR body and reader prompt must also state that overage. Above hard fails with
      WHOLE, class, soft, hard and full head. Incomplete counts fail closed.
+     The command log and summary list every ordered reason separately from the compact
+     status description, so mixed gates never hide overage notes or other blockers.
      Written Chief exceptions live in `size_cap.exceptions` as `pr`, full `head` and
      `reason`; they lift only that PR/head's hard cap, never other gates or unknown counts.
      Quality's Dec 8 band decision changes config values only, not evaluator code.

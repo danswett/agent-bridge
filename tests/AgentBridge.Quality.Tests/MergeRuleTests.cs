@@ -290,6 +290,60 @@ public class MergeRuleTests
     }
 
     [Theory]
+    [InlineData(401, "IN_PROGRESS", null, "pending", false)]
+    [InlineData(401, "IN_PROGRESS", null, "pending", true)]
+    [InlineData(401, "COMPLETED", "FAILURE", "failure", false)]
+    [InlineData(401, "COMPLETED", "FAILURE", "failure", true)]
+    [InlineData(461, "COMPLETED", "FAILURE", "failure", false)]
+    [InlineData(461, "COMPLETED", "FAILURE", "failure", true)]
+    public void Mixed_size_and_CodeQL_gates_report_every_reason_in_order_without_changing_the_status(
+        int whole, string status, string? conclusion, string state, bool summary)
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head, extraSuites:
+            [Suite("github-actions", Workflow(9, "CodeQL"), status, conclusion)]),
+            files: JsonSerializer.Serialize(new { files = new[] { new { filename = "docs/old.md", additions = whole, deletions = 0 } } }));
+        var config = WriteConfig();
+        var summaryPath = config + ".md";
+        File.AppendAllText(config, SizeYaml);
+        try
+        {
+            var output = new StringWriter();
+            Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post", "--summary", summaryPath], output, github, OnMain));
+            var codeql = status == "IN_PROGRESS" ? "CodeQL is running on abcdef0" : "CodeQL ended failure on abcdef0";
+            var numbers = $"size WHOLE={whole} class=sensitive soft=400 hard=460 head={Head}";
+            var description = whole > 460 ? "S" + numbers[1..] : codeql;
+            Assert.Equal($"{Head} {state} merge-rule {description} ", Assert.Single(github.Posted));
+            var report = summary ? File.ReadAllText(summaryPath) : output.ToString();
+            var reasons = whole > 460 ? new[] { numbers, codeql } : [codeql, $"{numbers}: over soft by 1"];
+            var details = string.Join(summary ? "<br>" : Environment.NewLine, reasons.Select(r => summary ? r : $"    reason: {r}"));
+            Assert.Contains(summary ? $"| {details} |" : details, report, StringComparison.Ordinal);
+            Assert.Equal(1, github.RestPaths.Count(p => p == $"repos/danswett/agent-bridge/compare/main...{Head}"));
+        }
+        finally { File.Delete(config); File.Delete(summaryPath); }
+    }
+
+    [Fact]
+    public void Detailed_reasons_keep_long_check_names_and_escape_each_output_format()
+    {
+        var name = $"gate|{new string('x', 160)}\nend\u001b[31m";
+        var github = new FakeGitHub(GraphQLPullRequest(Head, extraStatuses:
+            [new { context = name, state = "FAILURE", description = "failed", createdAt = "2026-11-03T20:01:00Z", creator = new { login = "checks" } }]));
+        var config = WriteConfig();
+        var summary = config + ".md";
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post", "--summary", summary], output, github, OnMain);
+            var reason = $"check {name} ended failure on abcdef0";
+            Assert.Contains($"    reason: check gate|{new string('x', 160)}\\u000aend\\u001b[31m ended failure on abcdef0", output.ToString(), StringComparison.Ordinal);
+            Assert.Contains($"check gate\\|{new string('x', 160)}\\u000aend\\u001b[31m ended failure on abcdef0", File.ReadAllText(summary), StringComparison.Ordinal);
+            Assert.DoesNotContain(reason, output.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain(reason, File.ReadAllText(summary), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); File.Delete(summary); }
+    }
+
+    [Theory]
     [InlineData(42, true, "success")]
     [InlineData(42, false, "failure")]
     [InlineData(43, true, "failure")]
