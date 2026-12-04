@@ -28,7 +28,15 @@ public sealed class AgentMessageAttributionTests
     public Task An_unusable_card_does_not_clear_an_earlier_agent_message_waiting_to_be_read() =>
         AssertReply(false, unusableCard: true);
 
-    static async Task AssertReply(bool multiple, string sender = "SG Sender", string expectedPrincipal = "SG Sender", bool historyReload = false, bool unusableCard = false)
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public Task A_refused_HA_send_is_forgotten_after_its_arm_is_superseded_or_consumed(bool consume, bool beforeDelivery) =>
+        AssertReply(false, refuse: true, consume: consume, beforeDelivery: beforeDelivery);
+
+    static async Task AssertReply(bool multiple, string sender = "SG Sender", string expectedPrincipal = "SG Sender", bool historyReload = false, bool unusableCard = false,
+        bool refuse = false, bool consume = false, bool beforeDelivery = false)
     {
         using var f = new Fixture();
         var id = Guid.NewGuid().ToString();
@@ -49,17 +57,54 @@ public sealed class AgentMessageAttributionTests
             SelectDelay = TimeSpan.Zero,
         }, ha, source, () => null, time: f.Time,
             answer: (_, _) => Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)),
-            reply: (reply, _) =>
+            reply: async (reply, _) =>
             {
+                if (refuse)
+                {
+                    if (consume)
+                    {
+                        Fixture.Append(events, Copilot.User("Owner meanwhile", 5));
+                        await source.RefreshAsync();
+                        Assert.Null(drivers.For(id).PendingAt);
+                    }
+                    else if (!beforeDelivery) { drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Lite", "Newer message", "Lite"); }
+                    return new ReplyResult(AnswerOutcome.Busy);
+                }
                 Fixture.Append(events, Copilot.User(reply.Text!, 10), Copilot.TurnStart(11), Copilot.TurnEnd(12));
                 if (multiple) { Fixture.Append(events, Copilot.User(reply.Text!, 20), Copilot.TurnStart(21), Copilot.TurnEnd(22)); }
-                return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+                return new ReplyResult(AnswerOutcome.Delivered);
             });
         await connector.TickAsync();
+        if (beforeDelivery)
+        {
+            ha.BeforePublish = _ =>
+            {
+                if (drivers.For(id).PendingAt is null) { return; }
+                ha.BeforePublish = null;
+                drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Lite", "Newer message", "Lite");
+            };
+        }
         connector.Observe(ha.SendFromCard(HaContract.NodeId(id), "Agent message", driver: "agent", rid: "fixture-reply", sender: sender));
         f.Time.Advance(TimeSpan.FromSeconds(1));
         await connector.TickAsync();
         await connector.DeliveredAsync();
+        if (refuse)
+        {
+            f.Time.Advance(TimeSpan.FromSeconds(1));
+            await connector.TickAsync();
+            if (!consume)
+            {
+                Fixture.Append(events, Copilot.User("Newer message", 8));
+                await source.RefreshAsync();
+                Assert.Equal("Lite", source.Get(id)!.Activity.UserMessageLabel);
+            }
+            f.Time.Advance(TimeSpan.FromMinutes(11));
+            Fixture.Append(events, Copilot.User("Agent message", 10));
+            await source.RefreshAsync();
+            Assert.Null(source.Get(id)!.Activity.UserMessageFrom);
+            Assert.Null((await source.HistoryAsync(id, null, 1)).Turns![0].Prompt!.From);
+            return;
+        }
         if (unusableCard)
         {
             connector.Observe(ha.SendFromCard(HaContract.NodeId(id), "", driver: "agent", rid: "invalid",

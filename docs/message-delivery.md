@@ -37,6 +37,9 @@ turn id, so distinct close-together replies to a busy session retain their own s
 Only one expectation matching one prompt is attributed; duplicate or overlapping word matches
 are consumed without attribution. Native non-agent origins are never overwritten. Failed-send
 rollback removes only that send's expectation, even if a newer send has armed the session.
+Complete transcript text requires a whole-word/attachment match; display truncation cannot
+override a raw mismatch. If a refresh discards prompt evidence beyond the bounded buffer,
+pending presentation expectations are conservatively invalidated before matching.
 
 This is presentation, not authority: the 600-second driver arm and approval rules are unchanged.
 Expectations expire after 24 hours and are bounded by `HistoryLimits.Kept`; a full queue refuses

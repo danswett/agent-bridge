@@ -1422,7 +1422,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         string? agentLabel = null;
         if (_drivers is not null)
         {
-            var attributed = _drivers.For(full.Id).AttributePrompts(entry.Tracker.ReadPrompts, _time.GetUtcNow());
+            var attributed = _drivers.For(full.Id).AttributePrompts(entry.Tracker.ReadPrompts, _time.GetUtcNow(), entry.Tracker.PromptsDiscarded);
             lock (_gate)
             {
                 foreach (var (agentTurn, label) in attributed) { entry.AgentTurn(agentTurn, label); }

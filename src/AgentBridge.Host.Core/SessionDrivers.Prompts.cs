@@ -28,23 +28,39 @@ public sealed partial class SessionDriver
         lock (gate) { return promptAttributions.TryGetValue(turn, out var from) ? from : null; }
     }
 
-    internal IReadOnlyList<(string Turn, string? Label)> AttributePrompts(IReadOnlyList<DriverPrompt> prompts, DateTimeOffset now)
+    public void CompleteReply(long generation, DateTimeOffset? pending)
+    {
+        lock (gate)
+        {
+            if (pending is null) { expectedPrompts.RemoveAll(p => p.Generation == generation); }
+            if (this.generation == generation && pendingAt is not null) { pendingAt = pending; }
+        }
+    }
+
+    internal IReadOnlyList<(string Turn, string? Label)> AttributePrompts(IReadOnlyList<DriverPrompt> prompts, DateTimeOffset now, bool discarded = false)
     {
         lock (gate)
         {
             expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
+            // Discarded evidence may have consumed any pending send; do not guess which one.
+            if (discarded) { expectedPrompts.Clear(); }
             var fresh = prompts.DistinctBy(p => p.Turn).Where(p => !seenPrompts.Contains(p.Turn)).ToArray();
             var attributed = new List<(string, string?)>();
+            if (discarded || (expected is not null && openingPrompt is null))
+            {
+                // Complete raw text overrides the legacy budgeted-display match, including a mismatch.
+                foreach (var prompt in fresh) { promptAttributions[prompt.Turn] = (false, null); }
+            }
             var groups = expectedPrompts.Where(p => p.Words is not null).GroupBy(p => p.Words!).ToArray();
             foreach (var group in groups)
             {
-                var matches = fresh.Where(p => Matches(group.Key, p.Text)).ToArray();
+                var matches = fresh.Where(p => Matches(group.Key, p.Text, truncated: false)).ToArray();
                 if (matches.Length == 0) { continue; }
                 // Identical agent/owner words in one read cannot be assigned safely.
                 // Consume ambiguous expectations too, so they cannot claim a later owner prompt.
                 foreach (var match in matches) { promptAttributions[match.Turn] = (false, null); }
                 if (matches.Length == 1 && group.Count() == 1
-                    && groups.Count(g => Matches(g.Key, matches[0].Text)) == 1)
+                    && groups.Count(g => Matches(g.Key, matches[0].Text, truncated: false)) == 1)
                 {
                     var match = matches[0];
                     if (match.From is null or UserMessageFrom.Agent)

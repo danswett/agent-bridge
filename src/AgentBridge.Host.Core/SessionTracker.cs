@@ -67,7 +67,7 @@ internal sealed class SessionTracker
         if (mainTextIssuer is not null) { _parser.MainTextPublished += ObserveMainText; }
         _parser.PromptRead += prompt =>
         {
-            if (ReadPrompts.Count == HistoryLimits.Kept) { ReadPrompts.RemoveAt(0); }
+            if (ReadPrompts.Count == HistoryLimits.Kept) { ReadPrompts.RemoveAt(0); PromptsDiscarded = true; }
             ReadPrompts.Add(prompt);
         };
     }
@@ -152,6 +152,7 @@ internal sealed class SessionTracker
     Session UpdateCore(DiscoveredSession discovered)
     {
         ReadPrompts.Clear();
+        PromptsDiscarded = false;
         TranscriptRead = false;
         TranscriptComplete = false;
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
@@ -612,6 +613,7 @@ internal sealed class SessionTracker
     // knows it, beside its words, so the same words sent again are another prompt.
     public string? PromptKey => _state.UserMessage is { } text ? (_state.UserMessageKey ?? "") + "\n" + text : null;
     internal List<DriverPrompt> ReadPrompts { get; } = [];
+    internal bool PromptsDiscarded { get; private set; }
 
     // How many prompts the transcript has had, so the driver can tell when more than one came in one
     // read, and so cannot know which of them a reply's arm was for.

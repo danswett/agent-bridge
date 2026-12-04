@@ -176,8 +176,8 @@ public sealed partial class SessionDriver
     // nothing to compare against. wordsToCome: they will be known later (Expect).
     // label: what the host's delivery knows of the sender from the verified envelope, shown as the
     // prompt's sender; without one it is the principal, as for the Home Assistant connector.
-    public void ArmDriver(string by, DateTimeOffset now, string? agentPrincipal = null, string? words = null, bool wordsToCome = false, string? label = null) =>
-        Apply(by, now, agentPrincipal, null, false, words, wordsToCome, null, label);
+    public long ArmDriver(string by, DateTimeOffset now, string? agentPrincipal = null, string? words = null, bool wordsToCome = false, string? label = null) =>
+        Swap(by, now, agentPrincipal, null, false, words, wordsToCome, null, label).Generation;
 
     // The whole launch, opening turn included, before anyone hears of it: a source told first
     // would observe an opening turn already here without spending the arm on it. Its words are
@@ -381,7 +381,7 @@ public sealed partial class SessionDriver
     // Whether a prompt shown is these words: exactly, or after the attachments delivery puts before
     // them ("@<path>" mentions, Codex's "[Image #n]" placeholders, which it runs together). Or,
     // where the shown prompt was cut to its limit, their start.
-    static bool Matches(string words, string? shown)
+    static bool Matches(string words, string? shown, bool truncated = true)
     {
         if (shown is null) { return false; }
         // The words as they are first: a reply may itself begin with "@README.md" or "[Image #1]".
@@ -390,7 +390,7 @@ public sealed partial class SessionDriver
         // Then only what delivery put before them, whole: nothing of the reply's own is taken off.
         if (said.EndsWith(" " + words, StringComparison.Ordinal) && Attachments().IsMatch(said[..^(words.Length + 1)])) { return true; }
         // Cut to its limit, the shown prompt is the start of what was sent.
-        return System.Text.Encoding.UTF8.GetByteCount(shown) >= Limits.UserMessage - 4
+        return truncated && System.Text.Encoding.UTF8.GetByteCount(shown) >= Limits.UserMessage - 4
             && (words.StartsWith(said, StringComparison.Ordinal)
                 || Enumerable.Range(1, said.Length - 1).Any(i => said[i - 1] == ' ' && Attachments().IsMatch(said[..(i - 1)]) && words.StartsWith(said[i..], StringComparison.Ordinal)));
     }

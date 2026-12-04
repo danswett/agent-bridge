@@ -392,6 +392,50 @@ public class DriverTests
     }
 
     [Fact]
+    public async Task Discarded_prompt_evidence_cannot_leave_a_send_armed_for_an_owner_prompt()
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(drivers: drivers);
+        Fixture.Append(events, Copilot.User("go", 1));
+        await source.RefreshAsync();
+        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Discarded");
+        Fixture.Append(events, Copilot.User("continue", 2));
+        Fixture.Append(events, [.. Enumerable.Range(0, HistoryLimits.Kept).Select(i => Copilot.User("other " + i, 3 + i))]);
+        await source.RefreshAsync();
+        f.Time.Advance(TimeSpan.FromMinutes(11));
+        Fixture.Append(events, Copilot.User("continue", 600));
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" OWNER DIFFERENT")]
+    public async Task Complete_owner_prompts_do_not_match_a_truncated_agents_reply(string suffix)
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(drivers: drivers);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        await source.RefreshAsync();
+        var prefix = new string('a', Limits.UserMessage);
+        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, prefix + " AGENT EXPECTED", "Wrong");
+        Fixture.Append(events, Copilot.User(prefix + suffix, 10), Copilot.TurnStart(11));
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
+        Fixture.Append(events, Copilot.User(prefix + " AGENT EXPECTED", 20));
+        await source.RefreshAsync();
+        Assert.Equal(UserMessageFrom.Agent, source.Get(Id)!.Activity.UserMessageFrom);
+    }
+
+    [Fact]
     public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message()
     {
         using var f = new Fixture();
