@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.HomeAssistant;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.AgentMessaging;
@@ -40,6 +41,18 @@ public sealed class HostSettingsTests : IDisposable
         Assert.True(With("{ \"permissions\": { \"remoteApproval\": true } }").Settings.RemoteApproval);
         Assert.Equal((new HostSettings(false), (string?)null), With("{ // mine\n \"permissions\": { \"remoteApproval\": false, } }"));
     }
+
+    // Clear and send (#804): nothing clears a box from another device unless replies.clearAndSend is exactly "confirm".
+    [Theory]
+    [InlineData("{}", "off")]
+    [InlineData("{ \"replies\": {} }", "off")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": \"confirm\" } }", "confirm")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": \"off\" } }", "off")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": \"always\" } }", "off")]
+    [InlineData("{ \"replies\": { \"clearAndSend\": true } }", "off")]
+    [InlineData("{ \"replies\": \"confirm\" }", "off")]
+    public void Clear_and_send_is_off_unless_the_policy_is_exactly_confirm(string json, string expected) =>
+        Assert.Equal(expected, With(json).Settings.ClearAndSend);
 
     [Fact]
     public void Escaped_approvals_are_confirmed_from_the_folder_trust_devices_until_a_list_of_their_own_replaces_them()
@@ -205,6 +218,23 @@ public sealed class HostSettingsTests : IDisposable
     }
 
     [Theory]
+    [InlineData("{}", "same-person", false)]
+    [InlineData("""{"agentMessaging":{"scope":"same-person"}}""", "same-person", false)]
+    [InlineData("""{"agentMessaging":{"scope":"off"}}""", "off", false)]
+    [InlineData("""{"agentMessaging":{"remote":"off"}}""", "off", false)]
+    [InlineData("""{"agentMessaging":{"remote":"off","scope":"same-person"}}""", "off", false)]
+    [InlineData("""{"agentMessaging":{"scope":"everyone"}}""", "off", true)]
+    [InlineData("""{"agentMessaging":false}""", "off", true)]
+    public void The_view_reports_the_effective_agent_messaging_scope_and_an_unknown_value_reads_off(string text, string scope, bool invalid)
+    {
+        var (settings, _) = With(text);
+        var view = System.Text.Json.JsonSerializer.SerializeToElement(HostControl.Settings(settings, null), ProtocolJson.Options);
+
+        Assert.Equal(scope, view.GetProperty("agentMessagingScope").GetString());
+        Assert.Equal(invalid, settings.AgentMessagingProblems.Count > 0);
+    }
+
+    [Theory]
     [InlineData("{}", false)]
     [InlineData("{\"permissions\":{\"trustedPeers\":false}}", false)]
     [InlineData("{\"permissions\":{\"trustedPeers\":true}}", true)]
@@ -347,6 +377,43 @@ public sealed class HostSettingsTests : IDisposable
         Assert.False(HostSettings.Load(folder).Settings.RestoreOnStart);
         Assert.Equal(0, Run("config", "unset", "sessions.restoreOnStart"));
         Assert.True(HostSettings.Load(folder).Settings.RestoreOnStart);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_person_can_set_console_visibility_and_unset_it_without_changing_other_settings(bool hidden)
+    {
+        With("""{"push":{"enabled":false},"launch":{"defaultAgent":"claude"}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+
+        Assert.Equal(0, Run("config", "set", "launch.hiddenConsole", hidden ? "true" : "false"));
+        using (var written = JsonDocument.Parse(File.ReadAllText(path)))
+        {
+            Assert.Equal(hidden, written.RootElement.GetProperty("launch").GetProperty("hiddenConsole").GetBoolean());
+        }
+        var settings = HostSettings.Load(folder).Settings;
+        Assert.Equal(hidden, settings.Launch.HiddenConsole);
+        Assert.Equal(("claude", false), (settings.Launch.DefaultAgent, settings.Push));
+
+        Assert.Equal(0, Run("config", "unset", "launch.hiddenConsole"));
+        using var unset = JsonDocument.Parse(File.ReadAllText(path));
+        Assert.False(unset.RootElement.GetProperty("launch").TryGetProperty("hiddenConsole", out _));
+        settings = HostSettings.Load(folder).Settings;
+        Assert.True(settings.Launch.HiddenConsole);
+        Assert.Equal(("claude", false), (settings.Launch.DefaultAgent, settings.Push));
+    }
+
+    [Fact]
+    public void A_non_boolean_console_visibility_is_refused_without_changing_the_file()
+    {
+        With("""{"push":{"enabled":false},"launch":{"hiddenConsole":false}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var before = File.ReadAllBytes(path);
+
+        Assert.Equal(1, Run("config", "set", "launch.hiddenConsole", "yes"));
+        Assert.Contains("Not written: launch.hiddenConsole is not true or false", Said);
+        Assert.Equal(before, File.ReadAllBytes(path));
     }
 
     [Fact]

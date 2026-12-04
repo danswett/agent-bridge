@@ -33,6 +33,29 @@ public sealed class LiteAgentSendTests : IDisposable
     const string Device = "33333333333333333333333333333333";
     const string Body = """{"machine":"33333333333333333333333333333333","session":"agent_bridge_0123456789abcdef","text":"hi"}""";
 
+    [Fact]
+    public async Task Urgency_and_reason_reach_the_sender_without_changing_the_authenticated_caller()
+    {
+        await Send(hello, Body[..^1] + ",\"priority\":\"urgent\",\"reason\":\"release blocked\"}");
+        var call = Assert.Single(sender.Calls);
+        Assert.Equal("urgent", call.Input.Priority);
+        Assert.Equal("release blocked", call.Input.Reason);
+    }
+
+    [Theory]
+    [InlineData("\"urgent\"", "null")]
+    [InlineData("\"urgent\"", "\" \"")]
+    [InlineData("\"owner\"", "\"reason\"")]
+    [InlineData("true", "\"reason\"")]
+    [InlineData("\"urgent\"", "\"control\\nreason\"")]
+    [InlineData("\"normal\"", "\"reason\"")]
+    public async Task Invalid_priority_is_rejected_before_sender_or_audit(string priority, string reason)
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => Send(hello, Body[..^1] + $",\"priority\":{priority},\"reason\":{reason}}}"));
+        Assert.Empty(sender.Calls);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
+    }
+
     // #4435: a tool that retries a busy send may pass the time of its first request. It is optional and only ever ordering and display:
     // a time more than two minutes ahead, over a day old or not whole Unix seconds is ignored (the send goes as if none was given), never trusted.
     [Fact]

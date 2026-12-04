@@ -6,8 +6,9 @@ namespace AgentBridge.Host.Delivery.AgentReplies;
 // typed into one would answer it: words pick an option, and Enter accepts the highlighted one.
 // Each of those takes the input box's place on screen, so a reply is typed only while the
 // input box is positively on screen, and only while its rows still read as they did a moment
-// before (KeySend.Expect).
-public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, bool Empty)
+// before (KeySend.Expect). Labeled marks a Claude box found under a top rule that carries a
+// label: it is typed into only while Empty.
+public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, bool Empty, bool Labeled = false)
 {
     // Whether the box holds exactly these words. Whitespace is ignored altogether: the box
     // wraps a long line wherever it likes, even inside a hyphenated word.
@@ -32,9 +33,17 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
 // A permission prompt shows a rule over its own text and indented options (" > 1. Yes") with
 // no rule closing them; an AskUserQuestion puts its tabs, not an input row, between its rules,
 // and "Esc to cancel" beneath. Neither is an input box (seen live with 2.1.312).
+//
+// The top rule alone may carry a label, taken to be the session's name (#4791: a hypothesis from
+// a person's screenshots; no such screen has been captured):
+//
+//   ─────── fix the login bug ─
 public static class ClaudeComposer
 {
     const int MaxInputRows = 12;
+    // A label is whatever a session, an agent or a hook named the session, so it is held short.
+    const int MinLead = 7;
+    const int MaxLabel = 60;
     // Shown in an empty box while replies wait in Claude's queue.
     const string QueuedHint = "Press up to edit queued messages";
     static readonly string[] Dialog = ["Esc to cancel", "Enter to select", "Enter to confirm"];
@@ -45,8 +54,11 @@ public static class ClaudeComposer
         while (bottom >= 0 && !IsRule(rows[bottom])) { bottom--; }
         if (bottom < 2) { return null; }
         var top = bottom - 1;
-        while (top >= 0 && bottom - top <= MaxInputRows && !IsRule(rows[top])) { top--; }
-        if (top < 0 || !IsRule(rows[top]) || bottom - top < 2) { return null; }
+        while (top >= 0 && bottom - top <= MaxInputRows && !IsRule(rows[top]) && !IsLabeledRule(rows[top])) { top--; }
+        if (top < 0 || !(IsRule(rows[top]) || IsLabeledRule(rows[top])) || bottom - top < 2) { return null; }
+        var labeled = !IsRule(rows[top]);
+        // A labeled line further down could be the real box's bottom, leaving this one text above it.
+        if (labeled && rows.Skip(bottom + 1).Any(IsLabeledRule)) { return null; }
         var first = rows[top + 1];
         if (!(first.StartsWith('>') || first.StartsWith('❯'))) { return null; }
         for (var r = top; r < rows.Count; r++)
@@ -54,13 +66,26 @@ public static class ClaudeComposer
             if (Dialog.Any(d => rows[r].Contains(d, StringComparison.OrdinalIgnoreCase))) { return null; }
         }
         var content = string.Join(' ', Enumerable.Range(top + 1, bottom - top - 1).Select(r => r == top + 1 ? rows[r][1..] : rows[r])).Trim();
-        return new Composer(Span(rows, top, bottom), content, content.Length == 0 || content == QueuedHint);
+        return new Composer(Span(rows, top, bottom), content, content.Length == 0 || content == QueuedHint, labeled);
     }
 
     static bool IsRule(string row)
     {
         var t = row.Trim();
         return t.Length >= 10 && t.All(c => c == '─');
+    }
+
+    // Exactly: at the left edge, seven or more line characters, one space, the label, one space,
+    // line characters to the end. The label holds no box or block character and no control one.
+    static bool IsLabeledRule(string row)
+    {
+        var t = row.TrimEnd(' ');
+        var lead = t.Length - t.TrimStart('─').Length;
+        var tail = t.Length - t.TrimEnd('─').Length;
+        if (lead < MinLead || t.Length - lead - tail < 3 || t[lead] != ' ' || t[^(tail + 1)] != ' ') { return false; }
+        var label = t[(lead + 1)..^(tail + 1)];
+        return label.Length <= MaxLabel && !char.IsWhiteSpace(label[0]) && !char.IsWhiteSpace(label[^1])
+            && !label.Any(c => c is >= '\u2500' and <= '\u259F' || char.IsControl(c));
     }
 
     // The rows a reply is held to, Claude's and Codex's, as the injector worker reads them: only
