@@ -454,6 +454,8 @@ $issues = @((Issue 1 'Flaky: FakeHostTestsX.Other'), (Issue 2 'Flaky: FakeHostTe
 Assert ($null -eq (Find-FlakyFamily 'FakeHostTests' $issues) -and (Find-FlakyFamily 'sign-in.spec.mjs' $issues).number -eq 3) 'a family matches standing alone, from a trusted author only'
 
 $issues = @((Issue 10 'Flaky: A.B.C.Method'), (Issue 11 'Flaky: DTests.Other'))
+$aggregate = @(Get-RedClassification @((Job 'quality-gate' @() $false)) $null $null)
+Assert ($aggregate.Count -eq 1 -and $aggregate[0].Verdict -ceq 'AGGREGATE') 'quality-gate is aggregate even when its log and the flaky list are unreadable'
 $rows = @(Get-RedClassification @((Job 'product' @('A.B.C.Method', 'B.DTests.Third', 'X.Y.Z')), (Job 'app' @()), (Job 'lab' @() $false), (Job 'quality-gate' @())) $issues $null)
 Assert (($rows | ForEach-Object { "$($_.Verdict):$($_.Evidence)" }) -join '|' -ceq
     'FLAKE:#10 exact|FLAKE:#11 class-only (DTests)|NEW:no open flaky issue names it|INFRA:no test failed in its log (build, timeout or runner)|INFRA:log unreadable|AGGREGATE:sums the other jobs') 'exact first, then class-only (marked), else NEW; a job with no test, or no log, is INFRA; quality-gate is AGGREGATE'

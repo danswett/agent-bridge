@@ -154,7 +154,7 @@ function Get-EntryBodies($Issue, $Comments) {
 # Pure: one row per failed test (or per job, when it has none). $Issues $null means the flaky list was unreadable.
 function Get-RedClassification($Jobs, $Issues, [Collections.Generic.HashSet[string]]$Previous, [hashtable]$Earlier = @{}) {
     foreach ($job in @($Jobs)) {
-        if ($job.Name -ceq $script:GateJob) { [pscustomobject]@{ Job = $job.Name; Test = ''; Verdict = 'AGGREGATE'; Evidence = 'sums the other jobs' }; continue }
+        if ($job.Name -ceq 'quality-gate') { [pscustomobject]@{ Job = $job.Name; Test = ''; Verdict = 'AGGREGATE'; Evidence = 'sums the other jobs' }; continue }
         if (-not $job.LogReadable) { [pscustomobject]@{ Job = $job.Name; Test = ''; Verdict = 'INFRA'; Evidence = 'log unreadable' }; continue }
         if (@($job.Tests).Count -eq 0) { [pscustomobject]@{ Job = $job.Name; Test = ''; Verdict = 'INFRA'; Evidence = 'no test failed in its log (build, timeout or runner)' }; continue }
         foreach ($test in @($job.Tests)) {
