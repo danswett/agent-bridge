@@ -1422,11 +1422,23 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         string? agentLabel = null;
         if (_drivers is not null)
         {
+            var attributed = _drivers.For(full.Id).AttributePrompts(entry.Tracker.ReadPrompts, _time.GetUtcNow());
+            lock (_gate)
+            {
+                foreach (var (agentTurn, label) in attributed) { entry.AgentTurn(agentTurn, label); }
+            }
             // From what the transcript says, not the ending override: a new turn decides who drives it.
             // Every pass, changed or not: an arm runs out with time.
             _drivers.For(full.Id).Observe(full, _time.GetUtcNow(), _drivers.Arm, entry.Tracker.PromptKey, entry.Tracker.Prompts);
             driver = _drivers.Shown(full.Id);
             (agentsPrompt, agentLabel) = _drivers.For(full.Id).PromptSender;
+            if (full.Activity.Turn is { } observedTurn && _drivers.For(full.Id).AttributionFor(observedTurn) is { } from)
+            { (agentsPrompt, agentLabel) = from; }
+            lock (_gate)
+            {
+                if (full.Activity.Turn is { } currentTurn && entry.AgentTurns.TryGetValue(currentTurn, out var label))
+                { (agentsPrompt, agentLabel) = (true, label); }
+            }
         }
         // The restore mark too (#780), and what its boundary decides below: the mark is held, cleared
         // and taken away apart from the transcript, so an unchanged session with a changed mark is

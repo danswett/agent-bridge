@@ -65,6 +65,11 @@ internal sealed class SessionTracker
             _ => new CodexParser(_state, time),
         };
         if (mainTextIssuer is not null) { _parser.MainTextPublished += ObserveMainText; }
+        _parser.PromptRead += prompt =>
+        {
+            if (ReadPrompts.Count == HistoryLimits.Kept) { ReadPrompts.RemoveAt(0); }
+            ReadPrompts.Add(prompt);
+        };
     }
 
     public DiscoveredSession Discovered { get; private set; }
@@ -146,6 +151,7 @@ internal sealed class SessionTracker
 
     Session UpdateCore(DiscoveredSession discovered)
     {
+        ReadPrompts.Clear();
         TranscriptRead = false;
         TranscriptComplete = false;
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
@@ -605,6 +611,7 @@ internal sealed class SessionTracker
     // Which prompt the session's userMessage is, for the driver (#489): its record where the parser
     // knows it, beside its words, so the same words sent again are another prompt.
     public string? PromptKey => _state.UserMessage is { } text ? (_state.UserMessageKey ?? "") + "\n" + text : null;
+    internal List<DriverPrompt> ReadPrompts { get; } = [];
 
     // How many prompts the transcript has had, so the driver can tell when more than one came in one
     // read, and so cannot know which of them a reply's arm was for.

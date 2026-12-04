@@ -140,7 +140,14 @@ public sealed partial class SessionDriver
     public DateTimeOffset? PendingAt
     {
         get { lock (gate) { return pendingAt; } }
-        set { lock (gate) { pendingAt = value; } }
+        set
+        {
+            lock (gate)
+            {
+                pendingAt = value;
+                if (value is null) { expectedPrompts.RemoveAll(p => p.Generation == generation); }
+            }
+        }
     }
 
     public (DriverKind? Kind, string? Principal) Shown
@@ -191,7 +198,14 @@ public sealed partial class SessionDriver
     {
         lock (gate)
         {
-            if ((pendingAt is not null || wordsToCome) && Collapse(text) is { Length: > 0 } said) { (expected, wordsToCome) = (said, false); }
+            if ((pendingAt is not null || wordsToCome) && Collapse(text) is { Length: > 0 } said)
+            {
+                var index = expectedPrompts.FindIndex(p => p.Generation == generation);
+                if (index >= 0) { expectedPrompts[index] = expectedPrompts[index] with { Words = said }; }
+                else if (pendingAt is { } at && driver == SessionDrivers.Agent && openingPrompt is null)
+                { ExpectPrompt(generation, at, said, armedLabel); }
+                (expected, wordsToCome) = (said, false);
+            }
         }
     }
 
@@ -213,11 +227,15 @@ public sealed partial class SessionDriver
             if (onlyAt is { } g && generation != g) { return default; }
             was = new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel);
             var before = ShownLocked();
-            expected = words is null ? null : Collapse(words) is { Length: > 0 } said ? said : null;
+            var nextExpected = words is null ? null : Collapse(words) is { Length: > 0 } said ? said : null;
+            var nextLabel = by == SessionDrivers.Agent && pending is not null ? Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel) : null;
+            if (by == SessionDrivers.Agent && pending is { } at && opening is null && (nextExpected is not null || toCome))
+            { ExpectPrompt(generation + 1, at, nextExpected, nextLabel); }
+            expected = nextExpected;
             wordsToCome = toCome && expected is null;
             driver = by;
             principal = by == SessionDrivers.Agent ? agentPrincipal : null;
-            armedLabel = by == SessionDrivers.Agent && pending is not null ? Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel) : null;
+            armedLabel = nextLabel;
             pendingAt = pending;
             openingPrompt = opening;
             openingResumed = resumed;
@@ -242,6 +260,7 @@ public sealed partial class SessionDriver
         bool changed;
         lock (gate)
         {
+            expectedPrompts.RemoveAll(p => p.Generation == (onlyAt ?? generation));
             if (onlyAt is { } g && (generation != g || pendingAt is null)) { return; }
             var before = ShownLocked();
             (awaitingAgentPrompt, awaitingLabel) = (false, null);
