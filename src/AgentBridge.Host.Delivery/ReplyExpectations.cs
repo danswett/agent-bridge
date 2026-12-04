@@ -60,6 +60,16 @@ internal sealed class ReplyExpectations : IDisposable
         lock (gate) { Ready(); return [.. entries.Values.Select(e => e.Marker)]; }
     }
 
+    internal bool? HasOutstanding(string account, string sender, SessionProcess incarnation)
+    {
+        lock (gate)
+        {
+            Ready();
+            return incarnation is not { Id: > 0, StartedAt: { } start } || start <= DateTimeOffset.UnixEpoch ? null : entries.Values.Any(e =>
+                e.Marker.Account == account && e.Marker.Sender == sender && e.Marker.Incarnation == incarnation);
+        }
+    }
+
     // Only the verified delivery path supplies evidence. Queue acceptance, keys sent and a
     // generic Working event are not delivery/consumption proofs, including after recovery.
     internal bool Delivered(Guid correlation, ReplyEvidence evidence)

@@ -40,6 +40,9 @@ Clearance requires verified delivery and a later Working observation attributed
 to that exact request and incarnation, or a separately authorized person stop.
 No expiry, eviction, routing, grants or session termination are introduced.
 S12b owns CLI/wire, verified attribution, queue recovery and production wiring.
+`HasOutstanding(account, sender, incarnation)` is the read-only roster seam for
+https://github.com/danswett/agent-bridge/issues/5316; inject the shared store's query.
+An incomplete process binding returns unknown (`null`), not a false clear signal.
 R8n's protocol-surface ruling: `--reply-to` will be authenticated-channel metadata
 like priority, checked against verified sender and persisted local AP1 PID/start;
 it is not signed data. S12a does not change the signed envelope or ship the flags.

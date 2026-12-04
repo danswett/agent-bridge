@@ -21,13 +21,21 @@ public sealed class ReplyExpectationsTests
         ReplyMarker marker;
         using (var store = new ReplyExpectations(f.Root, f.Time))
         {
+            Assert.False(store.HasOutstanding(Account, Sender, Process));
             marker = Expect(store);
+            Assert.True(store.HasOutstanding(Account, Sender, Process));
+            Assert.False(store.HasOutstanding("other", Sender, Process));
+            Assert.False(store.HasOutstanding(Account, Addressee, Process));
+            Assert.False(store.HasOutstanding(Account, Sender, Process with { Id = 42 }));
+            Assert.False(store.HasOutstanding(Account, Sender, Process with { StartedAt = Process.StartedAt!.Value.AddSeconds(1) }));
+            Assert.Null(store.HasOutstanding(Account, Sender, Process with { StartedAt = null }));
             Assert.False(store.Observe(marker.Correlation, Reply, SessionStatus.Working));
         }
         f.Time.Advance(TimeSpan.FromDays(2));
         using (var store = new ReplyExpectations(f.Root, f.Time))
         {
             Assert.Equal(marker, Assert.Single(store.All()));
+            Assert.True(store.HasOutstanding(Account, Sender, Process));
             Assert.True(store.Delivered(marker.Correlation, Reply));
             Assert.False(store.Observe(marker.Correlation, Reply, SessionStatus.Idle));
         }
@@ -38,6 +46,7 @@ public sealed class ReplyExpectationsTests
         }
         using var reopened = new ReplyExpectations(f.Root, f.Time);
         Assert.Empty(reopened.All());
+        Assert.False(reopened.HasOutstanding(Account, Sender, Process));
     }
 
     [Theory]
@@ -101,6 +110,8 @@ public sealed class ReplyExpectationsTests
             Assert.Equal(0, store.PersonStopped(Account, Addressee, Process));
             Assert.Equal(0, store.PersonStopped(Account, Sender, Process with { StartedAt = null }));
             Assert.Equal(2, store.PersonStopped(Account, Sender, Process));
+            Assert.False(store.HasOutstanding(Account, Sender, Process));
+            Assert.True(store.HasOutstanding(Account, Sender, other));
         }
         using var reopened = new ReplyExpectations(f.Root, f.Time);
         Assert.Equal(retained, Assert.Single(reopened.All()));
@@ -194,6 +205,7 @@ public sealed class ReplyExpectationsTests
         Assert.Throws<IOException>(() => { using var second = new ReplyExpectations(f.Root, f.Time); });
         first.Dispose();
         Assert.Throws<ObjectDisposedException>(() => first.All());
+        Assert.Throws<ObjectDisposedException>(() => first.HasOutstanding(Account, Sender, Process));
         using var reopened = new ReplyExpectations(f.Root, f.Time);
         Assert.Equal(marker, Assert.Single(reopened.All()));
     }
