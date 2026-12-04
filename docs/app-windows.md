@@ -27,9 +27,10 @@ not an empty queue.
 
 The read-only view lists the unverified sender display, queued time in the viewer's
 local zone, age at snapshot, priority, UTF-8 byte size and first-line preview.
-**Copy text (preview only)** copies only that preview, never unavailable full text.
-An omitted-entries note accompanies a truncated snapshot. This is the host's current
-in-memory pending lane, not the terminal queue or proof of delivery or restart survival.
+**Copy text (preview only)** copies only that preview, never full message text.
+An omitted-entries note accompanies a truncated snapshot. This is the host's pending
+lane, not the terminal queue or proof of delivery. Newer hosts can recover durable
+pending entries; this view does not show durability or fetch full text.
 Deliver-now, promote and discard await host operations; backlog colours await
 [#4877](https://github.com/danswett/agent-bridge/issues/4877)'s thresholds.
 
@@ -70,8 +71,8 @@ show only a positive, available, current count; unsupported, unavailable, empty,
 stale or detached snapshots never claim zero. Rows wait for confirmation and read
 once after reconnecting, while hidden rows wait until shown. Ordinary updates and
 clock ticks do not refetch a current snapshot; there is no timer or queue subscription.
-The snapshot stays separate from the subscribed session record. A complete Queue
-inspector/tab and queue actions are not present in this stage
+The snapshot stays separate from the subscribed session record. The read-only Queue
+inspector/tab above uses that same snapshot; delivery actions are not present
 ([queued-messages issue](https://github.com/danswett/agent-bridge/issues/4891)).
 
 ## Local crash evidence
