@@ -64,7 +64,7 @@ The `LaunchRequestStore` record becomes the queue. One record per principal-scop
 
 `queued -> starting -> following -> started | waiting-on-person | failed | refused`
 
-- **Admission** is the receiver order in fleet-grants.md, unchanged: validate, then grant, then bind the request id under the transaction lock, then reserve caps, claim (4.4) and persist intent. A repeat of the same id and binding returns the existing record and launches nothing. Reuse with a different binding refuses `duplicate-id`.
+- **Admission** preserves the applicable route's receiver order (4.7): validate, check that route's authority, then bind the request id under the transaction lock, reserve caps, claim (4.4) and persist intent. A repeat of the same id and binding returns the existing record and launches nothing. Reuse with a different binding refuses `duplicate-id`.
 - **Busy becomes a wait, not a refusal.** A held start turn, a pending trust question, held discovery or the per-repo isolated-worktree mutex keeps the record `queued`. Order is first in, first out per host. The CLI and `launches status` show `position` and `queuedSince`.
 - **Bounded:** the owner-approved defaults (Q5) are 32 queued records per host and a 10-minute queue deadline, both host settings within the existing caps. Beyond the queue bound, refuse `queue-full`. A record still queued at its queue deadline settles `failed` with cause `queue-timeout`. The caller may set a shorter deadline, never exceed the host setting.
 - **Recheck at the slot:** when a record reaches the start turn, the host runs `Still()` again (credential live, grant, policy, kill switch) before starting anything. A failed recheck settles `refused` with that code, for example `kill-switch` or `grant-revoked`. Turning on the kill switch settles every queued record `refused kill-switch` and starts nothing.
@@ -138,6 +138,7 @@ A claim key is an opaque caller string up to 200 characters with the fleet gramm
 
   An expired renewal from an offline host marks the holder unknown and keeps the claim. A relay that does not support reservations refuses claimed launches with `unavailable`.
 - **No interim source-host-only mode (owner decision Q3).** Claimed launches ship only after the relay's atomic reservation lands. A roster cross-check never substitutes for it.
+- **Legacy holders are not an empty index.** Native claimed admission also waits for the fenced legacy handover in 4.8; an absent native reservation never proves that a legacy key is free.
 
 ### 4.5 Display role from the first roster row ([#4972](https://github.com/danswett/agent-bridge/issues/4972))
 
@@ -196,7 +197,7 @@ and no HA. The parts below already have issues; this note fixes how they fit the
   `LocalApi`, and the agent-started live cap and idle end are enforced ([AgentLaunchGate.cs](../../src/AgentBridge.Host/AgentLaunchGate.cs),
   [AgentLimits.cs](../../src/AgentBridge.Host/AgentLimits.cs)). The queue must not open a gap around these
   checks. They run at admission exactly as today, and the hourly caps are charged there.
-  The live-session cap and the grant are checked again at the start slot (4.1 recheck), because a queued
+  The live-session cap and the route-specific authority are checked again at the start slot (4.1 recheck), because a queued
   record may wait minutes. A live-cap refusal at admission stays a refusal with its retry hint; it is a cap,
   not "busy". Today hourly charges and live reservations are held only in memory ([AgentLimits.cs:12-28, 107-109](../../src/AgentBridge.Host/AgentLimits.cs)).
   The queue makes admission charges durable, keyed by request id and quota scope with the original
@@ -228,14 +229,27 @@ retirement ([#1396](https://github.com/danswett/agent-bridge/issues/1396)), not 
 
 Every step below is gated on Quality/SRE Host-transport evidence, as in the cutover order in [fleet-grants.md](fleet-grants.md), never on this doc alone.
 
+**Fenced legacy handover (required before F3 or native claimed admission).** First fence every
+legacy claimed-admission path account-wide, including HA and already-running wrappers; native claimed
+admission stays closed. Reconcile `claims.json` with live sessions and in-flight launch records:
+drain holders only with the no-process/verified whole-tree exit proof in 4.4, or migrate positively
+verified holders into S8/S9 reservations for the same key with their exact request/process/session binding.
+Offline, unknown and unresolved in-flight holders remain blocking; if a key cannot be reserved as
+blocked, keep native claimed admission closed. Preserve the legacy evidence read-only until reconciled.
+Persist the fence and reconciliation progress across restart; incomplete host acknowledgement or
+handover evidence fails closed. Enable native claimed admission only after all legacy admission paths
+are confirmed fenced and every holder is drained or represented by a durable blocking reservation.
+Removing legacy writes or files is not proof of handover. This is a required F3 design/acceptance
+contract, not an implemented migration or permission to run it.
+
 0. **Default to Host.** In a separate small fleet PR, `launch-remote.ps1 -Transport` defaults to `Host` instead of `HA`, and the fleet dispatcher's FleetLaunch stops its HA calls (cutover steps 1 and 2). HA remains selectable only until step 3 below.
 1. **Thin wrappers (G11 A and B, updated).** `launch-remote.ps1 -Transport Host` calls `fleet launch --wait` and passes JSON through. It writes no ledger, takes no ledger lock and never writes `launched-sessions.pending`; the host record is the result, and `launches status --request <id> --wait` is the only reconcile step. `Start-ClaimedLaunch.ps1` becomes one `fleet launch --claim ... --display-role ... --end-when-idle --wait` call, with no thread job, ledger poll, mutex or `claims.json` write. `launch-readers2.ps1` launches each reader with one call and stops passing `-Force`. `find-nodes.ps1` and `reply-session.ps1` print `sessions find` and `send` results with no HA fallback (4.7).
 2. **Callers call the CLI directly.** The wrappers print a one-line notice and keep working.
-3. **Retire (G12).** Delete the wrappers, `FleetLaunchLedger.psm1`, `launched-sessions.pending`, `claims.json` and the HA transport choice. The HA launch connector goes unused and is removed with HA retirement, not in this work.
+3. **Retire (G12).** After the fenced handover is complete and no unresolved holder depends on the legacy evidence, delete the wrappers, `FleetLaunchLedger.psm1`, `launched-sessions.pending`, `claims.json` and the HA transport choice. The HA launch connector goes unused and is removed with HA retirement, not in this work.
 
 ## 5. Security and authority
 
-- No new authority. Every launch still needs a person-issued grant and a live AP1 credential, and every remote launch a verified envelope. Queuing, claims, display role and `--wait` add no permission.
+- No new authority; retain the two routes in 4.7. **Agent launches** need a person-issued grant and a live AP1 credential, with fresh source revalidation for queued remote callers (4.1); every remote launch needs a verified envelope. **Script-authorized launches** retain the live script credential's `launch:fleet` scope, approved-workspace/cap checks and fresh caller-ancestry checks in `LocalApi`; agent-session ancestry is refused on that route. Scripts do not acquire AP1/grant authority, and agents cannot use the script route. Admission and dispatch recheck the selected route's existing guards. Queuing, claims, display role and `--wait` add no permission.
 - No agent answers a trust, permission or `ask_user` question. A pending one is reported as `waiting-on-person` or keeps the session alive.
 - The kill switch is checked at admission and again at the start slot. It refuses queued work and is never bypassed.
 - Guard #67 is unchanged: host management verbs from agent ancestry exit 4.
@@ -299,7 +313,7 @@ that already have an issue keep it. The order is the dependency order.
 |---|---|---|---|---|
 | F1 | Default `-Transport Host`; dispatcher off HA (cutover steps 1 and 2). Closes the HA-blocked launch proof for #1404 and #1448 | [fleet #904](https://github.com/danswett/slipgates-fleet/issues/904), [fleet #905](https://github.com/danswett/slipgates-fleet/issues/905); [#1404](https://github.com/danswett/agent-bridge/issues/1404), [#1448](https://github.com/danswett/agent-bridge/issues/1448) | S7, S14 and Quality/SRE Host evidence | A call with no `-Transport` uses Host. No HA press is made. With HA blocked, a permitted launch starts and an over-cap one refuses |
 | F2 | `find-nodes.ps1` and `reply-session.ps1` on `sessions find` and `send`; no `-Transport HA` and no `-LegacyName` path; HA-blocked proof mode | [#2645](https://github.com/danswett/agent-bridge/issues/2645), [#1754](https://github.com/danswett/agent-bridge/issues/1754) | C2 | With HA blocked, every fleet role name resolves on all four machines, and a reply reports `acknowledged`, `queued`, `refused` or `unconfirmed`, never resending after `unconfirmed`. An ambiguous name sends nothing |
-| F3 | `launch-remote.ps1` passes CLI JSON through with no ledger file or lock; `Start-ClaimedLaunch` and `launch-readers2` become single calls with no `-Force` | — | S9, S13, F1 | No thread job, ledger lock or poll, `.pending` write, mutex or `claims.json` write remains. A host that started the session never yields a `failed-unconfirmed` from the wrapper. Wrapper output is the CLI JSON |
+| F3 | Fenced legacy handover (4.8); `launch-remote.ps1` passes CLI JSON through with no ledger file or lock; `Start-ClaimedLaunch` and `launch-readers2` become single calls with no `-Force` | — | S9, S13, F1 | Legacy live and in-flight holders block the same key until verified drain or migration; unknown/offline holders stay blocking. Restart during handover or missing fence acknowledgement keeps native admission closed. A migrated holder's reservation refuses a duplicate; verified drain permits admission only after the handover gate passes. No thread job, ledger lock or poll, `.pending` write, mutex or `claims.json` write remains. A host that started the session never yields a `failed-unconfirmed` from the wrapper. Wrapper output is the CLI JSON |
 | F4 | Retire the wrappers, `FleetLaunchLedger.psm1`, `launched-sessions.pending`, `claims.json` and the HA transport choice (G12) | — | F2, F3 and one week of clean use | No caller references the removed files. Launch, lookup and send receive nothing over HA |
 
 The display role (4.5) is C1 plus [#5238](https://github.com/danswett/agent-bridge/pull/5238). Q3 requires S8 before S9 ships; there is no interim claim mode. S5 and the supervisor effect adapter end processes, so each stays its own small sensitive slice and is not folded into another.
