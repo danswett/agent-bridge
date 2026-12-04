@@ -15,14 +15,14 @@ public sealed record FleetStopReceipt(Guid Request, Guid Grant, long Generation,
 
 public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<string?> account, string device,
     AgentCredentials credentials, SessionService sessions, ISessionSource source, StopService stops,
-    Func<int, GrantProcessObservation>? inspect = null, Func<string, bool>? unpushed = null)
+    Func<int, GrantProcessObservation>? inspect = null, Func<string, bool>? unpushed = null, AgentAuditLog? stopAudit = null)
 {
     public const string Op = "fleet.end";
     // What the stop audit records of the request instead of its content: a digest of its fields, no secret.
     static string Digest(FleetStopInput i) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes($"fleet.end/1|{i.Request}|{i.Grant}|{i.Session}|{i.Target}")));
     readonly GrantStore store = new(folder, key, new(folder), new([], [], [], [], [], [], [], []));
-    readonly AgentAuditLog audit = new(folder);
+    readonly AgentAuditLog audit = stopAudit ?? new(folder);
     readonly LocalApi.RefusalAudits refusals = new(TimeProvider.System);
     readonly SemaphoreSlim serial = new(1);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -227,7 +227,8 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
                         if (!audit.Append(intent)) { intent = null; denial = "audit-unavailable"; }
                         if (intent is not null && recovery)
                         {
-                            if (!sessions.HoldRecoveryTree(target!, true)) { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); }
+                            try { if (!sessions.HoldRecoveryTree(target!, true)) { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); } }
+                            catch (InvalidOperationException) { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); }
                             return (GrantStore.Next(GrantCounters.HoldTree(state!, target!, true, DateTimeOffset.UtcNow), input.Grant, "grant.update"), new(GrantStoreProblem.None));
                         }
                     }

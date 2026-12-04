@@ -439,16 +439,18 @@ public sealed class FleetStopTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task A_legacy_bridge_or_unproven_worker_during_grace_prevents_agent_termination(bool legacyBridge)
+    [InlineData(false, true)]
+    public async Task A_legacy_bridge_or_unproven_worker_during_grace_prevents_agent_termination(bool legacyBridge, bool rootExits = false)
     {
         Own();
         control.ExitOnTyping = false;
         control.BeforeWait = () =>
         {
+            control.Exited = rootExits;
             if (legacyBridge) { probe.Running = true; }
             else { deliveryGate.MarkWorkerUncertain(null); }
         };
-        Assert.Equal("unconfirmed", (await End()).Outcome);
+        Assert.Equal(rootExits ? "ended" : "unconfirmed", (await End()).Outcome);
         Assert.Equal(0, control.Terminations);
     }
     [Theory]
@@ -963,10 +965,10 @@ public sealed class FleetStopTests : IDisposable
     }
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     int pendingReads;
-    FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null) => new(Folder, key, () => "123", Device, credentials,
+    FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false) => new(Folder, key, () => "123", Device, credentials,
         new(source, new(Device, "fixture", "windows", "1"), stops: stops, launcher: launcher ?? new Worker(fleetWorker)), source, stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
-        unpushed: _ => { pendingReads++; return pending; });
+        unpushed: _ => { pendingReads++; return pending; }, stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null);
     Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null) => handler.HandleAsync(caller,
         JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id), ProtocolJson.Options));
     [Fact]
@@ -987,7 +989,7 @@ public sealed class FleetStopTests : IDisposable
     void Hung(AttentionKind kind = AttentionKind.NotResponding) => source.Sessions[0] = source.Sessions[0] with
     { Status = SessionStatus.Working, Attention = new Attention { Kind = kind, Since = started, Agent = AgentKind.Copilot } };
     string ProvenancePath => Path.Combine(f.Root, "recovery-provenance.json");
-    FleetStopCommands Recorded(string kind = "fleet", Action? committed = null)
+    FleetStopCommands Recorded(string kind = "fleet", Action? committed = null, bool auditFailure = false)
     {
         var record = new LaunchProvenance(ProvenancePath, _ => { });
         var request = launch;
@@ -1001,7 +1003,7 @@ public sealed class FleetStopTests : IDisposable
         var launcher = new LaunchService(deliveryGate, source, probe, injector, null!, null!, null!,
             new() { CopilotHome = f.CopilotHome, ClaudeHome = f.Root, CodexHome = f.Root, ProvenanceFile = ProvenancePath });
         launcher.RegistryMetadataCommitted += committed;
-        return Provenance((_, _) => false, launcher: launcher);
+        return Provenance((_, _) => false, launcher: launcher, auditFailure: auditFailure);
     }
     [Theory]
     [InlineData("grant", "ended")]
@@ -1058,20 +1060,42 @@ public sealed class FleetStopTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Recovery_that_cannot_capture_or_audit_does_not_hold_capacity_without_dispatch(bool auditFailure)
+    [InlineData(false, true)]
+    public async Task Recovery_that_cannot_capture_or_audit_does_not_hold_capacity_without_dispatch(bool auditFailure, bool gone = false)
     {
         Own(); Hung();
-        var handler = Recorded();
+        var handler = Recorded(auditFailure: auditFailure);
+        control.GoneOnSecond = gone;
         control.TreeComplete = auditFailure;
-        var auditFolder = Path.Combine(Folder, AgentAuditLog.FolderName);
-        Directory.CreateDirectory(auditFolder);
-        using (var locked = auditFailure ? new FileStream(Path.Combine(auditFolder,
-            $"agents-{DateTimeOffset.UtcNow:yyyy-MM-dd}.jsonl"), FileMode.Open, FileAccess.Read, FileShare.Read) : null)
-        { Assert.Equal("refused", (await End(handler)).Outcome); }
+        Assert.Equal("refused", (await End(handler)).Outcome);
         Assert.Equal((0, 0), (injector.Calls, control.Trees));
         new LaunchProvenance(ProvenancePath, _ => { }).Preparing(launch, id, "fleet");
         Assert.True(counters.Reconcile(grant.Id, _ => new(null), _ => new(GrantProcessStatus.Exited)).Accepted);
         Assert.Equal(0, counters.Read(grant.Id, 1).Usage!.Live);
+    }
+    [Fact]
+    public async Task A_recovery_provenance_save_failure_is_explicitly_audit_unavailable()
+    {
+        Own(); Hung();
+        var handler = Recorded();
+        File.Delete(ProvenancePath);
+        Directory.CreateDirectory(ProvenancePath);
+        var receipt = await End(handler);
+        Assert.Equal(("unconfirmed", "audit-unavailable", 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Proven_tree_exit_never_releases_recovery_holds_with_an_unproven_injector(bool ownWorker)
+    {
+        Own(); Hung();
+        if (ownWorker) { injector.Failure = new InjectorWorkerException(new IOException("fixture"), Task.FromException(new IOException("unknown exit"))); }
+        control.BeforeWait = () => { control.Exited = true; if (!ownWorker) { deliveryGate.MarkWorkerUncertain(null); } };
+        var receipt = await End(Recorded());
+        Assert.Equal(("unconfirmed", "still-running", 1, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
+        Assert.Throws<InvalidOperationException>(() => new LaunchProvenance(ProvenancePath, _ => { }).Preparing(launch, id, "fleet"));
+        Assert.True(counters.Reconcile(grant.Id, _ => new(null), _ => new(GrantProcessStatus.Exited)).Accepted);
+        Assert.Equal(1, counters.Read(grant.Id, 1).Usage!.Live);
     }
     [Theory]
     [InlineData(false)]
@@ -1327,12 +1351,15 @@ public sealed class FleetStopTests : IDisposable
     sealed class Injector(Control control) : IConsoleInjector
     {
         public int Calls;
+        public Exception? Failure;
         public Func<Task>? BeforeSlot;
         public async Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             if (BeforeSlot is not null) { await BeforeSlot(); }
             if (plan.Proceed?.Invoke() is { } stop) { return new(InjectionStatus.NothingTyped, stop); }
-            Calls++; control.Exited = control.ExitOnTyping; return new(InjectionStatus.Typed, "fixture");
+            Calls++; control.Exited = control.ExitOnTyping;
+            if (Failure is not null) { throw Failure; }
+            return new(InjectionStatus.Typed, "fixture");
         }
     }
 }

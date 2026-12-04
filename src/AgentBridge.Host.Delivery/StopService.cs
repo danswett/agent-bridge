@@ -284,8 +284,8 @@ public sealed class StopService : ISessionStopper
         // Gone between the press and now: what the press asked for has happened.
         if (opened.Process is not { } held)
         {
-            if (!personConfirmation && beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
             if (fleetRecovery) { return Failed("still-running"); }
+            if (!personConfirmation && beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
             return Ended(false);
         }
         Task? pendingWorker = null;
@@ -353,7 +353,8 @@ public sealed class StopService : ISessionStopper
             finally { if (ownsTyping && pendingWorker is null) { gate.DoneTyping(); } }
 
             var remaining = options.Grace - options.Time.GetElapsedTime(began);
-            if ((typed || fleetRecovery) && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero))
+            if ((typed || fleetRecovery) && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero)
+                && (!fleetRecovery || pendingWorker is null && gate.WorkerProof() is null))
             {
                 log($"ended {Short(session.Id)}: exited cleanly (pid {pid})");
                 return Ended(false);
