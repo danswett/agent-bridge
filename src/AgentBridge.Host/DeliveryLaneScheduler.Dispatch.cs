@@ -162,11 +162,21 @@ internal sealed partial class DeliveryLaneScheduler
                 }
                 if (TargetFailure?.Invoke(session) is { } failure)
                 {
-                    foreach (var pending in sessions[session].Urgent.Concat(sessions[session].Queueable).ToArray())
+                    var lanes = sessions[session];
+                    HashSet<string> settled = new(StringComparer.Ordinal);
+                    try
                     {
-                        Record(session, pending.Header, pending.Body, DeliveryState.Dropped, "targetEnded");
-                        RemoveItem(session, pending.Header.Id); fences.Remove((session, pending.Header.Id));
-                        notices.Add(new(session, pending.Header, $"Target {session}: dropped id={pending.Header.Id} outcome=targetEnded reason={failure}.", DeliveryNoticeCause.TargetEnded));
+                        foreach (var pending in lanes.Urgent.Concat(lanes.Queueable))
+                        {
+                            Record(session, pending.Header, pending.Body, DeliveryState.Dropped, "targetEnded");
+                            settled.Add(pending.Header.Id); fences.Remove((session, pending.Header.Id));
+                            notices.Add(new(session, pending.Header, $"Target {session}: dropped id={pending.Header.Id} outcome=targetEnded reason={failure}.", DeliveryNoticeCause.TargetEnded));
+                        }
+                    }
+                    finally
+                    {
+                        lanes.Urgent.RemoveAll(pending => settled.Contains(pending.Header.Id));
+                        lanes.Queueable.RemoveAll(pending => settled.Contains(pending.Header.Id));
                     }
                     NoteReadiness(session, (null, null), ready: true);
                     return LaneResult.Waiting;

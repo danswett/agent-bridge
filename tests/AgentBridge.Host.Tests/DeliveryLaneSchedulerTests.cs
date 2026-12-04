@@ -33,7 +33,8 @@ public sealed class DeliveryLaneSchedulerTests
         public bool LastRequireIdle;
         public ReplyResult DispatchResult = new(AnswerOutcome.Delivered);
         public Fake(IEnumerable<DeliveryJournalRecord>? reservations = null, bool dispatch = false,
-            IPriorityAnchor? anchor = null, DeliveryQueueStore? store = null, bool batch = false)
+            IPriorityAnchor? anchor = null, DeliveryQueueStore? store = null, bool batch = false,
+            Func<string, string?>? targetFailure = null)
         {
             Gate = new(Clock);
             Journal = new(new byte[32], b =>
@@ -51,6 +52,7 @@ public sealed class DeliveryLaneSchedulerTests
             {
                 BatchDispatch = batch,
                 QueueStore = store,
+                TargetFailure = targetFailure,
                 Dispatch = dispatch ? async (request, cancellation) =>
                 {
                     var attempt = Guid.Parse(request.Request);
@@ -97,6 +99,38 @@ public sealed class DeliveryLaneSchedulerTests
         public DeliveryJournalRecord[] Records => Disk.Select(b =>
             JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)!).ToArray();
         public void Dispose() => Journal.Dispose();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Ended_target_settlement_removes_only_flushed_items_from_both_lanes_even_if_a_later_append_fails(bool fail)
+    {
+        using var f = new Fake(dispatch: true, targetFailure: id => id == "target" ? "targetEnded" : null);
+        var first = Guid.NewGuid(); var last = Guid.NewGuid(); var urgent = Guid.NewGuid(); var other = Guid.NewGuid();
+        var agent = new DeliverySender("agent");
+        f.Scheduler.Offer(first, "target", agent, "first", () => true);
+        f.Scheduler.Offer(last, "target", agent, "last", () => true);
+        f.Scheduler.Offer(urgent, "target", Person, "urgent", () => true);
+        f.Scheduler.Offer(other, "other", agent, "other", () => true);
+        if (fail)
+        {
+            f.FailAtWrite = f.Disk.Count + 2;
+            await Assert.ThrowsAsync<IOException>(() => f.Next());
+        }
+        else { Assert.Equal(LaneResult.Waiting, await f.Next()); }
+        Assert.Equal("targetEnded", f.Scheduler.Query(first, "target", agent).Code);
+        Assert.Equal("targetEnded", f.Scheduler.Query(urgent, "target", Person).Code);
+        Assert.Equal(fail ? DeliveryOfferState.Pending : DeliveryOfferState.Dropped, f.Scheduler.Query(last, "target", agent).State);
+        Assert.Equal(fail ? new[] { last.ToString() } : [], f.Scheduler.ReadQueue("target").Messages.Select(m => m.Request));
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(other, "other", agent).State);
+        var settled = fail ? new[] { first, urgent } : [first, last, urgent];
+        Assert.Equal(settled.Select(id => id.ToString()).Order(), f.Causes.Select(n => n.Id).Order());
+        Assert.All(f.Causes, n => Assert.Equal(DeliveryNoticeCause.TargetEnded, n.Cause));
+        Assert.Equal(settled.Length, f.Records.Count(r => r.State == "dropped"));
+        var writes = f.Disk.Count;
+        f.Clock.Advance(TimeSpan.FromMinutes(10)); await f.Next();
+        Assert.Equal(writes, f.Disk.Count); Assert.Empty(f.Sent); Assert.Equal(0, f.Dispatches);
     }
 
     [Theory]
