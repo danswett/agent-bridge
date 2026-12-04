@@ -3,6 +3,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
+[Trait("Category", "Process")]
 public class BenchMicroWorkflowTests
 {
     static YamlMappingNode Step()
