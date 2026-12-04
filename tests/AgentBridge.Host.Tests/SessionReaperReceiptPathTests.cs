@@ -6,6 +6,7 @@ using Xunit;
 public sealed class SessionReaperReceiptPathTests
 {
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("profile", true, false)]
     [InlineData("profile", true, true)]
     [InlineData("reaper", true, false)]
