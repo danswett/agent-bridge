@@ -40,6 +40,17 @@ One host runs per profile: `serve` holds `<profile>/host.lock`, and a second one
 with code 3. On macOS and Linux a stopping host removes its socket file before it stops
 listening, never after, so it cannot remove the file of a host started just after it.
 
+If the TPM provider returns `NTE_DEVICE_NOT_READY`, `serve` keeps that lock and retries
+the original key after 1, 2, 4, 8, 16, then at most 30 seconds, without replacing it
+or choosing software storage. While waiting, the pipe answers every request (including
+`hello` and `host.status`) with `ok: false`, `error: "TPM not ready (0x80090030)"`.
+The app's existing connection state displays this error; Start sees the host as alive,
+while Stop/update explicitly refuse until readiness rather than claiming it stopped.
+No identity, capabilities, credentials or actions are offered. The relay roster cannot
+be authenticated until the original key opens; the host remains offline there.
+Recovery closes the startup pipe and continues normal serving in the same process,
+without a manual restart.
+
 ## Framing
 
 Each message is a 4-byte little-endian length, then that many bytes of UTF-8 JSON. A

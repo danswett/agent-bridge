@@ -195,7 +195,8 @@ var defaults = readRoots ?? SessionSourceOptions.ForCurrentUser();
 // usage, which reads what serve would (usage.*). usage only reads the file: it never makes the
 // profile a device key, as loading its identity would. serve and ha shadow also read whether this
 // profile has taken over agent-ha-bridge's hooks (IntakeState, docs/host-hooks.md).
-var serveFolder = command == "serve" || (command == "ha" && arguments.ElementAtOrDefault(1) == "shadow") ? LoadIdentity().Folder : null;
+var serveFolder = command == "serve" ? Identity.PrepareFolder(Option("--profile") ?? "default")
+    : command == "ha" && arguments.ElementAtOrDefault(1) == "shadow" ? LoadIdentity().Folder : null;
 var (settings, settingsProblem) = serveFolder is not null
     ? HostSettings.Load(serveFolder)
     : command is "usage" or "devbox" && Identity.IsValidProfile(Option("--profile") ?? "default")
@@ -508,20 +509,35 @@ static Uri? SavedRelay(Identity identity)
 
 async Task<int> ServeAsync(HostHandover handover)
 {
-    var identity = LoadIdentity();
     var profile = Option("--profile") ?? "default";
+    var folder = serveFolder!;
     var localOnly = Flag("--local-only");
     // One host per profile on this machine. A host restarting itself (host.restart) starts its
     // replacement once it has let go of this (HostHandover); the wait covers a host something else
     // started just before.
-    using var hostLock = HostLock.TryAcquire(identity.Folder, TimeSpan.FromSeconds(15));
+    using var hostLock = HostLock.TryAcquire(folder, TimeSpan.FromSeconds(15));
     if (hostLock is null)
     {
-        Log($"another host is already serving profile \"{profile}\" ({identity.Folder})");
+        Log($"another host is already serving profile \"{profile}\" ({folder})");
         return 3;
     }
     // Started at logon there is no console; the app shows the end of this file.
-    HostLog.OpenFile(Path.Combine(identity.Folder, "logs", "host.log"));
+    HostLog.OpenFile(Path.Combine(folder, "logs", "host.log"));
+    using var stop = new CancellationTokenSource();
+    void CancelStarting(object? sender, ConsoleCancelEventArgs e) { e.Cancel = true; stop.Cancel(); }
+    Console.CancelKeyPress += CancelStarting;
+    Identity identity;
+    try
+    {
+        identity = await TpmStartup.LoadAsync(profile, folder, problem =>
+        {
+            Log(problem);
+            if (handover.StoppedFromTheApp(folder)) { stop.Cancel(); }
+        }, stop.Token);
+    }
+    catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 0; }
+    catch (EndpointInUseException e) { Log(e.Message); return 3; }
+    finally { Console.CancelKeyPress -= CancelStarting; }
     var name = Option("--name") ?? HostConfigFile.ReadName(identity.Folder) ?? $"{Environment.MachineName}{(profile == "default" ? "" : $"/{profile}")}";
     // Instance: this run's own id. A client that lost an outcome sends the request again only to
     // the run that may have acted on it, which remembers the request; never to a fresh one.
@@ -531,7 +547,6 @@ async Task<int> ServeAsync(HostHandover handover)
             log: settings.TrustedPeers ? Log : null));
     if (trustedPeers.Enabled) { Log("trusted-peer enforcement is on; only explicit full-key pins grant remote authority"); }
 
-    using var stop = new CancellationTokenSource();
     var deliveryGate = new DeliveryGate();
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
