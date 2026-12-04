@@ -187,7 +187,8 @@ internal sealed partial class DeliveryLaneScheduler
                     (handedOff.Count > 0 || PrefixCurrent(session, batch)) &&
                     (handedOff.Count > 0 || !batch.Any(member => member.Sender == DeliveryClass.Agent) || TypingRate.Allows(session)) &&
                     Adapter(session) == agent &&
-                    QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit;
+                    (handedOff.Count > 0 ||
+                     QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
             }
         }
         string Handoff()

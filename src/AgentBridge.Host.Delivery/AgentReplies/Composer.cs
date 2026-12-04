@@ -48,13 +48,13 @@ public static class ClaudeComposer
     const string QueuedHint = "Press up to edit queued messages";
     static readonly string[] Dialog = ["Esc to cancel", "Enter to select", "Enter to confirm"];
 
-    public static Composer? Find(IReadOnlyList<string> rows)
+    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null)
     {
         var bottom = rows.Count - 1;
         while (bottom >= 0 && !IsRule(rows[bottom])) { bottom--; }
         if (bottom < 2) { return null; }
         var top = bottom - 1;
-        while (top >= 0 && bottom - top <= MaxInputRows && !IsRule(rows[top]) && !IsLabeledRule(rows[top])) { top--; }
+        while (top >= 0 && bottom - top <= (maxInputRows ?? MaxInputRows) && !IsRule(rows[top]) && !IsLabeledRule(rows[top])) { top--; }
         if (top < 0 || !(IsRule(rows[top]) || IsLabeledRule(rows[top])) || bottom - top < 2) { return null; }
         var labeled = !IsRule(rows[top]);
         // A labeled line further down could be the real box's bottom, leaving this one text above it.
@@ -113,13 +113,13 @@ public static class CodexComposer
     const int MaxRowsBelow = 16;
     static readonly string[] Dialog = ["Press enter to confirm", "esc to cancel", "Would you like to", "enter to submit"];
 
-    public static Composer? Find(IReadOnlyList<string> rows)
+    public static Composer? Find(IReadOnlyList<string> rows, int? maxRowsBelow = null)
     {
         var last = rows.Count - 1;
         while (last >= 0 && rows[last].Trim().Length == 0) { last--; }
         var top = last;
         while (top >= 0 && !rows[top].StartsWith('›')) { top--; }
-        if (top < 0 || last - top > MaxRowsBelow) { return null; }
+        if (top < 0 || last - top > (maxRowsBelow ?? MaxRowsBelow)) { return null; }
         for (var r = top; r <= last; r++)
         {
             if (Dialog.Any(d => rows[r].Contains(d, StringComparison.OrdinalIgnoreCase))) { return null; }

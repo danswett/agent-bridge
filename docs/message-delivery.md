@@ -444,6 +444,8 @@ then sends Enter only when safely ready; urgent stays guarded Enter steer, not i
 Codex native enqueue stays refused pending approved Azure qualification; host-held
 delivery uses the fenced idle handoff. Claude's opt-in legacy `claudeBusyQueue`
 retains tool-boundary semantics only with laneDelivery off.
+Claude/Codex lane handoffs fence each chunk and recheck reserved text and authority after the paste delay.
+Submit is separate, screen-guarded and immediate. Lost proof stops keys as unconfirmed, without retries or replay.
 No live qualification, flag-default change, or native capability advertisement is included.
 - **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one prefix
   submission at a time via `DeliveryGate`, under the burst budget above. The prefix preserves class

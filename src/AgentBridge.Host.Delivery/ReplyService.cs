@@ -737,8 +737,6 @@ public sealed partial class ReplyService : ISessionReplier
         // The process as it was when the sender was checked: a fenced send types only into this incarnation.
         var process = stillCurrent is null ? null : source.ProcessOf(session.Id);
         const string changedReason = "the send is no longer current, so nothing was typed";
-        // The send's authority as it was when checked: the injector asks again just before the first key, and
-        // SubmitAsync before each Enter pressed again (the Copilot path's fence, for Claude).
         string? Fence() => probe.Active() is not null || LaunchHeld?.Invoke(session.Id) is not null || guard.Refuse(pid) is not null
             || source.Get(session.Id) is not { Question: null } live || live.Agent != agent
             || requireIdle && live.Status != SessionStatus.Idle || live.Status is not (SessionStatus.Idle or SessionStatus.Working)
@@ -813,19 +811,30 @@ public sealed partial class ReplyService : ISessionReplier
             // The agent only appends, and a line still being written at this point is not a
             // prompt typed now: reading from here, it does not parse.
             from = Jsonl.Length(transcript);
+            IReadOnlyList<AgentSend> sends = plan.Sends;
             if (handoff is not null)
             {
                 if (Fence() is { } changed) { return Done(Stale(changed)); }
                 text = InjectableText.Collapse(handoff());
                 plan = (agent == AgentKind.Claude ? AgentReply.Claude(text, staged) : AgentReply.Codex(text, staged))!;
+                box = box with { Rows = ClaudeComposer.Span(rows, 0, rows.Count - 1) };
+                var fenced = new List<AgentSend>();
+                var prefix = "";
+                foreach (var part in plan.Sends)
+                {
+                    fenced.Add(part with { Enter = false, After = prefix.Length == 0 ? null : prefix,
+                        PauseMs = part.Enter ? CopilotPlanner.ReplyEnterDelayMs : part.PauseMs });
+                    prefix += part.Text;
+                }
+                sends = [.. fenced, new("", true, plan.Composed)];
             }
             result = new InjectionResult(InjectionStatus.Typed, "ok");
-            for (var next = 0; next < plan.Sends.Count;)
+            for (var next = 0; next < sends.Count;)
             {
-                var send = plan.Sends[next];
+                var send = sends[next];
                 if (send.After is { } after)
                 {
-                    try { box = await AwaitBoxAsync(agent, pid, after); }
+                    try { box = await AwaitBoxAsync(agent, pid, after, handoff is not null); }
                     catch (Exception e)
                     {
                         // Keys have gone: the staged files must stay for the agent.
@@ -833,14 +842,15 @@ public sealed partial class ReplyService : ISessionReplier
                     }
                     if (box is null)
                     {
+                        if (handoff is not null) { return new Attempt(Unconfirmed("the input box no longer proves the reserved text; no further keys will be sent"), null, KeysWent: true); }
                         log($"stopped typing a reply into {name} {Short(session.Id)}: its input box did not take an image path as an image");
                         return new Attempt(Unconfirmed($"{name} did not take an attachment as an image, so its path may be left as words in its input box"), null, KeysWent: true);
                     }
                 }
-                // The sends that follow with no wait for the box (a long Claude reply's chunks) go to the worker as one plan,
-                // each attached, typed and paused in turn, the screen check on the first only: nothing has changed it but its own keys.
-                var group = new List<KeySend> { AgentReply.Key(send, box.Rows, submit) };
-                for (next++; next < plan.Sends.Count && plan.Sends[next].After is null; next++) { group.Add(AgentReply.Key(plan.Sends[next], null, submit)); }
+                var key = AgentReply.Key(send, box.Rows, submit);
+                if (handoff is not null) { key = key with { EnterDelayMs = 0, Checks = [new(box.Rows[^1].Row + 1, ScreenCheck.BlankFrom, [])] }; }
+                var group = new List<KeySend> { key };
+                for (next++; handoff is null && next < sends.Count && sends[next].After is null; next++) { group.Add(AgentReply.Key(sends[next], null, submit)); }
                 var keys = new KeyPlan(group) { Proceed = stillCurrent is not null ? Fence : null };
                 described.Add(keys.Describe());
                 timeline.InjectStart();
@@ -882,19 +892,20 @@ public sealed partial class ReplyService : ISessionReplier
 
     // The input box once it shows exactly what the sends so far put in it, or null if it does
     // not within ImageWait.
-    async Task<Composer?> AwaitBoxAsync(AgentKind agent, int pid, string shows)
+    async Task<Composer?> AwaitBoxAsync(AgentKind agent, int pid, string shows, bool wholeScreen = false)
     {
         var started = options.Time.GetTimestamp();
         while (true)
         {
             var screen = await injector.ReadScreenAsync(pid);
-            if (screen.Rows is { } rows && Find(agent, rows) is { } box && box.Holds(shows)) { return box; }
+            if (screen.Rows is { } rows && Find(agent, rows, wholeScreen ? rows.Count : null) is { } box && box.Holds(shows))
+            { return wholeScreen ? box with { Rows = ClaudeComposer.Span(rows, 0, rows.Count - 1) } : box; }
             if (options.Time.GetElapsedTime(started) >= options.ImageWait) { return null; }
             await Task.Delay(options.PollInterval, options.Time);
         }
     }
 
-    static Composer? Find(AgentKind agent, IReadOnlyList<string> rows) => agent == AgentKind.Claude ? ClaudeComposer.Find(rows) : CodexComposer.Find(rows);
+    static Composer? Find(AgentKind agent, IReadOnlyList<string> rows, int? maxRows = null) => agent == AgentKind.Claude ? ClaudeComposer.Find(rows, maxRows) : CodexComposer.Find(rows, maxRows);
 
     // Presses Enter again while the reply is still sitting in the input box unrecorded. A box
     // still empty, or showing only the start of the reply, may not have taken all of it in yet

@@ -28,6 +28,7 @@ public sealed class DeliveryLaneSchedulerTests
         public int? FailAtWrite;
         public int Dispatches;
         public string? LastFrame;
+        public Func<bool>? StillCurrent;
         public bool Active = true;
         public DeliverySender? LastSender;
         public bool LastRequireIdle;
@@ -63,7 +64,7 @@ public sealed class DeliveryLaneSchedulerTests
                         if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
                         LastSender = request.Sender; LastRequireIdle = request.RequireIdle;
                         var frame = request.HandoffText!();
-                        Dispatches++; LastFrame = frame;
+                        Dispatches++; LastFrame = frame; StillCurrent = request.StillCurrent;
                         Sent.AddRange(DeliveryEnvelope.Parse(request.Id, frame, Journal.VerifyHandoff)
                             .Where(e => e.Header is not null).Select(e => e.Header!));
                         await Sending();
@@ -142,6 +143,17 @@ public sealed class DeliveryLaneSchedulerTests
         Assert.Equal(LaneResult.Waiting, await pending);
         Assert.Empty(f.Sent);
         Assert.DoesNotContain(f.Records, record => record.State == "handoff");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task A_reserved_handoff_keeps_authority_when_its_admission_snapshot_becomes_occupied_or_unknown(bool? empty)
+    {
+        using var f = new Fake(dispatch: true) { Adapter = AgentKind.Claude };
+        f.Sending = () => { f.Screen = (empty.HasValue ? true : null, empty); Assert.True(f.StillCurrent!()); return Task.CompletedTask; };
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "next turn", () => true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
     }
 
     [Fact]

@@ -739,14 +739,20 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
         console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
-        var reserved = 0;
-        const string frame = "journal envelope q1";
+        var reserved = 0; var typed = "";
+        var frame = "journal envelope q1" + new string('x', 110);
         console.OnInject = plan =>
         {
             Assert.Equal(1, reserved);
-            Assert.Equal(frame, Typed(plan));
-            if (record) { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(frame) : CodexPrompt(frame)); }
-            else { console.Rows = id == ClaudeId ? ClaudeIdle(frame) : CodexIdle(frame); }
+            typed += Typed(plan);
+            Assert.StartsWith(typed, frame);
+            console.Rows = id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
+            var lines = typed.Chunk(8).Select(chars => new string(chars)).ToArray();
+            var row = id == ClaudeId ? 5 : 4;
+            console.Rows[row] = (id == ClaudeId ? "> " : "› ") + lines[0];
+            console.Rows.InsertRange(row + 1, lines.Skip(1));
+            if (record && plan.Sends.Any(s => s.Submit != SubmitKey.None))
+            { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(frame) : CodexPrompt(frame)); }
         };
         var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "not the reserved words",
             RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => { reserved++; return frame; } };
@@ -754,12 +760,22 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         var result = await service.ReplyAsync(request, Peer);
         Assert.Equal(record ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Equal(1, reserved);
-        Assert.Single(console.Plans);
+        Assert.Equal(id == ClaudeId ? 3 : 2, console.Plans.Count);
+        Assert.Equal(frame, typed);
+        Assert.Equal(0, Assert.Single(console.Plans.SelectMany(p => p.Plan.Sends), s => s.Submit != SubmitKey.None).EnterDelayMs);
         Assert.Equal(result, await service.ReplyAsync(request, Peer));
-        Assert.Single(console.Plans);
+        Assert.Equal(id == ClaudeId ? 3 : 2, console.Plans.Count);
     }
 
     [Theory]
+    [InlineData(ClaudeId, "authority", true)]
+    [InlineData(CodexId, "authority", true)]
+    [InlineData(ClaudeId, "dialog", true)]
+    [InlineData(CodexId, "dialog", true)]
+    [InlineData(ClaudeId, "turn", true)]
+    [InlineData(CodexId, "turn", true)]
+    [InlineData(ClaudeId, "late-dialog", true)]
+    [InlineData(CodexId, "late-dialog", true)]
     [InlineData(ClaudeId, "draft")]
     [InlineData(CodexId, "draft")]
     [InlineData(ClaudeId, "authority")]
@@ -768,33 +784,44 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
     [InlineData(CodexId, "generation")]
     [InlineData(ClaudeId, "turn")]
     [InlineData(CodexId, "turn")]
-    public async Task A_lane_handoff_rechecks_drafts_authority_process_generation_and_the_turn_before_keys(string id, string change)
+    public async Task A_lane_handoff_rechecks_safety_before_and_after_typing(string id, string change, bool afterTyping = false)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
         console.Rows = id == ClaudeId ? ClaudeIdle(change == "draft" ? "private draft" : "") : CodexIdle(change == "draft" ? "private draft" : null);
         var current = true; var reserved = 0;
-        console.AfterRead = _ =>
+        void Change()
         {
             if (change == "authority") { current = false; }
             if (change == "generation") { f.Processes.Run(id == ClaudeId ? AgentKind.Claude : AgentKind.Codex, id == ClaudeId ? 300 : 400, startedAt: Fixture.T0.AddHours(1)); }
-        };
+            if (change == "dialog") { console.Rows = id == ClaudeId ? ClaudePermission() : CodexApproval(); }
+            if (change == "late-dialog") { console.BeforeInject = () => console.Rows[^1] = "Enter to confirm · esc to cancel"; }
+            if (change == "turn")
+            {
+                Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? Claude.User("new turn", second++) : Codex.Event(new { type = "task_started" }, second++));
+                source.RefreshAsync().GetAwaiter().GetResult();
+            }
+        }
+        console.AfterRead = _ => { if (!afterTyping && change is "authority" or "generation") { Change(); } };
+        console.OnInject = plan => { console.Rows = id == ClaudeId ? ClaudeIdle(Typed(plan)) : CodexIdle(Typed(plan)); Change(); };
         var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "next turn",
             RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => current, HandoffText = () =>
             {
                 reserved++;
-                if (change == "turn")
-                {
-                    Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? Claude.User("new turn", second++) : Codex.Event(new { type = "task_started" }, second++));
-                    source.RefreshAsync().GetAwaiter().GetResult();
-                }
-                return "reserved text";
+                if (!afterTyping && change == "turn") { Change(); }
+                return new string('x', 110);
             } };
-        var result = await Replier().ReplyAsync(request, Peer);
+        var service = Replier();
+        var result = await service.ReplyAsync(request, Peer);
         Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
-        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
-        Assert.Equal(change == "turn" ? 1 : 0, reserved);
-        Assert.Empty(console.Plans);
+        Assert.Equal(afterTyping ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.Equal(afterTyping || change == "turn" ? 1 : 0, reserved);
+        if (!afterTyping) { Assert.Empty(console.Plans); return; }
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.All(Assert.Single(console.Plans).Plan.Sends, send => Assert.Equal(SubmitKey.None, send.Submit));
+        Assert.Equal(id == ClaudeId ? 100 : 110, Typed(console.Plans[0].Plan).Length);
+        Assert.Equal(result, await service.ReplyAsync(request, Peer));
+        Assert.Single(console.Plans);
     }
 
     [Fact]
@@ -1023,7 +1050,8 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
             // As the real injector: a fence that fails stops the keys before any are typed.
             if (plan.Proceed?.Invoke() is { } stop) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}")); }
             var rows = Rows;
-            if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)))
+            if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)) ||
+                plan.Sends[0].Checks?.Any(check => !check.Passes(rows)) == true)
             {
                 return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged));
             }
