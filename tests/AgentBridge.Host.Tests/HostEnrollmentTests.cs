@@ -789,6 +789,7 @@ public sealed class HostEnrollmentTests : IDisposable
         { RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var argument in new[] { typeof(Program).Assembly.Location, "enrollment-command-child" })
         { start.ArgumentList.Add(argument); }
+        HostProcessIsolation.Isolate(start, HostProcessIsolation.NewRoot("enroll-dormant-"));
         using var child = Process.Start(start)!;
         var output = child.StandardOutput.ReadToEndAsync();
         var error = child.StandardError.ReadToEndAsync();

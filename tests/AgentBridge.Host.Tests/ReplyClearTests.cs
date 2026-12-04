@@ -1,8 +1,13 @@
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Windows;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -10,6 +15,194 @@ using Xunit;
 public sealed class ReplyClearTests
 {
     const string Id = "99999999-9999-4999-8999-999999999999";
+
+    static ReplyRequest BackgroundRequest(Harness h) => h.Request() with
+    {
+        ClearConfirmation = null, ClearDraftSource = null, RequireIdle = true,
+        AllowBackgroundWait = true, StillCurrent = () => true, HandoffText = () => "one background-wait handoff",
+    };
+
+    [Theory]
+    [InlineData(false, "ctrl+c stop agents")]
+    [InlineData(true, "ctrl+c stop agents")]
+    [InlineData(true, "esc stop agents")]
+    public async Task Idle_with_background_controls_drains_through_the_real_shared_replier_once(bool queued, string control)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work(background: true); await h.EndTurn();
+        Assert.Equal(SessionStatus.Idle, h.Source.Get(Id)!.Status);
+        h.Footer = "Interactive \u00B7 " + control;
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true },
+            () => true, h.Gate, h.Replier, LaneScreens.Create(h.Source, h, h.Clock), "unused", h.Log.Add,
+            open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
+            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
+        var request = BackgroundRequest(h) with { RequireIdle = queued };
+        if (queued)
+        {
+            lane.Offer(Guid.NewGuid(), Id, new("agent"), "one handoff", () => true);
+            await lane.Screens.RefreshAsync(Id);
+            Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+            Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+        }
+        else Assert.Equal(AnswerOutcome.Delivered, (await h.Replier.ReplyAsync(request)).Outcome);
+        Assert.Equal(1, h.Replies); Assert.Equal(0, h.Clears);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Idle_background_controls_do_not_hide_generation_starting_before_paste_or_submit(bool beforeSubmit)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work(background: true); await h.EndTurn();
+        h.Footer = "Interactive \u00B7 ctrl+c stop agents";
+        Action generate = () => h.Footer += " ctrl+c interrupt";
+        if (beforeSubmit) h.BeforeEnter = generate; else h.BeforeKeys = generate;
+        var request = BackgroundRequest(h);
+        var result = await h.Replier.ReplyAsync(request);
+        Assert.Equal(beforeSubmit ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal(result, await h.Replier.ReplyAsync(request));
+        Assert.Equal(0, h.Replies); Assert.Equal(1, h.Attempts);
+    }
+
+    [Theory]
+    [InlineData("own", AnswerOutcome.Delivered)]
+    [InlineData("helper", AnswerOutcome.Unconfirmed)]
+    [InlineData("missing", AnswerOutcome.Unconfirmed)]
+    public async Task A_background_wait_is_confirmed_only_by_its_own_new_prompt_and_the_same_request_never_types_twice(string row, AnswerOutcome expected)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work(background: true);
+        h.Footer = "Waiting for background agents ctrl+c stop agents";
+        h.RecordPrompt = row != "missing"; h.HelperPrompt = row == "helper";
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true },
+            () => true, h.Gate, h.Replier, LaneScreens.Create(h.Source, h, TimeProvider.System),
+            "unused", h.Log.Add, open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
+            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
+        var id = Guid.NewGuid(); var sender = new DeliverySender("agent");
+        Assert.Equal(DeliveryOfferState.Pending, lane.Offer(id, Id, sender, "one handoff", () => true).State);
+        await lane.Screens.RefreshAsync(Id);
+        var scheduler = lane.Resolve().Scheduler!;
+        Assert.Equal(expected == AnswerOutcome.Delivered ? LaneResult.HandedOff : LaneResult.Unconfirmed,
+            await scheduler.DeliverNextAsync(Id));
+        Assert.Equal(1, h.Replies);
+        Assert.Equal(expected == AnswerOutcome.Delivered ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed,
+            lane.Offer(id, Id, sender, "one handoff", () => true).State);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Id));
+        Assert.Equal(1, h.Attempts);
+        Assert.DoesNotContain("allowBackgroundWait", JsonSerializer.Serialize(BackgroundRequest(h), ProtocolJson.Options));
+    }
+
+    [Theory]
+    [InlineData("generating")]
+    [InlineData("mixed-hints")]
+    [InlineData("no-stop-control")]
+    [InlineData("no-wait-label")]
+    [InlineData("no-background")]
+    [InlineData("draft")]
+    [InlineData("question")]
+    [InlineData("unreadable")]
+    [InlineData("narrow")]
+    [InlineData("shell")]
+    [InlineData("vim")]
+    [InlineData("printed-above")]
+    [InlineData("before-text")]
+    public async Task Background_work_alone_or_an_unsafe_or_changed_wait_screen_never_types_a_message(string change)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work(background: change != "no-background");
+        h.Footer = "Waiting for background agents ctrl+c stop agents";
+        if (change == "generating") h.Footer = "Waiting for background agents ctrl+c interrupt";
+        if (change == "mixed-hints") h.Footer += " ctrl+c interrupt";
+        if (change == "no-stop-control") h.Footer = "Waiting for background agents ctrl+q enqueue";
+        if (change == "no-wait-label") h.Footer = "Working ctrl+c stop agents";
+        if (change == "draft") h.Draft = "owner draft";
+        if (change == "question") await h.Ask();
+        if (change == "unreadable") h.Unreadable = true;
+        if (change == "narrow") h.Width = 40;
+        if (change == "shell") h.Footer += " \u00B7 Shell";
+        if (change == "vim") h.Footer += " \u00B7 -- NORMAL --";
+        if (change == "printed-above") { h.Output = h.Footer; h.Footer = "Working ctrl+c interrupt"; }
+        if (change == "before-text") h.BeforeKeys = () => h.Footer = "Working ctrl+c interrupt";
+        var result = await h.Replier.ReplyAsync(BackgroundRequest(h));
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+        if (change == "before-text")
+        {
+            Assert.Equal(1, h.Attempts);
+            Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        }
+        Assert.Equal(0, h.Replies);
+        Assert.Empty(h.EmittedText);
+    }
+
+    [Fact]
+    public async Task Generation_starting_between_text_and_Enter_is_unconfirmed_and_never_replayed()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work(background: true);
+        h.Footer = "Waiting for background agents ctrl+c stop agents";
+        h.BeforeEnter = () => h.Footer = "Working ctrl+c interrupt";
+        var request = BackgroundRequest(h);
+        var result = await h.Replier.ReplyAsync(request);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal(result, await h.Replier.ReplyAsync(request));
+        Assert.Equal(1, h.Attempts);
+        Assert.Equal(0, h.Replies);
+        Assert.Equal("one background-wait handoff", Assert.Single(h.EmittedText));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_real_agent_handoff_labels_live_and_stored_prompts_but_a_persons_literal_copy_is_not_promoted(bool laneOn)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        File.WriteAllText(Path.Combine(h.Folder, "priority"), "This in-memory fixture must not open a persistent priority journal.");
+        var request = Guid.NewGuid().ToString("D");
+        var hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes("hi"))).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var envelope = new VerifiedEnvelope(new EnvelopeBody(request, "acct", "g", [],
+            new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher"),
+            new AgentChain("root", 0, null, 0, 1, []), new AgentProvenance(null, default, null), "message",
+            new AgentTarget("acct", "HOST", Id, null), hash, 0, 0), []);
+        var launches = new LiteLaunchLog(h.Source.ProcessOf);
+        launches.Launched(Id, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.Ask });
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, h.Log.Add);
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = laneOn }, () => true,
+            h.Gate, h.Replier, LaneScreens.Create(h.Source, h, h.Clock), h.Folder, h.Log.Add, h.Clock, () => journal,
+            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
+        var deliver = new LiteDeliver([new ForcedAskGate(launches)], h.Source, h.Replier, h, h.Log.Add, h.Clock,
+            _ => () => true, () => "acct") { Composition = lane, Drivers = h.Drivers };
+        h.BeforeKeys = () =>
+        {
+            Assert.Equal(laneOn ? DeliveryState.Handoff : (DeliveryState?)null, journal.State(Id, request));
+            Assert.Equal(SessionDrivers.Agent, h.Drivers.For(Id).Driver);
+        };
+        var offered = await deliver.DeliverAsync(envelope, "hi", default);
+        if (laneOn)
+        {
+            Assert.Equal(LiteKind.Pending, offered.Outcome);
+            Assert.Equal(0, h.Drivers.GenerationOf(Id));
+            await lane.Screens.RefreshAsync(Id);
+            Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+        }
+        else { Assert.True(offered.Typed); }
+        await h.Source.RefreshAsync();
+        var activity = h.Source.Get(Id)!.Activity;
+        Assert.Equal((UserMessageFrom.Agent, "sess-9 on SENDER"), (activity.UserMessageFrom, activity.UserMessageLabel));
+        Assert.Equal($"[Slipgates · from an agent on SENDER · session sess-9 · request {request} · not typed by your user] hi", activity.UserMessage);
+        var stored = (await h.Source.HistoryAsync(Id, null, 20)).Turns![^1].Prompt!;
+        Assert.Equal((activity.UserMessage, activity.UserMessageFrom, activity.UserMessageLabel), (stored.Text, stored.From, stored.Label));
+        await h.Person(activity.UserMessage!);
+        Assert.NotEqual(UserMessageFrom.Agent, h.Source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.NotEqual(UserMessageFrom.Agent, (await h.Source.HistoryAsync(Id, null, 20)).Turns![^1].Prompt!.From);
+        if (laneOn)
+        {
+            var generation = h.Drivers.GenerationOf(Id);
+            Assert.True((await deliver.DeliverAsync(envelope, "hi", default)).Typed);
+            Assert.Equal(generation, h.Drivers.GenerationOf(Id));
+            Assert.Equal(1, h.Replies);
+        }
+    }
 
     [Theory]
     [InlineData(false, false)]
@@ -37,6 +230,52 @@ public sealed class ReplyClearTests
         Assert.Equal(fail ? 0 : 1, h.Replies);
         Assert.Equal(fail ? DeliveryState.Enqueued : DeliveryState.Handoff, journal.State(Id, header.Id));
         Assert.DoesNotContain("handoffText", JsonSerializer.Serialize(request, ProtocolJson.Options));
+    }
+
+    [Fact]
+    public async Task A_reply_refused_for_a_full_copilot_box_shows_the_box_and_offers_no_clear()
+    {
+        await using var h = await Harness.Create(); h.Draft = "rerun the tests";
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true });
+        Assert.Equal((AnswerOutcome.Refused, ReplyRefusal.Occupied), (result.Outcome, result.Refusal));
+        Assert.Equal(("rerun the tests", ComposerInput.From("rerun the tests").Digest), (result.Input!.Text, result.Input.Digest));
+        Assert.False(result.Input!.Clearable);
+        Assert.Equal(0, h.Replies);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Only_a_person_class_reply_is_shown_the_box_never_an_agent_or_unclassified_sender(bool person)
+    {
+        await using var h = await Harness.Create(); h.Draft = "a draft someone left here";
+        var request = h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true,
+            IntentSource = () => person ? ReplyIntent.Steer : ReplyIntent.Unknown };
+        var result = await h.Replier.ReplyAsync(request);
+        Assert.Equal((AnswerOutcome.Refused, ReplyRefusal.Occupied), (result.Outcome, result.Refusal));
+        Assert.Equal(person, result.Input is not null);
+        Assert.Equal(person, JsonSerializer.Serialize(result, ProtocolJson.Options).Contains("someone left"));
+    }
+
+    [Fact]
+    public async Task A_person_class_refusal_is_never_replayed_to_a_non_person_resend_of_the_same_request()
+    {
+        await using var h = await Harness.Create(); h.Draft = "a draft someone left here";
+        var asked = h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true };
+        var first = await h.Replier.ReplyAsync(asked with { IntentSource = () => ReplyIntent.Steer });
+        Assert.NotNull(first.Input);
+        // The same device, session and request UUID, now from an unclassified sender: it must not read the cached person result.
+        var again = await h.Replier.ReplyAsync(asked with { IntentSource = () => ReplyIntent.Unknown });
+        Assert.Null(again.Input);
+        Assert.DoesNotContain("someone left", JsonSerializer.Serialize(again, ProtocolJson.Options));
+    }
+
+    [Fact]
+    public async Task An_empty_box_has_no_input_to_show()
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true });
+        Assert.Null(result.Input);
     }
 
     [Theory]
@@ -298,21 +537,28 @@ public sealed class ReplyClearTests
         readonly PollClock? polling;
         readonly SessionSource source;
         readonly string events;
+        public readonly SessionDrivers Drivers = new();
+        public SessionSource Source => source;
+        public TimeProvider Clock => f.Time;
         public readonly ReplyService Replier;
         public readonly DeliveryGate Gate = new();
         public string Folder => f.Root;
         public readonly List<string> Log = [];
+        public readonly List<string> EmittedText = [];
         public string Draft = "unfinished draft";
-        public bool Shell, Stuck, Unresponsive;
-        public int Clears, Replies, EmptyReads, DelayedEmpty;
-        public Action? BeforeKeys;
+        public bool Shell, Stuck, Unresponsive, Unreadable, HelperPrompt;
+        public bool RecordPrompt = true;
+        public string? Footer, Output;
+        public int Width = 96;
+        public int Clears, Replies, EmptyReads, DelayedEmpty, Attempts;
+        public Action? BeforeKeys, BeforeEnter;
         public Func<Task>? AfterClear;
         Harness(TimeProvider? time)
         {
             events = f.CopilotSession(Id, 100);
             Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
             f.Processes.Run(AgentKind.Copilot, 100);
-            source = f.Source();
+            source = f.Source(drivers: Drivers);
             Replier = new ReplyService(Gate, source, f.Processes, this, this, this, new ReplyOptions
             {
                 CopilotHome = f.CopilotHome, PlatformSupported = true, PreRead = false,
@@ -343,41 +589,65 @@ public sealed class ReplyClearTests
                 new { requestId = "r", permissionRequest = new { kind = "shell" } }, 5));
             await source.RefreshAsync();
         }
-        public async Task Work()
+        public async Task Work(bool background = false)
         {
             Fixture.Append(events, Copilot.TurnStart(4));
+            if (background) Fixture.Append(events, Copilot.SubagentStarted("task", "helper", 5));
+            await source.RefreshAsync();
+        }
+        public async Task EndTurn()
+        {
+            Fixture.Append(events, Copilot.TurnEnd(6));
+            await source.RefreshAsync();
+        }
+        public async Task Person(string text)
+        {
+            Fixture.Append(events, Copilot.User(text, 11));
             await source.RefreshAsync();
         }
         public async Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken ct = default)
         {
+            Attempts++;
             BeforeKeys?.Invoke();
             if (plan.Proceed?.Invoke() is { } why) return new(InjectionStatus.NothingTyped, why);
-            var rows = Rows();
-            if (plan.Sends.Any(s => (s.Expect ?? []).Any(r => r.Row >= rows.Count || rows[r.Row].TrimEnd(' ') != r.Text.TrimEnd(' '))
-                || (s.Checks ?? []).Any(c => !c.Passes(rows))))
-                return new(InjectionStatus.NothingTyped, "screen-changed");
-            if (!plan.Sends.Any(s => s.Enter))
+            var wrote = false;
+            foreach (var send in plan.Sends)
             {
-                Assert.Equal("\u001b[1;5F\u0015", Assert.Single(plan.Sends).Text);
-                Clears++;
-                if (!Stuck && DelayedEmpty == 0) Draft = "";
-                if (AfterClear is { } after) await after();
-            }
-            else
-            {
-                Assert.Equal("", Draft);
-                Replies++;
-                Fixture.Append(events, Copilot.User(plan.Sends[0].Text, 10));
+                if (send.Enter) BeforeEnter?.Invoke();
+                var rows = Rows();
+                if ((send.Expect ?? []).Any(r => r.Row >= rows.Count || rows[r.Row].TrimEnd(' ') != r.Text.TrimEnd(' '))
+                    || (send.Checks ?? []).Any(c => !c.Passes(rows)))
+                    return wrote ? new(InjectionStatus.Interrupted, WorkerInjector.ScreenChangedPartway)
+                        : new(InjectionStatus.NothingTyped, "screen-changed");
+                if (!plan.Sends.Any(s => s.Enter))
+                {
+                    Assert.Equal("\u001b[1;5F\u0015", Assert.Single(plan.Sends).Text);
+                    Clears++;
+                    if (!Stuck && DelayedEmpty == 0) Draft = "";
+                    if (AfterClear is { } after) await after();
+                }
+                else
+                {
+                    Assert.Equal("", Draft);
+                    if (send.Text.Length > 0) EmittedText.Add(send.Text);
+                    if (send.Enter)
+                    {
+                        Replies++;
+                        if (RecordPrompt) Fixture.Append(events, Copilot.User(plan.Sends[0].Text, 10, agentId: HelperPrompt ? "helper" : null));
+                    }
+                }
+                wrote = true;
             }
             return new(InjectionStatus.Typed, "");
         }
         IReadOnlyList<string> Rows() =>
-            ["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584",
+            [Output ?? "\u25CF Done.", "", "\u257B" + new string('\u2584', Width - 1),
              .. Draft.Split('\n').Select(line => "\u2503 " + line),
-             "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580",
-             Shell ? " Shell \u00B7 Allow All" : Draft.Length == 0 ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues"];
+             "\u2579" + new string('\u2580', Width - 1),
+             Footer ?? (Shell ? " Shell \u00B7 Allow All" : Draft.Length == 0 ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues")];
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken ct = default)
         {
+            if (Unreadable) return Task.FromResult(new ConsoleScreen(null, "unavailable"));
             if (Clears > 0 && Unresponsive) return new TaskCompletionSource<ConsoleScreen>().Task;
             if (Clears > 0 && DelayedEmpty > 0 && --DelayedEmpty == 0) Draft = "";
             if (Draft.Length == 0) EmptyReads++;

@@ -1,12 +1,11 @@
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Fleet;
 
-public sealed partial class FleetLaunchNames
+public sealed class FleetLaunchNames
 {
     readonly object gate = new();
     readonly Dictionary<Guid, Claim> pending = [];
@@ -15,6 +14,7 @@ public sealed partial class FleetLaunchNames
     readonly IFleetRoster roster;
     readonly string config;
     readonly Action<string> log;
+    readonly ISessionLauncher launcher;
     int warned;
     sealed record Claim(string Name, string Peer, HashSet<string> Before)
     {
@@ -28,6 +28,7 @@ public sealed partial class FleetLaunchNames
         this.names = names;
         this.roster = roster;
         this.log = log;
+        this.launcher = launcher;
         config = Path.Combine(folder, HostSettings.FileName);
         launcher.RequestRegistered += Bind;
         launcher.RequestFailed += key => { lock (gate) { pending.Remove(key); } };
@@ -37,7 +38,7 @@ public sealed partial class FleetLaunchNames
     {
         if (request.FleetName is not { } name) { return await start(); }
         if (request.Resume is not null || request.Transfer is not null) { return new(LaunchOutcome.Refused, "fleetName is only for a new session"); }
-        if (!Allowed().IsMatch(name)) { return new(LaunchOutcome.Refused, "fleetName is outside the fixed SG name list"); }
+        if (!FleetNames.IsValidName(name) || name != name.Trim()) { return new(LaunchOutcome.Refused, "fleetName must be 1 to 64 of A-Za-z0-9 space _.+()- without surrounding whitespace"); }
         if (!Enabled()) { return new(LaunchOutcome.Refused, "fleetNames.launchRule is off or unreadable; named launches are disabled"); }
         var key = Guid.Parse(request.Request);
         var claim = new Claim(name, peer, source.Snapshot().Select(s => s.Id).ToHashSet(StringComparer.Ordinal));
@@ -55,7 +56,7 @@ public sealed partial class FleetLaunchNames
             IReadOnlyList<FleetMachine> machines = [];
             try
             {
-                // A name-availability decision never uses the shared registry read (fleet-session-registry.md, #1396).
+                // Require a fully published local view; this does not reserve the name across the account.
                 using (RegistryReads.Scope(true)) { machines = await roster.ReadAsync(CancellationToken.None); }
             }
             catch (Exception e) when (e is IOException or InvalidOperationException or TimeoutException or OperationCanceledException or JsonException or System.Net.WebSockets.WebSocketException)
@@ -84,12 +85,15 @@ public sealed partial class FleetLaunchNames
             if (!pending.TryGetValue(key, out var claim) || claim.Saved || claim.Failed) { return; }
             try
             {
-                if (claim.Before.Contains(id) || !names.TryNameNew(source, id, claim.Name)) { throw new ArgumentException("not a new unnamed session"); }
+                if (claim.Before.Contains(id) || !launcher.RegisteredLaunch(key, id, source.ProcessOf(id)))
+                { throw new ArgumentException("not this launch's registered process"); }
+                var captured = names.TryNameNew(source, id, claim.Name);
                 claim.Saved = true;
                 pending.Remove(key);
-                log($"fleet name launch: name={claim.Name}; session={id}; caller={claim.Peer}");
+                log(captured ? $"fleet name launch: name={claim.Name}; session={id}; caller={claim.Peer}"
+                    : $"fleet name launch: person name retained; session={id}; caller={claim.Peer}");
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
             {
                 claim.Failed = true;
                 log($"fleet name launch: name={claim.Name}; session={id}; caller={claim.Peer}; not saved");
@@ -114,6 +118,4 @@ public sealed partial class FleetLaunchNames
         return false;
     }
 
-    [GeneratedRegex(@"\ASG (?:Chief of Staff|Engineering Lead|Quality Lead|Product Lead|Creative Lead|Migration Lead|SRE Lead|Reviewer [A-Z]|(?:Builder|Worker) [0-9]{1,4})\z", RegexOptions.CultureInvariant)]
-    private static partial Regex Allowed();
 }
