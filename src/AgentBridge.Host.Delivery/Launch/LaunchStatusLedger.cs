@@ -28,8 +28,9 @@ public sealed class LaunchStatusLedger
             using var stream = File.OpenRead(Path.Combine(folder, "results.json"));
             if (stream.Length > 65519) { throw new InvalidDataException("oversize ledger"); }
             var read = JsonSerializer.Deserialize<List<LaunchStatus>>(stream, ProtocolJson.Options);
-            if (read is null || read.Count > Capacity || read.Any(r => !Valid(r))
-                || read.Select(r => (r.Principal, r.Request)).Distinct().Count() != read.Count) { throw new InvalidDataException("invalid ledger"); }
+            if (read is null || read.Count > Capacity || read.Any(r => !Valid(r))) { throw new InvalidDataException("invalid ledger"); }
+            read = read.Select(CanonicalRequests).ToList();
+            if (read.Select(r => (r.Principal, r.Request)).Distinct().Count() != read.Count) { throw new InvalidDataException("invalid ledger"); }
             // A host restart cannot prove an interrupted launch failed or registered.
             rows = read.Select(r => r.Outcome == "starting" ? r with { Outcome = "unconfirmed" } : r).ToList();
         }
@@ -45,6 +46,11 @@ public sealed class LaunchStatusLedger
         && (r.Session is null || (wire ? r.Session.Length == 16 && r.Session.All(char.IsAsciiHexDigitLower) : Guid.TryParseExact(r.Session, "D", out _)))
         && (!r.Registered || r.Session is not null)
         && (r.Outcome != "started" || r.Session is not null);
+    static LaunchStatus CanonicalRequests(LaunchStatus status) => status with
+    {
+        Request = Guid.Parse(status.Request).ToString("D"),
+        SourceRequest = status.SourceRequest is { } source ? Guid.Parse(source).ToString("D") : null
+    };
     public bool Publish(LaunchStatus status)
     {
         try { return PublishChecked(status); }
@@ -53,6 +59,7 @@ public sealed class LaunchStatusLedger
     bool PublishChecked(LaunchStatus status)
     {
         if (!Valid(status)) { throw new ArgumentException("invalid launch status", nameof(status)); }
+        status = CanonicalRequests(status);
         lock (gate)
         {
             var retained = rows.Where(r => r.Time > status.Time - Retention).ToArray();
