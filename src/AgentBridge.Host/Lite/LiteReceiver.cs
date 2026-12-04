@@ -168,7 +168,11 @@ public sealed class ReplayStore(TimeProvider time)
         lock (gate)
         {
             var now = time.GetUtcNow();
-            if (ids.TryGetValue(key, out var seen) && seen.Until > now) { generation = seen.Generation; return Result.Seen; }
+            if (ids.TryGetValue(key, out var seen) && seen.Until > now)
+            {
+                if (SameCaller(seen, principal, account, target)) { generation = seen.Generation; }
+                return Result.Seen;
+            }
             if (ids.Count >= Max)
             {
                 foreach (var k in ids.Where(p => p.Value.Until <= now).Select(p => p.Key).ToList()) { ids.Remove(k); }

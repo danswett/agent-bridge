@@ -237,6 +237,7 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    A probe records that observation only in an existing matching sender/account/target cache entry, never by adding a replay id.
    If the payload is unreadable or lane delivery is disabled, any matching cached receipt remains available within its original lifetime.
    Every completion is bound to the admitted entry's generation, so an expired delivery or replay cannot change a fresh entry reusing the same peer/request key.
+   A reoffer receives that writable generation only when its signed sender, account and target match the cached entry; another caller's durable outcome cannot overwrite it.
 2. **A probe that never types.** A lookup is a new signed lite envelope carrying the existing `session.read` action (in the lite profile
    it means only this; `LiteProfile.Check` still accepts only `session.reply`, and the probe check accepts only `session.read`, so
    neither is taken for the other), the original request id in the signed `request` field, and empty data, sealed by the same device

@@ -557,6 +557,25 @@ public class LiteReceiverTests
     }
 
     [Theory]
+    [InlineData("other", "account", "target")]
+    [InlineData("sender", "other", "target")]
+    [InlineData("sender", "account", "other")]
+    public void A_reoffer_for_another_caller_cannot_write_the_existing_replay_entry(string principal, string account, string target)
+    {
+        var store = new ReplayStore(new FakeTimeProvider(Start));
+        Assert.Equal(ReplayStore.Result.Added, store.Add("peer/request", out var original, "sender", "account", "target"));
+        store.Record("peer/request", original, "refused", "notReplyTarget");
+        Assert.Equal(ReplayStore.Result.Seen, store.Add("peer/request", out var foreign, principal, account, target));
+        store.Record("peer/request", foreign, "discarded", null);
+        Assert.Equal(new ReplayStore.Outcome("refused", "notReplyTarget"), store.Peek("peer/request", "sender", "account", "target"));
+        Assert.Equal(0, foreign);
+        Assert.Equal(ReplayStore.Result.Seen, store.Add("peer/request", out var matching, "sender", "account", "target"));
+        Assert.Equal(original, matching);
+        store.Record("peer/request", matching, "discarded", null);
+        Assert.Equal(new ReplayStore.Outcome("discarded", null), store.Peek("peer/request", "sender", "account", "target"));
+    }
+
+    [Theory]
     [InlineData(false, "delivered", "agent-a1")]
     [InlineData(true, "delivered", "agent-a1")]
     [InlineData(false, "delivered", "agent-c3")]

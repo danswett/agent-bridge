@@ -199,6 +199,54 @@ public sealed class AgentLiteDeliveryTests
         public void RaiseEpoch(long epoch) => throw new NotSupportedException();
     }
 
+    [Fact]
+    public async Task A_valid_durable_reoffer_cannot_overwrite_another_senders_cached_refusal_after_restart()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var disk = new global::Fixture();
+        var f = new Fixture { Status = SessionStatus.Working, Account = new string('a', 32) }; f.Launch(LaunchProtocol.Ask);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var point = key.ExportParameters(false).Q;
+        byte[] peerStatic = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
+        var peer = AgentBridge.Transport.Wire.DeviceId(peerStatic);
+        var sender = new LiteSender(f.Account, peer, Codec.Base64Url(SHA256.HashData(peerStatic)),
+            "sender-a", Codec.Base64Url(new byte[12]), Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
+        var target = new LiteTarget(new string('a', 32), Target, Codec.Base64Url(new byte[12]));
+        var channel = new LiteChannel(peer, "host", peerStatic, target.Machine, f.Account, true);
+        JsonElement Request(string session, bool probe = false)
+        {
+            var caller = sender with { Session = session };
+            var now = f.Clock.GetUtcNow().ToUnixTimeSeconds();
+            var bytes = probe ? LiteProfile.SealReceipt(caller, target, Req, now, new EcdsaEnvelopeSigner(key)) :
+                LiteProfile.Seal(caller, target, Req, Encoding.UTF8.GetBytes("hi"), now, new EcdsaEnvelopeSigner(key));
+            return JsonSerializer.SerializeToElement(new { envelope = Codec.Base64Url(bytes), text = probe ? "" : "hi",
+                signPoint = Codec.Base64Url([0x04, .. point.X!, .. point.Y!]) });
+        }
+        using (var first = DurableComposition(f, disk.Root))
+        {
+            var receiver = new LiteReceiver(new ReceiptMode(), f.Build(composition: first), f.Clock);
+            Assert.Equal("queued", (await receiver.ReceiveAsync(channel, Request("sender-a"), default)).Status);
+            Assert.Equal("discarded", first.ActOnQueue(Target, Guid.Parse(Req), "discard", "person", "private reason").Outcome);
+        }
+        var enabled = true;
+        using var reopened = DurableComposition(f, disk.Root, enabled: () => enabled);
+        var restarted = new LiteReceiver(new ReceiptMode(), f.Build(composition: reopened), f.Clock);
+        var refused = await restarted.ReceiveAsync(channel, Request("sender-b"), default);
+        Assert.Equal("refused", refused.Status);
+        Assert.NotNull(refused.Code);
+        Assert.Equal("discarded", (await restarted.ReceiveAsync(channel, Request("sender-a"), default)).Status);
+        var other = await restarted.ReceiveAsync(channel, Request("sender-b", probe: true), default);
+        Assert.Equal(("receipt", "refused:" + refused.Code), (other.Status, other.Code));
+        var own = await restarted.ReceiveAsync(channel, Request("sender-a", probe: true), default);
+        Assert.Equal(("receipt", "discarded"), (own.Status, own.Code));
+        enabled = false;
+        Assert.Equal("unknown", (await restarted.ReceiveAsync(channel, Request("sender-a", probe: true), default)).Status);
+        other = await restarted.ReceiveAsync(channel, Request("sender-b", probe: true), default);
+        Assert.Equal(("receipt", "refused:" + refused.Code), (other.Status, other.Code));
+        Assert.Equal(1, restarted.Replays.Count);
+        Assert.Empty(f.Typed);
+    }
+
     [Theory, InlineData(false), InlineData(true)]
     public async Task An_unreadable_retained_payload_falls_back_to_the_existing_in_memory_receipt(bool locked)
     {
