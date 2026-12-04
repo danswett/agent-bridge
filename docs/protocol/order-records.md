@@ -1,9 +1,12 @@
 # Sealed order and marker records (#759, slice S2)
 
-Status: **proposal**, for review before any code. What the person sees, and what roams, is
+Status: **owner-approved relay direction** (Dec 2, 2026, 09:21 PT): one sealed relay record per
+order; version compare-and-swap writes, client rebase via the existing merge function on conflict,
+offline cache and pending-edit queue; collapse stays per device. Sync stays off pending roster
+enforcement and the [account key](account-key.md) activation prerequisites. What roams is in
 [session-order-roaming.md](../design/session-order-roaming.md) §§2-5 and §9; this file is the byte
 level. The relay's store for these records is slice S3 (#3044), the epoch key and its wrap are K1
-([devices.md](devices.md)), and sealing and opening them in code is K2. **This slice holds no relay
+([account-key.md](account-key.md)), and sealing and opening them in code is K2. **This slice holds no relay
 code and no key code.** The worked examples are [vectors/order-records.json](vectors/order-records.json).
 
 The relay sees ciphertext, a size, a version and a time, nothing else. Hosts never hold the key.
@@ -85,8 +88,14 @@ form (more with 32-hex host ids). The expansion is exact, so the merge ports are
 { "v": 1, "h": ["<host id>", …], "t": { "<h>\n<session id>": <turn> } }   // turn: integer ≥ 0
 ```
 
-Merged by the maximum turn per key; a marker for a session with no row is kept. At most 1,500
-entries. Row keys and host entries follow §3. Its validator and vectors are the next piece.
+Merged by the maximum turn per key; a marker for a session with no row is kept. At most 90
+entries in the single `all` record. Row keys and host entries follow §3. This is the largest
+multiple of ten that always fits: 64 hosts of 64 four-byte characters, 90 session ids of 128
+four-byte characters and maximum safe turns seal to 64,931 bytes (100 entries: 70,291).
+An over-limit writer leaves out ended sessions first, oldest first, then entries past the limit
+in this device's row order. Left-out markers stay on this device, not deleted.
+The marker codec, merge and fit vectors are in [vectors/order-records.json](vectors/order-records.json),
+replayed by `pwa/test/unit/marker-record.test.mjs`.
 
 ## 5. Limits, aging and what goes first
 

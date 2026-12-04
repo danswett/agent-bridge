@@ -14,7 +14,11 @@ public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, str
     string? Target = null, string? Model = null, string? LaunchProfile = null, string? Effort = null, string? Context = null,
     string? Permissions = null, bool Isolated = false, string? Prompt = null, string? DisplayRole = null);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
-    bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null);
+    bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Target { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? PlacementReason { get; init; }
+}
 internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject Subject, string Binding,
     GrantDocument? Grant = null, LaunchRequest? Request = null, LaunchOptions? Offered = null, FleetLaunchReceipt? Replay = null,
     GrantCaps? Caps = null)

@@ -59,6 +59,7 @@ Rules:
 |---|---|---|
 | Your order: row positions, pins | yes | order record |
 | Group names and membership (#767; at most 32 groups) | yes | order record |
+| Session titles (owner decision Dec 2, 2026, 13:59 PT) | yes, sealed | encrypted account record; never plaintext registry fields |
 | Stable keys, follow/adoption/forget registers (CHANGE C1-C4) | with their containing order only | versioned order record; local-only orders never roam |
 | Sort choice | no, per device | local |
 | This device's order and the active order | no | local |
@@ -71,8 +72,11 @@ Hosts never hold the account key. The #1190 send-time rule reads the host's loca
 
 ## 4. Records and limits
 
-Two sealed records in the roster storage container, ciphertext only to the relay: the order
-record (written rarely) and the marker record (batched). Limits: 64 KiB per sealed object, 1 MiB
+The relay holds one sealed, revisioned account record per order (positions, pins, group names
+and membership), with titles also sealed in the account record under the Dec 2 decision;
+markers are separate and batched. Clients keep an offline cache and pending-edit
+queue, use version compare-and-swap writes, and on conflict re-read and rebase with §5's existing
+merge function, not per-device relay full copies. Collapse stays per device. Limits: 64 KiB per sealed object, 1 MiB
 and 30 writes a minute per account, coalesced. Each synced order (§9) is its own sealed object,
 so Your order never shares its 64 KiB with another order; 8 orders of at most 64 KiB each stay
 inside the 1 MiB account limit.
@@ -83,9 +87,14 @@ to 40 characters, about 6 KiB at worst; the remaining 8 KiB is for tombstones. A
 machine id plus a session id in today's schema; CHANGE C1's versioned stable key and metadata
 are specified in §§11-14, not fields already shipped. The marker record is separate and sized by Engineering (about 60 KiB
 at 1,500 sessions).
+The Dec 2, 2026, 13:59 PT decision also seals titles in the account record; its schema
+and actual sealed-byte budget must be reconciled before sync. The older row estimate
+does not reserve title space or permit plaintext title publication.
 
 If an order would exceed 64 KiB: tombstones older than 30 days go first, then rows of ended
-sessions, oldest first. If it still does not fit, keep the newest change on this device, show "Not
+sessions, oldest first, but automatic shared pin/position pruning requires a verified signed
+end from the owning machine, never local Ended eviction or omission. There is no relay Ended
+catalogue. If it still does not fit, keep the newest change on this device, show "Not
 fully synced" (§6), and drop nothing else silently. Rows past 500 live only on this device and sort
 below the synced rows in their group.
 
@@ -194,6 +203,19 @@ signed roster is enforced; its date is unset.
 Owner defaults, unless told otherwise: shared-member trust is accepted for preferences; no
 recovery in the first release; sync is off until switched on. The account-purge procedure is not
 decided (same unknown as #744).
+Owner-approved Dec 2, 2026, 09:21 PT: the relay account record is the arrangement authority;
+clients cache and rebase pending edits on CAS conflicts (§4), not merge-everywhere replicas.
+Key creation/wrapping/removal follows [account-key.md](../protocol/account-key.md); sync remains
+dark until its authenticated epoch-cutover prerequisites and roster enforcement are met.
+
+### D1. Session-set authority
+
+The Dec 2 account-registry direction, current coverage gaps, client cutover and ordered
+follow-up slices are in [Session set from the relay account registry](session-set.md).
+Its Dec 2, 2026, 13:59 PT owner decisions govern live sessions plus device-local Ended,
+paged enumeration, signed-end-only automatic shared pruning, nonblocking incomplete
+visibility and sealed titles. They supersede conflicting CHANGE wording below, not
+approve the remaining CHANGE C1-C6 or enable sync.
 
 ## 11. Stable presentation identity (CHANGE C1)
 
@@ -276,7 +298,9 @@ adoption again, not background migration. Cross-generation/account adoption is n
 
 Stable preferences do not expire after 30 days without a listed execution. Keep vacant,
 unavailable and retired slots until the person forgets them; a retired ROLE ID is never reusable.
-The existing 30-day rule remains for legacy session memberships. Role-authority retirement
+The existing 30-day rule remains for local legacy memberships; shared membership aging needs
+proven complete observation and cannot prune shared pins/positions without a signed owning-machine
+end. Role-authority retirement
 tombstones are permanent security records, separate from disposable preference tombstones.
 Use the existing 500-row/32-group/64-KiB/1-MiB limits. Stable rows and migration/detach metadata
 count toward them; do not silently evict saved continuity choices. If the object does not fit,
@@ -315,8 +339,10 @@ cutover; a removed writer cannot write again. Missing acknowledgements show the 
 devices in Manage continuity and retain Not fully synced if needed; only a person may remove
 a device through existing device management. No silent eviction or fabricated acknowledgement.
 
-Account switching clears projections immediately. Sealed sync contains IDs, registers and
-person-entered group names only, never titles, paths, prompts, history or host credentials.
+Account switching clears projections immediately. Under the Dec 2, 2026, 13:59 PT decision,
+sealed sync contains titles as well as IDs, registers and person-entered group names,
+never paths, prompts, history or host credentials. IDs and state remain plaintext in
+the registry; titles do not. This overrides only C4's former exclusion of sealed titles.
 Agents/hosts cannot write these records or promote themselves into someone's saved pins.
 
 ## 15. Projection and bounded follow-on slices (CHANGE C5-C6)
@@ -327,8 +353,9 @@ to the new occupant. Most recent/Machine remain derived views, not exact-rank pr
 Slot states are active, awaiting successor (vacant/quiescing), unavailable (stale/incomplete),
 identity conflict, retired and detached (follow=false); "paused" adds no authority state.
 Every retained slot consumes one of 500 logical rows, including dormant ones, not one per
-successor. Ended remains execution history: an adopted old activation is available in slot
-details, not a duplicate Ended/pinned/group row. Legacy unadopted Ended/30-day behavior stays.
+successor. Ended remains device-local execution history, with no cross-device Ended catalogue:
+an adopted old activation is available in slot details only while retained on this device,
+not a duplicate Ended/pinned/group row. Legacy unadopted local Ended/30-day behavior stays.
 
 CHANGE C6 also reconciles the stale group-move sentence in §2 and "sort roams" wording in
 ui.md with the already-decided roaming rules; it does not newly enable roaming sort choice.
@@ -348,6 +375,6 @@ Role-ID numbers below reference that canonical doc's existing ordered slices.
 | PC4 PWA local projection/management | 240 | PC2b,PC3; role-ID 9,12; PWA groups | yes | Pinned/unpinned/manual resume, hidden membership, conflict/retired/reload, detach/rejoin/move/forget, no changed answer target |
 | PC5a Windows verified continuity reader | 220 | PC1; role-ID 4,6,9 | yes | Full proof/epoch/account validation; incomplete, stale, split-brain and legacy publication refuse |
 | PC5b Windows projection/management | 240 | PC2b,PC3,PC5a; existing Windows group model/UI | yes | Shared vectors and interaction cases; failed save fallback; actual-host filter; safe manual-resume approval |
-| PC6 sealed-record sync integration | 240 | PC4,PC5b; signed roster and existing roaming S2-S4 | yes | Missed recycle/concurrent edits/detach converge; offline/mixed clients; forget cutover acknowledgement; no host-readable preferences |
+| PC6 sealed-record sync integration | 240 | PC4,PC5b; signed roster and existing roaming S2-S4 | yes | Missed recycle/concurrent edits/detach converge; offline/mixed clients; forget cutover acknowledgement; sealed titles and byte limits; no host-readable preferences |
 | PC7 Fleet launch-lead adapter | 220 | PC2b; role-ID 9-10,14 | yes | Structured predecessor/request, not prompt; lost result cannot inherit/relaunch; no inherited grants |
 | PC8 other-client parity, one client per PR | 220 | PC2b,PC3; that client's groups and verified reader | yes | General groups/pin/rank/management/conflict/target cases; no live test-agent sessions |

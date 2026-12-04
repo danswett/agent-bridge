@@ -1,0 +1,147 @@
+using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Copilot;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+using Xunit;
+
+public sealed partial class DeliveryLaneSchedulerTests
+{
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("leading", "")]
+    [InlineData("separator", "")]
+    [InlineData("", "text")]
+    [InlineData("", "shell")]
+    [InlineData("", "authority")]
+    [InlineData("", "question")]
+    [InlineData("", "race")]
+    [InlineData("", "aged")]
+    [InlineData("", "oversize")]
+    [InlineData("", "narrow")]
+    [InlineData("", "narrow-race")]
+    [InlineData("", "working")]
+    [InlineData("", "working-race")]
+    [InlineData("", "top")]
+    [InlineData("", "urgent-working")]
+    [InlineData("", "urgent-working-race")]
+    public async Task A_100_column_batch_requires_the_whole_composer_and_raw_recorded_frames(string recordedChange, string beforeEnter)
+    {
+        using var fixture = new Fixture();
+        const string id = "99999999-9999-4999-8999-999999999999";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var console = new BatchConsole(events, recordedChange, beforeEnter);
+        console.AfterPaste = () =>
+        {
+            if (beforeEnter == "aged") fixture.Time.Advance(TimeSpan.FromSeconds(4));
+            if (beforeEnter.StartsWith("narrow", StringComparison.Ordinal)) console.Width = 60;
+        };
+        var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
+        await screens.RefreshAsync(id);
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false,
+            ConfirmTimeout = TimeSpan.Zero,
+        });
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get,
+            (_, _, _) => throw new InvalidOperationException(), _ => { }, fixture.Time)
+        { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct), BatchDispatch = true };
+        var sender = new DeliverySender("agent", Owner: beforeEnter.StartsWith("narrow", StringComparison.Ordinal)
+            || beforeEnter.StartsWith("urgent", StringComparison.Ordinal));
+        var ids = sender.Owner ? new[] { Guid.NewGuid() } : new[] { Guid.NewGuid(), Guid.NewGuid() };
+        foreach (var request in ids)
+            Assert.Equal(DeliveryOfferState.Pending, scheduler.Offer(request, id, sender,
+                beforeEnter == "oversize" ? new string('x', 4096) : "body", () => console.Current).State);
+        var result = await scheduler.DeliverNextAsync(id);
+        if (beforeEnter == "oversize")
+        {
+            Assert.Equal(LaneResult.Waiting, result);
+            Assert.All(ids, request => Assert.Equal(DeliveryOfferState.Pending, scheduler.Query(request, id, sender).State));
+            Assert.Empty(console.Text);
+            Assert.Equal(0, console.Submits);
+            console.Width = 1000;
+            await screens.RefreshAsync(id);
+            Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
+            Assert.All(ids, request => Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(request, id, sender).State));
+            return;
+        }
+        var safe = beforeEnter is "" or "aged" or "top" or "urgent-working" or "urgent-working-race";
+        var success = recordedChange.Length == 0 && safe;
+        Assert.Equal(success ? LaneResult.HandedOff : LaneResult.Unconfirmed, result);
+        Assert.All(ids, request => Assert.Equal(success ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed,
+            scheduler.Query(request, id, sender).State));
+        Assert.True(console.Text.Length > 100);
+        Assert.Equal(safe ? 1 : 0, console.Submits);
+        if (success)
+        {
+            Assert.Equal(ids.Select(i => i.ToString()), DeliveryEnvelope.Parse(id, console.Text, journal.VerifyHandoff)
+                .Where(e => e.Header is not null).Select(e => e.Header!.Id));
+            Assert.False(scheduler.HasPending(id));
+        }
+    }
+
+    sealed class BatchConsole(string events, string recordedChange, string beforeEnter) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
+    {
+        public string Text = "";
+        public int Width = 100;
+        public bool Current = true;
+        public int Submits;
+        public Action? AfterPaste;
+        bool pasted;
+        bool working;
+        string[] Rows()
+        {
+            var shown = beforeEnter == "text" && pasted ? Text + "x" : Text;
+            var columns = Width - 4;
+            var lines = shown.Length == 0 ? new[] { "" } : Enumerable.Range(0, (shown.Length + columns - 1) / columns)
+                .Select(i => shown.Substring(i * columns, Math.Min(columns, shown.Length - i * columns))).ToArray();
+            string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" ? 0 : 8), "\u257B" + new string('\u2584', Width - 1),
+                .. lines.Select(s => "\u2503 " + s), "\u2579" + new string('\u2580', Width - 1),
+                working ? " Working \u00B7 esc interrupt" : beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
+                    ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues"];
+            return rows.Length <= 30 ? [.. rows, .. Enumerable.Repeat("", 30 - rows.Length)] : rows[^30..];
+        }
+        public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default) =>
+            Task.FromResult(new ConsoleScreen(Rows(), null));
+        public Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken ct = default)
+        {
+            if (pasted && beforeEnter == "race") Text += "x";
+            if (pasted && beforeEnter is "narrow-race" or "working-race" or "urgent-working-race") working = true;
+            if (plan.Proceed?.Invoke() is { } why) return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, why));
+            foreach (var send in plan.Sends)
+            {
+                var rows = Rows();
+                if ((send.Expect ?? []).Any(r => r.Row >= rows.Length || rows[r.Row].TrimEnd(' ') != r.Text.TrimEnd(' '))
+                    || (send.Checks ?? []).Any(c => !c.Passes(rows)))
+                    return Task.FromResult(new InjectionResult(pasted ? InjectionStatus.Interrupted : InjectionStatus.NothingTyped, "screen-changed-partway"));
+                Text += send.Text;
+                if (send.Text.Length > 0)
+                {
+                    pasted = true;
+                    AfterPaste?.Invoke();
+                    if (beforeEnter is "narrow" or "working" or "urgent-working") working = true;
+                    if (beforeEnter == "authority") Current = false;
+                    if (beforeEnter == "question") Fixture.Append(events, Copilot.Event("permission.requested",
+                        new { requestId = "r", permissionRequest = new { kind = "shell" } }, 4));
+                }
+                if (send.Submit != SubmitKey.None)
+                {
+                    Submits++;
+                    var recorded = recordedChange == "leading" ? " " + Text : recordedChange == "separator"
+                        ? Text.Replace(" [ab:", "  [ab:", StringComparison.Ordinal) : Text;
+                    Fixture.Append(events, Copilot.User(recorded, 5));
+                }
+            }
+            return Task.FromResult(new InjectionResult(InjectionStatus.Typed, ""));
+        }
+        public string? Active() => null;
+        public string? Refuse(int pid) => null;
+    }
+}

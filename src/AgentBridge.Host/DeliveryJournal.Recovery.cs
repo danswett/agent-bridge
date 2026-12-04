@@ -5,6 +5,7 @@ namespace AgentBridge.Host;
 public sealed partial class DeliveryJournal
 {
     readonly Dictionary<(string, string), long> laneOrder = [];
+    readonly Dictionary<string, SortedDictionary<long, DeliveryJournalRecord>> pendingBySession = new(StringComparer.Ordinal);
     readonly HashSet<Guid> unavailablePayloads = [];
     long position;
 
@@ -12,6 +13,27 @@ public sealed partial class DeliveryJournal
     {
         lock (gate) { return latest.Values.Where(record => record.State is "enqueued" or "demoted")
             .OrderBy(record => laneOrder[(record.Session, record.Header.Id)]).ToArray(); }
+    }
+
+    internal DeliveryJournalRecord[] PendingRecords(string session)
+    {
+        lock (gate) { return pendingBySession.TryGetValue(session, out var pending) ? pending.Values.ToArray() : []; }
+    }
+
+    // Both replay and committed transitions replace the lane entry; demotion moves it to the tail.
+    void SetLatest(DeliveryJournalRecord record)
+    {
+        var id = (record.Session, record.Header.Id);
+        if (pendingBySession.TryGetValue(record.Session, out var pending) && laneOrder.TryGetValue(id, out var previous))
+        { pending.Remove(previous); }
+        latest[id] = record;
+        laneOrder[id] = ++position;
+        if (record.State is "enqueued" or "demoted")
+        {
+            if (pending is null) { pendingBySession[record.Session] = pending = []; }
+            pending.Add(position, record);
+        }
+        else if (pending is { Count: 0 }) { pendingBySession.Remove(record.Session); }
     }
 
     internal void PayloadUnavailable(Guid id)

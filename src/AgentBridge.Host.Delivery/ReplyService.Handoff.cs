@@ -1,0 +1,44 @@
+using AgentBridge.Host.Delivery.Copilot;
+using AgentBridge.Host.Delivery.Windows;
+
+namespace AgentBridge.Host.Delivery;
+
+public sealed partial class ReplyService
+{
+    async Task<InjectionResult> InjectHandoffAsync(int pid, KeyPlan keys, string words, bool requireIdle, bool backgroundWait)
+    {
+        var pasted = await injector.InjectAsync(pid, keys with { Sends = [keys.Sends[0]] });
+        if (pasted.Status != InjectionStatus.Typed) { return pasted; }
+        var (_, _, _, box) = await InputBoxAsync(pid);
+        var noTurn = requireIdle && !backgroundWait || box is not null && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content));
+        if (box is not { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal }
+            || noTurn && box.Working || requireIdle && box.Working && !(backgroundWait && box.BackgroundWait) || !Holds(box.Content, words))
+        { return new(InjectionStatus.Interrupted, WorkerInjector.ScreenChangedPartway); }
+
+        var footerShift = box.Rows[^1].Row - keys.Sends[0].Expect![^1].Row;
+        var submit = keys.Sends[1] with
+        {
+            Expect = box.Rows,
+            Checks =
+            [
+                .. keys.Sends[1].Checks!.Select(c => c with
+                { Row = c.Kind == ScreenCheck.NotStartingWith ? box.Rows[1].Row : c.Row + footerShift }),
+                .. noTurn ? [new ScreenRowCheck(box.Rows[^1].Row + 1, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
+            ],
+        };
+        var result = await injector.InjectAsync(pid, keys with { Sends = [submit] });
+        return result.Status == InjectionStatus.Typed ? result : result with { Status = InjectionStatus.Interrupted };
+    }
+
+    static bool Holds(string content, string words)
+    {
+        var remaining = words.AsSpan();
+        foreach (var row in content.Split('\n'))
+        {
+            if (!remaining.StartsWith(row, StringComparison.Ordinal)) { return false; }
+            // The screen reader removes renderer padding at wrap edges only, not spaces inside a row.
+            remaining = remaining[row.Length..].TrimStart(' ');
+        }
+        return remaining.Length == 0;
+    }
+}
