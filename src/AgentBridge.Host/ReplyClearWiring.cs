@@ -9,9 +9,10 @@ internal static class ReplyClearWiring
 {
     public static ReplyRequest Apply(ReplyRequest request, string? relayPeer, ReplyClearConfirmations? verifier) =>
         relayPeer is null || verifier is null || request.Clear is null
-            ? request with { Clear = null, ClearConfirmation = null, ClearDraftSource = null, ClearDraftFromScreen = false }
+            ? request with { Clear = null, ClearConfirmation = null, ClearAuthorization = null, ClearDraftSource = null, ClearDraftFromScreen = false }
             // The owner's option A: no other draft source than the screen read in the typing slot.
-            : request with { ClearConfirmation = verifier.For(relayPeer, request), ClearDraftSource = null, ClearDraftFromScreen = true };
+            : request with { ClearConfirmation = verifier.For(relayPeer, request), ClearAuthorization = verifier.Authorization(relayPeer, request),
+                ClearDraftSource = null, ClearDraftFromScreen = true };
 
     // ReplyService marks a box it could clear; the policy and the device decide whether this caller is offered it.
     public static ReplyResult Offer(ReplyResult result, string? relayPeer, ReplyClearConfirmations? verifier) =>

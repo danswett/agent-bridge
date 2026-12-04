@@ -9,12 +9,139 @@ using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Windows;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed class ReplyClearTests
 {
     const string Id = "99999999-9999-4999-8999-999999999999";
+
+    [Theory]
+    [InlineData(false, "same")]
+    [InlineData(true, "same")]
+    [InlineData(false, "reconnect")]
+    [InlineData(true, "reconnect")]
+    [InlineData(false, "revoked")]
+    [InlineData(true, "revoked")]
+    [InlineData(false, "generation")]
+    [InlineData(true, "generation")]
+    [InlineData(false, "sender")]
+    [InlineData(true, "sender")]
+    [InlineData(false, "target")]
+    [InlineData(true, "target")]
+    [InlineData(false, "command")]
+    [InlineData(true, "command")]
+    [InlineData(false, "text")]
+    [InlineData(true, "text")]
+    [InlineData(false, "approval")]
+    [InlineData(true, "approval")]
+    [InlineData(true, "approval-after-resend")]
+    [InlineData(false, "expired")]
+    [InlineData(true, "expired")]
+    public async Task Signed_clear_redispatch_recovers_only_the_same_current_authority_without_retyping(bool inFlight, string change)
+    {
+        await using var h = await Harness.Create();
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "fixture");
+        var host = await relay.ConnectAsync(token, "Host", "host");
+        var phone = await relay.ConnectAsync(token, "Phone", "pwa");
+        var store = new TrustedPeerStore(Path.Combine(h.Folder, "replay-trust"), host.Key.Public, () => host.Relay.AccountId);
+        store.Reset();
+        void Pin() => store.Put(phone.Key.Public, TrustedPeerStore.Person, DateTimeOffset.UtcNow.AddHours(1));
+        Pin();
+        using var trust = new RemoteAuthorization(true, store);
+        trust.Attach(host.Hub);
+        var approved = true;
+        var confirmationTime = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var verifier = new ReplyClearConfirmations(host.Key, ReplyClear.Confirm, () => approved ? new[] { phone.Id } : [], time: confirmationTime) { Trust = trust };
+        verifier.Attach(host.Relay);
+        var service = new SessionService(h.Source, new MachineInfo(host.Id, "Host", "windows", "0.1.0"), replies: h.Replier)
+        { ReplyClear = verifier };
+        var ingress = trust.Handler(service);
+        var channels = new Dictionary<string, SecureChannel>();
+        host.Hub.Handler = (c, op, data) => { channels[c.PeerId] = c; return ingress(c, op, data); };
+        var channel = await phone.Hub.OpenAsync(host.Id, TimeSpan.FromSeconds(10));
+        await channel.RequestAsync(Ops.Hello, new { });
+        var request = Guid.NewGuid().ToString();
+        SignedCommand Sign(string shown) => SignedCommands.Sign(phone.Key, host.Key.Public, new CommandBody
+        {
+            V = 1, Action = ReplyClear.Action, Request = request,
+            Principal = new() { Kind = "user", Device = phone.Id },
+            Target = new() { Machine = host.Id, Session = Id, Shown = shown }, To = host.Id,
+            IssuedAt = confirmationTime.GetUtcNow().ToUnixTimeSeconds(), ExpiresAt = confirmationTime.GetUtcNow().AddMinutes(5).ToUnixTimeSeconds(),
+        });
+        var signed = Sign(ComposerInput.From(h.Draft).Digest);
+        var wire = JsonSerializer.SerializeToElement(new { id = Id, request, text = "go on", clear = signed }, ProtocolJson.Options);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (inFlight) h.AfterClear = async () => { entered.SetResult(); await release.Task; };
+        // The real handler supplies fresh ingress closures, and SessionService supplies fresh verifier closures.
+        var hostChannel = channels[phone.Id];
+        var first = ingress(hostChannel, Ops.SessionReply, wire);
+        if (inFlight) await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        else Assert.Equal(AnswerOutcome.Delivered, Assert.IsType<ReplyResult>(await first).Outcome);
+        var replayWire = change switch
+        {
+            "target" => JsonSerializer.SerializeToElement(new { id = Guid.NewGuid().ToString(), request, text = "go on", clear = signed }, ProtocolJson.Options),
+            "command" => JsonSerializer.SerializeToElement(new { id = Id, request, text = "go on", clear = Sign(ComposerInput.From("other draft").Digest) }, ProtocolJson.Options),
+            "text" => JsonSerializer.SerializeToElement(new { id = Id, request, text = "send twice", clear = signed }, ProtocolJson.Options),
+            _ => wire,
+        };
+        if (change is "revoked" or "generation")
+        {
+            store.Revoke(phone.Key.Public);
+            if (change == "generation") Pin();
+        }
+        if (change is "generation" or "reconnect")
+        {
+            var renewed = await phone.Hub.OpenAsync(host.Id, TimeSpan.FromSeconds(10));
+            await renewed.RequestAsync(Ops.Hello, new { });
+            hostChannel = channels[phone.Id];
+        }
+        if (change == "approval") approved = false;
+        if (change == "expired") confirmationTime.Advance(TimeSpan.FromMinutes(6));
+        Task<object?> replay;
+        if (change == "sender")
+        {
+            var other = await relay.ConnectAsync(token, "Other", "pwa");
+            store.Put(other.Key.Public, TrustedPeerStore.Person, DateTimeOffset.UtcNow.AddHours(1));
+            var otherChannel = await other.Hub.OpenAsync(host.Id, TimeSpan.FromSeconds(10));
+            await otherChannel.RequestAsync(Ops.Hello, new { });
+            replay = ingress(channels[other.Id], Ops.SessionReply, replayWire);
+        }
+        else replay = ingress(hostChannel, Ops.SessionReply, replayWire);
+        if (change == "approval-after-resend") approved = false;
+        release.TrySetResult();
+        ReplyResult? result = null;
+        try { result = Assert.IsType<ReplyResult>(await replay); }
+        catch (InvalidOperationException e) when (change is "revoked" or "generation")
+        { Assert.Equal("the peer is not authorized", e.Message); }
+        var original = Assert.IsType<ReplyResult>(await first);
+        if (change is "same" or "reconnect")
+        {
+            Assert.Equal(original, result);
+            Assert.Equal("unfinished draft", result!.Cleared!.Text);
+            Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        }
+        else if (result is not null)
+        {
+            Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+            Assert.Null(result.Cleared);
+            Assert.Null(result.Input);
+            Assert.DoesNotContain("use a new request", result.Reason);
+            Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
+        }
+        var withdrawn = inFlight && change is "revoked" or "generation" or "approval" or "approval-after-resend" or "expired";
+        if (withdrawn)
+        {
+            Assert.Null(original.Cleared);
+            Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, original.KeyDisposition);
+        }
+        Assert.Equal(1, h.Clears);
+        Assert.Equal(withdrawn ? 0 : 1, h.Replies);
+    }
 
     static ReplyRequest BackgroundRequest(Harness h) => h.Request() with
     {
@@ -573,8 +700,9 @@ public sealed class ReplyClearTests
     {
         await using var h = await Harness.Create();
         var wire = JsonSerializer.Deserialize<ReplyRequest>(
-            $$"""{"id":"{{Id}}","request":"{{Guid.NewGuid()}}","text":"go on","clearConfirmation":{},"clearDraftSource":{},"intentSource":"Steer"}""", ProtocolJson.Options)!;
+            $$"""{"id":"{{Id}}","request":"{{Guid.NewGuid()}}","text":"go on","clearConfirmation":{},"clearAuthorization":{},"clearDraftSource":{},"intentSource":"Steer"}""", ProtocolJson.Options)!;
         Assert.Null(wire.ClearConfirmation);
+        Assert.Null(wire.ClearAuthorization);
         Assert.Null(wire.ClearDraftSource);
         Assert.Equal(AnswerOutcome.Refused, (await h.Replier.ReplyAsync(wire)).Outcome);
         h.Draft = "";

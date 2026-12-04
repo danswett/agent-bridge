@@ -1137,12 +1137,13 @@ adds optional `cleared: { text, marks, truncated }`: text that a clear attempt m
 have deleted, escaped with host-only `[start, length]` marks in UTF-16 units.
 It is returned even if the reply is later refused, and is never logged. This cut
 refuses before keys unless the complete single-row draft fits 500 escaped characters;
-it therefore always returns `truncated: false`. Lossless host-only composer evidence
-is mandatory: display-normalized screen text alone cannot authorize deletion.
-Replay requires the original sender, session and still-current host authority callbacks;
-foreign replay receives no escrow or progress. There is no wire confirmation field,
-production clear producer or capability in this cut. Signed person relay confirmation,
-policy and PWA/app presentation follow separately; existing clients are unchanged.
+it therefore always returns `truncated: false`. The wired signed relay path uses the
+screen-derived draft described in [host replies](../host-replies.md#clear-and-send-is-wired-804-slice-3b),
+accepting loss of outer ASCII spaces only; the foundation's host-only path requires lossless evidence.
+Replay binds the original sender, session, signed wire request and person-pin generation, not
+per-dispatch callback identity. Current authority is revalidated before lookup and disclosure;
+foreign or revoked replay receives no escrow. Signed relay `clear`, policy and `sessions.replyClear`
+are wired; PWA/app presentation follows separately.
 
 A reply refused because a Copilot box holds words also carries optional `input: { text, marks, truncated, mode, digest, clearable }`: the box escaped as the host shows it (host `[start, length]` marks), at most 500 characters, `digest` the SHA-256 of the whole escaped box, `mode` `"text"`, and `clearable` true only for a one-row box a person's approved device could clear while `replies.clearAndSend` is `confirm` (see [host replies](../host-replies.md)). Sent only to a reply the host classified as a person's; absent for agents, MCP children, Lite and any other refusal, whose `reason` carries only the draft's length. Clients that ignore it behave as before.
 
