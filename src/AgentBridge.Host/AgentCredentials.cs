@@ -186,7 +186,7 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     // A person's yes for one session (§3.5). Nothing is issued yet: the session has to ask
     // (Claim), from inside itself, so the token goes to it and to nothing else. Held in memory:
     // a host restart lapses it, which is the safe way to lose one.
-    public AgentAdoption Adopt(string session, int rootPid, DateTimeOffset rootStartUtc, string scope)
+    public AgentAdoption Adopt(string session, int rootPid, DateTimeOffset rootStartUtc, string scope, bool preserveExisting = false)
     {
         if (!AgentProtocol.AdoptableScopes.Contains(scope, StringComparer.Ordinal)) { throw new ArgumentException($"a session can be adopted as {string.Join(" or ", AgentProtocol.AdoptableScopes)}, not '{scope}'", nameof(scope)); }
         if (!ValidSession(session)) { throw new ArgumentException("an adoption is for a session id", nameof(session)); }
@@ -198,6 +198,16 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
             if (records.Any(r => r.Credential.Session == session && r.Credential.LaunchId != AdoptedLaunch))
             {
                 throw new InvalidOperationException("this session was launched with its own credential; adoption is only for sessions the host did not launch");
+            }
+            if (preserveExisting)
+            {
+                var waiting = pending.FirstOrDefault(p => p.Session == session && p.RootPid == rootPid && p.RootStartUtc == rootStartUtc
+                    && p.Scope == scope && p.ExpiresAt > now);
+                if (waiting is not null) { return waiting; }
+                var issued = records.Select(r => r.Credential).FirstOrDefault(c => c.Kind == "session" && c.Session == session
+                    && c.LaunchId == AdoptedLaunch && c.RootPid == rootPid && c.RootStartUtc == rootStartUtc && c.Scope == scope && c.ExpiresAt > now);
+                if (issued is not null && rootAlive(rootPid, rootStartUtc))
+                { return new(session, rootPid, rootStartUtc, scope, issued.ExpiresAt); }
             }
             pending.RemoveAll(p => p.ExpiresAt <= now || p.Session == session);
             if (pending.Count >= MaxPending) { throw new InvalidOperationException("too many adoptions waiting"); }
