@@ -20,7 +20,10 @@ public sealed class BusyQueueStoreTests
         original.Track(request, "fake-transcript.jsonl", 42, "peer");
         original.KeysWent(request, "peer");
         original.Settle(request, BusyQueueStore.Queued, null, held: true, "peer");
-        Assert.True(original.Get(request, "peer")!.Held);
+        var queued = Assert.IsType<BusyQueueStore.Record>(original.Get(request, "peer"));
+        Assert.Equal(BusyQueueStore.Queued, queued.State);
+        Assert.True(queued.Held);
+        Assert.Equal(("fake-transcript.jsonl", 42L), original.Tracking(request, "peer"));
         Assert.NotNull(original.Holder("session"));
 
         var restarted = Store();
@@ -29,6 +32,9 @@ public sealed class BusyQueueStoreTests
         Assert.Null(restarted.Holder("session"));
         Assert.Equal(default, restarted.Tracking(request, "peer"));
         Assert.False(restarted.SlotHeld("session"));
+        Assert.Equal(BusyQueueStore.Begin.Started, restarted.TryBegin(request, "peer", "session"));
+        Assert.Equal(default, restarted.Tracking(request, "peer"));
+        Assert.Equal(new BusyQueueStore.Holding(request, null, 0, "peer"), restarted.Holder("session"));
     }
 
     [Fact]

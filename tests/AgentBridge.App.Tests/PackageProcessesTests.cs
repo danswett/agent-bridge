@@ -18,11 +18,12 @@ public sealed class PackageProcessesTests
     [InlineData("git")]
     public void Agent_processes_are_not_other_package_profiles_even_with_an_image_or_argument_inside_current(string name)
     {
-        var agent = Process(700, name, $"--cwd \"{Root}\" --profile work");
+        var agent = Process(700, name, "--profile work");
+        var outside = Path.Combine(Path.GetTempPath(), "system", name + ".exe");
 
         Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [agent]));
         Assert.Null(PackageProcesses.Others(Root, "default", 10, null,
-            [agent with { Image = Path.Combine(Path.GetTempPath(), "system", name + ".exe") }]));
+            [agent with { Image = outside, CommandLine = $"\"{outside}\" --cwd \"{Root}\" --profile work" }]));
         Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null,
             [agent, Process(701, "agent-bridge-host", "serve --profile work")]));
     }

@@ -319,18 +319,27 @@ public sealed class HostManagerTests : IAsyncLifetime
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    [Trait("Category", "Network")]
     public async Task A_planned_stop_targets_only_the_host_pipe_recorded_launcher_and_profile_task(bool endLauncher)
     {
         var clock = new FakeTimeProvider(Make.T0);
-        var m = new HostManager(manager.Layout, tasks, processes, ct =>
+        var stopping = 0;
+        var probes = 0;
+        var m = new HostManager(manager.Layout, tasks, processes, async ct =>
         {
-            clock.Advance(TimeSpan.FromSeconds(1));
-            if (endLauncher) { throw new IOException("launcher between host runs"); }
-            return LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+            if (endLauncher)
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                throw new IOException("launcher between host runs");
+            }
+            var channel = await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+            // Keep the fake host alive through normal post-stop liveness probes, without a sleep.
+            if (Volatile.Read(ref stopping) != 0 && ++probes == 3) { await host.StopAsync(); }
+            return channel;
         }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
         {
-            StartTimeout = TimeSpan.FromSeconds(5), StopTimeout = TimeSpan.FromSeconds(1),
-            Poll = TimeSpan.FromMilliseconds(10), Time = clock,
+            StartTimeout = TimeSpan.FromSeconds(5), StopTimeout = TimeSpan.FromSeconds(endLauncher ? 1 : 5),
+            Poll = TimeSpan.FromMilliseconds(10), Time = endLauncher ? clock : TimeProvider.System,
         };
         Hermetic(m);
         using var record = new AgentBridge.HostLauncher.LauncherFiles(manager.Layout.ProfileFolder, _ => { });
@@ -344,14 +353,14 @@ public sealed class HostManagerTests : IAsyncLifetime
         }
         else
         {
-            host.StopsWhenAsked();
+            host.On(HostOps.Stop, _ => { Interlocked.Exchange(ref stopping, 1); return new { stopping = true }; });
             host.Start();
         }
 
         await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Equal(endLauncher ? [77] : Array.Empty<int>(), processes.Killed);
-        Assert.Equal(endLauncher ? [m.TaskName] : Array.Empty<string>(), tasks.Ended);
+        Assert.Equal(endLauncher ? [LogonTaskXml.TaskName("test", "S-1-5-21-1-2-3-1001")] : Array.Empty<string>(), tasks.Ended);
         Assert.All(host.Received, r => Assert.Contains(r.Op, new[] { Ops.Hello, HostOps.Status, HostOps.ProbeHold, HostOps.Stop }));
         Assert.Equal(endLauncher ? 0 : 1, host.Received.Count(r => r.Op == HostOps.Stop));
     }

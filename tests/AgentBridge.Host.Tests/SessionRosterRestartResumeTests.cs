@@ -62,6 +62,12 @@ public sealed class SessionRosterRestartResumeTests : LaunchFlowFixture
             f.Processes.Unreadable(agent, false);
             f.Processes.Run(agent, pid);
         }
+        var remembered = Assert.Single(JsonNode.Parse(File.ReadAllText(options.StateFile!))!["sessions"]!.AsArray());
+        Assert.NotNull(remembered);
+        Assert.Equal(id, remembered["id"]!.GetValue<string>());
+        Assert.Equal(agent.ToString().ToLowerInvariant(), remembered["agent"]!.GetValue<string>());
+        Assert.Equal(pid, remembered["pid"]!.GetValue<int>());
+        Assert.Equal(Fixture.T0.AddHours(-1), remembered["processStartedAt"]!.GetValue<DateTimeOffset>());
         var registration = agent switch
         {
             AgentKind.Copilot => Path.Combine(f.CopilotHome, "session-state", id, $"inuse.{pid}.lock"),
