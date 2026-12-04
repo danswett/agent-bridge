@@ -181,20 +181,18 @@ public sealed partial class ReleaseDiscovery : IDisposable
             var floor = channel is not null && state.Url == url && state.Floors?.TryGetValue(Floor(channel, prereleases), out var f) == true ? f : null;
             var askCdn = cdn && url == GitHubList && channel is not null;
             // Only GitHub's own answer moves this, so a relay can't renew its own list's welcome.
-            var revalidate = state.RelayExpired || state.GitHubAnsweredAt is not { } answered || answered > now || now - answered >= GithubRevalidateEvery;
-            // A person's press (#3441) is not answered from what was kept for background checks:
-            // the relay's copy may predate the latest publish by most of CdnOldest (37 minutes, on
-            // a dev VM), so GitHub is asked, conditionally on a list it gave. Its backoff still holds.
+            var revalidate = GitHubRevalidationDue(state, now);
             var press = pressed && !holding;
             // A person's press reads the CDN first, fresh, past any copy kept here (owner, Nov 22): its
             // answer is used when it validates as a background one does and is at most PressCdnOldest old.
             // Not while GitHub's revalidation is due (it answers that first, as before) and under the same
             // grace as the background check while GitHub is limited. Otherwise GitHub, as before.
-            if (pressed && askCdn && !state.RelayExpired
-                && (!revalidate || holding && state.Problem == Problems.Limited && RelayWindow(state, now)))
+            if (pressed && askCdn && RelayAllowed(state, now, holding))
             {
                 var (fresh, freshAge, freshRefused) = await AskCdnAsync(floor, installed, channel!, prereleases, cancellationToken, PressCdnOldest);
                 now = time.GetUtcNow();
+                revalidate = GitHubRevalidationDue(state, now);
+                if (!RelayAllowed(state, now, holding)) { fresh = null; freshRefused = "GitHub revalidation or the relay grace deadline was reached"; }
                 if (fresh is not null && freshAge is { } freshBy && Readable(fresh, read, out var freshList))
                 {
                     state = state with { Url = url, Body = fresh, ETag = null, FetchedAt = now - freshBy, FreshUntil = now + Interval + IntervalJitter * random(), Source = Sources.Cdn };
@@ -211,7 +209,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
                 // not be this one's (a list with a pre-release above GitHub's floor and an older
                 // stable release would take a stable caller back; review 6712185589).
                 var problem = state.Source != Sources.Cdn ? null : KeptCdnProblem(state, now, holding, channel, prereleases, floor, installed);
-                if (problem is null) { if (!press) { return releases; } }
+                if (problem is null) { if (!pressed) { return releases; } }
                 else
                 {
                     log?.Invoke($"update check: the CDN's release list kept here was not used for this check, as {problem}; {(holding ? "GitHub is not asked again yet" : "asking GitHub")}");
@@ -246,11 +244,10 @@ public sealed partial class ReleaseDiscovery : IDisposable
             }
             if (askCdn)
             {
-                var (body, age, refused) = await AskCdnAsync(floor, installed, channel!, prereleases, cancellationToken);
+                var (body, age, refused) = await AskCdnAsync(floor, installed, channel!, prereleases, cancellationToken, pressed ? PressCdnOldest : CdnOldest);
                 now = time.GetUtcNow();
                 // The deadline may have passed while the relay was answering.
-                if ((state.GitHubAnsweredAt is not { } before || before > now || now - before >= GithubRevalidateEvery)
-                    && (!holding || state.Problem != Problems.Limited || !RelayWindow(state, now)))
+                if (!RelayAllowed(state, now, holding))
                 {
                     body = null;
                     refused = $"GitHub has not answered here in the last {Span(GithubRevalidateEvery)}";
@@ -319,12 +316,17 @@ public sealed partial class ReleaseDiscovery : IDisposable
 
     string? KeptCdnProblem(State state, DateTimeOffset now, bool holding, string? channel, bool prereleases, string? floor, string? installed)
     {
-        var revalidate = state.RelayExpired || state.GitHubAnsweredAt is not { } answered || answered > now || now - answered >= GithubRevalidateEvery;
         return channel is null ? "this check's channel isn't known"
-            : revalidate && (!holding || state.Problem != Problems.Limited || !RelayWindow(state, now)) ? $"GitHub has not answered here in the last {Span(GithubRevalidateEvery)}"
+            : !RelayAllowed(state, now, holding) ? $"GitHub has not answered here in the last {Span(GithubRevalidateEvery)}"
             : state.FetchedAt is not { } copied || now - copied > CdnOldest ? $"its copy is more than {Span(CdnOldest)} old now"
             : CdnProblem(state.Body!, channel, prereleases, floor, installed, now - copied);
     }
+
+    static bool GitHubRevalidationDue(State state, DateTimeOffset now) =>
+        state.RelayExpired || state.GitHubAnsweredAt is not { } answered || answered > now || now - answered >= GithubRevalidateEvery;
+
+    bool RelayAllowed(State state, DateTimeOffset now, bool holding) =>
+        !state.RelayExpired && (!GitHubRevalidationDue(state, now) || holding && state.Problem == Problems.Limited && RelayWindow(state, now));
 
     bool RelayWindow(State state, DateTimeOffset now)
     {

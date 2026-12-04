@@ -420,11 +420,11 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.Equal(ReleaseDiscovery.Sources.Cdn, discovery.Source);
         var packages = Path.Combine(root, "packages");
         var copy = new TestVelopackLocator("AgentBridgeApp", "0.1.600", packages, null, null, null, "win");
-        IHostUpdates updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy, discovery);
+        web.Cdn = () => Relayed($"[{Listed("0.1.602")}]");
+        var feeds = new FakeDownloads(new() { [Downloaded("0.1.602", "releases.win.json")] = ChannelFeed("0.1.602") });
+        IHostUpdates updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy, discovery, downloader: feeds);
 
-        // Owner, Nov 22: a press reads the CDN fresh (a copy of at most five minutes) first, then GitHub.
-        // The fake serves no release feed, so Velopack's feed fetch for the CDN's newer list fails after the list was read.
-        await Assert.ThrowsAsync<HttpRequestException>(() => updates.CheckAsync(CancellationToken.None, pressed: true));
+        Assert.Equal("0.1.602", (await updates.CheckAsync(CancellationToken.None, pressed: true))?.Version);
         Assert.Equal((2, 0), (web.CdnRequests, web.GitHubRequests));
         Assert.Equal(ReleaseDiscovery.Sources.Cdn, discovery.Source);
     }

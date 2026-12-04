@@ -19,7 +19,7 @@ namespace AgentBridge.Host;
 // starts the app again in the background for this host's profile, which starts this host. So
 // handing the release over is followed by this host stopping, as serve does on Ctrl+C.
 sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, Action<string> log, IVelopackLocator? locator = null, ReleaseDiscovery? discovery = null,
-    Func<CancellationToken, Task<string?>>? ready = null, Func<Task<IDisposable?>>? prepareStop = null) : IHostUpdates
+    Func<CancellationToken, Task<string?>>? ready = null, Func<Task<IDisposable?>>? prepareStop = null, IFileDownloader? downloader = null) : IHostUpdates
 {
     public const string Repository = "https://github.com/danswett/agent-bridge";
     readonly object gate = new();
@@ -86,7 +86,7 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
             var key = $"{feed}|{prereleases}";
             if (manager is not null && source == key) { return manager; }
             IUpdateSource from = feed.Length == 0
-                ? new DiscoveredGithubSource(Repository, prereleases, discovery, installed: () => Installed)
+                ? new DiscoveredGithubSource(Repository, prereleases, discovery, downloader, installed: () => Installed)
                 : Uri.TryCreate(feed, UriKind.Absolute, out var u) && u.Scheme is "http" or "https"
                     ? new SimpleWebSource(feed)
                     : new SimpleFileSource(new DirectoryInfo(feed));
