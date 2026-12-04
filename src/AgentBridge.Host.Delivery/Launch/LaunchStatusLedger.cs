@@ -31,8 +31,20 @@ public sealed class LaunchStatusLedger
             if (read is null || read.Count > Capacity || read.Any(r => !Valid(r))) { throw new InvalidDataException("invalid ledger"); }
             read = read.Select(CanonicalRequests).ToList();
             if (read.Select(r => (r.Principal, r.Request)).Distinct().Count() != read.Count) { throw new InvalidDataException("invalid ledger"); }
-            // A host restart cannot prove an interrupted launch failed or registered.
-            rows = read.Select(r => r.Outcome == "starting" ? r with { Outcome = "unconfirmed" } : r).ToList();
+            rows = read.Select(r =>
+            {
+                if (r.Outcome is not ("starting" or "unconfirmed")) { return r; }
+                // Legacy casing can leave a completed source beside its unresolved caller alias.
+                var terminal = read.FirstOrDefault(source => source.Principal == r.Principal && source.Request == r.SourceRequest
+                    && source.Outcome is not ("starting" or "unconfirmed"));
+                // A host restart alone cannot prove an interrupted launch failed or registered.
+                if (terminal is null) { return r with { Outcome = "unconfirmed" }; }
+                return r with
+                {
+                    Outcome = terminal.Outcome, Session = terminal.Session,
+                    Permissions = terminal.Permissions ?? r.Permissions, Time = terminal.Time
+                };
+            }).ToList();
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)

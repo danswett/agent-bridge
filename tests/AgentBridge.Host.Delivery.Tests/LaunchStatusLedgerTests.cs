@@ -65,6 +65,89 @@ public sealed class LaunchStatusLedgerTests : IDisposable
         Assert.Equal("started", row.Outcome);
     }
 
+    [Theory]
+    [InlineData("started", false)]
+    [InlineData("started", true)]
+    [InlineData("failed", false)]
+    [InlineData("failed", true)]
+    public void Legacy_split_alias_inherits_terminal_source_in_either_order(string outcome, bool aliasFirst)
+    {
+        var source = new LaunchStatus(Source, outcome, outcome == "started" ? Session : null, "ask", false, At.AddMinutes(1))
+        { Principal = "caller" };
+        var alias = new LaunchStatus(Request, "unconfirmed", null, "ask", false, At)
+        { SourceRequest = Source.ToUpperInvariant(), Principal = "caller" };
+        Directory.CreateDirectory(folder);
+        File.WriteAllBytes(Path.Combine(folder, "results.json"), JsonSerializer.SerializeToUtf8Bytes(
+            aliasFirst ? new[] { alias, source } : new[] { source, alias }, ProtocolJson.Options));
+
+        var ledger = Open();
+        var expected = source with { Request = Request, SourceRequest = Source };
+        Assert.Equal(expected, ledger.Read().Single(r => r.Request == Request));
+        Assert.Contains(source, ledger.Read());
+        Assert.True(ledger.Publish(source with { Outcome = "unconfirmed", Session = null, Time = At.AddMinutes(2) }));
+        var after = Open().Read().Single(r => r.Request == Request);
+        Assert.Equal(expected with { Time = after.Time }, after);
+        Assert.Empty(logs);
+    }
+
+    [Theory]
+    [InlineData("starting")]
+    [InlineData("unconfirmed")]
+    public void Reload_does_not_infer_completion_from_an_unresolved_source(string outcome)
+    {
+        var source = new LaunchStatus(Source, outcome, null, "ask", false, At.AddMinutes(1))
+        { Principal = "caller" };
+        var alias = new LaunchStatus(Request, "unconfirmed", null, "allowAll", false, At)
+        { SourceRequest = Source.ToUpperInvariant(), Principal = "caller" };
+        Directory.CreateDirectory(folder);
+        File.WriteAllBytes(Path.Combine(folder, "results.json"), JsonSerializer.SerializeToUtf8Bytes(
+            new[] { source, alias }, ProtocolJson.Options));
+
+        var rows = Open().Read();
+        Assert.Contains(source with { Outcome = "unconfirmed" }, rows);
+        Assert.Contains(alias with { SourceRequest = Source }, rows);
+        Assert.Empty(logs);
+    }
+
+    [Fact]
+    public void Reload_does_not_inherit_an_unrelated_terminal_request()
+    {
+        var source = new LaunchStatus(Source, "started", Session, "ask", false, At.AddMinutes(1))
+        { Principal = "caller" };
+        var alias = new LaunchStatus(Request, "unconfirmed", null, "allowAll", false, At)
+        { SourceRequest = "abcdef00-0000-4000-8000-000000000004", Principal = "caller" };
+        Directory.CreateDirectory(folder);
+        File.WriteAllBytes(Path.Combine(folder, "results.json"), JsonSerializer.SerializeToUtf8Bytes(
+            new[] { source, alias }, ProtocolJson.Options));
+
+        var rows = Open().Read();
+        Assert.Contains(source, rows);
+        Assert.Contains(alias, rows);
+        Assert.Empty(logs);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Reload_preserves_terminal_rows_and_case_distinct_principals(bool terminalAlias, bool aliasFirst)
+    {
+        var source = new LaunchStatus(Source, "started", Session, "ask", false, At.AddMinutes(1))
+        { Principal = "caller" };
+        var alias = new LaunchStatus(Request, terminalAlias ? "failed" : "unconfirmed", null, "allowAll", false, At)
+        { SourceRequest = Source.ToUpperInvariant(), Principal = terminalAlias ? "caller" : "Caller" };
+        Directory.CreateDirectory(folder);
+        File.WriteAllBytes(Path.Combine(folder, "results.json"), JsonSerializer.SerializeToUtf8Bytes(
+            aliasFirst ? new[] { alias, source } : new[] { source, alias }, ProtocolJson.Options));
+
+        var rows = Open().Read();
+        Assert.Equal(2, rows.Count);
+        Assert.Contains(source, rows);
+        Assert.Contains(alias with { SourceRequest = Source }, rows);
+        Assert.Empty(logs);
+    }
+
     [Fact]
     public void Persisted_case_variant_duplicate_requests_are_rejected_with_a_warning()
     {
