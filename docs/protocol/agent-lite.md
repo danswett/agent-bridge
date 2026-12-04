@@ -273,6 +273,51 @@ also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merg
 unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
 journal is **memory only, 150 s**: a restart forgets it, and a lookup after one is `unknown`.
 
+### Durable lane terminal prerequisite
+
+[Terminal outcomes](https://github.com/danswett/agent-bridge/issues/5315) add a **host-store prerequisite only**,
+separate from the 150-second receiver replay memory above. Production `AgentLiteSender` still does not
+implement `ILiteReceipts`; `agent.receipt` remains unavailable. This is not end-to-end sender status support.
+
+The existing lane `delivery.jsonl` records the first terminal fact for a request UUID in the same flushed
+append as its delivery transition: `delivered`, `targetEnded`, or `refused` with a named cause.
+`At` is the host's UTC terminal-record time, not a read receipt. Later writes/reoffers cannot replace it or
+hand the request off again, including after restart. Acknowledgement preserves the first delivered time.
+A domain-separated metadata HMAC authenticates this fact without keeping message text; the existing body
+MAC still binds reoffers/recovered payloads. Invalid terminal metadata refuses journal opening.
+Older records without this evidence are not upgraded to authenticated terminal receipts.
+Older builds that do not recognize the new `refused` journal state fail closed when opening it;
+rollback must not strip or rewrite delivery evidence.
+
+The internal host call is `DeliveryJournal.Terminal(Guid request, string target, DeliverySender sender)`;
+it returns `DeliveryTerminalOutcome(Request, Outcome, At, Code)` or null, never another sender/target's fact.
+The existing scheduler `Query(request, target, sender)` uses it before conservative restart history and
+includes `At` and the stable code. A terminal drop remains `Dropped` in that internal status API.
+`targetEnded` consumes the existing drop reason from [queue-target-ended](https://github.com/danswett/agent-bridge/pull/5311);
+this slice does not copy or enable that PR's target-lifecycle wiring.
+Named refusal causes are `revokedAuthority`, `pendingPayloadUnavailable`, `noDispatcher`, `authorityChanged`,
+`laneStopped`, `invalidDurableBinding`, `queueUnavailable`, `priorityRefused`, and `deliveryDropped` for
+other pre-handoff drops. Invalid identities/UUID collisions never overwrite the admitted request.
+An authenticated admission refusal is final for that UUID even if its cause later clears; retrying the
+same UUID cannot renew authority, alter priority or enqueue it. A cold unavailable lane records nothing.
+Pending/queued/busy are interim. A possibly submitted request stays `unconfirmed` if confirmation cannot
+be durably written; it is never fabricated as delivered or as a safe-to-resend refusal.
+
+**Next sender-adapter slice, not emitted today:** retain credential/account/target ownership of the original
+request, implement `ILiteReceipts`, and extend its reply additively with `at`. Reuse the existing authenticated
+pipe call (lowercase canonical UUID), never a new channel:
+
+```json
+{ "id": 3, "op": "agent.receipt", "data": { "request": "01234567-89ab-cdef-0123-456789abcdef" } }
+```
+
+Its terminal result data is `{ "request": "<same UUID>", "outcome": "delivered", "at": "<UTC ISO-8601>" }`,
+`{ "request": "<same UUID>", "outcome": "targetEnded" }`, or
+`{ "request": "<same UUID>", "outcome": "refused", "code": "<named cause>" }`.
+Keep [the existing caller/audit/unknown rules](local-pipe.md#agentreceipt-ap5-lite); null/lookup failure
+never means not delivered. The receiver's durable adapter for remote senders, relay message-put
+sender-status propagation/reconnect handling, and Fleet's wait are separate remaining slices.
+
 ## Turn it on (a person at each machine, in the agreed order)
 
 1. Nothing to set for the mode itself: a signed-in host with no `agentMessaging.remote` key is `own-account`
