@@ -23,21 +23,24 @@ public sealed partial class FleetList
 
     sealed record HeldPages(string Id, string Credential, long Taken, FleetRosterSnapshot Snapshot, IReadOnlyList<Page> Pages);
 
-    async Task<object> PageAsync(IProtocolChannel channel, JsonElement page, bool withNames, AgentCredential caller, CancellationToken ct)
+    async Task<object> PageAsync(IProtocolChannel channel, JsonElement page, bool withNames, AgentCredential caller, Laps laps, CancellationToken ct)
     {
         if (page.ValueKind != JsonValueKind.Object) { throw new InvalidOperationException("refused: fleet.list page must be an object"); }
         var clock = time ?? TimeProvider.System;
         if (!page.TryGetProperty("cursor", out var cursor))
         {
             var snapshot = await ReadAsync(ct);
+            laps.Lap("read");
             var id = RandomNumberGenerator.GetHexString(16, lowercase: true);
             var pages = Pack(id, snapshot.Machines, withNames, clock.GetUtcNow());
+            laps.Lap("project");
             HeldPages? taken = null;
             var first = snapshot.CompleteRead(() =>
             {
                 taken = new(id, caller.Id, clock.GetTimestamp(), snapshot, pages);
                 return Complete(caller, taken.Pages[0]);
             });
+            laps.Lap("complete");
             held.AddOrUpdate(channel, taken!);
             return first;
         }
@@ -48,7 +51,12 @@ public sealed partial class FleetList
             : Enumerable.Range(1, kept.Pages.Count - 1).FirstOrDefault(i => Cursor(kept.Id, i) == text, -1);
         if (index < 0) { throw new InvalidOperationException("refused: fleet.list page cursor is unknown or expired; ask for the first page again"); }
         // The same fence as the first read (own-account mode and account unchanged); a refusal ends the snapshot.
-        try { return kept!.Snapshot.CompleteRead(() => Complete(caller, kept.Pages[index])); }
+        try
+        {
+            var next = kept!.Snapshot.CompleteRead(() => Complete(caller, kept.Pages[index]));
+            laps.Lap("complete");
+            return next;
+        }
         catch (InvalidOperationException) { held.Remove(channel); throw; }
     }
 

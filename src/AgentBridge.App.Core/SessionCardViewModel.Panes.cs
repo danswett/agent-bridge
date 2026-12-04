@@ -59,6 +59,7 @@ public sealed partial class SessionCardViewModel
                 DelegateLabel.Aloud(RowStatus),
                 RowPlace,
                 Unread ? "New message" : AgeText,
+                Queue.BadgeLabel,
                 unsaid,
                 Driven && !DriverDrawn ? "driven by an agent" : null,
                 Machine is null ? ctx.MachineName() : null,

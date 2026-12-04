@@ -46,6 +46,22 @@ unavailable sources. Empty/unavailable compares fall back to the commit subject,
 Only the supplied output is written, in UTF-8 without BOM, with LF between bullets and a
 platform trailing newline. This additive command does not read GitHub or change
 `build/release-notes.ps1`, packaging callers, publishing or retirement status.
+`release-notes gather --repository OWNER/REPO --commit COMMIT --snapshot FILE` adds read-only `gh` gathering (inherited `GH_TOKEN`/login), preserving null/unavailable and empty results for render; failed reads degrade, snapshot I/O fails with exit 2, and the script/workflow cutover remains deferred.
+
+### Native Pages rollback fence
+
+The Pages gate uses its already-built Quality tool:
+`agent-bridge-quality pages-rollback --history history.json`. The local snapshot contains
+GitHub's `total_count` and `workflow_runs`, or `unreadable: true` when the read failed.
+The command reads no environment variables, writes no files and prints only JSON
+(`held`, `fence`, `reason`, `loud`); exit 0 is a decision, exit 2 a loud held refusal.
+The workflow removes its temporary snapshot and retains held refusals as skipped
+deployments with their reason, as before. `PagesRollbackCommandTests` owns the native
+fence cases; the shared Pages script tests still exercise the workflow adapter.
+
+Known edge: runs are matched by exact run title. A renamed title, or a `Pages rollback`
+run deleted or aged out by retention, leaves the fence open. A newer green commit past
+the rollback's fence also clears it by design.
 
 | Read | For |
 |---|---|
@@ -59,6 +75,8 @@ platform trailing newline. This additive command does not read GitHub or change
 | §7 | Release channels and promotion |
 | §8 | The plan, in phases |
 | §9 | Decisions for the owner |
+
+`ha-contract-compare --recorded DIR --upstream COMMIT --out-dir DIR [--fixtures DIR]` compares the eight recorded HA artifacts offline; `ha-contract-publish --code 0|1|2 --out-dir DIR --repository OWNER/REPO [--run-url URL] [--dry-run]` preserves drift-issue publishing (dry-run only reads GitHub). Source-checkout recording/exporter exit 2 remain PowerShell; scripts and workflow are unchanged pending cutover.
 
 ### Adding a native Quality command
 
@@ -502,11 +520,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      (case-insensitive), and never executes the command. Build `tools/AgentBridge.Quality`
      in Release before invoking the product retry or shard scripts directly. Transformer
      regressions live in `DotnetTestCommandTests`; the retained
-     `quality/test-product-crash.ps1` checks caller integration and public sequence uploads.
-     Public crash diagnostics
-     are meant to be execution-sequence XML only; private crash-dump upload is deferred. Today
-     none is uploaded: ci.yml's staging step looks for `*_Sequence.xml`, and VSTest writes
-     `Sequence_<guid>.xml` (a workflow fix, Quality's to push).
+     `quality/test-product-crash.ps1` checks caller integration and successfully staged public TRX uploads.
+     Public crash diagnostics are the rebuilt sanitized TRX (`public-product-results/trx/`),
+     never raw execution-sequence XML; private crash-dump upload is deferred.
      A test host the watchdog killed says so, since VSTest words it as a crash ("the host process
      exited unexpectedly"): when the Blame collector's "specified inactivity time" message is in the
      run, `quality/watchdog.ps1` reports "killed by the inactivity watchdog after 5 minutes: last
@@ -555,7 +571,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      before starting Setup. It never repacks or fetches a release from another run. The job
      uses `!cancelled()` so unavailable upstream input fails the download rather than silently
      inheriting a skipped check; the plan validator pins this condition too. The job
-     summary and self-test artifact retain the input identity; job duration excludes the wait
+     summary and the separate installer-input artifact retain the input identity (the public
+     self-test artifact carries only typed status fields); job duration excludes the wait
      for `app`. App parallelism and product sharding remain separate #1755 slices.
    - `light` holds the small Linux checks on one runner: `design-gen`, `a11y-contrast`,
      `pwa-unit` with its coverage pass, `pwa-site-csp`, `playwright-apt` and `docs-links`. Each step runs when its
@@ -1158,7 +1175,7 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   starts the app, so it is the Arm64 self-test; #4159), **but never silently**: the train's publish summary carries a notice listing every waived Arm64 result
   (`Format-WaivedNotice`), and `full-red.yml`'s alert opens for a red Arm64 job too while publish continues. **x64 stays strict:** its self-test,
   pack, installer and SBOM are each required, and an absent, skipped or cancelled x64 job is no pass. The Arm64 package is never optional,
-  and the packages and both SBOMs (the Arm64 one is what attestation needs) must be the FAST run's number, **never FULL's own run number**. FULL's run is found by the
+  and the packages, both SBOMs (the Arm64 one is what attestation needs) and both installer inputs (the train's verify downloads them; they are kept 7 days, the packages and SBOMs 30, so the train must run within 7 days of the FULL run) must be the FAST run's number, **never FULL's own run number**. FULL's run is found by the
   commit's `head_sha`, never by branch. `publish` is the train's, not `ci.yml`'s. Until the train publishes by itself, "Releases and updates" in docs/app-windows.md
   describes what runs.
 * **Pages waits for FULL** (owner decision B, R8b on #4104: a Pages deploy is a release, so it never goes out on the FAST run alone. It deploys **when the
@@ -1225,10 +1242,18 @@ start within about a minute; a queue that grows is the signal to add runners or 
   `pull_request_target` or `workflow_run` can run all fail (`CiRunnerRoutingTests`, `CiRunnerGuardProbeTests`). It
   fails closed: a runner is hosted only when every value it can take is on the hosted allowlist (`ubuntu-*`,
   `windows-latest`, `windows-20xx`, `windows-11-arm`, `macos-*`), the self-hosted value is a literal, and the one runtime
-  matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by `quality/product-os-pin.ps1`. The pin reads
-  `plan.ps1` with the PowerShell parser (`ProductOsPinTests`). It allow-lists command, type and function names and refuses the
-  member and variable forms that reach around them. It catches accidents and plain-text edits; it does not claim to stop
-  deliberately obfuscated PowerShell by an author who can also edit the pin (review does). This lint passing is a precondition of setting
+  matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by `quality/product-os-pin.ps1`.
+  `RunnerRouting.ProductOsProblems` defaults to the native `PlanCommand.cs` source. The pin uses Roslyn bundled with the
+  required PowerShell runtime: it parses, never executes, the target; missing parser/source or unsupported syntax fails
+  closed. It pins the native mapping, selection/fallback, output ordering, serialization and newline check before either
+  append. Outside pinned statements, closed locals, identifiers and calls reject alternate writes, aliasing,
+  helper replacement and exception suppression. Pattern, out and deconstruction variable bindings are also forbidden
+  outside pinned statements (`ProductOsPinTests`).
+  Changes to those source statements need a corresponding reviewed pin update; comments and formatting are ignored.
+  The legacy PowerShell AST branch, its negative tests, and `CiRunnerResolutionTests`' legacy-map check remain active:
+  the workflow and native byte-oracle tests still need `plan.ps1`. No caller or script retirement is claimed here.
+  Both source lints catch accidents and plain-text edits, not deliberately obfuscated code by an author who can also
+  edit the pin (review does). This lint passing is a precondition of setting
   `AB_CI_SELF_HOSTED` to `true`.
 
   **Native capacity check:** build with `dotnet build tools/AgentBridge.Quality -c Release`, then run
@@ -1524,18 +1549,25 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 - **Coverage** (collected since #363, no gates yet): the `dotnet-coverage` tool (Cobertura,
   pinned in `.config/dotnet-tools.json`) around `dotnet test` for .NET, with no test project
   changed. Node's built-in coverage for the PWA's unit tests, later Playwright's V8 coverage,
-  and `swift test --enable-code-coverage` for Apple.   ReportGenerator reports each OS and shard
-    separately into the `coverage-<os>-<shard>` artifacts and the job summary; nothing
-    aggregates coverage across shards, so each report covers only its own shard. The baseline at #363: 86.3% of lines
+  and `swift test --enable-code-coverage` for Apple. ReportGenerator reports each OS and shard
+  separately in the job summary; `coverage-<os>-<shard>` retains numeric totals and rebuilt TRX only.
+  Nothing aggregates coverage across shards, so each report covers only its own shard.
+  The baseline at #363: 86.3% of lines
   and 76.5% of branches on Windows, 83.8% and 75.1% on Linux (which skips Windows-only tests),
   and 76.4% of lines in the PWA. HostLauncher has no tests.
-  - **A self-hosted runner uploads no coverage or self-test artifact.** This repository's
-    artifacts are public, and TRX, coverage and self-test files as the tools write them can
-    carry details of the machine they ran on. So `coverage-<os>-<shard>`, `app-self-test-<runtime>` and
-    `app-installer-self-test-<runtime>` are uploaded only when `runner.environment` is
-    `github-hosted`; any other value uploads nothing. A self-hosted `product` leg still writes
-    its report to the job summary but keeps no TRX artifact, so `shard-plan` (§4) needs a
-    hosted run's.
+  - **Public diagnostic artifacts are rebuilt, never copied** (`quality/stage-ci-diagnostics.ps1`).
+    Both known `product` runner pools may publish numeric coverage totals and sanitized TRX;
+    unknown environments publish nothing. App/installed-self-test artifacts remain hosted-only,
+    containing failure/exit status, failed-check count and result-presence booleans per attempt.
+    Raw coverage XML/HTML, self-test JSON/logs, hang sequences, dumps and archives are never uploaded.
+    Hang artifacts use rebuilt TRX with fixed watchdog/abort messages instead. Original local
+    evidence and all test, packaging and release verdicts are unchanged; missing coverage is
+    explicitly unavailable, malformed input prevents publication, and no raw-file fallback exists.
+    All three staging steps are best-effort: a refusal skips their uploads without failing
+    an otherwise green job or skipping later tests or packaging.
+    This does not enable self-hosted routing or satisfy runner admission.
+    Verify changes with `quality/test-public-results.ps1`, `quality/test-product-crash.ps1`
+    and the `AgentBridge.Quality.Tests` project.
   - **Gates:** no global percentage, which mostly rewards trivial tests. Instead:
     1. **Diff coverage**: changed lines are at least 80% covered in ring 1. It's advisory for
        the first month, then required.
@@ -1550,10 +1582,11 @@ An event-driven replacement is follow-up design, not behavior retired by this po
     acknowledgement, and terminal UI state. The last phase distinguishes pipe progress from
     UI settlement; it does not extend the wait or replace delivered/byte assertions.
     UI settlement uses the view model's status/tone, independently of the delivery state.
-- **Publishable test results** (`quality/stage-test-results.ps1`, for self-hosted runners;
-  `ci.yml` does not run it yet). This repository's artifacts are public, so the script copies
-  no file or element: it writes new `results-<n>.trx` files (a retry's under
-  `retry-results/`) from an allow-list.
+- **Publishable test results** (`quality/stage-test-results.ps1`, used by `ci.yml`'s diagnostic
+  staging on either runner pool). This repository's artifacts are public, so the script copies
+  no file or element: it writes new `results-<n>.trx` files from an allow-list.
+  A `retry-*` directory component at any depth, including `project-N/retry-X/`, places
+  that attempt under `retry-results/`; the original directory names are never retained.
   - **Written:** each test's class and method without arguments, the assembly's file name,
     outcome, duration, start and end times in UTC, new test ids, the run's start and finish,
     outcome and counts, and fixed words for a watchdog kill (with its time limit) or an
@@ -1927,8 +1960,8 @@ Each phase is a few PRs, and each PR leaves CI green and useful on its own.
 
 **Phase 0: see what we have (week 1)**
 1. This folder: the plan and the catalog (this PR).
-2. Coverage and timing collected on every run and uploaded from GitHub-hosted runners (§5;
-   no gates). A first coverage-floor and duration baseline.
+2. Coverage and timing collected on every run; only rebuilt public diagnostics are uploaded
+   from known runner pools (§5; no coverage gates). A first coverage-floor and duration baseline.
 3. CodeQL, dependency review, secret scanning with push protection, and gitleaks as an
    opt-in pre-commit hook.
 4. `Category` traits on the process-level tests in Host.Delivery and Hooks.

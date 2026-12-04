@@ -477,10 +477,14 @@ public sealed record Session
     public SessionRestored? Restored { get; init; }
     // Opt-in session.get only: not part of list pages or subscriptions.
     public SessionQueue? Queue { get; init; }
+    public QueueDeferral? QueueDeferral { get; init; }
 
     // The list and event form: everything but the tool history.
     public Session WithoutHistory() => Activity.History is null ? this : this with { Activity = Activity with { History = null } };
 }
+
+public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTimeOffset OldestPendingAt,
+    long OldestAgeSeconds, bool DraftBlocked);
 
 // session.attention (#800, v1-sessions.md "Attention"). Which fields a kind uses is the spec's;
 // a reader takes whatever is there. Nothing in it is a credential, a sign-in code or a link:

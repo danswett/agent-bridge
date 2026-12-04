@@ -64,5 +64,42 @@
     {
       "manifestHash": "8888888888888888888888888888888888888888888888888888888888888888"
     }
-  ]
+  ],
+  "activation": {
+  "about": "PUBLIC TEST-ONLY. M0/M1 refer to the unchanged manifest/successor. Synthetic verified roster ancestry is M0 < M1 < M2; not a roster proof. First-pin context is authenticated Noise application data, not a relay anchor.",
+  "history": {
+    "hashes": [
+      "b308ed5ba8a30a06cf2619dcdc6884d83779cbc6dd6534a7f780487f56de870b",
+      "07add39c6a2f30a3564593c7985b88c248cc29080d4c408f6b6d324d5406c66e",
+      "07fa157b345a7220b32603f099717d3da0650772af2857a8fed65c76cfe6e1dc"
+    ],
+    "locators": [
+      "b308ed5ba8a30a06cf2619dcdc6884d8",
+      "07add39c6a2f30a3564593c7985b88c2",
+      "07fa157b345a7220b32603f099717d3d"
+    ],
+    "m2": {
+      "body": "{\"account\":\"12345\",\"by\":\"a9f300eb5960e89133af7362011a1e26\",\"commitment\":\"vk5ZkWM3SW9IQKa1Y2V8AOGW2vdnbzF9ivJHqiXWCHE\",\"epoch\":\"202122232425262728292a2b2c2d2e2f\",\"generation\":\"404142434445464748494a4b4c4d4e4f\",\"heads\":[\"zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw\"],\"previous\":\"B63TnGovMKNWRZPHmFuIwkjMKQgNTECPa20yTVQGxm4\",\"v\":1}",
+      "wrapper": "{\"body\":\"eyJhY2NvdW50IjoiMTIzNDUiLCJieSI6ImE5ZjMwMGViNTk2MGU4OTEzM2FmNzM2MjAxMWExZTI2IiwiY29tbWl0bWVudCI6InZrNVprV00zU1c5SVFLYTFZMlY4QU9HVzJ2ZG5iekY5aXZKSHFpWFdDSEUiLCJlcG9jaCI6IjIwMjEyMjIzMjQyNTI2MjcyODI5MmEyYjJjMmQyZTJmIiwiZ2VuZXJhdGlvbiI6IjQwNDE0MjQzNDQ0NTQ2NDc0ODQ5NGE0YjRjNGQ0ZTRmIiwiaGVhZHMiOlsiek16TXpNek16TXpNek16TXpNek16TXpNek16TXpNek16TXpNek16TXpNdyJdLCJwcmV2aW91cyI6IkI2M1RuR292TUtOV1JaUEhtRnVJd2tqTUtRZ05URUNQYTIweVRWUUd4bTQiLCJ2IjoxfQ\",\"sig\":\"MEQCIGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWAiBeYtN9QynVCRSt-NaHi-z-xznJK5T-DbCCxuZoQX66Qg\"}"
+    },
+    "walk": [
+      "07fa157b345a7220b32603f099717d3da0650772af2857a8fed65c76cfe6e1dc",
+      "07add39c6a2f30a3564593c7985b88c248cc29080d4c408f6b6d324d5406c66e",
+      "b308ed5ba8a30a06cf2619dcdc6884d83779cbc6dd6534a7f780487f56de870b"
+    ]
+  },
+  "firstPin": {
+    "account": "12345",
+    "generation": "404142434445464748494a4b4c4d4e4f",
+    "handshake": "abababababababababababababababababababababababababababababababab",
+    "holder": "11111111111111111111111111111111",
+    "holderAdd": "2222222222222222222222222222222222222222222222222222222222222222",
+    "recipient": "a9f300eb5960e89133af7362011a1e26",
+    "recipientAdd": "5555555555555555555555555555555555555555555555555555555555555555",
+    "heads": [
+      "mZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZk"
+    ],
+    "manifestHash": "07add39c6a2f30a3564593c7985b88c248cc29080d4c408f6b6d324d5406c66e"
+  }
+}
 }

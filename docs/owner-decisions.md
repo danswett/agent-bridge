@@ -5,6 +5,23 @@ Dated product decisions, Pacific time. Standing pipeline rules remain in the
 
 ## Dec 2, 2026
 
+**17:01 PT (as relayed by Chief S25): negotiated roster cap raise.**
+Supersedes today's 16:21 PT "no cap raise" and 16:40 PT "sharding now"
+directions. Records and registry frames get capability-negotiated caps; retain
+32 queued frames and 64 sessions. Full enrichment requires advertising, with
+role-only fallback to older relays, never a trimmed enriched list. Sharding is
+dropped unless measured need returns (more than 64 sessions per machine). R2 owns
+enrichment selection, not this budget slice. This records the decision, not deployment.
+Within that intent, Chief S25's 17:2x PT ruling set the numbers: 96 KiB records,
+128 KiB registry frames and a 4 MiB subscriber outbox, so the
+[R1](https://github.com/danswett/agent-bridge/pull/5212) full-enrichment vector fits
+all 64 rows at maximum signature width (73,417 bytes). A host uses the relay's
+advertised record cap, never above its own 96 KiB, and exactly 16 KiB otherwise.
+R16's 17:20 PT compatibility ruling: readers advertise their frame cap in hello; a
+reader that does not gets an explicit, terminal "update needed" refusal for anything
+past the legacy 65,561-byte frame, never an oversized or trimmed reply and no
+reconnect loop ([negotiated caps](protocol/roster.md#negotiated-registry-caps)).
+
 **16:01 and 16:10 PT (as relayed by Chief S25): public relay fleet stats.**
 For [public fleet stats](https://github.com/danswett/agent-bridge/issues/5139),
 the owner ruled at 16:01 PT that roadmap data must not depend on a worker on one

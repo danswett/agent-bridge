@@ -5,14 +5,16 @@ namespace AgentBridge.Host.Delivery;
 
 public sealed partial class ReplyService
 {
-    async Task<InjectionResult> InjectHandoffAsync(int pid, KeyPlan keys, string words, bool requireIdle, bool backgroundWait)
+    async Task<InjectionResult> InjectHandoffAsync(string session, int pid, KeyPlan keys, string words, bool requireIdle, bool allowBackgroundWait)
     {
         var pasted = await injector.InjectAsync(pid, keys with { Sends = [keys.Sends[0]] });
         if (pasted.Status != InjectionStatus.Typed) { return pasted; }
         var (_, _, _, box) = await InputBoxAsync(pid);
-        var noTurn = requireIdle && !backgroundWait || box is not null && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content));
+        var noTurn = box is not null && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content));
         if (box is not { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal }
-            || noTurn && box.Working || requireIdle && box.Working && !(backgroundWait && box.BackgroundWait) || !Holds(box.Content, words))
+            || noTurn && box.Working
+            || requireIdle && (source.Get(session) is not { } live || !SubmitGuard.Ready(live, box, allowBackgroundWait))
+            || !Holds(box.Content, words))
         { return new(InjectionStatus.Interrupted, WorkerInjector.ScreenChangedPartway); }
 
         var footerShift = box.Rows[^1].Row - keys.Sends[0].Expect![^1].Row;
@@ -23,6 +25,7 @@ public sealed partial class ReplyService
             [
                 .. keys.Sends[1].Checks!.Select(c => c with
                 { Row = c.Kind == ScreenCheck.NotStartingWith ? box.Rows[1].Row : c.Row + footerShift }),
+                .. requireIdle ? SubmitGuard.IdleChecks(box, box.Rows[^1].Row + 1) : Array.Empty<ScreenRowCheck>(),
                 .. noTurn ? [new ScreenRowCheck(box.Rows[^1].Row + 1, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
             ],
         };

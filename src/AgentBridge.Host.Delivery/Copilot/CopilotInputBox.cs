@@ -46,7 +46,7 @@ public sealed record CopilotInputBox(IReadOnlyList<ScreenRow> Rows, string Conte
 //     when it shows neither, or the box is not the main one. A running turn's row in a window
 //     under 80 columns leaves the label out, so it reads None there too.
 //   * BackgroundWait: the anchored footer's explicit wait label and stop-agents control, not an interrupt hint.
-public sealed record CopilotInputBoxState(IReadOnlyList<ScreenRow> Rows, string Content, int Lines, bool Shell, bool Main, bool Complete, CopilotVimMode Vim, bool Working = false, bool BackgroundWait = false);
+public sealed record CopilotInputBoxState(IReadOnlyList<ScreenRow> Rows, string Content, int Lines, bool Shell, bool Main, bool Complete, CopilotVimMode Vim, bool Working = false, bool BackgroundWait = false, bool BackgroundOnly = false);
 
 public enum CopilotVimMode { None, Insert, Normal }
 
@@ -91,7 +91,8 @@ public static partial class CopilotInputBoxReader
         var shell = glyph == ShellGlyph || box.Content == ShellPlaceholder || (main && Shell(rows[below]));
         var vim = !main ? CopilotVimMode.None : Has(rows[below], VimNormal) ? CopilotVimMode.Normal : Has(rows[below], VimInsert) ? CopilotVimMode.Insert : CopilotVimMode.None;
         var state = new CopilotInputBoxState(box.Rows, box.Content, box.Rows.Count - (complete ? 2 : 1), shell, main, complete, vim, working,
-            main && working && BackgroundWaitChecks(below).All(check => check.Passes(rows)));
+            main && working && BackgroundWaitChecks(below).All(check => check.Passes(rows)),
+            main && working && BackgroundOnlyChecks(below).All(check => check.Passes(rows)));
         // A box cut off at the top was never one the host could find.
         if (!complete) { return (null, NotFound, false, state); }
         if (!main)
@@ -171,8 +172,13 @@ public static partial class CopilotInputBoxReader
     public static ScreenRowCheck[] BackgroundWaitChecks(int footer) =>
     [
         new(footer, ScreenCheck.WithAny, ["Waiting for background agents", "Waiting for background commands"]),
+        .. BackgroundOnlyChecks(footer),
+    ];
+
+    public static ScreenRowCheck[] BackgroundOnlyChecks(int footer) =>
+    [
         new(footer, ScreenCheck.WithAny, ["esc stop agents", "ctrl+c stop agents"]),
-        new(footer, ScreenCheck.WithNone, ["interrupt", "esc edit prompt", "esc again to"]),
+        new(footer, ScreenCheck.WithNone, ["interrupt", "esc edit prompt", "esc again to", " enqueue"]),
     ];
 
     // Whether the window is under 80 columns (`V5.compact`), measured by the box's own bottom

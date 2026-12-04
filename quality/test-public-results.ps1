@@ -85,6 +85,14 @@ try {
     $messages = @($run.ResultSummary.RunInfos.RunInfo.Text)
     Require (($messages -join '|') -ceq "Data collector 'Blame' message: The specified inactivity time of 5 minutes has elapsed|The test run was aborted: Test host process crashed") "Only fixed run messages may be written: $($messages -join '|')"
 
+    $r = Invoke-Stage ([ordered]@{
+        'project-0/run.trx' = $sample; 'project-0/retry-Fake.Hooks.Tests/run.trx' = $sample
+        'project-0/not-retry-Fake.Hooks.Tests/run.trx' = $sample; 'project-0/retry-Fake.Hooks.Tests.trx' = $sample
+    })
+    Require ($r.Code -eq 0 -and $r.Files.Count -eq 4) "Nested project results must be rebuilt. Exit $($r.Code): $($r.Said)"
+    $retries = @($r.Files | Where-Object { $_.Directory.Name -ceq 'retry-results' })
+    Require ($retries.Count -eq 1) 'Only a retry directory component marks a nested result as a retry, not a filename or part of another directory name.'
+
     function Edit-Sample([string]$Old, [string]$New) {
         Require $sample.Contains($Old) "The sample no longer holds: $Old"
         $sample.Replace($Old, $New)
@@ -151,6 +159,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $used 'left.txt'), 'x')
     & pwsh -NoProfile -NonInteractive -File $stage -Results (Join-Path $scratch 'one') -Out $used *> $null
     Require ($LASTEXITCODE -eq 1 -and @(Get-ChildItem -LiteralPath $used).Count -eq 1) 'An existing output folder must be refused and left alone.'
+    & (Join-Path $PSScriptRoot 'test-ci-diagnostics.ps1') -Trx $sample
     Write-Host 'PASS: published test results carry class, method, outcome and times only, and refuse what they cannot check.'
 }
 finally {
