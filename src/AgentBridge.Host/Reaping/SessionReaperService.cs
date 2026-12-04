@@ -88,7 +88,7 @@ public sealed class SessionReaperService : IAsyncDisposable
                 };
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested || stop.IsCancellationRequested) { throw; }
-            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException
+            catch (Exception e) when (NonFatal(e) && e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException
                 or InvalidOperationException or OperationCanceledException or TimeoutException
                 or System.ComponentModel.Win32Exception or System.Security.SecurityException or ArgumentException)
             {
