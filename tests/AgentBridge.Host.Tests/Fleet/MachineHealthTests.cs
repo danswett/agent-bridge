@@ -127,6 +127,10 @@ public sealed class MachineHealthTests
         Assert.NotNull(health.HostVersion);
         Assert.Equal(new("current", time.GetUtcNow()), health.UpdateState);
         Assert.Null(Listed(reader, Frame(old)));
+        var oldRecord = JsonNode.Parse(sent.GetRawText())!.AsObject();
+        oldRecord["at"] = Start.ToString("O");
+        var oldSigned = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(oldRecord), World.Keys("H").Sign.Sign);
+        Assert.Null(Listed(new(() => roster, time), Frame(oldSigned)));
         var stale = JsonNode.Parse(sent.GetRawText())!.AsObject();
         stale["health"]!["hostVersion"]!["observedAt"] = Start.ToString("O");
         var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(stale), World.Keys("H").Sign.Sign);
