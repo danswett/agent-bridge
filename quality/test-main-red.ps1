@@ -456,6 +456,16 @@ Assert ($null -eq (Find-FlakyFamily 'FakeHostTests' $issues) -and (Find-FlakyFam
 $issues = @((Issue 10 'Flaky: A.B.C.Method'), (Issue 11 'Flaky: DTests.Other'))
 $aggregate = @(Get-RedClassification @((Job 'quality-gate' @() $false)) $null $null)
 Assert ($aggregate.Count -eq 1 -and $aggregate[0].Verdict -ceq 'AGGREGATE') 'quality-gate is aggregate even when its log and the flaky list are unreadable'
+foreach ($product in @('product', 'product (windows-latest, 2/4)')) {
+    $rows = @(Get-RedClassification @((Job 'product-complete' @() $false), (Job $product @('A.B.C.Method'))) $issues $null)
+    Assert ($rows.Count -eq 2 -and $rows[0].Verdict -ceq 'AGGREGATE' -and $rows[1].Verdict -ceq 'FLAKE') "product-complete echoes the failed $product leg without inventing an infrastructure failure"
+}
+foreach ($other in @('', 'product-other')) {
+    $jobs = @((Job 'product-complete'))
+    if ($other) { $jobs += Job $other @('A.B.C.Method') }
+    $rows = @(Get-RedClassification $jobs $issues $null)
+    Assert ($rows[0].Verdict -ceq 'INFRA') "product-complete failing independently is not hidden as an aggregate (other=$other)"
+}
 $rows = @(Get-RedClassification @((Job 'product' @('A.B.C.Method', 'B.DTests.Third', 'X.Y.Z')), (Job 'app' @()), (Job 'lab' @() $false), (Job 'quality-gate' @())) $issues $null)
 Assert (($rows | ForEach-Object { "$($_.Verdict):$($_.Evidence)" }) -join '|' -ceq
     'FLAKE:#10 exact|FLAKE:#11 class-only (DTests)|NEW:no open flaky issue names it|INFRA:no test failed in its log (build, timeout or runner)|INFRA:log unreadable|AGGREGATE:sums the other jobs') 'exact first, then class-only (marked), else NEW; a job with no test, or no log, is INFRA; quality-gate is AGGREGATE'
