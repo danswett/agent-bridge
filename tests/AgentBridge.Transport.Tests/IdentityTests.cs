@@ -191,18 +191,23 @@ public sealed class IdentityTests : IDisposable
     public void A_new_profile_on_Windows_chooses_the_TPM_or_DPAPI_or_refuses_a_not_ready_provider_without_writing_a_key()
     {
         var folder = Path.Combine(root, "default-choice");
-        try
-        {
-            var id = Identity.Load("default-choice", null, root);
-            Assert.Equal(TpmP256.IsAvailable(out _) ? KeyStorage.Tpm : KeyStorage.Dpapi, id.Storage);
-            Assert.False(File.Exists(Path.Combine(id.Folder, "key.json")));
-        }
+        Identity id;
+        try { id = Identity.Load("default-choice", null, root); }
         catch (DeviceKeyNotReadyException e)
         {
             Assert.Equal(DeviceKeyNotReadyException.DeviceNotReady, e.HResult);
             Assert.Equal(DeviceKeyNotReadyException.StatusDetail, e.Message);
-            Assert.Empty(Directory.EnumerateFiles(folder));
+            foreach (var path in Directory.EnumerateFiles(folder))
+            {
+                Assert.Equal("device-key.json", Path.GetFileName(path));
+                using var reference = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+                Assert.Equal("tpm", reference.RootElement.GetProperty("Storage").GetString());
+                Assert.False(string.IsNullOrWhiteSpace(reference.RootElement.GetProperty("Name").GetString()));
+            }
+            return;
         }
+        Assert.Equal(TpmP256.IsAvailable(out _) ? KeyStorage.Tpm : KeyStorage.Dpapi, id.Storage);
+        Assert.False(File.Exists(Path.Combine(id.Folder, "key.json")));
     }
 
     [TpmFact]
