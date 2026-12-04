@@ -1682,6 +1682,12 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Older-run red evidence is not backfilled across a newer decisive run; output explains this explicitly.
   A missing old-run entry still leaves automatic revert fail-safe, with no change to its evidence requirements.
   Evidence contains capped, mention-neutralised job/test names, never raw logs; unreadable logs are noted.
+  An advisory classification table in each red entry and the step summary labels trusted exact or explicitly
+  `class-only` matches FLAKE, unmatched tests NEW, unreadable/full flaky-list pages UNKNOWN, and jobs without
+  test evidence INFRA. `quality-gate` is AGGREGATE; `product-complete` is too only beside a failed product leg.
+  `-REPEATED` names tests from the previous attempt; recurrence counts only entries after the latest recovery.
+  NEW failures list up to three suspects since green, ranked by test/product paths in their PR files;
+  unreadable compare or PR-file evidence says unavailable. A green retry names the tests that passed.
   GitHub issues and the label are the only alert channel: no assignee, owner mention or phone notification.
   Tiered gating B3 ([issue 3210](https://github.com/danswett/agent-bridge/issues/3210)): a failed job named
   in a `tier: post-merge` suite's `tier_jobs` in `catalog.yml` is listed as `Job (post-merge-tier)`. When

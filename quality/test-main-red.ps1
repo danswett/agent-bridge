@@ -1,6 +1,8 @@
 #Requires -Version 7
 # Offline only: every GitHub request must match this stand-in.
 $ErrorActionPreference = 'Stop'
+$savedSummary = $env:GITHUB_STEP_SUMMARY; $env:GITHUB_STEP_SUMMARY = $null
+try {
 . (Join-Path $PSScriptRoot 'main-red.ps1')
 $script:GhCommand = 'Fake-Gh'
 # A fake catalog: header comments and non-post-merge suites' tier_jobs must not count.
@@ -32,7 +34,7 @@ function Reset-Scenario {
         body = ''; comments = @(); writes = @(); calls = @(); foreign = $false; extraJobs = @(); title = ''; failComment = ''; created = $false
         closeFails = 0; closeAttempts = 0; clock = 0
         # #2558 classifier: open flaky issues (REST shape), compare commits, each commit's pull request files.
-        flaky = @(); flakyFails = $false; commits = @(); prFiles = @{}; compareFails = $false }
+        flaky = @(); flakyFails = $false; commits = @(); prFiles = @{}; compareFails = $false; graphqlFails = $false; nullRepo = $false }
 }
 # $s.runs maps run number to its attempts' conclusions, oldest first; 'running' is an unfinished attempt.
 function Get-FakeTime([int]$Second) { [DateTime]::new(2026, 11, 20, 12, 0, 0, [DateTimeKind]::Utc).AddSeconds($Second).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
@@ -91,6 +93,8 @@ function Fake-Gh {
             @{ commits = @($s.commits | ForEach-Object { @{ sha = $_.sha; commit = @{ message = $_.message } } }) } | ConvertTo-Json -Depth 5; return
         }
         '^api graphql -f query=' {
+            if ($s.graphqlFails) { $global:LASTEXITCODE = 1; return }
+            if ($s.nullRepo) { '{"data":{"repository":null}}'; return }
             $repo = [ordered]@{}
             foreach ($m in [regex]::Matches($a, '(c\d+): object\(oid: "([0-9a-f]+)"\)')) {
                 $pr = $s.prFiles[$m.Groups[2].Value]
@@ -450,6 +454,14 @@ function Issue([int]$Number, [string]$Text, [string]$Login = 'danswett') { [pscu
 
 Assert ((Get-TestFamily 'FakeHostTests.Method') -ceq 'FakeHostTests' -and (Get-TestFamily 'AgentBridge.Quality.Tests.EfficiencyActiveSessionTests.Viewer') -ceq 'EfficiencyActiveSessionTests' -and
     (Get-TestFamily 'test/sign-in.spec.mjs:80') -ceq 'sign-in.spec.mjs' -and $null -eq (Get-TestFamily 'NoDots')) 'a test''s family is its class, or its spec file''s name'
+$unsupported = @(Get-RedClassification @((Job 'pwa' @('test/x.spec.ts:5'))) @((Issue 1 'answer.spec is flaky')) $null)
+Assert ($unsupported[0].Verdict -ceq 'NEW') 'an unsupported spec suffix cannot become an unrelated class-only flake'
+Reset-Scenario; $s.flaky = @(1..99 | ForEach-Object { Flaky $_ 'Other.Test' })
+$shortPage = Get-FlakyIssues 'o/r'
+Assert ($shortPage.Count -eq 99) 'a short flaky issue page remains usable'
+$s.flaky += @{ pull_request = @{ url = 'https://github.com/o/r/pull/100' } }
+$rows = @(Get-RedClassification @((Job 'product' @('A.B.C.Method'))) (Get-FlakyIssues 'o/r') $null)
+Assert ($rows[0].Verdict -ceq 'UNKNOWN' -and @($s.calls).Count -eq 2) 'a full raw page including pull requests is UNKNOWN without another read'
 $issues = @((Issue 1 'Flaky: FakeHostTestsX.Other'), (Issue 2 'Flaky: FakeHostTests.Another_method' 'stranger'), (Issue 3 'Flaky: sign-in.spec.mjs:423 on chromium'))
 Assert ($null -eq (Find-FlakyFamily 'FakeHostTests' $issues) -and (Find-FlakyFamily 'sign-in.spec.mjs' $issues).number -eq 3) 'a family matches standing alone, from a trusted author only'
 
@@ -480,7 +492,9 @@ $entry = "main-red: run=5 attempt=1 sha=abcdef01`nCI on main: x`n`n$fence`nJob: 
 $withTable = $entry + "`n" + (Format-RedClassification @([pscustomobject]@{ Job = 'p|x'; Test = 'a@b'; Verdict = 'NEW'; Evidence = 'e' }) @('- abc'))
 $set = Get-EntryTests $withTable
 Assert ((@($set) -join ',') -ceq 'A.B.C.Method' -and -not @($withTable -split "`n" | Where-Object { $_ -match '^  ' -and $_ -notmatch '^  (A\.B\.C\.Method|no test name was found)$' }).Count) 'an entry''s tests read the same with its table: no table line starts with two spaces'
-Assert ($withTable -match '\| p/x \| a\[at\]b \| NEW \| e \|') 'table cells are sanitized: no mention, no pipe'
+Assert ($withTable -match '\| p/x \| a&#91;at&#93;b \| NEW \| e \|') 'table cells are sanitized: no mention, no pipe'
+$markup = Get-SafeText '![x](https://example.test/a_b)<img>*x*~x~\&'
+Assert ($markup -notmatch '[\\\[\]()*_!<>~]' -and $markup.Contains('&#38;') -and $markup.Contains('&#91;')) 'report text renders Markdown and HTML as literal text'
 
 # Suspects: two reads (compare, then each commit's pull request files), ranked by nearness to the failing family.
 Reset-Scenario
@@ -489,6 +503,15 @@ $s.prFiles = @{ 'a1a1a1a1a1' = @{ number = 41; files = @('docs/readme.md') }; 'b
 $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
 Assert ($lines[1] -match '^- c3c3c3c3 #43 Tweak \(touches FakeHostTests\)$' -and $lines[2] -match '^- b2b2b2b2 #42 Host shutdown rework \(touches FakeHost\)$' -and $lines[3] -match '^- a1a1a1a1 #41 Docs only$' -and
     @($s.calls | Where-Object { $_[0] -eq 'api' }).Count -eq 2) 'suspects: the commit touching the test ranks first, then its product; two reads'
+foreach ($failure in 'graphqlFails', 'nullRepo') {
+    $s[$failure] = $true
+    $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
+    Assert ($lines.Count -eq 1 -and $lines[0] -ceq 'suspects: unavailable (pull request files unreadable)' -and $LASTEXITCODE -eq 0) "suspects disclose unreadable PR-file evidence ($failure)"
+    $s[$failure] = $false
+}
+$s.prFiles = @{}
+$lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
+Assert ($lines.Count -eq 4 -and $lines[1] -match '^- c3c3c3c3 Tweak$') 'commits with no associated PR remain valid unranked suspects'
 Reset-Scenario; $s.compareFails = $true
 $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('A.B.C'))
 Assert ($lines[0] -match 'unavailable' -and (@(Get-SuspectCommits 'o/r' '' 'fedcba9876' @('A.B.C')))[0] -match 'no green main') 'suspects never throw: a failed read or no green baseline says so'
@@ -509,6 +532,11 @@ Detect
 $s.attempt = 2
 Detect
 Assert ($s.comments[-1].body -match '(?m)^classification \(#2558\): flake confirmed, passed on retry: A\.B\.C\.Method$' -and -not $s.open) 'a retry that goes green records which tests passed on retry'
+Reset-Scenario; $s.runs = @{ 100 = @('failure') }; Detect
+$s.runs[100] += @('success', 'failure'); $s.attempt = 3; Detect
+Assert ($s.comments[-1].body -notmatch 'earlier entr') 'a delayed recovery resets classifier recurrence'
+$s.runs[100] += 'failure'; $s.attempt = 4; Detect
+Assert ($s.comments[-1].body -match 'also in 1 earlier entry') 'recurrence counts only failures after recovery'
 
 # Tonight's 8 red entries (#4001, Nov 23) with the 60 open flaky issues then.
 $fx = Get-Content -Raw (Join-Path $PSScriptRoot 'fixtures' 'main-red-2026-11-23.json') | ConvertFrom-Json
@@ -532,3 +560,4 @@ Assert ($fakeHost.Verdict -ceq 'NEW' -and $fakeHost.Evidence -match 'also in 4 e
 Remove-Item -LiteralPath $tierPath
 if ($script:failures) { "$script:failures of $script:checks checks failed"; exit 1 }
 "main-red: $script:checks checks passed"
+} finally { $env:GITHUB_STEP_SUMMARY = $savedSummary }

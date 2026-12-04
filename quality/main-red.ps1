@@ -106,6 +106,7 @@ function Format-MainRedBody($Run, [string]$Repository, $Jobs, [bool]$PostMergeOn
 function Get-FlakyIssues([string]$Repository) {
     try {
         $items = @(Invoke-Gh api "repos/$Repository/issues?labels=flaky&state=open&per_page=100" | ConvertFrom-Json)
+        if ($items.Count -ge 100) { Write-Warning 'Flaky issue page is full; classification is UNKNOWN.'; return $null }
         # The comma keeps an empty list a list: no open flaky issue is not the same as an unreadable list.
         , @(foreach ($i in $items) {
                 if ($i.PSObject.Properties['pull_request'] -and $i.pull_request) { continue }
@@ -117,6 +118,7 @@ function Get-FlakyIssues([string]$Repository) {
 # A test's family: its class (Class.Method, any namespace) or its spec file's name (test/x.spec.mjs:80 -> x.spec.mjs).
 function Get-TestFamily([string]$Test) {
     if ($Test -cmatch '^(?:[\w.-]+/)*([\w-]+\.spec\.mjs):\d+$') { return $Matches[1] }
+    if ($Test.Contains(':')) { return $null }
     $parts = @($Test -split '\.')
     if ($parts.Count -ge 2 -and $parts[-2] -cmatch '^[A-Za-z_]\w*$') { return $parts[-2] }
     $null
@@ -185,12 +187,14 @@ function Get-SuspectCommits([string]$Repository, [string]$Base, [string]$Head, [
         $i = 0; $alias = @{}
         $fields = ($commits | ForEach-Object { $alias[$_.sha] = "c$i"; $i++; "$($alias[$_.sha]): object(oid: `"$($_.sha)`") { ... on Commit { associatedPullRequests(first: 1) { nodes { number files(first: 100) { nodes { path } } } } } }" }) -join ' '
         $repo = $null
-        try { $repo = ((Invoke-Gh api graphql -f "query=query { repository(owner: `"$owner`", name: `"$name`") { $fields } }") -join "`n" | ConvertFrom-Json).data.repository } catch { $global:LASTEXITCODE = 0 }
+        try { $repo = ((Invoke-Gh api graphql -f "query=query { repository(owner: `"$owner`", name: `"$name`") { $fields } }") -join "`n" | ConvertFrom-Json).data.repository }
+        catch { $global:LASTEXITCODE = 0; return @('suspects: unavailable (pull request files unreadable)') }
+        if (-not $repo) { return @('suspects: unavailable (pull request files unreadable)') }
         $families = @($Tests | ForEach-Object { Get-TestFamily $_ } | Where-Object { $_ } | Sort-Object -Unique)
         $ranked = for ($k = 0; $k -lt $commits.Count; $k++) {
             $c = $commits[$k]; $pr = $null; $paths = @()
             if ($repo -and $repo.PSObject.Properties[$alias[$c.sha]] -and $repo.($alias[$c.sha])) {
-                $pr = @($repo.($alias[$c.sha]).associatedPullRequests.nodes)[0]
+                $pr = $repo.($alias[$c.sha]).associatedPullRequests.nodes | Select-Object -First 1
                 if ($pr) { $paths = @($pr.files.nodes | ForEach-Object { [string]$_.path }) }
             }
             $score = 0; $why = ''
@@ -212,6 +216,7 @@ function Get-SuspectCommits([string]$Repository, [string]$Base, [string]$Head, [
 
 function Get-SafeText([string]$Text, [int]$Max = 300) {
     $clean = $Text.Replace('@', '[at]').Replace('`', "'").Replace('|', '/') -replace '\p{C}', ''
+    $clean = [regex]::Replace($clean, '[&\\\[\]()*_!<>~]', { param($m) "&#$([int][char]$m.Value);" })
     if ($clean.Length -gt $Max) { return $clean.Substring(0, $Max) + ' [truncated]' }
     $clean
 }
@@ -452,7 +457,9 @@ function Publish-MainRed($run, [string]$Repository, $Recovery) {
     # #2558: label each failure. One read of the open flaky issues; two more (compare, pull request files) only for NEW.
     # How often each test already failed in this open incident's earlier entries: a recurring NEW is a missing flaky issue.
     $earlier = @{}
-    foreach ($e in @(Get-EntryBodies $issue $comments | Where-Object { $_ -clike 'main-red: run=*' })) {
+    foreach ($e in @(Get-EntryBodies $issue $comments | Where-Object {
+                $_ -cmatch '^main-red: run=(\d+) attempt=(\d+) sha=' -and (Test-AfterRecovery $Matches[1] $Matches[2] $Recovery)
+            })) {
         foreach ($x in (Get-EntryTests $e)) { $earlier[$x] = 1 + $(if ($earlier.ContainsKey($x)) { $earlier[$x] } else { 0 }) }
     }
     $rows = @(Get-RedClassification $jobs (Get-FlakyIssues $Repository) $previousTests $earlier)
