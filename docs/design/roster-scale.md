@@ -92,3 +92,32 @@ at 1,500 rows across 10 machines; API regressions pin the old truncated-machine
 denial. It excludes auth/audit/disk/transport and is not proof of paged
 publication, end-to-end latency or complete epic performance. No live hosts,
 fleet traffic, synthetic agent processes or load/soak tests are involved.
+
+## Offline SLO measurement
+
+`RosterSloTests` in `tests/AgentBridge.Host.Tests/Fleet` measures
+[5320](https://github.com/danswett/agent-bridge/issues/5320) without sockets,
+live hosts, profiles or agent processes. It runs in the existing Host CI suite:
+`dotnet test tests/AgentBridge.Host.Tests -c Release --filter FullyQualifiedName~RosterSloTests`.
+Ten real publication loops, an in-memory relay registry and ten reducers share
+a fake clock. Ten committed state changes each measure the slowest reader;
+the simulated fan-out takes 10 ms per peer. CI asserts fleet-wide p99 <=2 s.
+This tests publication cadence and reduction, not real network performance.
+
+The shared large-roster fixture supplies 1,500 and 5,000 sessions on ten machines.
+Twenty bounded roster-core samples assert find p95 <300 ms and list p95 <1 s,
+including JSON projection, excluding authorization, audit, transport and frame
+admission. These issue-specific SLO assertions use wall time for CPU work, not
+fake zero-duration measurements; they are not load/soak tests or end-to-end proof.
+Published-scale probes also run through the actual publisher and relay, pinning
+the same latency thresholds over twenty directed samples per operation. Their
+five-nines assertion alone is explicitly skipped against the parent epic's
+64-row completeness gap; measurements still run and report failures, not green SLOs.
+
+Output starts `OFFLINE`, identifies scope/counts, reports correct/total reads,
+availability against 99.999%, fractional allowed/remaining read-error budget,
+PASS/FAIL, freshness p99 and operation p95. Each miss has its own numbered line:
+`truncated`, `stale`, `relay_read_failed` or `timeout`; exception text is omitted.
+A read is one complete list or exact lookup, not one row; incomplete/incorrect
+answers consume budget. At 100,000 reads one miss exhausts the budget.
+Small directed samples are regression evidence, not a five-nines production claim.
