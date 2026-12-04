@@ -109,6 +109,76 @@ public sealed class FleetStopTests : IDisposable
             signPoint = AgentBridge.Roster.Codec.Base64Url([4, .. q.X!, .. q.Y!]) }, ProtocolJson.Options);
     }
 
+    [Theory]
+    [InlineData("none")]
+    [InlineData("child")]
+    [InlineData("orphan")]
+    [InlineData("unknown")]
+    [InlineData("mixed-unrelated")]
+    public async Task Tree_exit_checks_held_children_and_rescans_after_termination_for_late_children(string late)
+    {
+        var root = new TreeMember(700, started);
+        var child = new TreeMember(701, started.AddTicks(1));
+        var newborn = new TreeMember(702, started.AddTicks(2));
+        var parents = new Dictionary<int, int> { [701] = 700, [800] = 799 };
+        using var tree = new ProcessTree(root, () => new(parents),
+            pid => HeldOpen.Of(pid == 701 ? child : newborn), pid => parents.GetValueOrDefault(pid),
+            pid => pid == 800 ? started.AddTicks(-1)
+                : late == "unknown" || pid == 703 ? null : started.AddTicks(2));
+        Assert.True(tree.CaptureTree().Complete);
+        root.Exited = true;
+        Assert.False(await tree.WaitForExitAsync(TimeSpan.Zero));
+        root.AfterTerminate = () =>
+        {
+            if (late != "none") { parents[702] = late == "child" ? 701 : 799; }
+            if (late == "mixed-unrelated") { parents[703] = 799; }
+        };
+        Assert.True(tree.TerminateTree(() => true).Complete);
+        Assert.Equal(late == "none", await tree.WaitForExitAsync(TimeSpan.Zero));
+        Assert.False(newborn.Exited);
+    }
+    sealed class TreeMember(int id, DateTimeOffset startedAt) : IHeldProcess
+    {
+        public int Id => id;
+        public DateTimeOffset StartedAt => startedAt;
+        public bool Exited;
+        public Action? AfterTerminate;
+        public Task<bool> WaitForExitAsync(TimeSpan timeout) => Task.FromResult(Exited);
+        public string? Terminate() { Exited = true; AfterTerminate?.Invoke(); return null; }
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task An_uncaptured_tree_keeps_ordinary_stop_root_only()
+    {
+        var root = new TreeMember(700, started);
+        using var tree = new ProcessTree(root, () => throw new Exception("must not enumerate"),
+            _ => throw new Exception("must not open children"), _ => null, _ => null);
+        Assert.False(await tree.WaitForExitAsync(TimeSpan.Zero));
+        Assert.False(((IHeldProcess)root).CaptureTree().Complete);
+        Assert.False(((IHeldProcess)root).TerminateTree(() => true).Complete);
+        Assert.Null(tree.Terminate());
+        Assert.True(await tree.WaitForExitAsync(TimeSpan.Zero));
+    }
+
+    [Theory]
+    [InlineData("unreadable")]
+    [InlineData("unknown-start")]
+    [InlineData("unknown-root")]
+    [InlineData("denied")]
+    public async Task An_incomplete_or_unauthorized_tree_never_terminates(string problem)
+    {
+        var root = new TreeMember(700, problem == "unknown-root" ? default : started);
+        var child = new TreeMember(701, problem == "unknown-start" ? default : started.AddTicks(1));
+        using var tree = new ProcessTree(root, () => new() { [701] = 700 },
+            _ => problem == "unreadable" ? HeldOpen.Refused("fixture") : HeldOpen.Of(child), _ => 700, _ => null);
+        Assert.False(tree.TerminateTree(() => problem != "denied").Complete);
+        Assert.False(root.Exited);
+        Assert.False(child.Exited);
+        root.Exited = child.Exited = true;
+        if (problem != "denied") { Assert.False(await tree.WaitForExitAsync(TimeSpan.Zero)); }
+    }
+
     [Fact]
     public async Task A_remote_end_without_a_grant_is_refused_even_when_the_launch_record_would_let_a_local_agent_end_it()
     {

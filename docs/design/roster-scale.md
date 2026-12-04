@@ -19,6 +19,11 @@ large machine deny all fleet lookups, including matches on other machines.
 
 ## Chosen publication scheme (subsequent slices, not shipped here)
 
+Superseded for now by the Dec 2 negotiated cap raise (96 KiB records, 128 KiB
+registry frames): sharding is dropped unless measured need returns above 64
+sessions per machine. The paging sketch below is deferred, not the current plan.
+The R1 full-enrichment vector needs 73,417 signed bytes reserved at 64 rows, so
+all 64 rows fit under the negotiated record cap.
 Use capability-negotiated `rosterPages`, with independently signed v2 records:
 `machine`, `epoch`, `seq`, `at`, `page`, `pages`, `sessions` and existing
 allow-listed evidence. All pages of a snapshot share epoch, sequence and time;

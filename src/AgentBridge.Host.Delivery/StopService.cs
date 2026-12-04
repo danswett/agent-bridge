@@ -24,16 +24,22 @@ public sealed record HeldOpen(IHeldProcess? Process, bool Gone, string? Refusal)
     public static HeldOpen Refused(string reason) => new(null, false, reason);
 }
 
+// Complete describes the held snapshot; exit additionally requires a successful rescan.
+public sealed record ProcessTreeTermination(bool Complete, string? Diagnostic);
+
 // A session's process, held so that its id cannot pass to another process while it is.
 public interface IHeldProcess : IDisposable
 {
     int Id { get; }
+    DateTimeOffset StartedAt => default;
 
     // True once the process has exited; false if it is still running after timeout.
     Task<bool> WaitForExitAsync(TimeSpan timeout);
 
     // Null once termination is asked for; otherwise a host-log diagnostic, not client text.
     string? Terminate();
+    ProcessTreeTermination CaptureTree() => new(false, "process-tree capture is unavailable");
+    ProcessTreeTermination TerminateTree(Func<bool> authorized) => new(false, "process-tree termination is unavailable");
 }
 
 // Opens the process with this id only if it is still the one that started at startedAt, runs

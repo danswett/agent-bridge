@@ -98,6 +98,7 @@ public sealed partial class SessionCardViewModel : Observable
     {
         if (ctx.Host is not { } host) { throw new IOException("the machine is not connected"); }
         var result = await host.CallAsync(Ops.SessionGet, new { id = session.Id, include = "queue" }, TimeSpan.FromSeconds(15));
+        if (result.ValueKind != System.Text.Json.JsonValueKind.Object) { throw new System.Text.Json.JsonException("the machine returned a malformed session"); }
         if (result.TryGetProperty("missing", out var missing) && missing.ValueKind == System.Text.Json.JsonValueKind.True)
         { throw new IOException("the session ended"); }
         return Received.Read<Session>(result).Queue;

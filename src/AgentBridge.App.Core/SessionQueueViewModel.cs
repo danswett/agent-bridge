@@ -9,7 +9,7 @@ public sealed record QueueMessageRow(string Sender, string QueuedTime, string Me
 {
     public static QueueMessageRow From(PendingMessage message) => new(message.Sender,
         $"Queued {message.QueuedAt.ToLocalTime().ToString("G", CultureInfo.CurrentCulture)}",
-        $"Age at snapshot: {message.AgeSeconds} seconds · {message.Priority} · {message.SizeBytes} bytes",
+        $"Age at snapshot: {message.AgeSeconds} seconds \u00b7 {message.Priority} \u00b7 {message.SizeBytes} bytes",
         message.Preview.Split(['\r', '\n'], 2)[0]);
 }
 
@@ -18,7 +18,8 @@ public sealed class SessionQueueViewModel(
     IUiDispatcher? dispatcher = null) : Observable, IDisposable
 {
     readonly IUiDispatcher ui = dispatcher ?? InlineDispatcher.Instance;
-    bool attempted, disposed, railVisible;
+    bool attempted, disposed;
+    readonly HashSet<object> railOwners = new(ReferenceEqualityComparer.Instance);
     Task? pending;
     long? snapshotConnection;
     SessionQueue? snapshot;
@@ -31,8 +32,14 @@ public sealed class SessionQueueViewModel(
     bool Current => !disposed && (current?.Invoke() ?? true);
     public bool RailVisible
     {
-        get => railVisible;
-        set { railVisible = value; if (value) { _ = EnsureLoadedAsync(); } }
+        get => railOwners.Count > 0;
+        set => SetRailVisible(this, value);
+    }
+
+    public void SetRailVisible(object owner, bool visible)
+    {
+        if (visible) { railOwners.Add(owner); _ = EnsureLoadedAsync(); }
+        else { railOwners.Remove(owner); }
     }
 
     public Task EnsureLoadedAsync() => attempted ? pending ?? Task.CompletedTask : RefreshAsync();
@@ -52,7 +59,7 @@ public sealed class SessionQueueViewModel(
         string? failure = null;
         try { result = await fetch().ConfigureAwait(false); }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException or ObjectDisposedException or JsonException)
-        { failure = "Couldn't load the queue. Open Queue again to retry."; }
+        { failure = "Couldn't load the queue. Refresh to retry."; }
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ui.Post(() =>
         {
@@ -92,7 +99,7 @@ public sealed class SessionQueueViewModel(
             Note = "Queue unavailable: the session is not current or connected.";
             RaiseAll();
         }
-        if (railVisible && Current && !attempted) { _ = RefreshAsync(); }
+        if (RailVisible && Current && !attempted) { _ = RefreshAsync(); }
     }
 
     public void Dispose()

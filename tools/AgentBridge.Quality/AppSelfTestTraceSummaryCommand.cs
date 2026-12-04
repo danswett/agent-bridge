@@ -6,7 +6,7 @@ namespace AgentBridge.Quality;
 static class AppSelfTestTraceSummaryCommand
 {
     internal const string Usage = """
-          app-self-test-trace-summary --path FILE
+          app-self-test-trace-summary --path FILE [--head N] [--tail N]
               Optional offline bounce-trace diagnostic, not a self-test assertion. Reads one JSON
               frame or an array; emits summary/reason JSON, with independent head 12/tail 6 windows.
               Missing, unreadable or malformed optional data emits summary:null with a reason (exit 0).
@@ -26,20 +26,36 @@ static class AppSelfTestTraceSummaryCommand
             output.WriteLine(Usage);
             return 0;
         }
-        if (args.Count != 2 || args[0] != "--path" || string.IsNullOrWhiteSpace(args[1]) ||
-            args[1].StartsWith("--", StringComparison.Ordinal))
-            throw new ArgumentException("app-self-test-trace-summary needs exactly --path FILE.");
+        string? path = null;
+        var head = 12; var tail = 6;
+        HashSet<string> seen = [];
+        for (var i = 0; i < args.Count; i += 2)
+        {
+            var option = args[i];
+            if (i + 1 >= args.Count || !seen.Add(option))
+                throw new ArgumentException("app-self-test-trace-summary needs --path FILE and optional nonnegative --head/--tail counts.");
+            var value = args[i + 1];
+            if (option == "--path" && !string.IsNullOrWhiteSpace(value) && !value.StartsWith("--", StringComparison.Ordinal))
+                path = value;
+            else if (option is "--head" or "--tail" &&
+                int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var count))
+            {
+                if (option == "--head") head = count; else tail = count;
+            }
+            else throw new ArgumentException("app-self-test-trace-summary needs --path FILE and optional nonnegative --head/--tail counts.");
+        }
+        if (path is null) throw new ArgumentException("app-self-test-trace-summary needs --path FILE.");
 
         object? summary = null;
         string? reason;
         try
         {
-            using var stream = File.OpenRead(args[1]);
+            using var stream = File.OpenRead(path);
             using var document = JsonDocument.Parse(stream);
-            (summary, reason) = Summarize(document.RootElement);
+            (summary, reason) = Summarize(document.RootElement, head, tail);
         }
         catch (FileNotFoundException) { reason = "missing"; }
-        catch (DirectoryNotFoundException) { reason = Directory.Exists(args[1]) ? "unreadable" : "missing"; }
+        catch (DirectoryNotFoundException) { reason = Directory.Exists(path) ? "unreadable" : "missing"; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         { reason = "unreadable"; }
         catch (Exception e) when (e is JsonException or InvalidOperationException) { reason = "malformed-json"; }
@@ -47,7 +63,7 @@ static class AppSelfTestTraceSummaryCommand
         return 0;
     }
 
-    static (object? Summary, string? Reason) Summarize(JsonElement root)
+    static (object? Summary, string? Reason) Summarize(JsonElement root, int head, int tail)
     {
         if (root.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array))
             return (null, "invalid-trace");
@@ -61,8 +77,8 @@ static class AppSelfTestTraceSummaryCommand
             frames = frames.Length,
             firstInvalid = first.ValueKind == JsonValueKind.Undefined ? null : Brief(first),
             why = first.ValueKind == JsonValueKind.Undefined ? [] : Why(first),
-            head = frames.Take(12).Select(Brief).ToArray(),
-            tail = frames.TakeLast(6).Select(Brief).ToArray()
+            head = frames.Take(head).Select(Brief).ToArray(),
+            tail = frames.TakeLast(tail).Select(Brief).ToArray()
         }, null);
     }
 

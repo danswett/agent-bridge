@@ -355,26 +355,45 @@ Request `data`: `{ "id": "<session id>" }`. Result: the full `Session`, or
 `{ "missing": true }` once the session has ended and been dropped.
 
 With `"include": "queue"`, a person's read also returns `queue` on the `Session`.
-It describes only the host's current in-memory pending lane, not the agent terminal's
-own queue. Agent callers on the local pipe are refused this content-bearing read.
+It describes the host lane's authenticated pending journal records with loaded payloads,
+not the agent terminal's own queue. Agent callers on the local pipe are refused this content-bearing read.
 With trusted-peer enforcement enabled, only a relay peer pinned as `person` may
 request it; `service` (including the HA connector) and `host` roles are refused.
 With enforcement off (legacy mode), every relay peer can request it.
 Without this opt-in, lists, subscriptions and ordinary gets are unchanged.
-`queue` has `available`, `durable: false`, `count`, `messages` and `truncated`.
+`queue` has `available`, `durable`, `count`, `messages`, `truncated` and optional `next`.
+`durable: true` means every pending entry has protected recoverable payload evidence
+and the journal is certain. Memory-only offers or pending journal records without
+loaded authenticated payloads make it false; those unavailable payloads are excluded
+from `count` and `messages`. Normal lane startup
+recovers eligible never-handed-off entries after a host restart; reads do not initiate recovery.
 Unavailable means the lane is disabled or not yet built; its zero count is not
 proof that no messages exist elsewhere. Reading never opens a journal or enables a lane.
 Messages carry `request`, `sender` (the envelope's display provenance, not verified
 identity), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
 `sizeBytes` (the normalized delivery body's UTF-8 bytes), and `preview` (normalized
 first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
-at 192 UTF-8 bytes. Urgent entries use delivery precedence, then queueable FIFO.
+at 192 UTF-8 bytes. After restart, original line boundaries are unavailable:
+recovered previews use the first 160 UTF-8 bytes of the saved normalized body.
+Urgent entries use delivery precedence, then queueable FIFO.
 At most 20 messages and 8 KiB of queue JSON are returned; `count` is the complete
-pending count, and `truncated` says entries were omitted. The host reserves space
+pending count. Send optional `queueCursor` from `next` to continue; `truncated`
+means more entries follow. Cursors are opaque and bound to the session and pending
+order/priority snapshot. Invalid or stale cursors fail the request; restart without
+a cursor when the queue changes. There is no retained paging snapshot. The host reserves space
 for this snapshot before fitting the other session fields to 40 KiB. A handoff
 removes the entry before typing; it is no longer pending, not proof of delivery.
-No full text, actions, push updates or restart survival are offered in this slice.
+For one pending message only, send `queueRequest: "<request UUID>"` together with
+`include: "queue"` and without `queueCursor`. The result has one message with `text`
+(the complete normalized delivery body), no `next`, and `truncated: false`; `count`
+still describes the complete pending list. Missing/nonpending UUIDs and full text
+whose queue JSON exceeds 8 KiB fail explicitly, never return silently cut text.
+`queueRequest` and `queueCursor` must be nonempty strings of at most 256 characters.
+Text is never included in queue pages, lists, subscriptions or ordinary gets.
+No actions or push updates are offered.
 An older host ignores `include`; absent `queue` means unsupported, not empty.
+Hosts predating paging/full-text ignore those options: clients must not infer completeness
+without `next`/`truncated`, or treat a preview without `text` as the full message.
 The `agent` sub-agent read takes precedence and does not include `queue`.
 
 With `"agent": "<sub-agent id>"` as well, the result is that one entry of the session's
@@ -1078,7 +1097,8 @@ supersedes the base-v1 agent rule "nothing queued; working-session reply refused
 This applies to authorized agent senders using the mode-capable `session.reply` path;
 all other agent guards remain. Hosts without that capability retain the old rule and
 may refuse `notIdle`; a sender reports that refusal, not delivery. AP5-lite (#1353)
-is a separate profile: its idle-only, no-queue/no-retry contract is unchanged.
+is a separate profile: its no-queue/no-retry contract is unchanged, and it stays idle-only except
+for the guarded Copilot [background-only wait](agent-lite.md#copilot-background-only-wait).
 
 Some shipped clients still label `typed` plus `working` as Queued. That legacy UI
 is not queue evidence; updating those receipts belongs to later #2468 client work.
@@ -2108,6 +2128,7 @@ is for disposable evaluation, not production service enrollment.
 | `restored` | object? | Set on a session its host restored, idle, after a reboot or a crash (#780), once its window has been seen ready (never on one that may be asking whether to trust its folder), for that run of the host and at most 24 hours: `at`, `cause`, `midTurn` (it went while working, and no prompt has arrived since the restore), `questionLost` (a question was waiting in it) and, with `midTurn` only, `continue`: the words a client offers to send as an ordinary `session.reply` when a person presses Continue, with no more trust than any reply; the host never sends that reply itself. Hosts set `restored` on each session they restore ([What went](#hello)); after a crash, it makes the session `needsYou` until the person acts on it, and after a reboot or a host restart it does not change the session's `class` ([Notification class](#notification-class-913)). `midTurn` and `continue` go once a prompt arrives after the restore. A question the interrupted run left waiting is not shown as `question` (`questionLost` says it went) |
 | `waitingOn` | string? | Status precedence rule 2: the id of the sub-agent whose question is `question`, while the session has none of its own. Absent otherwise |
 | `attention` | [Attention](#attention)? | **New (#800).** What is wrong with the session that `status` cannot say: its agent needs signing in again, its turn ended on an error, or it stopped responding. Absent when nothing is |
+| `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
 | `class` | `"needsYou"` \| `"done"` \| `"fyi"`? | **New (#913).** The session's notification tier, which every client follows instead of its own rules: [Notification class](#notification-class-913). Absent from an older host; a client then keeps today's behaviour. A client that does not know a value reads it as absent |
 | `classSince` | time? | **New (#913).** When the session entered its present tier, the episode's start, which the 15-minute reminder counts from. Kept while `class` is unchanged (a further question does not move it); on a change of `class`, for `needsYou` the earliest of `question.askedAt`, `attention.since` and, after a crash, `restored.at`, otherwise `statusSince` ([Notification class](#notification-class-913)). Present with `class`. Never shown |
 

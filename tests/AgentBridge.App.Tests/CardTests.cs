@@ -59,6 +59,68 @@ public sealed class CardTests : IAsyncLifetime
             Assert.Equal("queue", sent.GetProperty("include").GetString());
             card.Update(Make.Session());
             Assert.True(card.Queue.ShowBadge);
+            await connection.CallAsync(FakeHost.Barrier);
+            Assert.Single(host.Sent(Ops.SessionGet));
+        }
+        finally { card.Detach(); }
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    public async Task Queue_malformed_reads_clear_previous_snapshot_and_allow_explicit_refresh(string malformed)
+    {
+        var snapshot = Make.Session() with
+        {
+            Queue = new SessionQueue(true, 2, [new("request", "Agent", Make.T0, 1, "normal", 4, "Text")])
+        };
+        object response = snapshot;
+        host.On(Ops.SessionGet, _ => response);
+        var card = new SessionCardViewModel(Make.Session(), Context());
+        try
+        {
+            await card.Queue.RefreshAsync();
+            Assert.Equal("2", card.Queue.Badge);
+            Assert.Single(card.Queue.Messages);
+            response = JsonSerializer.Deserialize<JsonElement>(malformed);
+            await card.Queue.RefreshAsync();
+            Assert.False(card.Queue.ShowBadge);
+            Assert.Empty(card.Queue.Messages);
+            Assert.Contains("Couldn't load", card.Queue.Note);
+            response = snapshot;
+            await card.Queue.RefreshAsync();
+            Assert.Equal("2", card.Queue.Badge);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task Queue_groundwork_does_not_read_or_change_unopted_cards()
+    {
+        host.On(Ops.SessionGet, _ => Make.Session() with { Queue = new SessionQueue(true, 9, []) });
+        var ctx = Context();
+        var current = true;
+        ctx.Current = () => current;
+        var session = Make.Session();
+        var card = new SessionCardViewModel(session, ctx);
+        try
+        {
+            const string label = "A session, Idle, danswett/agent-bridge, 5m, Test PC";
+            Assert.Equal(label, card.RowLabel);
+            await connection.CallAsync(FakeHost.Barrier);
+            Assert.Empty(host.Sent(Ops.SessionGet));
+            foreach (var confirmed in new[] { false, true, true })
+            {
+                current = confirmed;
+                card.Update(session);
+                card.CurrentChanged();
+                clock.Advance(TimeSpan.FromSeconds(1));
+                card.RefreshTimes();
+                await connection.CallAsync(FakeHost.Barrier);
+                Assert.Empty(host.Sent(Ops.SessionGet));
+                Assert.False(card.Queue.ShowBadge);
+                Assert.Equal(label, card.RowLabel);
+            }
         }
         finally { card.Detach(); }
     }
