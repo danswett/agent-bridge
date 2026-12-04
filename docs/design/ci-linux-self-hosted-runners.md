@@ -1,12 +1,12 @@
 # Self-hosted Linux runners for the PWA's browser legs (design)
 
-Part of #2454. **Design only**: this changes no workflow, registers no runner and builds no machine.
+Part of https://github.com/danswett/agent-bridge/issues/2454. **Design only**: this changes no workflow, registers no runner and builds no machine.
 The owner decided "Windows now, Linux later" (relayed by the Chief). This is the "later", for the owner to accept or decline, and for SRE and Quality to read first.
-It follows the Windows pool's design (quality/README.md, "CI: speed, runners and what gates main") and SRE's install style (slipgates-fleet `setup/README-ab-ci-runners.md`, fleet #1110).
+It follows the [Windows pool's design](../../quality/README.md#ci-speed-runners-and-what-gates-main) and [SRE's install guidance](https://github.com/danswett/slipgates-fleet/blob/main/setup/README-ab-ci-runners.md) ([Fleet issue](https://github.com/danswett/slipgates-fleet/issues/1110)). It grants no registration, workload, repository-setting or routing approval.
 
 ## Why
 
-From the jobs API, 23 main runs after per-commit concurrency (#3855) landed, Nov 23:
+Historical sizing from the jobs API, 23 main runs after [per-commit concurrency](https://github.com/danswett/agent-bridge/pull/3855) landed, Nov 23 (not current FULL-lane capacity evidence):
 
 - A main run uses **16 Linux jobs, 80 job-minutes**. The PWA's browser legs are **52** of them: WebKit 32.5 and Chromium 19.2.
 - Linux jobs wait **4.3 min median, 12.9 min p90** for a hosted runner. Before #3855 they waited 0.
@@ -47,54 +47,61 @@ Baked into the VM image, owned by root, not writable by any runner account:
 - **One local account per runner** (`abci-linux-1` … `abci-linux-4`). This is stronger than Windows, where all runners on a VM share one account. Linux accounts are cheap, and it means a job can't read another runner's `.runner` or `.credentials`.
   - Each account is non-login, has no sudo, and is a member of no group with write access outside its own runner folder and home.
 - **Labels:** `self-hosted, linux, x64, ab-ci-linux`. These are distinct from Windows' `ab-ci`, so neither pool can take the other's jobs.
-- **Per-job wipe**, by the runner's job hooks (`ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED`), before and after every job:
+- **Per-job wipe**, by the runner's job hooks (`ACTIONS_RUNNER_HOOK_JOB_STARTED` and `ACTIONS_RUNNER_HOOK_JOB_COMPLETED`), before and after every job, in this order:
+  - terminate leftover job processes using a tracked job process tree or job-only cgroup, including descendants that outlive their parent; never kill every process owned by the account;
+  - preserve the persistent runner listener, the active worker needed to finish the job, and the current cleanup hook; keep those control processes outside the job-only cleanup scope;
   - empty `_work` (except the tool cache) and `RUNNER_TEMP`;
   - reset the account's home to a fixed skeleton: remove `~/.npm`, `~/.cache`, `~/.config`, `~/.local`, `~/.bash*`, `~/.profile` and `~/.gitconfig`, then copy the skeleton back;
-  - kill every process the account still runs.
-  - The hooks are root-owned and read-only to the account.
+  - if job-process termination or the wipe fails, report failure and keep the runner unavailable for another job. Termination must finish before wiping paths that a leftover process could recreate.
+  - The hooks are root-owned and read-only to the account. This is a proposed hygiene lifecycle, not an implemented containment boundary.
 - **Runner updates:** registered with `--disableupdate`, since the account can't write the runner binaries. SRE refreshes them as for Windows.
 
 ## Routing guard and its lint
 
-- **The guard** is the Windows one with a variable of its own, so Linux can be turned on and off apart from Windows:
-
-  `vars.AB_CI_LINUX_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)`
-
-  Like the Windows guard, it may have exactly one alternative, a run by hand on main: `|| github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci`.
-- **`pwa-ui`'s `runs-on`** would become `${{ <guard> && fromJSON('["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-24.04' }}`. The fallback is a hosted label, so with the variable unset nothing changes.
-- **Lint change (`tools/AgentBridge.Quality/RunnerRouting.cs`)**, written tests first:
-  - accept a second guard, the Linux one, **paired with its pool**. The Windows guard may only guard a literal naming `ab-ci` and `windows`; the Linux guard may only guard a literal naming `ab-ci-linux` and `linux`. A Windows guard in front of the Linux pool (or the reverse) is a violation, so turning one variable on can never route a job to the other pool.
-  - every rule that holds today still holds: exact guard, literal pool, one hosted fallback, no `pull_request_target` or `workflow_run` in the workflow, runner groups refused, unknown labels fail closed.
+- **FULL-lane prerequisite, not resolved by this proposal:** `pwa-ui` now lives in [`.github/workflows/full.yml`](../../.github/workflows/full.yml). Its automatic trigger is `workflow_run` after CI, not `push` or `pull_request`; its manual trigger declares no `use_ab_ci` input. The Windows push/same-repository-PR guard cannot route its automatic runs. `RunnerRouting.cs` currently refuses self-hosted jobs anywhere in a workflow with `workflow_run`, including its manual runs.
+- **Separate design and policy review required before any FULL routing:** a FULL-specific event/guard and lint change must preserve the hosted `trigger` job's proof of a completed, successful FAST (`ci.yml`) push to main in this repository. Read and validate that run through this repository's API, retain run-ID/SHA matching, check out only `needs.trigger.outputs.tested`, and retain `persist-credentials: false`. A fork or PR run, failed FAST run, different repository/workflow/branch, or unproved SHA must never qualify. Do not simply allow arbitrary `workflow_run` self-hosted execution. Until that narrow policy and its negative tests are reviewed and implemented, FULL stays hosted; this document supplies no ready-to-use automatic guard.
+- **Proposed Linux routing after that prerequisite:** use `AB_CI_LINUX_SELF_HOSTED` independently of the Windows switch, with one literal `["self-hosted","linux","x64","ab-ci-linux"]` pool and one hosted `ubuntu-24.04` fallback. With the Linux switch unset, automatic runs must remain hosted.
+- **Manual qualification after the same prerequisite:** declare `use_ab_ci` as a `workflow_dispatch` input with `type: boolean` and `default: false`. Only `github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci` may opt in before the Linux switch is set. Keep FULL's successful same-repository FAST-push proof for the dispatched `github.sha`; add no arbitrary SHA input. The current workflow cannot be used for this proof unchanged.
+- **Lint change ([`RunnerRouting.cs`](../../tools/AgentBridge.Quality/RunnerRouting.cs))**, written tests first:
+  - pair each switch/guard with its own OS and pool: Windows with `ab-ci` and `windows`, Linux with `ab-ci-linux` and `linux`. A crossed guard/pool is a violation.
+  - retain exact guards, literal pools, one hosted fallback, runner-group refusal and fail-closed unknown labels. Retain the `pull_request_target` prohibition and the existing `workflow_run` prohibition unless a separately reviewed, narrowly pinned FULL exception implements the proof above; reject all other `workflow_run` self-hosted routes.
+  - test the manual boolean declaration, main-only dispatch, hosted fallback, switch independence and all rejected trigger/provenance cases. Neither switch nor manual input may bypass the trusted-trigger proof.
 - **Cache rule change (`tools/AgentBridge.Quality/CachePolicy.cs`):** a job that may land on `ab-ci-linux` must:
   - set `npm_config_cache` and any download cache under `RUNNER_TEMP`;
   - set `PLAYWRIGHT_BROWSERS_PATH` to `/opt/ms-playwright` or under `RUNNER_TEMP`;
   - run `git clean -ffdx` before it installs;
   - skip the Playwright system-packages download (no sudo, and the image already has them);
   - cache only from `${{ runner.temp }}`, as on Windows.
-- **Fork pull requests never reach these runners.** The guard sends them to hosted runners. Beyond the guard:
-  - the repository setting "Require approval for all external contributors" (`all_external_contributors`) stays set, and SRE's install script checks it before registering each runner, as on Windows;
-  - no workflow with `pull_request_target`, `workflow_run` or `issue_comment` and a checkout of untrusted code may route here, which the lint already enforces.
+- **Fork approval is the boundary, not the guard or source lint.** Exposure of this public repository starts at runner registration, even while the Linux switch is unset:
+  - require the owner-controlled "Require approval for all external contributors" setting to read exactly `all_external_contributors` before the first registration and again before every later runner. Missing, unreadable or different values must refuse registration; this proposal makes no claim about the live setting.
+  - a person must inspect fork changes, especially workflow changes and self-hosted routing, before approving each run. A fork can edit its workflow to remove the guard and request `ab-ci-linux` directly; approval does not force that run onto hosted runners.
+  - the guard and lint are defense in depth for repository-controlled workflows, not an unconditional exclusion of fork code from persistent repo-level runners. Never approve untrusted code onto them, or route a privileged trigger's checkout of untrusted code here. Follow the [existing fork-boundary guidance](../../quality/README.md#ci-speed-runners-and-what-gates-main) and [registration prerequisites](https://github.com/danswett/slipgates-fleet/blob/main/setup/README-ab-ci-runners.md#fork-prs-must-never-run-on-these-runners-required-before-registering).
 
 ## Capacity check and rollout
 
-1. SRE builds the image and the 3 VMs and registers the 12 runners with an install script in the style of `setup/install-ab-runners.ps1`. That means `-WhatIf` first, a fork-policy check before each runner, an idempotent `-Count`, and `-Remove`. **Nothing is routed yet.**
-2. Engineering lands the lint and cache-rule changes, then the `pwa-ui` `runs-on` with the variable unset (no change).
-3. **A run by hand** on main with `use_ab_ci`, twice, as in the Windows test plan:
+These are proposed future steps, each subject to its own authorization; no workload or live capacity read is requested here.
+
+1. Complete the separate FULL event-policy review above before landing any routing. SRE may provision only after the proposal is accepted and registration is authorized: build the image and 3 VMs and register 12 runners with an install script following SRE's guidance. Require a dry run, the fail-closed fork-policy check before every runner, idempotent target count and removal. **Ordinary jobs remain hosted, but registration already creates fork exposure.**
+2. Engineering lands the reviewed FULL-specific lint, guard, manual boolean input and cache changes. Leave `AB_CI_LINUX_SELF_HOSTED` unset; only an explicitly opted-in, validated main dispatch may use Linux.
+3. **Correctness smoke, not capacity proof:** after authorization, dispatch FULL on main with `use_ab_ci=true`, twice:
    - the browser legs show an `ab-ci-linux` runner, everything else stays hosted, and both runs are green;
    - the second run lands on reused machines.
-4. **Capacity:** `quality/ab-ci-capacity.ps1` (#3878) gains a `-Label` parameter (small change; default `ab-ci`). With `-Label ab-ci-linux` it must exit 0 during a busy hour: at least 1 runner online, nothing queued, no wait over 60 s.
-5. The owner sets `AB_CI_LINUX_SELF_HOSTED=true`. The check is re-run in the next busy hour.
+4. **Native capacity tooling prerequisite:** extend [`AbCiCapacity.cs`](../../tools/AgentBridge.Quality/AbCiCapacity.cs)'s `ab-ci-capacity` command with a reviewed/tested `--label` selector, defaulting to `ab-ci` so Windows checks are unchanged. The current native command hardcodes `ab-ci` and rejects `--label`; there is no `quality/ab-ci-capacity.ps1` to extend. Filter runners AND jobs by the selected label and test mixed-pool fixtures: online Windows runners must not satisfy Linux's minimum, queued Windows jobs must not affect Linux's queue, and Linux queues/waits must still fail their limits.
+5. **Capacity qualification, separately authorized:** while the switch stays unset, route a representative overlapping browser workload through the main-only manual override. Agree its arrival rate, overlap and observation window from current FULL demand before running it; the historical 12-runner estimate is not proof. Retain actual job arrivals, starts, completions, selected labels, runner occupancy and per-job queue waits, including completed jobs no longer visible in a queue snapshot. An idle online pool with no matching work passes the current evaluator and cannot qualify capacity.
+   - After the label extension lands, the planned offline invocation is `dotnet run --project tools/AgentBridge.Quality -c Release --no-build -- ab-ci-capacity --label ab-ci-linux --runners <runners.json> --jobs <jobs-directory> --now <snapshot-time>`.
+   - Use authorized, bounded evidence capture during that workload, not worker polling. The selected pool must pass the capacity check (at least 1 online, no queued jobs, none waiting over 60 s at the qualification snapshot), and the retained workload must demonstrate starts within 60 s without a growing backlog across the agreed window. An empty snapshot after two smokes proves neither. Insufficient arrivals or missing wait evidence means not qualified.
+6. Only after correctness, capacity evidence and the existing approval gates pass may the owner set `AB_CI_LINUX_SELF_HOSTED=true`. Validate actual Linux workload in the next authorized busy-hour measurement; failed qualification means stay or return hosted.
 
 ## Rollback
 
-- **At once:** delete `AB_CI_LINUX_SELF_HOSTED` (or set it to anything but `true`). The next runs take hosted `ubuntu-24.04`, with no workflow change.
+- **Automatic routing:** delete `AB_CI_LINUX_SELF_HOSTED` (or set it to anything but `true`). New automatic runs take hosted `ubuntu-24.04`, with no workflow change. Stop opting manual dispatches into `use_ab_ci` too; that explicit override is independent of the switch. Already running jobs are not moved by changing it.
 - **Machines:** SRE's script `-Remove` unregisters the runners and removes the accounts. The VMs can then be deallocated.
 
 ## What this does NOT protect (for the owner to accept)
 
 - Runners persist, so a job from a trusted contributor can leave something behind that a later job on the **same runner** reads: anything outside the wiped paths that the account can write. With one account per runner and no sudo, that is little: the account's home is reset, and the image and hooks are read-only.
 - A job can reach the network the VM can reach. Give the VMs a network with no route to the fleet's other machines.
-- The per-job wipe is hygiene, not isolation. The controls that matter are: the fork-PR approval setting, the guard and its lint, no secrets routed here, and the read-only image.
+- The per-job wipe is hygiene, not isolation. The controls that matter are: the fail-closed fork-PR approval prerequisite and a person's inspection before approving a run, trusted repository-controlled routing with its guard/lint defense in depth, no secrets routed here, and the read-only image.
 
 ## Open items for the owner
 
