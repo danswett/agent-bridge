@@ -341,8 +341,9 @@ public sealed class DelegatesTests : IAsyncLifetime
     {
         using var fetching = new ManualResetEventSlim();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.OnAsync(Ops.SessionGet, async _ =>
+        host.OnAsync(Ops.SessionGet, async data =>
         {
+            if (!data.TryGetProperty("agent", out _)) { return host.Sessions[0]; }
             fetching.Set();
             await FakeHost.Until(release.Task);
             return Delegating().Subagents![1] with { Model = "gpt-6-sol" };
@@ -573,8 +574,9 @@ public sealed class DelegatesTests : IAsyncLifetime
     {
         using var fetched = new ManualResetEventSlim();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.OnAsync(Ops.SessionGet, async _ =>
+        host.OnAsync(Ops.SessionGet, async data =>
         {
+            if (!data.TryGetProperty("agent", out _)) { return host.Sessions[0]; }
             fetched.Set();
             await FakeHost.Until(release.Task);
             return Delegating().Subagents![1] with { Task = "The old task.", Response = "Run full test suite: everything it said." };
