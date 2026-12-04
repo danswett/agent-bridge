@@ -931,7 +931,11 @@ public sealed record ReplyRequest
     public bool ClearDraftFromScreen { get; init; }
 }
 
-public sealed record ReplyClearAuthorization(object Owner, Func<bool> Current);
+public sealed class ReplyClearAuthorization(object owner, Func<bool> current)
+{
+    public object Owner { get; } = owner;
+    public Func<bool> Current { get; } = current;
+}
 
 public sealed record ClearedComposer(string Text, IReadOnlyList<IReadOnlyList<int>> Marks, bool Truncated = false);
 
