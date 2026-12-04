@@ -7,6 +7,7 @@ using System.Security.Principal;
 using System.Text;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using AgentBridge.Host.Core.Usage;
 
 namespace AgentBridge.App.Core;
@@ -283,6 +284,7 @@ public sealed class HostManager
             await ch.HelloAsync(ct);
             return true;
         }
+        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { return true; }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException && !ct.IsCancellationRequested) { return false; }
     }
 
@@ -298,6 +300,7 @@ public sealed class HostManager
             return true;
         }
         catch (LocalRefusedException e) { throw new HostRefusedException(e.Message); }
+        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { throw new HostRefusedException(e.Message); }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException && !ct.IsCancellationRequested) { return false; }
     }
 
@@ -824,6 +827,7 @@ public sealed class HostManager
         // Refused at the connection (one of the host and this app elevated, the other not): the
         // host is there and said no, as a refused stop does (#106 review).
         catch (LocalRefusedException e) { throw new HostRefusedException(e.Message); }
+        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { throw new HostRefusedException(e.Message); }
         // No host answering (none running, a launcher between crash restarts, or one not responding):
         // stopped on purpose all the same, so the launcher starts none (#106).
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException)

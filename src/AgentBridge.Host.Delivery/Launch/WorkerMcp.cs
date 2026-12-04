@@ -29,8 +29,10 @@ internal static partial class WorkerMcp
             if (System.IO.File.Exists(path))
             {
                 using var doc = JsonDocument.Parse(System.IO.File.ReadAllBytes(path), new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
-                if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("mcpServers", out var servers) && servers.ValueKind == JsonValueKind.Object)
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) { throw new JsonException(); }
+                if (doc.RootElement.TryGetProperty("mcpServers", out var servers))
                 {
+                    if (servers.ValueKind != JsonValueKind.Object) { throw new JsonException(); }
                     foreach (var s in servers.EnumerateObject()) { names.Add(s.Name); }
                 }
             }
