@@ -4,6 +4,7 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
+using System.Text.RegularExpressions;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -28,23 +29,29 @@ public sealed class DeliveryDispatchPumpTests
     sealed class Fake : IAsyncDisposable, ISessionReplier
     {
         public readonly FakeTimeProvider Clock = new();
-        public readonly Source Sessions = new();
+        public readonly Source Sessions;
         public readonly List<string> Sent = [], Logs = [];
         public readonly List<string> SentText = [];
         public readonly DeliveryGate Gate;
+        public DeliveryJournal? Journal;
         public readonly LaneComposition Lane;
         public DeliveryDispatchPump Pump;
         public bool Idle = true, Flag = true, FailWrite;
-        public int Reads, Opens;
+        public int Reads, Opens, SettingsReads, Writes;
         public Func<Task> Reading = () => Task.CompletedTask;
+        public Func<Task> BeforeHandoff = () => Task.CompletedTask;
         public Func<Task<ReplyResult>> Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
-        public Fake()
+        public Fake(Source? sessions = null, bool recovery = false, bool flag = true)
         {
+            Sessions = sessions ?? new();
+            Flag = flag;
             Gate = new(Clock);
-            Lane = new(() => new AgentMessagingSettings { LaneDelivery = Flag }, () => true, Gate, this,
+            Lane = new(() => { SettingsReads++; return new AgentMessagingSettings { LaneDelivery = Flag }; }, () => true, Gate, this,
                 new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, true); }, Clock),
-                "unused", Logs.Add, Clock, () => { Opens++; return new(new byte[32],
-                    _ => { if (FailWrite) { throw new IOException("fake disk"); } }, _ => { }); });
+                "unused", Logs.Add, Clock, () => { Opens++; return Journal = new(new byte[32],
+                    _ => { if (FailWrite) { throw new IOException("fake disk"); } Interlocked.Increment(ref Writes); }, _ => { }); },
+                () => new(new byte[32], _ => { }, _ => { }),
+                recovery: recovery ? _ => (() => true, () => false) : null);
             Pump = new(Lane, Sessions, Logs.Add);
         }
         public bool Available => true;
@@ -56,6 +63,7 @@ public sealed class DeliveryDispatchPumpTests
             await Gate.WaitToTypeAsync(cancellationToken);
             try
             {
+                await BeforeHandoff();
                 if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
                 var text = request.HandoffText!();
                 Sent.Add(request.Id);
@@ -75,6 +83,29 @@ public sealed class DeliveryDispatchPumpTests
     }
 
     [Fact]
+    public async Task Disabled_recovery_probes_do_not_read_settings_on_every_session_change()
+    {
+        await using var f = new Fake(recovery: true, flag: false);
+        f.Sessions.Change(); f.Sessions.Change("other");
+        Assert.Equal(1, f.SettingsReads);
+        f.Clock.Advance(TimeSpan.FromSeconds(30)); f.Sessions.Change();
+        Assert.Equal(2, f.SettingsReads); Assert.Equal(0, f.Opens);
+    }
+
+    [Fact]
+    public async Task A_session_change_with_nothing_pending_never_reads_the_settings()
+    {
+        // The flag-off cost: Enabled() re-reads config.json, so the pump asks what is pending first and reads it only when there is work.
+        await using var f = new Fake();
+        f.Sessions.Change("t"); f.Sessions.Change("other");
+        await f.Pump.WhenIdleAsync();
+        Assert.Equal(0, f.SettingsReads);
+        f.Offer();
+        await f.Pump.WhenIdleAsync();
+        Assert.True(f.SettingsReads > 0);
+    }
+
+    [Fact]
     public async Task Offers_wait_for_idle_then_drain_once_without_timers_for_empty_sessions()
     {
         await using var f = new Fake { Idle = false };
@@ -83,8 +114,9 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Empty(f.Sent); Assert.True(f.Reads > 0);
         f.Idle = true; f.Sessions.Change();
         await f.Pump.WhenIdleAsync();
-        Assert.Equal(["t", "t"], f.Sent);
-        Assert.Collection(f.SentText, text => Assert.Contains(first.ToString(), text), text => Assert.Contains(second.ToString(), text));
+        Assert.Equal(["t"], f.Sent);
+        Assert.Equal([first.ToString(), second.ToString()], DeliveryEnvelope.Parse("t", Assert.Single(f.SentText), f.Journal!.VerifyHandoff)
+            .Where(e => e.Header is not null).Select(e => e.Header!.Id));
         var reads = f.Reads;
         f.Clock.Advance(TimeSpan.FromSeconds(20));
         await f.Pump.WhenIdleAsync();
@@ -105,8 +137,9 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(1, f.Reads); Assert.Empty(f.Sent);
         release.SetResult();
         await f.Pump.WhenIdleAsync();
-        Assert.Equal(["t", "t"], f.Sent);
-        Assert.Collection(f.SentText, text => Assert.Contains(first.ToString(), text), text => Assert.Contains(second.ToString(), text));
+        Assert.Equal(["t"], f.Sent);
+        Assert.Equal([first.ToString(), second.ToString()], DeliveryEnvelope.Parse("t", Assert.Single(f.SentText), f.Journal!.VerifyHandoff)
+            .Where(e => e.Header is not null).Select(e => e.Header!.Id));
     }
 
     [Fact]
@@ -151,11 +184,110 @@ public sealed class DeliveryDispatchPumpTests
         var release = new TaskCompletionSource<ReplyResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         f.Sending = () => { entered.TrySetResult(); return release.Task; };
         f.Offer(); await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        f.Pump.BeginStop(); f.Offer(); f.Sessions.Change();
-        f.Clock.Advance(TimeSpan.FromSeconds(20));
-        Assert.Single(f.Sent);
-        release.SetResult(new(AnswerOutcome.Delivered)); await f.Pump.WhenIdleAsync();
+        f.Offer();
+        f.Pump.BeginStop();
+        var writes = f.Writes;
+        try
+        {
+            Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true).State);
+            Assert.Equal(writes, f.Writes);
+            f.Sessions.Change();
+            f.Clock.Advance(TimeSpan.FromSeconds(20));
+            Assert.Single(f.Sent);
+        }
+        finally { release.TrySetResult(new(AnswerOutcome.Delivered)); }
+        await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent); Assert.True(f.Lane.HasPending("t"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_pump_stopped_before_its_first_offer_refuses_without_opening_a_journal(bool urgent)
+    {
+        await using var f = new Fake();
+        f.Pump.BeginStop();
+        var status = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "body", () => true,
+            priority: urgent ? new("urgent", "stop stale work") : null);
+        Assert.Equal(DeliveryOfferState.Refused, status.State);
+        Assert.Contains("stopped", status.Reason);
+        Assert.Equal(0, f.Opens);
+        Assert.Equal(0, f.Writes);
+        Assert.False(f.Lane.HasPending("t"));
+        Assert.Empty(f.Sent);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stop_during_the_admission_fence_refuses_before_enqueue(bool urgent)
+    {
+        await using var f = new Fake();
+        Assert.Equal(LaneStatus.Ready, f.Lane.Resolve().Status);
+        var writes = f.Writes; var offered = 0;
+        f.Lane.Offered += _ => offered++;
+        var status = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "body",
+            () => { f.Pump.BeginStop(); return true; },
+            priority: urgent ? new("urgent", "stop stale work") : null);
+        Assert.Equal(DeliveryOfferState.Refused, status.State);
+        Assert.Contains("stopped", status.Reason);
+        Assert.Equal(writes, f.Writes);
+        Assert.Equal(0, offered);
+        Assert.False(f.Lane.HasPending("t"));
+        Assert.Empty(f.Sent);
+    }
+
+    [Fact]
+    public async Task Stopping_after_admission_does_not_revoke_the_handoff_fence()
+    {
+        await using var f = new Fake();
+        f.BeforeHandoff = () => { f.Pump.BeginStop(); return Task.CompletedTask; };
+        var id = f.Offer();
+        await f.Pump.WhenIdleAsync();
+        Assert.Single(f.Sent);
+        Assert.Equal(DeliveryOfferState.Delivered, f.Lane.Status(id, "t", new("agent"))!.State);
+    }
+
+    [Fact]
+    public async Task A_pump_fault_closes_admission_even_for_a_new_composition_on_the_same_host_run()
+    {
+        await using var f = new Fake { BeforeHandoff = () => throw new IOException("replier failed") };
+        var original = f.Offer();
+        await f.Pump.WhenIdleAsync();
+        Assert.Contains(f.Logs, line => line.Contains("lane pump failed (IOException)"));
+        Assert.Equal(DeliveryOfferState.Pending, f.Lane.Status(original, "t", new("agent"))!.State);
+        var writes = f.Writes;
+        f.Flag = false; f.Flag = true;
+        Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
+        Assert.Equal(writes, f.Writes);
+        await f.Pump.DisposeAsync();
+        await using var replacement = new Fake(f.Sessions);
+        Assert.Equal(DeliveryOfferState.Refused, replacement.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
+        Assert.Equal(0, replacement.Opens);
+        Assert.Empty(f.Sent);
+        Assert.Empty(replacement.Sent);
+    }
+
+    [Theory]
+    [InlineData("Pending")]
+    [InlineData("Delivered")]
+    [InlineData("Unconfirmed")]
+    public async Task Stopping_preserves_bound_prior_outcomes_but_not_permission_for_a_new_offer(string outcomeName)
+    {
+        var outcome = Enum.Parse<DeliveryOfferState>(outcomeName);
+        await using var f = new Fake { Idle = outcome != DeliveryOfferState.Pending,
+            Sending = () => Task.FromResult(new ReplyResult(outcome == DeliveryOfferState.Unconfirmed ? AnswerOutcome.Unconfirmed : AnswerOutcome.Delivered)) };
+        var id = f.Offer();
+        await f.Pump.WhenIdleAsync();
+        f.Pump.BeginStop();
+        var writes = f.Writes;
+        Assert.Equal(outcome, f.Lane.Offer(id, "t", new("agent"), "body " + id, () => false).State);
+        Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(id, "t", new("other"), "body " + id, () => true).State);
+        Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(id, "t", new("agent"), "different", () => true).State);
+        Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(id, "other", new("agent"), "body " + id, () => true).State);
+        Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
+        Assert.Equal(writes, f.Writes);
+        Assert.False(f.Lane.HasPending("other"));
     }
 
     [Theory]
@@ -202,5 +334,103 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(reads, f.Reads);
         f.Idle = true; f.Sessions.Change(); await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
+    }
+
+    [Fact]
+    public async Task A_refused_stop_leaves_the_pump_draining()
+    {
+        await using var f = new Fake();
+        var delivery = f.Gate.TryEnterDelivery()!;
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromMilliseconds(50), _ => { }) { StopHeld = f.Pump.BeginStop };
+        Assert.Null(await stops.PrepareStopAsync());
+        delivery.Dispose();
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        Assert.Single(f.Sent);
+    }
+
+    [Fact]
+    public async Task A_held_stop_lets_what_is_drained_stay_delivered_then_stops_the_pump()
+    {
+        await using var f = new Fake();
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        Assert.Single(f.Sent);
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(30), _ => { }) { StopHeld = f.Pump.BeginStop };
+        f.Idle = false;
+        var pending = f.Offer();
+        await f.Pump.WhenIdleAsync();
+        var lease = await stops.PrepareStopAsync();
+        Assert.NotNull(lease);
+        lease.Dispose();
+        var writes = f.Writes;
+        var refused = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true);
+        Assert.Equal(DeliveryOfferState.Refused, refused.State);
+        Assert.Contains("stopped", refused.Reason);
+        Assert.Equal(writes, f.Writes);
+        await f.Pump.WhenIdleAsync();
+        Assert.Single(f.Sent);
+        Assert.True(f.Lane.HasPending("t"));
+        Assert.Equal(DeliveryOfferState.Pending, f.Lane.Offer(pending, "t", new("agent"), "body " + pending, () => true).State);
+        await f.Pump.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task The_stop_hook_waits_for_the_fence_and_never_runs_for_a_refused_restart()
+    {
+        await using var f = new Fake();
+        var held = 0;
+        var delivery = f.Gate.TryEnterDelivery()!;
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(30), _ => { }) { StopHeld = () => held++ };
+        var token = stops.RestartToken();
+        var stopping = stops.PrepareStopAsync();
+        Assert.False(stops.TryCommitRestart(token, () => { }));
+        Assert.False(stopping.IsCompleted);
+        Assert.Equal(0, held);
+        delivery.Dispose();
+        using var lease = await stopping;
+        Assert.NotNull(lease);
+        Assert.Equal(1, held);
+    }
+
+    [Fact]
+    public async Task A_stop_hook_that_throws_never_refuses_the_stop()
+    {
+        await using var f = new Fake();
+        var logs = new List<string>();
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(30), logs.Add) { StopHeld = () => throw new InvalidOperationException("boom") };
+        using var lease = await stops.PrepareStopAsync();
+        Assert.NotNull(lease);
+        Assert.Contains(logs, line => line.Contains("lane pump"));
+    }
+
+    [Fact]
+    public async Task A_committed_restart_stops_the_pump_before_the_handover()
+    {
+        await using var f = new Fake();
+        var order = new List<string>();
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(30), _ => { }) { StopHeld = () => order.Add("pump") };
+        Assert.True(stops.TryCommitRestart(stops.RestartToken(), () => order.Add("handover")));
+        Assert.Equal(["pump", "handover"], order);
+    }
+
+    // Program's top-level code cannot be called from a test, so this pins the S6 wiring itself (#4519): the hook is set after the composition
+    // exists, and the pump is declared after the composition so it is disposed first when the host run ends.
+    [Fact]
+    public void The_host_sets_the_stop_hook_after_building_the_lane_and_disposes_the_pump_before_the_composition()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var source = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")).ReplaceLineEndings("\n");
+        // Commented-out code is not wiring.
+        var program = Regex.Replace(source, @"(?s:/\*.*?\*/)|(?m:^[ \t]*//.*$)", "");
+        int At(string pattern) => Assert.Single(Regex.Matches(program, pattern, RegexOptions.Multiline)).Index;
+        int Line(string statement) => At(@"^[ \t]*" + Regex.Escape(statement));
+        var created = At(@"LiteComposition\.Create\(");
+        var hook = Line("plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();");
+        var composition = Line("using var laneComposition = liteDeliver.Composition;");
+        var pump = Line("await using var lanePump = liteDeliver.Pump;");
+        Assert.True(created < hook && hook < composition && composition < pump);
+        Assert.True(Line("startGate.Serving();") < Line("lanePump?.Start();"));
+        // The one assignment: a later one (null, or another hook) would replace it.
+        At(@"\bStopHeld\s*(\?\?|\+|-)?=(?!=)");
     }
 }

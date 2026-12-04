@@ -31,7 +31,7 @@ public sealed class AgentPolicyTests
             "local": { "read": "any", "reply": "forced-ask", "gate": "quiet", "allowAllTargets": { "workspaces": "same" },
                        "launch": { "workspaces": "approved", "permissions": "ask", "agents": ["copilot"], "profiles": [] } },
             "remote": { "fromMachines": "any", "read": "agent-launched", "coordinationGroups": { "maxHours": 8, "perMemberPerDay": 100, "perGroupPerMinute": 5 } },
-            "exclude": { "sessions": ["s1"], "workspaces": ["private"] } },
+            "exclude": { "sessions": ["11111111-2222-3333-4444-555555555555"], "workspaces": ["private"] } },
           "limits": { "maxDepth": 2, "perPairPerMinute": 4 }, "label": "none" } }
         """);
         var a = s.Agents;
@@ -48,6 +48,21 @@ public sealed class AgentPolicyTests
         Assert.Equal(["private"], a.ExcludedWorkspaces);
         Assert.Equal((2, 4, 20), (a.Limits.MaxDepth, a.Limits.PerPairPerMinute, a.Limits.ConversationMessages));
         Assert.Equal("none", a.Label);
+    }
+
+    [Fact]
+    public void Resume_roles_are_off_unless_the_person_lists_valid_role_names()
+    {
+        Assert.Empty(Parse("""{ "agents": { "enabled": true } }""").Agents.ResumeRoles);
+        var listed = Parse("""{ "agents": { "enabled": true, "resume": { "roles": ["quality-lead", "sre"] } } }""");
+        Assert.Empty(listed.AgentsProblems);
+        Assert.Equal(["quality-lead", "sre"], listed.Agents.ResumeRoles);
+        foreach (var bad in new[] { "\"roles\": [\"a b\"]", "\"roles\": \"sre\"", "\"roles\": [1]", "\"who\": []" })
+        {
+            var s = Parse("{ \"agents\": { \"enabled\": true, \"resume\": { " + bad + " } } }");
+            Assert.NotEmpty(s.AgentsProblems);
+            Assert.Empty(s.Agents.ResumeRoles);
+        }
     }
 
     [Theory]
@@ -136,5 +151,45 @@ public sealed class AgentPolicyTests
     {
         var s = Parse("{\"agents\":{\"inbound\":{\"local\":{\"launch\":{\"workspaces\":\"approved\",\"permissions\":\"ask\",\"allowAllLaunch\":" + value + "}}}}}");
         Assert.Equal(expected, s.Agents.InboundLocal.Launch?.AllowAllLaunch ?? false);
+    }
+    // #2770: fleet launch limits (the dispatcher's route) are owner-set in config.json only, default 8 an hour and 6 live, raisable to a hard ceiling of 60.
+    [Fact]
+    public void The_fleet_limits_default_to_8_an_hour_and_6_live_and_the_route_is_off()
+    {
+        var s = Parse("""{ "agents": { "enabled": true } }""");
+        Assert.Equal((8, 6), (s.Agents.Limits.Launch.FleetPerHour, s.Agents.Limits.Launch.LiveFleetWorkers));
+        Assert.False(s.Agents.FleetLaunchEnabled);
+        Assert.Empty(s.AgentsProblems);
+    }
+
+    [Fact]
+    public void The_owner_can_raise_the_fleet_limits_and_a_value_above_60_is_clamped_to_60()
+    {
+        var s = Parse("""{ "agents": { "enabled": true, "fleetLaunch": { "enabled": true }, "limits": { "fleetPerHour": 20, "liveFleetWorkers": 70 } } }""");
+        Assert.True(s.Agents.FleetLaunchEnabled);
+        Assert.Equal((20, 60), (s.Agents.Limits.Launch.FleetPerHour, s.Agents.Limits.Launch.LiveFleetWorkers));
+        // A clamp is not a problem: a problem turns the whole agents policy, and so the route, off.
+        Assert.Empty(s.AgentsProblems);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-3")]
+    [InlineData("2.5")]
+    [InlineData("\"many\"")]
+    [InlineData("null")]
+    public void A_fleet_limit_that_is_not_a_whole_number_from_1_is_the_default_never_unlimited(string value)
+    {
+        var s = Parse("{ \"agents\": { \"limits\": { \"fleetPerHour\": " + value + ", \"liveFleetWorkers\": " + value + " } } }");
+        Assert.Equal((8, 6), (s.Agents.Limits.Launch.FleetPerHour, s.Agents.Limits.Launch.LiveFleetWorkers));
+        Assert.Empty(s.AgentsProblems);
+    }
+
+    [Fact]
+    public void An_unknown_fleetLaunch_key_is_said_and_ignored_and_the_route_stays_off()
+    {
+        var s = Parse("""{ "agents": { "fleetLaunch": { "enabled": "yes", "maxInFlight": 60 } } }""");
+        Assert.False(s.Agents.FleetLaunchEnabled);
+        Assert.Contains(s.AgentsProblems, p => p.Contains("fleetLaunch"));
     }
 }

@@ -12,9 +12,13 @@ namespace AgentBridge.Host;
 
 public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, string Name, string Workspace, string Agent,
     string? Target = null, string? Model = null, string? LaunchProfile = null, string? Effort = null, string? Context = null,
-    string? Permissions = null, bool Isolated = false, string? Prompt = null);
+    string? Permissions = null, bool Isolated = false, string? Prompt = null, string? DisplayRole = null);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
-    bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null);
+    bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Target { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? PlacementReason { get; init; }
+}
 internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject Subject, string Binding,
     GrantDocument? Grant = null, LaunchRequest? Request = null, LaunchOptions? Offered = null, FleetLaunchReceipt? Replay = null,
     GrantCaps? Caps = null)
@@ -24,13 +28,20 @@ internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject S
 internal sealed class FleetLaunchDenied(string reason) : InvalidOperationException(reason);
 
 public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string?> account, string device,
-    AgentCredentials credentials, ISessionLauncher launcher)
+    AgentCredentials credentials, ISessionLauncher launcher, ProfileDisk? disk = null)
 {
     readonly GrantStore store = new(folder, key, new(folder), new([], [], [], [], [], [], [], []));
     readonly GrantCounters counters = new(new(folder, key, new(folder), new([], [], [], [], [], [], [], [])));
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     { PropertyNameCaseInsensitive = false, NumberHandling = JsonNumberHandling.Strict,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true };
+
+    // A request that does not parse is left to the local path, which refuses and audits it.
+    internal static FleetLaunchInput? TryParse(JsonElement data)
+    {
+        try { return Parse(data); }
+        catch (Exception e) when (e is FleetLaunchDenied or JsonException) { return null; }
+    }
 
     internal static FleetLaunchInput Parse(JsonElement data)
     {
@@ -41,7 +52,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || string.IsNullOrWhiteSpace(input.Name) || string.IsNullOrWhiteSpace(input.Workspace)
             || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
             || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
-            || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile))
+            || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
+            || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null)
         { throw new FleetLaunchDenied("bad-argument"); }
         return input;
     }
@@ -78,7 +90,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         return context with { Caps = effective.Caps, Request = new LaunchRequest { Request = input.Request.ToString("D"), Agent = input.Agent,
             Workspace = input.Workspace, FleetName = input.Name, Model = effective.Model, Effort = effective.Effort,
             Context = effective.Context, Profile = input.Agent == "agency" ? effective.Profile : null,
-            Permissions = effective.Permission, Prompt = input.Prompt } };
+            Permissions = effective.Permission, Prompt = input.Prompt, DisplayRole = input.DisplayRole } };
     }
     EffectiveLaunch Evaluate(FleetLaunchContext context, string session)
     {
@@ -87,10 +99,12 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (problem is not null || settings.SectionProblems.Any()) { throw new FleetLaunchDenied("policy"); }
         if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled)
         { throw new FleetLaunchDenied("kill-switch"); }
+        // Under 1 GiB free on the profile's disk (agent-launch-scope.md section 11); free space that cannot be read allows the launch.
+        if ((disk ?? credentials.FleetGrant.Disk).Refusal() is not null) { throw new FleetLaunchDenied("diskLow"); }
         var inbound = settings.Agents.InboundLocal.Launch;
         var agent = context.Offered!.Agents.SingleOrDefault(a => a.Id == input.Agent);
         if (inbound is null || agent is null || !inbound.Agents.Contains(input.Agent)
-            || settings.Agents.ExcludedSessions.Contains(session) || settings.Agents.ExcludedSessions.Contains(input.Name)
+            || settings.Agents.Excludes(session)
             || settings.Agents.ExcludedWorkspaces.Contains(input.Workspace)) { throw new FleetLaunchDenied("scope"); }
         if (input.Target is not null && input.Target != device && input.Target != "agent_bridge_" + device[..16])
         { throw new FleetLaunchDenied("target-offline"); }
@@ -170,7 +184,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal static FleetLaunchReceipt Receipt(FleetLaunchContext? context, LaunchResult result, FleetLaunchInput? input, string? reason) =>
         new((input ?? context?.Input)?.Request ?? Guid.Empty, (input ?? context?.Input)?.Grant ?? Guid.Empty, context?.Grant?.Generation ?? 0,
             result, null, false, null, context?.Caps, reason);
-    static string Reason(LaunchResult result) => result.Reason is "scope" or "policy" or "kill-switch" ? result.Reason
+    static string Reason(LaunchResult result) => result.Reason is "scope" or "policy" or "kill-switch" or "diskLow" ? result.Reason
         : result.Reason is { } reason && reason.StartsWith("grant-", StringComparison.Ordinal) ? reason
         : result.Reason?.Contains("audit", StringComparison.OrdinalIgnoreCase) == true ? "audit-unavailable"
         : result.Reason?.Contains("fleetName", StringComparison.Ordinal) == true ? "name-gate" : "policy";
