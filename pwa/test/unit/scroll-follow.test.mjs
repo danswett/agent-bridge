@@ -231,12 +231,15 @@ test('a smooth jump ends following the end: landing with or without scrollend, a
     const follow = new ScrollFollow(pane);
     t.after(() => follow.dispose());
     at(pane, 300);
-    follow.jump('smooth');
+    const moved = [];
+    follow.jump('smooth', () => moved.push(pane.scrollTop));
     at(pane, 600);
+    assert.deepEqual(moved, [300, 600], `${name}: guard starts before moving and follows each step`);
     if (grew) { pane.scrollHeight += 300; }
     at(pane, 900);
     if (scrollend) { pane.dispatchEvent(new Event('scrollend')); } else if (grew) { t.mock.timers.tick(1500); }
     assert.equal(pane.scrollTop, pane.scrollHeight - pane.clientHeight, `${name}: at the end there is now`);
+    assert.equal(moved.at(-1), pane.scrollTop, `${name}: guard restarts at the actual landing`);
     pane.scrollHeight += 120;
     follow.after();
     assert.deepEqual([follow.away, pane.scrollTop], [false, pane.scrollHeight - pane.clientHeight], `${name}: and following it`);

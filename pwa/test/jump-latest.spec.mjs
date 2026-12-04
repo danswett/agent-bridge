@@ -14,7 +14,7 @@ const turn = (i) => ({
   partsMore: 0, truncated: false, unreadable: false,
 });
 
-async function session(page) {
+async function session(page, preload = true, count = N) {
   await page.goto('?demo=1&static=1');
   await page.waitForSelector('html[data-demo-ready]');
   await page.evaluate(({ ID, turns }) => {
@@ -26,9 +26,10 @@ async function session(page) {
       startedAt: turns[0].at, updatedAt: latest.at, statusSince: latest.at,
       activity: { turn: latest.id, responseTurn: latest.id, turnCount: turns.length, userMessage: latest.prompt.text, response: latest.parts[0].text },
     });
-  }, { ID, turns: Array.from({ length: N }, (_, i) => turn(i + 1)) });
+  }, { ID, turns: Array.from({ length: count }, (_, i) => turn(i + 1)) });
   const v = await open(page, ID);
   await expect(v.locator('.history-turn').nth(2)).toBeVisible();
+  if (!preload) { await settle(v); return v; }
   // Older history loads (by a wheel) as the reader nears the top and moves the view: load it first.
   for (let i = 0; i < 3; i += 1) { await wheel(page, v, -100000); await page.waitForTimeout(600); }
   await wheel(page, v, 100000);
@@ -115,9 +116,15 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await page.mouse.wheel(0, -120);
       await settle(v);
       expect(before - (await top(v))).toBe(120);
+      const position = await top(v);
+      for (const extra of [{ ctrlKey: true }, { deltaX: 240 }]) {
+        expect(await pill(v).evaluate((el, extra) => el.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, cancelable: true, ...extra })), extra)).toBe(true);
+      }
+      expect(await top(v)).toBe(position);
     });
 
-    test('a message or a question arriving meanwhile is counted or said, without moving the view; choosing the pill scrolls smoothly to the end and goes', async ({ page }) => {
+    for (const reducedMotion of ['no-preference', 'reduce']) test(`a message or a question arriving meanwhile is counted or said, without moving the view; choosing the pill scrolls to the end and guards an existing question (${reducedMotion})`, async ({ page }) => {
+      await page.emulateMedia({ reducedMotion });
       const v = await session(page);
       await wheel(page, v, -Math.round((await client(v)) * 3));
       const at = await top(v);
@@ -138,7 +145,51 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await expect(pane(v).getByText(`Reply ${N + 2}.`)).toBeVisible();
       await expect(v.locator('.question-slot .answer')).toBeVisible();
       await expect(pill(v)).toBeHidden();
-      expect(await page.evaluate(() => window.__scrolls)).toMatchObject([{ behavior: 'smooth' }]);
+      expect(await page.evaluate(() => window.__scrolls)).toMatchObject([{ behavior: reducedMotion === 'reduce' ? 'auto' : 'smooth' }]);
+      await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
+      await wheel(page, v, -Math.round((await client(v)) * 3));
+      await page.waitForTimeout(1100);
+      expect(await pill(v).evaluate((el) => new Promise((resolve) => {
+        el.click();
+        requestAnimationFrame(() => {
+          const q = el.closest('.conversation').querySelector('.question-slot .question');
+          q.querySelector('.choice').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+          resolve({ guarded: q.hasAttribute('data-arriving'), answers: window.agentBridgeDemo.host.answerLog.length });
+        });
+      }))).toEqual({ guarded: true, answers: 0 });
+      await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
+      await v.locator('.question-slot .choice').evaluate((el) => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 })));
+      await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.host.answerLog.length)).toBe(1);
+    });
+
+    for (const input of ['wheel', 'touch']) test(`a ${input} over the pill scrolls and loads older history after a quiet interval`, async ({ page }) => {
+      const v = await session(page, false, N * 3);
+      await wheel(page, v, -Math.round((await client(v)) * 3));
+      await expect(pill(v)).toBeVisible();
+      const before = await v.locator('.history-turn').count();
+      await page.waitForTimeout(1100);
+      const preserved = await pill(v).evaluate((el, input) => {
+        if (input === 'wheel') { el.dispatchEvent(new WheelEvent('wheel', { deltaY: -100000, bubbles: true, cancelable: true })); return []; }
+        const sc = el.closest('.conversation').querySelector('.stream-scroll');
+        const native = [];
+        const gesture = (type, points) => el.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { touches: points.map(([clientX, clientY]) => ({ clientX, clientY })) }));
+        for (const events of [
+          [['touchstart', [[100, 100]]], ['touchmove', [[102, 103]]], ['touchend', []]],
+          [['touchstart', [[100, 100]]], ['touchmove', [[120, 101]]], ['touchmove', [[120, 200]]], ['touchend', []]],
+          [['touchstart', [[100, 100], [200, 100]]], ['touchmove', [[100, 200]]]],
+          [['touchstart', [[100, 100]]], ['touchmove', [[100, 200], [200, 200]]], ['touchmove', [[100, 300]]]],
+          [['touchstart', [[100, 100]]], ['touchend', []], ['touchmove', [[100, 200]]]],
+          [['touchstart', [[100, 100]]], ['touchcancel', []], ['touchmove', [[100, 200]]]],
+        ]) {
+          const at = sc.scrollTop;
+          native.push(events.every(([type, points]) => gesture(type, points)) && sc.scrollTop === at);
+        }
+        const touch = (type, y) => el.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { touches: type === 'touchend' ? [] : [{ clientX: 100, clientY: y }] }));
+        touch('touchstart', 100); touch('touchmove', 100000); touch('touchend', 100000);
+        return native;
+      }, input);
+      expect(preserved, 'taps, horizontal and multiple touches stay native; end and cancel reset the pan').toEqual(input === 'touch' ? Array(6).fill(true) : []);
+      await expect.poll(() => v.locator('.history-turn').count()).toBeGreaterThan(before);
     });
 
     test('a wheel moves the conversation exactly as far as it says, the pill appearing or not (#4243)', async ({ page }) => {

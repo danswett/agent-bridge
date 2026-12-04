@@ -125,13 +125,14 @@ export class ScrollFollow {
 
   // The "Jump to latest" pill: to the end, with what waits there drawn, and following it from there. A smooth scroll
   // is the person's to interrupt; one that lands (with scrollend or without it) hands the view back to following.
-  jump(behavior = 'auto') {
+  jump(behavior = 'auto', onMove = () => {}) {
     const el = this.element;
     this.following = true;
     this.resume();
     const ended = new AbortController();
     let release = () => {};
     const done = () => { ended.abort(); release(); };
+    onMove();
     this.scroll(() => {
       release = this.appScroll(() => {
         if (this.#pending.size) { this.#rejoin(); }
@@ -140,11 +141,11 @@ export class ScrollFollow {
     });
     // Over: it landed, it stopped (scrollend), or it has gone on too long. The end may have moved while it scrolled (a
     // reply grew below), so it carries on to the end there is now.
-    const finish = () => { done(); this.remember(); this.after(); };
+    const finish = () => { done(); this.remember(); this.after(); onMove(); };
     const atEnd = () => el.scrollHeight - el.clientHeight - el.scrollTop <= BOTTOM_TOLERANCE_PX;
     if (atEnd()) { finish(); return; }
     const { signal } = ended;
-    el.addEventListener('scroll', () => { if (atEnd()) { finish(); } }, { signal });
+    el.addEventListener('scroll', () => { onMove(); if (atEnd()) { finish(); } }, { signal });
     el.addEventListener('scrollend', finish, { signal });
     const limit = setTimeout(finish, JUMP_LIMIT_MS);
     signal.addEventListener('abort', () => clearTimeout(limit));
