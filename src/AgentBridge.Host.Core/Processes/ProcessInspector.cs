@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
+using System.Text.RegularExpressions;
 using AgentBridge.Protocol;
 using Microsoft.Win32.SafeHandles;
 
@@ -20,6 +21,12 @@ public interface IProcessInspector
     // The processes that have a file open, where the OS can say (Windows' Restart Manager);
     // empty elsewhere or when it cannot be read. Only ever asked, never acted on.
     IReadOnlyList<int> FileHolders(string path) => [];
+
+    // For a process that is one of Codex's own helper programs (Codex 0.172's codex-code-mode-host, which
+    // holds a session's thread lock for the terminal it runs under, #3644): the processes above it, nearest
+    // first, as far as each started no later than the one below. Empty for any other process, or where it
+    // cannot be read. Only ever asked, never acted on.
+    IReadOnlyList<int> CodexHelperAncestors(int pid) => [];
 
     // The same, and whether the list is known to be complete. Discovery can live with a
     // process it could not identify; deleting a worktree cannot, so the reclaimer asks this.
@@ -46,11 +53,16 @@ public sealed record AgentProcessObservation(IReadOnlyList<AgentProcess> Process
     // Codex executable that is listed too: a launcher (npx, bunx, pnpm dlx, a version manager's
     // shim), whose session, if any, is that executable. Empty where ancestry cannot be read.
     public IReadOnlySet<int> Launchers { get; init; } = new HashSet<int>();
+    // Of Claude's Processes, those Classify takes for a listed parent's searches: discovery holds
+    // nothing for them. Still in Processes, so worktree reclaim counts them as before.
+    public IReadOnlySet<int> SearchHelpers { get; init; } = new HashSet<int>();
+    // The exact shim generation behind a single real Copilot child, even though the shim is filtered out.
+    public IReadOnlyDictionary<int, AgentProcess> CopilotLauncherOf { get; init; } = new Dictionary<int, AgentProcess>();
 }
 
 // The real machine, on Windows, macOS and Linux. Only reads: it opens a process for
 // query-limited information and nothing more.
-public sealed class SystemProcessInspector : IProcessInspector
+public sealed partial class SystemProcessInspector : IProcessInspector
 {
     // Reading a command line costs a syscall on Windows and Linux, and a `ps` on macOS, so
     // each answer is kept against pid and start time: a pid alone is reused, and a
@@ -66,6 +78,23 @@ public sealed class SystemProcessInspector : IProcessInspector
     public IReadOnlyList<AgentProcess> GetAgentProcesses(AgentKind agent) => Scan(agent).Processes;
 
     public AgentProcessObservation Observe(AgentKind agent) => Scan(agent);
+
+    // Codex's own helper programs, which are named codex-* but are not the codex executable the host lists.
+    internal static bool IsCodexHelper(string? processName) =>
+        string.Equals(processName, "codex-code-mode-host", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(processName, "codex-windows-sandbox-setup", StringComparison.OrdinalIgnoreCase);
+
+    public IReadOnlyList<int> CodexHelperAncestors(int pid)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            if (!IsCodexHelper(process.ProcessName)) { return []; }
+            var started = new DateTimeOffset(process.StartTime.ToUniversalTime(), TimeSpan.Zero);
+            return AgentBridge.Hooks.Ancestry.ParentOf(pid) is { } parent ? Ancestors(parent, started, AgentBridge.Hooks.Ancestry.ParentOf, StartOf) : [];
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException) { return []; }
+    }
 
     public bool IsOwnChild(AgentProcess process) =>
         HostStarted.Value is { } started && StartedBy(process, Environment.ProcessId, started, AgentBridge.Hooks.Ancestry.ParentOf);
@@ -104,14 +133,11 @@ public sealed class SystemProcessInspector : IProcessInspector
         };
         if (name is null) { return new([], true); }
 
-        var listed = true;
         var listing = new List<ListedProcess>();
         var seen = new HashSet<int>();
-        foreach (var candidate in CandidateNames(name))
+        var running = RunningImages(agent, name, out var listed);
+        foreach (var (candidate, processes) in running)
         {
-            Process[] processes;
-            try { processes = Process.GetProcessesByName(candidate); }
-            catch (Exception e) when (e is InvalidOperationException or Win32Exception or PlatformNotSupportedException) { listed = false; continue; }
             foreach (var process in processes)
             {
                 using (process)
@@ -156,6 +182,47 @@ public sealed class SystemProcessInspector : IProcessInspector
         }
         return observation;
     }
+
+    // The running processes whose image is one this agent runs as, grouped by image, and whether they
+    // could all be listed. Codex's is asked for by every image on the machine, since the executable
+    // WinGet installs is named codex-x86_64-pc-windows-msvc.exe, which asking for "codex" never
+    // lists: a Codex launched from here then never appeared (#3644).
+    static List<(string Candidate, Process[] Processes)> RunningImages(AgentKind agent, string name, out bool listed)
+    {
+        listed = true;
+        var groups = new List<(string, Process[])>();
+        if (agent != AgentKind.Codex)
+        {
+            foreach (var candidate in CandidateNames(name))
+            {
+                try { groups.Add((candidate, Process.GetProcessesByName(candidate))); }
+                catch (Exception e) when (e is InvalidOperationException or Win32Exception or PlatformNotSupportedException) { listed = false; }
+            }
+            return groups;
+        }
+        Process[] all;
+        try { all = Process.GetProcesses(); }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception or PlatformNotSupportedException) { listed = false; return groups; }
+        foreach (var process in all)
+        {
+            string image;
+            try { image = process.ProcessName; }
+            catch (Exception e) when (e is InvalidOperationException or Win32Exception or NotSupportedException) { image = ""; }
+            if (IsCandidateImage(agent, name, image)) { groups.Add((image, [process])); } else { process.Dispose(); }
+        }
+        return groups;
+    }
+
+    // Whether a process image (its name without the extension) is one the agent runs as: its own
+    // executable, or a runtime an npm install runs it in. Codex's vendored binary too
+    // (codex-<arch>-<vendor>-<os>-<abi>, as WinGet installs it), but not its helper programs
+    // (codex-code-mode-host, codex-windows-sandbox-setup), which are named codex-* as well.
+    internal static bool IsCandidateImage(AgentKind agent, string name, string image) =>
+        CandidateNames(name).Contains(image, StringComparer.OrdinalIgnoreCase)
+        || (agent == AgentKind.Codex && VendoredCodexImage().IsMatch(image));
+
+    [GeneratedRegex("^codex-(x86_64|aarch64|arm64|i686|armv7)-[a-z0-9_.-]+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex VendoredCodexImage();
 
     // How far up an executable's ancestry a launcher is looked for: npx, a shell and the loader
     // between it and the executable are three; the hooks read as far.
@@ -227,6 +294,7 @@ public sealed class SystemProcessInspector : IProcessInspector
                 .Select(p => (Id: p.Parent!.Value, Child: p.StartedAt, Arguments: Arguments(p.CommandLine)))
                 .ToList()
             : [];
+        var copilotLaunchers = new Dictionary<int, AgentProcess>();
         foreach (var process in all)
         {
             var (candidate, id, started, commandLine, _, _) = process;
@@ -260,6 +328,11 @@ public sealed class SystemProcessInspector : IProcessInspector
             if (candidate is not ("node" or "bun") && started is { } launcherStarted && IsCopilotShim(commandLine)
                 && launched.Any(l => l.Id == id && l.Child is { } child && launcherStarted <= child && l.Arguments.SequenceEqual(Arguments(commandLine), StringComparer.Ordinal)))
             {
+                var children = all.Where(p => p.Candidate is not ("node" or "bun") && p.Parent == id).ToList();
+                if (children is [var cli] && cli.StartedAt is { } born && launcherStarted <= born
+                    && !string.IsNullOrWhiteSpace(cli.CommandLine) && !IsCopilotShim(cli.CommandLine)
+                    && Arguments(cli.CommandLine).SequenceEqual(Arguments(commandLine), StringComparer.Ordinal))
+                { copilotLaunchers[cli.Id] = new(id, started, commandLine); }
                 continue;
             }
             found.Add(new AgentProcess(id, started, commandLine));
@@ -282,7 +355,22 @@ public sealed class SystemProcessInspector : IProcessInspector
                 launchers.Add(above);
             }
         }
-        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers }, kept);
+        // Claude Code 2.1.330 runs ripgrep by starting its own executable again as `rg`, so every
+        // search was listed as one more Claude nothing accounts for, which held discovery (up to the
+        // grace) and refused node-id sends to Claude sessions. Nothing here proves who a process is:
+        // image and arguments are whatever its creator chose. It asks for the agent's own image, that
+        // shape, and a DIRECT parent listed for Claude (it need not be genuine, a session or accounted
+        // for) whose command line was read and lacks the full shape, and which started no later (a
+        // later one only has the parent's pid). Unknown or unmet, this rule does not exempt it.
+        // This is NOT a rule that Claude-shaped processes are fine: it loosens a safety hold for this
+        // one shape, and any proposal to widen it goes to the Chief first.
+        var searches = new HashSet<int>();
+        foreach (var child in kept.Where(p => agent == AgentKind.Claude && p.Candidate == name && CommandLine.IsClaudeSearchHelper(p.CommandLine)))
+        {
+            if (found.Any(p => p.Id == child.Parent && !string.IsNullOrWhiteSpace(p.CommandLine) && !CommandLine.IsClaudeSearchHelper(p.CommandLine)
+                && p.StartedAt <= child.StartedAt)) { searches.Add(child.Id); }
+        }
+        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, CopilotLauncherOf = copilotLaunchers }, kept);
     }
 
     // A command line's arguments without its program, which differs between a launcher and
@@ -770,6 +858,12 @@ public static partial class CommandLine
         var at = arguments.Count == 4 && IsRuntime(arguments[0]) ? 2 : arguments.Count == 3 ? 1 : -1;
         return at > 0 && arguments[at] == "auth" && arguments[at + 1] == "status";
     }
+
+    // The shape of Claude Code's search helper: the program given as exactly `rg`, then
+    // `--no-config`. What follows is the search's own flags, pattern and paths, so is not read. Only
+    // half the test: Classify also wants its image and its parent. This rule does not exempt another
+    // shape, as a later Claude Code may use.
+    public static bool IsClaudeSearchHelper(string? commandLine) => Split(commandLine) is ["rg", "--no-config", ..];
 
     // The probe's four options, each once, from first to the end.
     static bool ProbeOptions(IReadOnlyList<string> arguments, int first)

@@ -22,6 +22,7 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Bound(request, Session, Process);
         var reopened = Open();
         Assert.Equal(fleet, reopened.IsFleetWorker(Session, Process));
+        Assert.Equal(fleet, reopened.IsAgentLaunched(Session, Process));
         Assert.False(reopened.IsFleetWorker(Guid.NewGuid().ToString(), Process));
         Assert.False(reopened.IsFleetWorker(Session, Process with { Id = 701 }));
         Assert.False(reopened.IsFleetWorker(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
@@ -110,7 +111,7 @@ public sealed class FleetProvenanceTests : IDisposable
     }
 
     [Fact]
-    public void A_role_is_recorded_only_for_a_person_launch_or_a_launch_within_the_launching_sessions_own_role()
+    public void A_role_is_recorded_only_for_a_person_launch_never_for_a_new_launch_by_an_agent()
     {
         var store = Open();
         const string coordinator = "99999999-9999-4999-8999-999999999999", builder = "55555555-5555-4555-8555-555555555555";
@@ -123,7 +124,9 @@ public sealed class FleetProvenanceTests : IDisposable
         var reopened = Open();
         Assert.Equal("quality-lead", reopened.RoleFor("quality-lead", null));                      // a person's launch
         Assert.Null(reopened.RoleFor(null, null));
-        Assert.Equal("quality-lead", reopened.RoleFor("quality-lead", $"agent:m/{coordinator}")); // a coordinator within its own role
+        // Owner decision Nov 23 19:52 PT, item 2: NEW coordinator sessions need the owner's direct approval, so even a coordinator launching a
+        // child with its own role records none; a role survives only on the same session resumed in place (RoleKept).
+        Assert.Null(reopened.RoleFor("quality-lead", $"agent:m/{coordinator}"));
         Assert.Null(reopened.RoleFor("chief", $"agent:m/{coordinator}"));                          // never a higher or other role
         Assert.Null(reopened.RoleFor("quality-lead", $"agent:m/{builder}"));                       // a builder never records a coordinator role
         Assert.Null(reopened.RoleFor("quality-lead", "agent:m/11111111-1111-4111-8111-111111111111")); // an unknown session has none
@@ -163,7 +166,44 @@ public sealed class FleetProvenanceTests : IDisposable
     public void Missing_or_corrupt_launch_records_never_grant_fleet_authority()
     {
         Assert.False(Open().IsFleetWorker(Session, Process));
+        Assert.False(Open().IsAgentLaunched(Session, Process));
         File.WriteAllText(Path, "{");
         Assert.Throws<InvalidOperationException>(() => Open().IsFleetWorker(Session, Process));
+        Assert.Throws<InvalidOperationException>(() => Open().IsAgentLaunched(Session, Process));
+    }
+
+    [Fact]
+    public void Rebinding_preserves_both_person_launch_scope_and_an_unresolved_recovery_hold()
+    {
+        var request = Guid.NewGuid();
+        var store = Open();
+        store.Preparing(request, Session, "fleet", depth: 1, scope: "read+reply+launch", agentOrigin: true);
+        store.Bound(request, Session, Process);
+        Assert.True(store.HoldRecoveryTree(Session, Process, true));
+        var reopened = Open();
+        reopened.Bound(request, Session, Process);
+        Assert.True(Open().IsAgentLaunched(Session, Process));
+        Assert.Equal("read+reply+launch", Open().ScopeOf(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().Preparing(request, Session));
+        Assert.Throws<InvalidOperationException>(() => Open().Preparing(Guid.NewGuid(), Session, "fleet", supersedes: true));
+        Assert.Contains("1 live", Open().ReserveFleet(Guid.NewGuid(), "next", null, new(10, 1), DateTimeOffset.UtcNow, _ => null));
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public void Agent_origin_survives_restart_independently_of_credential_depth(bool agentOrigin, int depth)
+    {
+        Assert.False(Open().AgentOriginKept(Session));
+        var store = Open();
+        var request = Guid.NewGuid();
+        store.Preparing(request, Session, depth: depth, agentOrigin: agentOrigin);
+        Assert.False(Open().AgentOriginKept(Session));
+        store.Bound(request, Session, Process);
+        Assert.Equal(agentOrigin, Open().IsAgentLaunched(Session, Process));
+        Assert.Equal(agentOrigin, Open().AgentOriginKept(Session));
+        Assert.False(Open().IsAgentLaunched(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
+        store.Preparing(Guid.NewGuid(), Session, depth: 1);
+        Assert.False(Open().AgentOriginKept(Session));
     }
 }
