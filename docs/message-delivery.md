@@ -408,7 +408,34 @@ drop record survives a restart.
 The production scheduler is wired, but native queue qualification/submission remains unwired. All table entries remain
 Unknown: queueable generating sessions wait in the host; a positively idle session or the guarded
 Copilot background-only wait may use host Enter with a positively empty safe main input box.
-Worker protocol v2 refuses older key-plan headers; an older worker refuses v2 before any keys.
+Worker protocol v3 adds real Tab key records; mismatched worker headers refuse before any keys.
+
+### Shared native-input map (UNVERIFIED; not activated)
+`QueueSubmitPolicy.Inputs` owns the documented enqueue/steer/stop map. Qualification is
+separate per adapter and terminal: every Copilot/Codex entry is Unknown, and Claude's
+strict after-turn enqueue is Unsupported. No capability is made Verified by these mappings.
+
+| Adapter | Strict after-turn enqueue while working | Urgent action | Documented stop (never injected) |
+|---|---|---|---|
+| Copilot | Ctrl+Q; Kitty's Ctrl+Enter needs separate qualification/support | Enter, steer | Esc Esc, preserves queued work |
+| Codex | Tab (VK 0x09, not a pasted tab character) | Enter, steer | Unknown |
+| Claude | None: hold in the host until idle | Enter, tool-boundary input | Esc, preserves queued work |
+
+Sources checked Dec 3, 2026: Copilot CLI 1.0.120 built-in input guide ("Sending while
+the agent works"); [Codex source](https://github.com/openai/codex/blob/main/codex-rs/tui/src/bottom_pane/chat_composer.rs)
+(`submit_keys=Enter`, `queue_keys=Tab`, `handle_submission` queues the latter while running);
+[Claude interactive docs](https://code.claude.com/docs/en/interactive-mode#when-claude-code-sends-what-you-queued)
+(plain queued messages can be consumed within the same turn, so they are not strict after-turn).
+Ctrl+C is never an input action: it drops Copilot's queue and can terminate Codex.
+The stop column is descriptive, not an executable plan. Enqueue never appends Enter.
+
+The current lane remains Copilot-only and uses L1's shared composer/idle verdict at
+admission and final fences. Unknown capability holds normal working sessions in the host,
+then sends Enter only when safely ready; urgent stays guarded Enter steer, not interrupt.
+Codex Lite admission stays refused pending approved Azure qualification and its fenced
+delivery/queued-confirmation integration. Claude's separate opt-in legacy `claudeBusyQueue`
+retains its documented tool-boundary semantics; it is not this strict native-queue path.
+No live qualification, flag-default change, or native capability advertisement is included.
 - **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one prefix
   submission at a time via `DeliveryGate`, under the burst budget above. The prefix preserves class
   precedence (owner, system, agent), then arrival within each class; every selected member's current
