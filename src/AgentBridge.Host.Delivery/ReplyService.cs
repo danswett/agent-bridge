@@ -241,9 +241,8 @@ public sealed partial class ReplyService : ISessionReplier
             request.Intent == ReplyIntent.Steer);
         var result = await requests.Once(key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log), t => DeliverAsync(request, key, peer ?? "", t), settled =>
             log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}"),
-            owner: owner, foreign: () => Task.FromResult(request.Clear is null
-                ? Refused("the request belongs to another sender, target or authorization; use a new request") with { KeyDisposition = ReplyKeyDisposition.NoKeysSent }
-                : Refused("the request belongs to another sender, target or authorization; no remembered outcome can be disclosed; check the original reply before sending again")));
+            owner: owner, foreign: () => Task.FromResult(
+                Refused("the request belongs to another sender, target or authorization; no remembered outcome can be disclosed; check the original reply before sending again")));
         return authority is not null && !authority.Current()
             ? Refused(Revoked) with { KeyDisposition = result.KeyDisposition } : result;
     }
@@ -1114,7 +1113,7 @@ public sealed partial class ReplyService : ISessionReplier
         {
             Refusal = occupied ? ReplyRefusal.Occupied : ReplyRefusal.ComposerUnverified,
             // Marked clearable when the host could clear this box: one row that fits whole (the clear's own rule). The policy and the device decide who is offered it.
-            Input = occupied && person ? ComposerInput.From(box!.Content) is var input ? input with { Clearable = box.Lines == 1 && !input.Truncated } : null : null,
+            Input = occupied && person ? ComposerInput.From(box!.Content) is var input ? input with { Clearable = !box.Working && box.Lines == 1 && !input.Truncated } : null : null,
         };
     }
 

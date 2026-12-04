@@ -18,7 +18,7 @@ public sealed class ReplyClearTests
 {
     const string Id = "99999999-9999-4999-8999-999999999999";
 
-    [Theory]
+    [Theory, Trait("Category", "Network")]
     [InlineData(false, "same")]
     [InlineData(true, "same")]
     [InlineData(false, "reconnect")]
@@ -360,14 +360,18 @@ public sealed class ReplyClearTests
         Assert.DoesNotContain("handoffText", JsonSerializer.Serialize(request, ProtocolJson.Options));
     }
 
-    [Fact]
-    public async Task A_reply_refused_for_a_full_copilot_box_shows_the_box_and_marks_a_one_row_box_clearable_for_a_person()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_reply_refused_for_a_full_copilot_box_shows_the_box_but_offers_clear_only_when_not_working(bool working)
     {
         await using var h = await Harness.Create(); h.Draft = "rerun the tests";
+        if (working) h.Footer = "Working \u00B7 ctrl+c interrupt";
         var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true });
         Assert.Equal((AnswerOutcome.Refused, ReplyRefusal.Occupied), (result.Outcome, result.Refusal));
         Assert.Equal(("rerun the tests", ComposerInput.From("rerun the tests").Digest), (result.Input!.Text, result.Input.Digest));
-        Assert.True(result.Input!.Clearable);
+        Assert.Equal(!working, result.Input!.Clearable);
+        Assert.Equal(0, h.Clears);
         Assert.Equal(0, h.Replies);
     }
 
@@ -562,11 +566,21 @@ public sealed class ReplyClearTests
     [InlineData("generation")]
     [InlineData("verifier")]
     [InlineData("draft-source")]
+    [InlineData("clear-omitted")]
     public async Task A_clear_replay_never_discloses_escrow_to_another_sender_target_or_authority(string change)
     {
         await using var h = await Harness.Create();
+        using var machine = P256KeyPair.Generate();
+        using var phone = P256KeyPair.Generate();
         var authorized = true;
         var request = h.Request() with { IntentSource = () => authorized ? ReplyIntent.Steer : ReplyIntent.Unknown };
+        request = request with { Clear = SignedCommands.Sign(phone, machine.Public, new CommandBody
+        {
+            V = 1, Action = ReplyClear.Action, Request = request.Request,
+            Principal = new() { Kind = "user", Device = "person-a" },
+            Target = new() { Machine = "host", Session = Id, Shown = ComposerInput.From(h.Draft).Digest }, To = "host",
+            IssuedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds(),
+        }) };
         Assert.Equal(AnswerOutcome.Delivered, (await h.Replier.ReplyAsync(request, "person-a")).Outcome);
         var peer = "person-a";
         switch (change)
@@ -578,10 +592,14 @@ public sealed class ReplyClearTests
             case "generation": request = request with { IntentSource = () => ReplyIntent.Steer }; break;
             case "verifier": request = request with { ClearConfirmation = _ => null }; break;
             case "draft-source": request = request with { ClearDraftSource = () => h.Draft }; break;
+            case "clear-omitted": request = request with { Clear = null, ClearConfirmation = null, ClearDraftSource = null }; break;
         }
         var result = await h.Replier.ReplyAsync(request, peer);
         Assert.Equal(AnswerOutcome.Refused, result.Outcome);
         Assert.Null(result.Cleared);
+        Assert.Null(result.Input);
+        Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
+        Assert.DoesNotContain("use a new request", result.Reason);
         Assert.Equal(1, h.Clears);
         Assert.Equal(1, h.Replies);
     }

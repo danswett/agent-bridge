@@ -617,11 +617,11 @@ in the typing slot**), then runs the guarded clear of the foundation. `replies.c
 **The draft source is the screen (the owner's option A).** The draft is the box as the typing slot's screen read shows it. The one loss is
 **outer whitespace**: trailing spaces cannot be told from the row's padding, so leading and trailing spaces are not kept. The digest, the text
 a client shows to confirm, and the returned `cleared` text are all that same text, so a person confirms exactly what is deleted as shown. Interior
-spaces are kept. Everything else the foundation requires stays: Copilot, person intent, one row, at most 500 escaped characters, rows pinned to
+spaces are kept. Clear is not offered for a visibly working box; its draft is still shown. Everything else the foundation requires stays: Copilot, person intent, one row, at most 500 escaped characters, rows pinned to
 the keys, two empty reads. The local pipe, MCP, Lite and Home Assistant lose any `clear` and cannot supply a confirmation or a draft.
 
 A byte-identical signed resend on the same current person-pin generation returns the original outcome and `cleared` without another
 clear or reply, including while the first attempt is pending. Fresh ingress/verifier callbacks do not change that identity. The host
 revalidates the pin generation, person intent, policy, device approval and signed command before lookup and before returning draft text;
 revocation or a changed sender, target or wire request discloses no remembered draft.
-An expired signature also discloses nothing; a denied clear replay does not claim that no earlier keys went or advise a new-request resend.
+An expired signature also discloses nothing; a foreign replay, even with `clear` omitted, does not claim that no earlier keys went or advise a new-request resend.
