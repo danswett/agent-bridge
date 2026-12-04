@@ -1,0 +1,67 @@
+using AgentBridge.Host.Delivery.AgentReplies;
+using AgentBridge.Host.Delivery.Copilot;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host.Delivery;
+
+public sealed record SubmitScreen(CopilotInputBox? Box, string? Problem, bool Seen, CopilotInputBoxState? State)
+{
+    public bool? Empty => Box is not null ? true :
+        State is { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal, Content.Length: > 0 } ? false : null;
+    public string Footer => State is not { Main: true } ? "unknown" :
+        State.BackgroundWait ? "background-wait" : State.BackgroundOnly ? "stop-agents" : State.Working ? "turn" : "idle";
+    public (bool? Idle, bool? Empty) Readings(Session session) =>
+        (State is null ? null : SubmitGuard.Ready(session, State), Empty);
+}
+
+public static class SubmitGuard
+{
+    public static SubmitScreen ReadCopilot(IReadOnlyList<string> rows)
+    {
+        var (box, problem, seen, state) = CopilotInputBoxReader.Read(rows);
+        return new(box, problem, seen, state);
+    }
+
+    public static bool BackgroundWaitCandidate(Session session) =>
+        session is { Agent: AgentKind.Copilot, Question: null, Status: SessionStatus.Idle or SessionStatus.Working } &&
+        session.Activity.Background is { Agents: > 0 } or { Shells: > 0 };
+
+    public static bool Ready(Session session, CopilotInputBoxState? screen, bool allowWorkingWait = true) =>
+        session.Agent == AgentKind.Copilot && session.Question is null && screen is not null &&
+        (session.Status == SessionStatus.Idle && (!screen.Working || BackgroundWaitCandidate(session) && screen.BackgroundOnly) ||
+            allowWorkingWait && BackgroundWaitCandidate(session) && screen.BackgroundWait);
+
+    // The same evidence admitted before typing must survive up to both the paste and submit key.
+    public static ScreenRowCheck[] IdleChecks(CopilotInputBoxState? screen, int footer) =>
+        screen?.BackgroundWait == true ? CopilotInputBoxReader.BackgroundWaitChecks(footer) :
+        screen?.BackgroundOnly == true ? CopilotInputBoxReader.BackgroundOnlyChecks(footer) :
+        [new(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)];
+
+    public static ReplyRefusal? ComposerRefusal(AgentKind agent, Composer box, bool strictClaude = false) =>
+        (agent == AgentKind.Claude && (strictClaude || box.Labeled) || agent == AgentKind.Codex) && !box.Empty ? ReplyRefusal.Occupied :
+        Invisible.First(box.Content) is '/' or '!' ? ReplyRefusal.Other : null;
+
+    public static bool ComposerReady(AgentKind agent, Composer box, bool strictClaude = false) =>
+        ComposerRefusal(agent, box, strictClaude) is null;
+
+    public static string Cause(bool? idle, bool? empty) =>
+        idle == false ? "busy" : empty == false ? "composerNotEmpty" : "other";
+}
+
+public sealed class SubmitDeferralLog(TimeProvider time, Action<string> log)
+{
+    readonly Dictionary<string, long> logged = new(StringComparer.Ordinal);
+
+    public void Note(string session, bool? idle, bool? empty, string footer)
+    {
+        if (idle == true && empty == true) { return; }
+        lock (logged)
+        {
+            if (logged.TryGetValue(session, out var last) && time.GetElapsedTime(last) < TimeSpan.FromMinutes(1)) { return; }
+            logged[session] = time.GetTimestamp();
+        }
+        static string Reading(bool? value) => value?.ToString().ToLowerInvariant() ?? "unknown";
+        var target = string.Concat(session.Take(64).Where(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'));
+        log($"submit deferred: target {target} reason={SubmitGuard.Cause(idle, empty)} idle={Reading(idle)} composerEmpty={Reading(empty)} footer={footer}");
+    }
+}

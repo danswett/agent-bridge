@@ -326,7 +326,7 @@ arrived as about 300 typed and a `[Pasted text]` block, and one of 4514 lost its
 the host wrote whole, in one `WriteConsoleInput`). Replies, Lite and relay messages alike are therefore
 typed as chunks of at most 100 UTF-16 units (`AgentReply.ChunkUnits`, never ending inside a surrogate
 pair), 40 ms apart (`ChunkPauseMs`), the Enter only on the last. They go to the worker as one plan
-(`agent-bridge-keys 2`, unchanged: each chunk is a `send` with its pause), the screen check on the first
+(`agent-bridge-keys 3`: each chunk is a `send` with its pause), the screen check on the first
 send only. 4500 characters took about 3 s and arrived whole in the probe below. Copilot and Codex are
 typed as before, and a reply of 100 units or fewer is one send. Bracketed paste was not used: Claude
 would hold a `[Pasted text]` placeholder, and the recorded prompt could no longer be matched to the

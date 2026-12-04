@@ -63,12 +63,49 @@ public sealed class PublicFleetStatsTests
         foreach (var s in Enumerable.Range(16, 5).Select(n => Session(n, "builder", "waiting"))) { sessions.Add(s); }
         foreach (var n in Enumerable.Range(21, 5))
         {
-            var missing = Session(n); missing.Remove("displayRole");
+            var missing = Session(n, state: "waiting"); missing.Remove("displayRole");
             missing["name"] = "builder lead reviewer"; missing["sessionRole"] = "lead";
             sessions.Add(missing);
         }
         var result = Reduce(rec);
         Assert.Equal(new PublicRoleCounts(0, 5, 5), result.ByRole);
+        Assert.Equal("available", result.State);
+    }
+
+    [Theory]
+    [InlineData(0, null)]
+    [InlineData(3, null)]
+    [InlineData(0, "lead")]
+    [InlineData(3, "one-shot")]
+    public void A_working_session_without_a_display_role_makes_counts_unavailable(int known, string? sessionRole)
+    {
+        var rec = Record(known);
+        var missing = Session(known + 1);
+        missing.Remove("displayRole");
+        missing["name"] = "SG Builder secret-session-name";
+        if (sessionRole is not null) { missing["sessionRole"] = sessionRole; }
+        rec["sessions"]!.AsArray().Add(missing);
+
+        var result = Reduce(rec);
+
+        Assert.Equal(PublicFleetStats.Missing(), result);
+        Assert.Equal(PublicFleetStats.Serialize(PublicFleetStats.Missing()), PublicFleetStats.Serialize(result));
+    }
+
+    [Theory]
+    [InlineData("waiting")]
+    [InlineData("idle")]
+    [InlineData("ending")]
+    public void A_nonworking_session_without_a_display_role_does_not_hide_known_counts(string state)
+    {
+        var rec = Record(2);
+        var missing = Session(3, state: state);
+        missing.Remove("displayRole");
+        rec["sessions"]!.AsArray().Add(missing);
+
+        var result = Reduce(rec);
+
+        Assert.Equal(new PublicRoleCounts(2, 0, 0), result.ByRole);
         Assert.Equal("available", result.State);
     }
 

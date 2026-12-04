@@ -208,10 +208,7 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
                 JsonSerializer.SerializeToElement(request), ct);
         }
         var l = Volatile.Read(ref now) ?? throw new LitePeerOfflineException("not connected to the relay");
-        SecureChannel ch;
-        try { ch = await l.Hub.OpenAsync(peerId, TimeSpan.FromSeconds(10)); }
-        catch (IOException e) { throw new LitePeerOfflineException(e.Message); }
-        try
+        return await SendAfterOpenAsync(l.Hub.OpenAsync(peerId, TimeSpan.FromSeconds(10)), async ch =>
         {
             // The opened channel is judged by the same rule the receiver uses; nothing is sent to a peer it refuses.
             var c = LiteChannel.Of(ch);
@@ -219,7 +216,38 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
             var response = await ch.RequestAsync(LiteReceiver.Op, request, TimeSpan.FromSeconds(10), ct);
             if (!response.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True) { return new LiteAck("refused", "peerError", "", 0); }
             return response.GetProperty("result").Deserialize<LiteAck>() ?? throw new JsonException("empty acknowledgement");
+        }, ch => l.Hub.CloseAsync(ch), ct);
+    }
+
+    internal static async Task<LiteAck> SendAfterOpenAsync<T>(
+        Task<T> opening, Func<T, Task<LiteAck>> send, Func<T, Task> close,
+        CancellationToken ct, Action<AggregateException>? faultObserved = null)
+    {
+        async Task<LiteAck> SendOpenedAsync()
+        {
+            T channel;
+            try { channel = await opening; }
+            catch (IOException e) { throw new LitePeerOfflineException(e.Message); }
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                return await send(channel);
+            }
+            finally { await close(channel); }
         }
-        finally { await l.Hub.CloseAsync(ch); }
+
+        var sending = SendOpenedAsync();
+        try { return await sending.WaitAsync(ct); }
+        finally
+        {
+            // Opening cannot be cancelled. Its eventual channel must close, and faults after
+            // the caller stops waiting must still be observed even without a test callback.
+            _ = sending.ContinueWith(t =>
+            {
+                var failure = t.Exception!;
+                faultObserved?.Invoke(failure);
+            }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted |
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
     }
 }

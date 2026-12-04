@@ -44,6 +44,15 @@ fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the ag
 
 ## Request ids
 
+The dormant recovery foundation records positive agent-launch origin separately
+from credential depth, including across restart and proven-origin resume. Its
+durable tree holds and held-process-tree helpers are preparation only: no end
+path invokes them, and existing end behavior is unchanged. Recovery for errored
+or hung sessions in https://github.com/danswett/agent-bridge/issues/5137 remains
+unshipped until the separately reviewed activation slice.
+Newer or unreadable unrelated processes in a captured system-wide snapshot can
+prevent proof of tree exit indefinitely; unresolved holds must then persist.
+
 - `--request` is a UUID the **caller generates fresh for each new operation**.
   Required; a missing or non-UUID value exits 2.
 - Never reuse an id for a different payload; the receiver binds id to caller, grant,

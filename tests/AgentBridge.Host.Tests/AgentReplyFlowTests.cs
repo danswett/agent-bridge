@@ -84,6 +84,19 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Attachments = files.Length == 0 ? null : [.. files.Select(a => new AttachmentRef { Id = a })],
     }, Peer);
 
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task Unverified_native_queue_requests_type_no_keys(string id)
+    {
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        var result = await Replier().ReplyAsync(new ReplyRequest
+        { Id = id, Request = Guid.NewGuid().ToString(), Text = "next turn", QueueSubmit = true }, Peer);
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.Empty(console.Plans);
+    }
+
     // ---- screens, as the agents drew them ----
 
     static List<string> ClaudeIdle(string typed = "") =>

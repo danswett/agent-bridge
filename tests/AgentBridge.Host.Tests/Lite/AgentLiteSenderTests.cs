@@ -6,7 +6,7 @@ using AgentBridge.Host.Lite;
 using AgentBridge.Transport;
 using Xunit;
 
-public class AgentLiteSenderTests
+public partial class AgentLiteSenderTests
 {
     const string Account = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     static readonly byte[] OwnStatic = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];

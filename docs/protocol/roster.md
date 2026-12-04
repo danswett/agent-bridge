@@ -167,7 +167,7 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
 (design: [fleet-session-registry.md](../design/fleet-session-registry.md)).
 
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
-  `error` null, or `too-large` (over 16 KiB), `bad-record` or `stale` (a sequence not above the
+  `error` null, or `too-large` (over 96 KiB), `bad-record` or `stale` (a sequence not above the
   one held; a new `epoch` needs a later `at`). The socket stays open on every refusal.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
   10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record, `{ machine,
@@ -219,7 +219,7 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   * `{ t, machine, removed: true }` when a person's device forgets the machine.
   A device that never subscribes is never sent one. Frames are sent in order, one at a time, with the same
   10-second send limit as every other control frame. A subscriber that stops reading is bounded: at most
-  32 queued frames or 256 KiB, after which the relay closes that socket with 1013 (try again later) and the
+  32 queued frames or 4 MiB (plus one in-flight frame), after which the relay closes that socket with 1013 (try again later) and the
   subscription ends; it resyncs with `registry-get` after reconnecting. A `registry-get` reply and
   `registry-changed` frames are not ordered against each other, so a reader applies the epoch, `seq` and
   `at` order rule to both.
@@ -235,7 +235,8 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   subscribers. Generations belong to in-memory account stream state and change when it is replaced.
   They are unrelated to a publishing machine's record `epoch`/`seq`.
   A revisioned reader subscribes before fetching its baseline, buffers concurrent changes, and
-  discards same-generation changes at or below the complete baseline's watermark. Only contiguous
+  bounds that bootstrap buffer at 256 changes or 2 MiB (sixteen maximum registry frames).
+  It discards same-generation changes at or below the complete baseline's watermark. Only contiguous
   subsequent revisions may advance its published view. A gap, changed generation, incomplete
   baseline or disconnect invalidates that view; resync before answering from it. Old connections'
   callbacks cannot republish into a replacement connection. Full fetches are for connect/resync,
@@ -253,9 +254,38 @@ publishes an empty list. Invalid session IDs are skipped and counted in `host.st
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
 On truncation, `total` counts usable IDs; skipped-invalid-ID counts remain separate in host status.
 Registry reads use relaxed JSON escaping to keep 64 maximum-length plus names within the
-24 KiB reply-frame budget. Other control messages and the put encoding are unchanged.
+128 KiB registry-frame budget (legacy readers: see below). Other control messages and the put encoding are unchanged.
 Records remain unsigned display hints; `fleet.find` remains fail-closed.
 
+### Negotiated registry caps
+
+The relay's `ready` advertises `registry` as
+`{"maxRecordBytes":98304,"maxFrameBytes":131072}`, beside `blobs` and `feedback`.
+Only `registry-put` ingress and `registry`/`registry-changed` frames gain the
+128 KiB whole-frame budget; binary, handshake and other control limits do not change.
+The dependent host-budget slice (R2) requires both advertised caps before using a
+signed-record budget above 16 KiB, clamped to its own 96 KiB ceiling. Until that slice,
+hosts keep the 16 KiB budget. Absent or malformed advertising must mean exactly 16 KiB,
+read afresh on every connection. R2 adds `RegistryStreamProtocol.RecordBudget` as the shared
+enrichment-selection seam: full enrichment only at the negotiated budget and role-only
+to older relays, never trimming an enriched list to fit. The R1 representative full-enrichment
+vector needs 73,417 signed bytes for 64 rows at maximum signature width,
+so all 64 rows fit under 96 KiB.
+
+A reader advertises the largest registry frame it takes in its `hello`, as
+`registry: { maxFrameBytes }` (this client sends 131072). A reader that does not
+advertise keeps the legacy 65,561-byte frame, and the relay never sends it a larger
+or trimmed registry frame:
+
+* its `registry-get` is answered by one `{ t: "registry", id, error: "too-large-for-client-update-needed" }`
+  whenever any reply frame would exceed its frame, with no machine frames;
+* a `registry-changed` frame that would exceed it closes the subscribed socket once with 1012
+  and reason `too-large-for-client-update-needed`, invalidating deployed readers' cached views;
+* `ready.capabilities` omits `registryStreamV1` while any held record encoded with the reply's
+  JSON encoder could exceed its frame (less a 1 KiB envelope reserve), so an older client reports
+  the stream unsupported instead of failing its baseline read and reconnecting in a loop. If records outgrow an offered stream before
+  subscription, the socket closes once as above; otherwise an unoffered subscription is ignored
+  while records still exceed the frame. Explicit reads return update-needed without another close.
 ## Storage
 
 In memory by default, so a restart forgets every offline machine (online ones are recorded
