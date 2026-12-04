@@ -364,7 +364,13 @@ The source-only [relay P2 follow-up](https://github.com/danswett/agent-bridge/is
 adds an optional explicit `Revoked` predicate: `Current=false` alone never drops.
 Only positive incarnation (PID/start stamp), account change or explicit revocation
 evidence permits a flushed `dropped: revoked authority` and notice before progress
-past the stale item. Missing evidence stays pending. Authenticated node-history
+past the stale item. A false authority fence alone stays pending. Independently,
+an absent live session or positively ended bound process whose PID matches the committed session
+settles never-handed-off items as `dropped` with the named outcome `targetEnded`.
+Missing or mismatched process bindings remain pending even after a completed, stable discovery pass;
+a failed tracker update can leave the committed session and process binding inconsistent.
+Discovery-held or changing evidence, an in-progress `Ending` status, and an unknown
+or unreadable live screen are not proof of an ended target. Authenticated node-history
 queries retain the UUID's recorded full target without new routing or admission.
 State stays node-bound injector evidence; protected cross-node recoverable payloads remain held.
 The dispatcher must not hold ReplyService's shared claim/typing slot across its callback.
@@ -374,7 +380,10 @@ It refreshes the bounded-age screen before dispatch and retains the existing sha
 An Unconfirmed result latches that session until host restart only; removal, re-offer, flag toggles
 and pump recreation never clear the latch. Journal/dispatch uncertainty (notice.JournalUncertain or any
 pump exception) stops the whole pump. A second pump on one ISessionSource throws: the host owns one.
-Removing a session cancels its timers and drops its pending state.
+Removing a session wakes a final dispatch pass to flush `targetEnded` before removing
+pending items. Their authenticated status and same-UUID sender result retain the cause;
+no pending items means no retry timer. Known deferral diagnostics name `noBinding`,
+`targetEnded` or `screenUnreadable`, never infer end-of-session from screen text.
 BeginStop cancels retries and new wakes, never an admitted injector; S6 owns its shutdown wiring.
 The composition checks its owning pump before new admission: a stopped/faulted
 pump refuses a new UUID without an enqueue or journal write, even if its journal
