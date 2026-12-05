@@ -7,6 +7,19 @@ worker, the agent-ha-bridge guard (G5), the elevation guard, request memory, and
 `DeliveryGate` shared with `AnswerService`, so an answer and a reply can never type into
 one session at once.
 
+## Assistant receipt journal (first slice of [#5590](https://github.com/danswett/agent-bridge/issues/5590))
+
+`serve` keeps `assistant-receipts.jsonl` in its profile folder. Copilot main-agent
+`assistant.message` string content, including skim/schedule/notification replies,
+is flushed once per tail read before publication: session, one-based sequence,
+zero-based `assistant.turn_start` index, offset, UTF-8 SHA-256 and timestamp; no text.
+Replay deduplicates by offset and checks hash/turn/time; full replay detects missing
+messages. Unread windows/boundaries/time log `transcript-gap`; corrupt journals and
+write/order/hash failures are loud, not successful receipts, without blocking display.
+Torn appends are truncated/logged and rebuilt. One writer; no eviction; serve-only.
+
+Remaining: Claude/Codex, count/last-turn metadata and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
+
 ## Which agents
 
 | Agent | Replies | Why |

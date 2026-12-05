@@ -22,6 +22,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     static readonly TimeSpan ActiveAfterEvent = TimeSpan.FromSeconds(30);
 
     readonly SessionSourceOptions _options;
+    readonly AssistantMessageJournal? _assistantJournal;
     readonly string? _hostId;
     readonly IProcessInspector _processes;
     readonly TimeProvider _time;
@@ -147,6 +148,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         Func<Session, bool>? answerAttempted = null, string? hostId = null)
     {
         _options = options;
+        if (options.AssistantMessageJournalFile is { } journal) { _assistantJournal = new(journal, Log); }
         _hostId = hostId;
         _processes = processes ?? new SystemProcessInspector();
         _time = time ?? TimeProvider.System;
@@ -591,7 +593,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
     SessionTracker NewTracker(DiscoveredSession discovered)
     {
-        var tracker = new SessionTracker(discovered, _options, _time, _hostId);
+        var tracker = new SessionTracker(discovered, _options, _time, _hostId, assistantJournal: _assistantJournal);
         if (_agedMemory?.GetValueOrDefault(discovered.Id) is { } aged) { tracker.RestoreAgedShells(aged); }
         return tracker;
     }
@@ -1702,6 +1704,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         foreach (var s in subscribers) { s.Dispose(); }
         _changes.Writer.TryComplete();
         await _dispatch.ConfigureAwait(false);
+        _assistantJournal?.Dispose();
         _stop.Dispose();
         _pass.Dispose();
     }
