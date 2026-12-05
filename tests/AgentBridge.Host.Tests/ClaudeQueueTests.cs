@@ -41,7 +41,8 @@ public sealed class ClaudeQueueTests : IDisposable
             Line(new { type = "user", message = new { role = "user", content = new object[] { new { type = "tool_result", tool_use_id = "t1", content = Frame(Req) } } } }),
             Line(new { type = "user", isSidechain = true, promptSource = "queued", message = new { role = "user", content = Frame(Req) } }),
             Line(new { type = "user", isMeta = true, message = new { role = "user", content = Frame(Req) } }),
-            Line(new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = Frame(Req) } } } }));
+            Line(new { type = "assistant", message = new { role = "assistant", content = new object[] { new { type = "text", text = Frame(Req) } } } }),
+            Line(new { type = "user", message = new { role = "user", content = "please inspect request " + Req + " now" } }));
         Assert.False(ClaudeQueue.Taken(path, 0, Req));
     }
 
@@ -69,9 +70,12 @@ public sealed class ClaudeQueueTests : IDisposable
     static string EnqueueAt(string request, string at) => Line(new { type = "queue-operation", operation = "enqueue", timestamp = at, content = Frame(request) });
     static readonly DateTimeOffset Since = DateTimeOffset.Parse("2026-11-23T10:00:00Z");
 
-    [Fact]
-    public void A_relay_prompt_enqueued_since_the_process_started_and_not_taken_is_unconsumed_until_it_is_taken()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_relay_enqueue_is_unconsumed_until_later_consumption_even_if_the_same_request_was_taken_earlier(bool takenEarlier)
     {
+        if (takenEarlier) { Append(QueuedTaken(Req)); }
         Append(EnqueueAt(Req, "2026-11-23T10:05:00.000Z"));
         Assert.True(ClaudeQueue.Unconsumed(path, Since));
         Append(QueuedTaken(Req));
@@ -96,19 +100,18 @@ public sealed class ClaudeQueueTests : IDisposable
         Assert.True(ClaudeQueue.Unconsumed(path, Since));
     }
 
-    [Fact]
-    public void Earlier_consumption_does_not_clear_a_later_enqueue_of_the_same_request()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_incomplete_or_unreadable_existing_transcript_cannot_prove_the_queue_empty(bool unreadable)
     {
-        Append(QueuedTaken(Req), EnqueueAt(Req, "2026-11-23T10:05:00.000Z"));
-        Assert.True(ClaudeQueue.Unconsumed(path, Since));
-        Append(QueuedTaken(Req));
+        File.WriteAllText(path, unreadable ? "" : Enqueue(Req));
+        using (var locked = unreadable ? File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null)
+        {
+            Assert.True(ClaudeQueue.Unconsumed(path, Since));
+        }
+        File.AppendAllText(path, "\n" + QueuedTaken(Req) + "\n");
         Assert.False(ClaudeQueue.Unconsumed(path, Since));
     }
 
-    [Fact]
-    public void A_persons_request_id_without_a_relay_header_is_not_consumption()
-    {
-        Append(Line(new { type = "user", message = new { role = "user", content = "please inspect request " + Req + " now" } }));
-        Assert.False(ClaudeQueue.Taken(path, 0, Req));
-    }
 }

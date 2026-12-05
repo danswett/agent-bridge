@@ -237,21 +237,21 @@ public sealed class LiteDeliver(
             if (store is null) { return; }
             switch (r)
             {
-                case { Outcome: AnswerOutcome.Delivered, Stage: ReplyStage.Queued }: store.Settle(body.Request, BusyQueueStore.Queued, null, true, peer); break;
+                case { Outcome: AnswerOutcome.Delivered, Stage: ReplyStage.Queued }: Hold(BusyQueueStore.Queued, null); break;
                 case { Outcome: AnswerOutcome.Delivered }: store.Settle(body.Request, BusyQueueStore.Delivered, null, false, peer); break;
-                case { Outcome: AnswerOutcome.Unconfirmed }: store.Settle(body.Request, BusyQueueStore.Unconfirmed, "noRow", true, peer); break;
+                case { Outcome: AnswerOutcome.Unconfirmed }: Hold(BusyQueueStore.Unconfirmed, "noRow"); break;
                 default:
                     // KeysGoing runs before the injector's own fence, so it proves nothing by itself: a result carries the replier's word (NoKeysSent frees the slot);
                     // only a thrown exception, with no result, falls back to whether KeysGoing ran.
                     var mayHaveBeenSent = r is null ? keysWent : r.KeyDisposition != ReplyKeyDisposition.NoKeysSent;
-                    if (mayHaveBeenSent) { store.Settle(body.Request, BusyQueueStore.Unconfirmed, "noRow", true, peer); } else { store.Release(body.Request, peer); }
+                    if (mayHaveBeenSent) { Hold(BusyQueueStore.Unconfirmed, "noRow"); } else { store.Release(body.Request, peer); }
                     break;
             }
             // Queued and unconfirmed sends stay held: watch for the prompt Claude takes, up to the 120 s watch (D2b-2b2).
-            if (store.Get(body.Request, peer) is { Held: true })
-            {
-                _ = Watcher?.Start(body.Request, peer);
-            }
+            if (store.Get(body.Request, peer) is { Held: true }) { _ = Watcher?.Start(body.Request, peer); }
+            void Hold(string state, string? reason) =>
+                store.SettleIf(body.Request, record => record.State != BusyQueueStore.Delivered && (record.Held || record.State == BusyQueueStore.InFlight),
+                    state, reason, held: true, principal: peer);
         }
         var result = await ReplyAsAgentAsync(reply, envelope, ct, store, Record);
         return result.Outcome switch

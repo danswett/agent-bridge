@@ -40,10 +40,24 @@ public static class ClaudeQueue
     // Whether a relay prompt enqueued since is untaken, or bounded history cannot prove this session's queue empty.
     public static bool Unconsumed(string path, DateTimeOffset since)
     {
-        if (Jsonl.Length(path) > TailBytes) { return true; }
+        var length = HistoryLength();
+        if (length == -1) { return false; }
+        if (length is null or > TailBytes) { return true; }
         var enqueued = new HashSet<string>(StringComparer.Ordinal);
-        if (Jsonl.Lines(path, 0, skipFirst: false, Line) is null) { return false; }
-        return enqueued.Count > 0;
+        var end = Jsonl.Lines(path, 0, skipFirst: false, Line);
+        return end is null || end != HistoryLength() || enqueued.Count > 0;
+
+        long? HistoryLength()
+        {
+            try
+            {
+                using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                return file.Length;
+            }
+            catch (FileNotFoundException) { return -1; }
+            catch (DirectoryNotFoundException) { return -1; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        }
 
         void Line(ReadOnlySpan<byte> bytes, long start)
         {

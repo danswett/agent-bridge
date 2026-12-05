@@ -2124,7 +2124,6 @@ public sealed class AgentLiteDeliveryTests
         finally { File.Delete(path); }
     }
     // D2b-2c (#3856): the slot survives a host restart (derived from the transcript), a Claude restart frees it, and a held send keeps its arm.
-    static string FramedEarlier(string request) => $"[Slipgates · from an agent on SENDER · session sess-9 · request {request} · not typed by your user] earlier message";
     static string EnqueueRowAt(string framed, string at) => System.Text.Json.JsonSerializer.Serialize(new { type = "queue-operation", operation = "enqueue", timestamp = at, content = framed });
     [Theory]
     [InlineData(false, false, false, false, true)]
@@ -2159,26 +2158,50 @@ public sealed class AgentLiteDeliveryTests
         }
         finally { File.Delete(path); }
     }
-    [Fact]
-    public async Task A_claude_restart_frees_a_held_slot_and_the_old_record_is_unconfirmed_with_that_reason()
+    [Theory]
+    [InlineData(AnswerOutcome.Delivered, ReplyStage.Queued, false)]
+    [InlineData(AnswerOutcome.Unconfirmed, null, false)]
+    [InlineData(AnswerOutcome.Refused, null, false)]
+    [InlineData(AnswerOutcome.Delivered, null, false)]
+    [InlineData(AnswerOutcome.Unconfirmed, null, true)]
+    public async Task Completion_after_restart_admission_cannot_rehold_the_old_send_but_preserves_delivery(AnswerOutcome outcome, ReplyStage? stage, bool throws)
     {
-        var f = BusyClaude(ReplyStage.Queued); f.ProcessAt = DateTimeOffset.Parse("2026-11-23T10:00:00Z"); f.Launch(LaunchProtocol.Ask); var lite = f.Build();
-        Assert.Equal(LiteKind.Queued, (await SendNew(lite)).Outcome);
-        Assert.Equal(new LiteDelivery(false, "queueHeld"), await SendNew(lite));                       // same process: still held
-        f.ProcessAt = DateTimeOffset.Parse("2026-11-23T10:30:00Z"); f.Launch(LaunchProtocol.Ask);          // Claude restarted, and re-registered as a launch
-        Assert.Equal(LiteKind.Queued, (await SendNew(lite)).Outcome);
-        var old = f.Store.Records().Single(r => r.Reason == "claudeRestart");
-        Assert.Equal((BusyQueueStore.Unconfirmed, false), (old.State, old.Held));
+        var f = BusyClaude(ReplyStage.Queued); var lite = f.Build();
+        BusyQueueStore.Holding? first = null;
+        f.AfterKeys = () =>
+        {
+            first = f.Store.Holder(Target);
+            Assert.Equal(new LiteDelivery(false, "queueHeld"), SendNew(lite).GetAwaiter().GetResult());
+            f.AfterKeys = null;
+            f.ProcessAt = f.ProcessAt.AddMinutes(1); f.Launch(LaunchProtocol.Ask);
+            Assert.Equal(LiteKind.Queued, SendNew(lite).GetAwaiter().GetResult().Outcome);
+            f.Outcome = outcome; f.Stage = stage;
+            if (throws) { f.ThrowAfterKeys = new IOException("injector"); }
+        };
+        if (throws) { await Assert.ThrowsAsync<IOException>(() => SendNew(lite)); }
+        else { await SendNew(lite); }
+        var old = f.Store.Get(first!.Request, first.Principal)!;
+        var delivered = outcome == AnswerOutcome.Delivered && stage != ReplyStage.Queued;
+        Assert.Equal((delivered ? BusyQueueStore.Delivered : BusyQueueStore.Unconfirmed, delivered ? null : "claudeRestart", false), (old.State, old.Reason, old.Held));
+        Assert.NotEqual(first.Request, f.Store.Holder(Target)!.Request);
+        Assert.Equal((null, 0L), f.Store.Tracking(first.Request, first.Principal));
+        f.Clock.Advance(BusyQueueStore.Window);
+        f.Store.TryBegin(Guid.NewGuid().ToString(), "other", "other");
+        Assert.Null(f.Store.Get(first.Request, first.Principal));
     }
-    [Fact]
-    public void A_restart_settlement_does_not_regress_a_holder_the_watcher_already_delivered()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Keys_going_after_restart_settlement_cannot_rehold_a_prekey_or_delivered_record(bool delivered)
     {
-        var f = BusyClaude(); f.Store.TryBegin(Req, "p", Target); f.Store.KeysWent(Req, "p");
+        var f = BusyClaude(); f.Store.TryBegin(Req, "p", Target);
         f.Store.Track(Req, null, 0, DateTimeOffset.UnixEpoch, "p");
         var held = f.Store.Holder(Target);
-        f.Store.Settle(Req, BusyQueueStore.Delivered, null, false, "p");
+        if (delivered) { f.Store.Settle(Req, BusyQueueStore.Delivered, null, false, "p"); }
         LiteDeliver.Restarted(f.Store, held, DateTimeOffset.UnixEpoch.AddMinutes(1));
-        Assert.Equal((BusyQueueStore.Delivered, (string?)null, false), (f.Store.Get(Req, "p")!.State, f.Store.Get(Req, "p")!.Reason, f.Store.Get(Req, "p")!.Held));
+        f.Store.KeysWent(Req, "p");
+        var old = f.Store.Get(Req, "p")!;
+        Assert.Equal((delivered ? BusyQueueStore.Delivered : BusyQueueStore.Unconfirmed, delivered ? null : "claudeRestart", false), (old.State, old.Reason, old.Held));
     }
     [Fact]
     public async Task A_prompt_consumed_before_a_claude_restart_is_delivered_not_unconfirmed()
@@ -2197,18 +2220,10 @@ public sealed class AgentLiteDeliveryTests
         }
         finally { File.Delete(path); }
     }
-    [Fact]
-    public async Task A_held_unconfirmed_send_keeps_its_arm_so_a_prompt_taken_later_still_shows_as_the_agents()
-    {
-        var f = BusyClaude(outcome: AnswerOutcome.Unconfirmed); f.Drivers = new SessionDrivers(); f.Launch(LaunchProtocol.Ask);
-        var d = f.Drivers.For(Target);
-        d.Observe(Shown(1, SessionStatus.Working, "first"), DateTimeOffset.UnixEpoch, f.Drivers.Arm);
-        Assert.Equal(LiteKind.Unconfirmed, (await SendNew(f.Build())).Outcome);
-        d.Observe(Shown(2, SessionStatus.Working, Assert.Single(f.Typed).Text), DateTimeOffset.UnixEpoch.AddSeconds(30), f.Drivers.Arm);
-        Assert.True(d.PromptIsAgents);
-    }
-    [Fact]
-    public async Task A_watcher_confirmed_unconfirmed_reply_keeps_its_exact_arm_without_a_held_record()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_unconfirmed_reply_keeps_its_exact_arm_when_held_or_watcher_confirmed(bool taken)
     {
         var f = BusyClaude(outcome: AnswerOutcome.Unconfirmed); f.Drivers = new SessionDrivers();
         var d = f.Drivers.For(Target);
@@ -2216,11 +2231,11 @@ public sealed class AgentLiteDeliveryTests
         var envelope = Envelope("hi"); const string peer = "agent:SENDER/sess-9";
         f.Store.TryBegin(Req, peer, Target);
         await f.Build().ReplyAsAgentAsync(new ReplyRequest { Id = Target, Request = Req, Text = "hi", KeysGoing = () => f.Store.KeysWent(Req, peer) },
-            envelope, default, f.Store, _ => f.Store.Settle(Req, BusyQueueStore.Delivered, null, false, peer));
+            envelope, default, f.Store, _ => f.Store.Settle(Req, taken ? BusyQueueStore.Delivered : BusyQueueStore.Unconfirmed, null, !taken, peer));
         Assert.NotNull(d.PendingAt);
-        d.Observe(Shown(2, SessionStatus.Working, Assert.Single(f.Typed).Text), f.Clock.GetUtcNow(), f.Drivers.Arm);
+        d.Observe(Shown(2, SessionStatus.Working, Assert.Single(f.Typed).Text), f.Clock.GetUtcNow().AddSeconds(30), f.Drivers.Arm);
         Assert.True(d.PromptIsAgents);
-        Assert.False(f.Store.SlotHeld(Target));
+        Assert.Equal(!taken, f.Store.SlotHeld(Target));
     }
     [Theory]
     [InlineData(AnswerOutcome.Delivered, false)]
@@ -2236,7 +2251,7 @@ public sealed class AgentLiteDeliveryTests
         try
         {
             if (throws) { await Assert.ThrowsAsync<IOException>(() => SendNew(f.Build())); }
-            else { await SendNew(f.Build()); }
+            else { Assert.Equal(outcome == AnswerOutcome.Unconfirmed ? LiteKind.Unconfirmed : LiteKind.Queued, (await SendNew(f.Build())).Outcome); }
             await Tick(f, () => d.PendingAt > first, TimeSpan.FromMinutes(2));
             Assert.True(d.PendingAt > first);
             f.Clock.Advance(TimeSpan.FromMinutes(11));
