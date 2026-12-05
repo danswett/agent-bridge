@@ -287,7 +287,7 @@ Land inert layers first; no slice enables recovery through a partial contract.
    `src/AgentBridge.Host/LocalApi.cs`. Add a local person-App write/read/revoke
    route, never an agent settings operation. Cache enrollment revisions and
    recipient custody only after slice 5's durable relay acknowledgement;
-   slice 5 owns the wire surface. Test absent/pending acknowledgement,
+   Until slice 5 lands, enrollment refuses. Test absent/pending acknowledgement,
    consent to clearing abandoned person-entered drafts, exact activation binding,
    restart/re-enrollment, revoked person device and forged role/name.
 3. **Host-observed stuck episode, 200-300 WHOLE.** New
