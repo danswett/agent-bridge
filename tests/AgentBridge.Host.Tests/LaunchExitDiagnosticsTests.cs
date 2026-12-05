@@ -1,6 +1,7 @@
 using System.Text;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
@@ -40,16 +41,20 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     {
         var spec = new StartSpec("fixture.exe", ["-i", "privateword"], app,
             new Dictionary<string, string?> { ["CUSTOM_API_KEY"] = "fixturevalue" });
-        var output = "-----BEGIN PRIVATE KEY-----\nshortkeymaterial\n-----END PRIVATE KEY-----\n"
+        var output = "runtime module missing\n-----BEGIN PRIVATE KEY-----\nshortkeymaterial\n-----END PRIVATE KEY-----\n"
             + "fixture\nvalue\npri\nvateword\nnormal failure";
         var result = LaunchExitDiagnostics.Describe((5, output), LaunchExitDiagnostics.PrivateWords(spec));
         Assert.DoesNotContain("shortkeymaterial", result);
         Assert.DoesNotContain("fixture", result);
         Assert.DoesNotContain("\npri\n", result);
         Assert.DoesNotContain("vateword", result);
+        Assert.Contains("runtime module missing", result);
         Assert.Contains("normal failure", result);
         result = LaunchExitDiagnostics.Describe((5, @"Cannot find module C:\runtime\missing.js"), ["a", "to", "c"]);
         Assert.Contains("Cannot find module", result);
+        spec = new StartSpec("fixture.exe", ["-", ".", "/"], app);
+        result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime"), LaunchExitDiagnostics.PrivateWords(spec));
+        Assert.Contains("file-not-found app.dll /runtime", result);
     }
 
     [Theory]
@@ -92,16 +97,19 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
             result?.Replace("\r", "").Replace("\n", ""));
     }
 
-    [Fact]
-    public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output()
+    [Theory]
+    [InlineData("cobaltwillow")]
+    [InlineData("!@#$%^&*")]
+    public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output(string value)
     {
         var name = $"LAUNCH_DIAGNOSTICS_{Guid.NewGuid():N}_API_KEY";
         try
         {
-            Environment.SetEnvironmentVariable(name, "cobaltwillow");
+            Environment.SetEnvironmentVariable(name, value);
             var spec = new StartSpec("fixture.exe", [], app);
-            var result = LaunchExitDiagnostics.Describe((5, "cobaltwillow\ncobalt\nwillow\nnormal failure"),
+            var result = LaunchExitDiagnostics.Describe((5, value + (value == "cobaltwillow" ? "\ncobalt\nwillow" : "") + "\nnormal failure"),
                 LaunchExitDiagnostics.PrivateWords(spec));
+            Assert.DoesNotContain(value, result);
             Assert.DoesNotContain("cobalt", result);
             Assert.DoesNotContain("willow", result);
             Assert.Contains("normal failure", result);
@@ -109,11 +117,38 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         finally { Environment.SetEnvironmentVariable(name, null); }
     }
 
+    [Theory]
+    [InlineData("Bearer \nopaquevalue", "opaquevalue")]
+    [InlineData("ghp_0123456789abcdefghijk\nlmnopqrstuvwxyz", "lmnopqrstuvwxyz")]
+    public async Task Wrapped_credentials_are_redacted_before_result_and_log_publication(string output, string continuation)
+    {
+        var (result, _) = await Exit(output + "\nnormal failure");
+        Assert.DoesNotContain(continuation, result.Reason + string.Join('\n', logged));
+        Assert.Contains("normal failure", result.Reason);
+    }
+
     [Fact]
+    public void Console_snapshot_preserves_key_context_above_the_tail_and_redacts_orphaned_key_ends()
+    {
+        const int columns = 64;
+        var rows = new[] { "-----BEGIN PRIVATE KEY-----" }.Concat(Enumerable.Repeat("YWJj", 25))
+            .Concat(["shortkeytail", "-----END PRIVATE KEY-----", "normal failure"]);
+        var buffer = string.Concat(rows.Select(row => row.PadRight(columns)));
+        var output = ConsoleStartup.ExitOutput(columns, buffer.Length / columns - 1, (first, count) => buffer.Substring(first, count));
+        Assert.StartsWith("-----BEGIN PRIVATE KEY-----", output);
+        foreach (var text in new[] { output, "shortkeytail\n-----END PRIVATE KEY-----\nnormal failure" })
+        {
+            var result = LaunchExitDiagnostics.Describe((5, text), []);
+            Assert.DoesNotContain("shortkeytail", result);
+            Assert.Contains("normal failure", result);
+        }
+    }
+
+    [WindowsFact("Session-console pipes require Windows.")]
+    [Trait("Category", "Network")]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public async Task The_bootstrap_returns_fake_exit_diagnostics_and_stops_capture_on_disconnect()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.Command(new("fixture.exe", [], app), name, false, out _)!;
         var identity = new Started(4242, DateTimeOffset.UtcNow);

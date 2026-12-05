@@ -28,6 +28,13 @@ internal static class ConsoleStartup
         return new(Math.Max(columns, width), Math.Max(rows, height), 0, 0, (short)(width - 1), (short)(height - 1));
     }
 
+    internal static string ExitOutput(int columns, int lastRow, Func<int, int, string?> read)
+    {
+        var output = read(0, (lastRow + 1) * columns);
+        return output is null ? "console output unavailable" : string.Join('\n', Enumerable.Range(0, output.Length / columns)
+            .Select(row => output.Substring(row * columns, columns).TrimEnd()));
+    }
+
     internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden);
 
     public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem)
@@ -196,14 +203,12 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
     {
         using var screen = CreateFileW("CONOUT$", 0x80000000, 3, 0, 3, 0, 0);
         if (screen.IsInvalid || !GetConsoleScreenBufferInfo(screen, out var info)) { return "console output unavailable"; }
-        var rows = Math.Min(LaunchExitDiagnostics.MaxLines, 32768 / info.Size.X);
-        var first = Math.Max(0, info.Cursor.Y - rows + 1);
-        var count = (info.Cursor.Y - first + 1) * info.Size.X;
-        var text = new StringBuilder(count + 1);
-        if (!ReadConsoleOutputCharacterW(screen, text, count, new Coord { X = 0, Y = (short)first }, out var read)) { return "console output unavailable"; }
-        var output = text.ToString();
-        return string.Join('\n', Enumerable.Range(0, (int)read / info.Size.X)
-            .Select(row => output.Substring(row * info.Size.X, info.Size.X).TrimEnd()));
+        return ConsoleStartup.ExitOutput(info.Size.X, info.Cursor.Y, (first, count) =>
+        {
+            var text = new StringBuilder(count + 1);
+            return ReadConsoleOutputCharacterW(screen, text, count, new Coord { X = 0, Y = (short)(first / info.Size.X) }, out var read)
+                ? text.ToString(0, (int)read) : null;
+        });
     }
 
     static void SizeConsole()
