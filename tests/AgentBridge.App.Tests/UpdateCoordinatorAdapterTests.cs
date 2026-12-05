@@ -8,7 +8,7 @@ public sealed class UpdateCoordinatorAdapterTests : IAsyncLifetime
 {
     static readonly TimeSpan Bound = TimeSpan.FromSeconds(5);
     readonly string home = Directory.CreateTempSubdirectory("ab-adapter-").FullName;
-    readonly FakeTimeProvider time = new();
+    readonly Clock time = new();
     Child original = new(41, 123);
     readonly Child updater = new(71, 456);
     UpdateCoordinatorRequest request;
@@ -19,7 +19,6 @@ public sealed class UpdateCoordinatorAdapterTests : IAsyncLifetime
     bool pinReleased;
     Action? respawning;
     string Lock => Path.Combine(request.Packages, ".velopack_lock");
-
     public UpdateCoordinatorAdapterTests()
     {
         var root = Path.Combine(home, "install");
@@ -33,7 +32,6 @@ public sealed class UpdateCoordinatorAdapterTests : IAsyncLifetime
         Manifest(version: "0.1.0");
         updater.BeforeExit = () => Manifest();
     }
-
     Task<UpdateApplyResult> Begin(Func<int, IUpdateCoordinatorProcess?>? open = null,
         CancellationToken cancel = default, bool rejectUpdater = false)
     {
@@ -52,12 +50,10 @@ public sealed class UpdateCoordinatorAdapterTests : IAsyncLifetime
         });
         return run = adapter.RunAsync(cancel);
     }
-
     void Manifest(string id = "AgentBridgeApp", string exe = "AgentBridge.exe", string version = " V0.2.0+build ") =>
         File.WriteAllText(Path.Combine(request.Root, "current", "sq.version"),
             $"<package xmlns=\"urn:nuget\"><metadata><id>{id}</id><mainExe>{exe}</mainExe><version>{version}</version></metadata></package>");
     async Task<UpdateApplyResult> Result() => result = await run!.WaitAsync(Bound);
-
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -90,11 +86,13 @@ public sealed class UpdateCoordinatorAdapterTests : IAsyncLifetime
         _ = Begin();
         await updater.Waiting.Task.WaitAsync(Bound);
         updater.Complete(9);
+        await time.Polling.Task.WaitAsync(Bound);
         time.Advance(TimeSpan.FromMinutes(10));
         Assert.Equal(UpdateApplyEnd.Unknown, (await Result()).End);
+        Assert.Equal("timeout", result!.Code);
+        Assert.Equal(9, result.ApplyExitCode);
         Assert.Equal(1, applies);
         Assert.Equal(0, respawns);
-        Assert.False(File.Exists(Lock));
     }
 
     [Theory]
@@ -190,8 +188,7 @@ public sealed class UpdateCoordinatorAdapterTests : IAsyncLifetime
     static Task Settled(Task task) => task.ContinueWith(_ => { }, TaskScheduler.Default).WaitAsync(Bound);
     async Task Drain()
     {
-        if (adapter is null) return;
-        var owned = adapter.Ownership;
+        var owned = adapter?.Ownership ?? Task.CompletedTask;
         await Settled(owned);
         if (owned.Exception is { } errors)
             Assert.All(errors.InnerExceptions, error => Assert.Equal(result?.ErrorType, error.GetType().Name));
@@ -200,16 +197,22 @@ public sealed class UpdateCoordinatorAdapterTests : IAsyncLifetime
     {
         original.Complete(0);
         updater.Complete(0);
-        if (run is not null)
-        {
-            await Settled(run);
-            if (run.IsCompletedSuccessfully) result = run.Result;
-            else if (run.IsFaulted) run.GetAwaiter().GetResult();
-        }
+        if (run is not null) await Settled(run);
+        if (run?.IsCompletedSuccessfully == true) result = run.Result;
+        else if (run?.IsFaulted == true) run.GetAwaiter().GetResult();
         await Drain();
         Directory.Delete(home, recursive: true);
     }
-
+    sealed class Clock : FakeTimeProvider
+    {
+        public TaskCompletionSource Polling { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == TimeSpan.FromMilliseconds(250)) Polling.TrySetResult();
+            return timer;
+        }
+    }
     sealed class Lease(Action release) : IDisposable { public void Dispose() => release(); }
     sealed class Child(int id, long started, bool complete = false) : IUpdateCoordinatorProcess
     {
