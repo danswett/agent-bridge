@@ -136,6 +136,7 @@ function Convert-Run([IO.FileInfo]$File) {
     $target
 }
 
+# Cleanup must never inherit a caller's directory before this invocation creates its own.
 $to = $null
 try {
     $base = (Resolve-Path -LiteralPath $Results -ErrorAction SilentlyContinue)?.ProviderPath
