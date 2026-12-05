@@ -27,6 +27,7 @@ internal static partial class LaunchExitDiagnostics
         output = SensitiveRows.Replace(output, "[redacted]");
         output = Words.Replace(output, m => privateOutput.Words.Concat(privateOutput.Values).Any(word =>
             word.Contains(m.Value, StringComparison.OrdinalIgnoreCase)) ? "[redacted]" : m.Value);
+        output = output.Replace("\u2028", "", StringComparison.Ordinal).Replace('\u2029', '\n');
         output = string.Join('\n', output.Split('\n').TakeLast(MaxLines));
         // Cut only complete UTF-8 scalars, keeping the final error rather than a banner.
         var runes = output.EnumerateRunes().ToArray();
@@ -37,17 +38,17 @@ internal static partial class LaunchExitDiagnostics
     }
 
     static readonly Regex Words = new(@"[^\W_]+", RegexOptions.CultureInvariant);
-    static string Wrapped(string value) => string.Join(@"\n*", value.Select(c => c == ' ' ? @"[ \n]*" : Regex.Escape(c.ToString())));
-    static readonly string KeyEnd = Wrapped("-----END ") + @"[A-Z \n]*" + Wrapped("PRIVATE KEY-----");
-    static readonly Regex PrivateKey = new(Wrapped("-----BEGIN ") + @"[A-Z \n]*" + Wrapped("PRIVATE KEY-----") + @"[\s\S]*?(?:" + KeyEnd + "|$)");
+    static string Wrapped(string value) => string.Join(@"[\n\u2028\u2029]*", value.Select(c => c == ' ' ? @"[ \n\u2028\u2029]*" : Regex.Escape(c.ToString())));
+    static readonly string KeyEnd = Wrapped("-----END ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY-----");
+    static readonly Regex PrivateKey = new(Wrapped("-----BEGIN ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY-----") + @"[\s\S]*?(?:" + KeyEnd + "|$)");
     static readonly Regex OrphanPrivateKeyEnd = new(@"\A[\s\S]*?" + KeyEnd);
     static readonly Regex Sensitive = new(string.Join('|', "token|secret|password|passwd|authorization|credential|api.key|private.key|connection.string|bearer|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-".Split('|')
-        .Select(value => Wrapped(value).Replace(@"\.", ".?", StringComparison.Ordinal))) + @"|[A-Za-z0-9+/=_-]{48,}",
+        .Select(value => Wrapped(value).Replace(@"\.", ".?", StringComparison.Ordinal))) + @"|[A-Za-z0-9+/=_-](?:\u2028*[A-Za-z0-9+/=_-]){47,}",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    // A sensitive row owns all following token-only rows; ordinary spaced error text ends it.
-    static readonly Regex SensitiveRows = new(@"^[^\n]*(?:" + Sensitive + @")[^\n]*(?:\n[ \t]*\S+[ \t]*(?=\n|$))*",
+    // Captured padding is ambiguous: sensitive rows own continuations until a blank row.
+    static readonly Regex SensitiveRows = new(@"(?:^|(?<=\u2029))[^\n\u2029]*(?:" + Sensitive + @")[^\n\u2029]*(?:\u2029[^\n\u2029]+)*(?:\n[ \t]*\S+[ \t]*(?=\n|$))*",
         RegexOptions.Multiline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    [GeneratedRegex(@"(?<![\w+.-])([a-z](?:[\r\n]*[a-z0-9+.-]){0,31}[\r\n]*:[\r\n]*/[\r\n]*/)(?:[^\s/?#]|[\r\n])*@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![\w+.-])([a-z](?:[\r\n\u2028\u2029]*[a-z0-9+.-]){0,31}[\r\n\u2028\u2029]*:[\r\n\u2028\u2029]*/[\r\n\u2028\u2029]*/)(?:[^\s/?#]|[\r\n\u2028\u2029])*@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UrlCredentials();
     [GeneratedRegex(@"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")]
     private static partial Regex Controls();

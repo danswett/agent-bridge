@@ -13,8 +13,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     {
         var (result, fake) = await Exit("runtime module missing\nruntime resolution failed");
         Assert.Equal(LaunchOutcome.Failed, result.Outcome);
-        Assert.Contains("exit code 42", result.Reason);
-        Assert.Contains("runtime resolution failed", result.Reason);
+        Assert.Contains("exit code 42", result.Reason); Assert.Contains("runtime resolution failed", result.Reason);
         Assert.Contains(logged, line => line.Contains("exit code 42") && line.Contains("runtime module missing"));
         Assert.All(logged, line => Assert.DoesNotContain('\n', line));
         await fake.Released.Task.WaitAsync(Patience);
@@ -32,8 +31,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         foreach (var secret in new[] { "secret task", "instructions", "private-model", "fixture-credential-value",
             "fixture-bearer-value", "ghp_abcdefghijklmnopqrstuvwxyz0123456789" })
         { Assert.DoesNotContain(secret, published); }
-        Assert.DoesNotContain('\u001b', published);
-        Assert.Contains("failed", published);
+        Assert.DoesNotContain('\u001b', published); Assert.Contains("failed", published);
     }
 
     [Fact]
@@ -44,12 +42,9 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         var output = "runtime module missing\n-----BEGIN PRIVATE KEY-----\nshortkeymaterial\n-----END PRIVATE KEY-----\n"
             + "fixture\nvalue\npri\nvateword\nnormal failure";
         var result = LaunchExitDiagnostics.Describe((5, output), LaunchExitDiagnostics.PrivateOutput(spec));
-        Assert.DoesNotContain("shortkeymaterial", result);
-        Assert.DoesNotContain("fixture", result);
-        Assert.DoesNotContain("\npri\n", result);
-        Assert.DoesNotContain("vateword", result);
-        Assert.Contains("runtime module missing", result);
-        Assert.Contains("normal failure", result);
+        Assert.DoesNotContain("shortkeymaterial", result); Assert.DoesNotContain("fixture", result);
+        Assert.DoesNotContain("\npri\n", result); Assert.DoesNotContain("vateword", result);
+        Assert.Contains("runtime module missing", result); Assert.Contains("normal failure", result);
         result = LaunchExitDiagnostics.Describe((5, @"Cannot find module C:\runtime\missing.js"), (["a", "to", "c"], []));
         Assert.Contains("Cannot find module", result);
         spec = new StartSpec("fixture.exe", ["-", ".", "/"], app);
@@ -75,8 +70,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
             Environment.SetEnvironmentVariable(name, address);
             var (result, _) = await Exit($"launcher --proxy {address}\n{name}={Environment.GetEnvironmentVariable(name)}\n"
                 + "normal https://public.invalid/docs");
-            Assert.Contains(expected, result.Reason);
-            Assert.Contains("https://public.invalid/docs", result.Reason);
+            Assert.Contains(expected, result.Reason); Assert.Contains("https://public.invalid/docs", result.Reason);
             Assert.Contains(logged, line => line.Contains(expected, StringComparison.Ordinal));
             var published = result.Reason + string.Join('\n', logged);
             Assert.DoesNotContain(userinfo + "@", published);
@@ -112,8 +106,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
             var result = LaunchExitDiagnostics.Describe((5, output),
                 LaunchExitDiagnostics.PrivateOutput(spec));
             Assert.DoesNotContain(value, result?.Replace("\n", ""), StringComparison.OrdinalIgnoreCase);
-            Assert.DoesNotContain("cobalt", result);
-            Assert.DoesNotContain("willow", result);
+            Assert.DoesNotContain("cobalt", result); Assert.DoesNotContain("willow", result);
             Assert.Contains("normal failure", result);
         }
         finally { Environment.SetEnvironmentVariable(name, null); }
@@ -129,11 +122,25 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("Bear\ner opaquevalue", "opaquevalue")]
     [InlineData("GITHUB_TO\nKEN=opaquevalue", "opaquevalue")]
     [InlineData("gh\np_0123456789abcdefghijklmnopqrstuvwxyz", "0123456789abcdefghijklmnopqrstuvwxyz")]
-    public async Task Wrapped_credentials_are_redacted_before_result_and_log_publication(string output, string continuation)
+    [InlineData("abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345", "abcdefghijklmnopqrstuvwxyz012345", 32)]
+    [InlineData("Authorization: Bearer abcdefghijklmnopqrstuv rejected by server", "ijklmnopqrstuv", 30)]
+    [InlineData("Authorization: Bearer abcdefghij rejected by server", "hij", 29)]
+    [InlineData("Bearer opaquevalue rejected by server", "alue", 7)]
+    [InlineData("password: hunter2 failed to login", "hunter2", 10)]
+    [InlineData("password:  hunter2 failed to login", "hunter2", 11)]
+    [InlineData("Authorization: Basic YWxpY2U6b3J rejected by server", "YWxpY2U6b3J", 21)]
+    [InlineData("abcdefghijklmnopqrst\nprivate-model", "private", 20, "private-model")]
+    public async Task Wrapped_credentials_are_redacted_before_result_and_log_publication(string output, string continuation, int columns = 0, string prompt = "")
     {
-        var (result, _) = await Exit(output + "\nnormal failure");
-        Assert.DoesNotContain(continuation, result.Reason + string.Join('\n', logged));
-        Assert.Contains("normal failure", result.Reason);
+        output += columns > 0 ? "\n\nnormal failure" : "\nnormal failure";
+        if (columns > 0)
+        {
+            var buffer = string.Concat(("runtime module missing\n" + output).Split('\n').SelectMany(line => line.PadRight(1).Chunk(columns)
+                .Select(chars => new string(chars).PadRight(columns))));
+            output = ConsoleStartup.ExitOutput(columns, buffer.Length / columns - 1, (first, count) => buffer.Substring(first, count));
+        }
+        var (result, _) = await Exit(output, prompt);
+        Assert.DoesNotContain(continuation, result.Reason + string.Join('\n', logged)); Assert.Contains("normal failure", result.Reason);
     }
 
     [Fact]
@@ -151,8 +158,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
             "-----BEGIN\nPRIVATE KEY-----\nshortkeytail\n-----END\nPRIVATE KEY-----\nnormal failure" })
         {
             var result = LaunchExitDiagnostics.Describe((5, text), ([], []));
-            Assert.DoesNotContain("shortkeytail", result);
-            Assert.Contains("normal failure", result);
+            Assert.DoesNotContain("shortkeytail", result); Assert.Contains("normal failure", result);
         }
     }
 
@@ -195,8 +201,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         await exchange.WaitAsync(Patience); await observing.Task.WaitAsync(Patience);
         string? Preflight() => AgentBridge.App.Core.PackageProcesses.Others(app, "default", 1, null, bootstrap.IsCompleted ? [] : [new(identity.ProcessId, "agent-bridge-host", Path.Combine(app, "agent-bridge-host.exe"), "agent-bridge-host.exe --session-console fixture") { StartedAt = identity.StartedAt }]);
         Assert.NotNull(Preflight()); time.Advance(TimeSpan.FromSeconds(20));
-        Assert.Equal(0, await bootstrap.WaitAsync(Patience));
-        Assert.Null(Preflight());
+        Assert.Equal(0, await bootstrap.WaitAsync(Patience)); Assert.Null(Preflight());
     }
 
     [Theory]
@@ -210,8 +215,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         Assert.Contains(wide ? "last failure" : "final failure", result.Reason);
         var reason = Assert.IsType<string>(result.Reason);
         var diagnostic = reason[(reason.IndexOf(":\n", StringComparison.Ordinal) + 2)..];
-        Assert.True(Encoding.UTF8.GetByteCount(diagnostic) <= 4096);
-        Assert.True(diagnostic.Split('\n').Length <= 20);
+        Assert.True(Encoding.UTF8.GetByteCount(diagnostic) <= 4096); Assert.True(diagnostic.Split('\n').Length <= 20);
         if (!wide) { Assert.DoesNotContain("error line 59", result.Reason); }
         await fake.Released.Task.WaitAsync(Patience);
     }
@@ -221,14 +225,11 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         starter.Registers = false;
         starter.ExitsAtOnce = true;
         var fake = new Exiting(starter, output);
-        var launcher = Launcher(Config(c => c with
-        {
-            Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Models = [model] } },
-        }), wait: TimeSpan.FromSeconds(4), starterOverride: fake);
+        var launcher = Launcher(Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Models = [model] } } }),
+            wait: TimeSpan.FromSeconds(4), starterOverride: fake);
         var result = await launcher.LaunchAsync(new LaunchRequest
         {
-            Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App",
-            Prompt = prompt, Model = model.Length == 0 ? null : model,
+            Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App", Prompt = prompt, Model = model.Length == 0 ? null : model,
         }, "fixture");
         return (result, fake);
     }

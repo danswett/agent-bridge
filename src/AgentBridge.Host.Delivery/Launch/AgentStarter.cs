@@ -31,8 +31,10 @@ internal static class ConsoleStartup
     internal static string ExitOutput(int columns, int lastRow, Func<int, int, string?> read)
     {
         var output = read(0, (lastRow + 1) * columns);
-        return output is null ? "console output unavailable" : string.Join('\n', Enumerable.Range(0, output.Length / columns)
-            .Select(row => output.Substring(row * columns, columns).TrimEnd()));
+        // Retain wrap boundaries through redaction; a final single space may also be a wrap.
+        return output is null ? "console output unavailable" : string.Concat(Enumerable.Range(0, output.Length / columns)
+            .Select(row => output.Substring(row * columns, columns)).Select(row => (Raw: row, Text: row.TrimEnd()))
+            .Select(row => row.Text.Length > 0 && row.Text.Length >= columns - 1 ? row.Raw + "\u2028" : row.Text + (row.Text.Length == 0 ? "\u2029\u2029" : "\u2029")));
     }
 
     internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden);
