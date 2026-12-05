@@ -45,13 +45,14 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
     string? Still(AgentCredential caller, LaunchRequest r, string binding)
     {
         if (!credentials.IsLive(caller)) { return "the credential is no longer live"; }
+        if (credentials.LaunchGate.CheckDispatch(credentials.PrincipalOf(caller), r.Request!, binding)
+            is { Allowed: false } off) { return off.Reason ?? "policy"; }
         var (policy, problem) = HostSettings.CurrentAgents(folder);
         var grant = problem is null && policy.Enabled ? policy.InboundLocal.Launch : null;
         if (grant is null || !grant.Agents.Contains(r.Agent ?? "", StringComparer.Ordinal) || !grant.Workspaces.Contains("approved", StringComparer.Ordinal)
             && !grant.Workspaces.Contains(r.Workspace ?? "", StringComparer.Ordinal))
         { return "this machine no longer lets agents launch this agent in this workspace"; }
-        return credentials.LaunchGate.CheckDispatch(credentials.PrincipalOf(caller), r.Request!, binding)
-            is { Allowed: false } off ? off.Reason ?? "policy" : null;
+        return null;
     }
 
     // Who is launching: a local credential, or (G9) a remote subject its source host attested, with no local credential.

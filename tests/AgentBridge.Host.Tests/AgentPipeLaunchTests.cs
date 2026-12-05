@@ -500,6 +500,39 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, "kill-switch")]
+    [InlineData(true, "policy")]
+    public async Task Plain_dispatch_preserves_disabled_or_malformed_agent_policy_in_status_and_watch(bool malformed, string reason)
+    {
+        var pipe = Open();
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var original = File.ReadAllText(path);
+        launcher.BeforeDispatch = () =>
+        {
+            var policy = JsonNode.Parse(original)!;
+            if (malformed) { policy["agents"]!["limits"]!["liveAgentLaunched"] = 0; }
+            else { policy["agents"]!["enabled"] = false; }
+            File.WriteAllText(path, policy.ToJsonString());
+        };
+
+        var result = await Launch(pipe, Body());
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Equal(reason, result.Reason);
+        Assert.Equal(0, launcher.Launches);
+        var status = await Status(pipe, StatusBody());
+        Assert.Equal("refused", status.State);
+        Assert.Equal(reason, status.Code);
+        var watched = Assert.IsType<AgentLaunchStatus>(await pipe.Handle(pipe.Channel, "launch.watch",
+            JsonSerializer.SerializeToElement(new { request, deadline = DateTimeOffset.UtcNow.AddMinutes(1) })));
+        Assert.Equal(status, watched);
+        File.WriteAllText(path, original);
+        var caller = pipe.Credentials.Of(pipe.Channel)!;
+        Assert.Equal("policy", pipe.Credentials.LaunchGate.CheckDispatch(pipe.Credentials.PrincipalOf(caller),
+            request, LaunchService.RequestBinding(Body().Deserialize<LaunchRequest>(ProtocolJson.Options)!)).Reason);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task The_agent_live_cap_is_rechecked_at_dispatch_for_plain_and_granted_launches(bool granted)
