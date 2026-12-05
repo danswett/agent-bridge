@@ -17,7 +17,7 @@ internal static class PhoneApprovalEvidenceCommand
             if (args[i] == "--json" && !json) { json = true; continue; }
             if (i + 1 >= args.Count) { return Invalid(error); }
             var value = args[i + 1];
-            if (args[i] == "--profile" && profile is null && Identity.IsValidProfile(value)) { profile = value; }
+            if (args[i] == "--profile" && profile is null && !value.StartsWith('-') && Identity.IsValidProfile(value)) { profile = value; }
             else if (args[i] == "--client" && value.Length == 32 && value.All(char.IsAsciiHexDigit))
             { clients.Add(value.ToLowerInvariant()); }
             else { return Invalid(error); }

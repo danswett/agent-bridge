@@ -102,7 +102,7 @@ public sealed class PhoneApprovalEvidenceCommandTests : IDisposable
     [Fact]
     public void A_missing_selected_profile_fails_without_creating_it()
     {
-        var result = Run("--profile", "absent", "--client", Phone);
+        var result = Run("--profile", "absent-profile", "--client", Phone);
         Assert.Equal(1, result.Code);
         Assert.Contains(Phone, result.Output);
         Assert.False(Directory.Exists(root));
@@ -115,6 +115,9 @@ public sealed class PhoneApprovalEvidenceCommandTests : IDisposable
     [InlineData("--client", "unknown")]
     [InlineData("--client", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")]
     [InlineData("--client", Phone, "--profile", "..")]
+    [InlineData("--client", Phone, "--profile", "--json")]
+    [InlineData("--client", Phone, "--profile", "--client")]
+    [InlineData("--client", Phone, "--profile", "-phone")]
     [InlineData("--client", Phone, "--profile", "default", "--profile", "other")]
     [InlineData("--client", Phone, "--unknown", "value")]
     [InlineData("--client", Phone, "--json", "--json")]
