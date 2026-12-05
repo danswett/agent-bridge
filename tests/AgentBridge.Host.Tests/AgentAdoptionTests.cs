@@ -291,6 +291,29 @@ public sealed class AgentAdoptionTests : IDisposable
         Assert.Equal(AgentProtocol.ScopeReadReply, store.Claim(Inside()).Credential!.Scope);
     }
 
+    [Theory]
+    [InlineData(200, 0, AgentProtocol.ScopeRead, false)]
+    [InlineData(100, 1, AgentProtocol.ScopeRead, false)]
+    [InlineData(100, 0, AgentProtocol.ScopeReadReply, false)]
+    [InlineData(200, 0, AgentProtocol.ScopeRead, true)]
+    [InlineData(100, 1, AgentProtocol.ScopeRead, true)]
+    [InlineData(100, 0, AgentProtocol.ScopeReadReply, true)]
+    public void App_retry_preservation_does_not_reuse_a_different_process_or_scope(int pid, int startOffset, string scope, bool claimed)
+    {
+        var store = Store();
+        store.Adopt("sess-1", 100, Started, AgentProtocol.ScopeRead);
+        var old = claimed ? store.Claim(Inside()).Token! : null;
+        var started = Started.AddMinutes(startOffset);
+
+        store.Adopt("sess-1", pid, started, scope, preserveExisting: true);
+
+        if (claimed) { Assert.Null(store.Check(old, Inside()).Accepted); }
+        var next = store.Claim(Inside(pid, started));
+        Assert.NotNull(next.Token);
+        Assert.Equal(scope, next.Credential!.Scope);
+        Assert.Equal((pid, started), (next.Credential.RootPid, next.Credential.RootStartUtc));
+    }
+
     [Fact]
     public void Scopes_beyond_read_and_reply_cannot_be_adopted()
     {

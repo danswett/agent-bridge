@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBridge.HomeAssistant;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Fleet;
@@ -10,11 +11,30 @@ using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-public sealed class FleetPublisherTests
+public sealed partial class FleetPublisherTests
 {
     readonly FakeTimeProvider time = new(DateTimeOffset.UtcNow);
     readonly Source source = new();
     readonly List<JsonElement> sent = [];
+    [Theory]
+    [InlineData(0, 16384)]
+    [InlineData(65536, 65536)]
+    [InlineData(98304, 98304)]
+    [InlineData(int.MaxValue, 98304)]
+    public async Task Publication_uses_this_connections_budget_and_downgrades_on_reconnect(int advertised, int budget)
+    {
+        source.Sessions = Enumerable.Range(1, 64).Select(i => NewSession(i) with
+        { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+        var publication = new FleetPublication(source, "machine", share: true, name: _ => new string('n', 64), time: time);
+        Assert.True(await publication.PollAsync(Put, relayRecordMaxBytes: advertised));
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, budget);
+        Assert.Equal(budget >= 65536, Published(sent[^1]).Length == 64);
+        Assert.Equal(budget == 16384, sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.True(await publication.PollAsync(Put, force: true));
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, 16384);
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+    }
+
     [Theory]
     [InlineData("{}", true, false)]
     [InlineData("{\"fleet\":{\"share\":false}}", false, false)]
@@ -191,17 +211,35 @@ public sealed class FleetPublisherTests
         Assert.False(record.TryGetProperty("sig", out _));
     }
 
+    // Guards check the roster name exactly, and a title is whatever a person or an agent wrote.
     [Fact]
-    public async Task Changes_are_coalesced_heartbeats_refresh_and_reconnect_republishes_without_resetting_sequence()
+    public async Task A_session_title_never_reaches_the_roster_name()
+    {
+        source.Sessions = [.. source.Sessions.Select((s, i) => s with { Title = $"SG Title {i}" })];
+        var named = source.Sessions[0].Id;
+        var publisher = new FleetPublisher(source, "machine", id => id == named ? "SG Builder" : null, time);
+        Assert.True(await publisher.PublishAsync(Put));
+        source.Sessions[0] = source.Sessions[0] with { Title = "SG Quality" };
+        Assert.True(await publisher.PublishAsync(Put, force: true));
+
+        foreach (var record in sent)
+        {
+            var sessions = record.GetProperty("sessions").EnumerateArray();
+            Assert.Equal("SG Builder", Assert.Single(sessions, s => s.TryGetProperty("name", out _)).GetProperty("name").GetString());
+            Assert.DoesNotContain("SG Title", record.GetRawText());
+            Assert.DoesNotContain("SG Quality", record.GetRawText());
+        }
+    }
+
+    [Fact]
+    public async Task Changes_publish_without_a_second_floor_heartbeats_refresh_and_reconnect_preserves_sequence()
     {
         var publisher = new FleetPublisher(source, "machine", time: time);
         Assert.True(await publisher.PublishAsync(Put));
-        source.Sessions.RemoveAt(0);
-        time.Advance(TimeSpan.FromSeconds(1));
-        Assert.False(await publisher.PublishAsync(Put));
-        time.Advance(TimeSpan.FromSeconds(1));
+        source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
+        time.Advance(TimeSpan.FromMilliseconds(75));
         Assert.True(await publisher.PublishAsync(Put));
-        Assert.Equal(2, sent[^1].GetProperty("sessions").GetArrayLength());
+        Assert.Single(sent[^1].GetProperty("sessions").EnumerateArray(), s => s.GetProperty("state").GetString() == "working");
         time.Advance(TimeSpan.FromSeconds(19));
         Assert.False(await publisher.PublishAsync(Put));
         time.Advance(TimeSpan.FromSeconds(1));
@@ -212,6 +250,98 @@ public sealed class FleetPublisherTests
         time.Advance(TimeSpan.FromMilliseconds(1));
         Assert.True(await new FleetPublisher(source, "machine", time: time).PublishAsync(Put));
         Assert.NotEqual(sent[0].GetProperty("epoch").GetString(), sent[^1].GetProperty("epoch").GetString());
+    }
+
+    // Stuck-prompt evidence, owner decision A1 (fleet-session-registry.md, "Host-side evidence producer"): attention, openAsks and observedAt from
+    // state the host already holds, sent only to a relay that advertises it, never guessed.
+    static Question Ask(QuestionKind kind, int? waiting = null) => new()
+    { Id = "q1", Kind = kind, Message = "private question text", AskedAt = Fixture.T0, Waiting = waiting };
+
+    static JsonElement[] Published(JsonElement record) => record.GetProperty("sessions").EnumerateArray().ToArray();
+
+    [Fact]
+    public async Task Evidence_is_published_only_to_a_relay_that_advertises_it()
+    {
+        source.Sessions[0] = source.Sessions[0] with { Question = Ask(QuestionKind.Form) };
+        var publisher = new FleetPublisher(source, "machine", time: time);
+        Assert.True(await publisher.PublishAsync(Put));
+        Assert.All(Published(sent[^1]), s => Assert.All(new[] { "attention", "openAsks", "observedAt" }, n => Assert.False(s.TryGetProperty(n, out _), n)));
+        Assert.True(await publisher.PublishAsync(Put, force: true, relaySupportsEvidence: true));
+        Assert.All(Published(sent[^1]), s => Assert.All(new[] { "attention", "openAsks", "observedAt" }, n => Assert.True(s.TryGetProperty(n, out _), n)));
+    }
+
+    [Fact]
+    public async Task Attention_is_none_question_or_unknown_never_guessed_and_open_asks_count_the_waiting_prompts()
+    {
+        source.Sessions = Enumerable.Range(1, 5).Select(NewSession).ToList();
+        source.Sessions[0] = source.Sessions[0] with { Question = Ask(QuestionKind.Form) };
+        source.Sessions[1] = source.Sessions[1] with { Question = Ask(QuestionKind.Approval, waiting: 3) };
+        source.Sessions[2] = source.Sessions[2] with { Attention = new Attention { Kind = AttentionKind.SignInNeeded, Since = Fixture.T0 } };
+        source.Sessions[3] = source.Sessions[3] with { WaitingOn = "sub-agent" };
+        Assert.True(await new FleetPublisher(source, "machine", time: time).PublishAsync(Put, relaySupportsEvidence: true));
+        var byId = Published(sent[^1]).ToDictionary(s => s.GetProperty("id").GetString()!);
+        (string? Kind, int Asks) Of(int i)
+        {
+            var s = byId[HaContract.NodeId(source.Sessions[i].Id)["agent_bridge_".Length..]];
+            return (s.GetProperty("attention").GetProperty("kind").GetString(), s.GetProperty("openAsks").GetInt32());
+        }
+        Assert.Equal(("question", 1), Of(0));
+        // An approval is not mapped in this change: it is published as unknown, with its waiting count.
+        Assert.Equal(("unknown", 3), Of(1));
+        // A sign-in or error wait has no kind in the registry's vocabulary: unknown, not none.
+        Assert.Equal(("unknown", 0), Of(2));
+        Assert.Equal(("question", 1), Of(3));
+        Assert.Equal(("none", 0), Of(4));
+        Assert.DoesNotContain("private question text", sent[^1].GetRawText());
+        Assert.Equal(["kind"], Fields(Published(sent[^1])[0].GetProperty("attention")));
+    }
+
+    [Fact]
+    public async Task Observed_at_is_the_publish_time_and_is_refreshed_by_the_existing_twenty_second_republish_but_never_triggers_one()
+    {
+        var publisher = new FleetPublisher(source, "machine", time: time);
+        Assert.True(await publisher.PublishAsync(Put, relaySupportsEvidence: true));
+        var first = Published(sent[^1])[0].GetProperty("observedAt").GetString();
+        Assert.Equal(time.GetUtcNow().UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"), first);
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.False(await publisher.PublishAsync(Put, relaySupportsEvidence: true));
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.True(await publisher.PublishAsync(Put, relaySupportsEvidence: true));
+        var later = Published(sent[^1])[0].GetProperty("observedAt").GetString();
+        Assert.NotEqual(first, later);
+        Assert.Equal(time.GetUtcNow().UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"), later);
+    }
+
+    [Fact]
+    public async Task A_full_record_with_evidence_fits_the_limit_and_the_relay_accepts_it()
+    {
+        source.Sessions = Enumerable.Range(1, 64).Select(i => NewSession(i) with { Question = Ask(QuestionKind.Form) }).ToList();
+        var registry = new SessionRegistry(time);
+        Assert.True(await new FleetPublisher(source, "machine", _ => new string('+', 64), time).PublishAsync((record, _) =>
+        {
+            Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(record.GetRawText()), 1, 16 * 1024);
+            Assert.Null(registry.Put("account", "machine", record));
+            sent.Add(record);
+            return Task.CompletedTask;
+        }, relaySupportsEvidence: true));
+        Assert.All(Published(sent[^1]), s => Assert.Equal("question", s.GetProperty("attention").GetProperty("kind").GetString()));
+    }
+
+    [Fact]
+    public async Task A_session_that_ends_is_published_at_once_and_is_never_lost_to_a_hold_or_a_failed_put()
+    {
+        var publisher = new FleetPublisher(source, "machine", time: time);
+        Assert.True(await publisher.PublishAsync(Put));
+        source.Sessions.RemoveAt(0);
+        time.Advance(TimeSpan.FromMilliseconds(500));
+        source.Held = new DiscoveryHeld("discovery incomplete", [AgentKind.Copilot]);
+        Assert.False(await publisher.PublishAsync(Put));
+        source.Held = null;
+        await Assert.ThrowsAsync<IOException>(() => publisher.PublishAsync((_, _) => throw new IOException("put failed")));
+        Assert.True(await publisher.PublishAsync(Put));
+        Assert.Equal(source.Sessions.Count, sent[^1].GetProperty("sessions").GetArrayLength());
+        source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
+        Assert.True(await publisher.PublishAsync(Put));
     }
 
     [Fact]
@@ -324,12 +454,25 @@ public sealed class FleetPublisherTests
         public Func<string, SessionProcess?> Binding = _ => null;
         public SessionProcess? ProcessOf(string id) => Binding(id);
         public DiscoveryHeld? Held { get; set; }
+        public readonly HashSet<SessionSubscription> Subscriptions = [];
+        public int Snapshots;
+        public Action? BeforeSnapshot;
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
-        public IReadOnlyList<Session> Snapshot() => Sessions;
+        public IReadOnlyList<Session> Snapshot() { BeforeSnapshot?.Invoke(); Snapshots++; return Sessions.ToArray(); }
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
         public Session? Get(string id) => Sessions.Find(s => s.Id == id);
-        public SessionSubscription Subscribe() => throw new NotSupportedException();
+        public SessionSubscription Subscribe()
+        {
+            var subscription = new SessionSubscription(new SubscribeResult(0, Sessions.Count), s => Subscriptions.Remove(s));
+            Subscriptions.Add(subscription);
+            subscription.Channel.Writer.TryWrite(new(Events.SessionsSynced, new SessionsSynced(0, Held)));
+            return subscription;
+        }
+        public void Notify(string name = Events.SessionUpsert)
+        {
+            foreach (var subscription in Subscriptions) { subscription.Channel.Writer.TryWrite(new(name, new object())); }
+        }
         public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

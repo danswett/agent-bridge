@@ -4,6 +4,84 @@
   "generatedBy": "tests/AgentBridge.Protocol.Tests/ProtocolVectors.cs",
   "contexts": {},
   "records": {
+    "FleetLaunchOffer": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "native-launcher-unavailable",
+          "json": {
+            "v": 1,
+            "launchRequest": false,
+            "agents": [],
+            "workspaces": []
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-v",
+          "json": {
+            "v": "many",
+            "launchRequest": false,
+            "agents": [],
+            "workspaces": []
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "FleetLaunchAgent": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "installed-native-agent",
+          "json": {
+            "id": "copilot",
+            "models": [
+              "gpt-6.1-sol"
+            ],
+            "efforts": [],
+            "contexts": []
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42,
+            "models": [
+              "gpt-6.1-sol"
+            ],
+            "efforts": [],
+            "contexts": []
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "FleetLaunchWorkspace": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "isolated-label-only",
+          "json": {
+            "label": "repo",
+            "isolate": true
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-label",
+          "json": {
+            "label": 42,
+            "isolate": true
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "LaunchRequest": {
       "direction": "client",
       "check": "LaunchProtocol.Check",
@@ -303,7 +381,7 @@
             "agent": "copilot",
             "workspace": "agent-bridge",
             "transfer": {
-              "from": "DEV-VM2",
+              "from": "node-b",
               "session": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
               "command": {
                 "body": "eyJ2IjoxfQ",
@@ -1686,6 +1764,20 @@
             "askedAt": "2026-10-28T04:22:43.182Z",
             "answerable": false,
             "atMachine": "launch.trust is off on this machine"
+          }
+        },
+        {
+          "name": "waiting-after-following",
+          "json": {
+            "id": "trust-3",
+            "agent": "claude",
+            "kind": "claude",
+            "label": "Claude",
+            "folder": "/home/dev/x",
+            "askedAt": "2026-10-28T04:22:43.182Z",
+            "answerable": false,
+            "atMachine": "Waiting at a question: answer at the machine dev.",
+            "wasAskingAt": "2026-10-28T04:22:43.182Z"
           }
         },
         {

@@ -28,6 +28,16 @@ public interface ISessionSource : IAsyncDisposable
     // The question as discovered, before a presentation-only attempt overlay.
     Session? GetForDelivery(string id) => Get(id);
 
+    // Stop safety reads the discovered state, not its presentation-only Ending override.
+    Session? GetForStop(string id) => GetForDelivery(id);
+
+    // One coherent, untrimmed stop-safety read, including process bindings and transcript
+    // read success. Unsupported, incomplete or in-progress acquisition is unknown.
+    SessionStopSafetySnapshot? CaptureStopSafety() => null;
+    // Changes for every discovery/tailing pass, even when presentation Revision does not.
+    // Null while a pass is in progress or after one failed.
+    long? StopSafetyGeneration => null;
+
     // The same session before SessionBudget.Fit, within the field limits only, or null once it
     // has gone. For a consumer that sends it on under limits of its own (the HA connector): Fit
     // trims the fields older clients ignore first, activity.own among them, so the budgeted form
@@ -109,6 +119,9 @@ public interface ISessionSource : IAsyncDisposable
 
 public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt);
 
+public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete);
+public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
+
 public enum SessionChangeKind { Upserted, Removed }
 
 public sealed record SessionChange(SessionChangeKind Kind, string Id, Session? Session, long Revision);
@@ -124,8 +137,10 @@ public sealed record SessionEvent(string Name, object Data, long? Revision = nul
 public sealed class SessionSubscription : IDisposable
 {
     readonly Action<SessionSubscription> _onDispose;
+    // One reader (the feed), but not declared so: a single-reader channel cannot say how many events wait
+    // in it, and a test that moves a fake clock waits for none to (WireBytesTests, #2343).
     internal readonly Channel<SessionEvent> Channel = System.Threading.Channels.Channel.CreateUnbounded<SessionEvent>(
-        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        new UnboundedChannelOptions { SingleReader = false, SingleWriter = false });
 
     internal SessionSubscription(SubscribeResult result, Action<SessionSubscription> onDispose)
     {

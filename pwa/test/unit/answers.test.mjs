@@ -27,7 +27,7 @@ test('other text is accepted only where the field allows it and must say somethi
   const q = form(choice('answer', { other: true }));
   assert.equal(checkAnswer(q, fields({ answer: { other: 'neither, use c' } })), null);
   assert.match(checkAnswer(q, fields({ answer: { other: '  ' } })), /empty/);
-  assert.match(checkAnswer(q, fields({ answer: { other: 'x'.repeat(Limits.text + 1) } })), /longer than 4 KiB/);
+  assert.match(checkAnswer(q, fields({ answer: { other: 'x'.repeat(Limits.text + 1) } })), /longer than 16 KiB/);
   assert.match(checkAnswer(q, fields({ answer: { other: 'c', also: 1 } })), /unexpected properties beside other/);
   assert.match(checkAnswer(q, fields({ answer: 3 })), /expected a choice/);
 });
@@ -46,6 +46,17 @@ test('a multi choice takes a list with at most one other', () => {
   assert.match(checkAnswer(q, fields({ pick: [{ other: 'c' }, { other: 'd' }] })), /at most one other/);
   assert.match(checkAnswer(q, fields({ pick: 'a' })), /expected a list/);
   assert.match(checkAnswer(q, fields({ pick: ['z'] })), /not one of the choices/);
+});
+
+// Owner decision (Nov 23): a required multi-select needs at least one choice, for every agent; an optional one may be empty.
+test('a required multi takes at least one choice and an optional one may be empty', () => {
+  const required = form({ name: 'pick', type: 'multi', options: [{ value: 'a' }, { value: 'b' }], required: true });
+  assert.equal(checkAnswer(required, fields({ pick: [] })), '"pick" needs an answer');
+  assert.equal(checkAnswer(required, fields({ pick: ['a'] })), null);
+  const withOther = form({ name: 'pick', type: 'multi', options: [{ value: 'a' }], allowOther: true, required: true });
+  assert.equal(checkAnswer(withOther, fields({ pick: [{ other: 'c' }] })), null);
+  const optional = form({ name: 'pick', type: 'multi', options: [{ value: 'a' }, { value: 'b' }] });
+  assert.equal(checkAnswer(optional, fields({ pick: [] })), null);
 });
 
 test('booleans, numbers and text must have their own JSON type', () => {
@@ -74,7 +85,7 @@ test('a question without fields takes non-empty text, and one with fields takes 
   assert.match(checkAnswer(plain, { id: 's1', question: 'q1', request: 'r1', text: ' ' }), /empty/);
   assert.match(checkAnswer(plain, fields({ answer: 'a' })), /not fields/);
   assert.match(checkAnswer(form(choice('answer')), { text: 'a' }), /not a text answer/);
-  assert.match(checkAnswer(plain, { text: 'é'.repeat(Limits.text / 2 + 1) }), /longer than 4 KiB/);
+  assert.match(checkAnswer(plain, { text: 'é'.repeat(Limits.text / 2 + 1) }), /longer than 16 KiB/);
 });
 
 test('a truncated question is never answered remotely', () => {
@@ -119,12 +130,12 @@ test('an unconfirmed answer says how far it got: typed into the prompt, or recor
   assert.equal(readAnswerResult({ outcome: 'unconfirmed', stage: 'acknowledged' }).stage, 'typed');
   assert.equal(readAnswerResult({ outcome: 'delivered', stage: 'typed' }).stage, null);
   const done = (stage) => ({ state: 'done', outcome: 'unconfirmed', reason: 'why', detail: { outcome: 'unconfirmed', stage } });
-  assert.match(describeAnswer(done('typed'), 'DEV-VM1').text, /^Typed into the prompt, but not confirmed as submitted\. Check the conversation\. \(why\)$/);
+  assert.match(describeAnswer(done('typed'), 'Machine A').text, /^Typed into the prompt, but not confirmed as submitted\. Check the conversation\. \(why\)$/);
   // A retry of an answer already typed (#1093): the bridge's reason only adds that this send typed nothing.
   const retried = { state: 'done', outcome: 'unconfirmed', reason: 'nothing was typed again: this repeats an answer already typed once', detail: { outcome: 'unconfirmed', stage: 'typed' } };
-  assert.equal(describeAnswer(retried, 'DEV-VM1').text, 'Typed into the prompt, but not confirmed as submitted. Check the conversation. (nothing was typed again: this repeats an answer already typed once)');
-  assert.match(describeAnswer(done('recorded'), 'DEV-VM1').text, /^The session recorded something for this question, but not confirmed as this answer\./);
-  assert.match(describeAnswer(done(null), 'DEV-VM1').text, /^Sent, but not confirmed\./);
+  assert.equal(describeAnswer(retried, 'Machine A').text, 'Typed into the prompt, but not confirmed as submitted. Check the conversation. (nothing was typed again: this repeats an answer already typed once)');
+  assert.match(describeAnswer(done('recorded'), 'Machine A').text, /^The session recorded something for this question, but not confirmed as this answer\./);
+  assert.match(describeAnswer(done(null), 'Machine A').text, /^Sent, but not confirmed\./);
 });
 
 // #1193: a question that left the list is "Question closed" for any answer that did not go through,
@@ -132,34 +143,34 @@ test('an unconfirmed answer says how far it got: typed into the prompt, or recor
 test('a closed answer is "Question closed" unless it may have gone in or the host says why it did not', () => {
   const done = (outcome, extra = {}) => ({ state: 'done', outcome, reason: 'r', ...extra });
   for (const entry of [done('stale'), done('busy'), done('refused'), { state: 'failed', reason: 'offline' }]) {
-    const d = describeClosed(entry, 'DEV-VM1');
+    const d = describeClosed(entry, 'Machine A');
     assert.deepEqual([d.key, d.text, d.tone], ['closed', 'Question closed', 'closed']);
   }
   // May have gone in: its words, neutral.
-  const unconfirmed = describeClosed(done('unconfirmed'), 'DEV-VM1');
+  const unconfirmed = describeClosed(done('unconfirmed'), 'Machine A');
   assert.deepEqual([unconfirmed.key, unconfirmed.tone], ['unconfirmed', 'closed']);
   // Delivered, and on its way, as they are.
-  assert.equal(describeClosed(done('delivered'), 'DEV-VM1').key, 'delivered');
-  assert.notEqual(describeClosed({ state: 'sending' }, 'DEV-VM1').tone, 'closed');
+  assert.equal(describeClosed(done('delivered'), 'Machine A').key, 'delivered');
+  assert.notEqual(describeClosed({ state: 'sending' }, 'Machine A').tone, 'closed');
   // A stale answer from a form the host cancelled part answered: not delivered, never "already answered".
-  const reset = describeClosed(done('stale', { detail: { code: 'formReset' } }), 'DEV-VM1');
+  const reset = describeClosed(done('stale', { detail: { code: 'formReset' } }), 'Machine A');
   assert.deepEqual([reset.key, reset.text, reset.tone], ['notDelivered', 'Not delivered: the form could not take your answer at the machine.', 'closed']);
-  assert.equal(describeAnswer(done('stale', { detail: { code: 'formReset' } }), 'DEV-VM1').tone, 'warn');
-  assert.match(describeAnswer(done('stale'), 'DEV-VM1').text, /^Already answered or gone/);
+  assert.equal(describeAnswer(done('stale', { detail: { code: 'formReset' } }), 'Machine A').tone, 'warn');
+  assert.match(describeAnswer(done('stale'), 'Machine A').text, /^Already answered or gone/);
 });
 
 test('a refusal says the host\'s own words as they came, never "Already answered or gone" (#1213)', () => {
   const tall = 'This question is taller than the session window, so Slipgates cannot check it. Make the window taller, or answer it at the machine.';
   const refused = (reason) => ({ state: 'done', outcome: 'refused', reason, detail: { outcome: 'refused' } });
-  const d = describeAnswer(refused(tall), 'DEV-VM1');
+  const d = describeAnswer(refused(tall), 'Machine A');
   // The host's sentence already ends with its stop: no second one.
   assert.equal(d.text, `The machine refused this answer: ${tall}`);
   assert.deepEqual([d.key, d.tone], ['refused', 'bad']);
   assert.doesNotMatch(d.text, /Already answered|Question closed/);
   // A reason with no stop of its own gets one.
-  assert.equal(describeAnswer(refused('the session is running elevated'), 'DEV-VM1').text, 'The machine refused this answer: the session is running elevated.');
+  assert.equal(describeAnswer(refused('the session is running elevated'), 'Machine A').text, 'The machine refused this answer: the session is running elevated.');
   // Once the question has left the list there is nothing to refuse: the neutral closed line.
-  assert.deepEqual([describeClosed(refused(tall), 'DEV-VM1').text, describeClosed(refused(tall), 'DEV-VM1').tone], ['Question closed', 'closed']);
+  assert.deepEqual([describeClosed(refused(tall), 'Machine A').text, describeClosed(refused(tall), 'Machine A').tone], ['Question closed', 'closed']);
 });
 
 test('a stale answer can be given again only when the host cancelled its form, and what was typed is read back as typed', () => {
@@ -174,36 +185,37 @@ test('a stale answer can be given again only when the host cancelled its form, a
   assert.equal(answeredWords(form(), { text: 'wait' }), 'wait');
 });
 
-test('the 4 KiB limit counts UTF-8 bytes, not characters', () => {
+test('the 16 KiB limit counts UTF-8 bytes, not characters', () => {
   const q = form({ name: 't', type: 'text' });
-  // 1,025 emoji are 2,050 UTF-16 code units and 4,100 bytes: over, though far fewer characters.
-  const emoji = '😀'.repeat(1025);
-  assert.equal(utf8Bytes(emoji), 4100);
-  assert.match(checkAnswer(q, fields({ t: emoji })), /longer than 4 KiB/);
+  // 4,097 emoji are 8,194 UTF-16 code units and 16,388 bytes: over, though far fewer characters (an emoji is 12 bytes of the host's JSON,
+  // so the request budget would refuse them first; the byte count is what the limit is made of).
+  assert.equal(utf8Bytes('😀'.repeat(4097)), 16388);
   assert.equal(checkAnswer(q, fields({ t: '😀'.repeat(1024) })), null);
   assert.equal(checkAnswer(q, fields({ t: 'x'.repeat(Limits.text) })), null);
-  assert.match(checkAnswer(q, fields({ t: '€'.repeat(1366) })), /longer than 4 KiB/);
+  assert.equal(checkAnswer(q, fields({ t: 'é'.repeat(8192) })), null);
+  assert.match(checkAnswer(q, fields({ t: 'é'.repeat(8193) })), /longer than 16 KiB/);
+  assert.match(checkAnswer(q, fields({ t: '€'.repeat(5462) })), /longer than 16 KiB/);
 });
 
-test('a request over 16 KiB is refused even when each text is within its own limit', () => {
+test('a request over 17 KiB is refused even when each text is within its own limit', () => {
   const names = ['t0', 't1', 't2', 't3', 't4'];
-  const text = 'x'.repeat(Limits.text);
+  const text = 'x'.repeat(Limits.request / 4);
   const all = (n) => fields(Object.fromEntries(names.slice(0, n).map((k) => [k, text])));
   const q = (n) => form(...names.slice(0, n).map((name) => ({ name, type: 'text' })));
-  assert.match(checkAnswer(q(5), all(5)), /larger than 16 KiB/);
+  assert.match(checkAnswer(q(5), all(5)), /larger than 17 KiB/);
   assert.equal(checkAnswer(q(3), all(3)), null);
   // Checked before anything else about the fields, as the host checks it.
-  assert.match(checkAnswer(form(), fields(Object.fromEntries(names.map((k) => [k, text])))), /larger than 16 KiB/);
+  assert.match(checkAnswer(form(), fields(Object.fromEntries(names.map((k) => [k, text])))), /larger than 17 KiB/);
 });
 
 test('the request is measured as the host serializes it: an emoji is a 12-byte surrogate pair', () => {
   // 1,024 emoji are 4 KiB of UTF-8, within the per-text limit, but 12 KiB of the host's
-  // JSON. One fits; two are over 16 KiB, though JSON.stringify makes them 8 KiB.
+  // JSON. One fits; two are over 17 KiB, though JSON.stringify makes them 8 KiB.
   const emoji = '😀'.repeat(1024);
   const q = form(...['a', 'b'].map((name) => ({ name, type: 'text' })));
   const two = fields({ a: emoji, b: emoji });
   assert.ok(utf8Bytes(JSON.stringify(two)) < Limits.request);
-  assert.match(checkAnswer(q, two), /larger than 16 KiB/);
+  assert.match(checkAnswer(q, two), /larger than 17 KiB/);
   assert.equal(checkAnswer(q, fields({ a: emoji })), null);
 });
 
@@ -253,14 +265,15 @@ test('a default that is not an option becomes Other text where Other is allowed'
   assert.deepEqual(buildAnswer(q, st).answer.fields, { c: { other: 'something else' }, m: ['a', { other: 'and b' }] });
 });
 
-test('a multi choice with nothing ticked is answered with an empty list, which any number allows', () => {
+test('a multi choice with nothing ticked is built as an empty list: a required one is then refused by the check, an optional one allowed', () => {
   const q = form({ name: 'm', title: 'Areas', type: 'multi', required: true, options: [{ value: 'a' }, { value: 'b' }], default: ['a'] });
   const st = initialState(q);
   st.m.selected = [];
   const { answer } = buildAnswer(q, st);
   assert.deepEqual(answer.fields, { m: [] });
-  assert.equal(checkAnswer(q, answer), null);
-  // Required with nothing ticked and no default: [], since any number is allowed.
+  // A required multi needs at least one choice, for every agent (owner decision, Nov 23): the check names it.
+  assert.equal(checkAnswer(q, answer), '"Areas" needs an answer');
+  // Required with nothing ticked and no default: [] is built, and refused by the same check.
   const req = form({ name: 'm', type: 'multi', required: true, options: [{ value: 'a' }] });
   assert.deepEqual(buildAnswer(req, initialState(req)).answer.fields, { m: [] });
   // Optional: left alone it is unanswered; cleared after ticking it is [].

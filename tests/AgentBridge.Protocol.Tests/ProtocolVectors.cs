@@ -129,12 +129,27 @@ public static class ProtocolVectors
         Update(catalog.File("update.json", "v1-update.md", "A machine's updates, seen and asked for from another device."));
         Manage(catalog.File("manage.json", "v1-sessions.md", "Restarting a machine and repairing its hooks from a person's other device (#801)."));
         Usage(catalog.File("usage.json", "v1-usage.md", "How much of each agent's allowance is gone."));
-        MachineLoadRecords(catalog.File("machine-load.json", "v1-machine-load.md#1-machineload-1150", "Numerical machine and session load on the relay channel."));
+        MachineLoadRecords(catalog.File("machine-load.json", "v1-machine-load.md#1-machineload-1150", "Numerical machine and session load on authenticated channels; subscriptions are relay-only."));
         History(catalog.File("history.json", "v1-history.md", "A session's earlier turns, a page at a time, for the conversation pane."));
         Diagnostics(catalog.File("diagnostics.json", "v1-diagnostics.md", "Diagnosing a machine from a person's device: its health and its content-free journal (#737)."));
         AgentPrincipals(catalog.File("agent-principals.json", "local-pipe.md#agent-principals-agenthello", "An agent session opening its local pipe connection as itself (Windows, local pipe only)."));
+        DeliveryRecords(catalog.File("delivery.json", "../message-delivery.md", "Local delivery envelope helpers, not channel requests or sender authority."));
         foreach (var d in KnownDifferences.All) { catalog.Differs(d); }
         return catalog.Build();
+    }
+
+    static void DeliveryRecords(VectorFileBuilder f)
+    {
+        var sender = new DeliverySender("ha-person", "Person", true);
+        var (header, body) = DeliveryEnvelope.Prepare(new(sender.From, Request, "q1", T0, "normal", 0), "hello");
+        f.Record<DeliverySender>("local")
+            .Valid("authenticated-principal", sender)
+            .Valid("unknown-agent", new("unknown"));
+        f.Record<DeliveryHeader>("local").Valid("prepared-handoff", header);
+        f.Record<DeliveryEntry>("local")
+            .Valid("verified-delivery", new(body, header))
+            .Valid("unverified-console", new("console"))
+            .Valid("length-mismatch", new("console", LengthMismatch: true));
     }
 
     static void MachineLoadRecords(VectorFileBuilder f)
@@ -142,7 +157,7 @@ public static class ProtocolVectors
         var session = new SessionLoad { Session = SessionId, Agent = LoadAgentKind.Agency, Processes = 3, CpuPercent = 12.5, WorkingSetBytes = 104857600, Handles = 42, HandleKind = LoadHandleKind.Handles, State = SessionLoadState.Fresh };
         var full = new MachineLoad
         {
-            SampledAt = T0, AgeMs = 100, State = MachineLoadState.Fresh, StaleAfterMs = 15000,
+            SampledAt = T0, AgeMs = 100, RunQueueAvg = 2.5, State = MachineLoadState.Fresh, StaleAfterMs = 15000,
             Cpu = new(25, 8), Memory = new(17179869184, 8589934592, 50), Sessions = [session], Unattributed = new(1, 1048576),
         };
         f.Record<MachineLoadCpu>(Host).Valid("whole-machine", full.Cpu).Valid("no-figure", new());
@@ -154,10 +169,16 @@ public static class ProtocolVectors
             .Valid("no-figure", new SessionLoad { Session = SessionId })
             .Valid("descriptors", session with { Agent = LoadAgentKind.Direct, HandleKind = LoadHandleKind.Fds })
             .Reads("unknown-enums", """{"session":"s-1","agent":"future","state":"future","handleKind":"future"}""");
-        f.Record<MachineLoad>(Host)
+        // The local pipe's reply (#2982): only the four figures launch admission reads, never a session list or machine totals.
+        f.Record<MachineLoadFigures>(Host)
+            .Valid("fresh", new MachineLoadFigures { State = MachineLoadState.Fresh, AgeMs = 100, RunQueueAvg = 2.5, StaleAfterMs = 15000 })
+            .Valid("stale-no-figure", new MachineLoadFigures { State = MachineLoadState.Stale, AgeMs = 16000, StaleAfterMs = 15000 })
+            .Valid("unavailable", new MachineLoadFigures())
+            .Reads("unknown-state", """{"state":"future"}""")
+            .Reads("mixed-case-names", """{"STATE":"stale","AGEMs":16000,"runQUEUEavg":2.5,"sTaleAfterMS":15000}""");        f.Record<MachineLoad>(Host)
             .Valid("full", full)
             .Valid("partial", full with { State = MachineLoadState.Partial, Memory = null })
-            .Valid("stale", full with { State = MachineLoadState.Stale, AgeMs = 16000 })
+            .Valid("stale", full with { State = MachineLoadState.Stale, AgeMs = 16000, RunQueueAvg = null })
             .Valid("first-sample-no-cpu", full with { Cpu = null, Sessions = [session with { CpuPercent = null }] })
             .Valid("unavailable", new MachineLoad())
             .Reads("over-200-sessions", Broken(full, j => j["sessions"] = JsonSerializer.SerializeToNode(
@@ -177,7 +198,7 @@ public static class ProtocolVectors
 
     // ---- sessions ----
 
-    static readonly MachineInfo Machine = new(MachineId, "DEV-VM1", "windows", "0.1.200", Dev: true, Sessions: 3, ReadOnly: "agent-ha-bridge is running for this user", Instance: "9a8b7c6d5e4f30211203f4e5d6c7b8a9");
+    static readonly MachineInfo Machine = new(MachineId, "node-a", "windows", "0.1.200", Dev: true, Sessions: 3, ReadOnly: "agent-ha-bridge is running for this user", Instance: "9a8b7c6d5e4f30211203f4e5d6c7b8a9");
 
     static readonly RestoreSession RestoredMidTurn = new() { Id = SessionId, Agent = AgentKind.Copilot, Title = "Fix the login page", MidTurn = true };
     static readonly RestoreSession RestoredAsking = new() { Id = "7a21c3d4-5e6f-4a1b-9c2d-3e4f5a6b7c8d", Agent = AgentKind.Claude, QuestionLost = true };
@@ -251,7 +272,7 @@ public static class ProtocolVectors
         Model = "claude-opus-5.5", Effort = "high", Context = "1M", Status = SessionStatus.Waiting, StatusSince = T1, StartedAt = T0, UpdatedAt = T1, ProcessId = 4120, Activity = FullActivity,
         Question = Form, Driver = DriverKind.Agent, DriverPrincipal = "homeassistant:0f1e2d3c", Subagents = [Delegate, Nested], SubagentsMore = 2, WaitingOn = null,
     };
-    // #800: VM1's sign-in failure as a host shows it, with the sentence the host composes (#841).
+    // #800: node-a's sign-in failure as a host shows it, with the sentence the host composes (#841).
     static readonly Attention SignInNeeded = new() { Kind = AttentionKind.SignInNeeded, Since = T0, Agent = AgentKind.Copilot, Provider = "github", Account = "mona", Message = "Copilot needs you to sign in again (401).", SignIn = SignInWhere.Phone, Recovery = RecoveryState.Checking };
     static readonly Session MinimalSession = new() { Id = "b7e1c2d3-0000-4000-8000-000000000001", Agent = AgentKind.Claude, Status = SessionStatus.Idle, StatusSince = T0, UpdatedAt = T0, Activity = new Activity() };
 
@@ -312,14 +333,26 @@ public static class ProtocolVectors
 
     static void Sessions(VectorFileBuilder f)
     {
+        f.Record<PendingMessage>(Host)
+            .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
+        f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
+        var draftDeferral = new QueueDeferral("composerNotEmpty", T0, T0.AddSeconds(-30), 150, true);
+        f.Record<QueueDeferral>(Host)
+            .Valid("draft-blocked", draftDeferral)
+            .Valid("busy", new("busy", T0, T0, 0, false))
+            .Valid("other", new("other", T0, T0, 0, false));
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })
             .Valid("minimal", new MachineInfo(MachineId, "DEV-MAC", "macos", "0.1.200"));
+        f.Record<HealthObservation>(HostToHost)
+            .Valid("host-version", new("0.1.200", T0));
+        f.Record<MachineHealth>(HostToHost)
+            .Valid("full", new(new("0.1.200", T0), new("pending", T0)));
         f.Record<HelloResult>(Host)
             .Valid("full", new HelloResult(1, Machine, [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsReply, Capabilities.SessionsStop, Capabilities.Push, Capabilities.SessionsAttach, Capabilities.SessionsAttachBlob, Capabilities.SessionsApprove, LaunchProtocol.Capability, UsageProtocol.Capability, UpdateProtocol.Capability]))
             .Valid("read-only", new HelloResult(1, new MachineInfo(MachineId, "DEV-LINUX", "linux", "0.1.200"), [Capabilities.SessionsRead]))
-            .Reads("a-capability-from-a-newer-host", $$"""{"protocol":1,"machine":{"id":"{{MachineId}}","name":"DEV-VM1","os":"windows","hostVersion":"0.2.0"},"capabilities":["sessions.read","sessions.teleport"],"region":"eu"}""");
+            .Reads("a-capability-from-a-newer-host", $$"""{"protocol":1,"machine":{"id":"{{MachineId}}","name":"node-a","os":"windows","hostVersion":"0.2.0"},"capabilities":["sessions.read","sessions.teleport"],"region":"eu"}""");
         f.Record<ToolCall>(Host)
             .Valid("done", Finished)
             .Valid("running", Running with { Summary = null })
@@ -393,6 +426,14 @@ public static class ProtocolVectors
             .Valid("ended", Nested)
             .Valid("in-full-from-session-get", Delegate with { Status = SubagentStatus.Idle, Outcome = SubagentOutcome.Done, EndedAt = T1, CurrentTool = null, Shells = 0, Response = "Two failures.", ResponseTruncated = true, Reasoning = "Summing up", History = [Finished] })
             .Reads("unknown-kind-status-and-outcome", """{"id":"agent-9","kind":"swarm","status":"sleeping","outcome":"exploded","shells":0}""");
+        f.Record<AgentFailure>(Host)
+            .Valid("captured-empty-response", new(AgentFailureCause.EmptyResponse))
+            .Valid("authentication-is-critical", new(AgentFailureCause.Auth))
+            .Reads("unknown-cause-cannot-claim-transient", """{"cause":"future","disposition":"transient"}""");
+        f.Record<AutoRecovery>(Host)
+            .Valid("scheduled", new AutoRecovery { State = AutoRecoveryState.Scheduled, Attempt = 1, NextAt = T1, LastAt = T0 })
+            .Valid("stopped", new AutoRecovery { State = AutoRecoveryState.Stopped, Attempt = 3, StopCause = AgentFailureCause.Exhausted })
+            .Reads("unknown-state-and-stop-cause", """{"state":"future","attempt":1,"stopCause":"future"}""");
         f.Record<Attention>(Host)
             .Valid("sign-in-needed", SignInNeeded)
             .Valid("an-error-with-a-retry", new Attention { Kind = AttentionKind.Error, Since = T0, Agent = AgentKind.Claude, Message = "Claude Code hit a rate limit (429).", ErrorClass = ErrorClass.Rate, RetryAt = T1 })
@@ -414,6 +455,8 @@ public static class ProtocolVectors
         f.Record<Session>(Host)
             .Valid("full", FullSession)
             .Valid("minimal", MinimalSession)
+            .Valid("draft-blocked-queue", MinimalSession with { QueueDeferral = draftDeferral })
+            .Valid("host-roster-with-unknown-outcomes", MinimalSession with { Machine = MachineId, Owner = new(), Pr = new(), Finished = new(), StartedAt = null })
             .Valid("transcript-file-size", MinimalSession with { TranscriptBytes = 52_428_801, TranscriptObservation = transcriptObservation })
             .Valid("transcript-unavailable", MinimalSession with { TranscriptBytesUnavailable = "not-found", TranscriptObservation = transcriptObservation })
             .Valid("waiting-on-a-delegate", MinimalSession with { Agent = AgentKind.Copilot, Status = SessionStatus.Waiting, Question = Plain with { Agent = "agent-1", AnswerAtMachine = true }, Subagents = [Delegate with { Status = SubagentStatus.Waiting }], WaitingOn = "agent-1" })
@@ -521,7 +564,7 @@ public static class ProtocolVectors
             .Valid("an-other-answer", Answer(form, With("spike", new { other = "S9: a third relay" })), form)
             .Valid("one-other-among-choices", Answer(form, With("parts", new object[] { "host", new { other = "the docs" } })), form)
             .Valid("a-text-answer", Answer(plain, text: "main"), plain)
-            .Valid("a-text-answer-at-its-4-KiB-limit", Answer(plain, text: Repeat('a', Limits.AnswerText)), plain)
+            .Valid("a-text-answer-at-its-16-KiB-limit", Answer(plain, text: Repeat('a', Limits.AnswerText)), plain)
             .Valid("an-approval", Answer(approval, new() { ["decision"] = "approve" }), approval)
             .Valid("words-led-by-a-hangul-filler", Answer(plain, text: "\u3164ship it"), plain)
             .Valid("a-joined-emoji", Answer(plain, text: "\U0001F468\u200D\U0001F469\u200D\U0001F467"), plain)
@@ -538,7 +581,7 @@ public static class ProtocolVectors
             .Refused("only-an-unassigned-code-point", Answer(plain, text: "\u0378"), plain)
             .Refused("an-other-answer-of-only-a-hangul-filler", Answer(form, With("spike", new { other = "\u3164" })), form)
             .Refused("no-answer-at-all", Answer(plain), plain)
-            .Refused("a-text-answer-over-4-KiB", Answer(plain, text: Repeat('a', Limits.AnswerText + 1)), plain)
+            .Refused("a-text-answer-over-16-KiB", Answer(plain, text: Repeat('a', Limits.AnswerText + 1)), plain)
             .Refused("text-for-a-form", Answer(form, good, "main"), form)
             .Refused("a-field-the-question-lacks", Answer(form, With("colour", "red")), form)
             .Refused("a-required-field-left-out", Answer(form, new() { ["parts"] = new[] { "host" } }), form)
@@ -549,14 +592,14 @@ public static class ProtocolVectors
             .Refused("an-other-answer-the-machine-cannot-send-yet", Answer(lone, new() { ["pick"] = new { other = "DuckDB" } }), lone)
             .Refused("an-empty-other-answer", Answer(form, With("spike", new { other = " " })), form)
             .Refused("more-beside-other", Answer(form, With("spike", new { other = "s9", label = "x" })), form)
-            .Refused("an-other-answer-over-4-KiB", Answer(form, With("spike", new { other = Repeat('a', Limits.AnswerText + 1) })), form)
+            .Refused("an-other-answer-over-16-KiB", Answer(form, With("spike", new { other = Repeat('a', Limits.AnswerText + 1) })), form)
             .Refused("two-other-answers", Answer(form, With("parts", new object[] { new { other = "a" }, new { other = "b" } })), form)
             .Refused("a-multi-answer-that-is-not-a-list", Answer(form, With("parts", "host")), form)
             .Refused("a-choice-that-is-a-number", Answer(form, With("spike", 6)), form)
             .Refused("a-boolean-as-text", Answer(form, With("confirm", "yes")), form)
             .Refused("a-number-as-text", Answer(form, With("count", "3")), form)
             .Refused("text-as-a-number", Answer(form, With("notes", 3)), form)
-            .Refused("a-text-field-over-4-KiB", Answer(form, With("notes", Repeat('a', Limits.AnswerText + 1))), form)
+            .Refused("a-text-field-over-16-KiB", Answer(form, With("notes", Repeat('a', Limits.AnswerText + 1))), form)
             .Refused("no-fields-for-a-form-without-required-ones", Answer(approval, new()), approval)
             // #766: a field's schema constraints, checked exactly.
             .Valid("inside-every-constraint", Answer(limited, Within), limited)
@@ -627,10 +670,21 @@ public static class ProtocolVectors
             Id = FileA, Ref = @"@C:\bridge\attachments\0123456789abcdef0123456789abcdef-shot.png",
         };
         f.Record<ReplyAttachmentBinding>(Host).Valid("a-staged-reference", binding);
+        // A guarded clear's escrow (#804): the whole draft escaped as the host shows it, spaces kept.
+        var hidden = ShownText.RevealMarked("rerun the build\u202E gol", rightToLeft: true);
+        f.Record<ClearedComposer>(Host)
+            .Valid("a-plain-draft", new ClearedComposer("  rerun the tests ", []))
+            .Valid("an-escaped-draft", new ClearedComposer(hidden.Shown, [.. hidden.Marks.Select(m => (IReadOnlyList<int>)[m.Start, m.Length])]));
+        // What a refused reply shows of a full Copilot box (#804): escaped, capped, digest of the whole text; never clearable yet.
+        var shownBox = ComposerInput.From("rerun the build‮ gol");
+        f.Record<ComposerInput>(Host)
+            .Valid("a-plain-box", ComposerInput.From("rerun the tests"))
+            .Valid("an-escaped-box", shownBox);
         f.Record<ReplyResult>(Host)
             .Valid("delivered", new ReplyResult(AnswerOutcome.Delivered))
             .Valid("delivered-with-bindings", new ReplyResult(AnswerOutcome.Delivered) { Attachments = [binding] })
             .Valid("refused-without-bindings", new ReplyResult(AnswerOutcome.Refused, "the session is asking a question"))
+            .Valid("refused-with-the-box", new ReplyResult(AnswerOutcome.Refused, "something is already typed") { Input = shownBox })
             .Valid("busy", new ReplyResult(AnswerOutcome.Busy, "an answer to this session is being typed"))
             .Reads("unreadable-bindings-are-absent", """{"outcome":"delivered","attachments":"wrong"}""")
             .Reads("an-unknown-outcome-reads-as-unconfirmed", """{"outcome":"typed"}""");
@@ -658,6 +712,15 @@ public static class ProtocolVectors
             .Valid("confirm", new StopResult(StopOutcome.Confirm, "this session is still working; the confirmation lapses in 10 s") { Confirm = "q2vU3dJ7n0x-AbC_9zYw1A", ConfirmSeconds = 10 })
             .Valid("refused", new StopResult(StopOutcome.Refused, "the session is elevated"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"paused","reason":"later"}""");
+        f.Record<ShowWindowRequest>(Client)
+            .Valid("a-session", new ShowWindowRequest(SessionId))
+            .Refused("not-an-object", "[]");
+        f.Record<ShowWindowResult>(Host)
+            .Valid("shown", new ShowWindowResult(ShowWindowOutcome.Shown))
+            .Valid("refused", new ShowWindowResult(ShowWindowOutcome.Refused, "the session has no current console process"))
+            .Valid("failed", new ShowWindowResult(ShowWindowOutcome.Failed, "the console window helper failed or stopped responding"))
+            .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"future","reason":"later"}""")
+            .Refused("not-an-object", "[]");
     }
 
     // ---- attachments ----
@@ -729,8 +792,14 @@ public static class ProtocolVectors
         var keys = new PushKeys("BKzKtn9kLPn5w1wkF1-3gOdtAPCieCpa8m26esY0ZHt_c9CCDcF-wjeuJwqZOyt0ANZiKE0bkhyDwbg5E2FjE48", Attachments.Base64Url([.. Enumerable.Range(16, 16).Select(i => (byte)i)]));
         f.Record<PushSubscribeRequest>(Client)
             .Valid("full", new PushSubscribeRequest { Endpoint = "https://web.push.apple.com/QGx0c0", Keys = keys, App = "https://danswett.github.io/agent-bridge/", Device = "iPhone · Agent Bridge" })
-            .Valid("no-device-name", new PushSubscribeRequest { Endpoint = "https://fcm.googleapis.com/fcm/send/abc", Keys = keys, App = "https://danswett.github.io/agent-bridge/" });
+            .Valid("no-device-name", new PushSubscribeRequest { Endpoint = "https://fcm.googleapis.com/fcm/send/abc", Keys = keys, App = "https://danswett.github.io/agent-bridge/" })
+            .Valid("with-notify-filters", new PushSubscribeRequest { Endpoint = "https://web.push.apple.com/QGx0c0", Keys = keys, App = "https://danswett.github.io/agent-bridge/", Notify = new PushNotify { PinnedSessions = [SessionId] } })
+            .Valid("notify-every-turn-no-questions", new PushSubscribeRequest { Endpoint = "https://web.push.apple.com/QGx0c0", Keys = keys, App = "https://danswett.github.io/agent-bridge/", Notify = new PushNotify { Questions = false, All = true } });
         f.Record<PushKeys>(Client).Valid("keys", keys);
+        f.Record<PushNotify>(Client)
+            .Valid("defaults", new PushNotify())
+            .Valid("pinned-set", new PushNotify { PinnedSessions = [SessionId] })
+            .Reads("only-the-flags-sent", """{"all":true}""");
         f.Record<PushSubscribeResult>(Host).Valid("subscribed", new PushSubscribeResult(true, 2));
         f.Record<PushUnsubscribeRequest>(Client)
             .Valid("this-device", new PushUnsubscribeRequest())
@@ -748,10 +817,11 @@ public static class ProtocolVectors
             .Valid("sign-in", SignInData)
             .Valid("a-reminder", data with { Reminder = true })
             .Valid("group", GroupData)
+            .Valid("failures", FailuresData)
             .Reads("an-unknown-kind-reads-as-a-question", $$"""{"v":1,"kind":"celebrate","machine":"{{MachineId}}","session":"{{SessionId}}","at":"2026-10-28T04:22:43.182Z"}""");
         var notification = new PushNotification
         {
-            Title = "DEV-VM1 · Protocol vectors", Body = "Which spike next, and why?", Tag = PushNotice.Tag(MachineId, SessionId), Data = data,
+            Title = "node-a · Protocol vectors", Body = "Which spike next, and why?", Tag = PushNotice.Tag(MachineId, SessionId), Data = data,
             Navigate = PushNotice.Navigate("https://danswett.github.io/agent-bridge/", MachineId, SessionId, "call_q1"),
         };
         f.Record<PushNotification>(Host)
@@ -759,13 +829,18 @@ public static class ProtocolVectors
             .Valid("resolved", notification with { Silent = true, Body = "Answered", Data = data with { Kind = NoticeKind.Resolved } })
             .Valid("sign-in", new PushNotification
             {
-                Title = "Copilot on DEV-VM1 needs sign-in", Body = "3 sessions affected", Tag = PushNotice.Tag(MachineId, PushNotice.SignInKey(AgentKind.Copilot, null)), Data = SignInData,
+                Title = "Copilot on node-a needs sign-in", Body = "3 sessions affected", Tag = PushNotice.Tag(MachineId, PushNotice.SignInKey(AgentKind.Copilot, null)), Data = SignInData,
                 Navigate = PushNotice.SignInNavigate("https://danswett.github.io/agent-bridge/", MachineId, AgentKind.Copilot),
             })
             .Valid("group", new PushNotification
             {
-                Title = "Needs you", Body = "DEV-VM1 · 3 sessions waiting on you", Tag = PushNotice.Tag(MachineId, "~needsyou"), Data = GroupData,
+                Title = "Needs you", Body = "node-a · 3 sessions waiting on you", Tag = PushNotice.Tag(MachineId, "~needsyou"), Data = GroupData,
                 Navigate = PushNotice.NavigateNeedsYou("https://danswett.github.io/agent-bridge/", MachineId),
+            })
+            .Valid("failures", new PushNotification
+            {
+                Title = "Messages not delivered", Body = "node-a · 3 messages not delivered", Tag = PushNotice.Tag(MachineId, PushNotice.FailuresKey), Data = FailuresData,
+                Navigate = PushNotice.NavigateMachine("https://danswett.github.io/agent-bridge/", MachineId),
             });
         f.Record<PushMessage>(Host).Valid("question", new PushMessage { Notification = notification });
     }
@@ -774,6 +849,9 @@ public static class ProtocolVectors
 
     // #913 rule 3: three questions of the machine's sessions within 30 s, as one notice.
     static PushNoticeData GroupData => new() { Kind = NoticeKind.Group, Machine = MachineId, Session = "", Sessions = 3, Class = NotificationClass.NeedsYou, At = T0 };
+
+    // A count of messages the machine's delivery lane could not deliver, over one window: no session, id or text.
+    static PushNoticeData FailuresData => new() { Kind = NoticeKind.Failures, Machine = MachineId, Session = "", Failures = 3, At = T0 };
 
     // ---- launching ----
 
@@ -788,6 +866,9 @@ public static class ProtocolVectors
 
     static void Launch(VectorFileBuilder f)
     {
+        f.Record<FleetLaunchOffer>(HostToHost).Valid("native-launcher-unavailable", new FleetLaunchOffer(1, false, [], []));
+        f.Record<FleetLaunchAgent>(HostToHost).Valid("installed-native-agent", new FleetLaunchAgent("copilot", ["gpt-6.1-sol"], [], []));
+        f.Record<FleetLaunchWorkspace>(HostToHost).Valid("isolated-label-only", new FleetLaunchWorkspace("repo"));
         LaunchRequest New() => new() { Request = Request, Agent = "copilot", Workspace = "agent-bridge" };
         var eleven = Enumerable.Range(0, 11).Select(i => new AttachmentRef { Id = $"00000000-0000-4000-8000-{i:000000000000}" }).ToList();
         f.Record<LaunchRequest>(Client, VectorChecks.Launch)
@@ -816,7 +897,7 @@ public static class ProtocolVectors
             .Refused("an-empty-resume", new LaunchRequest { Request = Request, Resume = "" })
             .Refused("a-transfer-and-a-resume", new LaunchRequest { Request = Request, Resume = SessionId, Transfer = Bring })
             .Refused("a-transfer-without-a-workspace", new LaunchRequest { Request = Request, Transfer = Bring })
-            .Refused("a-transfer-from-something-not-a-device-id", New() with { Transfer = Bring with { From = "DEV-VM2" } })
+            .Refused("a-transfer-from-something-not-a-device-id", New() with { Transfer = Bring with { From = "node-b" } })
             .Refused("a-transfer-of-something-not-a-uuid", New() with { Transfer = Bring with { Session = "latest" } })
             .Refused("a-transfer-without-a-command", New() with { Transfer = Bring with { Command = null } })
             .Refused("a-transfer-with-a-malformed-command", New() with { Transfer = Bring with { Command = Signed with { Mac = "not a mac!" } } })
@@ -870,7 +951,8 @@ public static class ProtocolVectors
 
         f.Record<TrustQuestion>(Host)
             .Valid("full", Trust)
-            .Valid("answered-at-the-machine", new TrustQuestion { Id = "trust-2", Agent = "copilot", Kind = AgentKind.Copilot, Label = "Copilot CLI", Folder = "/home/dev/x", AskedAt = T0, Answerable = false, AtMachine = "launch.trust is off on this machine" });
+            .Valid("answered-at-the-machine", new TrustQuestion { Id = "trust-2", Agent = "copilot", Kind = AgentKind.Copilot, Label = "Copilot CLI", Folder = "/home/dev/x", AskedAt = T0, Answerable = false, AtMachine = "launch.trust is off on this machine" })
+            .Valid("waiting-after-following", new TrustQuestion { Id = "trust-3", Agent = "claude", Kind = AgentKind.Claude, Label = "Claude", Folder = "/home/dev/x", AskedAt = T0, Answerable = false, AtMachine = "Waiting at a question: answer at the machine dev.", WasAskingAt = T0 });
         f.Record<TrustAnswerRequest>(Client)
             .Valid("trust", new TrustAnswerRequest { Question = "trust-1", Choice = TrustProtocol.Trust, Command = Signed })
             .Valid("quit", new TrustAnswerRequest { Question = "trust-1", Choice = TrustProtocol.Quit, Command = Signed });
@@ -894,7 +976,7 @@ public static class ProtocolVectors
             .Refused("a-mac-over-64-characters", Signed with { Mac = Repeat('m', TransferProtocol.MaxMac + 1) });
         f.Record<LaunchTransfer>(Client, VectorChecks.Transfer)
             .Valid("signed", Bring)
-            .Refused("from-a-name", Bring with { From = "DEV-VM2" })
+            .Refused("from-a-name", Bring with { From = "node-b" })
             .Refused("from-an-upper-case-device-id", Bring with { From = OtherMachine.ToUpperInvariant() })
             .Refused("a-session-that-is-not-a-uuid", Bring with { Session = "latest" })
             .Refused("no-command", Bring with { Command = null });
@@ -1007,6 +1089,13 @@ public static class ProtocolVectors
         f.Record<ManageRepairArgs>(Client).Valid("copilot", new ManageRepairArgs("copilot"));
         f.Record<ManageConfigArgs>(Client).Valid("held-until-the-roster", new ManageConfigArgs("push.enabled", JsonSerializer.SerializeToElement(false), JsonSerializer.SerializeToElement(true), "r-1"));
         f.Record<ManageHaTokenRequest>(Client).Valid("held-until-the-roster", new ManageHaTokenRequest { Command = Signed, Secret = "not-a-token" });
+        var revision = Repeat('a', 64);
+        f.Record<RemoteConfigChange>("local")
+            .Valid("set-enabled", new(RemoteConfigProtocol.LaneDelivery, revision, true))
+            .Valid("set-disabled", new(RemoteConfigProtocol.LaneDelivery, revision, false))
+            .Valid("unset", new(RemoteConfigProtocol.LaneDelivery, revision, null));
+        f.Record<RemoteConfigUndo>("local")
+            .Valid("one-change", new(Guid.Parse(Request), revision));
         var restarts = new ManageRestarts(1, T0.AddHours(6));
         f.Record<ManageRestarts>(Host).Valid("one-left", restarts).Valid("none-used", new ManageRestarts(2));
         var pending = new ManagePending(Request, "restart", "pwa 8e7d6c5b", T0, "4f3e2d1c0b0a99887766554433221100");
@@ -1137,7 +1226,7 @@ public static class ProtocolVectors
         f.Record<UsageWindow>(Host)
             .Valid("full", window)
             .Valid("percent-only", new UsageWindow { Key = "5h", Label = "5-hour", Percent = 3 });
-        var reader = new UsageReader(OtherMachine, "DEV-VM2");
+        var reader = new UsageReader(OtherMachine, "node-b");
         f.Record<UsageReader>(Host).Valid("another-machine", reader);
         var reading = new AgentUsage { Agent = AgentKind.Copilot, Label = "Copilot", Account = "octocat", Plan = "Pro+", Source = UsageSource.Api, Windows = [window], MeasuredAt = T0 };
         f.Record<AgentUsage>(Host)
@@ -1158,7 +1247,10 @@ public static class ProtocolVectors
         f.Record<AgentHelloRequest>(Client)
             .Valid("a-token", new AgentHelloRequest { Token = AgentProtocol.TokenPrefix + Repeat('A', 43) });
         f.Record<AgentHelloResult>(Host)
-            .Valid("a-reader", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead));
+            .Valid("a-reader", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead))
+            .Valid("with-expiry", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead, T0));
+        f.Record<AgentRenewResult>(Host)
+            .Valid("renewed", new AgentRenewResult("agent:machine1/session-1", AgentProtocol.ScopeRead, T0, true));
         f.Record<AgentAdoptRequest>(Client)
             .Valid("read-by-default", new AgentAdoptRequest { Session = "session-1" })
             .Valid("read-and-reply", new AgentAdoptRequest { Session = "session-1", Scope = AgentProtocol.ScopeReadReply });
@@ -1170,6 +1262,8 @@ public static class ProtocolVectors
             .Valid("revoked", new AgentRevokeResult("session-1", true));
         f.Record<AgentCredentialResult>(Host)
             .Valid("a-credential", new AgentCredentialResult(AgentProtocol.TokenPrefix + Repeat('A', 43), "agent:machine1/session-1", AgentProtocol.ScopeRead, T0));
+        f.Record<SamePcPinRequest>(Client).Valid("roster-root", new SamePcPinRequest("owner@example", MachineId, Sha, [Sha], MachineId));
+        f.Record<SamePcPinResult>(Host).Valid("pinned", new SamePcPinResult(SamePcPinProtocol.Pinned));
     }
 
     // ---- diagnostics ----
@@ -1212,9 +1306,10 @@ public static class ProtocolVectors
             .Valid("a-release", host)
             .Valid("a-version-not-recorded", new DiagnosticsHost(null, Dev: true, T0.AddHours(-2), 7200, DiagnosticsMissing.NotRecorded))
             .Refused("a-version-left-out", j => j.Remove("version"));
-        // The last restart is this process's start; why it restarted is not recorded (#802).
+        // The last restart is this process's start; its cause only where the host that left recorded one (#1964).
         var restart = new DiagnosticsRestart(T0.AddHours(-2), DiagnosticsMissing.NotRecorded);
-        f.Record<DiagnosticsRestart>(Host).Valid("this-process", restart);
+        f.Record<DiagnosticsRestart>(Host).Valid("this-process", restart)
+            .Valid("a-planned-restart", new DiagnosticsRestart(T0.AddHours(-2), null, DiagnosticsRestartCause.Watchdog));
         var relay = new DiagnosticsRelay(DiagnosticsRelayState.Connected, T0.AddHours(-1));
         f.Record<DiagnosticsRelay>(Host)
             .Valid("connected", relay)

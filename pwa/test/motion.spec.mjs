@@ -3,7 +3,76 @@
 // nothing moves as the app starts; a tap during a motion still lands; and a question that
 // arrives is scrolled to only while the conversation is read to its end.
 import { test, expect } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 import { go, open, row, view } from './nav.mjs';
+
+test('CSS motion timings and easings come only from generated motion tokens', async () => {
+  const css = (await readFile(new URL('../app.css', import.meta.url), 'utf8')).replace(/\/\*[\s\S]*?\*\//g, '');
+  const generated = await readFile(new URL('../design/tokens.css', import.meta.url), 'utf8');
+  const defined = new Set([...generated.matchAll(/(--ab-motion-[\w-]+)\s*:/g)].map((m) => m[1]));
+  const declarations = [...css.matchAll(/(?:^|[;{}])\s*((?:transition|animation)(?:-(?:duration|delay|timing-function))?)\s*:\s*([^;}]+)/g)];
+  expect(declarations.length).toBeGreaterThan(0);
+  for (const [, property, value] of declarations) {
+    const rest = value.replace(/var\((--ab-motion-[\w-]+)\)/g, (_, token) => {
+      expect(defined, `${property}: ${value}`).toContain(token);
+      return '';
+    });
+    expect(rest, `${property}: ${value}`).not.toMatch(/(?:\d*\.?\d+)(?:ms|s)\b|\b(?:linear|ease(?:-in-out|-in|-out)?|cubic-bezier|steps)\b/);
+  }
+});
+
+for (const theme of [
+  { colorScheme: 'light', forcedColors: 'none' },
+  { colorScheme: 'dark', forcedColors: 'none' },
+  { colorScheme: 'light', forcedColors: 'active' },
+]) {
+  test(`token cleanup preserves CSS motion and layout in ${theme.forcedColors === 'active' ? 'forced colors' : theme.colorScheme}`, async ({ page }) => {
+    await page.emulateMedia({ ...theme, reducedMotion: 'no-preference' });
+    await page.setContent(`
+      <div class="feedback-dialog"><details><summary>Details</summary>Content</details></div>
+      <span class="glyph"><span class="glyph-spin"></span><span class="glyph-orbit"></span></span>
+      <div class="reply"><button class="button send" aria-busy="true">Send</button></div>
+      <dialog class="sent-image-viewer"><p>Image</p></dialog>`);
+    await page.addStyleTag({ content: await readFile(new URL('../design/tokens.css', import.meta.url), 'utf8') });
+    await page.addStyleTag({ content: await readFile(new URL('../app.css', import.meta.url), 'utf8') });
+    const inspect = () => page.evaluate(() => {
+      const style = (selector, pseudo) => getComputedStyle(document.querySelector(selector), pseudo);
+      const feedback = style('summary', '::after');
+      const viewer = style('dialog');
+      return {
+        feedback: [feedback.transitionDuration, feedback.transitionTimingFunction],
+        viewer: [viewer.animationDuration, viewer.animationTimingFunction],
+        loops: [
+          style('.glyph-spin').animationDuration,
+          style('.glyph-orbit').animationDuration,
+          style('button', '::after').animationDuration,
+        ],
+        running: [style('.glyph-spin').animationName, style('.glyph-orbit').animationName, style('button', '::after').animationName, viewer.animationName],
+      };
+    });
+    await page.locator('dialog').evaluate((dialog) => {
+      dialog.showModal();
+      dialog.getAnimations()[0].pause();
+    });
+    expect(await inspect()).toMatchObject({
+      feedback: ['0.12s', 'ease'],
+      viewer: ['0.2s', 'ease-out'],
+      loops: ['1.2s', '8s', '1s'],
+    });
+    const layout = () => page.locator('dialog').evaluate((dialog) => [dialog.offsetLeft, dialog.offsetTop, dialog.offsetWidth, dialog.offsetHeight]);
+    const before = await layout();
+    await page.locator('dialog').evaluate((dialog) => {
+      const animation = dialog.getAnimations()[0];
+      animation.pause();
+      animation.currentTime = 100;
+    });
+    expect(await layout()).toEqual(before);
+    await page.emulateMedia({ ...theme, reducedMotion: 'reduce' });
+    expect((await inspect()).running).toEqual(['none', 'none', 'none', 'none']);
+    expect((await inspect()).feedback[0]).toBe('0s');
+    expect(await layout()).toEqual(before);
+  });
+}
 
 const COPILOT = '02d9e5d5-6b35-49bd-b083-39572fbff648';
 const CLAUDE = '6f1c2b7e-claude-example';
@@ -762,6 +831,72 @@ test('a question stays in sight when late history lands during its reveal with n
 test('late history during a native question reveal preserves visibility after a same-task reader scroll and upsert', async ({ page }) => {
   await lateHistoryDuringReveal(page, { pendingReaderScroll: true });
 });
+
+// A question already in sight as its session opens makes no scroll to bring it there, but the history
+// drawn above it a moment later can still push it out of sight (#4408: the taller reply box left the
+// view a few pixels off the end on WebKit, which then did not follow). The history is held until the
+// app has made its reveal, so the order is the same on every run; `reader` is what the person does
+// in that same moment, before the history lands.
+async function historyAfterInSightOpen(page, { reader = null } = {}) {
+  await openDemo(page, { width: 390, height: 664 });
+  await page.evaluate(({ id, reader }) => {
+    const client = window.agentBridgeDemo.client;
+    const history = client.history.bind(client);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    client.history = async (sessionId, options) => {
+      const result = await history(sessionId, options);
+      if (sessionId === id) { await gate; }
+      return result;
+    };
+    window.__reveals = 0;
+    const scrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (options) {
+      const mine = this.matches('.question-slot .question') && this.closest(`[data-id="${id}"]`);
+      const first = mine && !window.__reveals;
+      if (mine) { window.__reveals += 1; }
+      scrollIntoView.call(this, options);
+      // Once the app has finished with its reveal, the reader acts, and then the history lands.
+      if (first) {
+        setTimeout(() => {
+          const sc = this.closest('.stream-scroll');
+          window.__taken = window.__reveals;
+          if (reader === 'wheel') { sc.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 1 })); }
+          if (reader === 'touch') { sc.dispatchEvent(new Event('touchstart', { bubbles: true })); }
+          release();
+        }, 0);
+      }
+    };
+  }, { id: CODEX, reader });
+  await askCodex(page, choices('q-in-sight'));
+  // As a person opens it from Needs you, which brings the question into sight (sessions-page.js, showSession).
+  const entry = page.locator(`#needs-you .needs-entry[data-id="${CODEX}"]`);
+  await expect(entry).toHaveCount(1);
+  await expect(page.locator('#needs-you .needs-you-list[data-arriving]')).toHaveCount(0);
+  await entry.getByRole('button', { name: /open the session/ }).click();
+  const v = view(page, CODEX);
+  await expect(v).toBeVisible();
+  await expect(v.locator('.history-turn')).toHaveCount(2);
+  await atRest(page, v.locator('.stream-scroll'));
+  return v;
+}
+
+test('a question already in sight as its session opens is brought back when history is then drawn above it', async ({ page }) => {
+  const v = await historyAfterInSightOpen(page);
+  // The reveal was made again for the history drawn after the first, and the question is where it can be answered.
+  expect(await page.evaluate(() => window.__reveals - window.__taken)).toBeGreaterThan(0);
+  await expect(v.locator('.question-slot .question:not(.resolved)')).toBeInViewport();
+});
+
+for (const reader of ['wheel', 'touch']) {
+  test(`a reader's ${reader} just after a question was brought into sight is not undone when history is then drawn`, async ({ page }) => {
+    await historyAfterInSightOpen(page, { reader });
+    // Nothing brought the question back over the reader: no reveal after theirs.
+    const taken = await page.evaluate(() => window.__taken);
+    expect(taken).toBeGreaterThan(0);
+    expect(await page.evaluate(() => window.__reveals)).toBe(taken);
+  });
+}
 
 test('where the reader is is read when a question comes, though the scroll that took them there has yet to send its event', async ({ page }) => {
   await openDemo(page, { height: 600 });
