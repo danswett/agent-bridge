@@ -27,10 +27,11 @@ public static class FleetLaunchCommands
         "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow"];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
-        RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In);
+        RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In,
+            standardInput: Console.OpenStandardInput);
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader input,
-        Func<string, TextReader>? openPromptFile = null)
+        Func<string, TextReader>? openPromptFile = null, Func<Stream>? standardInput = null)
     {
         var view = new View();
         var exit = 2;
@@ -38,7 +39,7 @@ public static class FleetLaunchCommands
         var sent = false;
         try
         {
-            var (launch, profile) = await ParseAsync(args, input, openPromptFile);
+            var (launch, profile) = await ParseAsync(args, input, openPromptFile, standardInput);
             view = view with { Request = launch.Request, Grant = launch.Grant, Target = launch.Target ?? "local" };
             if (string.IsNullOrWhiteSpace(token)) { view = view with { Reason = "person-required" }; exit = 4; }
             else
@@ -76,7 +77,7 @@ public static class FleetLaunchCommands
     }
 
     static async Task<(FleetLaunchInput Input, string Profile)> ParseAsync(IReadOnlyList<string> args, TextReader input,
-        Func<string, TextReader>? openPromptFile)
+        Func<string, TextReader>? openPromptFile, Func<Stream>? standardInput)
     {
         void Invalid() => throw new FleetLaunchDenied("bad-argument");
         if (args.Count < 2 || args[0] != "fleet" || args[1] != "launch") { Invalid(); }
@@ -110,7 +111,9 @@ public static class FleetLaunchCommands
         {
             using var promptReader = promptFile == "-" ? null
                 : openPromptFile?.Invoke(promptFile) ?? new StreamReader(promptFile, new UTF8Encoding(false, true));
-            var reader = promptReader ?? input;
+            using var stdin = promptFile == "-" && standardInput is not null
+                ? new StreamReader(standardInput(), new UTF8Encoding(false, true), true, leaveOpen: true) : null;
+            var reader = promptReader ?? stdin ?? input;
             var buffer = new char[LaunchProtocol.MaxPrompt + 1];
             var count = await reader.ReadBlockAsync(buffer.AsMemory());
             var prompt = new string(buffer, 0, count);
