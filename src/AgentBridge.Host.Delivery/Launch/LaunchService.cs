@@ -1490,6 +1490,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 if (credentialIssued) { credentials!.Abandon(launchId); }
                 provenance.Abandon(key);
+                if (e is SessionConsoleUnavailableException) { throw; }
                 var (code, detail) = e switch
                 {
                     Win32Exception { NativeErrorCode: 2 } or FileNotFoundException =>

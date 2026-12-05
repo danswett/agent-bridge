@@ -32,15 +32,19 @@ internal static class ConsoleStartup
 
     internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps);
 
+    internal static T Runtime<T>(Func<T> prepare)
+    {
+        try { return prepare(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException or ArgumentException)
+        { throw new SessionConsoleUnavailableException(e); }
+    }
+
     public static Plan? Command(StartSpec spec, string pipe, bool hidden, out string? problem, SessionJobCaps? caps = null, Func<string>? runtime = null)
     {
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem);
         if (client is null) { return null; }
         var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-        string helper;
-        try { helper = caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : (runtime ?? (() => SessionConsoleImage.Executable))(); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException or ArgumentException)
-        { throw new SessionConsoleUnavailableException(e); }
+        var helper = caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : Runtime(runtime ?? (() => SessionConsoleImage.Executable));
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
         return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }
@@ -111,7 +115,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
-        using var image = caps is null ? null : SessionConsoleImage.Prepare();
+        using var image = caps is null ? null : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.Command(spec, name, hidden, out var problem, caps) ?? throw new InvalidOperationException(problem);
         var line = plan.Console;

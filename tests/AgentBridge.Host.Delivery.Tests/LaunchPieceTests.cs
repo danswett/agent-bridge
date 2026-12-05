@@ -450,7 +450,7 @@ public sealed class LaunchPieceTests : IDisposable
         var next = SessionConsoleImage.Describe(source, cache);
         Assert.NotEqual(image.Folder, next.Folder);
         File.Delete(Path.Combine(source, "hostfxr.dll"));
-        Assert.Throws<FileNotFoundException>(() => SessionConsoleImage.Prepare(next));
+        Assert.IsType<FileNotFoundException>(Assert.Throws<SessionConsoleUnavailableException>(() => ConsoleStartup.Runtime(() => SessionConsoleImage.Prepare(next))).InnerException);
         Assert.False(Directory.Exists(next.Folder));
         foreach (var file in image.Files) { File.Delete(Path.Combine(source, file)); }
         Assert.Equal("agent.dll", File.ReadAllText(Path.Combine(image.Folder, "agent.dll")));
