@@ -40,6 +40,7 @@ public sealed class AgentLiteDeliveryTests
         public bool InjectorStops;   // the replier ran KeysGoing, then the injector's own fence or screen check stopped before any key (ReplyService AgentAsync)
         public Action<string>? OnWait;
         public Action? AfterKeys;
+        public Action<string>? OnTyped;
         public Exception? ThrowAfterKeys;
         public DiscoveryHeld? Held { get; set; }
         public AnswerOutcome Outcome = AnswerOutcome.Delivered;
@@ -118,7 +119,7 @@ public sealed class AgentLiteDeliveryTests
             OnWait?.Invoke(request.Text!);
             if (request.StillCurrent?.Invoke() == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale, "changed") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
             if (request.HandoffText is { } handoff) { request = request with { Text = handoff() }; }
-            if (KeysGo) { request.KeysGoing?.Invoke(); AfterKeys?.Invoke(); if (ThrowAfterKeys is not null) { Typed.Add(request); throw ThrowAfterKeys; } }
+            if (KeysGo) { request.KeysGoing?.Invoke(); OnTyped?.Invoke(InjectableText.Collapse(request.Text!)); AfterKeys?.Invoke(); if (ThrowAfterKeys is not null) { Typed.Add(request); throw ThrowAfterKeys; } }
             if (InjectorStops) { Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, "reason") { Refusal = Refusal, KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
             Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, "reason") { Refusal = Refusal, Stage = Stage, KeyDisposition = KeysGo ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent });
         }
@@ -814,11 +815,13 @@ public sealed class AgentLiteDeliveryTests
             reads++;
             return new AgentMessagingSettings { LaneDelivery = true, Remote = enabled ? AgentMessagingSettings.OwnAccount : "off",
                 RemoteSet = true, AllowAllLaunchedTargets = true };
-        }, () => true, new DeliveryGate(), f,
+        }, () => { reads++; return enabled; }, new DeliveryGate(), f,
             new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add,
             f.Clock, () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add),
-            () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add));
-        var fence = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true)(Target);
+            () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add),
+            captureMode: () => snapshot => snapshot.RemoteEnabled);
+        var fence = LiteComposition.TargetFence(f.Launches, lane.ReadSettings,
+            () => { reads++; return enabled; }, lane.ReadMode)(Target);
         for (var i = 0; i < 20; i++)
             lane.Offer(Guid.NewGuid(), Target, new("agent" + i), "body", () => { checks++; return fence(); },
                 () => { revocations++; return false; });
@@ -830,6 +833,114 @@ public sealed class AgentLiteDeliveryTests
         f.OnWait = _ => enabled = false;
         Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
         Assert.Single(f.Typed);
+    }
+
+    [Fact]
+    public void A_target_fence_uses_one_settings_version_for_mode_remote_and_allowlist()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
+        var reads = 0;
+        var fence = LiteComposition.TargetFence(f.Launches, () =>
+        {
+            reads++;
+            return new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount,
+                AllowAllLaunchedTargets = reads == 1 };
+        }, () => true)(Target);
+        Assert.True(fence());
+        Assert.Equal(1, reads);
+        Assert.False(fence());
+        Assert.Equal(2, reads);
+    }
+
+    [Theory]
+    [InlineData("default")]
+    [InlineData("disabled")]
+    [InlineData("epoch")]
+    [InlineData("epoch-explicit")]
+    [InlineData("held")]
+    [InlineData("malformed")]
+    [InlineData("off")]
+    public void Snapshot_mode_checks_do_not_read_config_but_keep_live_kill_guards(string change)
+    {
+        using var home = new global::Fixture();
+        var folder = Path.Combine(home.Root, "snapshot-kill");
+        Directory.CreateDirectory(folder);
+        var kill = new LiteKill(folder);
+        if (change == "default") { File.WriteAllText(Path.Combine(folder, LiteKill.FileName), """{"epoch":1}"""); }
+        var mode = kill.CaptureMode();
+        var snapshot = AgentMessagingSettings.Default with { RemoteKeyOn = change is not ("epoch" or "default"),
+            Remote = change == "disabled" ? "off" : AgentMessagingSettings.OwnAccount };
+        Directory.CreateDirectory(Path.Combine(folder, HostSettings.FileName));
+        if (change is "default" or "disabled") { Assert.False(mode(snapshot)); return; }
+        Assert.True(mode(snapshot));
+        if (change == "off") { kill.TurnOff("synthetic config write failure"); }
+        else File.WriteAllText(Path.Combine(folder, LiteKill.FileName), change == "malformed"
+            ? "{broken" : change == "held" ? """{"epoch":1,"held":true}""" : """{"epoch":1}""");
+        if (change is "held" or "malformed") { mode = kill.CaptureMode(); }
+        Assert.False(mode(snapshot));
+        if (change == "epoch-explicit")
+        {
+            Assert.True(kill.CaptureMode()(snapshot));
+            Assert.False(mode(snapshot));
+        }
+        if (change == "malformed")
+        {
+            File.Delete(Path.Combine(folder, LiteKill.FileName));
+            Assert.False(mode(snapshot));
+        }
+    }
+
+    [Theory]
+    [InlineData("settings")]
+    [InlineData("enabled")]
+    [InlineData("target")]
+    public async Task A_batch_mode_checkpoint_precedes_settings_and_is_not_recaptured_for_later_members(string race)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
+        var epoch = 0; var racing = false; var checkedMember = false;
+        Func<AgentMessagingSettings, bool> Capture()
+        {
+            var checkpoint = epoch;
+            return snapshot => checkpoint == epoch && snapshot.RemoteEnabled;
+        }
+        using var lane = new LaneComposition(() =>
+        {
+            if (racing && race == "settings") { racing = false; epoch++; }
+            return new AgentMessagingSettings { LaneDelivery = true, Remote = AgentMessagingSettings.OwnAccount,
+                AllowAllLaunchedTargets = true };
+        }, () => true, new DeliveryGate(), f,
+            new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add,
+            f.Clock, () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add),
+            () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add), captureMode: Capture);
+        var target = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true, lane.ReadMode)(Target);
+        bool Current()
+        {
+            var current = race == "enabled" ? true : target();
+            if (racing && !checkedMember) { checkedMember = true; epoch++; }
+            return current;
+        }
+        for (var i = 0; i < 2; i++) { lane.Offer(Guid.NewGuid(), Target, new("agent" + i), "body", Current); }
+        f.OnWait = _ => racing = true;
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.Empty(f.Typed);
+        racing = false; f.OnWait = null;
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.Single(f.Typed);
+    }
+
+    [Fact]
+    public void A_standalone_target_captures_mode_before_reading_settings()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
+        var epoch = 0; var read = false;
+        var fence = LiteComposition.TargetFence(f.Launches, () =>
+        {
+            if (!read) { read = true; epoch++; }
+            return new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, AllowAllLaunchedTargets = true };
+        }, () => true, () => { var checkpoint = epoch; return snapshot => checkpoint == epoch && snapshot.RemoteEnabled; })(Target);
+        Assert.False(fence());
+        Assert.True(fence());
     }
 
     [Fact]
@@ -2314,6 +2425,106 @@ public sealed class AgentLiteDeliveryTests
         Id = Target, Agent = AgentKind.Copilot, Status = status, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch,
         Activity = new Activity { TurnCount = turns, UserMessage = prompt },
     };
+
+    [Theory]
+    [InlineData(AgentKind.Copilot, false, false)]
+    [InlineData(AgentKind.Copilot, true, false)]
+    [InlineData(AgentKind.Claude, false, false)]
+    [InlineData(AgentKind.Claude, true, false)]
+    [InlineData(AgentKind.Claude, false, true)]
+    [InlineData(AgentKind.Claude, true, true)]
+    public async Task Raw_attribution_preserves_transcript_trailing_spaces_instead_of_the_display_trim(AgentKind agent, bool changed, bool blocks)
+    {
+        using var home = new global::Fixture();
+        var drivers = new SessionDrivers();
+        var events = agent == AgentKind.Copilot ? home.CopilotSession(Target, 42) : home.ClaudeTranscript(Target);
+        if (agent == AgentKind.Claude) { home.ClaudeRegistration(Target, 42, events); }
+        string User(string text, int at)
+        {
+            if (agent == AgentKind.Copilot) { return Copilot.User(text, at); }
+            var entry = System.Text.Json.Nodes.JsonNode.Parse(Claude.User(text, at))!;
+            if (blocks && text.StartsWith(' '))
+                entry["message"]!["content"] = new System.Text.Json.Nodes.JsonArray(
+                    new System.Text.Json.Nodes.JsonObject { ["type"] = "text", ["text"] = "" },
+                    new System.Text.Json.Nodes.JsonObject { ["type"] = "text" },
+                    new System.Text.Json.Nodes.JsonObject { ["type"] = "text", ["text"] = text[1..] });
+            return entry.ToJsonString();
+        }
+        global::Fixture.Append(events, User("before", 1));
+        home.Processes.Run(agent, 42);
+        await using var source = home.Source(drivers: drivers);
+        await source.RefreshAsync();
+        var typed = " " + new string('x', 2600) + "  ";
+        drivers.For(Target).ArmAgent(home.Time.GetUtcNow(), "sender", typed, "sender");
+        global::Fixture.Append(events, User(changed ? typed[..^1] : typed, 5));
+        await source.RefreshAsync();
+        Assert.Equal(!changed, drivers.For(Target).PromptIsAgents);
+        Assert.Equal(!changed, source.Get(Target)!.Activity.UserMessageFrom == UserMessageFrom.Agent);
+    }
+
+    [Theory]
+    [InlineData(false, "none")]
+    [InlineData(false, "tail")]
+    [InlineData(true, "none")]
+    [InlineData(true, "separator")]
+    [InlineData(true, "unconfirmed")]
+    [InlineData(true, "unconfirmed-newer")]
+    [InlineData(true, "unconfirmed-next")]
+    public async Task Lite_attribution_uses_the_full_raw_source_prompt_even_when_refresh_consumes_the_arm(bool batched, string change)
+    {
+        using var home = new global::Fixture();
+        var drivers = new SessionDrivers();
+        var events = home.CopilotSession(Target, 42);
+        global::Fixture.Append(events, Copilot.User("before", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        home.Processes.Run(AgentKind.Copilot, 42);
+        await using var source = home.Source(drivers: drivers);
+        drivers.For(Target).ArmLaunch(home.Time.GetUtcNow(), "before", resumed: false, "previous");
+        await source.RefreshAsync();
+        var f = new Fixture { Drivers = drivers,
+            Outcome = change == "none" ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed };
+        f.Clock.SetUtcNow(home.Time.GetUtcNow());
+        f.Launch(LaunchProtocol.Ask);
+        var observedAgent = false;
+        f.OnTyped = typed =>
+        {
+            Assert.True(typed.Length > Limits.UserMessage);
+            var recorded = change == "tail" ? typed + "different suffix" : change == "separator"
+                ? typed.Replace("  second", " second", StringComparison.Ordinal) : typed;
+            Assert.Equal(change == "separator", recorded != typed && change != "tail");
+            global::Fixture.Append(events, Copilot.User(recorded, 5), Copilot.TurnStart(6));
+            source.RefreshAsync().GetAwaiter().GetResult();
+            Assert.True(source.Get(Target)!.Activity.UserMessage!.Length < typed.Length);
+            observedAgent = drivers.For(Target).PromptIsAgents;
+            if (change is "unconfirmed-newer" or "unconfirmed-next")
+                drivers.For(Target).ArmDriver(SessionDrivers.Agent, f.Clock.GetUtcNow(), "newer", "next", label: "newer");
+            if (change == "unconfirmed-next")
+            {
+                global::Fixture.Append(events, Copilot.TurnEnd(7), Copilot.User("next", 8), Copilot.TurnStart(9));
+                source.RefreshAsync().GetAwaiter().GetResult();
+            }
+        };
+        var body = new string('x', 2600) + "\nlegacy\tcontrols";
+        using var lane = Composition(f);
+        var deliver = f.Build(composition: batched ? lane : null);
+        await deliver.DeliverAsync(Envelope(body), body, default);
+        if (batched)
+        {
+            await deliver.DeliverAsync(Envelope("second", Guid.NewGuid().ToString("D")), "second", default);
+            await lane.Screens.RefreshAsync(Target);
+            await lane.Resolve().Scheduler!.DeliverNextAsync(Target);
+        }
+        Assert.Equal(change == "none" || change.StartsWith("unconfirmed", StringComparison.Ordinal), observedAgent);
+        var currentAgent = change is "none" or "unconfirmed-next";
+        Assert.Equal(currentAgent, drivers.For(Target).PromptIsAgents);
+        if (change == "unconfirmed-newer") { Assert.Equal("newer", drivers.For(Target).Save().Label); }
+        var prompts = (await source.HistoryAsync(Target, null, 20)).Turns!.Select(t => t.Prompt!).ToArray();
+        await source.RefreshAsync();
+        Assert.Equal(currentAgent, source.Get(Target)!.Activity.UserMessageFrom == UserMessageFrom.Agent);
+        Assert.Equal(UserMessageFrom.Agent, prompts[0].From);
+        Assert.Equal(change == "none", prompts[1].From == UserMessageFrom.Agent);
+        Assert.Equal(change == "none" ? drivers.For(Target).PromptSender.Label : null, prompts[1].Label);
+        if (change == "unconfirmed-next") { Assert.Equal((UserMessageFrom.Agent, "newer"), (prompts[2].From, prompts[2].Label)); }
+    }
 
     [Fact]
     public async Task A_delivered_relay_marks_its_prompt_as_the_agents_with_a_label_from_the_verified_sender_alone()

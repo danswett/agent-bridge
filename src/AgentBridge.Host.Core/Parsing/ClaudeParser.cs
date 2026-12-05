@@ -179,7 +179,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 // window may begin inside it.
                 if (IsNotice(e, text)) { S.UncountedTurn = true; break; }
                 S.FirstUserMessage ??= text;
-                S.UserMessage = text;
+                S.UserSaid(text, Prompt(e, raw: true));
                 TurnStarts();
                 ResetReplyIdentity(known: true, gap: true);
                 S.Prompt(Json.Time(e, "timestamp"));
@@ -190,7 +190,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             case "attachment" when QueuedPrompt(e) is { } queuedText:
                 S.StartedAt ??= Json.Time(e, "timestamp");
                 S.FirstUserMessage ??= queuedText;
-                S.UserMessage = queuedText;
+                S.UserSaid(queuedText, QueuedPrompt(e, raw: true));
                 TurnStarts();
                 ResetReplyIdentity(known: true, gap: true);
                 S.Prompt(Json.Time(e, "timestamp"));
@@ -236,7 +236,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 return true;
             case "attachment" when QueuedPrompt(e) is { } queuedText:
                 ResetReplyIdentity(known: true);
-                UserPrompt(queuedText, at);
+                UserPrompt(queuedText, at, rawText: QueuedPrompt(e, raw: true));
                 return true;
             case "system":
                 switch (Json.Str(e, "subtype"))
@@ -492,7 +492,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             return;
         }
         ResetReplyIdentity(known: true);
-        UserPrompt(text, at);
+        UserPrompt(text, at, rawText: Prompt(e, raw: true));
     }
 
     void Assistant(JsonElement e, DateTimeOffset? at)
@@ -603,17 +603,17 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
     // attachment (type "queued_command", origin.kind "human", commandMode "prompt") after the queue's
     // enqueue and remove, and no user entry. A notice (origin task-notification) is not one; the
     // attachment's own prompt is the text, as the person typed it.
-    internal static string? QueuedPrompt(JsonElement e)
+    internal static string? QueuedPrompt(JsonElement e, bool raw = false)
     {
         if (Json.Str(e, "type") != "attachment" || Json.Bool(e, "isSidechain") == true || Json.Obj(e, "attachment") is not { } a
             || Json.Str(a, "type") != "queued_command" || Json.Str(a, "commandMode") != "prompt"
             || Json.Obj(a, "origin") is not { } origin || Json.Str(origin, "kind") != "human") { return null; }
-        return Text.NonBlank(Json.Str(a, "prompt")) is { } text && !IsInterrupt(text) && !text.StartsWith("<command-", StringComparison.Ordinal) ? text : null;
+        return Text.NonBlank(Json.Str(a, "prompt")) is { } text && !IsInterrupt(text) && !text.StartsWith("<command-", StringComparison.Ordinal) ? raw ? Json.Str(a, "prompt") : text : null;
     }
 
     // The text of a prompt, or null for an entry that is not one: tool results, and the
     // echoes of slash commands, which Claude writes as user entries.
-    internal static string? Prompt(JsonElement e)
+    internal static string? Prompt(JsonElement e, bool raw = false)
     {
         var message = Json.Obj(e, "message");
         string? text;
@@ -623,17 +623,19 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             var blocks = Blocks(message).ToList();
             if (blocks.Any(b => Json.Str(b, "type") == "tool_result")) { return null; }
             var sb = new StringBuilder();
-            foreach (var b in blocks.Where(b => Json.Str(b, "type") == "text"))
+            var parts = 0;
+            foreach (var b in blocks.Where(b => Json.Str(b, "type") == "text" && (!raw || Json.Str(b, "text") is not null)))
             {
-                if (sb.Length > 0) { sb.Append('\n'); }
+                if (raw ? parts++ > 0 : sb.Length > 0) { sb.Append(raw ? ' ' : '\n'); }
                 sb.Append(Json.Str(b, "text"));
             }
             text = sb.ToString();
         }
+        var original = text;
         text = Text.NonBlank(text);
         if (text is null) { return null; }
         if (text.StartsWith("<command-", StringComparison.Ordinal) || text.StartsWith("<local-command-", StringComparison.Ordinal)) { return null; }
-        return text;
+        return raw ? original : text;
     }
 
     static IEnumerable<JsonElement> Blocks(JsonElement? message)

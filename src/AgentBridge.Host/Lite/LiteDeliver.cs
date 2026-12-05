@@ -288,7 +288,7 @@ public sealed class LiteDeliver(
             {
                 if (driver is not null)
                 {
-                    var (saved, generation) = driver.ArmAgent(time.GetUtcNow(), Limits.KeepStart(peer, Limits.DriverPrincipal), framed, SenderLabel(from));
+                    var (saved, generation) = driver.ArmAgent(time.GetUtcNow(), Limits.KeepStart(peer, Limits.DriverPrincipal), InjectableText.Collapse(framed), SenderLabel(from));
                     armed = new DriverArm(saved, generation);
                 }
                 request.KeysGoing?.Invoke();
@@ -302,7 +302,7 @@ public sealed class LiteDeliver(
             return result;
         }
         catch { Unarm(); throw; }
-        void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
+        void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation, rejectConsumedPrompt: true); } }
     }
 
     static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? status.Reason)

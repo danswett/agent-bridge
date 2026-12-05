@@ -51,14 +51,13 @@ public sealed class LiteKill : ILiteMode
     // another process (`agents lite kill`) cancel the sends in flight here. Once any kill is recorded,
     // the default (an absent key) does not count: unsetting the "off" a kill wrote keeps the mode off. Neither does agentMessaging.scope:
     // only an explicit remote "own-account" turns it back on (docs/design/beta-messaging.md section 3).
-    public bool On
+    public bool On => CaptureMode()(HostSettings.CurrentAgentMessaging(folder));
+
+    internal Func<AgentMessagingSettings, bool> CaptureMode()
     {
-        get
-        {
-            var epoch = ReadEpoch();
-            var settings = HostSettings.CurrentAgentMessaging(folder);
-            return !off && !latched && !held && settings.RemoteEnabled && (settings.RemoteKeyOn || epoch == 0);
-        }
+        var checkpoint = ReadEpoch();
+        return settings => ReadEpoch() == checkpoint && !off && !latched && !held
+            && settings.RemoteEnabled && (settings.RemoteKeyOn || checkpoint == 0);
     }
 
     // The same answer for a one-shot reader (a command at the machine, a post-check) that has none of a running host's state, and no side
