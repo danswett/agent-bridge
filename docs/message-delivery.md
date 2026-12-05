@@ -34,7 +34,9 @@ with no blind key replay. The failed-stop limitation below still applies.
 The host retains a separate exact-word expectation for each agent reply, not just the latest
 driver arm. Readable prompts are matched by their stable transcript turn ids, so distinct
 close-together replies to a busy session retain their own sender labels. Previously attributed
-turns keep their labels when skimmed; a newly skimmed prompt without provenance is not attributed.
+turns keep their labels when skimmed. Complete-line skimming preserves a separate prompt-prefix
+witness, so a delayed reply first read during reconstruction can retain its sender; this does
+not establish complete main-text provenance.
 Only one expectation matching one prompt is attributed; duplicate or overlapping word matches
 are consumed without attribution. Native non-agent origins are never overwritten. Failed-send
 rollback, including a failed pre-delivery publish, targets that send's original driver and generation.
@@ -42,7 +44,7 @@ Definite delivery failure cancels its expectation before queuing the HA notifica
 HA is paused or unavailable; delivered and unconfirmed expectations remain. Successful completion
 sets the arm timestamp once per generation, so a failed notification publish cannot renew it on retry.
 Complete transcript text requires a whole-word/attachment match; display truncation cannot
-override a raw mismatch. Skimmed, skipped, dropped or unreadable evidence, or prompt-buffer
+override a raw mismatch. Skipped, dropped or unreadable evidence, or prompt-buffer
 overflow, invalidates pending expectations and the saved pre-send prefix for that batch,
 including an unreadable suffix with no later readable prompt. Delayed box words retain their own send generation.
 Evicted turn ids are not evidence of a new arrival. An expectation consumes only an appended

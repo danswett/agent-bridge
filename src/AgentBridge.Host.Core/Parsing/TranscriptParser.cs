@@ -14,6 +14,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     TranscriptRecord? _record;
     string? _mainText;
     bool _completePrefix = true;
+    bool _completePromptPrefix = true;
     internal event Action<MainTextPublication>? MainTextPublished;
     internal event Action<DriverPrompt>? PromptRead;
     internal event Action? PromptProvenanceLost;
@@ -23,6 +24,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         S.Reset();
         _record = null;
         _completePrefix = true;
+        _completePromptPrefix = true;
     }
 
     void ILineSink.Record(TranscriptRecord record) => _record = record;
@@ -32,6 +34,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     void LoseProvenance()
     {
         _completePrefix = false;
+        _completePromptPrefix = false;
         _record = null;
         S.MainText = null;
         PromptProvenanceLost?.Invoke();
@@ -47,19 +50,21 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     // and Count checks the parsed type anyway.
     public void Skim(ReadOnlyMemory<byte> line)
     {
-        LoseProvenance();
+        // Complete-line skimming reads every prompt boundary, but not every main-text event.
+        _completePrefix = false;
+        S.MainText = null;
         // Every turn mark (TurnMarks) is a skim marker, so a line that may start a turn is parsed.
-        if (!SkimWants(line.Span)) { return; }
+        if (!SkimWants(line.Span)) { _record = null; return; }
         using var doc = TryParse(line);
         if (doc is { RootElement.ValueKind: JsonValueKind.Object } d)
         {
             _line = line;
             try { Count(d.RootElement); }
             // A backstop: text that still can't be read costs this record, never the session.
-            catch (InvalidOperationException) { Unreadable(line.Span); }
-            finally { _line = default; }
+            catch (InvalidOperationException) { LoseProvenance(); Unreadable(line.Span); }
+            finally { _line = default; _record = null; }
         }
-        else { Unreadable(line.Span); }
+        else { LoseProvenance(); Unreadable(line.Span); }
     }
 
     // The line being read, for the id of a turn its record starts (TurnIds): history gives the
@@ -71,7 +76,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     protected void TurnStarts(UserMessageFrom? from = null)
     {
         S.TurnId = RecordId;
-        var record = _record is { } r ? r with { CompletePrefix = r.CompletePrefix && _completePrefix } : null;
+        var record = _record is { } r ? r with { CompletePrefix = _completePromptPrefix } : null;
         if (S.TurnId is { } turn && S.UserMessage is { } text) { PromptRead?.Invoke(new(turn, text, from, record)); }
     }
 

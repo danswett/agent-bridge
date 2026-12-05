@@ -507,14 +507,16 @@ public class DriverTests
             (await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
     }
 
-    [Fact]
-    public async Task A_skimmed_delayed_prompt_cannot_leave_its_sender_for_identical_owner_words()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_delayed_prompt_reconstructed_through_complete_skimming_keeps_only_its_own_sender(bool skipped)
     {
         using var f = new Fixture();
         var drivers = new SessionDrivers();
         var events = f.CopilotSession(Id, 100);
         f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(tailBytes: 512, drivers: drivers);
+        await using var source = f.Source(tailBytes: 512, maxSkim: skipped ? 0 : 8192, drivers: drivers);
         var owner = Copilot.User("owner task", 1);
         Fixture.Append(events, owner);
         await source.RefreshAsync();
@@ -525,6 +527,9 @@ public class DriverTests
             Copilot.User("shared words", 2), Copilot.Assistant(new string('x', 4096), 3),
             Copilot.User("later owner task", 4)) + "\n");
         await source.RefreshAsync();
+        var delayed = Assert.Single((await source.HistoryAsync(Id, null, 20)).Turns!, t => t.Prompt?.Text == "shared words").Prompt!;
+        Assert.Equal(skipped ? null : UserMessageFrom.Agent, delayed.From);
+        Assert.Equal(skipped ? null : "Delayed sender", delayed.Label);
         Fixture.Append(events, Copilot.User("shared words", 5));
         await source.RefreshAsync();
         Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
@@ -533,20 +538,23 @@ public class DriverTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task An_unreadable_suffix_cannot_supply_a_pre_send_prefix_for_a_repaired_owner_prompt(bool separateRead)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task An_unreadable_suffix_cannot_supply_a_pre_send_prefix_for_a_repaired_owner_prompt(bool separateRead, bool skimmed)
     {
         using var f = new Fixture();
         var drivers = new SessionDrivers();
         var events = f.CopilotSession(Id, 100);
         f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(drivers: drivers);
+        await using var source = f.Source(tailBytes: skimmed ? 512 : 4 * 1024 * 1024, drivers: drivers);
         var owner = Copilot.User("owner task", 1);
         var historical = Copilot.User("shared words", 2);
         Fixture.Append(events, owner);
         if (separateRead) { await source.RefreshAsync(); }
         Fixture.Append(events, historical[..^1]);
+        if (skimmed) { Fixture.Append(events, Copilot.Assistant(new string('x', 4096), 3)); }
         await source.RefreshAsync();
         drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "shared words", "Later sender");
         await Until(source, s => s.Driver == DriverKind.Agent);
