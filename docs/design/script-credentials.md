@@ -156,11 +156,7 @@ Those are the app's operations. The scheduled-task launcher of [script-credentia
 `scripts.admit` and `scripts.finished`, which only a bound task's own descendant may call (the second only from the caller that was admitted, once); they are not the app's
 and the app's list above does not widen.
 
-**The command line is app-gated (P3).** With the app path built, `agent-bridge-host scripts add|revoke|grant-fleet|revoke-fleet`
-changes nothing: the command prints that script credentials are managed in the Slipgates app (Settings > Script
-credentials) and exits 4 without opening a store, and the host refuses the same operations from a command-line caller
-even with a valid confirmation. The command line may still read `scripts.list`. This is what the Nov 19 rule (no terminal
-step for credentials) requires; a mint no longer has a PowerShell or terminal path anywhere.
+**The command line is app-gated (P3).** With the app path built, `agent-bridge-host scripts add|revoke|grant-fleet|revoke-fleet` changes nothing: it reports that script credentials are managed in the Slipgates app (Settings > Script credentials) and exits 4 without opening a store. The host refuses those operations from a command-line caller even with a valid confirmation; it may only read `scripts.list`. This implements the Nov 19 rule: no PowerShell or terminal credential-management path.
 
 * **Bound confirmation.** An app press must carry a confirmation the host issued for exactly that action. The app
   asks `scripts.confirm` for it, shows the person what it will do, and sends it back with the press. Per script

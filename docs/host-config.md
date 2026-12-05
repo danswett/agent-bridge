@@ -480,19 +480,17 @@ problem and turns sharing off, never defaulting it on.
 
 ## Script credentials at the machine
 
-Script credentials are managed in the Slipgates app (Settings > Script credentials). `agent-bridge-host scripts add|revoke|grant-fleet|revoke-fleet <name>` no longer changes them: it says so and exits 4.
-The host must already serve that profile at the same elevation. Agent sessions, credentialed
+Script credentials are managed in the Slipgates app (Settings > Script credentials). `agent-bridge-host scripts add|revoke|grant-fleet|revoke-fleet <name> [--profile <name>]` changes nothing and produces no stdout: outside agent sessions it writes an app-only notice to stderr and exits 4, or a usage message and exit 2 for invalid arguments; inside an agent session it refuses first with exit 4.
+The app needs a host serving the same profile at the same elevation. Agent sessions, credentialed
 connections, the relay and other local programs cannot manage script credentials. This is a
 same-user safety rail, not a security boundary ([local pipe](protocol/local-pipe.md#who-may-manage-the-host)).
 Names are 1 to 64 ASCII letters, digits, `.`, `_` or `-`, excluding `.` and `..`.
 
 Add grants `read+reply` for 30 days, at most two live rotations per name, with an owner-only DPAPI-protected file.
-Its stdout JSON contains only id, principal, scope, expiry and file path, never a token.
-Revoke removes both rotations from the running store and persisted hashes and prints
+Its local-pipe JSON reply contains only id, principal, scope, expiry and file path, never a token.
+Revoke removes both rotations from the running store and persisted hashes and returns the local-pipe reply
 `{ "name": "...", "revoked": true }`; the protected file may remain but no longer authenticates.
 Unknown names fail revoke. Each admitted add/revoke audits `attempted` before mutation; an unwritable audit refuses it.
-Exit codes: 0 success, 1 host/store refusal or I/O/timeout, 2 invalid arguments/unsupported platform,
-4 agent-session refusal. JSON/cancellation errors are not mapped to exit 1; script ops keep their allow-list.
 
 ## Trusted peers: disposable-host foundation
 
