@@ -43,17 +43,17 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
             new Dictionary<string, string?> { ["CUSTOM_API_KEY"] = "fixturevalue" });
         var output = "runtime module missing\n-----BEGIN PRIVATE KEY-----\nshortkeymaterial\n-----END PRIVATE KEY-----\n"
             + "fixture\nvalue\npri\nvateword\nnormal failure";
-        var result = LaunchExitDiagnostics.Describe((5, output), LaunchExitDiagnostics.PrivateWords(spec));
+        var result = LaunchExitDiagnostics.Describe((5, output), LaunchExitDiagnostics.PrivateOutput(spec));
         Assert.DoesNotContain("shortkeymaterial", result);
         Assert.DoesNotContain("fixture", result);
         Assert.DoesNotContain("\npri\n", result);
         Assert.DoesNotContain("vateword", result);
         Assert.Contains("runtime module missing", result);
         Assert.Contains("normal failure", result);
-        result = LaunchExitDiagnostics.Describe((5, @"Cannot find module C:\runtime\missing.js"), ["a", "to", "c"]);
+        result = LaunchExitDiagnostics.Describe((5, @"Cannot find module C:\runtime\missing.js"), (["a", "to", "c"], []));
         Assert.Contains("Cannot find module", result);
         spec = new StartSpec("fixture.exe", ["-", ".", "/"], app);
-        result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime"), LaunchExitDiagnostics.PrivateWords(spec));
+        result = LaunchExitDiagnostics.Describe((5, "file-not-found app.dll /runtime"), LaunchExitDiagnostics.PrivateOutput(spec));
         Assert.Contains("file-not-found app.dll /runtime", result);
     }
 
@@ -92,7 +92,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("https://alice:orchard\n@proxy.invalid/path")]
     public void Url_userinfo_is_redacted_across_console_row_wraps(string output)
     {
-        var result = LaunchExitDiagnostics.Describe((42, output), []);
+        var result = LaunchExitDiagnostics.Describe((42, output), ([], []));
         Assert.Equal("exit code 42; console stdout/stderr:https://[redacted]@proxy.invalid/path",
             result?.Replace("\r", "").Replace("\n", ""));
     }
@@ -107,9 +107,11 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         {
             Environment.SetEnvironmentVariable(name, value);
             var spec = new StartSpec("fixture.exe", [], app);
-            var result = LaunchExitDiagnostics.Describe((5, value + "\n" + value[..split] + "\n" + value[split..] + "\nnormal failure"),
-                LaunchExitDiagnostics.PrivateWords(spec));
-            Assert.DoesNotContain(value, result?.Replace("\n", ""));
+            var output = $"{value}\n{value[..split]}\n{value[split..]}\nx{value.ToUpperInvariant()}y\n"
+                + $"prefix{value[..split]}\n{value[split..]}suffix\nnormal failure";
+            var result = LaunchExitDiagnostics.Describe((5, output),
+                LaunchExitDiagnostics.PrivateOutput(spec));
+            Assert.DoesNotContain(value, result?.Replace("\n", ""), StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("cobalt", result);
             Assert.DoesNotContain("willow", result);
             Assert.Contains("normal failure", result);
@@ -124,6 +126,9 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("GITHUB_TOKEN=\nopaquevalue", "opaquevalue")]
     [InlineData("Authorization: Basic \nYWxpY2U6b3JjaGFyZA==", "YWxpY2U6b3JjaGFyZA==")]
     [InlineData("Bearer abcdefgh\ntoken\nfollowingvalue", "followingvalue")]
+    [InlineData("Bear\ner opaquevalue", "opaquevalue")]
+    [InlineData("GITHUB_TO\nKEN=opaquevalue", "opaquevalue")]
+    [InlineData("gh\np_0123456789abcdefghijklmnopqrstuvwxyz", "0123456789abcdefghijklmnopqrstuvwxyz")]
     public async Task Wrapped_credentials_are_redacted_before_result_and_log_publication(string output, string continuation)
     {
         var (result, _) = await Exit(output + "\nnormal failure");
@@ -145,7 +150,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
             "shortkeytail\n-----END PRI\nVATE KEY-----\nnormal failure",
             "-----BEGIN\nPRIVATE KEY-----\nshortkeytail\n-----END\nPRIVATE KEY-----\nnormal failure" })
         {
-            var result = LaunchExitDiagnostics.Describe((5, text), []);
+            var result = LaunchExitDiagnostics.Describe((5, text), ([], []));
             Assert.DoesNotContain("shortkeytail", result);
             Assert.Contains("normal failure", result);
         }

@@ -1465,7 +1465,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         creatingConsole = null;
                         follow = new Pending(key, plan.Launcher, sessionId, identity, plan.Where, options.Time.GetUtcNow(), codexBefore, reserved, reservation, launched)
                         { Transcript = TranscriptOf(plan.Launcher, sessionId, identity.StartedAt), AuditRegistered = auditRegistered, Principal = principal,
-                            PrivateOutputWords = LaunchExitDiagnostics.PrivateWords(spec) };
+                            PrivateOutput = LaunchExitDiagnostics.PrivateOutput(spec) };
                         pending.Add(follow);
                         preparing = follow;
                     }
@@ -1579,7 +1579,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     if (Registered(p) is not { } late)
                     {
                         var diagnostic = p.RegisteredAt is null
-                            ? LaunchExitDiagnostics.Describe(await starter.ExitAsync(p.Started), p.PrivateOutputWords) : null;
+                            ? LaunchExitDiagnostics.Describe(await starter.ExitAsync(p.Started), p.PrivateOutput) : null;
                         log(p.Declined is { } by
                             ? $"launch {Short(p.Key)}: {label} in {p.Where} closed: a person declined to trust the folder (from {by})"
                             : p.RegisteredAt is null
@@ -2339,7 +2339,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     sealed class Pending(Guid key, Launcher launcher, string sessionId, Started started, string where, DateTimeOffset at, HashSet<string> codexBefore,
         string? worktree, string? reservation, LaunchedWith launched)
     {
-        public string[] PrivateOutputWords { get; init; } = [];
+        public (string[] Words, string[] Values) PrivateOutput { get; init; } = ([], []);
         public Guid Key { get; } = key;
         public required string Principal { get; init; }
         public Launcher Launcher { get; } = launcher;

@@ -11,12 +11,9 @@ answer, process termination or job-policy change. The bootstrap observes for at
 most 20 seconds after its start handshake, ending sooner on child exit or follower release.
 Trust prompts do not extend it; expiry/disconnect ends observation, not the agent.
 
-Argument words and known credential values (including wrapped fragments) mask
-matching output words conservatively; complete known values across row wraps, credential-shaped
-lines and their token-only continuation rows (until ordinary spaced text), and private-key blocks are removed
-too, including wrapped PEM delimiters. The snapshot retains preceding buffer rows for redaction; orphaned key ends
-also redact their preceding output. URL userinfo, including console-row wraps, is replaced
-with `[redacted]` regardless of the environment variable name, preserving the
-scheme, host and path. Sanitization precedes the final line/byte bounds.
+Known credentials are masked case-insensitively within adjacent text and across wraps;
+argument words/fragments also mask matching words. Wrapped credential/PEM markers remove
+key blocks and token-only continuations until ordinary spaced text; orphaned ends mask prior output.
+Wrapped URL userinfo is redacted, preserving scheme/host/path, before final line/byte bounds.
 This is a console snapshot, not a byte-perfect stream transcript: scrolled-away,
 cleared or separately redirected output cannot be recovered.
