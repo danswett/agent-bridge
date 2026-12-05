@@ -7,8 +7,12 @@ public sealed class O158ProbeTests
     [Theory]
     [InlineData(@"\\?\")]
     [InlineData(@"\\.\")]
-    [InlineData("short")]
-    public void A_Windows_install_alias_cannot_receive_the_staged_helper(string prefix)
+    public void A_Windows_install_alias_cannot_receive_the_staged_helper(string prefix) => CheckAlias(prefix);
+
+    [ShortAliasFact]
+    public void A_genuine_short_install_alias_cannot_receive_the_staged_helper() => CheckAlias("short");
+
+    void CheckAlias(string prefix)
     {
         if (!OperatingSystem.IsWindows()) return;
         var home = Path.Combine(Path.GetTempPath(), "ab-o158-" + Guid.NewGuid().ToString("N"));
@@ -27,18 +31,23 @@ public sealed class O158ProbeTests
             var alias = prefix + root + @"\handoff";
             if (prefix == "short")
             {
-                var buffer = new char[32768];
-                Assert.InRange(GetShortPathNameW(root, buffer, (uint)buffer.Length), 1u, (uint)buffer.Length - 1);
-                alias = new string(buffer).TrimEnd('\0') + @"\handoff";
-                // No distinct 8.3 alias on this volume (short names disabled, or the path is already short): nothing is aliased,
-                // so the case would pass without testing anything. HandoffLocalPathTests always has a distinct alias (a substituted drive).
-                if (alias.Equals(root + @"\handoff", StringComparison.OrdinalIgnoreCase)) return;
+                var shortRoot = ShortPath(root);
+                Assert.NotEqual(root.ToUpperInvariant(), shortRoot.ToUpperInvariant());
+                alias = shortRoot + @"\handoff";
             }
             Assert.Throws<InvalidDataException>(() => new CoordinatorHandoff(alias, HostwBundleTests.Target,
                 _ => "fixture host launcher [coordinator-v1]").Prepare(request, helper));
             Assert.False(Directory.Exists(Path.Combine(root, "handoff")));
         }
         finally { if (Directory.Exists(home)) Directory.Delete(home, recursive: true); }
+    }
+
+    internal static string ShortPath(string path)
+    {
+        var buffer = new char[32768];
+        var length = GetShortPathNameW(path, buffer, (uint)buffer.Length);
+        Assert.InRange(length, 1u, (uint)buffer.Length - 1);
+        return new string(buffer, 0, (int)length);
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
