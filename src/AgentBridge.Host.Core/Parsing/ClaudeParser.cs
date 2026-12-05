@@ -624,7 +624,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             if (blocks.Any(b => Json.Str(b, "type") == "tool_result")) { return null; }
             var sb = new StringBuilder();
             var parts = 0;
-            foreach (var b in blocks.Where(b => Json.Str(b, "type") == "text"))
+            foreach (var b in blocks.Where(b => Json.Str(b, "type") == "text" && (!raw || Json.Str(b, "text") is not null)))
             {
                 if (raw ? parts++ > 0 : sb.Length > 0) { sb.Append(raw ? ' ' : '\n'); }
                 sb.Append(Json.Str(b, "text"));

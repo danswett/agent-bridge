@@ -2446,6 +2446,7 @@ public sealed class AgentLiteDeliveryTests
             if (blocks && text.StartsWith(' '))
                 entry["message"]!["content"] = new System.Text.Json.Nodes.JsonArray(
                     new System.Text.Json.Nodes.JsonObject { ["type"] = "text", ["text"] = "" },
+                    new System.Text.Json.Nodes.JsonObject { ["type"] = "text" },
                     new System.Text.Json.Nodes.JsonObject { ["type"] = "text", ["text"] = text[1..] });
             return entry.ToJsonString();
         }
