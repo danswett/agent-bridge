@@ -1,0 +1,5 @@
+{"Order":100,"Args":["--help"],"Code":0,"Text":"revert-culprit [--repository OWNER/REPO]","Usage":[
+  "  revert-culprit [--repository OWNER/REPO] [--minutes 15] [--now TIME]",
+  "      Propose one proven culprit revert or one explanatory issue per red spell.",
+  "      Requires GH_TOKEN before proof reads or writes; never arms or merges."
+]}

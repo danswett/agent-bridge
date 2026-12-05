@@ -59,7 +59,7 @@ public sealed class LiteDefaultOnTests : IDisposable
         return (sender, link, deliver);
     }
 
-    static Task<LiteOutcome> Send(AgentLiteSender sender, string text = "hello") => sender.SendAsync(Caller, new LiteSendInput("node-b", "agent-b2", text), default);
+    static Task<LiteOutcome> Send(AgentLiteSender sender, string text = "hello") => sender.SendAsync(Caller, new LiteSendInput(B, "agent-b2", text), default);
 
     static (LiteKind, string?) Kinded(LiteOutcome o) => (o.Kind, o.Code);
 
@@ -88,6 +88,21 @@ public sealed class LiteDefaultOnTests : IDisposable
         var opened = link.Opened;
         Assert.Equal(LiteKind.Off, (await Send(sender)).Kind);
         Assert.Equal(opened, link.Opened);
+        Assert.Equal(0, deliver.Calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task All_launched_targets_never_override_off_or_kill_on_the_receiver(bool kill)
+    {
+        var folder = Folder("b");
+        Assert.Equal(0, Config(folder, "set", "agentMessaging.remote", "own-account"));
+        Assert.Equal(0, Config(folder, "set", "agentMessaging.allowAllLaunchedTargets", "true"));
+        if (kill) { new LiteKill(folder).Kill(); }
+        else { Assert.Equal(0, Config(folder, "set", "agentMessaging.remote", "off")); }
+        var (sender, link, deliver) = Pair();
+        Assert.Equal(("refused", LiteReceiver.Off), await RefusedEarly(sender, link));
         Assert.Equal(0, deliver.Calls);
     }
 
@@ -181,7 +196,7 @@ public sealed class LiteDefaultOnTests : IDisposable
     public async Task The_default_never_lets_own_agents_into_an_allow_all_session()
     {
         File.WriteAllText(Path.Combine(Folder("b"), HostSettings.FileName), $$"""{ "agentMessaging": { "allowAllTargets": true, "allowAllTargetSessions": ["{{Session}}"] } }""");
-        var launches = new LiteLaunchLog();
+        var launches = new LiteLaunchLog(_ => new AgentBridge.Host.Core.SessionProcess(42, DateTimeOffset.UnixEpoch));
         launches.Launched(Session, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.AllowAll });
         var gate = new AllowlistedAllTargetsGate(launches, () => HostSettings.CurrentAgentMessaging(Folder("b")));
         Assert.True(new LiteKill(Folder("b")).On);

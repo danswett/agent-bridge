@@ -1,0 +1,127 @@
+# Roster scale
+
+Design and first slice for [5040](https://github.com/danswett/agent-bridge/issues/5040).
+Related: [fit-before-sign](https://github.com/danswett/agent-bridge/issues/2837),
+[completeness](https://github.com/danswett/agent-bridge/issues/2374) and
+[names](https://github.com/danswett/agent-bridge/issues/2360).
+
+## Current limits and failure
+
+`src/AgentBridge.Host/Fleet/FleetPublisher.cs`, `PublishAsync`, selects
+`Take(64)` and removes trailing sessions until the signed record fits 16 KiB.
+It sets `truncated`/`total`; idle sessions compete for that same budget.
+`src/AgentBridge.Relay/RosterFields.cs` enforces 64 sessions in `Check` and
+16 KiB in `SessionRegistry.Put`. `RelayHub.RegistryAsync` enforces the 24 KiB
+put-frame cap. These are bounded-message limits, not appropriate machine limits.
+The relay registry and `RelayRegistryCache` currently retain one record per machine.
+`FleetList.Find` checks truncation before looking for an exact ID, letting one
+large machine deny all fleet lookups, including matches on other machines.
+
+## Chosen publication scheme (subsequent slices, not shipped here)
+
+Superseded for now by the Dec 2 negotiated cap raise (96 KiB records, 128 KiB
+registry frames): sharding is dropped unless measured need returns above 64
+sessions per machine. The paging sketch below is deferred, not the current plan.
+The R1 full-enrichment vector needs 73,417 signed bytes reserved at 64 rows, so
+all 64 rows fit under the negotiated record cap.
+Use capability-negotiated `rosterPages`, with independently signed v2 records:
+`machine`, `epoch`, `seq`, `at`, `page`, `pages`, `sessions` and existing
+allow-listed evidence. All pages of a snapshot share epoch, sequence and time;
+page numbers are zero-based. Pack by actual signed UTF-8 bytes under the existing
+16 KiB record, 24 KiB frame and 64-row *page* limits. No machine-session ceiling.
+Stable node ordering makes cuts deterministic; adding health evidence simply
+reduces rows per page. Sign only finalized pages; reject an individually
+unrepresentable row explicitly rather than silently dropping it.
+
+The relay stages by (account, machine, epoch, sequence), stores pages by index,
+rejects conflicting repeats, and commits only a complete generation. Baselines
+and changes transmit one page per bounded frame; never concatenate a machine's
+pages into a frame. Readers check page counts, gaps, order and signatures before
+atomically replacing that machine. Partial generations expose page completeness,
+never a false complete/absent result, and cannot suppress another machine's
+published match. Bound staging bytes/time per account and backpressure puts;
+resource refusal is explicit, never successful truncation. V1 peers keep their
+old bounded format and explicit incomplete flag until upgraded.
+
+Every host runs its publisher; the relay keeps account-scoped pages in memory.
+A departing host becomes offline under existing presence/heartbeat rules.
+A relay restart loses pages and hosts republish; no designated machine or disk
+ledger owns roster state. New snapshots replace, rather than union, old rows:
+ended/dead rows disappear on the next publication, bypassing ordinary coalescing.
+Idle rows remain visible across pages, never evicted to make space.
+
+## Lookup index and first slice
+
+Index immutable per-machine session rows by exact node and node-bound canonical
+UUID. Bare node suffixes normalize to the node key. Reuse an index while the
+published session collection is unchanged; rebuild on a new collection.
+Keep current machine liveness, trust, stale-row and account/credential completion
+fences outside the index. Retain all duplicates; never select a winner by order.
+The cache is weakly keyed process memory and dies with the reader/process.
+
+First slice implements that index and moves `incomplete` to the no-live-match
+case. Local list packing sizes each machine once rather than repeatedly
+serializing candidate pages; its whole-machine page contract is unchanged.
+An observed unverified match still returns `unverified`; multiple trusted
+matches remain `ambiguous`. A known unique trusted exact ID returns `found`
+even with an incomplete machine. This proves positive membership, not absence
+or fleet-wide uniqueness against omitted rows; the authenticated send still
+checks the target machine/channel. Machine pins continue to restrict scope.
+V1 publication truncation remains until the page producer/consumer slices land.
+
+Current `fleet.find` deliberately rejects names. Its separate
+[display-role discovery branch](../protocol/agent-operations.md#display-role-discovery-never-routing)
+filters the existing roster projection linearly by exact normalized `displayRole`
+and optional state. It returns stable candidate rows, never a holder or send
+target; incomplete machines remain marked without suppressing other candidates.
+Names retain the content gate. A discovery index and Fleet adapter are follow-ups,
+not duplicates of the exact-ID index or end-to-end SLO harness. Successor-stable
+role-ID routing still needs its own binding/holder contract.
+
+## Follow-on slices and verification
+
+1. Relay/protocol page validation, bounded staging, baseline/change framing and
+   transport assembly; missing/duplicate/mixed-generation/cross-account tests.
+2. Capability-gated host page publisher and readers; test all 1,500 rows across
+   10 machines survive signed bounded pages, plus prompt ended-row removal.
+3. Split oversized machines across local `fleet.list` pages and update consumers
+   that currently require whole-machine pages; never return an oversized page.
+4. Consumer field inventory in `roster-contract.md`, per-field freshness, health
+   producers/relay allow-list, then migrate side-read consumers.
+5. Discovery/role indexes and end-to-end offline p95 measurements at 1,500 and
+   5,000 sessions. Target list/find <300 ms per the expanded epic.
+
+The first slice's bounded in-process test covers roster-core list/find and JSON
+at 1,500 rows across 10 machines; API regressions pin the old truncated-machine
+denial. It excludes auth/audit/disk/transport and is not proof of paged
+publication, end-to-end latency or complete epic performance. No live hosts,
+fleet traffic, synthetic agent processes or load/soak tests are involved.
+
+## Offline SLO measurement
+
+`RosterSloTests` in `tests/AgentBridge.Host.Tests/Fleet` measures
+[5320](https://github.com/danswett/agent-bridge/issues/5320) without sockets,
+live hosts, profiles or agent processes. It runs in the existing Host CI suite:
+`dotnet test tests/AgentBridge.Host.Tests -c Release --filter FullyQualifiedName~RosterSloTests`.
+Ten real publication loops, an in-memory relay registry and ten reducers share
+a fake clock. Ten committed state changes each measure the slowest reader;
+the simulated fan-out takes 10 ms per peer. CI asserts fleet-wide p99 <=2 s.
+This tests publication cadence and reduction, not real network performance.
+
+The shared large-roster fixture supplies 1,500 and 5,000 sessions on ten machines.
+Twenty bounded roster-core samples assert find p95 <300 ms and list p95 <1 s,
+including JSON projection, excluding authorization, audit, transport and frame
+admission. These issue-specific SLO assertions use wall time for CPU work, not
+fake zero-duration measurements; they are not load/soak tests or end-to-end proof.
+Published-scale probes also run through the actual publisher and relay, pinning
+the same latency thresholds over twenty directed samples per operation. Their
+five-nines assertion alone is explicitly skipped against the parent epic's
+64-row completeness gap; measurements still run and report failures, not green SLOs.
+
+Output starts `OFFLINE`, identifies scope/counts, reports correct/total reads,
+availability against 99.999%, fractional allowed/remaining read-error budget,
+PASS/FAIL, freshness p99 and operation p95. Each miss has its own numbered line:
+`truncated`, `stale`, `relay_read_failed` or `timeout`; exception text is omitted.
+A read is one complete list or exact lookup, not one row; incomplete/incorrect
+answers consume budget. At 100,000 reads one miss exhausts the budget.
+Small directed samples are regression evidence, not a five-nines production claim.

@@ -54,6 +54,13 @@ HA integration. Keep current credentials,
 contract fixtures, reversible migration and G5/G6/G7 until reviewed retirement
 slices disposition them; this design neither passes the gate nor changes them.
 
+**Retirement blocker: no F7 launch path through Home Assistant (#1396).** The fleet
+dispatcher launches builders through `script/agent_bridge_launch_payload` today
+(`Invoke-WorkerLaunch` in slipgates-fleet `dispatcher/FleetLaunch.psm1`). It must move
+to `launch:fleet` ([slipgates-fleet #1366](https://github.com/danswett/slipgates-fleet/issues/1366))
+before the HA cut-over. It depends on #2770 (admission and caps) and on the owner
+switching `launch:fleet` on. Until then HA stays on for that path.
+
 Everything below remains the **current compatibility contract**, not an
 alternative authorization path for the optional client.
 
@@ -63,7 +70,7 @@ usage, fleet status, update buttons and phone notifications, as today (decided 2
 design doc §2, §9, §10 "Path to migration", stage 1b, and §0.1 G5–G9). The connector is the
 host module that does it, by speaking agent-ha-bridge's **existing per-machine contract
 exactly**: the same MQTT discovery configs, state and attribute topics, retained messages,
-command topics and pinned entity ids. DSWETT-HOME, the publication writer, still on
+command topics and pinned entity ids. The publication writer, still on
 agent-ha-bridge, goes on generating the dashboard from every machine's retained session list,
 and a migrated machine's cards render unchanged.
 
@@ -265,8 +272,8 @@ parses every append whole and skims a cold start for unanswered questions.
 
 | What | Rule (agent-ha-bridge function) | Example |
 |---|---|---|
-| Machine slug | lowercase, every run of non-`[a-z0-9]` one `_`, trimmed, at most 24, `machine` if empty (`Get-BridgeMachineSlug`) | `DSWETT-DEV-VM1` → `dswett_dev_vm1` |
-| Machine node | `agent_bridge_<slug>` | `agent_bridge_dswett_dev_vm1` |
+| Machine slug | lowercase, every run of non-`[a-z0-9]` one `_`, trimmed, at most 24, `machine` if empty (`Get-BridgeMachineSlug`) | `BUILD-PC-01` → `build_pc_01` |
+| Machine node | `agent_bridge_<slug>` | `agent_bridge_build_pc_01` |
 | Machine topic root | `copilot/cli/machine/<slug>` | |
 | Session node | `agent_bridge_` + the id's letters and digits, at most 16, lowercased; an id with none gets 12 hex digits of its SHA-256 (`Get-CopilotMqttNodeId`) | `6fcbab0c-1d2e-…` → `agent_bridge_6fcbab0c1d2e4f50` |
 | Session topic root | `copilot/cli/<node>` | |
@@ -278,7 +285,7 @@ Assistant ignores): the dashboard and the other daemons read exactly these.
 ### Entity ids are pinned
 
 Home Assistant names an MQTT entity after its device and entity names and ignores `object_id`,
-so `sensor.ai_agent_bridge_dswett_dev_vm1_sessions` is what first appears. The daemon forces
+so `sensor.ai_agent_bridge_build_pc_01_sessions` is what first appears. The daemon forces
 each entity onto the id the dashboard addresses, through `config/entity_registry/update`, once
 discovery has registered it (`Set-CopilotMqttEntityIds`, `Set-CopilotMqttMachineEntityId` and
 friends). The connector does the same 1.5 s after publishing a config, retrying while the entity
@@ -644,7 +651,12 @@ Power-loss durability is not established. Beyond that queue it does not change t
 publish acks, or provide native receipt. Slice a stores it in the host identity folder and drains each node only
 from that session's reply pass; the crash window between typing and recording delivery remains (see above).
 
-**`tools/agents/reply-session.ps1`** is the in-repo sender. It posts the payload with a rid, waits
+**`tools/agents/reply-session.ps1`** is the in-repo sender. Its target is a full session id
+(8-4-4-4-12 hex, either case; its node id is the first 16 hex digits) or the exact
+`agent_bridge_<16 lowercase hex>` node id. A session's name, a folder name, a shortened or undashed
+id, or any other text is not sent (exit 1) before Home Assistant is asked anything: a name is not an
+identity, so none is looked up ([#4745](https://github.com/danswett/agent-bridge/issues/4745)).
+It posts the payload with a rid, waits
 for the reply sensor to show its own stamp (there is one slot per node, so rapid sends can overwrite
 each other), presses Send, then waits for the host's ack for its own rid. It prints `sent to <node>`
 (exit 0) only on `delivered` followed by a turn on the session's status sensor within `-StatusSeconds`
@@ -655,7 +667,7 @@ is held through this wait, so another send from the machine cannot start a turn 
 the host said `delivered` but no turn showed (or the status could not be read), so the reply is treated as not
 delivered (#150); check the session before resending. Exit 2: `unconfirmed` (it may have arrived), or a
 `duplicate` ack (the host handled the rid earlier and typed nothing now, so it is never reported as sent). Exit 3: `refused`, or no ack within `-AckSeconds` (default 20); retry with `-Rid` so the
-host drops a duplicate. Exit 1: not sent (bad input, no token, Home Assistant unreachable). Exit 4: the reply is
+host drops a duplicate. Exit 1: not sent (bad input or target, no token, Home Assistant unreachable). Exit 4: the reply is
 stuck in the session's input box (#150): refused because text is already typed there, or `unconfirmed` because
 the host typed it but its Enter never went and its words are still in the box. Every later reply is refused
 too, so stop retrying until it is sent or cleared at the machine. Sends from one machine are serialized by a
@@ -809,7 +821,12 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
 * **The card's choices are the host's**: its approved workspaces, its installed agents, Agency's
   profiles, the selected agent's models, efforts and context sizes (with `Agent default` first),
   and the host's resumable sessions as its launcher lists them (newest first, cut to
-  `newSession.resumeCount`, each titled as the daemon labels it), offered verbatim. They are
+  `newSession.resumeCount`, each titled as the daemon labels it), offered verbatim except that
+  **a resume option is chosen by its session's id**: every one ends with its own id's first eight
+  characters in brackets (added where the host's title does not already end so), so a label
+  keeps meaning the same session across refreshes; two sessions whose labels still come out alike are
+  not offered. An agent's `resume` setting is that whole label or the full id; a title alone, or
+  a value naming more than one session, is refused and nothing is resumed. They are
   read from the launcher every 30 s and when the agent selector changes; the configs are
   republished only when what they offer changes. A selector holding nothing usable (`unknown`
   after a Home Assistant restart, or a value no longer offered) is driven to the machine's
@@ -819,10 +836,26 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
 * **A person's press** launches what the card shows. The prompt is the payload's whole text when
   it has one, else the box's; a tuning value the selected agent does not offer (left from
   another agent) is the machine's default, `Agent default` is the agent's own; only the exact
-  `Allow all` allows all. The note says `Starting <agent> in <workspace> (<profile>)...` or
+  `Allow all` allows all, and a press that reads the permissions selector as holding no value
+  (`unknown`) asks, whatever the machine's default. A selector the launch needs that cannot be
+  read (the read fails or times out, or the entity is missing, `unavailable` or empty) refuses
+  the press, naming it on the note: agent, resume, workspace, profile (Agency only), model,
+  effort, context or permissions. A resume selector read as `unknown` refuses the same way; an
+  `unknown` agent, workspace, profile, model, effort or context takes the machine's default.
+  These protections for `unknown` last only until the next refresh (every 30 s), which drives an
+  `unknown` selector to its default: resume becomes `New session`, and permissions the machine's
+  default, which may be `Allow all`; a press read after it, the same pass included, gets that.
+  A refresh likewise drives a chosen resume that is no longer offered to `New session`, and such
+  a press starts a new session with no note about it. The prompt box is not a selector: when its
+  read fails, or the box is missing or `unavailable`, the press still launches, with the
+  payload's text or no prompt; when the read times out, whether no answer came or the answer
+  stalled part way, nothing launches and the note says so. A press counts as a person's unless its Home Assistant account
+  is listed in `agentUserIds` (empty by default): **an agent whose account is not listed there is
+  treated as a person, so configure `agentUserIds`.** The note says `Starting <agent> in <workspace> (<profile>)...` or
   `Resuming <label>...`, then goes once the host says the session started, or becomes the
   host's reason when it did not. A prompt that started a session is cleared from each box that
   still holds it once the host says so; a prompt or request written meanwhile is left alone.
+  A workspace this machine does not offer is refused as `Unknown workspace - this machine has <its labels>`, on the card and on an agent's request alike: the rejected value, which may itself be a path, is never echoed (#1901).
 * **An agent's request** (agent-ha-bridge #227): `{at, text, request, settings}` published to the
   prompt payload and then a press. Its settings are the only ones used: one left out is the
   machine's default, never what the card shows; one this machine does not offer is refused in
@@ -836,8 +869,8 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
   still holds (finished ones for 15 minutes), up to 20 entries and 15,000 bytes so the attribute
   stays under Home Assistant's 16 KiB recorder limit. Without a store (tests, other callers) it
   keeps the newest five, as before. A request published after the press waits for
-  its own; one more than 60 s older than the press is skipped, words and all, and the press
-  launches from the card; an id not matching `^[A-Za-z0-9-]{8,64}$` is refused; one the store
+  its own; one more than 60 s older than the press, or with no publish time, is skipped, words
+  and all, and a person's press launches from the card while an agent's is refused on the note; an id not matching `^[A-Za-z0-9-]{8,64}$` is refused; one the store
   already holds is never launched again, whatever its state, and a second press reports its
   stored outcome; the same id with different text or settings is refused as a conflict, the
   first request standing; when the store cannot be read or written, request launches are refused
@@ -845,8 +878,21 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
   still launches; and one that reached the machine more than five minutes after
   its press is refused rather than started late. An agent's second press within 10 s of the one
   that took a request launches nothing (the daemon's guard against two presses for one request).
-  A press whose prompt payload cannot be read waits for the next pass rather than launching from
-  the card, since it may carry a request with settings of its own.
+  A press whose prompt payload read fails waits for the next pass rather than launching from
+  the card, since it may carry a request with settings of its own. An agent's press also
+  launches nothing when the sensor is missing, `unavailable`, empty or without attributes, or
+  is `unknown` while its attributes carry `request` or `settings` (published without `at`); the
+  note says so. A cleared slot (no `request` or `settings`) still launches from the card. A
+  request already served, pressed within 60 s of its publish: with the store, an id it holds is
+  answered from its record and nothing launches; without a store, or for an id only Home
+  Assistant's `recent` names, the press launches from the card. Later than 60 s it is stale.
+  Refusing a stale request or an invalid id clears the slot, so an agent that
+  presses again without publishing again launches from the card. No refusal of a card press (a
+  selector, the payload, a stale request) writes an outcome entry. An agent's press without a
+  fresh request made while a launch is starting, or within 10 s of a taken request, launches
+  nothing and is only in the host's log, with no note.
+  The host also takes `sessionRole` ([v1-launch.md](protocol/v1-launch.md); only `one-shot`), which the daemon does not
+  have, so the daemon's recorded refusal words do not list it. A host older than this refuses a request that carries it.
 - **Launch options (beyond agent-ha-bridge, #1142).** `sensor.agent_bridge_<machine>_launch_options`
   is read-only. Its state is a 12-character `version` (a hash of `default_agent` and the lists, so it
   changes exactly when an answer does); its attributes (`json_attributes_topic` `newsession/options`,
@@ -885,10 +931,13 @@ Where stage 5 knowingly differs from the daemon:
 | Difference | Why |
 |---|---|
 | A launched session's folder-trust prompt is never answered from Home Assistant | The host leaves trust to a person at the machine ([host-launch.md](host-launch.md)); the daemon's `trustFolders` is not carried over |
+| A resume option always ends with its session's id start, and a title alone resumes nothing; the daemon's newest session of a title has the title alone | A session's id identifies it; its title does not |
 | The transfer request (`sensor.agent_bridge_<slug>_transfer_request`) stays withdrawn | Sharing a session between machines is not a host feature yet |
 | Refusals the host makes itself (an unapproved workspace, an agent that is not installed) carry the host's reason, not the daemon's, on the card's path | The host's launcher decides what may start; the connector does not second-guess it |
 | Whether the card is served is decided when the connector starts | The host's launcher does not come and go while it runs |
 | The note is not cleared when the launched session registers, only when the host says it started (or after ten minutes) | The host reports registration as `Started`; there is no separate signal to wait for |
+| An agent's press whose request was not read, or was stale, is refused rather than launched from the card (agent-ha-bridge's own handling was not verified for this row) | A request may ask for less than the card allows |
+| A selector that cannot be read, or a resume selector read as `unknown`, refuses the press, and a permissions selector read as `unknown` asks (agent-ha-bridge's own handling was not verified for this row) | An unread choice is not a choice to take the machine's default, which may allow all |
 | Outcomes survive a restart (above); the daemon's start over | Beyond parity: otherwise a payload whose clear was lost could be served twice across a restart |
 
 ### Stage 5b: phone notifications
@@ -1037,9 +1086,27 @@ device.
   it is never taken for GitHub, which would be another channel. A press of Check that finds
   nothing newer says `current`, `Checked just now; <version> is the latest release.` for ten
   minutes, until a check finds a newer one. A press while a check is already under way gets a
-  check of its own once that one is done, so "just now" is never an earlier check's answer.
+  check of its own once that one is done, so "just now" is never an earlier check's answer;
+  if Install starts meanwhile and is still running, the queued press instead reports why it
+  was not checked. A press first revalidates the release list kept for background checks (#3441): the CDN's
+  copy may be most of an hour old, so a press asks GitHub (conditionally, on a list GitHub gave),
+  and uses the CDN's only while GitHub is rate-limited. If that pressed request fails for a
+  non-limit reason (such as a 500 or network failure), a still-fresh kept list that passes the
+  same channel, age and GitHub-revalidation rules as a background check answers instead,
+  without extending its freshness or starting a backoff for other profiles. The discovery log
+  says that the pressed request failed and the kept list answered; without an eligible list,
+  the failure still backs off. A real 403/429 limit still holds subsequent GitHub requests and
+  may use a validated CDN list within the logged grace window. Every press ends with a host log line,
+  `update check pressed:` and the newer release, `no newer release`, `failed: <why>`, or why
+  an update under way answers instead.
 * **Install.** A press shows `checking` at once (`in_progress`, the spinner), then looks for the
-  newest release again, downloads it (`downloading` with `update_percentage`), records the
+  newest release again. After a Check request in this connector's lifetime, Install's own
+  check uses the same revalidating path, so it does not return to the stale CDN list the
+  person's Check bypassed (#3483). Background checks still use the cache; an Install with
+  no prior Check keeps its existing cached path. The same rate-limit/backoff, signature,
+  hash and version rules apply. An accepted Install reports its result in a `self-update` log
+  line: no newer release, why it did not start, or the release being handed over.
+  It downloads the release (`downloading` with `update_percentage`), records the
   attempt in the connector's state file (an attempt that cannot be recorded is not handed
   over: the host that came back could not say how it ended), shows `restarting` and hands the
   release to Velopack. Before that, still showing `downloading`, it makes sure nothing the update
@@ -1524,13 +1591,13 @@ into the disposable instance:
 * Install agent-ha-bridge (the release the live machines run) on the VM as a first Windows user,
   pointed at the disposable instance with its token, and make it that instance's **publication
   writer** with an explicit bootstrap there (its README's operator procedure). It serves the
-  card resource and generates `/agent-decisions` exactly as DSWETT-HOME does for the live one.
+  card resource and generates `/agent-decisions` exactly as the publication writer does for the live one.
   This touches nothing outside the VM: different instance, broker, policy and fences.
 * A second Windows user on the same VM is the machine being migrated. It first runs
   agent-ha-bridge as a non-writer participant, then migrates to `agent-bridge-host` with the
-  connector (`homeAssistant.enabled`, `baseUrl`, `disposable: true`; `machineName` set to a
+  connector (`ha on` after `baseUrl` and `disposable: true` are set; `machineName` set to a
   distinct name such as `REHEARSAL-M`, since both users share the computer's name). G5 is per
-  user, so the writer keeps running throughout, as DSWETT-HOME will.
+  user, so the writer keeps running throughout, as the real writer will.
 
 ### 3. The checklist (both directions)
 
@@ -1589,14 +1656,16 @@ Assistant and broker).
 ```
 agent-bridge-host config set homeAssistant.baseUrl http://127.0.0.1:8123
 agent-bridge-host config set homeAssistant.disposable true
-agent-bridge-host config set homeAssistant.enabled true
 agent-bridge-host ha token set            # paste the token, then explicitly confirm
+agent-bridge-host ha on                   # audited; restart the host once to apply
 agent-bridge-host ha status               # on, or why not, and any refusal; never the token
 agent-bridge-host ha shadow               # compare with agent-ha-bridge's retained topics; writes nothing
 ```
 
 `serve` logs `the Home Assistant connector is on: <url> as agent_bridge_<slug>` or why it is
 off, and `Home Assistant connector paused: …` while agent-ha-bridge runs.
+Use `ha off` or `ha on` for connection changes; generic `config set` and `config unset`
+refuse `homeAssistant.enabled` rather than bypass its audit and startup checks.
 
 `ha token set` requires the base URL first. It reports length, whitespace and only eight SHA256
 hex characters, checks the local JWT shape (not validity), then warns about the recorded

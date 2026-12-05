@@ -1,0 +1,187 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Xunit;
+
+public sealed partial class FleetListTests
+{
+    // Four full machines: more than one message can carry in one unpaged reply.
+    static IReadOnlyList<FleetMachine> BigFleet(string label = "session") => Enumerable.Range(0, 4).Select(m => new FleetMachine(new string((char)('a' + m), 32), true,
+        Enumerable.Range(0, 64).Select(s => new FleetSession($"agent_bridge_{m:x8}{s:x8}", $"{label} {m} {s}".PadRight(64, 'x'), "working", Started)).ToList(),
+        Name: $"fixture-{m}")).ToList();
+
+    static int MessageBytes(JsonElement reply) => ProtocolJson.ByteCount(new { re = long.MinValue, ok = true, result = reply });
+
+    FleetList PagingOp(TimeProvider? time = null) => new(store, roster, time ?? new FixedTime(Started.AddSeconds(90)), new AgentAuditLog(root)) { AuditFleetList = audited.Add };
+
+    static async Task<JsonElement> List(FleetList op, Chan chan, string body) =>
+        JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body(body)), ProtocolJson.Options);
+
+    static string Next(string cursor) => JsonSerializer.Serialize(new { include = "content", page = new { cursor } });
+
+    const string First = """{"include":"content","page":{}}""";
+
+    // Another live agent's credential, accepted on the given connection.
+    Chan Second(Chan chan)
+    {
+        var token = store.Mint("sess-2", "launch-2", 100, Started, AgentProtocol.ScopeRead);
+        store.Accept(chan, store.Check(token, new ProcessAncestry([new PeerProcess(100, Started, "agent.exe")], true)).Accepted!);
+        return chan;
+    }
+
+    static async Task Refused(FleetList op, Chan chan, string body) =>
+        Assert.StartsWith("refused: fleet.list page", (await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(chan, Body(body)))).Message);
+
+    [Fact]
+    public async Task Every_page_fits_one_message_and_the_pages_together_equal_the_unchanged_unpaged_reply()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = BigFleet();
+        var op = PagingOp(); var chan = Hello(AgentProtocol.ScopeRead);
+        var whole = await List(op, chan, """{"include":"content"}""");
+        Assert.True(MessageBytes(whole) > SecureChannel.MaxMessageBytes);
+        Assert.Equal(["sessions", "machines"], whole.EnumerateObject().Select(p => p.Name));
+        var pages = new List<JsonElement> { await List(op, chan, First) };
+        while (pages[^1].GetProperty("page").GetProperty("next").GetString() is { } next) { pages.Add(await List(op, chan, Next(next))); }
+        Assert.True(pages.Count > 1);
+        var snapshot = pages[0].GetProperty("page").GetProperty("snapshot").GetString();
+        Assert.All(pages.Select((p, i) => (p, i)), x =>
+        {
+            Assert.True(MessageBytes(x.p) <= 60_000);
+            var page = x.p.GetProperty("page");
+            Assert.Equal(["snapshot", "index", "count", "rows", "next"], page.EnumerateObject().Select(p => p.Name));
+            Assert.Equal(snapshot, page.GetProperty("snapshot").GetString());
+            Assert.Equal(x.i, page.GetProperty("index").GetInt32());
+            Assert.Equal(pages.Count, page.GetProperty("count").GetInt32());
+            Assert.Equal(256, page.GetProperty("rows").GetInt32());
+            Assert.Equal(whole.GetProperty("machines").GetRawText(), x.p.GetProperty("machines").GetRawText());
+        });
+        Assert.Equal(whole.GetProperty("sessions").EnumerateArray().Select(s => s.GetRawText()),
+            pages.SelectMany(p => p.GetProperty("sessions").EnumerateArray()).Select(s => s.GetRawText()));
+        // A machine is never split between pages.
+        var owners = pages.SelectMany(p => p.GetProperty("sessions").EnumerateArray().Select(s => s.GetProperty("machine").GetString()).Distinct()).ToList();
+        Assert.Equal(4, owners.Count);
+        Assert.Equal(4, owners.Distinct().Count());
+    }
+
+    [Fact]
+    public async Task A_change_between_pages_is_invisible_and_each_page_is_audited()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = BigFleet();
+        var op = PagingOp(); var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, First);
+        roster.Machines = BigFleet("changed");
+        var next = first.GetProperty("page").GetProperty("next").GetString()!;
+        var second = await List(op, chan, Next(next));
+        Assert.DoesNotContain("changed", second.GetRawText());
+        Assert.Equal(second.GetRawText(), (await List(op, chan, Next(next))).GetRawText());
+        Assert.Single(roster.SeenFresh);
+        Assert.Equal(3, audited.Count);
+        Assert.Equal(3, Directory.EnumerateFiles(Path.Combine(root, "audit"), "agents-*.jsonl").SelectMany(File.ReadAllLines).Count(l => l.Contains("fleet.list")));
+    }
+
+    [Fact]
+    public async Task A_cursor_expires_fifteen_seconds_after_the_first_page()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = BigFleet();
+        var time = new StepTime(); var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var next = (await List(op, chan, First)).GetProperty("page").GetProperty("next").GetString()!;
+        time.Elapsed = TimeSpan.FromSeconds(14.9);
+        await List(op, chan, Next(next));
+        time.Elapsed = TimeSpan.FromSeconds(15);
+        await Refused(op, chan, Next(next));
+    }
+
+    [Fact]
+    public async Task A_bad_foreign_or_superseded_cursor_is_refused()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = BigFleet();
+        var op = PagingOp(); var chan = Hello(AgentProtocol.ScopeRead);
+        await Refused(op, chan, Next("0123456789abcdef.1"));
+        var next = (await List(op, chan, First)).GetProperty("page").GetProperty("next").GetString()!;
+        var id = next[..next.IndexOf('.')];
+        foreach (var bad in new[] { "", "x", id, id + ".0", id + ".-1", id + ".99", id + ".01", id + ".+1", "0" + next })
+        {
+            await Refused(op, chan, Next(bad));
+        }
+        foreach (var body in new[] { """{"page":null}""", """{"page":true}""", """{"page":{"cursor":1}}""", """{"page":{"cursor":null}}""" }) { await Refused(op, chan, body); }
+        await Refused(op, Second(new Chan()), Next(next));
+        await List(op, chan, Next(next));
+        await List(op, chan, First);
+        await Refused(op, chan, Next(next));
+    }
+
+    [Fact]
+    public async Task A_new_credential_on_the_same_connection_cannot_continue_an_earlier_snapshot()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = BigFleet();
+        var op = PagingOp(); var chan = Hello(AgentProtocol.ScopeRead);
+        var next = (await List(op, chan, First)).GetProperty("page").GetProperty("next").GetString()!;
+        await Refused(op, Second(chan), Next(next));
+    }
+
+    [Fact]
+    public async Task Each_later_page_passes_the_same_completion_fence_as_the_first_read()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = BigFleet();
+        var time = new StepTime();
+        var open = true;
+        roster.Completion = build => { Assert.True(time.Reads > 0); return open ? build() : throw new InvalidOperationException("refused: notSameAccount: changed"); };
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var next = (await List(op, chan, First)).GetProperty("page").GetProperty("next").GetString()!;
+        open = false;
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(chan, Body(Next(next))));
+        Assert.Contains("notSameAccount", refusal.Message);
+        open = true;
+        await Refused(op, chan, Next(next));
+    }
+
+    [Fact]
+    public async Task Held_pages_recheck_health_record_and_observation_age_without_changing_sessions()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(59));
+        roster.Machines = BigFleet().Select((m, i) => m with
+        {
+            HasRegistryRecord = true, Order = ("0123456789abcdef", 1, i == 0 ? Started : time.GetUtcNow()),
+            Health = new(new("0.1.0", i == 0 ? time.GetUtcNow() : Started), i == 3 ? new("current", Started.AddSeconds(120)) : null),
+        }).ToList();
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, First);
+        Assert.All(first.GetProperty("machines").EnumerateArray(), m => Assert.True(m.TryGetProperty("health", out _)));
+        var cursor = first.GetProperty("page").GetProperty("next").GetString()!;
+        var before = await List(op, chan, Next(cursor));
+        time.Advance(TimeSpan.FromSeconds(10));
+        var after = await List(op, chan, Next(cursor));
+        Assert.All(after.GetProperty("machines").EnumerateArray(), m => Assert.False(m.TryGetProperty("health", out _)));
+        Assert.Equal(before.GetProperty("sessions").GetRawText(), after.GetProperty("sessions").GetRawText());
+    }
+
+    [Fact]
+    public async Task An_empty_fleet_is_one_page_with_no_cursor()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = [];
+        var page = (await List(PagingOp(), Hello(AgentProtocol.ScopeRead), First)).GetProperty("page");
+        Assert.Equal(1, page.GetProperty("count").GetInt32());
+        Assert.Equal(0, page.GetProperty("rows").GetInt32());
+        Assert.Equal(JsonValueKind.Null, page.GetProperty("next").ValueKind);
+    }
+
+    sealed class StepTime : TimeProvider
+    {
+        public TimeSpan Elapsed { get; set; }
+        public int Reads { get; private set; }
+        public override DateTimeOffset GetUtcNow() { Reads++; return Started; }
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Elapsed.Ticks;
+    }
+}
