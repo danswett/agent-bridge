@@ -171,6 +171,14 @@ uses namespaced NuGet metadata. Read `current\sq.version` anew under the package
 and check package identity, main executable and release identity before respawn.
 Native starts remain injectable for in-process tests; no native binary is run locally.
 
+The seam/closure carry of https://github.com/danswett/agent-bridge/pull/2930 adds
+process/launch specifications and references `App.Core` instead of four source copies.
+Packaging now requests a self-contained single-file helper with native libraries
+included for extraction. This changes the artifact, not its ordinary launcher path.
+The adapter implementation is a separate cut; no caller, early mode, compatibility
+marker or activation is added here. The optional artifact test reads a separately
+published helper through the shared verifier and never executes it.
+
 Observation cancellation does not release the updater pin, package custody or real
 process handle: the owned noncancellable exit wait retains them until actual exit.
 The future B3 entry point must drain adapter `Ownership` before exiting, including
