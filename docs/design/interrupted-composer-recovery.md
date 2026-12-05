@@ -19,7 +19,7 @@ The receiving host distinguishes three occupied-composer cases:
 
 | Evidence | Action and visible result |
 |---|---|
-| Proven own interrupted type for the original request and execution | At the next existing safe point, finish with one fenced Enter; log `lane recovered` only after observed acceptance. Then permit eligible followers once that handoff is settled. |
+| Proven own interrupted single-member attempt and execution | At the next existing safe point, finish with one fenced Enter; log `lane recovered` only after observed acceptance. Then permit eligible followers once that handoff is settled. |
 | Proven foreign draft | No submit, deletion or typing. Keep deferring; roster and PWA card show `lane parked: foreign draft` and the episode's original time. Preserve the existing normalized activity/error; the draft does not itself create an agent error. |
 | Unverified ownership, including no write record, mismatch or unreadable screen | No keys. Publish `state: errored` and error `{kind: not-responding, category: other, code: lane-parked, reason: composer-unverified, since: <episode time>}`. PWA session card and machine view show the error and `clear the input box at the machine`. |
 
@@ -38,7 +38,7 @@ two-minute draft threshold: the owner explicitly forbids silent parking.
 
 An empty composer is a separate positive observation, not a fourth occupied case.
 It permits the normal queue path only after all normal fences pass. Clear the
-lane's error only after a fresh positive empty observation and the queue drains;
+lane's error only after a fresh positive empty observation and the episode drain below;
 do not clear another error, a possible handoff, or a different execution.
 Never interpret missing fields, an elapsed timer or a heartbeat as recovery.
 
@@ -111,6 +111,15 @@ files. It cannot fit 460 WHOLE as one safe, non-overlapping integration.
 
 ## Proof before Enter
 
+The first implementation is explicitly **single-member-only**. Persist the original
+injection attempt UUID and its complete ordered reservation list (exactly one
+member UUID), authenticated sender/class, framing identity and execution/settings
+fences, distinct from the recovery claim UUID. Missing or multi-member reservations
+are unverified: no recovery Enter, manual-clear settlement or latch release.
+For such attempts every reserved member stays durably `unconfirmed` and non-replayable, including
+members beyond the written prefix. General batch recovery needs a later whole-attempt
+design with per-member acceptance/settlement; text equality never narrows a batch.
+
 Record the exact request, target activation, PID/start time, adapter, original
 typed text, confirmed written prefix length/fingerprint, transcript boundary,
 submit disposition and proof the previous injector can no longer act.
@@ -158,7 +167,7 @@ confirmation it stays unconfirmed. A consumed shorter prefix leaves the original
 full delivery unconfirmed and retained, never automatically replayed under its
 old or a fresh UUID. Record the accepted
 prefix as partial recovery, once. Release only its target handoff latch after
-positive acceptance and no unresolved possible injector for that execution;
+durably recorded positive acceptance/non-replay disposition and no unresolved injector;
 new eligible followers may then drain without resubmitting the original.
 Acceptance is not a successful key write or an empty screen. An adapter without
 request-bound acceptance proof stays unverified; copied text cannot settle it.
@@ -172,7 +181,7 @@ existing retention/expiry horizons; followers do not change that original outcom
 Engineering must settle whether
 adapter evidence can bind prefix acceptance before implementing latch release.
 
-Reserve the recovery attempt before Enter, keyed to the original request and
+Reserve the recovery claim before Enter, keyed to the original injection attempt and
 execution. A possible Enter, timeout, process replacement, failed post-key
 journal write or unknown acceptance never permits a second Enter.
 Concurrent recovery and normal drain cannot claim the same slot.
@@ -199,12 +208,21 @@ durability is not a promise of fleet-wide payload recovery. Authenticated
 roster consumers show stale/offline/unknown, never a cleared error.
 
 Proposed additive optional `laneParked` metadata carries a closed reason
-`foreign-draft` or `composer-unverified`, `since` and its observation revision.
-Absent means unsupported/unknown, not healthy. Use existing same-account
-metadata sharing and freshness gates; no draft text, prefix or digest.
+`foreign-draft`, `composer-unverified` or `retry-stalled`, `since` and its observation revision.
+Explicit `laneParked:null` means recovered only with the same activation's newer
+durable revision, committed after positive empty plus drain; omission is unknown.
+Retain that null/revision under the roster's existing retention horizon, including
+restart and publication. A new park supersedes it; kill, revocation, departure,
+replacement or stale/offline evidence invalidates its healthy interpretation.
+Schema and vectors cover parked, recovered-null, absent/legacy and stale revisions;
+consumers reject older replay, never infer recovery from `error:null` alone.
+Use same-account metadata sharing and freshness gates; no draft text, prefix or digest.
 Unverified also sets the durable error and derived errored state atomically.
-Keep that error visible while the queue drains after an empty observation;
+Keep that error visible through the episode drain after an empty observation;
 clear only this episode after successful drain and explicit recovery commit.
+Persist the first park's FIFO admission cut; drain its never-handed-off items by
+delivery or reported durable drop. Later offers retain normal admission gates
+(errored refuses, foreign-draft queues), cannot extend the cut and may outlive null.
 An unrelated error, stale observation or replacement activation stays untouched.
 PWA displays an instruction, not a remote-clear button or an agent permission.
 To avoid an errored-state/drain deadlock, slice 5 must define a narrow recovery
@@ -216,7 +234,8 @@ The observation-only path must also handle manual clearing after an unverified
 interrupted handoff, without requiring prefix acceptance. Require a fresh complete
 recognized empty composer at a normal safe point, the same execution, all fences,
 and proof the original injector can no longer act. Before releasing only that
-target's dispatch latch, durably retain the original UUID as `unconfirmed` and
+target's dispatch latch, require the single-member attempt binding above and
+durably retain its member UUID as `unconfirmed` and
 non-replayable; do not claim its text was accepted or change its delivery outcome.
 Only never-handed-off admitted followers may drain, each through normal fences.
 No followers means the drain is already empty, not that the original was delivered.
@@ -224,6 +243,79 @@ Clear this episode's error only after that drain and an explicit recovery commit
 Missing evidence or a failed journal write keeps the latch/error; manual clearing
 alone is insufficient. This is a second proposed latch exception for slice 5's
 canonical contract amendment, not permission under today's restart-only contract.
+
+## Chief addendum: empty-composer park, retries and backlog
+
+The [second incident](https://github.com/danswett/agent-bridge/issues/4791#issuecomment-7441831972)
+reports an empty Chief composer, 305 queued messages and no agent submit attempts
+after 07:29 PT while person replies still typed. This is supplied evidence, not
+a diagnosis or a reason to restart and replay the queue.
+
+At **every existing safe-point notification**, reevaluate each parked target with
+pending work or an unresolved attempt, even if `HasPending`/dispatch eligibility
+excludes it. Route offer, session/idle change, fresh screen, capacity-return and
+bounded retry-timer wakes through the same observation path; wakes are not safe
+points themselves. Deduplicate one in-flight retry per target, never discard a
+new safe-point revision arriving during it. Log **every retry** with a named
+trigger and fixed result reason (`busy`, `screen-unreadable`, `composer-unverified`,
+`foreign-draft`, `attempt-unverified`, `fence-refused`, `capacity-wait`,
+`journal-failed`, `draining` or `recovered`), opaque IDs/revision and counts only.
+This audit is separate from the existing rate-limited screen diagnostic.
+Map foreign proof to `foreign-draft`, unknown composer/attempt (zero followers/batches
+included) to `composer-unverified`, and empty-box stall/fence/capacity/journal refusal
+to `retry-stalled`; logs retain detail. Empty unresolved attempts say `awaiting verified
+attempt settlement`, not clear again. Preserve existing errors until episode recovery.
+
+A fresh recognized empty composer with pending work but no dispatch progress
+marks `retry-stalled`; absence of submit logs alone is not empty or safe proof.
+Retry at that same safe point after normal fences, without ownership lineage
+needed for an empty box. An unresolved attempt still requires the single-member
+manual-clear settlement above, dead-injector proof and durable non-replay outcome
+before followers drain. Unsupported batches remain unconfirmed/parked. A failed
+retry retains the reason/time and next observation wake, not an indefinite silent
+latch. Clear parking only after the persisted episode cut drains and the
+revision-bound recovery commit; do not bypass unrelated errors or a stopped pump.
+
+**Proposed backlog bounds, not an admission ceiling:** cap all lane dispatch at
+**3 messages per distinct safe point**, including a recovery Enter's member,
+plus existing **16 KiB framed burst** and shared **six agent handoffs per target/minute**
+limits. Recovery Enter and each agent-containing drain spend one current handoff
+slot; owner/system-only unchanged. Retain excess FIFO, not self-wake bursts; preserve precedence.
+The 3-item cap persists after recovery; the existing oversized-single exception
+to 16 KiB remains, subject to composer sizing, never permitting multiple members.
+For never-reserved, explicitly supersedable informational updates only, propose
+**30-minute expiry from original admission** and newest-wins coalescing by
+authenticated sender + target activation + class + explicit topic key. Missing
+keys are not coalescible; sender identity alone cannot discard unrelated work.
+Commands, rulings, questions, receipts and possibly handed-off members are never
+expired/coalesced by this rule. Unconfirmed items never enter the replay window.
+Before removing an eligible stale/superseded item, durably commit its UUID's
+`failed:expired`/`failed:superseded` outcome, preserve idempotence/retention and
+report the dropped count/reason to its authenticated sender and the PWA.
+Journal failure drops nothing and parks visibly; no text or generated summary
+is public. Apply the same bounds after restart; clock uncertainty holds expiry.
+This is a CHANGE to the canonical queue contract requiring its own gated slice,
+not a restoration of the removed 50-item ceiling or permission to evict other work.
+
+PWA card and machine view show **`lane parked: <reason>` next to the queued badge**,
+including zero followers with an unresolved attempt. Use fixed readable reasons
+and the episode time, accessible without colour alone; stale/unsupported metadata
+says unknown, not recovered. Remove the label only on the explicit newer null.
+
+Focused fake tests: every safe point retries (including an in-flight wake race,
+no followers and `HasPending:false`); each refusal logs its reason; empty park
+recovers without restart while foreign/unknown composers receive no keys; batch
+and failed settlement never release the latch; 305 queued items drain at most 3
+per safe point, current handoff limits and a finite episode cut despite later arrivals;
+expiry/coalescing preserve protected items, FIFO, sender reports,
+restart idempotence and failed-write custody; PWA shows badge/reason together and
+accepts recovered-null while rejecting stale, revoked and replacement revisions.
+
+**Open owner questions:** approve/tune the dispatch cap, informational expiry and coalescing
+(not yet decided); whether partial-prefix submission is acceptable for every
+message class; whether any manual disposition of unsupported batches is desired.
+No agent may choose those answers. Input-lineage feasibility and request-bound
+acceptance remain Engineering technical gates, not assumed owner decisions.
 
 ## Numbered implementation slices
 
@@ -274,7 +366,8 @@ Existing overlapping files below are future file lists, not current custody.
    `docs/message-delivery.md` and `docs/host-replies.md` for explicit exceptions.
    Bind exact original attempts and acceptance, preserve partial uncertainty,
    release only the proven latch, retry never-handed-off followers at a safe
-   point, and log once. Test FIFO, late consumption, no replay and no starvation.
+   point, and log recovery once plus every retry's reason. Test FIFO, late consumption,
+   single-member-only settlement, no replay, safe-point wake races and no starvation.
    Add observation-only cases for unreadable pending targets and latched handoffs
    without followers, positive busy deferral, complete-text exact confirmation,
    and unverified manual-clear settlement with/without followers and failed writes.
@@ -286,13 +379,14 @@ Existing overlapping files below are future file lists, not current custody.
    `tests/AgentBridge.Host.Tests/ComposerLaneStateTests.cs`.
    Define the additive field and exact kind/code/reason exception together.
    Persist episodes/recovery revisions; test each owner's state, unsupported
-   producer, restart, stale replay and clearing only after empty plus drain.
+   producer, restart, stale replay, recovered-null retention/revocation and clearing
+   only after empty plus drain. Add backlog bounds as a separately gated queue slice.
 7. **Roster production and PWA, separate <=400-WHOLE cuts.** Existing
    `src/AgentBridge.Host/Fleet/FleetPublisher.cs`, `FleetPublication.cs`,
    `FleetList.cs`, `src/AgentBridge.Relay/RosterFields.cs`, `pwa/js/protocol.js`,
    `pwa/js/ui/session-card.js`, `pwa/js/ui/sessions-page.js`, `pwa/js/main.js`; new focused
    host roster and PWA lane-parked tests beside their existing suites.
-   Verify fixed reason/time, no content leak, both card and machine views,
+   Verify fixed reason/time next to the queued badge, no content leak, both views,
    legacy/unknown presentation, accessibility and explicit recovery updates.
    No remote-clear action; fake-only acceptance precedes any activation.
 
