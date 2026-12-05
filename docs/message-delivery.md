@@ -124,7 +124,8 @@ footer and mode, to the separately fenced Enter. A fresh narrow window rejects a
 footer; an idle-required handoff retains its no-turn guard unless the background-only wait
 above was positively verified and remains so through Enter. Each fence snapshots shared
 settings once, including the production mode and allowlist checks, while checking every
-member's authority and revocation. Kill-epoch reads and the live off/held/latch checks remain live.
+member's authority and revocation. Each mode checkpoint precedes its settings read;
+every member rechecks the live kill epoch against that checkpoint and checks live off/held/latch state.
 Delivered requires the recorded prompt to retain the exact framed text and every separator,
 without trimming or whitespace collapsing.
 

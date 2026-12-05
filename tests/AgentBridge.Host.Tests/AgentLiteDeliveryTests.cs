@@ -819,9 +819,9 @@ public sealed class AgentLiteDeliveryTests
             new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add,
             f.Clock, () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add),
             () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add),
-            modeWithSettings: snapshot => snapshot.RemoteEnabled);
+            captureMode: () => snapshot => snapshot.RemoteEnabled);
         var fence = LiteComposition.TargetFence(f.Launches, lane.ReadSettings,
-            () => { reads++; return enabled; }, snapshot => snapshot.RemoteEnabled)(Target);
+            () => { reads++; return enabled; }, lane.ReadMode)(Target);
         for (var i = 0; i < 20; i++)
             lane.Offer(Guid.NewGuid(), Target, new("agent" + i), "body", () => { checks++; return fence(); },
                 () => { revocations++; return false; });
@@ -853,7 +853,10 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Theory]
+    [InlineData("default")]
+    [InlineData("disabled")]
     [InlineData("epoch")]
+    [InlineData("epoch-explicit")]
     [InlineData("held")]
     [InlineData("malformed")]
     [InlineData("off")]
@@ -863,18 +866,81 @@ public sealed class AgentLiteDeliveryTests
         var folder = Path.Combine(home.Root, "snapshot-kill");
         Directory.CreateDirectory(folder);
         var kill = new LiteKill(folder);
-        var snapshot = AgentMessagingSettings.Default with { RemoteKeyOn = change != "epoch" };
+        if (change == "default") { File.WriteAllText(Path.Combine(folder, LiteKill.FileName), """{"epoch":1}"""); }
+        var mode = kill.CaptureMode();
+        var snapshot = AgentMessagingSettings.Default with { RemoteKeyOn = change is not ("epoch" or "default"),
+            Remote = change == "disabled" ? "off" : AgentMessagingSettings.OwnAccount };
         Directory.CreateDirectory(Path.Combine(folder, HostSettings.FileName));
-        Assert.True(kill.OnWithSettings(snapshot));
+        if (change is "default" or "disabled") { Assert.False(mode(snapshot)); return; }
+        Assert.True(mode(snapshot));
         if (change == "off") { kill.TurnOff("synthetic config write failure"); }
         else File.WriteAllText(Path.Combine(folder, LiteKill.FileName), change == "malformed"
             ? "{broken" : change == "held" ? """{"epoch":1,"held":true}""" : """{"epoch":1}""");
-        Assert.False(kill.OnWithSettings(snapshot));
+        if (change is "held" or "malformed") { mode = kill.CaptureMode(); }
+        Assert.False(mode(snapshot));
+        if (change == "epoch-explicit")
+        {
+            Assert.True(kill.CaptureMode()(snapshot));
+            Assert.False(mode(snapshot));
+        }
         if (change == "malformed")
         {
             File.Delete(Path.Combine(folder, LiteKill.FileName));
-            Assert.False(kill.OnWithSettings(snapshot));
+            Assert.False(mode(snapshot));
         }
+    }
+
+    [Theory]
+    [InlineData("settings")]
+    [InlineData("enabled")]
+    [InlineData("target")]
+    public async Task A_batch_mode_checkpoint_precedes_settings_and_is_not_recaptured_for_later_members(string race)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
+        var epoch = 0; var racing = false; var checkedMember = false;
+        Func<AgentMessagingSettings, bool> Capture()
+        {
+            var checkpoint = epoch;
+            return snapshot => checkpoint == epoch && snapshot.RemoteEnabled;
+        }
+        using var lane = new LaneComposition(() =>
+        {
+            if (racing && race == "settings") { racing = false; epoch++; }
+            return new AgentMessagingSettings { LaneDelivery = true, Remote = AgentMessagingSettings.OwnAccount,
+                AllowAllLaunchedTargets = true };
+        }, () => true, new DeliveryGate(), f,
+            new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add,
+            f.Clock, () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add),
+            () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add), captureMode: Capture);
+        var target = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true, lane.ReadMode)(Target);
+        bool Current()
+        {
+            var current = race == "enabled" ? true : target();
+            if (racing && !checkedMember) { checkedMember = true; epoch++; }
+            return current;
+        }
+        for (var i = 0; i < 2; i++) { lane.Offer(Guid.NewGuid(), Target, new("agent" + i), "body", Current); }
+        f.OnWait = _ => racing = true;
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.Empty(f.Typed);
+        racing = false; f.OnWait = null;
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.Single(f.Typed);
+    }
+
+    [Fact]
+    public void A_standalone_target_captures_mode_before_reading_settings()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
+        var epoch = 0; var read = false;
+        var fence = LiteComposition.TargetFence(f.Launches, () =>
+        {
+            if (!read) { read = true; epoch++; }
+            return new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, AllowAllLaunchedTargets = true };
+        }, () => true, () => { var checkpoint = epoch; return snapshot => checkpoint == epoch && snapshot.RemoteEnabled; })(Target);
+        Assert.False(fence());
+        Assert.True(fence());
     }
 
     [Fact]

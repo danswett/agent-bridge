@@ -52,7 +52,7 @@ public interface ILiteLaunches
 public static class LiteComposition
 {
     public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null,
-        Func<AgentMessagingSettings, bool>? modeWithSettings = null)
+        Func<Func<AgentMessagingSettings, bool>>? captureMode = null)
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
@@ -62,11 +62,12 @@ public static class LiteComposition
         // wakes on the composition's Offered event, and S6 owns stopping it.
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
         Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
-        var targetFence = TargetFence(launches, fenceSettings, modeOn, modeWithSettings);
+        var targetFence = TargetFence(launches, fenceSettings, modeOn,
+            () => lane is null ? captureMode?.Invoke() ?? (_ => modeOn()) : lane.ReadMode());
         if (gate is not null)
         {
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
-                recovery: RecoveryFence(source, targetFence, account), modeWithSettings: modeWithSettings) { ReceivingAccount = account };
+                recovery: RecoveryFence(source, targetFence, account), captureMode: captureMode) { ReceivingAccount = account };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
@@ -88,7 +89,7 @@ public static class LiteComposition
     };
 
     internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn,
-        Func<AgentMessagingSettings, bool>? modeWithSettings = null)
+        Func<Func<AgentMessagingSettings, bool>>? captureMode = null)
     {
         var ask = new ForcedAskGate(launches);
         var all = new AllowlistedAllTargetsGate(launches, settings);
@@ -97,8 +98,9 @@ public static class LiteComposition
             var admitted = launches.Capture(id);
             return () =>
             {
+                var mode = captureMode?.Invoke() ?? (_ => modeOn());
                 var snapshot = settings();
-                return (modeWithSettings?.Invoke(snapshot) ?? modeOn()) && snapshot.RemoteEnabled
+                return mode(snapshot) && snapshot.RemoteEnabled
                     && admitted is not null && launches.Capture(id) == admitted
                     && (ask.Allows(id) || all.Allows(id, snapshot));
             };

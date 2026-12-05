@@ -25,9 +25,9 @@ internal sealed record LaneNoticeEvent(LaneNotice Notice, DeliveryState? State, 
 internal sealed class LaneComposition : IDisposable
 {
     readonly Func<AgentMessagingSettings> settings;
-    readonly AsyncLocal<Lazy<AgentMessagingSettings>?> fenceSettings = new();
+    readonly AsyncLocal<Lazy<(AgentMessagingSettings Settings, Func<AgentMessagingSettings, bool> Mode)>?> fenceSettings = new();
     readonly Func<bool> modeOn;
-    readonly Func<AgentMessagingSettings, bool>? modeWithSettings;
+    readonly Func<Func<AgentMessagingSettings, bool>>? captureMode;
     readonly DeliveryGate gate;
     readonly ISessionReplier replier;
     readonly Func<DeliveryJournal> open;
@@ -51,11 +51,11 @@ internal sealed class LaneComposition : IDisposable
         LaneScreens screens, string folder, Action<string> log, TimeProvider? time = null,
         Func<DeliveryJournal>? open = null, Func<DeliveryJournal>? openPriority = null,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? recovery = null,
-        Func<DeliveryQueueStore>? openQueue = null, Func<AgentMessagingSettings, bool>? modeWithSettings = null)
+        Func<DeliveryQueueStore>? openQueue = null, Func<Func<AgentMessagingSettings, bool>>? captureMode = null)
     {
         this.settings = settings;
         this.modeOn = modeOn;
-        this.modeWithSettings = modeWithSettings;
+        this.captureMode = captureMode;
         this.gate = gate;
         this.replier = replier;
         Screens = screens;
@@ -86,18 +86,27 @@ internal sealed class LaneComposition : IDisposable
     {
         try
         {
+            var mode = ReadMode();
             var snapshot = ReadSettings();
-            return (modeWithSettings?.Invoke(snapshot) ?? modeOn()) && snapshot.LaneDelivery;
+            return mode(snapshot) && snapshot.LaneDelivery;
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
 
-    internal AgentMessagingSettings ReadSettings() => fenceSettings.Value?.Value ?? settings();
+    internal AgentMessagingSettings ReadSettings() => fenceSettings.Value?.Value.Settings ?? settings();
+
+    internal Func<AgentMessagingSettings, bool> ReadMode() => fenceSettings.Value?.Value.Mode ?? CaptureMode();
+
+    Func<AgentMessagingSettings, bool> CaptureMode() => captureMode?.Invoke() ?? (_ => modeOn());
 
     IDisposable BeginSettingsFence()
     {
         var before = fenceSettings.Value;
-        fenceSettings.Value = new(settings);
+        fenceSettings.Value = new(() =>
+        {
+            var mode = CaptureMode();
+            return (settings(), mode);
+        });
         return new SettingsFence(() => fenceSettings.Value = before);
     }
 
