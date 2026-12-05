@@ -317,16 +317,16 @@ public sealed class HostManager
     // waiters in the order they queued: a Stop that let go of the lock before it queued let a
     // Start asked for after it go first, report the host started, and then be stopped (#478
     // review, Copilot 4487576706).
-    public Task StartAsync(CancellationToken ct = default) => StartAsync(false, ct);
+    public Task StartAsync(CancellationToken ct = default) => StartAsync(null, ct);
 
-    async Task StartAsync(bool recoverUpdate, CancellationToken ct = default)
+    async Task StartAsync(UpdateRecovery? update, CancellationToken ct = default)
     {
         CancellationToken stop;
         CancellationTokenSource both;
         Task turn;
         lock (lifecycle)
         {
-            stop = startsCancel.Token;
+            stop = update?.Stopped?.Cancellation ?? startsCancel.Token;
             both = CancellationTokenSource.CreateLinkedTokenSource(ct, stop);
             turn = lifecycle.WaitAsync(both.Token);
         }
@@ -336,8 +336,8 @@ public sealed class HostManager
             await turn;
             try
             {
-                var recoveryMarker = recoverUpdate ? stoppedMarker : null;
-                if (recoverUpdate && stopPossiblyAccepted && stoppingHost is { } h)
+                var recoveryMarker = update?.Stopped?.Marker;
+                if (update?.Stopped?.Host is { } h)
                 {
                     // A host can close its pipe before its shutdown drain ends; the normal start
                     // budget belongs to its replacement, not to that original process's departure.
@@ -420,9 +420,14 @@ public sealed class HostManager
     }
 
     // Recovery may clear only its own Stop, never a later Stop from another app or process.
+    internal Func<string, string> ReadRecoveryMarker { get; set; } = File.ReadAllText;
     void CheckRecoveryStop(string marker, bool clear = false) => WithStopMarkerLock(() =>
     {
-        if (File.Exists(StopMarker) && File.ReadAllText(StopMarker) != marker)
+        string? current;
+        try { current = ReadRecoveryMarker(StopMarker); }
+        catch (FileNotFoundException) { current = null; }
+        catch (DirectoryNotFoundException) { current = null; }
+        if (current is not null && current != marker)
         {
             throw new OperationCanceledException(StoppedWhileStarting);
         }
@@ -561,6 +566,9 @@ public sealed class HostManager
     readonly object updating = new();
     Task? updateStop;
     Task? updateRestart;
+    sealed record RecoveryStop(string? Marker, (int Pid, DateTimeOffset? Started)? Host, CancellationToken Cancellation);
+    sealed class UpdateRecovery { public RecoveryStop? Stopped; }
+    UpdateRecovery? updateRecovery;
     bool installing;
     bool quitting;
     // Quitting gives up an update's waits for usage probes (never the probes), so Quit can start
@@ -595,12 +603,14 @@ public sealed class HostManager
         if (waitForFiles) { await WaitForInstallationFilesAsync(preflight, fileBudget: fileBudget); }
         await CheckInstallationFilesAsync(preflight, fileBudget);
         Task<Dictionary<int, DateTimeOffset?>> stop;
+        var recovery = new UpdateRecovery();
         lock (updating)
         {
             if (quitting) { throw new OperationCanceledException("the app is quitting"); }
             if (installing) { throw new UpdateUnderWayException(); }
             begin();
             installing = true;
+            updateRecovery = recovery;
             // On the thread pool, so Quit can wait for it from the UI thread.
             // The other profiles' hosts first, which the update ends without a stop of their own.
             var giveUp = quit.Token;
@@ -608,7 +618,7 @@ public sealed class HostManager
             {
                 (int Pid, DateTimeOffset? Started)? own = await OwnPidAsync() is { } o ? (o, processes.StartedAt(o)) : null;
                 await OthersDoneAsync(own, giveUp, abandonUsageProbes);
-                await StopAsync(abandonUsageProbes ? null : ProbeWait, CancellationToken.None, giveUp, own);
+                await StopAsync(abandonUsageProbes ? null : ProbeWait, CancellationToken.None, giveUp, own, recovery);
                 // Again just before the hand-over: every other host's hold is fresh, and one that
                 // let a probe start while this host was waited for is waited for too.
                 return await OthersDoneAsync(own, giveUp, abandonUsageProbes);
@@ -643,7 +653,7 @@ public sealed class HostManager
             lock (updating)
             {
                 updateStop = null;
-                restart = quitting ? null : updateRestart = Task.Run(() => StartAsync(true));
+                restart = quitting ? null : updateRestart = Task.Run(() => StartAsync(recovery));
             }
             if (restart is null) { throw; }
             try { await restart; }
@@ -675,10 +685,11 @@ public sealed class HostManager
     public void Quit(TimeSpan wait, Action<string> log)
     {
         Task? stop, restart;
+        UpdateRecovery? recovery;
         lock (updating)
         {
             quitting = true;
-            (stop, restart) = (updateStop, updateRestart);
+            (stop, restart, recovery) = (updateStop, updateRestart, updateRecovery);
             updateStop = null;
         }
         // Outside the lock: what it ends may take the lock on its way out.
@@ -692,7 +703,7 @@ public sealed class HostManager
                 // A stop that failed or was refused still leaves the host to be started, or running.
                 try { await stop!; }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
-                await StartAsync(true);
+                await StartAsync(recovery);
             }).Wait(wait);
             if (!back) { log($"the host stopped for an update was not back within {wait.TotalSeconds:0} s"); }
         }
@@ -720,14 +731,17 @@ public sealed class HostManager
     // hold: gives up the wait for the probes only, before anything is stopped. host: the host this
     // profile ran when an update began (its pid, and when it started), which must not outlive a stop
     // that never reached it.
-    async Task StopAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default, (int Pid, DateTimeOffset? Started)? host = null)
+    async Task StopAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default, (int Pid, DateTimeOffset? Started)? host = null, UpdateRecovery? recovery = null)
     {
         CancellationTokenSource starts;
         CancellationTokenSource waiting;
         Task turn;
+        CancellationToken generation;
         lock (lifecycle)
         {
             (starts, startsCancel) = (startsCancel, new CancellationTokenSource());
+            generation = startsCancel.Token;
+            if (recovery is not null) { recovery.Stopped = new(null, null, generation); }
             waiting = CancellationTokenSource.CreateLinkedTokenSource(ct, hold);
             turn = lifecycle.WaitAsync(waiting.Token);
         }
@@ -739,7 +753,11 @@ public sealed class HostManager
             await turn;
         }
         try { await StopNowAsync(probeWait, ct, hold, host); }
-        finally { lifecycle.Release(); }
+        finally
+        {
+            if (recovery is not null) { recovery.Stopped = new(stoppedMarker, stopPossiblyAccepted ? stoppingHost : null, generation); }
+            lifecycle.Release();
+        }
     }
 
     // For a test alone: a Start asked for just after a Stop has let go of the lock it replaced the

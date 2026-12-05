@@ -358,9 +358,10 @@ public sealed class HostManagerTests : IAsyncLifetime
 
     [Theory]
     [Trait("Category", "Network")]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Failed_update_recovers_after_an_old_hosts_probe_drain_outlasts_stop_and_start_budgets(bool logonTask)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Failed_update_recovers_after_an_old_hosts_probe_drain_outlasts_stop_and_start_budgets(bool logonTask, bool markerDisappears)
     {
         var clock = new FakeTimeProvider(Make.T0);
         var probe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -388,6 +389,7 @@ public sealed class HostManagerTests : IAsyncLifetime
             Poll = TimeSpan.FromMilliseconds(1),
         };
         Hermetic(m);
+        if (markerDisappears) { m.ReadRecoveryMarker = path => { File.Delete(path); return File.ReadAllText(path); }; }
         using var launcherFiles = new AgentBridge.HostLauncher.LauncherFiles(m.Layout.ProfileFolder, _ => { });
         Assert.True(launcherFiles.HoldRecord(77, Make.T0.UtcDateTime));
         if (logonTask) { m.SetStartAtSignIn(true); }
@@ -497,14 +499,18 @@ public sealed class HostManagerTests : IAsyncLifetime
 
     [Theory]
     [Trait("Category", "Network")]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task Update_recovery_preserves_a_later_Stop_from_another_manager(bool logonTask, bool oldDeparts)
+    [InlineData(false, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(false, true, true, false)]
+    [InlineData(true, true, true, false)]
+    [InlineData(false, true, true, true)]
+    public async Task Update_recovery_preserves_a_later_Stop(bool logonTask, bool oldDeparts, bool beforeRecovery, bool quitting)
     {
         var clock = new FakeTimeProvider(Make.T0);
         var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var pipeDown = 0;
         var departed = 0;
         var replacements = 0;
@@ -517,7 +523,7 @@ public sealed class HostManagerTests : IAsyncLifetime
         }
         var old = new DrainingProcesses(pid =>
         {
-            if (pid != 4242 || Volatile.Read(ref departed) == 1) { return false; }
+            if (pid != 4242 || Volatile.Read(ref departed) == 1 || beforeRecovery && Volatile.Read(ref pipeDown) == 1) { return false; }
             if (clock.GetUtcNow() - Make.T0 >= TimeSpan.FromSeconds(25)) { waiting.TrySetResult(); }
             return true;
         }, clock, StartReplacement);
@@ -532,7 +538,7 @@ public sealed class HostManagerTests : IAsyncLifetime
             Poll = TimeSpan.FromMilliseconds(1),
         };
         var m = Manager();
-        var other = Manager();
+        var other = beforeRecovery ? m : Manager();
         Hermetic(m);
         Hermetic(other);
         if (logonTask) { m.SetStartAtSignIn(true); }
@@ -540,7 +546,17 @@ public sealed class HostManagerTests : IAsyncLifetime
         host.StopsWhenAsked(_ => Volatile.Write(ref pipeDown, 1));
         host.Start();
         var applied = false;
-        var update = m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true);
+        var checks = 0;
+        var update = m.StopAndApplyAsync(() => { }, () => applied = true, _ =>
+        {
+            if (beforeRecovery && Interlocked.Increment(ref checks) == 2)
+            {
+                waiting.TrySetResult();
+                release.Task.GetAwaiter().GetResult();
+                throw new IOException("the post-stop file check failed");
+            }
+            return null;
+        }, waitForFiles: false, abandonUsageProbes: true);
         try
         {
             await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -548,12 +564,16 @@ public sealed class HostManagerTests : IAsyncLifetime
             await other.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
             var laterMarker = File.ReadAllText(StopMarker);
             if (oldDeparts) { Volatile.Write(ref departed, 1); }
+            var quitLog = new List<string>();
+            if (quitting) { await Task.Run(() => m.Quit(TimeSpan.FromSeconds(5), quitLog.Add)); }
+            release.TrySetResult();
 
             var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
 
-            Assert.True(File.Exists(StopMarker), "recovery must preserve the other manager's later Stop");
+            Assert.True(File.Exists(StopMarker), "recovery must preserve the later Stop");
             Assert.Equal(laterMarker, File.ReadAllText(StopMarker));
-            Assert.Contains("a stop was asked for", Assert.IsType<InvalidOperationException>(error).Message);
+            if (quitting) { Assert.Single(quitLog); }
+            else { Assert.Contains("a stop was asked for", Assert.IsType<InvalidOperationException>(error).Message); }
             Assert.Equal(0, replacements);
             Assert.Empty(tasks.Ran);
             Assert.False(applied);
@@ -561,6 +581,7 @@ public sealed class HostManagerTests : IAsyncLifetime
         }
         finally
         {
+            release.TrySetResult();
             Volatile.Write(ref departed, 1);
             if (!update.IsCompleted) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
             await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
