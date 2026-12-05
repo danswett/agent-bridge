@@ -562,15 +562,32 @@ public class CiPlanTests
         Assert.Equal(expected, new Arm64Foreground.Window(1, windowClass, title, process).IsAccountPopup);
 
     [Fact]
-    public void Foreground_action_calls_the_native_command_without_a_PowerShell_child()
+    public void Foreground_action_uses_only_the_hosted_SDK_and_a_direct_native_command()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
-        var action = File.ReadAllText(Path.Combine(root, ".github", "actions", "arm64-foreground", "action.yml"));
-        Assert.Contains("shell: cmd", action);
-        Assert.Contains("-- arm64-foreground", action);
-        Assert.DoesNotContain("pwsh", action, StringComparison.OrdinalIgnoreCase);
+        var stream = new YamlDotNet.RepresentationModel.YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "actions", "arm64-foreground", "action.yml"))));
+        var action = Assert.IsType<YamlDotNet.RepresentationModel.YamlMappingNode>(stream.Documents[0].RootNode);
+        var runs = Assert.IsType<YamlDotNet.RepresentationModel.YamlMappingNode>(action["runs"]);
+        Assert.Equal("composite", runs["using"].ToString());
+        var steps = Assert.IsType<YamlDotNet.RepresentationModel.YamlSequenceNode>(runs["steps"]);
+        // No nested setup action can conceal a Windows PowerShell installer.
+        var step = Assert.IsType<YamlDotNet.RepresentationModel.YamlMappingNode>(Assert.Single(steps.Children));
+        Assert.Equal(new[] { "run", "shell" }, step.Children.Keys.Select(key => key.ToString()).Order());
+        Assert.Equal("bash", step["shell"].ToString());
+        Assert.Equal("dotnet run --project \"$GITHUB_ACTION_PATH/../../../tools/AgentBridge.Quality\" -c Release -- arm64-foreground",
+            step["run"].ToString());
         Assert.False(File.Exists(Path.Combine(root, ".github", "actions", "arm64-foreground", "dismiss.ps1")));
         Assert.False(File.Exists(Path.Combine(root, ".github", "actions", "arm64-foreground", "test-dismiss.ps1")));
+    }
+
+    [Fact]
+    public void Foreground_command_rejects_options_before_touching_the_desktop()
+    {
+        using var output = new StringWriter();
+        var error = Assert.Throws<ArgumentException>(() => Program.Run(["arm64-foreground", "--invalid"], output));
+        Assert.Equal("arm64-foreground takes no options and requires Windows.", error.Message);
+        Assert.Equal("", output.ToString());
     }
 
     sealed class PopupDesktop(bool popup, bool success, bool retained = false) : Arm64Foreground.IDesktop
