@@ -26,10 +26,11 @@ Moving the browser legs takes ~52 job-minutes a run off the hosted pool. Hosted 
   - WSL shares VM7's CPU with its 8 Windows `ab-ci` runners, so both pools slow each other down.
   - By default WSL mounts the Windows drives (`/mnt/c`) and can start Windows programs. On a machine that also runs fleet sessions, a job could read their files and credentials. `/etc/wsl.conf` can turn both off (`[automount] enabled=false`, `[interop] enabled=false`), but that is a setting one edit away from undone. A separate VM is a boundary.
 - **Spec, per VM:** Ubuntu 24.04 LTS (the image `ubuntu-24.04` jobs expect), x64, 16 vCPU, 32 GB RAM, 128 GB SSD. An Azure size such as `Standard_D16s_v5` is an example; SRE prices and picks it.
-- **Count:** 3 VMs × 4 runners = **12 runners**. Each runner has 4 vCPU and 8 GB, as a hosted `ubuntu-24.04` runner has. Playwright runs 2 workers per leg, and `ci.yml` notes that a third made WebKit slower on 4 CPUs.
+- **Count:** 3 VMs × 4 runners = **12 runners**. Each runner has 4 vCPU and 8 GB, as a hosted `ubuntu-24.04` runner has. The current [Playwright CI configuration](../../pwa/playwright.config.mjs) runs 3 workers for Chromium and 2 for WebKit; a third made WebKit slower on 4 CPUs.
   - At the measured peak (12 runs/h × 52 job-min) that is ~10 runners busy on average, so 12 leaves a little headroom.
   - Add a VM when the capacity check below starts failing. Don't add one by guess.
 - **These VMs run nothing else:** no fleet sessions, no other runners, no credentials of the fleet's.
+- **Localhost-isolation prerequisite:** accounts on one VM share its network namespace. Reserve a distinct, valid `PWA_TEST_PORT` per runner (for example 8791 through 8794 on each VM), with one job at a time per runner. The reviewed job setup must export that runner's assigned port to every test and render step after the per-job wipe; [renders inherit the base configuration](../../pwa/playwright.renders.config.mjs). The current FULL jobs set no port and all default to 8790 with server reuse disabled in CI, so they cannot run concurrently on a shared VM unchanged. Missing assignments, duplicate reservations or an occupied port must fail, not reuse another job's server. Complete this setup and its propagation/conflict tests before the correctness smokes or overlapping qualification.
 
 ## Image (built by SRE, read-only to jobs)
 
@@ -38,7 +39,8 @@ Baked into the VM image, owned by root, not writable by any runner account:
 - git, curl, ca-certificates, and Node 22 (jobs still run `actions/setup-node`, which then hits its tool cache).
 - **Playwright's system packages for Chromium and WebKit**, at the Playwright version `pwa/package-lock.json` pins. Jobs then download no apt packages, which takes about 0.5 min a leg today. The runner account has **no sudo**, so a job *cannot* install system packages.
 - **Playwright's browsers** for that pinned version, in `/opt/ms-playwright` (root-owned, read-only). Jobs set `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright`.
-  - When `pwa/` moves to a new Playwright, the job finds no matching browser. It downloads into `RUNNER_TEMP` instead and warns, until SRE rebuilds the image.
+  - **Browser-selection prerequisite:** after `npm ci`, explicitly check the installed pinned package's platform-specific expected revisions and executable paths for every browser component the selected project needs (including Chromium's headless shell and FFmpeg when required). The check must only read the image, not invoke the installer. An image hit requires all those executables to be present and executable; retain the image path for tests and renders and **skip `npx playwright install` entirely**. Playwright's installer writes `__dirlock` and `.links` in its selected browser directory even when browsers are already installed, so FULL's current unconditional install step is incompatible with this read-only path.
+  - On an image miss, explicitly select a new writable per-job directory under `RUNNER_TEMP`, export that `PLAYWRIGHT_BROWSERS_PATH` to installation, tests and renders, then install the selected project's browsers there and warn until SRE rebuilds the image. Playwright does **not** automatically fall back to `RUNNER_TEMP`. Unreadable selection, failed installation or incompatible image system packages must fail the job; no sudo or system-package fallback. The reviewed implementation must test image hits without metadata writes and misses with consistent writable-path propagation before the correctness smokes.
 - **No Docker engine and no Docker socket.**
 
 ## Runners and accounts
@@ -69,6 +71,7 @@ Baked into the VM image, owned by root, not writable by any runner account:
 - **Cache rule change (`tools/AgentBridge.Quality/CachePolicy.cs`):** a job that may land on `ab-ci-linux` must:
   - set `npm_config_cache` and any download cache under `RUNNER_TEMP`;
   - set `PLAYWRIGHT_BROWSERS_PATH` to `/opt/ms-playwright` or under `RUNNER_TEMP`;
+  - implement the explicit image-hit/install-skip and writable image-miss selection above, preserving the selected path in tests and renders; this is a pending workflow/cache-policy change, not behavior the current installer supplies;
   - run `git clean -ffdx` before it installs;
   - skip the Playwright system-packages download (no sudo, and the image already has them);
   - cache only from `${{ runner.temp }}`, as on Windows.
@@ -82,7 +85,7 @@ Baked into the VM image, owned by root, not writable by any runner account:
 These are proposed future steps, each subject to its own authorization; no workload or live capacity read is requested here.
 
 1. Complete the separate FULL event-policy review above before landing any routing. SRE may provision only after the proposal is accepted and registration is authorized: build the image and 3 VMs and register 12 runners with an install script following SRE's guidance. Require a dry run, the fail-closed fork-policy check before every runner, idempotent target count and removal. **Ordinary jobs remain hosted, but registration already creates fork exposure.**
-2. Engineering lands the reviewed FULL-specific lint, guard, manual boolean input and cache changes. Leave `AB_CI_LINUX_SELF_HOSTED` unset; only an explicitly opted-in, validated main dispatch may use Linux.
+2. Engineering lands the reviewed FULL-specific lint, guard, manual boolean input and cache changes, including the localhost-isolation and browser-selection prerequisites above and their tests. Leave `AB_CI_LINUX_SELF_HOSTED` unset; only an explicitly opted-in, validated main dispatch may use Linux.
 3. **Correctness smoke, not capacity proof:** after authorization, dispatch FULL on main with `use_ab_ci=true`, twice sequentially; wait for the first run to finish before dispatching the second:
    - the browser legs show an `ab-ci-linux` runner, everything else stays hosted, and both runs are green;
    - the second run lands on reused machines.
