@@ -99,6 +99,19 @@ public class PlanScriptTests
     public Task A_green_but_unpublished_app_change_is_carried_by_the_next_main_head(string changed) =>
         CheckPlan("push", changed, true, false, unpaidApp: true);
 
+    [Fact]
+    public void The_planner_can_read_check_annotations_without_write_permissions()
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        var permissions = (YamlMappingNode)((YamlMappingNode)jobs["plan"])["permissions"];
+
+        Assert.Contains(new YamlScalarNode("checks"), permissions.Children.Keys);
+        Assert.Equal("read", permissions["checks"].ToString());
+        Assert.All(permissions.Children.Values, permission => Assert.Equal("read", permission.ToString()));
+    }
+
     [Theory]
     [InlineData("windows-latest", true)]
     [InlineData("windows-11-arm", true)]
