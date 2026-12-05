@@ -2134,6 +2134,43 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Empty(PushStore.Load(StorePath, "2").AllApns);
     }
 
+    [Theory]
+    [InlineData(ApnsPushRequest.List, false)]
+    [InlineData(ApnsPushRequest.List, true)]
+    [InlineData(ApnsPushRequest.Unsubscribe, false)]
+    [InlineData(ApnsPushRequest.Unsubscribe, true)]
+    public void Native_list_and_removal_cannot_access_registrations_after_an_account_switch(string op, bool switchBack)
+    {
+        using var host = P256KeyPair.Generate();
+        using var person = P256KeyPair.Generate();
+        Action? duringRequest = null;
+        Enforce(host, person, () =>
+        {
+            duringRequest?.Invoke();
+            return Account;
+        });
+        Start();
+        var peer = PinnedPeer(person);
+        SubscribeApns(peer.Device, "prod", "01020304", peer);
+        var registration = Assert.Single(store.AllApns) with { Name = "New binding", Token = "aabbccdd" };
+        duringRequest = () =>
+        {
+            duringRequest = null;
+            notifier.Attach(new FakeSender("2"));
+            if (switchBack) { notifier.Attach(sender); }
+            store.PutApns(registration);
+        };
+        var data = op == ApnsPushRequest.List
+            ? JsonSerializer.SerializeToElement(new { })
+            : JsonSerializer.SerializeToElement(new { target = "prod" });
+
+        var error = Assert.Throws<InvalidOperationException>(() => notifier.Handle(peer, op, data));
+
+        Assert.Contains("account changed", error.Message);
+        Assert.Equal(registration, Assert.Single(store.AllApns));
+        Assert.Equal(registration, Assert.Single(PushStore.Load(StorePath, switchBack ? Account : "2").AllApns));
+    }
+
     [Fact]
     public void A_subscription_is_checked_when_it_arrives()
     {
