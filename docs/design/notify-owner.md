@@ -53,7 +53,9 @@ The caller supplies a fresh request UUID, a closed event reason, an optional
 repo-qualified issue/PR reference and bounded plain-text summary. Proposed
 reasons are `fleetBlocked` and `fleetFailure`; routine progress, completion,
 CI status and capacity warnings are not page reasons. A reference is a
-validated GitHub issue/PR URL, never an arbitrary navigation target.
+validated GitHub issue/PR URL in the caller capability's person-approved repo
+allowlist, never an arbitrary navigation target. Show summaries as untrusted
+plain text, not Markdown, commands, links or words attributed to the person.
 Reject unknown fields, malformed IDs/URLs, control characters, blank summaries
 and invalid UTF-8. The summary is at most 1,024 UTF-8 bytes and the whole request
 at most 4,096 bytes. Reject, never truncate, oversized input.
@@ -65,8 +67,9 @@ The host resolves that account's explicitly opted-in, trusted owner devices
 for **both app and PWA**, using the existing notification-policy selections.
 The page kind is a separately approved extension to those selections: neither
 an existing Questions tick nor a stored push endpoint silently opts into it.
-Revoked, wrong-account, legacy/unsupported and opted-out devices never receive
-a page. Recipient identities/endpoints are not returned to the caller.
+Revoked, wrong-account and opted-out devices never receive a page. An opted-in
+device that loses page support remains selected but is refused, not silently
+dropped. Recipient identities/endpoints are not returned to the caller.
 If selection is incomplete or cannot be verified, refuse before any dispatch.
 
 Every request has an app result and a PWA result, including when one kind has
@@ -85,14 +88,23 @@ proof the person read it or that the OS interrupted them. A Web Push 2xx,
 relay acceptance or successful channel write is not delivered.
 `queued` requires a committed, bounded delivery record with an expiry and
 known recipient binding. Never report queued merely because a task started.
-Definite refusals include `callerNotAuthorized`, `disabled`, `policyUnavailable`,
+Pre-dispatch refusals include `callerNotAuthorized`, `disabled`, `policyUnavailable`,
 `badPayload`, `payloadTooLarge`, `noSubscribedClient`, `unsupportedClient`,
 `rateLimited`, `requestConflict`, `storeFull`, `auditUnavailable`,
 `deliveryUnavailable`, `expired` and `deviceRevoked`.
+After possible dispatch, expiry without a display acknowledgement becomes
+terminal `refused: expiredUnconfirmed` with `uncertain: true`: no further
+delivery is attempted, but the page may have been shown. Revocation, audit
+failure or origin loss after possible dispatch preserves that same uncertainty.
+Expiry ends delivery work, not the 30-day receipt/dedupe retention.
 
-Proposed CLI exits: 0 only when both kinds are fully delivered; 6 when at least
-one kind is queued and neither kind is refused; 4 for any definite refusal,
-including partial delivery; 2 for an unconfirmed transport outcome.
+Proposed CLI exits, evaluated in this order: 2 for any delivery or transport
+uncertainty; 4 for a definite refusal on any selected device or no selected
+devices at all; 6 when any selected device is queued; otherwise 0.
+A known-empty client kind still reports `refused: noSubscribedClient`, but
+does not turn successful delivery to the other kind into a command failure.
+The result states whether both kinds had recipients; one-kind coverage is
+never proof that N1's app AND PWA implementation/qualification is complete.
 The JSON result always preserves both kinds and partial counts when known.
 After an uncertain exchange, return an explicit uncertainty envelope with
 the request ID and any last confirmed results, never invented per-kind results.
@@ -130,9 +142,12 @@ safe failure to retry. Never fall back to HA or another account.
 
 ## Rate limits, abuse and retained state
 
-Proposed limits are one admitted page per role seat per 60 seconds and five
-per account in a rolling ten-minute window, shared across all hosts and
-successors. One request fans out at most 16 opted-in devices total across
+Proposed limits are one admitted page per role seat per 60 seconds, 20 per
+seat per rolling 24 hours, five per account per rolling ten minutes, and 120
+per account per rolling 24 hours, shared across hosts and successors.
+Each reason may spend at most three of the five ten-minute account slots;
+one seat may spend at most two, preserving capacity for another seat/reason.
+One request fans out at most 16 opted-in devices total across
 both kinds; excess or incomplete selection refuses rather than dropping
 recipients. Each queued page expires after ten minutes.
 Ordinary question/approval notifications keep their existing budget and
@@ -141,15 +156,20 @@ priority; page traffic must not consume their reserved delivery capacity.
 Atomically reserve the account and seat budgets with the request record
 before sending anything. A refusal consumes no page allowance; an admitted
 request consumes one even if a downstream delivery later fails.
-Ingress refusals are independently bounded so a caller cannot fill queues
-or grow audit storage indefinitely. Rate-limit responses carry a retry-after
+The existing transport ingress limits still apply; an authenticated seat is
+additionally limited to 20 calls per minute including refusals. Unauthenticated
+calls create no page records or delivery work. Every refusal is audited under
+the existing bounded audit retention, or explicitly reports audit failure.
+Rate-limit responses carry a retry-after
 duration, but the agent may not automatically escalate or repeatedly retry.
 
 Deduplicate by account, originating seat and request ID for 30 days. Replaying
 the same authorized request with identical content returns its existing
 results, consumes no additional budget and sends nothing again.
 Reusing its ID with different content refuses `requestConflict`.
-Retain at most 4,096 request records per account; refuse `storeFull` while
+Retain at most 4,096 admitted request records per account; the 120/day limit
+permits at most 3,600 within 30 days, leaving recovery/expiry margin.
+Refusals do not occupy those dedupe slots. Refuse `storeFull` while
 unexpired records occupy that cap, never evict dedupe evidence to admit work.
 Store a keyed request digest for comparison, not a plaintext summary or an
 unkeyed digest of potentially sensitive low-entropy text.
@@ -158,7 +178,12 @@ Where it runs: any admitted host handles the command; a protected,
 account-scoped service associated with the relay owns atomic limits, request
 metadata, consent revisions and delivery intent. No named machine is its home.
 That service and its authenticated persistence are **missing implementation**,
-not a claim about today's in-memory relay push limiter.
+not a claim about today's in-memory relay push limiter or per-host PushStore.
+Its device registry is account-wide: clients publish person-approved consent,
+kind, capability and current recipient delivery bindings through authenticated
+registration. A host reads the complete revisioned account selection, never
+substitutes only its own PushStore subscribers, and re-fences before sending.
+Consent state is not a second session-fact roster.
 The relay sees bounded routing/receipt metadata, never plaintext page content.
 Use existing end-to-end channel and Web Push encryption; do not introduce a
 home-grown account encryption scheme.
@@ -172,6 +197,21 @@ blindly recreate the page. Other live admitted hosts can accept new requests;
 the account budgets and dedupe records survive host/relay worker replacement.
 A service outage or unverifiable recovery refuses new admission.
 Expiry is processed by the account service even when the origin is gone.
+
+Proposed persistence is a dedicated transactional page store, not a large
+`IRosterStore` document. A per-account partition atomically commits budget
+reservations, the unique request intent and its audit transition; per-request
+records and bounded consent records have explicit byte/count limits.
+Reuse existing managed-identity/storage patterns, not credentials or container
+permissions. An Azure Table adapter and its person-applied infrastructure are
+separate build slices. Oversized, corrupt, missing required or unreadable
+records refuse admission; never decode them as an empty ledger. Receipt and
+expiry transitions use compare-and-set revisions and durable audit.
+Proposed store bounds: 64 KiB account budget record with at most 64 active
+seats, 16 KiB request metadata, 4 KiB per consent record, and 8 KiB per
+recipient envelope. Retire spent seat counters only after their windows expire;
+unknown/full seat coverage refuses. Keep envelopes separate from metadata and
+remove them at expiry; no more than five queued requests per account.
 
 ## App, PWA and audit
 
@@ -187,15 +227,20 @@ The host builds a distinct, versioned page notice and encrypts it using the
 existing Web Push path. The service worker validates the kind/binding,
 shows it and records a bounded acknowledgement for authenticated return.
 A worker that cannot authenticate immediately retains its acknowledgement
-until reconnection; the caller still sees queued, never delivered by inference.
+until reconnection; before expiry the caller sees queued, never delivered by
+inference. After expiry it sees `expiredUnconfirmed` and the uncertain exit.
 Older clients are refused before dispatch, not given a fake question notice.
 No question ID, approval buttons, answer action or automatic submission exists.
 Both clients open only the account's fleet attention view on a tap, rechecking
 the current account; a stale/offline/wrong-account tap performs no action.
 Quiet hours and OS notification permission remain authoritative.
 
-Append a body-free audit attempt before admission/effect and record admission,
-each definite refusal and every client-kind transition. Record request ID,
+The originating host appends a body-free audit attempt before admission/effect
+and records its own observed refusals and dispatch outcomes. The account
+service transactionally audits admission and every client-kind transition,
+including ack, expiry and revocation after the origin host leaves.
+Both retain correlated request IDs, never claim one host observed all events.
+Record request ID,
 authenticated agent attribution, role/capability revision, policy revision,
 client kind, counts, timestamps and closed reason codes. Never log summaries,
 endpoints, credentials, arbitrary references or raw error text.
@@ -215,70 +260,90 @@ base, leaving margin below 400. Split further before publication if measured
 size exceeds that reservation. No slice enables paging while its dependencies
 or the approval above are missing. Reuse existing issues, helpers and tests.
 
-1. **Wire and inert handler** (no effects). New `src\AgentBridge.Protocol\OwnerPage.cs`,
+1. **Wire contract** (no effects). New `src\AgentBridge.Protocol\OwnerPage.cs`,
    `docs\protocol\owner-page.md`, `tests\AgentBridge.Protocol.Tests\OwnerPageTests.cs`.
-   Pin strict sizes/unknown fields, both-kind results, unsupported versions and
-   uncertainty; no capability is advertised. Subsequent slices depend on this.
-2. **Admission and revocation** (depends on 1 and approved authority).
-   New `src\AgentBridge.Host\Fleet\OwnerPageAdmission.cs`,
-   `tests\AgentBridge.Host.Tests\OwnerPageAdmissionTests.cs`; existing
-   `src\AgentBridge.Host\LocalApi.cs`. Tests deny arbitrary/script callers,
-   wrong accounts, missing/stale seat proof, revoked capability and kill state.
-   Keep every request delivery-unavailable until service integration exists.
-3. **Atomic account budgets and dedupe** (depends on 1).
-   New `src\AgentBridge.Relay\OwnerPageLedger.cs`,
+   Pin sizes, closed fields, per-kind partial/empty results and uncertainty.
+2. **Inert host admission** (1, approved authority). New
+   `src\AgentBridge.Host\Fleet\OwnerPageAdmission.cs` and
+   `tests\AgentBridge.Host.Tests\OwnerPageAdmissionTests.cs`;
+   `src\AgentBridge.Host\LocalApi.cs`.
+   Deny arbitrary/script callers, stale seats, wrong accounts and revocation.
+3. **Transactional storage contract** (1). New
+   `src\AgentBridge.Relay\IOwnerPageStore.cs` and
+   `tests\AgentBridge.Transport.Tests\OwnerPageStoreTests.cs`.
+   Fake-store tests pin atomic intent/budget/audit, CAS and corrupt/full reads.
+4. **Durable store adapter** (3). New `src\AgentBridge.Relay\OwnerPageStore.cs`;
+   update `src\AgentBridge.Relay\AgentBridge.Relay.csproj`; extend store tests.
+   Use supported Azure Table transactions; integration evidence is CI-only,
+   with two workers racing/restarting against the same disposable store.
+5. **Store infrastructure** (4). New `infra\modules\owner-page-store.bicep`;
+   update `infra\main.bicep` and the repo's infrastructure validation.
+   Separate person-applied provisioning, private access/managed identity,
+   default OFF, no shared roster-container permission changes.
+6. **Account budgets/dedupe** (4). New `src\AgentBridge.Relay\OwnerPageLedger.cs`,
    `tests\AgentBridge.Transport.Tests\OwnerPageLedgerTests.cs`.
-   Reuse `IRosterStore`/ETag CAS in a separate bounded page record namespace,
-   never a session-fact ledger; pin concurrent hosts/last slot,
-   restart, seat succession, expiry, content conflict and full-store refusal.
-   No live relay or endpoint is activated.
-4. **Consent projection and admission integration** (depends on 2 and 3).
-   New `src\AgentBridge.Host\Fleet\OwnerPageSelection.cs`,
-   `tests\AgentBridge.Host.Tests\OwnerPageSelectionTests.cs`; existing
-   `src\AgentBridge.Host\PushStore.cs`. Pin both kinds, zero clients, opt-out,
-   revoked peers, unsupported clients, incomplete selection and 16-device cap.
-   Integrate only authenticated authority/consent, not display-role hints.
-5. **Audit and bounded dispatch intent** (depends on 4).
-   New `src\AgentBridge.Host\Fleet\OwnerPageDispatch.cs`,
-   `tests\AgentBridge.Host.Tests\OwnerPageDispatchTests.cs`; existing
-   `src\AgentBridge.Host\AgentAuditLog.cs`. Fake effects pin audit-before-send,
-   no text/hash leakage, mid-flight revocation, expiry and origin-host loss.
-6. **Native CLI and sender-scoped receipt read** (depends on 5).
-   New `src\AgentBridge.Host\NotifyOwnerCommands.cs`,
-   `tests\AgentBridge.Host.Tests\NotifyOwnerCommandTests.cs`; existing
-   `src\AgentBridge.Host\Program.cs`, `src\AgentBridge.Host\LocalApi.cs`.
-   Pin exit codes, both-kind partial results, bounded input, no blind retry
-   and denied cross-sender receipt lookup. No wrapper or direct relay sender.
-7. **App receiver and acknowledgement** (depends on 5).
-   New `src\AgentBridge.App.Core\OwnerPagePresenter.cs`,
-   `tests\AgentBridge.App.Tests\OwnerPageTests.cs`; existing
-   `src\AgentBridge.App.Core\HostConnection.cs`, `src\AgentBridge.App\Toasts.cs`.
-   Pin consent/capability, visible acknowledgement, dedupe, quiet behavior,
-   app-offline expiry and account-fenced navigation with no answer controls.
-8. **PWA receiver and acknowledgement** (depends on 5).
-   Existing `pwa\js\push.js`, `pwa\sw.js`, `pwa\test\unit\push.test.mjs`;
-   new `pwa\js\owner-page.js`, `pwa\test\unit\owner-page.test.mjs`.
-   Pin page kind, dedupe, post-display acknowledgement, reconnect/account
-   boundaries, legacy refusal and harmless taps; Web Push 2xx stays queued.
-9. **App consent controls** (depends on 4 and 7).
-   New `src\AgentBridge.App.Core\OwnerPageSettings.cs`, its focused app tests,
-   and the existing app settings view. Pin person-only consent changes,
-   default OFF, account transitions and no automatic opt-in from Questions.
-10. **PWA consent controls** (depends on 4 and 8).
-    Extend `pwa\js\owner-page.js`, its unit tests and the existing settings view.
-    Pin authenticated person-only consent, default OFF, revocation,
-    subscription renewal and no change to existing session notification filters.
-11. **End-to-end integration** (depends on 6-10).
-   Existing `src\AgentBridge.Host\Program.cs`; new
-   `tests\AgentBridge.Host.Tests\OwnerPageFlowTests.cs`.
-   Only then advertise support behind the approved default-OFF page policy.
-   Fake app/PWA flow tests prove both-kind delivery, no-client/refusal paths,
-   partial delivery, outages, revocation and no duplicate effect on replay.
-12. **Qualification and downstream handoff** (depends on 11 and recorded approval).
-    Update this doc and `docs\parity-checklist.md`; extend
-    `tests\AgentBridge.Host.Tests\OwnerPageFlowTests.cs` only for uncovered
-    boundaries. Real display/background evidence runs on disposable Azure VMs,
-    never live bridge machines; no stress tests or test-agent launches here.
+   Pin seat/reason reservations, 120/day, 30-day retention, ID conflicts,
+   no refused-attempt records, last-slot races and persistent bounded counts.
+7. **Account consent registry** (4). New `src\AgentBridge.Relay\OwnerPageDevices.cs`,
+   `tests\AgentBridge.Transport.Tests\OwnerPageDeviceTests.cs`.
+   Pin authenticated person registration, both kinds, revisions, opt-out,
+   current delivery bindings, revoked peers and complete 16-device selection.
+8. **Internal authenticated account operations** (6, 7). New
+   `src\AgentBridge.Relay\OwnerPageIngress.cs`; existing
+   `src\AgentBridge.Relay\RelayHub.cs`, `src\AgentBridge.Relay\RelayApp.cs`;
+   new `tests\AgentBridge.Transport.Tests\OwnerPageIngressTests.cs`.
+   Wire registration/admission/receipt/ack through existing authenticated
+   transport, not a public page endpoint; no client-supplied account authority.
+9. **Host selection and relay adapter** (2, 8). New
+   `src\AgentBridge.Host\Fleet\OwnerPageSelection.cs`,
+   `src\AgentBridge.Transport\OwnerPageClient.cs` and focused tests in
+   `tests\AgentBridge.Host.Tests\OwnerPageSelectionTests.cs`.
+   Pin account-wide versus host-local selection, revision gaps and revocation.
+10. **Host audit and dispatch fence** (9). New
+    `src\AgentBridge.Host\Fleet\OwnerPageDispatch.cs`,
+    `tests\AgentBridge.Host.Tests\OwnerPageDispatchTests.cs`;
+    `src\AgentBridge.Host\AgentAuditLog.cs`.
+    Pin audit-before-effect, no summary/hash leakage and mid-dispatch revoke.
+11. **Encrypted queue, acknowledgements and expiry** (8, 10). New
+    `src\AgentBridge.Relay\OwnerPageDelivery.cs`,
+    `tests\AgentBridge.Transport.Tests\OwnerPageDeliveryTests.cs`.
+    Persist recipient-bound envelopes and CAS/audit outcomes; no replay of
+    connection ciphertext. Tests pin missing/late ack, possible dispatch,
+    expiry, origin loss and service-worker replacement without duplicate effect.
+    Split queue and expiry/ack implementation further if measured over 350.
+12. **Native CLI/receipt read** (10, 11). New
+    `src\AgentBridge.Host\NotifyOwnerCommands.cs`,
+    `tests\AgentBridge.Host.Tests\NotifyOwnerCommandTests.cs`;
+    `src\AgentBridge.Host\Program.cs`, `src\AgentBridge.Host\LocalApi.cs`.
+    Pin exits, partial/one-kind/uncertain results, no retry,
+    bounded input and denied cross-sender receipts; no wrapper.
+13. **App receiver** (11). New `src\AgentBridge.App.Core\OwnerPagePresenter.cs`,
+    `tests\AgentBridge.App.Tests\OwnerPageTests.cs`; existing
+    `src\AgentBridge.App.Core\HostConnection.cs`, `src\AgentBridge.App\Toasts.cs`.
+    Pin display ack, dedupe, quiet/offline behavior and harmless account-bound taps.
+14. **PWA display** (11). Existing `pwa\js\push.js`, `pwa\sw.js`;
+    new `pwa\js\owner-page.js`, `pwa\test\unit\owner-page.test.mjs`.
+    Pin distinct kind, capability, post-display ack creation and harmless taps.
+15. **PWA ack return/recovery** (14, 8). Extend `pwa\js\owner-page.js`,
+    `pwa\js\host-session.js`, `pwa\test\unit\owner-page.test.mjs`.
+    Pin authenticated ack return, expiry, reconnect/account fences and
+    queued versus expired-unconfirmed behavior; Web Push 2xx is never delivered.
+16. **App consent UI** (7, 13). New `src\AgentBridge.App.Core\OwnerPageSettings.cs`;
+    existing `src\AgentBridge.App\SettingsView.xaml`/`.xaml.cs`; extend app tests.
+    Pin person-only default-OFF consent and no automatic Questions opt-in.
+17. **PWA consent UI** (7, 15). Extend `pwa\js\owner-page.js`, its tests
+    and `pwa\js\main.js`. Pin default OFF, person-only account registration,
+    renewal/revocation and unchanged existing filters.
+18. **Composition and integration** (5, 12-17). Existing
+    `src\AgentBridge.Host\Program.cs`;
+    new `tests\AgentBridge.Host.Tests\OwnerPageFlowTests.cs`.
+    Only now advertise support behind the approved default-OFF policy.
+    Use real page adapters with fake channels/storage, not fake page handlers;
+    CI additionally proves the durable adapter. Pin app AND PWA delivery,
+    partial/refused/uncertain outcomes, outages and no duplicate effect.
+19. **Qualification/handoff** (18, recorded approval). Update this doc and
+    `docs\parity-checklist.md`; real display/background evidence is separate
+    disposable-Azure-VM work, never live bridge machines or stress tests here.
     Keep [the native-page consumer](https://github.com/danswett/slipgates-fleet/issues/197)
-    N1 blocked until app AND PWA results are proved. Its HA notification and N2
-    remain unchanged; this design PR closes neither implementation issue.
+    N1 blocked until app AND PWA results are proved; HA notification and N2 stay.
+    This design PR closes neither implementation issue.
