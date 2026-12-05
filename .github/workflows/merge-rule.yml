@@ -20,6 +20,8 @@ name: Merge rule
 #    (independent-review, independent-review-2, Copilot's, CodeQL's). The accepted residual (#4104):
 #    an unlisted status going pending to success waits for the next event or sweep, a slower merge,
 #    never a wrong verdict.
+#    The sweep marker the evaluator posts on main's head (merge-rule-sweep) is skipped the same way:
+#    it starts no run and takes no slot.
 #  - workflow_run: any other workflow started (in_progress) or finished on a pull request.
 #    New runs and re-runs trigger re-judgement at start; completion picks up a late red.
 #    GitHub documents: "The requested activity type does not occur when a workflow is re-run."
@@ -79,7 +81,7 @@ concurrency:
       ((github.event_name != 'workflow_run' || github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository
       || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' && github.event.action == 'completed'))
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main')
-      && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
+      && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-sweep' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
       || github.event.context == 'independent-review-2' || startsWith(github.event.context, 'copilot') || startsWith(github.event.context, 'codeql'))))
       && (github.event_name == 'schedule' && 'backstop'
       || github.event_name == 'workflow_dispatch' && 'dispatch'
@@ -137,7 +139,7 @@ jobs:
       && (github.event_name != 'workflow_run' || github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository
       || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' && github.event.action == 'completed'))
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main')
-      && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
+      && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-sweep' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
       || github.event.context == 'independent-review-2' || startsWith(github.event.context, 'copilot') || startsWith(github.event.context, 'codeql')))
     runs-on: ubuntu-latest
     timeout-minutes: 10

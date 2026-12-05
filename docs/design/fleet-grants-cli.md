@@ -42,16 +42,30 @@ They do not replace the person `stop <session> [--confirm <token>]` verb, which 
 unchanged. They supersede the `launch --grant` and `stop --grant` forms in
 fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
-## Request ids
+For an Error or Not responding session, recovery requires both a person-issued
+grant and the host's exact-process launch record with positive agent-origin evidence,
+independent of credential depth; an unknown-origin person resume never qualifies.
+The host holds the discovered tree before asking it to exit, waits at most 12 seconds,
+then terminates its safely bound members and waits at most 5 seconds. Exit also requires
+a successful rescan with no newly discovered descendants or possible orphans. Without
+launch-time containment, any other process with a new or unreadable creation time
+prevents proof, even if unrelated; busy Windows hosts may rarely reach `ended`.
+Unproven exit is audited
+`unconfirmed` (`still-running`, exit 7); both live caps retain a durable recovery hold
+across reconciliation and host restarts, released only after proven tree exit in that
+operation. Root-only exit never clears a hold; unresolved holds can persist indefinitely.
+Grant, provenance,
+process identity, exclusions and question/trust protections are rechecked before
+termination. Healthy working sessions still require a person; this adds no confirm
+token and never recovers a person-started session. A held handle proving the root
+exited permits child cleanup after discovery removes it, but only after rechecking
+the original identity, grant, provenance, workspace, exclusions and safety fences.
+Once the recovery intent is durable, any later denial is unconfirmed and retains
+the holds, even if a final fence suppresses all typing. Holds may then persist
+without a process action; they are not rolled back because an earlier uncertain
+recovery may already depend on them.
 
-The dormant recovery foundation records positive agent-launch origin separately
-from credential depth, including across restart and proven-origin resume. Its
-durable tree holds and held-process-tree helpers are preparation only: no end
-path invokes them, and existing end behavior is unchanged. Recovery for errored
-or hung sessions in https://github.com/danswett/agent-bridge/issues/5137 remains
-unshipped until the separately reviewed activation slice.
-Newer or unreadable unrelated processes in a captured system-wide snapshot can
-prevent proof of tree exit indefinitely; unresolved holds must then persist.
+## Request ids
 
 - `--request` is a UUID the **caller generates fresh for each new operation**.
   Required; a missing or non-UUID value exits 2.

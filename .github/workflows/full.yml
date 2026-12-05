@@ -45,6 +45,7 @@ jobs:
       # unless a completed successful FAST push to main proves it. Its run number, not FULL's independent counter, supplies the app version.
       - name: The commit under test
         id: commit
+        if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') }}
         env:
           EVENT: ${{ github.event_name }}
           RUN_ID: ${{ github.event.workflow_run.id }}

@@ -1474,6 +1474,59 @@
         }
       ]
     },
+    "HealthObservation": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "host-version",
+          "json": {
+            "value": "0.1.200",
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-value",
+          "json": {
+            "value": 42,
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "MachineHealth": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "full",
+          "json": {
+            "hostVersion": {
+              "value": "0.1.200",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            },
+            "updateState": {
+              "value": "pending",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-hostVersion",
+          "json": {
+            "hostVersion": "wrong",
+            "updateState": {
+              "value": "pending",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            }
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "HelloResult": {
       "direction": "host",
       "valid": [
