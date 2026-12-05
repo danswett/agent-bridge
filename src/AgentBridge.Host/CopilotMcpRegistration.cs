@@ -29,11 +29,11 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         var before = Read(path);
         var bytes = before ?? "{}"u8.ToArray();
         using var document = Parse(bytes);
-        var root = Properties(bytes, Bom(bytes));
+        var root = Properties(bytes, Bom(bytes), out _);
         var mapProperty = root.Find(p => p.Name == "mcpServers");
         if (mapProperty != null && document.RootElement.GetProperty("mcpServers").ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException("Copilot mcpServers must be an object; no changes made.");
-        var properties = mapProperty == null ? [] : Properties(bytes, mapProperty.ValueStart);
+        var properties = mapProperty == null ? [] : Properties(bytes, mapProperty.ValueStart, out _);
         var property = properties.Find(p => p.Name == Name);
         Owner? owner = null;
         if (ownerBefore != null)
@@ -76,8 +76,10 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
             using var remaining = Parse(after);
             if (owner!.CreatedMap && remaining.RootElement.TryGetProperty("mcpServers", out var map) && map.GetRawText() == "{}")
             {
-                var remainingRoot = Properties(after, Bom(after));
-                after = Delete(after, remainingRoot, remainingRoot.Single(p => p.Name == "mcpServers"));
+                var remainingRoot = Properties(after, Bom(after), out _);
+                var remainingMap = remainingRoot.Single(p => p.Name == "mcpServers");
+                if (!after.AsSpan(remainingMap.Start, remainingMap.ValueStart - remainingMap.Start).Contains((byte)'/'))
+                    after = Delete(after, remainingRoot, remainingMap);
             }
             using var final = Parse(after);
             if (before == null || owner.CreatedFile && after.AsSpan().SequenceEqual("{}"u8)) after = null;
@@ -125,10 +127,11 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         }
         else if (element.ValueKind == JsonValueKind.Array) foreach (var item in element.EnumerateArray()) Validate(item);
     }
-    static List<Property> Properties(byte[] bytes, int start)
+    static List<Property> Properties(byte[] bytes, int start, out int objectStart)
     {
         var reader = new Utf8JsonReader(bytes.AsSpan(start), new JsonReaderOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
         reader.Read();
+        objectStart = start + (int)reader.TokenStartIndex;
         var result = new List<Property>();
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
@@ -143,8 +146,8 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
     }
     static byte[] Insert(byte[] bytes, int start, string name, byte[] value)
     {
-        var properties = Properties(bytes, start);
-        var position = properties.Count == 0 ? start + 1 : properties[^1].End;
+        var properties = Properties(bytes, start, out var objectStart);
+        var position = properties.Count == 0 ? objectStart + 1 : properties[^1].End;
         var addition = Encoding.UTF8.GetBytes((properties.Count == 0 ? "" : ",") + JsonSerializer.Serialize(name) + ":" + Encoding.UTF8.GetString(value));
         return Edit(bytes, position, position, addition);
     }

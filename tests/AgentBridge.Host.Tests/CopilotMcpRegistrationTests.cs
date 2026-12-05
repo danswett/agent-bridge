@@ -37,6 +37,9 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
     [InlineData("{/*keep*/\"unknown\":1,}\n")]
     [InlineData("{\"mcpServers\":{ /*keep*/ },\"unknown\":1}")]
     [InlineData("{\"mcpServers\":{\"personal\":{\"command\":\"private\"}, },\"unknown\":1}")]
+    [InlineData(" \r\n{}\r\n")]
+    [InlineData("/*leading*/ \r\n{}\r\n")]
+    [InlineData("\uFEFF /*leading*/ \r\n{}\r\n")]
     public async Task Settings_adds_one_native_server_repeatably_and_restores_original_bytes(string original)
     {
         Write(original);
@@ -130,6 +133,20 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
         Write(File.ReadAllText(Config).Replace("{\"agent-bridge\"", "{/*later*/\"agent-bridge\"", StringComparison.Ordinal));
         await Remove();
         Assert.Equal("{\"mcpServers\":{/*later*/}}", File.ReadAllText(Config));
+    }
+
+    [Theory]
+    [InlineData(true, "/*later*/")]
+    [InlineData(false, "/*later*/")]
+    [InlineData(true, "//later\r\n")]
+    [InlineData(false, "//later\r\n")]
+    public async Task Later_comments_before_a_setup_created_map_are_preserved(bool createdFile, string comment)
+    {
+        if (!createdFile) Write("{}");
+        await Install();
+        Write(File.ReadAllText(Config).Replace("\"mcpServers\":{", "\"mcpServers\":" + comment + "{", StringComparison.Ordinal));
+        await Remove();
+        Assert.Equal("{\"mcpServers\":" + comment + "{}}", File.ReadAllText(Config));
     }
 
     [Fact]
