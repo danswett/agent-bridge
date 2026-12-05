@@ -140,6 +140,7 @@ public sealed class SessionHistoryReplayTests
     }
 
     [Theory]
+    [Trait("Category", "Network")]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Reopening_the_four_turn_replay_and_loading_older_pages_keeps_all_reply_identities_and_texts(bool repeatedPrompts)
