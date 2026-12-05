@@ -31,10 +31,10 @@ internal static class ConsoleStartup
     internal static string ExitOutput(int columns, int lastRow, Func<int, int, string?> read)
     {
         var output = read(0, (lastRow + 1) * columns);
-        // Retain wrap boundaries through redaction; a final single space may also be a wrap.
+        // Ambiguous wrap padding must not split a credential before redaction.
         return output is null ? "console output unavailable" : string.Concat(Enumerable.Range(0, output.Length / columns)
-            .Select(row => output.Substring(row * columns, columns)).Select(row => (Raw: row, Text: row.TrimEnd()))
-            .Select(row => row.Text.Length > 0 && row.Text.Length >= columns - 1 ? row.Raw + "\u2028" : row.Text + (row.Text.Length == 0 ? "\u2029\u2029" : "\u2029")));
+            .Select(row => output.Substring(row * columns, columns).TrimEnd())
+            .Select(row => row.Length > 0 && row.Length >= columns - 1 ? row + "\u2028" : row + (row.Length == 0 ? "\u2029\u2029" : "\u2029")));
     }
 
     internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden);

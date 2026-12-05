@@ -22,9 +22,9 @@ internal static partial class LaunchExitDiagnostics
         output = PrivateKey.Replace(output, "[redacted]");
         output = OrphanPrivateKeyEnd.Replace(output, "[redacted]");
         output = UrlCredentials().Replace(output, "$1[redacted]@");
+        output = SensitiveRows.Replace(output, "[redacted]");
         foreach (var value in privateOutput.Values.Concat(privateOutput.Words.Where(word => word.Length >= 3)).OrderByDescending(value => value.Length))
         { output = Regex.Replace(output, Wrapped(value), "[redacted]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant); }
-        output = SensitiveRows.Replace(output, "[redacted]");
         output = Words.Replace(output, m => privateOutput.Words.Concat(privateOutput.Values).Any(word =>
             word.Contains(m.Value, StringComparison.OrdinalIgnoreCase)) ? "[redacted]" : m.Value);
         output = output.Replace("\u2028", "", StringComparison.Ordinal).Replace('\u2029', '\n');

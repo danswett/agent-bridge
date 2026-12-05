@@ -7,5 +7,5 @@ Observation lasts at most 20 seconds after the handshake, ending sooner on child
 Trust prompts do not extend it; expiry/disconnect ends observation, not the agent.
 Internal row markers preserve wrap context and argument-word boundaries. Known credentials (including pwd)
 and argument words of at least three characters mask embedded values across wraps; fragment masking remains.
-Ambiguous padding continues sensitive-looking rows (even banners/error words) until a blank row. Wrapped PEM
-blocks, orphaned ends and URL userinfo are redacted before bounds; scrolled-away, cleared or redirected output cannot be recovered.
+Ambiguous wrap padding is dropped; credential rows are detected before argument masking and own continuations until a blank row.
+Wrapped PEM blocks, orphaned ends and URL userinfo are redacted before bounds; scrolled-away, cleared or redirected output cannot be recovered.

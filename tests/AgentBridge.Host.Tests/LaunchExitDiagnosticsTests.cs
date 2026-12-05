@@ -84,29 +84,31 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("https:\r\n/\r\n/alice:orchard@proxy.invalid/path")]
     [InlineData("https://ali\nce:or\nchard@proxy.invalid/path")]
     [InlineData("https://alice:orchard\n@proxy.invalid/path")]
-    public void Url_userinfo_is_redacted_across_console_row_wraps(string output)
+    [InlineData("https://alice:o\nrchard@proxy.invalid/path", 16)]
+    public void Url_userinfo_is_redacted_across_console_row_wraps(string output, int columns = 0)
     {
-        var result = LaunchExitDiagnostics.Describe((42, output), ([], []));
+        if (columns > 0) { output = Snapshot(output, columns); }
         Assert.Equal("exit code 42; console stdout/stderr:https://[redacted]@proxy.invalid/path",
-            result?.Replace("\r", "").Replace("\n", ""));
+            LaunchExitDiagnostics.Describe((42, output), ([], []))?.Replace("\r", "").Replace("\n", ""));
     }
 
     [Theory]
     [InlineData("cobaltwillow", 6)]
     [InlineData("!@#$%^&*", 4)]
+    [InlineData("!@#$%^&*()[]{}:;<>?", 15, "API_KEY", 16)]
     [InlineData("orchard7", 4, "PWD")]
-    public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output(string value, int split, string suffix = "API_KEY")
+    public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output(string value, int split, string suffix = "API_KEY", int columns = 0)
     {
         var name = $"EXIT_{Guid.NewGuid().ToString("N")[..8]}_{suffix}";
         try
         {
             Environment.SetEnvironmentVariable(name, value);
-            var spec = new StartSpec("fixture.exe", [], app);
             var output = $"{name}={value}\n{value}\n{value[..split]}\n{value[split..]}\nx{value.ToUpperInvariant()}y\n"
                 + $"prefix{value[..split]}\n{value[split..]}suffix\nnormal failure";
+            if (columns > 0) { output = Snapshot($"{value[..split]}\n{value[split..]}\n\nnormal failure", columns); }
             var result = LaunchExitDiagnostics.Describe((5, output),
-                LaunchExitDiagnostics.PrivateOutput(spec));
-            Assert.DoesNotContain(value, result?.Replace("\n", ""), StringComparison.OrdinalIgnoreCase);
+                LaunchExitDiagnostics.PrivateOutput(new("fixture.exe", [], app)));
+            Assert.DoesNotContain(value, result?.Replace("\n", "").Replace(" ", ""), StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("cobalt", result); Assert.DoesNotContain("willow", result);
             Assert.Contains("normal failure", result);
         }
@@ -134,29 +136,24 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("DB_PWD=orchard7 rejected by server", "orchard7", 10)]
     [InlineData("prefixprivatewordsuffix", "privateword", 0, "privateword")]
     [InlineData("prefixprivatewordsuffix", "privateword", 16, "privateword")]
+    [InlineData("Bearer orchard7 rejected by server", "orchard7", 0, "Check bearer authentication")]
     public async Task Wrapped_credentials_are_redacted_before_result_and_log_publication(string output, string continuation, int columns = 0, string prompt = "")
     {
         output += columns > 0 ? "\n\nnormal failure" : "\nnormal failure";
-        if (columns > 0)
-        {
-            var buffer = string.Concat(("runtime module missing\n" + output).Split('\n').SelectMany(line => line.PadRight(1).Chunk(columns)
-                .Select(chars => new string(chars).PadRight(columns))));
-            output = ConsoleStartup.ExitOutput(columns, buffer.Length / columns - 1, (first, count) => buffer.Substring(first, count));
-        }
+        if (columns > 0) { output = Snapshot("runtime module missing\n" + output, columns); }
         var (result, _) = await Exit(output, prompt);
-        Assert.DoesNotContain(continuation, result.Reason + string.Join('\n', logged)); Assert.Contains("normal failure", result.Reason);
+        Assert.DoesNotContain(continuation, result.Reason + string.Join('\n', logged)); Assert.Contains("normalfailure", result.Reason?.Replace(" ", ""));
     }
 
     [Fact]
     public void Console_snapshot_preserves_key_context_above_the_tail_and_redacts_orphaned_key_ends()
     {
-        const int columns = 64;
         var rows = new[] { "-----BEGIN PRIVATE KEY-----" }.Concat(Enumerable.Repeat("YWJj", 25))
             .Concat(["shortkeytail", "-----END PRIVATE KEY-----", "normal failure"]);
-        var buffer = string.Concat(rows.Select(row => row.PadRight(columns)));
-        var output = ConsoleStartup.ExitOutput(columns, buffer.Length / columns - 1, (first, count) => buffer.Substring(first, count));
+        var output = Snapshot(string.Join('\n', rows), 64);
         Assert.StartsWith("-----BEGIN PRIVATE KEY-----", output);
         foreach (var text in new[] { output, "shortkeytail\n-----END PRIVATE KEY-----\nnormal failure",
+            Snapshot("-----BEGIN PRIV\nATE KEY-----\nshortkeytail\n-----END PRIVAT\nE KEY-----\n\nnormal failure", 16),
             "-----BEGIN PRI\nVATE KEY-----\nshortkeytail\n-----END PRI\nVATE KEY-----\nnormal failure",
             "shortkeytail\n-----END PRI\nVATE KEY-----\nnormal failure",
             "-----BEGIN\nPRIVATE KEY-----\nshortkeytail\n-----END\nPRIVATE KEY-----\nnormal failure" })
@@ -223,7 +220,12 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         if (!wide) { Assert.DoesNotContain("error line 59", result.Reason); }
         await fake.Released.Task.WaitAsync(Patience);
     }
-
+    static string Snapshot(string output, int columns)
+    {
+        var buffer = string.Concat(output.Split('\n').SelectMany(line => line.PadRight(1).Chunk(columns)
+            .Select(chars => new string(chars).PadRight(columns))));
+        return ConsoleStartup.ExitOutput(columns, buffer.Length / columns - 1, (first, count) => buffer.Substring(first, count));
+    }
     async Task<(LaunchResult, Exiting)> Exit(string output, string prompt = "", string model = "")
     {
         starter.Registers = false;
@@ -231,13 +233,11 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         var fake = new Exiting(starter, output);
         var launcher = Launcher(Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Models = [model] } } }),
             wait: TimeSpan.FromSeconds(4), starterOverride: fake);
-        var result = await launcher.LaunchAsync(new LaunchRequest
+        return (await launcher.LaunchAsync(new LaunchRequest
         {
             Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App", Prompt = prompt, Model = model.Length == 0 ? null : model,
-        }, "fixture");
-        return (result, fake);
+        }, "fixture"), fake);
     }
-
     sealed class Exiting(IAgentStarter inner, string output) : IAgentStarter
     {
         public readonly TaskCompletionSource Released = new(TaskCreationOptions.RunContinuationsAsynchronously);
