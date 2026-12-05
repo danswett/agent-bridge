@@ -36,7 +36,7 @@ internal sealed partial class DeliveryLaneScheduler
             var lanes = sessions[session];
             var oldest = lanes.Urgent.Concat(lanes.Queueable).Min(i => i.Header.At);
             state.Snapshot = new(reason, state.Since, oldest, Math.Max(0, (long)(now - oldest).TotalSeconds), blocked)
-            { LaneError = box.Empty != true ? "composer-unverified" : state.Snapshot?.LaneError };
+            { LaneError = state.Snapshot?.LaneError ?? (box.Empty != true ? "composer-unverified" : null) };
         }
     }
 
@@ -45,7 +45,8 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync)
         {
             var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Count + lanes.Queueable.Count : 0;
-            if (parked.TryGetValue(session, out var entry)) { return ParkedDeferral(entry) with { PendingCount = count }; }
+            if (parked.TryGetValue(session, out var entry)) { return entry.Deferral with { PendingCount = count,
+                OldestAgeSeconds = Math.Max(0, (long)(time.GetUtcNow() - entry.Deferral.OldestPendingAt).TotalSeconds) }; }
             return Head(session) is not null && deferrals.GetValueOrDefault(session) is { Snapshot: { } snapshot } state
                 && (state.Snapshot?.LaneError is not null || time.GetElapsedTime(state.Observed) <= ObservationLifetime)
                     ? snapshot with { PendingCount = count } : null;

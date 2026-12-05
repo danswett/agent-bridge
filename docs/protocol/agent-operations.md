@@ -100,7 +100,7 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 
 `displayRole` is an exclusive, exact normalized string: `lead`, `builder`, `reviewer` or
 `helper`, never trimmed, case-folded or inferred. Optional `state` is exactly `working`,
-`waiting`, `idle` or `ending`. Combining this selector with `sessionId`, `machine`,
+`waiting`, `idle`, `ending` or `errored`. Combining this selector with `sessionId`, `machine`,
 `name` or `machineName` refuses before the roster read. `include: "content"` exposes
 candidate names under the same gate as `fleet.list`; otherwise `name` is omitted.
 

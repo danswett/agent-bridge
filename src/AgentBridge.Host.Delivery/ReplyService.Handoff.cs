@@ -30,7 +30,7 @@ public sealed partial class ReplyService
                 .. noTurn ? [new ScreenRowCheck(box.Rows[^1].Row + 1, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
             ],
         };
-        var result = await injector.InjectAsync(pid, keys with { Sends = [submit] });
+        var result = (await injector.InjectAsync(pid, keys with { Sends = [submit] })) with { TextWritten = pasted.TextWritten, TextFingerprint = pasted.TextFingerprint };
         return result.Status == InjectionStatus.Typed ? result : result with
         {
             Status = InjectionStatus.Interrupted,
@@ -57,7 +57,7 @@ public sealed partial class ReplyService
     {
         var recovery = new HandoffRecovery(words, write, () => InputBoxAsync(session.ProcessId!.Value),
             plan => injector.InjectAsync(session.ProcessId!.Value, plan),
-            () => keys.Proceed is { } fence && fence() is null && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null },
+            () => gate.WorkersExited && keys.Proceed is { } fence && fence() is null && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null },
             request.Request, log);
         return async () =>
         {
@@ -66,23 +66,19 @@ public sealed partial class ReplyService
             try
             {
                 await gate.WaitToTypeAsync();
-                try { return await recovery.TryAsync(); }
+                try { return gate.WorkersExited ? await recovery.TryAsync() : "composer-unverified"; }
                 finally { gate.DoneTyping(); }
             }
             finally { gate.Release(session.Id, key); }
         };
     }
 }
-
-internal sealed class HandoffRecovery(string words, InjectionResult write, Func<Task<SubmitScreen>> read,
-    Func<KeyPlan, Task<InjectionResult>> inject, Func<bool> current, string request, Action<string> log)
+internal sealed class HandoffRecovery(string words, InjectionResult write, Func<Task<SubmitScreen>> read, Func<KeyPlan, Task<InjectionResult>> inject, Func<bool> current, string request, Action<string> log)
 {
     string? owned = (write.SubmitWritten ?? write.EnterWritten) == false && write.TextWritten is > 0
         && write.TextWritten <= words.Length && write.TextFingerprint == InjectionResult.Fingerprint(words[..write.TextWritten.Value])
             ? words[..write.TextWritten.Value] : null;
-    bool attempted;
-    bool foreign;
-
+    bool attempted, foreign;
     public async Task<string?> TryAsync()
     {
         var screen = await read();
@@ -104,9 +100,7 @@ internal sealed class HandoffRecovery(string words, InjectionResult write, Func<
             new(box.Rows[1].Row, ScreenCheck.NotStartingWith, Copilot.CopilotInputBoxReader.Bang),
         ])]) { Proceed = () => current() ? null : "recovery authority changed" };
         attempted = true;
-        var result = await inject(plan);
-        if (result.Status == InjectionStatus.Typed) { log($"lane recovered {request}"); }
+        if ((await inject(plan)).Status == InjectionStatus.Typed) { log($"lane recovered {request}"); }
         return "composer-unverified";
     }
-
 }

@@ -1516,6 +1516,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             shown = shown with { Status = SessionStatus.Errored, StatusSince = deferral.Since,
                 Attention = new() { Kind = AttentionKind.Error, Since = deferral.Since, Code = "lane-parked", Reason = laneError,
                     Message = $"Lane parked: {laneError}; clear the input box at the machine" } };
+        tier = NotificationClasses.Of(shown, crashed);
+        shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         if (attempted && shown.Question is { } question)
         {
             shown = shown with { Question = question with { AnswerAtMachine = true } };

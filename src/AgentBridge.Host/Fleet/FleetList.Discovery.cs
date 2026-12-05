@@ -22,13 +22,13 @@ public sealed partial class FleetList
         {
             state = value.ValueKind == JsonValueKind.String ? value.GetString() : null;
             if (!DiscoveryState(state))
-            { throw new InvalidOperationException("refused: fleet.find displayRole state must be working, waiting, idle or ending"); }
+            { throw new InvalidOperationException("refused: fleet.find displayRole state must be working, waiting, idle, ending or errored"); }
         }
         var content = data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "content";
         return new(known, state, content);
     }
 
-    static bool DiscoveryState(string? state) => state is "working" or "waiting" or "idle" or "ending";
+    static bool DiscoveryState(string? state) => state is "working" or "waiting" or "idle" or "ending" or "errored";
 
     object Discover(FleetRosterSnapshot snapshot, DiscoveryFilter filter)
     {

@@ -287,10 +287,11 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 lock (sync)
                 {
+                    var since = time.GetUtcNow();
                     parked[session] = new(resume, () =>
                     {
                         foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
-                    }, time.GetUtcNow());
+                    }, new("composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
                     retained = true;
                 }
             }

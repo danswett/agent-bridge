@@ -17,19 +17,16 @@ public sealed class AgentLiteDeliveryTests
     public async Task Parked_display_does_not_revoke_Lite_admission_current_or_restored_current_fences()
     {
         var f = new Fixture { Rows = ["unknown screen"] }; f.Launch(LaunchProtocol.Ask);
-        using var lane = Composition(f, realScreens: true);
-        var deliver = f.Build(composition: lane);
+        using var lane = Composition(f, realScreens: true); var deliver = f.Build(composition: lane);
         Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
         await lane.Screens.RefreshAsync(Target);
         var scheduler = lane.Resolve().Scheduler!;
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
-        f.LaneParked = true;
-        Assert.Equal(SessionStatus.Errored, f.Get(Target)!.Status);
+        f.LaneParked = true; Assert.Equal(SessionStatus.Errored, f.Get(Target)!.Status);
         Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("next", Guid.NewGuid().ToString()), "next", default)).Outcome);
         var saved = new DeliveryQueueItem(Guid.Parse(Req), Target, Target, new("sender"), "hi", "acct", f.ProcessOf(Target)!, f.Clock.GetUtcNow());
         Assert.True(LiteComposition.RecoveryFence(f, _ => () => true, () => "acct")(saved).Current());
-        f.Rows = EmptyBox;
-        await lane.Screens.RefreshAsync(Target);
+        f.Rows = EmptyBox; await lane.Screens.RefreshAsync(Target);
         Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
         Assert.False(lane.HasPending(Target));
     }

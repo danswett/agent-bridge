@@ -19,6 +19,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         public ITimer? Timer;
         public bool Dirty, Running;
         public int Delay = 250, Epoch;
+        public string? Deferral;
     }
     // Session discovery lives for the host run: replacing a pump or toggling the flag cannot clear its latches.
     static readonly ConditionalWeakTable<ISessionSource, Run> runs = new();
@@ -112,8 +113,10 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                     _ = Available();
                     return;
                 }
-                if (scheduler.CanResume(session) || scheduler.ReadDeferral(session) is { })
-                    log($"lane parked {session} reason={scheduler.ReadDeferral(session)?.LaneError ?? scheduler.ReadDeferral(session)?.Reason ?? "composer-unverified"}; retry at safe point");
+                var reason = scheduler.ReadDeferral(session)?.LaneError;
+                if (reason is not null && reason != slot.Deferral)
+                    log($"lane parked {session} reason={reason}; retry at safe point");
+                slot.Deferral = reason;
                 if (!Current(session, slot) || !Available() || !lane.HasPending(session)) { return; }
                 lock (run.Sync)
                 {

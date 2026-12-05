@@ -16,9 +16,7 @@ public sealed partial class FleetPublisherTests
     readonly FakeTimeProvider time = new(DateTimeOffset.UtcNow);
     readonly Source source = new();
     readonly List<JsonElement> sent = [];
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [Theory, InlineData(false), InlineData(true)]
     public async Task Lane_errors_are_closed_and_negotiated_not_idle(bool admitted)
     {
         source.Sessions = [NewSession(1) with { Status = SessionStatus.Errored,
@@ -28,12 +26,8 @@ public sealed partial class FleetPublisherTests
         var item = Published(sent[^1])[0];
         Assert.Equal(admitted ? "errored" : "waiting", item.GetProperty("state").GetString());
         Assert.Equal(admitted, item.TryGetProperty("error", out var error));
-        if (admitted)
-        {
-            Assert.True(LaneErrors.Valid(error));
-            Assert.NotNull(SessionEvidence.Read(item));
-            Assert.False(LaneErrors.Valid(JsonSerializer.SerializeToElement(new { kind = "not-responding", code = "lane-parked", reason = "prompt text" })));
-        }
+        if (admitted) { Assert.True(LaneErrors.Valid(error)); Assert.NotNull(SessionEvidence.Read(item)); }
+        Assert.False(LaneErrors.Valid(JsonSerializer.SerializeToElement(new { kind = "not-responding", code = "lane-parked", reason = "prompt text" })));
     }
     [Theory]
     [InlineData(0, 16384)]

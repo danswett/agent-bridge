@@ -20,24 +20,20 @@ public sealed class DeliveryDispatchPumpTests
         { ResumeHandoff = () => { tries++; return Task.FromResult<string?>(empty ? null : "composer-unverified"); } });
         var original = f.Offer();
         await f.Pump.WhenIdleAsync();
-        f.Clock.Advance(TimeSpan.FromSeconds(1));
-        await f.Pump.WhenIdleAsync();
+        f.Clock.Advance(TimeSpan.FromSeconds(1)); await f.Pump.WhenIdleAsync();
         Assert.True(tries > 0);
         Assert.Contains(f.Logs, line => line.Contains("lane parked t reason=composer-unverified"));
         var prior = tries;
-        f.Sessions.Change();
-        await f.Pump.WhenIdleAsync();
+        f.Sessions.Change(); await f.Pump.WhenIdleAsync();
         Assert.True(tries > prior);
+        Assert.Single(f.Logs, line => line.Contains("lane parked", StringComparison.Ordinal));
         f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
-        var fresh = f.Offer();
-        await f.Pump.WhenIdleAsync();
+        var fresh = f.Offer(); await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
-        empty = true;
-        f.Sessions.Change();
-        await f.Pump.WhenIdleAsync();
+        empty = true; f.Sessions.Change(); await f.Pump.WhenIdleAsync();
         Assert.Equal(2, f.Sent.Count);
-        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Status(original, "t", new("agent"))!.State);
-        Assert.Equal(DeliveryOfferState.Delivered, f.Lane.Status(fresh, "t", new("agent"))!.State);
+        Assert.Equal((DeliveryOfferState.Unconfirmed, DeliveryOfferState.Delivered),
+            (f.Lane.Status(original, "t", new("agent"))!.State, f.Lane.Status(fresh, "t", new("agent"))!.State));
     }
     sealed class Source : ISessionSource
     {
@@ -145,6 +141,7 @@ public sealed class DeliveryDispatchPumpTests
         var first = f.Offer(); var second = f.Offer();
         await f.Pump.WhenIdleAsync();
         Assert.Empty(f.Sent); Assert.True(f.Reads > 0);
+        Assert.DoesNotContain(f.Logs, line => line.Contains("lane parked", StringComparison.Ordinal));
         f.Idle = true; f.Sessions.Change();
         await f.Pump.WhenIdleAsync();
         Assert.Equal(["t"], f.Sent);
