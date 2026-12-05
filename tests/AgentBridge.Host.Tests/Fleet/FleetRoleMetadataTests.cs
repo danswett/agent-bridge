@@ -14,7 +14,7 @@ public sealed class FleetRoleMetadataTests
         Assert.Equal(RegistryRoleMetadataTests.Metadata, session.Metadata!.Value.GetRawText());
         Assert.Null(session.DisplayRole);
         Assert.Null(session.SessionRole);
-        Assert.DoesNotContain("metadata", JsonSerializer.Serialize(session));
+        Assert.False(JsonSerializer.SerializeToElement(session).TryGetProperty(nameof(FleetSession.Metadata), out _));
         var bad = JsonSerializer.SerializeToElement(new { machine = "machine", online = true,
             record = RegistryRoleMetadataTests.Record(RegistryRoleMetadataTests.Metadata.Replace("untrusted", "verified")) });
         Assert.Throws<InvalidDataException>(() => RelayFleetRoster.Parse([bad]));
