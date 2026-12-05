@@ -733,6 +733,20 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    need BOTH independent, distinct-family receipts. Copilot NEVER counts.
    Green evaluator/bot credit is insufficient; missing proof holds the PR.
    Reader requirements below describe policy, not complete technical enforcement.
+   - **PR size cap (machine-enforced):** `size_cap` in [`merge-rule.yml`](merge-rule.yml)
+     sets sensitive soft/hard 400/460 and non-sensitive 800/920 WHOLE (trial to Dec 8).
+     WHOLE is additions plus deletions against the merge base, including tests/docs/carried
+     unmerged work, not per-push totals. Main-merge lines are excluded by the three-dot
+     comparison; the body must separate them and readers read the own delta.
+     Any `sensitive_paths` match (including a rename's old path) selects the sensitive band.
+     At/below soft passes; over soft through hard passes with an exact overage note;
+     the PR body and reader prompt must also state that overage. Above hard fails with
+     WHOLE, class, soft, hard and full head. Incomplete counts fail closed.
+     The command log and summary list every ordered reason separately from the compact
+     status description, so mixed gates never hide overage notes or other blockers.
+     Written Chief exceptions live in `size_cap.exceptions` as `pr`, full `head` and
+     `reason`; they lift only that PR/head's hard cap, never other gates or unknown counts.
+     Quality's Dec 8 band decision changes config values only, not evaluator code.
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed
