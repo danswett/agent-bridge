@@ -1447,9 +1447,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Contains(log, l => l.StartsWith("auto-update: installing 0.2.0, as it installs between turns", StringComparison.Ordinal));
     }
 
-    // #4468 (owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between turns (its gap and its
-    // backstop) and the host's heal, goes only inside the update window, 02:00-05:00 Pacific Time by default. Outside it a
-    // ready release waits, and says why. A person's press is never held: Restart to update here, a device's Install.
+    // The recovery window still limits host-only healing, never a downloaded update (#2869).
     void DefaultWindow() => prefs = prefs with { InstallWindowStart = null, InstallWindowEnd = null, InstallWindowZone = null };
 
     // Make.T0, 2026-10-28 04:00 UTC, is 21:00 PDT the evening before; the window opens at 09:00 UTC (02:00 PDT) and closes
@@ -1460,43 +1458,36 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Set_to_install_between_turns_a_release_outside_the_update_window_waits_for_it_says_so_and_installs_inside_it()
+    public async Task A_downloaded_automatic_update_does_not_wait_for_the_host_recovery_window()
     {
         InstallBetweenTurns();
         DefaultWindow();
         await StartAsync();
         await QuietTicksAsync(3);
+        await Wait.UntilAsync(() => updater.Applied, "the install outside recovery hours", TimeSpan.FromSeconds(5));
 
         Assert.Equal("0.2.0", auto.Pending);
-        Assert.False(updater.Applied);
-        Assert.Empty(host.Sent(HostOps.Stop));
-        Assert.Equal((UpdatePhase.Waiting, true), (auto.State.Phase, auto.State.Automatic));
-        Assert.Contains("waits for the update window 02:00-05:00 Pacific Time", auto.State.Waiting);
-
-        AdvanceTo(WindowOpens);
-        await QuietTicksAsync(2);
-        await Wait.UntilAsync(() => updater.Applied, "the install inside the window", TimeSpan.FromSeconds(5));
+        Assert.True(updater.Applied);
+        Assert.True(time.GetUtcNow() < WindowOpens);
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Set_to_install_between_turns_the_backstop_over_a_turn_running_waits_for_the_update_window_too()
+    public async Task A_host_recovery_window_does_not_veto_an_automatic_backstop()
     {
         InstallBetweenTurns();
         DefaultWindow();
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         await auto.TickAsync();
-        // Past WaitAtMost from T0, but after the window has closed (13:00 UTC is 06:00 PDT): the backstop would install
-        // over the turn now, and the window holds it.
+        // After the recovery window closed, with the turn still running.
         AdvanceTo(WindowOpens.AddHours(4));
         Assert.True(time.GetUtcNow() - Make.T0 > AutoUpdater.WaitAtMost);
         await auto.TickAsync();
         await auto.TickAsync();
 
-        Assert.False(updater.Applied);
-        Assert.Empty(host.Sent(HostOps.Stop));
-        Assert.Contains("waits for the update window 02:00-05:00 Pacific Time", auto.State.Waiting);
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
     }
 
     [Fact]
@@ -1530,11 +1521,11 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.True(time.GetUtcNow() < WindowOpens);
     }
 
-    // #4509's review (P2): the gap path itself, outside the window. A session goes idle and the gap settles: unasked, nothing installs.
+    // A settled automatic install proceeds outside recovery hours too (#2869 supersedes #4509).
     // The settle timer's posted tick is kept (Recording), so the ticks here are the ones that act, not one racing the asserts.
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Set_to_install_between_turns_a_settled_gap_outside_the_update_window_installs_nothing()
+    public async Task A_settled_automatic_install_ignores_the_host_recovery_window()
     {
         InstallBetweenTurns();
         DefaultWindow();
@@ -1547,9 +1538,8 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         await auto.TickAsync();
 
-        Assert.False(updater.Applied);
-        Assert.Empty(host.Sent(HostOps.Stop));
-        Assert.Contains("waits for the update window 02:00-05:00 Pacific Time", auto.State.Waiting);
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
     }
 
     // #4509's review (P3): Update now is a person's press, and goes outside the window as inside it.
@@ -1624,19 +1614,15 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_window_a_person_set_decides_when_a_release_installs_at_the_fake_clock()
+    public async Task A_custom_host_recovery_window_does_not_defer_a_downloaded_update()
     {
         InstallBetweenTurns();
         prefs = prefs with { InstallWindowStart = "03:00", InstallWindowEnd = "04:00", InstallWindowZone = null };
         await StartAsync();
         await QuietTicksAsync(3);
-        Assert.False(updater.Applied);
-        Assert.Contains("waits for the update window 03:00-04:00 Pacific Time", auto.State.Waiting);
-
-        // 21:00 Pacific is inside a window set to 21:00-23:00, so the same release goes at once.
-        prefs = prefs with { InstallWindowStart = "21:00", InstallWindowEnd = "23:00" };
-        await QuietTicksAsync(2);
-        await Wait.UntilAsync(() => updater.Applied, "the install inside the person's window", TimeSpan.FromSeconds(5));
+        await Wait.UntilAsync(() => updater.Applied, "the install outside custom recovery hours", TimeSpan.FromSeconds(5));
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
     }
 
 

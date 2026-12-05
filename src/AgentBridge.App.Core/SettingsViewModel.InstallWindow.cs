@@ -2,14 +2,10 @@ using System.Globalization;
 
 namespace AgentBridge.App.Core;
 
-// When this machine installs by itself (#4468, slice 2; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): the update
-// window, any time, or a hold, per machine and profile, kept in the app's preferences for AutoUpdater to read at its next
-// look (InstallWindow.Of). A person's own Restart to update is never limited by any of them.
+// The host-only recovery window and explicit update hold. Downloaded updates do not wait for hours.
 public sealed partial class SettingsViewModel
 {
-    readonly TimeProvider clock;
-
-    public const string InstallAnyTimeNote = "Installs by itself at any hour. Restart to update is never limited.";
+    public const string InstallAnyTimeNote = "Host recovery can restart an idle host at any hour. Downloaded updates do not wait for this window.";
     public const string InstallHeldNote = "Nothing installs by itself. Restart to update still works.";
     public const string InstallHeldWaiting = "An update is ready; it is held until you turn the hold off or choose Restart to update.";
 
@@ -64,12 +60,11 @@ public sealed partial class SettingsViewModel
         {
             var w = InstallWindow.Of(prefs());
             if (w.Held) { return InstallHeldNote; }
-            return w.AllDay ? InstallAnyTimeNote : $"Installs by itself only from {w.Start:HH\\:mm} to {w.End:HH\\:mm} {w.ZoneLabel}. Restart to update is never limited.";
+            return w.AllDay ? InstallAnyTimeNote : $"Host recovery can restart an idle host only from {w.Start:HH\\:mm} to {w.End:HH\\:mm} {w.ZoneLabel}. Downloaded updates do not wait for this window.";
         }
     }
 
-    // Said where a person looks: a release downloaded that the window or the hold keeps waiting, and when it goes. Only
-    // for what installs by itself (Install between turns, with downloads on); a press needs no window.
+    // An explicit hold is still shown beside a ready download; the recovery window never defers it.
     public string InstallWaitNote
     {
         get
@@ -78,7 +73,7 @@ public sealed partial class SettingsViewModel
             if (!p.AutoUpdate || p.WhenReady != UpdateWhenReady.InstallBetweenTurns || updater.InstalledVersion is null || updater.Ready is null) { return ""; }
             var w = InstallWindow.Of(p);
             if (w.Held) { return InstallHeldWaiting; }
-            return w.IsOpen(clock.GetUtcNow()) ? "" : $"An update is ready; it installs at {w.Start:HH\\:mm} {w.ZoneLabel}.";
+            return "";
         }
     }
 
