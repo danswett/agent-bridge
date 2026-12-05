@@ -134,6 +134,29 @@ emits a structured `bad-argument` refusal (exit 2) without contacting the host.
   receiver's own launch records, G3). Either form matches; an id outside that set,
   including a live session of another grant or none, refuses `scope`.
 
+## Batch end payload contract (preparatory)
+
+[Batch contract slice](https://github.com/danswett/agent-bridge/issues/5582),
+under [native batch end](https://github.com/danswett/agent-bridge/issues/5511):
+`FleetEndBatchRequest` strictly reads `{"sessions":["<id>", "..."]}`.
+There must be 1 to 200 targets in order, each a nonzero canonical lowercase UUID
+or nonzero 16-lowercase-hex short identity accepted by the single-end CLI.
+Duplicates, full/short aliases and colliding short prefixes refuse with a clear
+reason. Unknown, duplicate or wrong-case properties and non-string IDs refuse.
+The immutable parsed request owns its target snapshot.
+
+Each `FleetEndBatchResult` strictly carries `session`, `outcome` and, only for
+`refused`, a required `reason`: a 1-64-character lowercase kebab-case code.
+The only outcomes are `ended`, `already-ended`, `refused` and `unproved`.
+Uncertainty is never converted to proof; malformed or unknown results refuse
+parsing. A collection may mix all four states without hiding a refused target.
+
+This slice adds no CLI, pipe operation, authentication envelope, routing,
+execution or retry behavior. The existing single-end command and wrapper mapping
+below remain unchanged until the later batch slices wire the contract. Those
+slices must apply the same idle/protection, provenance, grant, audit and kill
+checks separately to every target; parsing grants no authority or confirmation.
+
 ## Output shapes
 
 One JSON object on stdout for every exit, including refusals.
