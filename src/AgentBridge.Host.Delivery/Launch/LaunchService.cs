@@ -847,6 +847,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => provenance.HoldRecoveryTree(session, process, pending);
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
+    public string? LaunchLane(string session) => provenance.LaneOf(session);
     public string? LaunchAgentScope(string session) => provenance.ScopeOf(session);
     public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);
     public string? DisplayRoleOf(string session, SessionProcess? process) => provenance.DisplayRoleOf(session, process);
@@ -1437,13 +1438,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 // Atomic and durable: counted and reserved in the launch record's own lock (#2770).
                 if (options.FleetAdmission?.Invoke() is not { } fleetLimits) { return Refused("the fleet launch limits could not be read"); }
-                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id), sessionRole, displayRole) is { } full)
+                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id), sessionRole, displayRole, lane: provenance.LaneFor(fleet, agentPrincipal)) is { } full)
                 { return Refused(full); }
             }
             else
             {
                 provenance.Preparing(key, sessionId, fleet ? "fleet" : null,
-                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin);
+                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin,
+                    lane: fleetResume || restoring && plan.Resume is not null ? provenance.LaneKept(sessionId) : provenance.LaneFor(fleet, agentPrincipal));
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;

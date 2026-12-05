@@ -85,7 +85,7 @@ public sealed partial class LaunchFlowTests
         var caller = credentials.Check(credentials.Mint(session, "person-launch", 100, DateTimeOffset.UtcNow, AgentProtocol.ScopeReadReplyLaunch, depth: 0),
             new([new PeerProcess(100, DateTimeOffset.UtcNow, "agent.exe")], true)).Accepted!;
         var resumed = new List<ResumeAsk>();
-        var handler = new FleetResumeCommands(folder, credentials, launcher.LaunchRole, _ => true, _ => false,
+        var handler = new FleetResumeCommands(folder, credentials, launcher.LaunchRole, _ => "quality-lead", _ => true, _ => false,
             _ => new RestoreLaunch("copilot", "API", null, null, null, null, null, LaunchProtocol.Ask),
             (ask, _) => { resumed.Add(ask); return Task.FromResult(new LaunchResult(LaunchOutcome.Started, null) { Session = ask.Id }); });
 

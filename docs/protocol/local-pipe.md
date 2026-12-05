@@ -434,7 +434,8 @@ No enabling step is authorized. See [agent-resume.md](../design/agent-resume.md)
 
 `{ "version": 1, "request": "<uuid>", "session": "<full session id>" }`, only from a live agent session credential (not a script, the
 app or the CLI), at depth 0 and not adopted, whose own recorded launch role is listed in `agents.resume.roles`. It resumes an ended
-fleet worker in place with its recorded launch settings; a running session is refused, never restarted. Receipt:
+fleet worker in place with its recorded launch settings, only when the worker's recorded launching role matches the caller's
+role; a missing or different lane refuses. A running session is refused, never restarted. Receipt:
 `{ request, outcome, reason?, sessionId? }`, `outcome` being `resumed`, `refused` or `unconfirmed`. Reasons:
 
 | Reason | When |
@@ -443,6 +444,7 @@ fleet worker in place with its recorded launch settings; a running session is re
 | `policy` | The caller fails the credential or role check, the host settings are unreadable or have problems, there are no recorded launch settings, or the launcher refused |
 | `kill-switch` | `delivery.readOnly` is set, or `agents.enabled` or `launch.enabled` is off. A host held because agent-ha-bridge is active answers `policy` |
 | `scope` | The caller's own session; a caller or session excluded by its id; an excluded workspace; a workspace not approved; or not a fleet-launched session |
+| `lane` | The worker has no recorded launching role, or that role differs from the caller's role |
 | `running` | The session is running |
 | `busy` | The launcher is busy; a repeat of the same request id is tried again |
 | `failed` | With `unconfirmed`: the launcher did not confirm the start |
