@@ -18,7 +18,7 @@ public class PriorityOrderTests
                 issues[write.Number].Labels.Where(l => l != write.Label).ToArray() };
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Process")]
     public void Verbatim_body_selects_only_the_thirty_current_epics_and_derived_bands()
     {
         int[] numbers = [728, 4104, 5292, 4859, 1248, 1396, 2225, 1885, 1881, 747, 535, 568, 749, 750, 751,
@@ -64,6 +64,10 @@ public class PriorityOrderTests
     [InlineData("[fleet #395](https://github.com/danswett/slipgates-fleet/issues/395)", false)]
     [InlineData("danswett/slipgates-fleet#395", true)]
     [InlineData("danswett/slipgates-fleet#395", false)]
+    [InlineData("[fleet #395](<https://github.com/danswett/slipgates-fleet/issues/395>)", true)]
+    [InlineData("[fleet #395](<https://github.com/danswett/slipgates-fleet/issues/395>)", false)]
+    [InlineData("[fleet #395](https://GitHub.com/danswett/slipgates-fleet/issues/395)", true)]
+    [InlineData("[fleet #395](https://GitHub.com/danswett/slipgates-fleet/issues/395)", false)]
     public void Foreign_references_never_rank_or_label_a_colliding_local_epic(string reference, bool collision)
     {
         var issues = Issues(); if (collision) issues[395] = Epic;
@@ -93,9 +97,9 @@ public class PriorityOrderTests
     [Fact]
     public void Planner_converges_removes_only_wrong_priority_labels_and_preserves_unranked_issues()
     {
-        var issues = Issues(); issues[1] = Epic with { Labels = ["epic", "P0", "priority:P1", "priority:P3"] };
+        var issues = Issues(); issues[1] = Epic with { Labels = ["epic", "P0", "priority:P1", "priority:p0", "priority:p3"] };
         var order = Ordered(issues, 1); var plan = Labels(order, issues);
-        Assert.Equal(new Write[] { new(1, "priority:P0", true), new(1, "priority:P1", false), new(1, "priority:P3", false) }, plan.Writes);
+        Assert.Equal(new Write[] { new(1, "priority:P1", false), new(1, "priority:p3", false) }, plan.Writes);
         Apply(issues, plan);
         Assert.Empty(Labels(order, issues).Writes); Assert.Contains("P0", issues[1].Labels); Assert.Equal(0, plan.Remaining);
     }

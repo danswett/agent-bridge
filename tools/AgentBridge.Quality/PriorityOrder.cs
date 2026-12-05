@@ -15,7 +15,7 @@ internal static class PriorityOrder
     internal sealed record Plan(IReadOnlyList<Write> Writes, int Remaining);
     static readonly (int LastPosition, string Label)[] PriorityBands =
         [(2, "priority:P0"), (4, "priority:P1"), (6, "priority:P2"), (int.MaxValue, "priority:P3")];
-    static readonly Regex Reference = new(@"(?:\[[^\]\r\n]*\]\()?https://github\.com/(?<repo>[\w.-]+/[\w.-]+)/issues/(?<number>[1-9]\d*)|(?<repo>[\w.-]+/[\w.-]+)#(?<number>[1-9]\d*)|#(?<number>[1-9]\d*)");
+    static readonly Regex Reference = new(@"(?:\[[^\]\r\n]*\]\(<?)?https://github\.com/(?<repo>[\w.-]+/[\w.-]+)/issues/(?<number>[1-9]\d*)|(?<repo>[\w.-]+/[\w.-]+)#(?<number>[1-9]\d*)|#(?<number>[1-9]\d*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static bool Eq(string a, string b) => StringComparer.OrdinalIgnoreCase.Equals(a, b);
     static Issue Required(IReadOnlyDictionary<int, Issue> issues, int number) => issues.TryGetValue(number, out var issue)
         ? issue : throw new ArgumentException($"Missing issue evidence for #{number}.");
@@ -109,9 +109,9 @@ internal static class PriorityOrder
         foreach (var (number, target) in targets.OrderBy(t => t.Value.Rank).ThenBy(t => t.Key))
         {
             var labels = Required(issues, number).Labels;
-            if (!labels.Contains(target.Priority, StringComparer.Ordinal)) writes.Add(new(number, target.Priority, true));
-            writes.AddRange(PriorityBands.Where(b => b.Label != target.Priority && labels.Contains(b.Label, StringComparer.Ordinal))
-                .Select(b => new Write(number, b.Label, false)));
+            if (!labels.Contains(target.Priority, StringComparer.OrdinalIgnoreCase)) writes.Add(new(number, target.Priority, true));
+            writes.AddRange(PriorityBands.Where(b => !Eq(b.Label, target.Priority)).SelectMany(b => labels.Where(l => Eq(l, b.Label)))
+                .Select(label => new Write(number, label, false)));
         }
         return new(writes.Take(300).ToArray(), Math.Max(0, writes.Count - 300));
     }
