@@ -128,6 +128,8 @@ public sealed class SessionService
     // Throws, so the caller refuses, when the record is unfinished or unreadable.
     internal bool IsFleetWorker(string session) => launcher?.IsFleetWorker(session, source.ProcessOf(session)) == true;
     internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
+    internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
+        new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal bool HoldRecoveryTree(Fleet.Grants.StopTarget target, bool pending) => launcher?.HoldRecoveryTree(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt), pending) == true;
     internal Fleet.Grants.StopTarget? GrantTarget(string session) => source.Get(session) is not null
