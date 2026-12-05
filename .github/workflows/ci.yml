@@ -148,7 +148,7 @@ jobs:
           SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^(\.github|quality|tools/AgentBridge\.Quality|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
+          $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^(\.github|quality|tools/AgentBridge\.Quality(?:Bootstrap)?|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
           $odd = '^"|[\x00-\x1f\x7f\uFFFD]'
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'

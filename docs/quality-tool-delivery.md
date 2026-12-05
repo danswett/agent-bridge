@@ -28,6 +28,7 @@ uses `gh api` without copying credentials, and exposes only an allow-listed,
 hash-matched, timestamped, pinned-publisher executable with the requested signed
 commit version. Refusals report `Quality bootstrap: cause=<name>`; strict mode
 fails, while allowed exact-source fallback leaves action outputs unset.
+Cleanup errors remain fatal (`cause=io`), never silent best-effort deletion.
 This is a preparatory slice: the action still uses `download.ps1`. Trusted
 bootstrap distribution and the non-PowerShell action cutover follow separately;
 they must not introduce a tool-download cycle or an SDK/build requirement for
