@@ -20,6 +20,9 @@ public sealed record SessionReaperSettings
         if (!root.TryGetProperty("reaper", out var section)) { return Default; }
         if (section.ValueKind != JsonValueKind.Object || section.EnumerateObject().GroupBy(p => p.Name).Any(group => group.Count() != 1))
             throw new JsonException("reaper must be an unambiguous object");
+        if (section.EnumerateObject().Any(p => p.Name is not ("live" or "machineId" or "isVm" or "ownerLaptop"
+            or "approvedReceipt" or "approvedSha256" or "protectedIds" or "protectedNames")))
+            throw new JsonException("reaper contains an unknown setting");
         return new()
         {
             Live = Boolean(section, "live") ?? false, MachineId = Text(section, "machineId"),

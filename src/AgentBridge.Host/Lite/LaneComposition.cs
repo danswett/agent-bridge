@@ -61,7 +61,7 @@ internal sealed class LaneComposition : IDisposable
         this.openQueue = openQueue ?? (() => new DeliveryQueueStore(folder));
         Time = time ?? TimeProvider.System;
         TypingRate = new(Time);
-        this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log));
+        this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log, Time));
         // Option A: fresh authority/quota each host run; old run files remain audit evidence only.
         this.openPriority = openPriority ?? (() => new DeliveryJournal(Path.Combine(folder, "priority", Guid.NewGuid().ToString("N"), "diagnostics-journal.jsonl"), log));
     }
@@ -106,7 +106,7 @@ internal sealed class LaneComposition : IDisposable
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), QueueStore = queue, BatchDispatch = true };
+                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), QueueStore = queue, BatchDispatch = true, TargetFailure = Screens.TargetFailure };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
                 ready = scheduler;

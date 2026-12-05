@@ -23,6 +23,8 @@ public sealed partial class DeliveryJournal
     // Both replay and committed transitions replace the lane entry; demotion moves it to the tail.
     void SetLatest(DeliveryJournalRecord record)
     {
+        if (terminals.TryGetValue(record.Header.Id, out var terminal) && record != terminal && record.State != "acked")
+        { return; }
         var id = (record.Session, record.Header.Id);
         var order = record.State == "promoted" && latest.TryGetValue(id, out var prior) && prior.Header.Priority == "urgent"
             ? laneOrder[id] : ++position;
@@ -56,7 +58,7 @@ public sealed partial class DeliveryJournal
         {
             header = null;
             var key = (session, request.ToString("D"));
-            if (Uncertain || unavailablePayloads.Contains(request) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) || droppedHistory.Contains(key) ||
+            if (Uncertain || terminals.ContainsKey(key.Item2) || unavailablePayloads.Contains(request) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) || droppedHistory.Contains(key) ||
                 !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted" or "promoted") ||
                 unverified.Contains(key) && record.Header.N == 0 ||
                 record.Capability is not null || record.PriorityReason is not null ||

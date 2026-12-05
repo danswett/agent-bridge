@@ -132,7 +132,7 @@ public static class LocalApi
                 return new AgentCredentialResult(token, credentials.PrincipalOf(issued), issued.Scope, issued.ExpiresAt);
             }
             var person = callers.Classify(channel, fresh: true);
-            if (person.Kind is not (CallerKind.App or CallerKind.HostCli))
+            if (credentials.IsCredentialed(channel) || person.Kind is not (CallerKind.App or CallerKind.HostCli))
             {
                 throw Refuse(op, person, "adopting a session, or ending its adoption, is for the person at this machine, from the app or the host's own command line", log);
             }
@@ -154,7 +154,8 @@ public static class LocalApi
                 {
                     throw new InvalidOperationException("refused: the host has no running process for that session to adopt");
                 }
-                var adoption = credentials.Adopt(adopt.Session, process.Id, started, adopt.Scope ?? AgentProtocol.ScopeRead);
+                var adoption = credentials.Adopt(adopt.Session, process.Id, started, adopt.Scope ?? AgentProtocol.ScopeRead,
+                    preserveExisting: person.Kind == CallerKind.App);
                 if (credentials.Problem is not null) { throw new InvalidOperationException("refused: the credential store is unavailable"); }
                 return new AgentAdoptResult(adoption.Session, adoption.Scope, adoption.ExpiresAt);
             }
@@ -306,12 +307,13 @@ public static class LocalApi
             if (op == LaunchProtocol.Options)
             { throw Refuse(op, callers.Classify(channel), "a live session read credential is required", log); }
         }
-        if (agentLaunch is not null && op == AgentPipeLaunch.StatusOp)
+        if ((agentLaunch ?? (op == LaunchWatch.Op ? grantLaunch : null)) is { } launchRecords
+            && op is AgentPipeLaunch.StatusOp or LaunchWatch.Op)
         {
             var asking = callers.Classify(channel, fresh: true);
             if (asking.Kind != CallerKind.Agent || credentials?.Of(channel) is not { Kind: "session" } statusReader || !credentials.IsLive(statusReader))
             { throw Refuse(op, asking, "a live session read+reply+launch credential is required", log); }
-            return agentLaunch.Status(statusReader, data);
+            return op == LaunchWatch.Op ? await launchRecords.WatchAsync(statusReader, data, channel.Closed) : launchRecords.Status(statusReader, data);
         }
         if (agentLaunch is not null && op == LaunchProtocol.Launch && credentials is { } launchIssuer
             && callers.Classify(channel, fresh: true) is { Kind: CallerKind.Agent } launching && launchIssuer.Of(channel) is { Kind: "session" } launcher)
