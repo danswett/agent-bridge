@@ -14,9 +14,13 @@ public sealed class DeliveryDispatchPumpTests
     sealed class Source : ISessionSource
     {
         public long Revision { get; private set; }
+        public readonly HashSet<string> Removed = [];
         public event EventHandler<SessionChange>? Changed;
-        public void Change(string id = "t", bool removed = false) =>
+        public void Change(string id = "t", bool removed = false)
+        {
+            if (removed) { Removed.Add(id); } else { Removed.Remove(id); }
             Changed?.Invoke(this, new(removed ? SessionChangeKind.Removed : SessionChangeKind.Upserted, id, null, ++Revision));
+        }
         public IReadOnlyList<Session> Snapshot() => [];
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
@@ -47,7 +51,8 @@ public sealed class DeliveryDispatchPumpTests
             Flag = flag;
             Gate = new(Clock);
             Lane = new(() => { SettingsReads++; return new AgentMessagingSettings { LaneDelivery = Flag }; }, () => true, Gate, this,
-                new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, true); }, Clock),
+                new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, true); }, Clock)
+                { TargetFailure = id => Sessions.Removed.Contains(id) ? "targetEnded" : null },
                 "unused", Logs.Add, Clock, () => { Opens++; return Journal = new(new byte[32],
                     _ => { if (FailWrite) { throw new IOException("fake disk"); } Interlocked.Increment(ref Writes); }, _ => { }); },
                 () => new(new byte[32], _ => { }, _ => { }),
@@ -190,7 +195,7 @@ public sealed class DeliveryDispatchPumpTests
         try
         {
             Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true).State);
-            Assert.Equal(writes, f.Writes);
+            Assert.Equal(writes + 1, f.Writes);
             f.Sessions.Change();
             f.Clock.Advance(TimeSpan.FromSeconds(20));
             Assert.Single(f.Sent);
@@ -226,12 +231,14 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(LaneStatus.Ready, f.Lane.Resolve().Status);
         var writes = f.Writes; var offered = 0;
         f.Lane.Offered += _ => offered++;
-        var status = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "body",
+        var id = Guid.NewGuid();
+        var status = f.Lane.Offer(id, "t", new("agent"), "body",
             () => { f.Pump.BeginStop(); return true; },
             priority: urgent ? new("urgent", "stop stale work") : null);
         Assert.Equal(DeliveryOfferState.Refused, status.State);
         Assert.Contains("stopped", status.Reason);
-        Assert.Equal(writes, f.Writes);
+        Assert.Equal(writes + 1, f.Writes);
+        Assert.Equal(status.Code, f.Journal!.Terminal(id, "t", new("agent"))!.Code);
         Assert.Equal(0, offered);
         Assert.False(f.Lane.HasPending("t"));
         Assert.Empty(f.Sent);
@@ -259,7 +266,7 @@ public sealed class DeliveryDispatchPumpTests
         var writes = f.Writes;
         f.Flag = false; f.Flag = true;
         Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
-        Assert.Equal(writes, f.Writes);
+        Assert.Equal(writes + 1, f.Writes);
         await f.Pump.DisposeAsync();
         await using var replacement = new Fake(f.Sessions);
         Assert.Equal(DeliveryOfferState.Refused, replacement.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
@@ -285,8 +292,9 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(id, "t", new("other"), "body " + id, () => true).State);
         Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(id, "t", new("agent"), "different", () => true).State);
         Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(id, "other", new("agent"), "body " + id, () => true).State);
-        Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
         Assert.Equal(writes, f.Writes);
+        Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "body", () => true).State);
+        Assert.Equal(writes + 1, f.Writes);
         Assert.False(f.Lane.HasPending("other"));
     }
 
@@ -308,12 +316,15 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Equal(stop ? 0 : 1, f.Sent.Count);
     }
 
-    [Fact]
-    public async Task Journal_uncertainty_stops_all_sessions_and_survives_pump_recreation()
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Journal_uncertainty_stops_all_sessions_and_survives_pump_recreation(bool ended)
     {
         await using var f = new Fake { Idle = false };
-        f.Offer(); f.Offer("other"); await f.Pump.WhenIdleAsync();
-        f.FailWrite = true; f.Idle = true; f.Pump.Wake("t"); await f.Pump.WhenIdleAsync();
+        var first = f.Offer(); f.Offer("other"); await f.Pump.WhenIdleAsync();
+        f.FailWrite = true; f.Idle = true;
+        if (ended) { f.Sessions.Change(removed: true); } else { f.Pump.Wake("t"); }
+        await f.Pump.WhenIdleAsync();
+        if (ended) { Assert.True(f.Lane.HasPending("t")); Assert.Null(f.Lane.Status(first, "t", new("agent"))!.Code); }
         Assert.Empty(f.Sent); Assert.True(f.Lane.JournalUncertain);
         Assert.Contains(f.Logs, s => s.Contains("IOException"));
         f.FailWrite = false; f.Pump.Wake("other"); f.Clock.Advance(TimeSpan.FromSeconds(20));
@@ -324,16 +335,21 @@ public sealed class DeliveryDispatchPumpTests
     }
 
     [Fact]
-    public async Task Disabled_and_removed_sessions_have_no_retry_timer_or_new_journal()
+    public async Task Disabled_targets_open_no_journal_and_removed_targets_settle_once_without_retrying()
     {
         await using var f = new Fake { Flag = false };
         f.Pump.Wake("t"); await f.Pump.WhenIdleAsync(); Assert.Equal(0, f.Opens);
-        f.Flag = true; f.Idle = false; f.Offer(); await f.Pump.WhenIdleAsync();
+        f.Flag = true; f.Idle = false; var id = f.Offer(); var second = f.Offer(); await f.Pump.WhenIdleAsync();
         var reads = f.Reads; f.Sessions.Change(removed: true);
-        f.Clock.Advance(TimeSpan.FromSeconds(20)); await f.Pump.WhenIdleAsync();
-        Assert.Equal(reads, f.Reads);
+        await f.Pump.WhenIdleAsync();
+        Assert.Equal(reads + 1, f.Reads);
+        Assert.Equal("targetEnded", f.Lane.Status(id, "t", new("agent"))!.Code);
+        Assert.Equal("targetEnded", f.Lane.Status(second, "t", new("agent"))!.Code);
+        var writes = f.Writes;
+        f.Clock.Advance(TimeSpan.FromMinutes(10)); await f.Pump.WhenIdleAsync();
+        Assert.Equal(reads + 1, f.Reads); Assert.Equal(writes, f.Writes);
         f.Idle = true; f.Sessions.Change(); await f.Pump.WhenIdleAsync();
-        Assert.Single(f.Sent);
+        Assert.Empty(f.Sent); Assert.False(f.Lane.HasPending("t"));
     }
 
     [Fact]
@@ -365,7 +381,7 @@ public sealed class DeliveryDispatchPumpTests
         var refused = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true);
         Assert.Equal(DeliveryOfferState.Refused, refused.State);
         Assert.Contains("stopped", refused.Reason);
-        Assert.Equal(writes, f.Writes);
+        Assert.Equal(writes + 1, f.Writes);
         await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
         Assert.True(f.Lane.HasPending("t"));
