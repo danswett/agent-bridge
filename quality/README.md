@@ -968,21 +968,16 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Timer/manual writers add `--force-sweep`, retaining unconditional drains and recovery probes.
      Recovery targets sub-minute fresh verdicts; runner/API latency is not a hosted guarantee.
      The workflow ignores both checkpoint states to avoid self-triggering.
-     Additive sweep marker (`merge-rule-sweep`, on the clean evaluator's main head):
-     a complete error-free full judgement records `main=<16 hex> heads=<16 hex>`.
-     Main uses the existing generation digest; heads covers open PR metadata and current
-     commit statuses by context/creator, plus waivers, excluding evaluator bookkeeping.
-     Legacy red-main scoped runs widen only without a matching successful marker.
-     `--all --if-changed` skips only with both digests matching, the configured App's
-     successful marker less than an hour old (not future-dated), and a completed generation.
-     Missing, corrupt, unreadable or pending evidence judges in full; `--force-sweep`
-     overrides the skip. Full runs invalidate a previous marker before judging and refresh
-     it after completion, including after its age expires. Dry runs never write markers.
-     Checks/suites and reviews are not fingerprinted: the age limit bounds missed-event
-     backstop repair to an hour. Fingerprints read at most 1,000 PRs and the newest 100
-     statuses per head; truncation/unreadability causes extra judging, never a skip.
-     State lives in GitHub, not a runner. Workflow cron/flag changes remain a separate cut;
-     the existing workflow already ignores this status context.
+     Sweep marker (`merge-rule-sweep`, on clean evaluator main): completed full judgements
+     record `main=<16 hex> heads=<16 hex>`. Main reuses generation evidence; heads hash
+     open PR metadata, statuses by context/creator and waivers, excluding bookkeeping.
+     `--all --if-changed` starts markers and skips only matching App-owned success younger
+     than an hour (not future) plus completed generation. Legacy red scoped runs widen once.
+     Force bypasses skipping. Full drains invalidate prior/unknown evidence and refresh
+     markers, including expired ones. Pending carries no completed fingerprint; dry writes none.
+     Checks/suites/reviews are not fingerprinted; the age bound repairs missed events.
+     Fingerprints cap at 1,000 PRs and newest 100 head statuses; uncertainty always judges.
+     Workflow cron/flag changes remain separate; the workflow already ignores this context.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of

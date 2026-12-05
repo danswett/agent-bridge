@@ -434,7 +434,8 @@ static partial class MergeRuleCommand
         var markerHead = session.Main.State != "error" && !origin.Dirty && !origin.OtherRules
             && origin.BaseCommit is not null && SameSha(origin.Head, origin.BaseCommit) && IsCommitSha(origin.Head)
             && (options.ContainsKey("all") || !coalesce && session.Main.State != "success") ? origin.Head : null;
-        var marker = markerHead is null ? null : ReadSweepMarker(session, markerHead, output);
+        var markerReadable = true;
+        var marker = markerHead is null ? null : ReadSweepMarker(session, markerHead, output, out markerReadable);
         var markerCoversMain = marker is { State: "success" } && marker.Main == generation[..16];
         string? openDigest = null;
         bool CompletedGeneration()
@@ -473,8 +474,9 @@ static partial class MergeRuleCommand
             && origin.BaseCommit is not null && SameSha(origin.Head, origin.BaseCommit) && IsCommitSha(origin.Head))
         {
             markerHead = origin.Head;
-            marker = ReadSweepMarker(session, markerHead, output);
+            marker = ReadSweepMarker(session, markerHead, output, out markerReadable);
         }
+        var markerCheckpoint = markerHead is not null && (marker is not null || !markerReadable);
         bool Checkpoint(string state)
         {
             try
@@ -486,7 +488,7 @@ static partial class MergeRuleCommand
                 if (current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
                     && current.GetProperty("state").GetString() is "pending" or "success"
                     && (state == "pending" || current.GetProperty("state").GetString() == state)
-                    && !(state == "pending" && marker is { State: "success" } && current.GetProperty("state").GetString() == "success")) return true;
+                    && !(state == "pending" && (marker is { State: "success" } || !markerReadable) && current.GetProperty("state").GetString() == "success")) return true;
                 github.PostStatus(slug, origin.BaseCommit, state, "merge-rule-generation", generation, options.GetValueOrDefault("target-url"));
                 return true;
             }
@@ -497,7 +499,7 @@ static partial class MergeRuleCommand
                 return false;
             }
         }
-        var invalidated = !post || !(options.ContainsKey("all") || sweep) || Checkpoint("pending");
+        var invalidated = !post || !(options.ContainsKey("all") || sweep || markerCheckpoint && !markerCoversMain) || Checkpoint("pending");
         var probedAt = session.Now();
         bool EvidenceChanged()
         {
@@ -522,7 +524,8 @@ static partial class MergeRuleCommand
         if (post && markerHead is not null && (options.ContainsKey("all") || widened || sweep))
         {
             openDigest ??= ReadHeadsFingerprint(session, output);
-            if (marker is { State: "success" } && !PostSweepMarker(session, markerHead, marker.Main, marker.Heads, "pending", output, options.GetValueOrDefault("target-url")))
+            if ((marker is { State: "success" } || !markerReadable) && !PostSweepMarker(session, markerHead,
+                marker?.Main ?? generation[..16], marker?.Heads ?? openDigest ?? "", "pending", output, options.GetValueOrDefault("target-url")))
                 problems++;
         }
         List<PullRequestFacts> prs;
@@ -657,9 +660,10 @@ static partial class MergeRuleCommand
         {
             dirty = dirty || EvidenceChanged();
             dirty |= sweep && !drained && listCut is null && problems == 0;
-            if (!dirty && drained && problems == 0 && (options.ContainsKey("all") || sweep)) Checkpoint("success");
+            if (!dirty && drained && problems == 0 && (options.ContainsKey("all") || sweep || markerCheckpoint)) Checkpoint("success");
             if (dirty) output.WriteLine("Main evidence changed during the drain; judging again before releasing the writer.");
-            if (!dirty && drained && problems == 0 && markerHead is not null && openDigest is not null)
+            if (!dirty && drained && problems == 0 && markerHead is not null && openDigest is not null
+                && (marker is not null || options.ContainsKey("if-changed") || widened && !coalesce))
                 PostSweepMarker(session, markerHead, generation[..16], openDigest, "success", output, options.GetValueOrDefault("target-url"));
         }
         if (prs.Count == 0 && !(options.ContainsKey("pr") && !widened))

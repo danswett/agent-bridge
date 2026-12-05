@@ -12,28 +12,31 @@ static partial class MergeRuleCommand
     sealed record SweepMarker(string Main, string Heads, string State, DateTimeOffset? At);
     static readonly Regex MarkerText = new(@"\Amain=(?<main>[0-9a-f]{16}) heads=(?<heads>[0-9a-f]{16})\z", RegexOptions.CultureInvariant);
 
-    static SweepMarker? ReadSweepMarker(Session session, string head, TextWriter output)
+    static SweepMarker? ReadSweepMarker(Session session, string head, TextWriter output, out bool readable)
     {
+        readable = true;
         try
         {
             using var statuses = session.Rest($"repos/{session.Slug}/commits/{head}/statuses?per_page=100");
-            if (statuses.RootElement.GetArrayLength() >= 100)
-                throw new FormatException("status fingerprint may be truncated");
             foreach (var status in statuses.RootElement.EnumerateArray())
             {
                 if (status.GetProperty("context").GetString() != SweepContext
                     || Login(status.GetProperty("creator")) != session.Config.StatusPoster) continue;
+                var state = status.GetProperty("state").GetString() ?? "";
+                if (state != "success") return new("", "", state, null);
                 var match = MarkerText.Match(status.GetProperty("description").GetString() ?? "");
                 if (!match.Success) throw new FormatException("malformed sweep marker");
                 var at = status.TryGetProperty("created_at", out var created)
                     && DateTimeOffset.TryParse(created.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed)
                     ? parsed : (DateTimeOffset?)null;
-                return new(match.Groups["main"].Value, match.Groups["heads"].Value, status.GetProperty("state").GetString() ?? "", at);
+                return new(match.Groups["main"].Value, match.Groups["heads"].Value, state, at);
             }
+            if (statuses.RootElement.GetArrayLength() >= 100) throw new FormatException("marker absence is unconfirmed");
             return null;
         }
         catch (Exception e) when (IsReadFailure(e))
         {
+            readable = false;
             output.WriteLine($"::warning::merge-rule: sweep marker unreadable ({e.Message}); judging conservatively.");
             return null;
         }
