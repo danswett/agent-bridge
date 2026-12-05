@@ -6,6 +6,20 @@ using Xunit;
 
 public sealed partial class FleetFindTests
 {
+    [Theory]
+    [InlineData(Node)]
+    [InlineData("1234567890abcdef")]
+    [InlineData(Uuid)]
+    public async Task Exact_id_lookup_keeps_awaiting_answer_sessions_live_without_weakening_stale_or_ending_fences(string id)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var row = new FleetSession(Node, "Builder", "awaitingAnswer", Started, SessionId: Uuid);
+        var result = await Find(Op(DiscoveryMachine("a", row) with { Verified = true }), new { sessionId = id });
+        Assert.Equal("awaitingAnswer", result.GetProperty("session").GetProperty("state").GetString());
+        Assert.False(FleetSessionMatch.Matches(row with { State = "ending" }, id));
+        Assert.False(FleetSessionMatch.Matches(row with { Evidence = SessionEvidence.Read(Body(new { stale = true })) }, id));
+    }
+
     static FleetMachine DiscoveryMachine(string machine, params FleetSession[] sessions) =>
         new(machine, true, sessions, HasRegistryRecord: true);
 

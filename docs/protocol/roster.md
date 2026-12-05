@@ -187,6 +187,9 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   Answering the form restores the underlying session state on the next publication.
   No question text, fields or answers are included. Display-role discovery accepts the
   same closed state vocabulary, including exact `awaitingAnswer` filtering.
+  ID/name matching also treats it as live, and optional roster snapshots preserve it.
+  Upgrade reader hosts before deploying a publisher/relay pair that enables this state:
+  older reader hosts can omit unfamiliar states from their ID/name matching.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
   binding again before returning `fleet.find`'s `found.session.sessionId`
