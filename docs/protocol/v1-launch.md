@@ -292,7 +292,8 @@ outcome and types nothing.
 
 With neither legacy remote-policy field present, a current independently pinned person device
 may answer by default: a verified, pinned account-roster person with key presence past probation,
-or an enabled trusted-peer person pin. Self-declared relay kind alone never suffices.
+without a signer-key collision, or an enabled trusted-peer person pin. Self-declared relay kind
+alone never suffices.
 Default person answers retain the roster observer's refresh and same-PC pin readback even with
 `security.roster` off, using an isolated reader; fleet signing/membership, that setting
 and its channel enforcement gate are not changed.
