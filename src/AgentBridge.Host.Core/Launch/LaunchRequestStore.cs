@@ -269,6 +269,7 @@ public sealed class LaunchRequestStore
             var session = Json.Str(item, "session");
             var code = Json.Str(item, "code");
             var stateText = Json.Str(item, "state");
+            // Older records allowed a claim without a display role; keep their dedupe evidence, not new launch admission.
             var metadata = new LaunchRequest { Request = id ?? "", Claim = Field<string?>(item, "claim"),
                 EndWhenIdle = Field<bool?>(item, "endWhenIdle"), DisplayRole = Field<string?>(item, "displayRole"),
                 QueueDeadline = Field<DateTimeOffset?>(item, "queueDeadline"), FollowingDeadline = Field<DateTimeOffset?>(item, "followingDeadline") };
@@ -278,7 +279,7 @@ public sealed class LaunchRequestStore
                 || (session is not null && !IsToken(session, 128)) || (code is not null && !IsToken(code, 128))
                 || (known == LaunchRequestState.Launched) != (session is not null)
                 || (known is LaunchRequestState.Refused or LaunchRequestState.Failed) != (code is not null)
-                || LaunchProtocol.Check(metadata) is not null
+                || LaunchProtocol.Check(metadata, requireClaimDisplayRole: false) is not null
                 || !records.TryAdd(id!, new(id!, known, hash, queued, changed) { Session = session, Code = code,
                     Claim = metadata.Claim, EndWhenIdle = metadata.EndWhenIdle, DisplayRole = metadata.DisplayRole,
                     QueueDeadline = metadata.QueueDeadline, FollowingDeadline = metadata.FollowingDeadline }))
