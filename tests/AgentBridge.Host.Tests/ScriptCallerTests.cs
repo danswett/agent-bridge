@@ -400,7 +400,7 @@ public sealed class ScriptCallerTests : IDisposable
             .SelectMany(File.ReadAllLines).Skip(1)
             .Select(line => JsonDocument.Parse(line).RootElement.Clone()).ToArray();
 
-    static IProtocolChannel Local(ProcessAncestry ancestry)
+    internal static IProtocolChannel Local(ProcessAncestry ancestry)
     {
         var constructor = typeof(LocalChannel).GetConstructors(System.Reflection.BindingFlags.Instance |
             System.Reflection.BindingFlags.NonPublic).Single(c => c.GetParameters().Length is 6 or 7);
