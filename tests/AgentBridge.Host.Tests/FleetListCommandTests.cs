@@ -87,7 +87,7 @@ public sealed class FleetListCommandTests
         {
             Assert.Contains(op, new[] { "hello", "agent.hello", "fleet.list" });
             return Task.FromResult(op == "fleet.list"
-                ? Page(pages++ == 0 ? [Session(A), Session(A, state: "dead"), Session(A, stale: true), Session(A, online: false), Session(A, name: null)] : [Session(B)],
+                ? Page(pages++ == 0 ? [Session(A, state: "errored"), Session(A, state: "dead"), Session(A, stale: true), Session(A, online: false), Session(A, name: null)] : [Session(B)],
                     [Machine(A), Machine(B)], pages - 1, 2, 6) : Json(new { }));
         });
         Assert.Equal(expected, code);

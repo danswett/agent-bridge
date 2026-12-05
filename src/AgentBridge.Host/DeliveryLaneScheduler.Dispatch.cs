@@ -222,7 +222,6 @@ internal sealed partial class DeliveryLaneScheduler
         }
         finally { foreach (var n in notices) { notice(n); } }
         List<(Item Item, DeliveryHeader Header)> handedOff = [];
-        var retained = false;
         bool Current()
         {
             lock (sync)
@@ -288,11 +287,8 @@ internal sealed partial class DeliveryLaneScheduler
                 lock (sync)
                 {
                     var since = time.GetUtcNow();
-                    parked[session] = new(resume, () =>
-                    {
-                        foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
-                    }, new("composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
-                    retained = true;
+                    parked[session] = new(resume, handedOff.Select(member => member.Header.Id).ToArray(),
+                        new("composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
                 }
             }
             foreach (var header in unconfirmed) { Unconfirmed(header); }
@@ -317,7 +313,7 @@ internal sealed partial class DeliveryLaneScheduler
             lock (sync)
             {
                 dispatching.Remove(session);
-                if (!retained) foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
+                if (!parked.ContainsKey(session)) foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
             }
         }
 

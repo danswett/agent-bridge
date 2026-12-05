@@ -90,3 +90,10 @@ public sealed class SessionEvidence
         return v.EnumerateObject().All(p => names.Contains(p.Name, StringComparer.Ordinal) && seen.Add(p.Name));
     }
 }
+public static class LaneErrors
+{
+    public const string RelayCapability = "registryLaneErrors";
+    static readonly JsonElement Composer = JsonSerializer.Deserialize<JsonElement>("""{"kind":"not-responding","code":"lane-parked","reason":"composer-unverified"}""");
+    static readonly JsonElement Foreign = JsonSerializer.Deserialize<JsonElement>("""{"kind":"not-responding","code":"lane-parked","reason":"foreign-draft"}""");
+    public static bool Valid(JsonElement value) => value.ValueKind == JsonValueKind.Object && (JsonElement.DeepEquals(value, Composer) || JsonElement.DeepEquals(value, Foreign));
+}

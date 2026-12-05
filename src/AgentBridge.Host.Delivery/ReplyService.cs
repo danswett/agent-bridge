@@ -568,15 +568,15 @@ public sealed partial class ReplyService : ISessionReplier
                 line with { Submit = SubmitKey.None, EnterDelayMs = 0, PauseAfterMs = line.EnterDelayMs, Expect = box.Rows, Checks = mode },
                 new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
             ]);
+            Func<bool, string?>? finalEffect = null;
             if (stillCurrent is not null)
             {
-                string? FinalEffect()
+                string? FinalEffect(bool readiness = true)
                 {
                     if (probe.Active() is not null || LaunchHeld?.Invoke(session.Id) is not null || guard.Refuse(pid) is not null)
                         return Changed();
                     if (source.GetForDelivery(session.Id) is not { Agent: AgentKind.Copilot, Question: null } live
-                        || (request.HandoffText is null || requireIdle) && live.Status != SessionStatus.Idle && !MayWait(live)
-                        || requireIdle && !SubmitGuard.Ready(live, state, request.AllowBackgroundWait)
+                        || readiness && ((request.HandoffText is null || requireIdle) && live.Status != SessionStatus.Idle && !MayWait(live) || requireIdle && !SubmitGuard.Ready(live, state, request.AllowBackgroundWait))
                         || live.Status is not (SessionStatus.Idle or SessionStatus.Working)
                         || live.ProcessId != pid || process is not { StartedAt: not null } || source.ProcessOf(session.Id) != process
                         || !processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == pid && p.StartedAt == process.StartedAt))
@@ -586,7 +586,8 @@ public sealed partial class ReplyService : ISessionReplier
                     return Freshness();
                     string Changed() { retryChanged = true; return retryChangedReason; }
                 }
-                keys = keys with { Proceed = FinalEffect };
+                finalEffect = FinalEffect;
+                keys = keys with { Proceed = () => FinalEffect() };
                 if (FinalEffect() is { } changed) { return Done(Stale(changed)); }
             }
             if (request.ClearConfirmation is not null)
@@ -619,10 +620,8 @@ public sealed partial class ReplyService : ISessionReplier
             }
             finally { timeline.InjectEnd(); }
             if (request.HandoffText is not null && result.Status == InjectionStatus.Interrupted)
-            {
                 return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; the interrupted lane will verify the composer at safe points")
-                    with { ResumeHandoff = ResumeHandoff(session, request, keys, words, result) }, null, KeysWent: true);
-            }
+                    with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect ?? (_ => "recovery authority unavailable")) }, null, KeysWent: true);
             if (stillCurrent is null && result.Status == InjectionStatus.Interrupted
                 && !result.Detail.Contains("console closed", StringComparison.Ordinal))
             {

@@ -2,7 +2,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 internal sealed partial class DeliveryLaneScheduler
 {
-    sealed record Parked(Func<Task<string?>> Resume, Action Release, QueueDeferral Deferral);
+    sealed record Parked(Func<Task<string?>> Resume, string[] Headers, QueueDeferral Deferral);
     readonly Dictionary<string, Parked> parked = new(StringComparer.Ordinal);
     internal bool CanResume(string session) { lock (sync) { return parked.ContainsKey(session); } }
     async Task<LaneResult> ResumeParkedAsync(string session)
@@ -22,7 +22,8 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 if (reason is not null) { parked[session] = entry with { Deferral = entry.Deferral with { Reason = reason, LaneError = reason } }; return LaneResult.Waiting; }
                 if (Head(session) is not null) { deferrals[session] = new() { Snapshot = entry.Deferral }; }
-                entry.Release(); parked.Remove(session); return LaneResult.HandedOff;
+                foreach (var id in entry.Headers) { fences.Remove((session, id)); }
+                parked.Remove(session); return LaneResult.HandedOff;
             }
         }
         finally { lock (sync) { dispatching.Remove(session); } }

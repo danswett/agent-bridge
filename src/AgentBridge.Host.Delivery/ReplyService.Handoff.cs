@@ -41,7 +41,7 @@ public sealed partial class ReplyService
         };
     }
 
-    internal static bool Holds(string content, string words)
+    static bool Holds(string content, string words)
     {
         var remaining = words.AsSpan();
         foreach (var row in content.Split('\n'))
@@ -53,12 +53,13 @@ public sealed partial class ReplyService
         return remaining.Length == 0;
     }
 
-    Func<Task<string?>> ResumeHandoff(Session session, ReplyRequest request, KeyPlan keys, string words, InjectionResult write)
+    Func<Task<string?>> ResumeHandoff(Session session, ReplyRequest request, string words, InjectionResult write, Func<bool, string?> authority)
     {
-        var recovery = new HandoffRecovery(words, write, () => InputBoxAsync(session.ProcessId!.Value),
-            plan => injector.InjectAsync(session.ProcessId!.Value, plan),
-            () => gate.WorkersExited && keys.Proceed is { } fence && fence() is null && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null },
-            request.Request, log);
+        string? owned = write.TextWritten is int length && length > 0 && length <= words.Length
+            && (write.SubmitWritten ?? write.EnterWritten) == false && write.TextFingerprint == InjectionResult.Fingerprint(words[..length]) ? words[..length] : null;
+        bool foreign = false;
+        bool Current(bool ready) => (!ready || gate.WorkersExited) && authority(ready) is null
+            && (!ready || source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
         return async () =>
         {
             var key = Guid.Parse(request.Request);
@@ -66,41 +67,33 @@ public sealed partial class ReplyService
             try
             {
                 await gate.WaitToTypeAsync();
-                try { return gate.WorkersExited ? await recovery.TryAsync() : "composer-unverified"; }
+                try
+                {
+                    if (!gate.WorkersExited) { return "composer-unverified"; }
+                    var screen = await InputBoxAsync(session.ProcessId!.Value);
+                    if (screen.Box is not null) { owned = null; return null; }
+                    if (screen.State is not { Main: true, Complete: true, Shell: false,
+                        Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box || !Current(false))
+                    { owned = null; return "composer-unverified"; }
+                    if (owned is null || !Holds(box.Content, owned))
+                    { foreign |= owned is not null; owned = null; return foreign ? "foreign-draft" : "composer-unverified"; }
+                    if (box.Working || !Current(true)) { return "composer-unverified"; }
+                    var footer = box.Rows[^1].Row + 1;
+                    var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
+                    [
+                        new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
+                        new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
+                        new(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns),
+                        new(footer + 1, ScreenCheck.BlankFrom, []),
+                        new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
+                    ])]) { Proceed = () => Current(true) ? null : "recovery authority changed" };
+                    owned = null;
+                    if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status == InjectionStatus.Typed) { log($"lane recovered {request.Request}"); }
+                    return "composer-unverified";
+                }
                 finally { gate.DoneTyping(); }
             }
             finally { gate.Release(session.Id, key); }
         };
-    }
-}
-internal sealed class HandoffRecovery(string words, InjectionResult write, Func<Task<SubmitScreen>> read, Func<KeyPlan, Task<InjectionResult>> inject, Func<bool> current, string request, Action<string> log)
-{
-    string? owned = (write.SubmitWritten ?? write.EnterWritten) == false && write.TextWritten is > 0
-        && write.TextWritten <= words.Length && write.TextFingerprint == InjectionResult.Fingerprint(words[..write.TextWritten.Value])
-            ? words[..write.TextWritten.Value] : null;
-    bool attempted, foreign;
-    public async Task<string?> TryAsync()
-    {
-        var screen = await read();
-        if (screen.Box is not null) { owned = null; return null; }
-        if (screen.State is not { Main: true, Complete: true, Shell: false,
-            Vim: not Copilot.CopilotVimMode.Normal, Content.Length: > 0 } box || !current())
-        { owned = null; return "composer-unverified"; }
-        if (owned is null || attempted) { return foreign ? "foreign-draft" : "composer-unverified"; }
-        if (!ReplyService.Holds(box.Content, owned))
-        { owned = null; foreign = true; return "foreign-draft"; }
-        if (box.Working) { return "composer-unverified"; }
-        var footer = box.Rows[^1].Row + 1;
-        var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
-        [
-            new(footer, ScreenCheck.WithAny, Copilot.CopilotInputBoxReader.FooterSigns),
-            new(footer, ScreenCheck.WithoutParts, Copilot.CopilotInputBoxReader.UnsafeFooter),
-            new(footer, ScreenCheck.WithNone, Copilot.CopilotInputBoxReader.TurnSigns),
-            new(footer + 1, ScreenCheck.BlankFrom, []),
-            new(box.Rows[1].Row, ScreenCheck.NotStartingWith, Copilot.CopilotInputBoxReader.Bang),
-        ])]) { Proceed = () => current() ? null : "recovery authority changed" };
-        attempted = true;
-        if ((await inject(plan)).Status == InjectionStatus.Typed) { log($"lane recovered {request}"); }
-        return "composer-unverified";
     }
 }
