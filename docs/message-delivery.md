@@ -32,32 +32,18 @@ with no blind key replay. The failed-stop limitation below still applies.
 ## Host prompt attribution (part of https://github.com/danswett/agent-bridge/issues/1737)
 
 The host retains a separate exact-word expectation for each agent reply, not just the latest
-driver arm. Readable prompts are matched by their stable transcript turn ids, so distinct
-close-together replies to a busy session retain their own sender labels. Previously attributed
-turns keep their labels when skimmed. Complete-line skimming preserves a separate prompt-prefix
-witness, so a delayed reply first read during reconstruction can retain its sender; this does
-not establish complete main-text provenance.
+driver arm. Every prompt read, including skimmed prompts, is matched by its stable transcript
+turn id, so distinct close-together replies to a busy session retain their own sender labels.
 Only one expectation matching one prompt is attributed; duplicate or overlapping word matches
-are consumed without attribution. Known human replies compete by their words and generation;
-unread human box words prevent assigning an overlapping prompt to an agent. Native non-agent origins are never overwritten. Failed-send
+are consumed without attribution. Native non-agent origins are never overwritten. Failed-send
 rollback, including a failed pre-delivery publish, targets that send's original driver and generation.
-Definite delivery failure cancels its expectation before queuing the HA notification, even while
-HA is paused or unavailable; delivered and unconfirmed expectations remain. Successful completion
-sets the arm timestamp once per generation, so a failed notification publish cannot renew it on retry.
 Complete transcript text requires a whole-word/attachment match; display truncation cannot
-override a raw mismatch. Skipped, dropped or unreadable evidence, or prompt-buffer
-overflow, invalidates pending expectations and the saved pre-send prefix for that batch,
-including an unreadable suffix with no later readable prompt. Delayed box words retain their own send generation.
-Evicted turn ids are not evidence of a new arrival. An expectation consumes only an appended
-record or a replayed prompt after the complete pre-send prompt-prefix witness; unknown or incomplete
-replay lineage fails closed, including already-seen owner prompts inside an unexpired arm. A send armed after evidence loss has no replay witness until a
-complete prompt prefix is established again. Transcript timestamps are not ordering proof.
+override a raw mismatch. If a refresh discards prompt evidence beyond the bounded buffer,
+pending expectations are invalidated once for that batch. Delayed box words retain their own send generation.
 
 This is presentation, not authority: the 600-second driver arm and approval rules are unchanged.
 Expectations expire after 24 hours and are bounded by `HistoryLimits.Kept`; a full queue refuses
-an additional agent arm before replacing driver state. HA reports that refusal locally without stopping other sessions or sending the reply.
-A human arm can take back the driver at capacity, discarding competing expectations rather than claiming a sender.
-Standalone HA observation clears unused raw expectations. Turn labels survive transcript rereads
+an additional arm before replacing driver state. Standalone HA observation clears unused raw expectations. Turn labels survive transcript rereads
 and client history reloads within the host's bounded in-memory history. A host restart loses them.
 Verified-principal Lite sends, including newly offered lane messages, share this attribution path;
 recovered journal-only lane payloads still do not acquire verified-principal attribution (see above).

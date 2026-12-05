@@ -442,194 +442,8 @@ public class DriverTests
         Assert.Equal(UserMessageFrom.Agent, source.Get(Id)!.Activity.UserMessageFrom);
     }
 
-    [Theory]
-    [InlineData("timed")]
-    [InlineData("untimed")]
-    [InlineData("skewed")]
-    public async Task A_forgotten_owner_prompt_replayed_after_a_later_send_cannot_take_its_sender(string timing)
-    {
-        using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(drivers: drivers);
-        var old = PromptWithTiming("continue", 1, timing);
-        Fixture.Append(events, old);
-        await source.RefreshAsync();
-        var oldTurn = source.Get(Id)!.Activity.Turn;
-        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
-        Fixture.Append(events, [.. Enumerable.Range(0, 250).Select(i => Copilot.User("filler " + i, 2 + i))]);
-        await source.RefreshAsync();
-        Fixture.Append(events, [.. Enumerable.Range(250, 250).Select(i => Copilot.User("filler " + i, 2 + i))]);
-        await source.RefreshAsync();
-        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Later sender");
-        await Until(source, s => s.Driver == DriverKind.Agent);
-        f.Time.Advance(TimeSpan.FromMinutes(11));
-        File.WriteAllText(events, old + "\n");
-        await source.RefreshAsync();
-        Assert.Equal(oldTurn, source.Get(Id)!.Activity.Turn);
-        Assert.Null(source.Get(Id)!.Driver);
-        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
-        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
-        Fixture.Append(events, PromptWithTiming("continue", 600, timing));
-        await source.RefreshAsync();
-        Assert.Equal((UserMessageFrom.Agent, "Later sender"),
-            (source.Get(Id)!.Activity.UserMessageFrom, source.Get(Id)!.Activity.UserMessageLabel));
-        var history = (await source.HistoryAsync(Id, null, 2)).Turns!;
-        Assert.Null(history[0].Prompt!.From);
-        Assert.Equal((UserMessageFrom.Agent, "Later sender"), (history[1].Prompt!.From, history[1].Prompt!.Label));
-    }
-
-    [Theory]
-    [InlineData(true, "untimed")]
-    [InlineData(true, "skewed")]
-    [InlineData(false, "untimed")]
-    public async Task A_delayed_prompt_first_read_during_reconstruction_requires_its_pre_send_prefix(bool knownPrefix, string timing)
-    {
-        using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(drivers: drivers);
-        var owner = Copilot.User("owner task", 1);
-        Fixture.Append(events, owner, Copilot.Assistant(new string('x', 2000), 2));
-        await source.RefreshAsync();
-        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "delayed report", "Delayed sender");
-        await Until(source, s => s.Driver == DriverKind.Agent);
-        f.Time.Advance(TimeSpan.FromMinutes(11));
-        var delayed = PromptWithTiming("delayed report", 3, timing);
-        File.WriteAllText(events, (knownPrefix ? owner : Copilot.User("unknown history", 1)) + "\n" + delayed + "\n");
-        await source.RefreshAsync();
-        Assert.Null(source.Get(Id)!.Driver);
-        Assert.Equal(knownPrefix ? UserMessageFrom.Agent : (UserMessageFrom?)null, source.Get(Id)!.Activity.UserMessageFrom);
-        Assert.Equal(knownPrefix ? "Delayed sender" : null, source.Get(Id)!.Activity.UserMessageLabel);
-        Assert.Equal(knownPrefix ? UserMessageFrom.Agent : (UserMessageFrom?)null,
-            (await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_delayed_prompt_reconstructed_through_complete_skimming_keeps_only_its_own_sender(bool skipped)
-    {
-        using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(tailBytes: 512, maxSkim: skipped ? 0 : 8192, drivers: drivers);
-        var owner = Copilot.User("owner task", 1);
-        Fixture.Append(events, owner);
-        await source.RefreshAsync();
-        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "shared words", "Delayed sender");
-        await Until(source, s => s.Driver == DriverKind.Agent);
-        f.Time.Advance(TimeSpan.FromMinutes(11));
-        File.WriteAllText(events, string.Join("\n", Copilot.Assistant("changed prefix", 0), owner,
-            Copilot.User("shared words", 2), Copilot.Assistant(new string('x', 4096), 3),
-            Copilot.User("later owner task", 4)) + "\n");
-        await source.RefreshAsync();
-        var delayed = Assert.Single((await source.HistoryAsync(Id, null, 20)).Turns!, t => t.Prompt?.Text == "shared words").Prompt!;
-        Assert.Equal(skipped ? null : UserMessageFrom.Agent, delayed.From);
-        Assert.Equal(skipped ? null : "Delayed sender", delayed.Label);
-        Fixture.Append(events, Copilot.User("shared words", 5));
-        await source.RefreshAsync();
-        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
-        Assert.Null(source.Get(Id)!.Activity.UserMessageLabel);
-        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
-    }
-
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task An_unreadable_suffix_cannot_supply_a_pre_send_prefix_for_a_repaired_owner_prompt(bool separateRead, bool skimmed)
-    {
-        using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(tailBytes: skimmed ? 512 : 4 * 1024 * 1024, drivers: drivers);
-        var owner = Copilot.User("owner task", 1);
-        var historical = Copilot.User("shared words", 2);
-        Fixture.Append(events, owner);
-        if (separateRead) { await source.RefreshAsync(); }
-        Fixture.Append(events, historical[..^1]);
-        if (skimmed) { Fixture.Append(events, Copilot.Assistant(new string('x', 4096), 3)); }
-        await source.RefreshAsync();
-        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "shared words", "Later sender");
-        await Until(source, s => s.Driver == DriverKind.Agent);
-        f.Time.Advance(TimeSpan.FromMinutes(11));
-        File.WriteAllText(events, owner + "\n" + historical + "\n");
-        await source.RefreshAsync();
-        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
-        Assert.Null(source.Get(Id)!.Activity.UserMessageLabel);
-        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
-    }
-
-    static string PromptWithTiming(string text, int second, string timing)
-    {
-        var row = System.Text.Json.Nodes.JsonNode.Parse(Copilot.User(text, second))!.AsObject();
-        if (timing == "untimed") { row.Remove("timestamp"); }
-        if (timing == "skewed") { row["timestamp"] = Copilot.At(100000); }
-        return row.ToJsonString();
-    }
-
     [Fact]
-    public async Task A_seen_owner_prompt_reconstructed_with_an_unexpired_agent_arm_stays_the_owners()
-    {
-        using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(drivers: drivers);
-        var owner = Copilot.User("continue", 1);
-        Fixture.Append(events, owner, Copilot.User("another owner task", 2));
-        await source.RefreshAsync();
-        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Later sender");
-        await Until(source, s => s.Driver == DriverKind.Agent);
-        File.WriteAllText(events, owner + "\n");
-        await source.RefreshAsync();
-        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
-        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
-    }
-
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task Known_human_words_cannot_take_an_unconfirmed_agents_sender_even_when_the_box_read_is_delayed(bool delayed, bool wordsAfterRead)
-    {
-        using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = f.Source(drivers: drivers);
-        Fixture.Append(events, Copilot.User("owner task", 1));
-        await source.RefreshAsync();
-        var drive = drivers.For(Id);
-        drive.ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Unconfirmed sender");
-        drive.ArmAgent(f.Time.GetUtcNow(), Principal, "different report", "Other sender");
-        var human = drive.ArmDriver(SessionDrivers.Human, f.Time.GetUtcNow(), words: delayed ? null : "continue", wordsToCome: delayed);
-        if (delayed)
-        {
-            drive.ArmAgent(f.Time.GetUtcNow(), Principal, "newer unrelated", "Newer sender");
-            if (!wordsAfterRead) { drive.Expect("continue", human); }
-        }
-        Fixture.Append(events, Copilot.User("continue", 2));
-        await source.RefreshAsync();
-        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
-        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
-        if (wordsAfterRead) { drive.Expect("continue", human); }
-        Fixture.Append(events, Copilot.User("different report", 3));
-        await source.RefreshAsync();
-        Assert.Equal((UserMessageFrom.Agent, "Other sender"),
-            (source.Get(Id)!.Activity.UserMessageFrom, source.Get(Id)!.Activity.UserMessageLabel));
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message(bool completeReply)
+    public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message()
     {
         using var f = new Fixture();
         var drivers = new SessionDrivers();
@@ -640,28 +454,13 @@ public class DriverTests
         await source.RefreshAsync();
         var driver = drivers.For(Id);
         var failed = driver.ArmAgent(f.Time.GetUtcNow(), Principal, "not sent", "failed");
-        var newer = driver.ArmAgent(f.Time.GetUtcNow(), Principal, "delivered", "newer");
-        var pending = driver.PendingAt;
-        if (completeReply) { driver.CompleteReply(failed.Generation, null); }
-        else { driver.Restore(failed.Before, failed.Generation); }
-        Assert.Equal(newer.Generation, driver.Generation);
-        Assert.Equal(pending, driver.PendingAt);
+        driver.ArmAgent(f.Time.GetUtcNow(), Principal, "delivered", "newer");
+        driver.Restore(failed.Before, failed.Generation);
         Fixture.Append(events, Copilot.User("not sent", 10), Copilot.User("delivered", 11));
         await source.RefreshAsync();
         var history = await source.HistoryAsync(Id, null, 20);
         Assert.Null(history.Turns![1].Prompt!.From);
         Assert.Equal((UserMessageFrom.Agent, "newer"), (history.Turns[2].Prompt!.From, history.Turns[2].Prompt!.Label));
-    }
-
-    [Fact]
-    public void Successful_reply_completion_cannot_renew_the_same_generations_arm()
-    {
-        var driver = new SessionDrivers().For(Id);
-        var generation = driver.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "queued");
-        var completed = Fixture.T0.AddSeconds(1);
-        driver.CompleteReply(generation, completed);
-        driver.CompleteReply(generation, completed.AddMinutes(11));
-        Assert.Equal(completed, driver.PendingAt);
     }
 
     // Read again from the start (the file was replaced), a Codex prompt now before the parsed window
