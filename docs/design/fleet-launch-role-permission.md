@@ -96,11 +96,12 @@ Proposed new names below must likewise be checked at admission.
 
 | Gate | Open ownership at the snapshot; files this plan avoids meanwhile |
 |---|---|
-| C1 | [5431][rebind] owns `fleet-launch-by-role.md`, `fleet-grants.md`, Host `AgentAuditLog.cs`, `AgentAuditRotation.cs`, and `AuditRotationTests.cs`; its follow-on accounting belongs to that lead, not a competing implementation. |
+| C1 | [5431][rebind] owns both canonical designs, Host `AgentAuditLog.cs`, `AgentAuditRotation.cs`, and `AuditRotationTests.cs`; its follow-on accounting belongs to that lead. `AgentAuditLog.cs` also has owners [3123](https://github.com/danswett/agent-bridge/pull/3123), [3124](https://github.com/danswett/agent-bridge/pull/3124), [3173](https://github.com/danswett/agent-bridge/pull/3173), [3650](https://github.com/danswett/agent-bridge/pull/3650). |
 | C2 | [5128][wide-pr] spans 474 files, including legacy grant/config/protocol docs, `AgentPolicy.cs`, `LaunchProvenance.cs`, `LaunchService.cs`, `SessionService.cs`, `RosterFields.cs`, settings and shared tests. These remain unavailable without explicit custody release, regardless of its unrelated title. |
 | C3 | Launch composition/provenance also belongs to [5441][task-profile], [4517][resume-pr], [5199][end-pr], [3463][pipe-pr], [2914][roles-pr] and [3178][roles-fix]. `AgentPipeLaunch.cs` is owned by 3463; `FleetStopCommands.cs` by 5199 and [4080][stop-pr]. |
 | C4 | `Program.cs` and `SessionService.cs` have many open owners, including [5191][queue-pr] and [5144][trust-pr]. Isolated helpers below are not permission to edit these composition roots. |
 | C5 | App settings files belong to 5144, [5156][settings-pr], [5079][read-only-pr], [5078][workspace-pr] and [4292][launch-settings-pr]. Protocol/roster docs and host config also have multiple owners; postpone shared UI/doc wiring. |
+| C6 | [3454](https://github.com/danswett/agent-bridge/pull/3454) owns `GateLaunchAudit.cs`; [4338](https://github.com/danswett/agent-bridge/pull/4338) owns `pwa\js\main.js`; [3795](https://github.com/danswett/agent-bridge/pull/3795) owns `pwa\js\fleet.js`. Audit/UI wiring waits for these releases too. |
 
 File shorthand: H = `src\AgentBridge.Host`; D =
 `src\AgentBridge.Host.Delivery\Launch`; R = `src\AgentBridge.Roster`;
@@ -149,19 +150,22 @@ Tests first: two receivers cannot overspend chosen caller budget; restart/clock
 rollback; ending does not refund spend; identical Commit/Release is a no-op.
 Depends: S4a, OPEN 1; exact process-generation exit/no-start proof releases live
 capacity, never silence. Avoids: C1/C2 shared audit/grant/launch files.
-### S5 - Attributed effect-audit adapter (290 WHOLE)
-Files: new H `FleetRoleEffectAudit.cs`; new T(H) `FleetRoleEffectAuditTests.cs`.
+### S5 - Attributed effect-audit and stop proof (360 WHOLE)
+Files: H `FleetRoleAuthorization.cs`, `AgentAuditLog.cs`, `GateLaunchAudit.cs`;
+new T(H) `FleetRoleEffectAuditTests.cs`.
 Tests first: principal/chain/request/policy version bound to intent and terminal;
-failed intent starts nothing; lost terminal remains unconfirmed, no retry.
-Depends: C1 rebind, S3/S4b, OPEN 6. Avoids: C1 and `GateLaunchAudit.cs`;
-wrap existing anchored launch/stop audit, never invent a parallel success log.
+failed intent starts nothing; lost terminal remains unconfirmed; role stop proof
+requires its exact audited process, not a fake grant ID or grant-match bypass.
+Depends: C1 rebind, S3/S4b, OPEN 6, C1/C6 custody release. Extend existing ingress,
+persisted role metadata and `Started` proof; preserve grant replay/stop behavior.
+Avoids: these owned files until release; no parallel success log. Split if >399.
 ### S6 - Local worker launch/end composition (360 WHOLE)
 Files: H `AgentPipeLaunch.cs`, `FleetStopCommands.cs`; new H
 `FleetRoleDispatch.cs`; new T(H) `FleetRoleDispatchTests.cs`.
 Tests first: recorded lead can launch/end worker without process grant; workers,
 lead targets and forged target roles refused; workspace/permission/kill gates
 rechecked just before effect; capped launches still allow authorized safe ends.
-Depends: S3-S5, S12/S13 visibility/control, OPEN 4, C2-C4 custody release.
+Depends: S3-S5, OPEN 4, C2-C4 custody release; no wired/enabled ingress yet.
 Avoids: owned files until release; grants/person paths remain unchanged.
 ### S7 - Remote role envelope and source attestation (300 WHOLE)
 Files: new P `FleetRoleAction.cs`; new H `FleetRoleRemoteAttestation.cs`;
@@ -222,7 +226,7 @@ new `pwa\test\unit\fleet-role-permission.test.mjs`.
 Tests first: authorized person toggles OFF, failed write is not success; stale
 policy/audit explicit; lineage same as desktop; host/session cannot act as person.
 Depends: S2/S5/S10/S12, OPEN 6; page/record transport uses existing person gates.
-Avoids: existing `fleet.js`, `main.js`, shared signer/roster files until S16.
+Avoids: C6 `fleet.js`/`main.js` and shared signer/roster files until S16.
 
 ### S14 - Native no-grant CLI contract (300 WHOLE)
 Files: new H `FleetRoleCommands.cs`; new T(H) `FleetRoleCommandsTests.cs`.
@@ -255,7 +259,7 @@ new `pwa\test\unit\fleet-role-permission-wiring.test.mjs`;
 Tests first: desktop/phone control reachable; authorized complete audit/seat
 projection visible, unknown explicit; kill reaches every ingress and successor;
 old-host capability mismatch refuses rather than silently treating config as live.
-Depends: S11b-S16a, C1/C2/C5 release, OPEN 6. Avoids: owned files until release.
+Depends: S11b-S16a, C1/C2/C5/C6 release, OPEN 6. Avoids owned files until release.
 Remeasure: split UI, roster and doc closure if needed; none claims partial availability.
 
 ## Completion gate
