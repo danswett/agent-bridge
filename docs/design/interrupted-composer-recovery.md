@@ -23,11 +23,17 @@ The receiving host distinguishes three occupied-composer cases:
 | Proven foreign draft | No submit, deletion or typing. Keep deferring; roster and PWA card show `lane parked: foreign draft` and the episode's original time. Preserve the existing normalized activity/error; the draft does not itself create an agent error. |
 | Unverified ownership, including no write record, mismatch or unreadable screen | No keys. Publish `state: errored` and error `{kind: not-responding, category: other, code: lane-parked, reason: composer-unverified, since: <episode time>}`. PWA session card and machine view show the error and `clear the input box at the machine`. |
 
-An episode begins when a real admitted pending delivery reaches a safe point
-and its fresh recognized composer observation blocks delivery (or is unreadable).
+Observation-only recovery wakes cover real admitted pending work and unresolved
+interrupted handoffs, including targets latched `Unconfirmed` with no followers.
+They must not depend on `HasPending`, dispatch eligibility or proving a safe point;
+the current pump's `Wake`/`Current` exclusions cannot suppress these observations.
+An episode begins when a fresh composer observation blocks that work or handoff,
+or is unreadable. Missing/unreadable evidence escalates independently of key
+eligibility; observing never grants keys, dispatch or latch release.
 Ordinary UI observations while someone drafts, without a pending delivery, do
-not start episodes. A busy target remains a normal busy deferral until a safe
-point. At that point missing proof escalates immediately, not after the old
+not start episodes unless an interrupted handoff remains unresolved. A positively
+busy target remains a normal busy deferral until a safe point; unreadable evidence
+is not positive busy proof. Missing proof escalates immediately, not after the old
 two-minute draft threshold: the owner explicitly forbids silent parking.
 
 An empty composer is a separate positive observation, not a fourth occupied case.
@@ -143,10 +149,14 @@ Queueable recovery waits for the existing safe point, not output silence,
 tool completion, elapsed time or merely an empty-looking footer.
 Never append the suffix, clear, press Escape/Ctrl+C, or bypass an unknown worker.
 
-The owner's Enter may submit only a partial message. That is NOT proof the
-whole authorized message was delivered. Keep exact full-message confirmation;
-a consumed prefix leaves the original full delivery unconfirmed and retained,
-never automatically replayed under its old or a fresh UUID. Record the accepted
+The owner's Enter may submit only a partial message, meaning a recorded prefix
+strictly shorter than the complete authorized text. That is NOT proof the whole
+message was delivered. An interruption after all text but before Enter instead
+retains normal request-bound exact full-message confirmation: confirmed complete
+delivery may become delivered, never `partial-prefix-submitted`. Without that
+confirmation it stays unconfirmed. A consumed shorter prefix leaves the original
+full delivery unconfirmed and retained, never automatically replayed under its
+old or a fresh UUID. Record the accepted
 prefix as partial recovery, once. Release only its target handoff latch after
 positive acceptance and no unresolved possible injector for that execution;
 new eligible followers may then drain without resubmitting the original.
@@ -155,10 +165,11 @@ request-bound acceptance proof stays unverified; copied text cannot settle it.
 This is a proposed explicit exception to the current restart-only Unconfirmed
 latch in `docs/message-delivery.md`, not permission under today's contract.
 That document must be amended in slice 5 after its writer window is free.
-Authenticated original-UUID status remains `unconfirmed` with the fixed reason
-`partial-prefix-submitted`; it never becomes delivered or a replayable queued
-item. Preserve status and idempotence through existing retention/expiry horizons;
-followers do not change that original outcome. Engineering must settle whether
+For strictly shorter accepted prefixes, authenticated original-UUID status remains
+`unconfirmed` with the fixed reason `partial-prefix-submitted`; it never becomes
+delivered or a replayable queued item. Preserve status and idempotence through
+existing retention/expiry horizons; followers do not change that original outcome.
+Engineering must settle whether
 adapter evidence can bind prefix acceptance before implementing latch release.
 
 Reserve the recovery attempt before Enter, keyed to the original request and
@@ -201,6 +212,18 @@ transition for already admitted items in this episode: fresh proven empty,
 normal underlying safe-point evidence and every effect fence still required.
 Only this lane error may be bypassed for that transition, never new admission,
 an unrelated agent error or consumer metadata. Default errored refusal remains.
+The observation-only path must also handle manual clearing after an unverified
+interrupted handoff, without requiring prefix acceptance. Require a fresh complete
+recognized empty composer at a normal safe point, the same execution, all fences,
+and proof the original injector can no longer act. Before releasing only that
+target's dispatch latch, durably retain the original UUID as `unconfirmed` and
+non-replayable; do not claim its text was accepted or change its delivery outcome.
+Only never-handed-off admitted followers may drain, each through normal fences.
+No followers means the drain is already empty, not that the original was delivered.
+Clear this episode's error only after that drain and an explicit recovery commit.
+Missing evidence or a failed journal write keeps the latch/error; manual clearing
+alone is insufficient. This is a second proposed latch exception for slice 5's
+canonical contract amendment, not permission under today's restart-only contract.
 
 ## Numbered implementation slices
 
@@ -252,6 +275,9 @@ Existing overlapping files below are future file lists, not current custody.
    Bind exact original attempts and acceptance, preserve partial uncertainty,
    release only the proven latch, retry never-handed-off followers at a safe
    point, and log once. Test FIFO, late consumption, no replay and no starvation.
+   Add observation-only cases for unreadable pending targets and latched handoffs
+   without followers, positive busy deferral, complete-text exact confirmation,
+   and unverified manual-clear settlement with/without followers and failed writes.
 6. **Schema and durable error, separate <=400-WHOLE cuts.** Existing
    `src/AgentBridge.Protocol/Sessions.cs`, `docs/protocol/v1-sessions.md`,
    `docs/protocol/roster.md`, session/roster vectors and
