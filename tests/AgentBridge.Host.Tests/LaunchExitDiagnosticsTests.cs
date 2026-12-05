@@ -25,7 +25,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     {
         var (result, _) = await Exit("error: secret task instructions\n"
             + "invalid --model private-model\nGITHUB_TOKEN=fixture-credential-value\n"
-            + "Bearer fixture-bearer-value\n\u001b[31mfailed\u001b[0m\n"
+            + "Bearer fixture-bearer-value\n\u001b[31mruntime failed\u001b[0m\n"
             + "ghp_abcdefghijklmnopqrstuvwxyz0123456789\n"
             + "secret task instruc\ntions", "secret task instructions", "private-model");
         var published = result.Reason + string.Join('\n', logged.Where(line => line.Contains("exited before its session registered")));
@@ -98,18 +98,18 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     }
 
     [Theory]
-    [InlineData("cobaltwillow")]
-    [InlineData("!@#$%^&*")]
-    public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output(string value)
+    [InlineData("cobaltwillow", 6)]
+    [InlineData("!@#$%^&*", 4)]
+    public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output(string value, int split)
     {
         var name = $"LAUNCH_DIAGNOSTICS_{Guid.NewGuid():N}_API_KEY";
         try
         {
             Environment.SetEnvironmentVariable(name, value);
             var spec = new StartSpec("fixture.exe", [], app);
-            var result = LaunchExitDiagnostics.Describe((5, value + (value == "cobaltwillow" ? "\ncobalt\nwillow" : "") + "\nnormal failure"),
+            var result = LaunchExitDiagnostics.Describe((5, value + "\n" + value[..split] + "\n" + value[split..] + "\nnormal failure"),
                 LaunchExitDiagnostics.PrivateWords(spec));
-            Assert.DoesNotContain(value, result);
+            Assert.DoesNotContain(value, result?.Replace("\n", ""));
             Assert.DoesNotContain("cobalt", result);
             Assert.DoesNotContain("willow", result);
             Assert.Contains("normal failure", result);
@@ -120,6 +120,10 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [Theory]
     [InlineData("Bearer \nopaquevalue", "opaquevalue")]
     [InlineData("ghp_0123456789abcdefghijk\nlmnopqrstuvwxyz", "lmnopqrstuvwxyz")]
+    [InlineData("Bearer abcdefgh\nijklmnopqrstuv", "ijklmnopqrstuv")]
+    [InlineData("GITHUB_TOKEN=\nopaquevalue", "opaquevalue")]
+    [InlineData("Authorization: Basic \nYWxpY2U6b3JjaGFyZA==", "YWxpY2U6b3JjaGFyZA==")]
+    [InlineData("Bearer abcdefgh\ntoken\nfollowingvalue", "followingvalue")]
     public async Task Wrapped_credentials_are_redacted_before_result_and_log_publication(string output, string continuation)
     {
         var (result, _) = await Exit(output + "\nnormal failure");
@@ -136,7 +140,10 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         var buffer = string.Concat(rows.Select(row => row.PadRight(columns)));
         var output = ConsoleStartup.ExitOutput(columns, buffer.Length / columns - 1, (first, count) => buffer.Substring(first, count));
         Assert.StartsWith("-----BEGIN PRIVATE KEY-----", output);
-        foreach (var text in new[] { output, "shortkeytail\n-----END PRIVATE KEY-----\nnormal failure" })
+        foreach (var text in new[] { output, "shortkeytail\n-----END PRIVATE KEY-----\nnormal failure",
+            "-----BEGIN PRI\nVATE KEY-----\nshortkeytail\n-----END PRI\nVATE KEY-----\nnormal failure",
+            "shortkeytail\n-----END PRI\nVATE KEY-----\nnormal failure",
+            "-----BEGIN\nPRIVATE KEY-----\nshortkeytail\n-----END\nPRIVATE KEY-----\nnormal failure" })
         {
             var result = LaunchExitDiagnostics.Describe((5, text), []);
             Assert.DoesNotContain("shortkeytail", result);

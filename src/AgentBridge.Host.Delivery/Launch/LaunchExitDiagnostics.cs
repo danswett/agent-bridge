@@ -19,22 +19,16 @@ internal static partial class LaunchExitDiagnostics
     public static string? Describe((int? Code, string Output) exit, string[] privateWords)
     {
         if (exit is { Code: null, Output.Length: 0 }) { return null; }
-        var output = PrivateKey().Replace(Controls().Replace(exit.Output, ""), "[redacted]");
-        output = OrphanPrivateKeyEnd().Replace(output, "[redacted]");
+        var output = string.Join('\n', Controls().Replace(exit.Output, "").Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
+        output = PrivateKey.Replace(output, "[redacted]");
+        output = OrphanPrivateKeyEnd.Replace(output, "[redacted]");
         output = UrlCredentials().Replace(output, "$1[redacted]@");
         foreach (var value in privateWords.Where(value => value.Any(c => !char.IsLetterOrDigit(c))).OrderByDescending(value => value.Length))
-        { output = output.Replace(value, "[redacted]", StringComparison.OrdinalIgnoreCase); }
-        var continuing = false;
-        var lines = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(line =>
-        {
-            // A token can wrap onto several rows; ordinary spaced error text ends that context.
-            var sensitive = Sensitive().IsMatch(line);
-            var redact = sensitive || (continuing && Continuation().IsMatch(line));
-            continuing = (redact && !sensitive) || WrappedCredential().IsMatch(line);
-            return redact ? "[redacted]" : Words().Replace(line, m => privateWords.Any(word =>
-                word.Contains(m.Value, StringComparison.OrdinalIgnoreCase)) ? "[redacted]" : m.Value);
-        }).TakeLast(MaxLines);
-        output = string.Join('\n', lines);
+        { output = Regex.Replace(output, Wrapped(value), "[redacted]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant); }
+        output = SensitiveRows.Replace(output, "[redacted]");
+        output = Words().Replace(output, m => privateWords.Any(word =>
+            word.Contains(m.Value, StringComparison.OrdinalIgnoreCase)) ? "[redacted]" : m.Value);
+        output = string.Join('\n', output.Split('\n').TakeLast(MaxLines));
         // Cut only complete UTF-8 scalars, keeping the final error rather than a banner.
         var runes = output.EnumerateRunes().ToArray();
         var bytes = 0;
@@ -46,14 +40,13 @@ internal static partial class LaunchExitDiagnostics
 
     [GeneratedRegex(@"[^\W_]+", RegexOptions.CultureInvariant)]
     private static partial Regex Words();
-    [GeneratedRegex(@"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)")]
-    private static partial Regex PrivateKey();
-    [GeneratedRegex(@"\A[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")]
-    private static partial Regex OrphanPrivateKeyEnd();
-    [GeneratedRegex(@"^\s*\S+\s*$", RegexOptions.CultureInvariant)]
-    private static partial Regex Continuation();
-    [GeneratedRegex(@"bearer\s*$|gh[pousr]_|github_pat_|sk-", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex WrappedCredential();
+    static string Wrapped(string value) => string.Join(@"\n*", value.Select(c => c == ' ' ? @"[ \n]*" : Regex.Escape(c.ToString())));
+    static readonly string KeyEnd = Wrapped("-----END ") + @"[A-Z \n]*" + Wrapped("PRIVATE KEY-----");
+    static readonly Regex PrivateKey = new(Wrapped("-----BEGIN ") + @"[A-Z \n]*" + Wrapped("PRIVATE KEY-----") + @"[\s\S]*?(?:" + KeyEnd + "|$)");
+    static readonly Regex OrphanPrivateKeyEnd = new(@"\A[\s\S]*?" + KeyEnd);
+    // A sensitive row owns all following token-only rows; ordinary spaced error text ends it.
+    static readonly Regex SensitiveRows = new(@"^[^\n]*(?:" + Sensitive() + @")[^\n]*(?:\n[ \t]*\S+[ \t]*(?=\n|$))*",
+        RegexOptions.Multiline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     [GeneratedRegex(@"(?<![\w+.-])([a-z](?:[\r\n]*[a-z0-9+.-]){0,31}[\r\n]*:[\r\n]*/[\r\n]*/)(?:[^\s/?#]|[\r\n])*@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UrlCredentials();
     [GeneratedRegex(@"token|secret|password|passwd|authorization|credential|api.?key|private.?key|connection.?string|bearer|gh[pousr]_|github_pat_|sk-|[A-Za-z0-9+/=_-]{48,}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]

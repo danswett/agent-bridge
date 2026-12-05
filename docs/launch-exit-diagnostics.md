@@ -12,9 +12,9 @@ the child exits or the launch follower releases capture; release disconnects
 the pipe and cancels observation, not the agent.
 
 Argument words and known credential values (including wrapped fragments) mask
-matching output words conservatively; complete known values, credential-shaped
-lines and their token-only continuation rows, and private-key blocks are removed
-too. The snapshot retains preceding buffer rows for redaction; orphaned key ends
+matching output words conservatively; complete known values across row wraps, credential-shaped
+lines and their token-only continuation rows (until ordinary spaced text), and private-key blocks are removed
+too, including wrapped PEM delimiters. The snapshot retains preceding buffer rows for redaction; orphaned key ends
 also redact their preceding output. URL userinfo, including console-row wraps, is replaced
 with `[redacted]` regardless of the environment variable name, preserving the
 scheme, host and path. Sanitization precedes the final line/byte bounds.
