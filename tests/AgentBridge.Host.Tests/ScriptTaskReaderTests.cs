@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -73,6 +74,17 @@ public class ScriptTaskReaderTests
         Assert.Null(Locked("O:BAG:SYD:(XA;;FA;;;" + U + ";(WIN://SYSAPPID Contains \"x\"))"));
     }
 
+    [Fact]
+    public void An_unknown_ace_kind_is_undecided_unless_it_only_applies_to_children()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        const string objectType = "00112233-4455-6677-8899-aabbccddeeff";
+        Assert.Null(Locked("O:BAG:SYD:(OA;;GW;" + objectType + ";;" + U + ")"));
+        Assert.Null(TaskAccess.CanModify("O:BAG:SYD:(OA;;GW;" + objectType + ";;" + U + ")", User, []));
+        Assert.True(Locked("O:BAG:SYD:(OA;IO;GW;" + objectType + ";;" + U + ")"));
+        Assert.False(TaskAccess.CanModify("O:BAG:SYD:(OA;IO;GW;" + objectType + ";;" + U + ")", User, []));
+    }
+
     const string Task = "<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Date>2026-11-20T08:00:00</Date></RegistrationInfo>"
         + "<Triggers><TimeTrigger><StartBoundary>2026-11-20T08:00:00</StartBoundary><Repetition><Interval>PT1M</Interval></Repetition></TimeTrigger></Triggers>"
         + "<Principals><Principal id=\"Author\"><UserId>S-1-5-21-1-2-3-1000</UserId><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"
@@ -142,6 +154,99 @@ public class ScriptTaskReaderTests
     {
         Assert.Equal([Pwsh, script], Files(Pwsh, arguments));
         Assert.Equal([WindowsPowerShell, script], Files(WindowsPowerShell, arguments));
+    }
+
+    [Theory]
+    [InlineData(@"\Slipgates\Counts", true)]
+    [InlineData(@"\Counts", true)]
+    [InlineData(@"Slipgates\Counts", false)]
+    [InlineData(@"\", false)]
+    [InlineData(@"\Slipgates\", false)]
+    [InlineData(@"\Slipgates\..\Other", false)]
+    [InlineData(@"\Slipgates\.\Other", false)]
+    [InlineData(@"\Slipgates\*", false)]
+    [InlineData(@"\Slip?ates\Counts", false)]
+    [InlineData("\\Slipgates\\Co\nunts", false)]
+    [InlineData(@"\Slipgates\\Counts", false)]
+    [InlineData(@"\Slipgates/Counts", false)]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    public void A_task_is_named_by_its_full_path_without_traversal_wildcards_or_control_characters(string? name, bool valid)
+    {
+        Assert.Equal(valid, ScriptTaskXml.ValidTaskName(name));
+        Assert.True(ScriptTaskXml.ValidTaskName("\\" + new string('a', 259)));
+        Assert.False(ScriptTaskXml.ValidTaskName("\\" + new string('a', 260)));
+    }
+
+    [Theory]
+    [InlineData(@"\..\Windows")]
+    [InlineData(@"\Microsoft\*")]
+    [InlineData(@"relative")]
+    [InlineData(@"\Slipgates\")]
+    public void An_invalid_task_name_is_refused_without_connecting_to_the_scheduler(string name)
+    {
+        var reader = new WindowsScriptTaskReader();
+        Assert.Null(reader.Definition(name));
+        Assert.Null(reader.ActionFiles(name));
+        Assert.Empty(reader.RunningEngines(name));
+        Assert.False(reader.TaskLocked(name));
+        Assert.False(reader.LoggedOnOnly(name));
+    }
+
+    [Fact]
+    public void Text_that_looks_like_markup_cannot_hash_the_same_as_real_markup()
+    {
+        var text = Task.Replace(Args, "<Arguments>&lt;b&gt;&lt;/b&gt;</Arguments>");
+        var element = Task.Replace(Args, "<Arguments><b></b></Arguments>");
+        Assert.NotEqual(ScriptTaskXml.Definition(text), ScriptTaskXml.Definition(element));
+    }
+
+    [Fact]
+    public void An_attribute_value_cannot_hash_the_same_as_an_additional_attribute()
+    {
+        var value = Task.Replace("Context=\"Author\"", "Context=\"Author&quot; extra=&quot;value\"");
+        var attribute = Task.Replace("Context=\"Author\"", "Context=\"Author\" extra=\"value\"");
+        Assert.NotEqual(ScriptTaskXml.Definition(value), ScriptTaskXml.Definition(attribute));
+    }
+
+    public sealed record RunningTask(string Path, object EnginePID);
+
+    [Theory]
+    [InlineData("not a pid")]
+    [InlineData("2147483648")]
+    public void An_unreadable_engine_is_omitted_and_every_running_task_and_collection_is_released(string pid)
+    {
+        var other = new RunningTask(@"\Other", 1);
+        var bad = new RunningTask(@"\Counts", pid);
+        var invalidCast = new RunningTask(@"\Counts", new object());
+        var good = new RunningTask(@"\counts", 42);
+        var running = new[] { other, bad, invalidCast, good };
+        var released = new List<object?>();
+        var started = DateTimeOffset.UnixEpoch;
+
+        var engines = WindowsScriptTaskReader.ReadRunningEngines(running, @"\Counts", id =>
+        {
+            Assert.Equal(42, id);
+            return new(id, started);
+        }, released.Add);
+
+        Assert.Equal([new ScriptTaskEngine(42, started)], engines);
+        Assert.Equal(new object?[] { other, bad, invalidCast, good, running }, released);
+    }
+
+    sealed class UnreadableTasks : IEnumerable
+    {
+        public IEnumerator GetEnumerator() => throw new InvalidOperationException("enumeration failed");
+    }
+
+    [Fact]
+    public void The_running_task_collection_is_released_even_when_enumeration_fails()
+    {
+        var running = new UnreadableTasks();
+        var released = new List<object?>();
+        Assert.Throws<InvalidOperationException>(() => WindowsScriptTaskReader.ReadRunningEngines(running, @"\Counts",
+            _ => throw new InvalidOperationException("no engine read expected"), released.Add));
+        Assert.Same(running, Assert.Single(released));
     }
 
     [Theory]
