@@ -71,6 +71,19 @@ public sealed class AgentLiteSender(
         }
     }
 
+    async Task WatchModeAsync(CancellationTokenSource flight, Action switchedOff, CancellationToken stopping)
+    {
+        try
+        {
+            using var tick = new PeriodicTimer(watchEvery);
+            while (await tick.WaitForNextTickAsync(stopping))
+            {
+                if (!mode.On) { switchedOff(); flight.Cancel(); return; }
+            }
+        }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+    }
+
     public async Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
     {
         if (!mode.On) { return new LiteOutcome(LiteKind.Off, "off", ""); }
@@ -118,18 +131,7 @@ public sealed class AgentLiteSender(
         using var watching = new CancellationTokenSource();
         var switchedOff = false;
         // The mode can be turned off while we wait; the receiver may already have typed the text, so that is unconfirmed.
-        var watcher = Task.Run(async () =>
-        {
-            try
-            {
-                using var tick = new PeriodicTimer(watchEvery);
-                while (await tick.WaitForNextTickAsync(watching.Token))
-                {
-                    if (!mode.On) { switchedOff = true; flight.Cancel(); return; }
-                }
-            }
-            catch (OperationCanceledException) { }
-        });
+        var watcher = Task.Run(() => WatchModeAsync(flight, () => switchedOff = true, watching.Token));
         flight.CancelAfter(ackTimeout);
         try
         {
@@ -185,11 +187,15 @@ public sealed class AgentLiteSender(
         catch (EnvelopeException) { return Unknown("lookup: " + Malformed); }
 
         using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var watching = new CancellationTokenSource();
+        var switchedOff = false;
+        var watcher = Task.Run(() => WatchModeAsync(flight, () => switchedOff = true, watching.Token));
         flight.CancelAfter(ackTimeout);
         try
         {
             var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = "", killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point) }, flight.Token);
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
+            if (switchedOff || !mode.On) { return Unknown("lookup: off"); }
             if (ack.Request != request) { return Unknown("lookup: " + BadAck); }
             switch (ack.Status)
             {
@@ -199,14 +205,16 @@ public sealed class AgentLiteSender(
                     var colon = code.IndexOf(':');
                     var outcome = colon < 0 ? code : code[..colon];
                     if (outcome == "refused" && (colon < 0 || colon == code.Length - 1)) { return Unknown("lookup: " + BadAck); }
+                    if (outcome != "refused" && colon >= 0) { return Unknown("lookup: " + BadAck); }
                     return ReceiptOutcomes.Contains(outcome) ? new LiteReceiptReply(outcome, colon < 0 ? null : code[(colon + 1)..], request) : Unknown("lookup: " + BadAck);
                 default: return Unknown("lookup: " + BadAck);
             }
         }
         catch (LitePeerOfflineException) { return Unknown("lookup: offline"); }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Unknown("lookup: " + TimedOut); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Unknown("lookup: " + (switchedOff || !mode.On ? "off" : TimedOut)); }
         catch (TimeoutException) { return Unknown("lookup: " + TimedOut); }
         catch (Exception e) when (e is not OperationCanceledException) { return Unknown("lookup: " + ChannelLost); }
+        finally { watching.Cancel(); await watcher; }
     }
 
     internal static string MachineRefusal(string? machine, string code, string reason)

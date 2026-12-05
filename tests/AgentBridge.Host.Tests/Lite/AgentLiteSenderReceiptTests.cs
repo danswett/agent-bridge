@@ -114,6 +114,68 @@ public partial class AgentLiteSenderTests
         Assert.Equal(opened, r.Link.Opened);
     }
 
+    [Theory, InlineData("off"), InlineData("caller"), InlineData("timeout")]
+    public async Task Cancelling_a_lookup_during_channel_open_closes_the_late_channel_without_sending_a_probe(string reason)
+    {
+        using var r = new Rig(); LostAck(r);
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => r.Live, () => r.Signer, OwnStatic, null,
+            reason == "timeout" ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1));
+        var request = (await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default)).Request;
+        using var caller = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var opening = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probes = 0;
+        var closes = 0;
+        r.Link.Reply = (_, ct) =>
+        {
+            entered.SetResult();
+            return RelayLiteLink.SendAfterOpenAsync(opening.Task, _ =>
+            {
+                probes++;
+                return Task.FromResult(new LiteAck("receipt", "delivered", request, 0));
+            }, _ => { closes++; closed.SetResult(); return Task.CompletedTask; }, ct);
+        };
+        var lookup = sender.ReceiptAsync(Caller, request, caller.Token);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (reason == "off") { r.Mode.On = false; }
+            if (reason == "caller") { caller.Cancel(); }
+            if (reason == "caller")
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => lookup.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            else
+            {
+                Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + (reason == "off" ? "off" : AgentLiteSender.TimedOut), request),
+                    await lookup.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            Assert.False(opening.Task.IsCompleted);
+            Assert.Equal((0, 0), (probes, closes));
+        }
+        finally
+        {
+            caller.Cancel();
+            opening.TrySetResult(42);
+            await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        Assert.Equal((0, 1), (probes, closes));
+    }
+
+    [Fact]
+    public async Task A_lookup_acknowledgement_after_messaging_turns_off_does_not_confirm_delivery()
+    {
+        using var r = new Rig(); LostAck(r);
+        var (sender, request) = await Unconfirmed(r);
+        r.Link.Reply = (_, _) =>
+        {
+            r.Mode.On = false;
+            return Task.FromResult(new LiteAck("receipt", "delivered", request, 0));
+        };
+        Assert.Equal(new LiteReceiptReply("unknown", "lookup: off", request), await sender.ReceiptAsync(Caller, request, default));
+    }
+
     [Theory, InlineData(10), InlineData(121)]
     public async Task The_request_record_lasts_as_long_as_the_original_envelope_and_no_longer(int wait)
     {
@@ -166,6 +228,27 @@ public partial class AgentLiteSenderTests
         var (sender, request) = await Unconfirmed(r, new FakeTimeProvider());
         r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", code, request, 0));
         Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + AgentLiteSender.BadAck, request), await sender.ReceiptAsync(Caller, request, default));
+    }
+
+    [Theory]
+    [InlineData("delivered:garbage"), InlineData("pending:detail"), InlineData("queued:detail")]
+    [InlineData("unconfirmed:detail"), InlineData("in-flight:detail"), InlineData("delivered:")]
+    public async Task A_colon_suffix_on_a_non_refusal_receipt_is_an_unreadable_acknowledgement(string code)
+    {
+        using var r = new Rig(); LostAck(r);
+        var (sender, request) = await Unconfirmed(r);
+        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", code, request, 0));
+        Assert.Equal(new LiteReceiptReply("unknown", "lookup: " + AgentLiteSender.BadAck, request), await sender.ReceiptAsync(Caller, request, default));
+    }
+
+    [Theory]
+    [InlineData("delivered"), InlineData("pending"), InlineData("queued"), InlineData("unconfirmed"), InlineData("in-flight")]
+    public async Task An_exact_canonical_non_refusal_receipt_preserves_the_recorded_outcome(string outcome)
+    {
+        using var r = new Rig(); LostAck(r);
+        var (sender, request) = await Unconfirmed(r);
+        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", outcome, request, 0));
+        Assert.Equal(new LiteReceiptReply(outcome, null, request), await sender.ReceiptAsync(Caller, request, default));
     }
 
     [Fact]
