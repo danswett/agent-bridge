@@ -229,9 +229,10 @@ public sealed class HostControl
     public static HostSettingsView Settings(HostSettings settings, string? name, string? folder = null)
     {
         var killed = folder is not null && settings.AgentMessaging.RemoteEnabled && !LiteKill.IsOn(folder, settings.AgentMessaging);
-        return new(settings.RemoteApproval, name, settings.Launch.RemoteFolderTrust, settings.Launch.RemoteFolderTrustDevices is { Count: > 0 } d ? d : null, settings.DevBox.KeepAwake,
+        var personTrust = settings.Launch.Enabled && settings.Launch.DefaultPersonTrust && !settings.Launch.RemoteFolderTrust && settings.Launch.RemoteFolderTrustDevices.Count == 0;
+        return new(settings.RemoteApproval, name, personTrust || settings.Launch.RemoteFolderTrust, settings.Launch.RemoteFolderTrustDevices is { Count: > 0 } d ? d : null, settings.DevBox.KeepAwake,
             settings.EscapedApproval, settings.EscapedApprovalDevices, settings.PhoneSignIn, settings.FleetShare, settings.FleetLaunchRule,
-            killed ? "off" : settings.AgentMessaging.Scope, killed ? "kill" : null);
+            killed ? "off" : settings.AgentMessaging.Scope, killed ? "kill" : null) { DefaultPersonTrust = personTrust };
     }
 
     // The relay loop reports each change of its connection here.
@@ -398,12 +399,12 @@ public sealed class HostControl
         if (request.RemoteFolderTrust is { } trust && options.ApplyRemoteFolderTrust is { } apply)
         {
             apply(trust);
-            lock (gate) { running = running with { RemoteFolderTrust = trust }; }
+            lock (gate) { running = running with { RemoteFolderTrust = trust, DefaultPersonTrust = false }; }
         }
         if (devices is not null && options.ApplyRemoteFolderTrustDevices is { } approve)
         {
             approve(devices);
-            lock (gate) { running = running with { RemoteFolderTrustDevices = devices.Count > 0 ? devices : null }; }
+            lock (gate) { running = running with { RemoteFolderTrust = running.DefaultPersonTrust ? false : running.RemoteFolderTrust, DefaultPersonTrust = false, RemoteFolderTrustDevices = devices.Count > 0 ? devices : null }; }
         }
         // So does the Dev Box keep-awake: turned off, the next pass does not run; turned on, one
         // runs now.

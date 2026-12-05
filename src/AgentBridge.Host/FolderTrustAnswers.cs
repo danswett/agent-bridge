@@ -8,11 +8,10 @@ namespace AgentBridge.Host;
 // launch.trust.answer (docs/protocol/v1-launch.md, "Folder trust"): a person answering a launched
 // agent's folder-trust question from one of their devices. Trusting a folder lets the agent run
 // what is in it, so only a person may, and only from a device of theirs:
-//   * through the relay only, on a channel from that device (SessionService refuses the op on
-//     this machine's pipe, which agents, the MCP server and the Home Assistant connector reach);
+//   * through the relay, on a channel from that device (the local App has a separate caller-guarded route);
 //   * with a command that device signed for this machine, this question and this choice;
 //   * from a device the relay lists as the PWA or the Windows app, never a machine;
-//   * and from a device a person approved at this machine (launch.remoteFolderTrustDevices):
+//   * by default from a verified pinned person, or under an explicit legacy policy from launch.remoteFolderTrustDevices:
 //     the relay's kind is what a device says it is, and anything holding the account's token
 //     (an agent on another machine, say) can make a key and say "pwa";
 //   * and only where the machine allows it (launch.remoteFolderTrust), is not read-only, and
@@ -23,6 +22,7 @@ public sealed class FolderTrustAnswers(P256KeyPair key, ISessionLauncher launche
     readonly TimeProvider time = time ?? TimeProvider.System;
     Func<IReadOnlyList<PresenceEntry>>? presence;
     public RemoteAuthorization? Trust { get; init; }
+    public Func<string, bool>? RosterPerson { get; init; }
 
     // The relay's kinds for a device a person answers from.
     static readonly HashSet<string> PersonKinds = new(["pwa", "app"], StringComparer.Ordinal);
@@ -63,8 +63,17 @@ public sealed class FolderTrustAnswers(P256KeyPair key, ISessionLauncher launche
         var signer = devices().FirstOrDefault(d => d.Id == peer);
         if (NotAPerson(signer) is { } who) { return Refused(peer, who); }
 
+        if (launcher.DefaultPersonTrust && VerifiedPerson(peer))
+        {
+            string? Authorized() => launcher.DefaultPersonTrust && VerifiedPerson(peer) && Trust?.PersonKey(request.Command.By) != false
+                ? null : "the verified person device is no longer authorized";
+            return await launcher.AnswerPersonTrustAsync(Guid.Parse(c.Request), request.Question, request.Choice == TrustProtocol.Trust, $"{signer!.Kind} {peer[..8]}", Authorized);
+        }
         return await launcher.AnswerTrustAsync(Guid.Parse(c.Request), request.Question, request.Choice == TrustProtocol.Trust, peer, $"{signer!.Kind} {peer[..8]}");
     }
+
+    public bool VerifiedPerson(string peer) => (RosterPerson?.Invoke(peer) == true
+        || Trust is { Enabled: true } trust && trust.HasRole(peer, TrustedPeerStore.Person)) && NotAPerson(peer) is null;
 
     // Why this device cannot answer by what the relay lists it as, or null for a person's device
     // connected now: shared with the questions each device is shown, so none is offered buttons
