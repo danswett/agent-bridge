@@ -640,7 +640,10 @@ controls consume that same contract; this extraction does not disable or remove 
   GitHub first once its 6-hour revalidation is due, and the 24-hour relay grace and every other rule
   above are unchanged; a press while GitHub is held re-asks the relay rather than serving a kept copy.
   Eligibility is checked again after the relay answers, so a response cannot bypass due revalidation
-  or expired grace. The existing transient-GitHub-failure exception remains: if GitHub can be asked
+  or expired grace. If the GitHub hold expires during that read, the fallback asks GitHub; if the
+  hold remains and the fresh read fails, the press reports the hold without asking the relay twice.
+  A second relay attempt follows only an intervening GitHub refusal.
+  The existing transient-GitHub-failure exception remains: if GitHub can be asked
   but gives no readable answer other than a rate limit, a still-valid kept list may answer
   without extending its freshness or starting a backoff.
   "GitHub is limiting" is said only when no source answered. **Trade-off, accepted by the owner:** a

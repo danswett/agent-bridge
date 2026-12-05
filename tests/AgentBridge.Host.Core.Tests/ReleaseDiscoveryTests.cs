@@ -169,7 +169,35 @@ public sealed class ReleaseDiscoveryTests : IDisposable
         Assert.True(held.Limited);
         Assert.Equal(Now + ReleaseDiscovery.Interval + TimeSpan.FromMinutes(10), held.RetryAt);
         Assert.Equal(2, github.Requests.Count(r => r.Url == Url));
+        Assert.Equal(2, github.Requests.Count(r => r.Url == ReleaseDiscovery.CdnList));
         Assert.Equal(ListOf("0.1.3"), await discovery.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.0", "win"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_press_asks_GitHub_when_its_hold_expires_during_a_failed_CDN_read(bool revalidationDue)
+    {
+        await GitHubAnswered();
+        time.Advance(revalidationDue ? ReleaseDiscovery.GithubRevalidateEvery : ReleaseDiscovery.Interval);
+        github.Answer = _ => new(HttpStatusCode.TooManyRequests) { Headers = { RetryAfter = new(TimeSpan.FromMinutes(10)) } };
+        using (var direct = new ReleaseDiscovery(folder, github, time, random: () => 0, cdn: false))
+        {
+            await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => direct.ReleasesAsync(Url, CancellationToken.None));
+        }
+        time.Advance(TimeSpan.FromMinutes(10) - TimeSpan.FromSeconds(1));
+        github.Answer = r =>
+        {
+            if (r.RequestUri!.AbsoluteUri == Url) { return Ok(ListOf("0.1.4"), "\"v2\""); }
+            time.Advance(TimeSpan.FromSeconds(2));
+            return new(HttpStatusCode.ServiceUnavailable);
+        };
+        using var discovery = Discovery();
+
+        Assert.Equal(ListOf("0.1.4"), await discovery.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.0", "win", pressed: true));
+
+        Assert.Equal(new[] { Url, Url, ReleaseDiscovery.CdnList, Url }, github.Requests.Select(r => r.Url));
+        Assert.Equal(ReleaseDiscovery.Sources.GitHub, discovery.Source);
     }
 
     [Fact]

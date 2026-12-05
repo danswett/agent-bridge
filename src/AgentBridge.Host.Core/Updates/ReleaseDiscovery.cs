@@ -191,6 +191,8 @@ public sealed partial class ReleaseDiscovery : IDisposable
             {
                 var (fresh, freshAge, freshRefused) = await AskCdnAsync(floor, installed, channel!, prereleases, cancellationToken, PressCdnOldest);
                 now = time.GetUtcNow();
+                holding = state.NotBefore is { } retry && now < retry;
+                press = pressed && !holding;
                 revalidate = GitHubRevalidationDue(state, now);
                 if (!RelayAllowed(state, now, holding)) { fresh = null; freshRefused = "GitHub revalidation or the relay grace deadline was reached"; }
                 if (fresh is not null && freshAge is { } freshBy && Readable(fresh, read, out var freshList))
@@ -201,6 +203,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
                     return freshList;
                 }
                 log?.Invoke($"update check: the CDN's fresh list was not used for the pressed check, as {freshRefused ?? "it could not be read"}; {(holding ? "GitHub is not asked again yet" : "asking GitHub")}");
+                if (holding) { throw Held(state); }
             }
             if (cached && now < state.FreshUntil && (!holding || state.Source == Sources.Cdn))
             {
