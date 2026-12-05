@@ -23,15 +23,18 @@ public sealed class EcdsaEnvelopeSigner(ECDsa key) : IEnvelopeSigner
 // acted on until `Verify` returns.
 public sealed class UnverifiedEnvelope
 {
+    readonly byte[] bodyBytes, signature;
+
     internal UnverifiedEnvelope(byte[] bodyBytes, byte[] signature, EnvelopeBody body)
     {
-        BodyBytes = bodyBytes;
-        Signature = signature;
+        this.bodyBytes = bodyBytes;
+        this.signature = signature;
         Body = body;
     }
 
-    public byte[] BodyBytes { get; }
-    public byte[] Signature { get; }
+    // Keep verification bound to the bytes from which Body was parsed.
+    public byte[] BodyBytes => bodyBytes.ToArray();
+    public byte[] Signature => signature.ToArray();
     public EnvelopeBody Body { get; }
 
     public const int MaxSkewSeconds = 120;
@@ -46,10 +49,10 @@ public sealed class UnverifiedEnvelope
     public VerifiedEnvelope Verify(ReadOnlySpan<byte> hostSignPoint, long nowSeconds)
     {
         if (!P256.IsPoint(hostSignPoint)) { throw new EnvelopeException(Refusal.Point, "hostSign"); }
-        if (!P256.Verify(hostSignPoint, AgentCommandFraming.AgentCommand(BodyBytes), Signature)) { throw new EnvelopeException(Refusal.Signature, "sig"); }
+        if (!P256.Verify(hostSignPoint, AgentCommandFraming.AgentCommand(bodyBytes), signature)) { throw new EnvelopeException(Refusal.Signature, "sig"); }
         if (nowSeconds >= Body.ExpiresAt) { throw new EnvelopeException(Refusal.Lifetime, "expiresAt"); }
         if (Body.IssuedAt > nowSeconds + MaxSkewSeconds) { throw new EnvelopeException(Refusal.Lifetime, "issuedAt"); }
-        return new VerifiedEnvelope(Body, BodyBytes);
+        return new VerifiedEnvelope(Body, bodyBytes);
     }
 }
 
@@ -58,6 +61,13 @@ public sealed class UnverifiedEnvelope
 // SentAtIgnored says one was given and failed the check. It orders and prints; nothing else may read it.
 public sealed record VerifiedEnvelope(EnvelopeBody Body, byte[] BodyBytes, long? SentAt = null, bool SentAtIgnored = false)
 {
+    readonly byte[] bodyBytes = BodyBytes.ToArray();
+    public byte[] BodyBytes
+    {
+        get => bodyBytes.ToArray();
+        init => bodyBytes = value.ToArray();
+    }
+
     // Authenticated-channel metadata, not signed authority. The receiver journal still grants or demotes.
     public string RequestedPriority { get; init; } = "normal";
     public string? PriorityReason { get; init; }

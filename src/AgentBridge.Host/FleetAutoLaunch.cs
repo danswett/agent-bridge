@@ -8,31 +8,94 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
-public sealed record FleetPlacementQuery(string Workspace, string Agent, string? Model, string? Effort, string? Context);
+public sealed record FleetPlacementQuery(string Workspace, string Agent, string? Model, string? Effort, string? Context,
+    string? LaunchProfile = null, string? Permissions = null);
 
 public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials credentials, ILiteMode mode,
-    AgentAuditLog audit, LaunchRequestStore? requests, Func<FleetPlacementQuery, Task<FleetPlacementCandidate>> local,
-    Func<AgentCredential, FleetLaunchInput, Task<FleetLaunchReceipt>> dispatch, TimeProvider? clock = null, Action<string>? log = null)
+    AgentAuditLog audit, LaunchRequestStore? requests, Func<FleetPlacementQuery, CancellationToken, Task<FleetPlacementCandidate>> local,
+    Func<AgentCredential, FleetLaunchInput, Task<FleetLaunchReceipt>> dispatch, TimeProvider? clock = null, Action<string>? log = null,
+    CancellationToken stopping = default) : IAsyncDisposable
 {
     public const string Op = "fleet.placement";
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly AgentLimits probes = new(), attempts = new(readsPerOriginPerMinute: 6);
     readonly LocalApi.RefusalAudits refusals = new(clock ?? TimeProvider.System);
+    readonly object discoveryGate = new();
+    readonly CancellationTokenSource shutdown = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+    Task? localWorker, disposal;
     static readonly FleetLoadLimits Limits = new(100, 0, 1, 15, true);
+
+    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentLaunchGrant inbound)
+    {
+        var agent = offered.Agents.SingleOrDefault(a => a.Id == query.Agent);
+        return available && offered.Busy is null && agent is not null
+            && (query.Permissions is null or "ask" || query.Permissions == "allowAll" && inbound.AllowAllLaunch)
+            && (query.Agent == "agency"
+                ? (agent.Profiles ?? []).Any(p => inbound.Profiles.Contains(p) && (query.LaunchProfile is null || query.LaunchProfile == p))
+                : query.LaunchProfile is null or "default")
+            && (query.Model is null || agent.Models.Contains(query.Model))
+            && (query.Effort is null || agent.Efforts.Contains(query.Effort))
+            && (query.Context is null || agent.Contexts.Contains(query.Context));
+    }
 
     internal static void Restore(LaunchRequestStore? requests)
     {
         foreach (var row in requests?.All().Where(r => !r.Finished) ?? []) { requests!.Fail(row.Id, "unconfirmed"); }
     }
 
-    public Task<FleetPlacementCandidate> ProbeAsync(LiteChannel channel, JsonElement data)
+    Task<FleetPlacementCandidate> ProbeLocalAsync(FleetPlacementQuery query, CancellationToken ct)
+    {
+        lock (discoveryGate)
+        {
+            if (disposal is not null || shutdown.IsCancellationRequested) { throw new OperationCanceledException("fleet placement stopped"); }
+            ct.ThrowIfCancellationRequested();
+            if (localWorker is { IsCompleted: false }) { throw new InvalidOperationException("fleet placement discovery busy"); }
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, shutdown.Token);
+            var token = linked.Token;
+            var worker = Task.Run(async () =>
+            {
+                using (linked)
+                {
+                    token.ThrowIfCancellationRequested();
+                    return await local(query, token);
+                }
+            });
+            localWorker = worker;
+            _ = worker.ContinueWith(failed => log?.Invoke($"fleet placement discovery failed: {failed.Exception!.GetBaseException().GetType().Name}"),
+                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            // A cancelled waiter must not release the slot while synchronous discovery is still blocked.
+            return worker.WaitAsync(token);
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        lock (discoveryGate) { return new(disposal ??= DrainAsync(localWorker)); }
+    }
+
+    async Task DrainAsync(Task? worker)
+    {
+        try
+        {
+            await shutdown.CancelAsync();
+            // Worker faults are observed and logged above, including after its caller timed out.
+            if (worker is not null) { await worker.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        }
+        finally { shutdown.Dispose(); }
+    }
+
+    public async Task<FleetPlacementCandidate> ProbeAsync(LiteChannel channel, JsonElement data, CancellationToken ct = default)
     {
         if (!mode.On || channel.Untrusted is not null || !probes.CheckRead(channel.PeerId).Allowed)
         { throw new InvalidOperationException("fleet placement probe refused"); }
         var query = data.Deserialize<FleetPlacementQuery>(ProtocolJson.Options);
         if (query is null || !FleetLaunchOffers.IsLabel(query.Workspace) || !LaunchProtocol.Agents.Contains(query.Agent))
         { throw new ArgumentException("invalid placement query"); }
-        return local(query);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+        var candidate = await ProbeLocalAsync(query, linked.Token);
+        linked.Token.ThrowIfCancellationRequested();
+        return candidate;
     }
 
     public async Task<FleetLaunchReceipt> RunAsync(AgentCredential caller, FleetLaunchInput input)
@@ -56,6 +119,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
         }
         try
         {
+            if (disposal is not null || shutdown.IsCancellationRequested) { return Refuse("unavailable"); }
             if (!mode.On) { return Refuse("kill-switch"); }
             FleetGrantLaunch.Subject(credentials, link.Account, link.Self, caller);
             if (!attempts.CheckRead(credentials.PrincipalOf(caller)).Allowed) { return Refuse("policy"); }
@@ -70,22 +134,25 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             var roster = link.AuthenticatedPresence;
             if (string.IsNullOrWhiteSpace(account) || !Wire.IsDeviceId(self) || roster is null)
             { return Refuse("target-offline"); }
-            var query = new FleetPlacementQuery(input.Workspace, input.Agent, input.Model, input.Effort, input.Context);
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var query = new FleetPlacementQuery(input.Workspace, input.Agent, input.Model, input.Effort, input.Context,
+                input.LaunchProfile, input.Permissions);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, shutdown.Token);
             async Task<FleetPlacementCandidate> Observe(string id)
             {
                 deadline.Token.ThrowIfCancellationRequested();
                 var started = time.GetUtcNow();
-                var candidate = id == self ? await local(query) : (await link.RequestAsync(id, account, Op,
+                var candidate = id == self ? await ProbeLocalAsync(query, deadline.Token) : (await link.RequestAsync(id, account, Op,
                     JsonSerializer.SerializeToElement(query, ProtocolJson.Options), deadline.Token))
                     .Deserialize<FleetPlacementCandidate>(ProtocolJson.Options) ?? throw new JsonException("missing placement evidence");
+                deadline.Token.ThrowIfCancellationRequested();
                 // Peer sample age uses one peer clock; include the full round trip on the source clock.
                 if (id != self && candidate is { Load: { } load, Eligibility: { } eligibility } && load.ObservedAt <= eligibility.ObservedAt)
                 { candidate = candidate with { Load = load with { ObservedAt = started - (eligibility.ObservedAt - load.ObservedAt) },
                     Eligibility = eligibility with { ObservedAt = started } }; }
                 return candidate;
             }
-            bool Current() => mode.On && credentials.IsLive(caller) && account == link.Account && self == link.Self
+            bool Current() => disposal is null && !shutdown.IsCancellationRequested && mode.On && credentials.IsLive(caller) && account == link.Account && self == link.Self
                 && ReferenceEquals(roster, link.AuthenticatedPresence);
             var hosts = roster.Presence.Where(p => p.Kind == "host").Select(p => p.Id).Append(self).Distinct(StringComparer.Ordinal).ToArray();
             var candidates = new List<FleetPlacementCandidate>();

@@ -141,7 +141,11 @@ come from `github.com` and must match the listed digest, and an older release ne
 one. This is the same class of risk as the relay withholding an update. It relaxes this document's
 "a compromised CDN cannot renew freshness" rule only inside that grace, and only when GitHub's own policy read fails.
 
-**The signed anchor** (slices 2 and 3 below) stays the real fix and removes this path.
+**The signed anchor** (slices 2 and 3 below) stays the proposed real fix. [halt-list-signing.md](halt-list-signing.md)
+([#3893](https://github.com/danswett/agent-bridge/issues/3893)) compares this accepted existing-signer direction with an
+unapproved pinned-key v2 alternative; it does not replace the no-new-key decision. The owner's
+[Later hold](https://github.com/danswett/agent-bridge/pull/3934#issuecomment-7107227181) keeps the digest path and 72-hour cap
+in place; no signing implementation or activation is authorized.
 
 ## Choice: A, signed browser-download policy, with a fixed current anchor
 
@@ -296,7 +300,9 @@ No key rotation/new key or relay deployment is authorized by this design.
 
 **Where sequences live.** The client's highest accepted sequence lives in its
 installation state beside `release-discovery.json`, under the same lock. Lost or
-replaced state is a new install: no anchor, at most six hours of exposure. The
+replaced state is a new install: no anchor, at most six hours of exposure. Malformed state counts as lost, a
+state file with the same property twice (two `win/prerelease` floors) included, rejected as the policy body's parser rejects it: the
+verdict is `Unavailable` and a later verified policy starts the install over, never an exception out of the check (#3701). The
 publisher's sequence is the anchor's own verified sequence plus one, never a
 counter reset, so clients that reject lower sequences cannot be locked out.
 

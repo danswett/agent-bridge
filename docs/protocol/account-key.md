@@ -55,6 +55,16 @@ retain the signed history record alongside the singleton, wraps and any replacem
 records, using section 5's staging/cutover contract. This grants no quota exemption:
 if retention or atomic publication cannot fit, refuse publication, never prune history.
 
+**Pending owner decision: history budget.** The fail-closed proposed ceiling is
+65,536 bytes per account for ALL retained history wrappers combined, measured as
+their stored UTF-8 wire bytes plus any charged storage overhead. Rotations do not
+reset it. This is part of, not extra to, the 1 MiB account quota; the singleton,
+wraps, records and staged replacements must also fit that quota before cutover.
+No compaction, checkpoint, eviction or fresh genesis may bypass a retained pin.
+At either limit, fence sync writes, keep cache/edits and show "Not fully synced";
+roster removals themselves MUST NOT be blocked by sync storage exhaustion.
+Activation stays OFF until the owner accepts this ceiling or a reviewed replacement.
+
 Persist the accepted manifest hash/chain, roster frontier and generation durably.
 Accept only the current verified frontier and a chain extending the pinned manifest;
 same body is idempotent, a rollback, fork or different genesis refuses. A new device
@@ -68,10 +78,18 @@ against that link, and verify every manifest signature and presence assertion ag
 its named verified historical roster frontier. Historical issuers need authority at
 that frontier; the current issuer still must be ACTIVE now. Thus a device pinned at
 M0 can verify M2 through retained M1 even while the publishing device is offline.
+Successive links MUST have non-regressing roster frontiers: in the independently
+verified roster DAG, every predecessor head must equal or be an ancestor of a
+successor head, within the same account/generation. Equal frontiers are allowed.
+Check EVERY adjacent link, including the link from the protected pin's retained
+frontier, not just historical heads' membership in the latest DAG. Missing ancestry,
+an incomparable branch or a regression refuses; relay ordering is not ancestry.
+Adjacent-frontier enforcement remains an unimplemented activation prerequisite.
 A missing, unavailable or invalid predecessor, a cycle, or reaching genesis before
-the pin fails closed to the existing roster re-verification path in devices.md:
+the pin fails closed to roster re-verification in [devices.md](devices.md):
 keep the pin, authenticated cache and pending edits, show "Not fully synced", and
 accept no newer manifest. Never silently re-pin or let the relay supply a new anchor.
+The quiet state is defined in [session-order-roaming.md section 6](../design/session-order-roaming.md#6-quiet-states-s2-to-s4-with-sync).
 After a roster change, reconcile its verified history and authorize a successor manifest
 at the new frontier. Additions may retain the key/id; ANY removal requires section 5.
 Relay versions/timestamps alone prove neither authenticity nor freshness. Withholding
@@ -100,6 +118,8 @@ alone or a replay from another channel cannot establish a pin. No available hold
 keep local edits and "Waiting for another of your devices"; invalid or unprovable
 state keeps "Not fully synced". This exchange and its durable no-replacement guard
 are activation prerequisites, not implemented or proved by the primitive vectors.
+Recheck both exact ACTIVE admissions, the channel binding and current frontier at
+commit after any asynchronous work; a changed roster/channel restarts the exchange.
 
 ## 3. Record keys
 
@@ -111,6 +131,44 @@ The sealed-record header/AAD remains [order-records.md section 2](order-records.
 Use fresh random 12-byte nonces, never counters as nonces; retries resend identical
 sealed bytes. Rotate before 2^20 seals per record key across all devices (durable
 budget required before activation); wrap, record, channel and command keys are separate.
+
+### 3.1 Shared seal accounting (activation prerequisite)
+
+For each exact account/generation/epoch/kind/id, keep durable per-writer reservation
+high-waters `C[w]`, keyed by device id AND add-entry hash, initially zero. Reserve
+the next positive counter durably BEFORE every AES-GCM encryption attempt. Crashes,
+abandoned ciphertexts and losing CAS attempts consume reservations; resending identical
+sealed bytes does not. Header counter (order-records.md section 2) is that reservation,
+not the number of successful relay puts. Merge authenticated observations by per-writer
+maximum; `S = sum(C[w])`, including departed writers, never the latest header alone.
+Floors never decrease on rollback, restore, deletion or a successor retaining the key.
+
+The retained sealed-record counter floors have this SAME epoch scope. A fresh
+independently authorized key/id starts a new reservation high-water and reader floor
+at zero, so its first seal has header counter 1; never compare it with another
+epoch's floor. Retain the old epoch's floors under their old scope, never clear or
+reuse them. For example, with writer floor 10 in epoch A, the first seal in epoch B
+at counter 1 is not backward; an A object at counter 9 still refuses against A's
+floor 10 even under A's key. Equal-counter rereads in the primitive are unchanged;
+section 5's epoch-admission fence rejects ALL old-epoch objects as current state
+after cutover, including a replay at counter 10. Floors alone do not admit an epoch.
+
+**Pending owner decision: conservative offline allocation.** Freeze the `N > 0`
+exact ACTIVE person admissions at the verified frontier of the manifest introducing
+the epoch. Each gets at most `B = floor((2^20 - 1) / N)` reservations for each record
+key, so even unseen concurrent reservations total at most `N * B < 2^20`.
+An added admission may read but cannot seal under that epoch; rotate to include it.
+Never redistribute an unused/departed share. Counter/storage loss or uncertain
+reservation state fences that writer until a fresh epoch; no reset under the same key.
+Before exceeding a share, rotate via section 5 (also for budget-only rotation).
+Known maxima alone cannot authorize an offline seal without its fixed share.
+
+These are conforming-writer bounds, not protection against a malicious key holder:
+the shared AES key lets it seal without reporting or forge another writer's header.
+An observed counter/share violation fences sync and requires fresh-key cutover; it
+does not prove earlier unseen usage was bounded. Activation remains OFF pending
+owner acceptance of the allocation/read-only-addition policy AND this threat limit,
+or a separately reviewed stronger scheme. No primitive or relay CAS enforces it today.
 
 ## 4. Per-device wrap
 
@@ -157,8 +215,15 @@ Stage durably and atomically publish the manifest, replacement records and wraps
 crashes resume staging, never expose a mixed epoch or reopen old-epoch writes.
 Until complete, reads use the last authenticated cache, edits queue, writes stay fenced.
 The relay admission/cutover contract MUST reject old-epoch puts, including in-flight
-ones, at commit; clients independently reject old epochs and removed writers, maintain
-sealed-record counter/predecessor floors, and rebase pending edits only onto the winner.
+ones, at commit; clients independently reject old epochs and removed writers. At the
+atomic cutover, select fresh counter floors for the verified winning epoch while
+retaining every old epoch's floors in its own scope (section 3.1); never reset floors
+on a successor retaining the key/id. Preserve the last authenticated sealed-object
+hash across cutover as the predecessor of its replacement, not a zero predecessor.
+Maintain this counter/predecessor state durably and rebase pending edits only onto
+the winner. Epoch-scoped floor selection and its transactional storage remain
+unimplemented activation prerequisites; the RecordSeal primitives accept only
+caller-supplied per-writer maps, not an epoch transition.
 AccountRecords.cs currently has only per-object CAS: it does NOT implement this fence,
 transaction or authentication. Their wire/storage slice is a hard activation prerequisite.
 
@@ -179,6 +244,13 @@ cover context substitution, label separation, corruption, sizes and commitment.
 The successor example retains the key/id but changes frontier/hash and refreshes the
 wrap; the old wrap fails under the successor. Presence challenge and a `presence=key`
 wrapper are included; WebAuthn assertion verification remains the roster suite's job.
-The read-only primitive replay uses [pwa/js/account-key.js](../../pwa/js/account-key.js); the committed vectors stay unchanged.
+The read-only primitive replay uses [pwa/js/account-key.js](../../pwa/js/account-key.js);
+all pre-existing vectors stay unchanged.
+The additive `activation` vectors use the test-local generator in
+`pwa/test/unit/account-key-activation-fixture.mjs`, replayed by account-key.test.mjs
+(`UPDATE_PROTOCOL_VECTORS=1` appends only that section). They cover history locators,
+an M0-to-M2 walk and first-pin reference transitions. The reference transitions
+consume already-authenticated channel/roster inputs; they do not prove transport,
+protected storage, ancestry enforcement or sync integration in production.
 Roster policy, transactional cutover, storage protection and nonce budgets are NOT
 proved by these primitive vectors; each needs implementation tests before activation.

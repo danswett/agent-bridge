@@ -32,9 +32,10 @@ public sealed class LaneCompositionTests : IDisposable
     public LaneCompositionTests() => Directory.CreateDirectory(root);
     public void Dispose() => Directory.Delete(root, true);
 
-    LaneComposition Create(Func<DeliveryJournal>? openPriority = null) => new(
+    LaneComposition Create(Func<DeliveryJournal>? openPriority = null, bool recover = false) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flag },
-        () => kill, new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open, openPriority ?? open);
+        () => kill, new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open, openPriority ?? open,
+        recovery: recover ? _ => (() => true, () => false) : null);
 
     static DeliveryJournal Memory() => new(new byte[32], _ => { }, _ => { });
     static DeliveryHeader Header(string id) => new("owner:user", id, null, DateTimeOffset.UnixEpoch, "normal", 0);
@@ -110,6 +111,40 @@ public sealed class LaneCompositionTests : IDisposable
         flag = false;
         Assert.False(lane.ReadQueue("t").Available);
         Assert.Equal(1, opens);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Queue_reads_survive_real_journal_restart_without_opening_or_changing_delivery_state(bool missingPayload)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var saved = new DeliveryQueueItem(Guid.NewGuid(), "t", "t", new("user"), "first line second line",
+            "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow());
+        using (var original = Create(recover: true))
+        {
+            Assert.Equal(DeliveryOfferState.Queued, original.Offer(saved.Request, "t", saved.Sender,
+                saved.Body, () => true, preview: "first line", durable: saved).State);
+            Assert.True(original.ReadQueue("t").Durable);
+            Assert.Equal("first line", Assert.Single(original.ReadQueue("t").Messages).Preview);
+        }
+        if (missingPayload) { File.Delete(Path.Combine(root, "delivery-queue", saved.Request.ToString("N") + ".bin")); }
+        var journal = Path.Combine(root, "delivery.jsonl");
+        var before = File.ReadAllBytes(journal);
+        using var restarted = Create(recover: true);
+        Assert.False(restarted.ReadQueue("t").Available);
+        Assert.Equal(LaneStatus.Ready, restarted.Resolve().Status);
+        var queue = restarted.ReadQueue("t");
+        Assert.Equal(!missingPayload, queue.Durable);
+        Assert.Equal(before, File.ReadAllBytes(journal));
+        if (missingPayload) { Assert.Empty(queue.Messages); return; }
+        Assert.Equal((saved.Request.ToString("D"), saved.Body),
+            (Assert.Single(queue.Messages).Request, queue.Messages[0].Preview));
+        Assert.Equal(saved.Body, Assert.Single(restarted.ReadQueue("t", request: saved.Request.ToString("D")).Messages).Text);
+        Assert.Equal(DeliveryOfferState.Queued, restarted.Status(saved.Request, "t", saved.Sender)!.State);
+        Assert.Equal(before, File.ReadAllBytes(journal));
+        flag = false;
+        Assert.False(restarted.ReadQueue("t").Available);
     }
 
     [Fact]

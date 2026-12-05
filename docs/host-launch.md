@@ -84,7 +84,13 @@ providing this URL does not itself establish that an HA agent credential is avai
 
 ## Terminal process isolation
 
+For incident triage, see [Distinguishing a terminal-wide incident from a host incident](runbooks/session-terminal-crash.md).
+
 Windows launches, restore and `fleet.resume` use `conhost.exe -ForceNoHandoff`, never shared Terminal.
+Fake-process launch-flow coverage pins all three routes' pre-start production command planner
+to the dedicated conhost command. Separate planner tests pin visibility and exact native and
+npm/batch client commands for both visibility settings. Neither test runs the Windows process
+creation path or qualifies live process isolation.
 The bootstrap authenticates both pipe ends, preserves commands/cwd/environment/titles, and suspends the client until its startup record is published.
 Pipe connection waits never lock discovery; only client creation through startup-record publication delays a scan, without locking existing session state. Console exit cancels startup, with no fallback. The bootstrap exits immediately after registration and resuming its client; it never waits for a launcher or owns a session job, so launcher handoffs survive and the bootstrap does not pin the app package for the session's lifetime.
 Machine setting: `launch.hiddenConsole` (default true; a person at the machine can run `agent-bridge-host config set launch.hiddenConsole false` and restart the host for visible consoles). CLI sign-in stays visible.
@@ -144,8 +150,9 @@ once it is seen running and then gone, the usual 60-second drop applies. The lau
 replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
 `busy`; the handler writes an audit row for each request it evaluates (none for a remembered repeat; if the row cannot be written a
 refusal is still answered, and one made before the launcher is then recorded nowhere). Only the caller needs a recorded role. The other conditions on the session resumed are in
-[agent-resume.md](design/agent-resume.md). Today no session can call it: the host issues no session the
-`read+reply+launch` scope it requires.
+[agent-resume.md](design/agent-resume.md). A person's ticked new supported launch can now receive the required
+`read+reply+launch` scope at depth 0, but default-empty `agents.resume.roles` keeps resume off and on HOLD until trusted
+own-lane enforcement exists. No enabling step is supplied.
 
 ## Answering `launch.options` without a sessions scan of its own (#1527)
 

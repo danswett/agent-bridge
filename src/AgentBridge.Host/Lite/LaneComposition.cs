@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
@@ -8,7 +9,7 @@ using System.Text.Json;
 
 namespace AgentBridge.Host.Lite;
 
-internal enum LaneStatus { Off, Refused, Ready }
+internal enum LaneStatus { Off, Refused, Ready, Stopped }
 
 internal readonly record struct LaneResolution(LaneStatus Status, DeliveryLaneScheduler? Scheduler = null, string? Reason = null);
 
@@ -40,6 +41,7 @@ internal sealed class LaneComposition : IDisposable
     ITimer? recoveryWake;
     bool disposed;
     DeliveryLaneScheduler? scheduler;
+    Func<bool>? pumpAccepting;
     string? refusal;
     int draining;
 
@@ -59,7 +61,7 @@ internal sealed class LaneComposition : IDisposable
         this.openQueue = openQueue ?? (() => new DeliveryQueueStore(folder));
         Time = time ?? TimeProvider.System;
         TypingRate = new(Time);
-        this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log));
+        this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log, Time));
         // Option A: fresh authority/quota each host run; old run files remain audit evidence only.
         this.openPriority = openPriority ?? (() => new DeliveryJournal(Path.Combine(folder, "priority", Guid.NewGuid().ToString("N"), "diagnostics-journal.jsonl"), log));
     }
@@ -83,6 +85,9 @@ internal sealed class LaneComposition : IDisposable
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
 
+    internal void ObservePump(Func<bool> accepting) { lock (sync) { pumpAccepting = accepting; } }
+    internal bool Accepting { get { lock (sync) { return pumpAccepting?.Invoke() != false; } } }
+
     public LaneResolution Resolve()
     {
         if (!Enabled()) { return new(LaneStatus.Off); }
@@ -90,8 +95,9 @@ internal sealed class LaneComposition : IDisposable
         lock (sync)
         {
             if (disposed) { return new(LaneStatus.Refused, null, "lane delivery is disposed"); }
-            if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
             if (scheduler is not null) { return new(LaneStatus.Ready, scheduler); }
+            if (!Accepting) { return new(LaneStatus.Stopped, null, "the lane pump is stopped"); }
+            if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
             try
             {
                 journal = open();
@@ -100,7 +106,7 @@ internal sealed class LaneComposition : IDisposable
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), QueueStore = queue, BatchDispatch = true };
+                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), QueueStore = queue, BatchDispatch = true, TargetFailure = Screens.TargetFailure };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
                 ready = scheduler;
@@ -123,12 +129,27 @@ internal sealed class LaneComposition : IDisposable
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
-        string? preview = null, DeliveryQueueItem? durable = null)
+        string? preview = null, DeliveryQueueItem? durable = null,
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null)
     {
-        if (Resolve() is not { Status: LaneStatus.Ready, Scheduler: { } lane })
-        { return new(DeliveryOfferState.Refused, $"Target {target}: lane delivery is not available."); }
-        // The scheduler keeps this predicate for every later fence, so it must carry the switches too.
-        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver, preview, durable);
+        var resolved = Resolve();
+        if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
+        {
+            var reason = resolved.Status == LaneStatus.Stopped ? "the lane pump is stopped" : "lane delivery is not available";
+            return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.",
+                resolved.Status == LaneStatus.Stopped ? LiteCodes.LaneStopped : null);
+        }
+        var stopped = false;
+        bool Admit()
+        {
+            stopped = !Accepting;
+            return !stopped;
+        }
+        // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.
+        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
+            preview: preview, durable: durable, dispatch: dispatch, verifiedPrincipal: verifiedPrincipal, admitting: Admit);
+        if (stopped && status.State == DeliveryOfferState.Refused)
+        { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted.", LiteCodes.LaneStopped); }
         if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
         return status;
     }
@@ -192,8 +213,14 @@ internal sealed class LaneComposition : IDisposable
 
     public bool HasPending(string session) => Built?.HasPending(session) == true;
 
-    public SessionQueue ReadQueue(string session) =>
-        Enabled() ? Built?.ReadQueue(session) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
+    internal QueueDeferral? ReadDeferral(string session)
+    {
+        var deferral = Built?.ReadDeferral(session);
+        return deferral is not null && Enabled() ? deferral : null;
+    }
+
+    public SessionQueue ReadQueue(string session, string? cursor = null, string? request = null) =>
+        Enabled() ? Built?.ReadQueue(session, cursor, request) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
 
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
 

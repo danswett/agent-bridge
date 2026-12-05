@@ -80,6 +80,7 @@ public static class DurableMessageAdmission
         if (!P256.IsPoint(signingKey) || der is null || !P256.IsLowS(der.Value.S) ||
             !P256.Verify(signingKey!, frame, signature))
         { throw new CapsuleException("signature"); }
+        if (deviceProof.Length != SHA256.HashSizeInBytes) { throw new CapsuleException("device-proof"); }
         var expected = DeviceProof(target, senderKey!, claim);
         if (!CryptographicOperations.FixedTimeEquals(expected, deviceProof))
         { throw new CapsuleException("device-proof"); }
