@@ -6,7 +6,7 @@ Thank you for trying Slipgates early. This page is the whole guide: what it is, 
 it, what is rough, what we collect, and how to reach us.
 
 **Invitations remain on hold.** The setup steps below describe existing Windows capabilities
-on [main at 30cfbfd64](https://github.com/danswett/agent-bridge/commit/30cfbfd64c9fdd0673c7ba78ba43a04fffc6237c),
+on [main at 35718467d](https://github.com/danswett/agent-bridge/commit/35718467de461114a7bc702c40cc6f15e9f9d6da),
 not a cleared invitation build or a completed first-run wizard. Use them only for an explicitly
 approved test. Final invitation instructions await setup and release clearance; the real-report
 and optional-diagnostics holds below are unchanged. No fleet checkout or Home Assistant setup is
@@ -64,15 +64,17 @@ These are your actions at the PC, not commands for an agent to execute.
    keep their old hooks. Resolve hook trust yourself, including Codex's hook-trust prompt.
    Unreadable/foreign hooks, custom homes or a read-only legacy installation may block setup;
    do not overwrite unrelated configuration or bypass the refusal.
-4. Approve a folder for bridge launches separately from CLI folder trust and permission mode.
-   This snapshot still requires a terminal command, not an in-app folder picker. In a terminal
-   you opened yourself, replace the example with your intended project folder:
+4. In **Settings > Project folders**, choose **Add folder...**, select your project, then
+   confirm **Approve folder**. Only that exact folder is approved, not its subfolders. If the
+   control is unavailable, follow its status guidance; the existing command-line alternative,
+   in a terminal you opened yourself, is:
 
    ```powershell
    & "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" workspace add 'C:\path\to\project' --label Project
    ```
 
-   Restart the host from Settings as requested. Folder approval does not grant CLI folder/hook
+   Use **Settings > Host on this machine > Restart** when safe, then reload launch choices.
+   Existing sessions are not restarted. Folder approval does not grant CLI folder/hook
    trust or bypass permissions. Answer those prompts yourself; remote folder-trust answering is
    off by default and needs a separate person/device opt-in.
 5. In Settings' verification section, choose **Load launch choices**, select **Agent to test**
@@ -114,6 +116,148 @@ acceptance remain follow-on work, not capabilities promised by this guide.
 Installed the app earlier from `danswett.github.io/agent-bridge/app/`? Open the new address,
 install it again and sign in again: the old copy's sign-in and settings do not move across.
 What you lose and what to do is in [the address move notes](app-domain.md#if-you-installed-the-app-from-the-old-address).
+
+## Messaging, roster, launching and ending
+
+These are the capabilities on the main commit linked above, not proof that your installed
+build has them. Use the verification steps above; report a missing control or refusal.
+Configuration changes, grants, permission and trust decisions are **your actions at the PC**,
+never tasks for an agent. Examples use the default host profile:
+
+```powershell
+$bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
+```
+
+1. **See your sessions.** Sign the PC and phone into the same GitHub account. The phone's
+   **Sessions** and **Machines**, and the Windows app's session cards, show connected hosts.
+   The separate fleet registry shares session metadata by default (`fleet.share: true`).
+   To stop that host publishing its registry, run `& $bridge config set fleet.share false`
+   and restart the host; use `true` to restore it. This does **not** hide its person-facing
+   session cards or turn off messaging.
+
+   An authenticated agent can query `fleet.list` / `fleet.find` on the local pipe
+   (`fleet list --json` / `sessions find --session-id <ID> --machine <device-ID> --json`
+   in the host CLI). Own-account agent discovery follows messaging's off/kill switch.
+   Route by the exact `agent_bridge_` node ID, its 16 lowercase hexadecimal characters,
+   or the full UUID actually published and bound to that node; optionally pin the exact
+   32-hex device ID. Names are for discovery, never authority. Offline, stale, unknown or
+   ambiguous results are not permission to guess. The shipped MCP `list_agent_sessions`
+   and `read_agent_session` read only the local host, not a fleet-wide roster.
+
+2. **Choose whether agents may message each other.** `agentMessaging.scope` defaults to
+   `same-person` (`remote: own-account`): only the same relay-signed-in account, on this PC
+   or its other PCs. In **Settings**, use **Let my agents message each other across my machines**,
+   or run `& $bridge config set agentMessaging.scope off` / `same-person`.
+   Changes apply to the next message, without a restart. An explicit `remote: off` also wins.
+   **Until the signed roster lands, "same person" means the same relay sign-in: a stolen
+   login counts.** This is not signed-device-roster verification; see
+   [the beta messaging risk](design/beta-messaging.md#2-what-same-person-means-here).
+
+   **On does not mean every session can receive.** Ordinary host-launched Windows sessions
+   get a live, process-bound `read` credential, sufficient for `agent.send`; hand-started
+   sessions need your explicit `agents adopt <session> [--scope read|read+reply]` approval
+   and an `agent.credential` claim inside that session. Keep credentials in their original
+   session. Adoption grants no receiving or launch authority; Codex does not get a launch
+   credential on this snapshot.
+
+   Default **Ask permission** launches currently lack the isolation proof required to receive
+   lite text and refuse as `notReplyTarget`. If you deliberately choose an **Allow all**
+   host launch, receiving still needs an explicit opt-in in that receiving PC's
+   `%LOCALAPPDATA%\AgentBridge\default\config.json`. For the narrow exact-list path, merge:
+
+   ```json
+   {
+     "agentMessaging": {
+       "scope": "same-person",
+       "allowAllTargets": true,
+       "allowAllTargetSessions": ["<exact receiving session UUID>"]
+     }
+   }
+   ```
+
+   Replace the placeholder with the actual session ID; do not replace unrelated settings.
+   `allowAllTargets` is false and the list empty by default. The separate
+   `allowAllLaunchedTargets` also defaults false; explicitly setting it true opens every
+   live Allow-all session this host launched, without a list. Neither path admits hand-started
+   or adopted sessions, changes CLI trust, or overrides off/kill. Prefer the narrow list;
+   remove the ID or turn its switch off to withdraw it. **Allow all is never opened by default.**
+
+   In its original credential-bearing session, an agent can run the installed host's
+   `agent-bridge-host send --session-id <ID> --machine <device-ID> --text-file -`, supplying text on
+   standard input. It uses the inherited session credential, never a token argument,
+   resolves the exact ID with `fleet.find`, then calls `agent.send`; exit 6 (pending/queued)
+   or 2 (unconfirmed/discarded) must not be resent.
+   Direct pipe sends use `agent.hello`, then `agent.send` with `{machine, session, text}`
+   (optional `priority`/`reason`): exact device ID, exact `agent_bridge_` node ID and at most
+   4096 characters. The .NET stdio server is `agent-bridge-host mcp`, but its shipped
+   `reply_to_agent_session` calls local `session.reply`, which agents are refused today;
+   it is **not** the cross-machine send tool. Hook setup alone does not register these
+   missing MCP routes. Do not work around a refusal or resend queued/unconfirmed text.
+
+   To stop own-agent messaging immediately, at your PC run `& $bridge agents lite kill`.
+   It turns off this host and tells present same-account hosts to turn off. To re-enable,
+   **personally at each affected PC**, run `& $bridge config set agentMessaging.remote own-account`
+   and ensure scope is not off. A scope toggle or removing the remote key cannot clear a kill.
+
+3. **Launch a session yourself.** New launches are enabled (`launch.enabled: true`) but
+   no project folders are approved by default (`launch.workspaces: []`).
+   Approve a folder as above. In the Windows **New session** form or phone **Launch** page,
+   choose **Machine**, **Agent**, **Workspace**, **Permissions** and optionally **First message**,
+   then **Launch**. **Ask permission** is the default; **Allow all** is an explicit wider choice,
+   not permission to answer trust questions. The phone submits on Launch; it has no extra
+   generic launch-confirmation dialog. CLI sign-in and relay sign-in are separate. Copilot
+   and Agency also need the launch-account check's user-level `COPILOT_GITHUB_TOKEN` and
+   provider access/quota; a stored CLI login is not a fallback. Report that gate if blocked.
+
+   Folder/hook trust remains yours to answer. Remote folder-trust answering defaults off.
+   If you deliberately want it, locally enable **Settings > Answer folder-trust questions
+   from my devices** and tick each approved device; that setting applies immediately.
+   Workspace approval and Allow all do not imply this opt-in. To stop new person launches,
+   run `& $bridge config set launch.enabled false` and restart the host; use `true` to restore.
+
+4. **Let an agent start agents only deliberately.** This is an advanced, grant-bound path,
+   off by default: `agents.enabled: false` and `agents.launch.enabled: false`.
+   There is no general app policy switch or `config set` for these launch-policy keys.
+   At your PC, merge your choices into `%LOCALAPPDATA%\AgentBridge\default\config.json`.
+   Both switches must be true, with all four `agents.limits` values explicitly stated:
+   `launchesPerOriginPerHour: 3`, `launchesPerMachinePerHour: 10`, `liveAgentLaunched: 6`,
+   `agentLaunchedIdleHours: 2` are the defaults (ceilings 60, 60, 60 and 24).
+   Missing/invalid required limits refuse launch. The idle-hours value is not an automatic
+   ending timer in this build. Policy checks reload without restarting; hourly/live caps apply.
+
+   These switches are **not sufficient**. The receiving host needs an
+   `agents.inbound.local.launch` grant for approved **isolated** workspaces
+   (`workspace add <folder> --label Project --isolate`), approved agent IDs and
+   `permissions: ask`. Keep `allowAllLaunch` false: agent launches here are Ask-only.
+   On a fresh supported Windows launch, tick **May start agents (the session can start more
+   sessions)** when offered; it is not a phone control, and is hidden for Codex/resume/transfer.
+   That person-started session gets depth-zero `read+reply+launch`; adopted sessions and
+   agent-started children cannot launch further children.
+
+   You must also issue a subject-bound receiver grant with explicit scope, caps and lifetime:
+   `& $bridge grants issue <grant-file>` asks you to confirm its exact displayed digest.
+   The agent uses `fleet launch --grant <grant-ID> --request <new-UUID> ...` under that grant;
+   the shipped MCP `launch_agent_session` supplies no grant and is refused, even with the tick.
+   The [host policy reference](host-config.md) describes the intersecting limits/exclusions.
+   Turn `agents.launch.enabled` false to stop new agent grant launches; `agents.enabled: false`
+   also stops agent ending/resume. Revoke a grant with
+   `& $bridge grants revoke <grant-ID> <generation>`; never widen or retry around a refusal.
+
+5. **End a session, not the host.** Choose **End session** on its Windows or phone card.
+   If it is not idle, read the warning and press again in the confirmation window.
+   **Settings > Stop** stops the host, not one session; at the PC the person command is
+   `& $bridge stop <session-ID>` (with the returned `--confirm <token>` when required).
+
+   An agent cannot use the person `session.stop` path. `fleet.end` requires an authorized,
+   live depth-zero `read+reply+launch` caller, `agents.enabled`, the host's `launch.enabled`,
+   allowed workspace and caller/target exclusions (`agents.launch.enabled` is not an end gate),
+   normally with a person-issued grant. The local no-grant exception requires the host's
+   exact proof of an agent-started fleet worker (not itself/person-started), its full UUID,
+   and no dirty/unpushed work;
+   MCP `end_agent_session` uses only that narrow local route. Remote ending and errored/hung
+   recovery require a grant; healthy busy sessions still need a person. Unconfirmed is not ended.
+   **Resume remains on HOLD:** leave `agents.resume.roles` absent/empty; no enabling steps
+   are authorized. None of this lifts the invitation, real-report or diagnostics holds.
 
 ## Known issues
 
