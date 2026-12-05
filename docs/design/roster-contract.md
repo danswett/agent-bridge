@@ -207,20 +207,22 @@ this contract publish only working/waiting/idle/ending; none proves health by it
 
 Apply these rules in order at one scope/view/activation and producer revision:
 
-1. An absent/unrecognised state, unsupported `errorSupport`, or missing, gated,
-   partial, conflicting or expired state/error evidence yields `unknown`.
+1. An absent/unrecognised published state, unsupported `errorSupport`, or missing,
+   gated, partial, conflicting or expired support/error evidence yields `unknown`.
+   These are schema/error fences, not activity-state freshness requirements.
    An old producer's absent error means unknown, not healthy.
 2. With fresh `errorSupport:durable-v1` and valid error evidence, an error present
-   and not explicitly cleared yields `errored`, even if activity says working,
-   waiting, idle or ending. `since` is `error.since`; restart, heartbeat or replay
-   cannot reset it. `error.kind` and `error.category` carry the specifics.
+   and not explicitly cleared yields `errored`, overriding working/waiting/idle/
+   ending activity, including missing, stale or conflicting activity observations.
+   Common scope/execution fences still apply. `since` is `error.since`; restart,
+   heartbeat or replay cannot reset it. `error.kind/category` carry the specifics.
 3. `code` is deterministic: sign-in-needed/not-responding kinds use that same
    code; kind error uses its category as code. Unknown enum members, mismatched
    code or an errored state without a valid error yield `unknown`, not a default.
 4. Fresh supported `error:null` explicitly means no error known, not proof of
    general health; only then may a fresh working/waiting/idle/ending observation
-   determine state. Omission proves no error known only with declared support and
-   complete known absence evidence; gated/partial omission never clears an error.
+   determine state. Omitted error remains unknown even with declared support;
+   explicit null and its known host observation are required, never a side read.
 
 The owning host persists `{kind,category,code,since}` and its committed revision
 in a durable record keyed by `activationId`, under the existing execution binding.
@@ -461,16 +463,16 @@ parallel engine or claim the rest of the epic is delivered by this document.
 | 30 | Provider quota/auth binding (26,29) | providerScopeKey and M.providerState including windows; scope/window-key dedupe, percent-only multi-window/reset/75%-90% warning parity, expiry/unknown admission gates; retain last-known warnings/age after five minutes, one hour and refresh failure for cache/transcript sources. |
 | 31 | Machine launch-offer producer (7,26,30) | M.launchOffer with launchRequest, exact agent/model/effort/context/workspace/provider binding and effective permission modes; bounded lossless page unions. |
 | 32 | Launch reservations/model counts (10,13,20,26) | M.pendingLaunches/recentLaunchFailures/modelWorking; count unregistered requests without ledger reads. |
-| 33 | Native Reaper roster adapter (8,10,14-16,18-21,24,26) | Delete source.Refresh/session/settings side decisions; preserve thresholds/reserve/keep-by-default. |
+| 33 | Native Reaper roster adapter (8,10,14-16,14a,18-21,24,26) | Delete source.Refresh/session/settings side decisions; preserve thresholds/reserve/keep-by-default. |
 | 34 | Fleet Reaper adapter (33) | Delete consumer worktree git/reservation-file fact reads; durable effect journal remains. |
 | 35 | AutoEnd adapter (19-20,24,33-34) | Delete launch/Quality-file/PR-body joins and local prior-attempt decision reads. |
 | 36 | Placement adapter (13,26-32) | Delete KPI/pending/live/offer side joins; full-coverage headroom/reservation tests. |
-| 37 | Fleet messenger adapter (12,15,22-26) | Delete retained HA/log decision paths; receipt correlation and existing atomic safety unchanged. |
-| 38 | Native lane decision adapter (15,22-23,25) | Delete direct screen/session/journal fact reads only after screenIdle/mainInputReady parity; queueable requires idle true, authorized urgent permits known false, both require ready true; unknown refuses. Producers and atomic typing/dedupe guards remain. |
+| 37 | Fleet messenger adapter (12,14a,15,22-26) | Delete retained HA/log decision paths; receipt correlation and existing atomic safety unchanged. |
+| 38 | Native lane decision adapter (14a,15,22-23,25) | Delete direct screen/session/journal fact reads only after screenIdle/mainInputReady parity; queueable requires idle true, authorized urgent permits known false, both require ready true; unknown refuses. Producers and atomic typing/dedupe guards remain. |
 | 39 | Find-nodes and pump role-map adapter (9,12,24) | Delete explicit HA discovery and node_roster file only after class/subject custody-first, least-loaded fallback and exact-seat resolution parity; both resolve the verified current execution. |
 | 40 | Launch-remote recovery/options adapter (20,26,29-32) | Delete HA/ledger/cache fact joins only after Q exact-request/alias, caller isolation, nullable-session, late-registration, restart and retention proofs; launch provenance/aggregates alone are insufficient. Prove model/effort/context option parity before offers become roster-only. |
 | 41 | End-sessions adapter (8,16,24,33) | Delete HA confirmation and lead-name regex, use exact activation/end tombstone/protection. |
-| 42 | Chief/status-board adapter (10,14,17,19-21,24-25,30,32) | Delete regex roles, launch/Quality-file identity joins; exact owner/head and class/subject-to-seat routing, several concurrent leads per class. |
+| 42 | Chief/status-board adapter (10,14,14a,17,19-21,24-25,30,32) | Delete regex roles, launch/Quality-file identity joins; exact owner/head and class/subject-to-seat routing, several concurrent leads per class. |
 | 43 | Keeper adapter (13-14,20-21,24) | Delete local transcript-size/state/fallback maps; role binding and health only. |
 | 44 | Stall alarm adapter (14,20-21,24) | Delete name/Since join and configured lead_node; role-addressed escalation. |
 | 45 | Stuck-prompt replacement adapter (14-16,20-21,24) | Delete SessionRoot/local progress decision reads; structured safe replacement evidence. |
