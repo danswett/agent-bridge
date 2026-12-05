@@ -180,7 +180,7 @@ public sealed class FleetTests : IAsyncLifetime
         var last = new UpdateResult { Outcome = UpdateOutcome.Refused, Code = ManageReason.Expired, Reason = "untrusted host words", Request = request, At = Make.T0 };
         await remoteHost.SendAsync(UpdateProtocol.Event, new UpdateState { Installer = true, Last = last });
         await Wait.UntilAsync(() => row.HasLast, "the outcome after restarting");
-        Assert.Equal(UpdateNowWords.NotUpdated(ManageReason.Expired), row.LastText);
+        Assert.Equal(UpdateNowWords.NotUpdated(ManageReason.Expired, reason: last.Reason), row.LastText);
         await remoteHost.SendAsync(UpdateProtocol.Event, new UpdateState { Installer = true, Last = last with { Request = "another-press" } });
         await Wait.UntilAsync(() => row.LastText == "Not updated: untrusted host words.", "an unrelated Install keeps its wording");
     }
