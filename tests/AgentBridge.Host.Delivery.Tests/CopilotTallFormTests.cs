@@ -77,6 +77,7 @@ public sealed class CopilotTallFormTests
     [InlineData("wrong field")]
     [InlineData("permission")]
     [InlineData("MCP")]
+    [InlineData("MCP clipped top")]
     [InlineData("under")]
     public void A_clipped_form_never_overrides_a_conflicting_focus_or_prompt(string change)
     {
@@ -84,6 +85,7 @@ public sealed class CopilotTallFormTests
         if (change == "wrong field") { rows[23] = " Proceed now:"; }
         if (change == "permission") { rows = ["Run command", " \u276F 1. Yes", " 2. No (Esc)"]; }
         if (change == "MCP") { rows = [rows[^1], " github needs information.", .. rows]; }
+        if (change == "MCP clipped top") { rows = [" github needs information.", .. rows]; }
         if (change == "under") { rows.Add("Another input"); }
         Assert.NotNull(CopilotFormScreen.Showing(rows, Verified(Arguments()), 0));
     }
@@ -98,6 +100,25 @@ public sealed class CopilotTallFormTests
     }
 
     const string MiddleHints = " enter accept \u00B7 tab next \u00B7 shift+tab prev \u00B7 ctrl+d decline \u00B7 esc cancel";
+
+    [Fact]
+    public void A_headingless_list_cannot_identify_either_of_two_middle_list_fields()
+    {
+        string[] labels = ["First", "Expected", "Actual", "Last"];
+        var form = Verified(JsonSerializer.SerializeToElement(new { message = "Four decisions.", requestedSchema = new
+        {
+            properties = labels.Select((title, i) => (title, i)).ToDictionary(x => $"f{x.i}",
+                x => new { type = "string", x.title, @enum = new[] { "Small", "Large" } }),
+        } }));
+        List<string> rows = [" \u276F Small", "   Large", MiddleHints, new string('\u2500', 120)];
+
+        foreach (var index in new[] { 1, 2 })
+        {
+            Assert.Equal(FormCheck.FieldHeading, CopilotFormScreen.Diagnose(rows, form, index).Check);
+            Assert.False(CopilotFormScreen.Untouched(rows, form, index));
+            Assert.Null(CopilotFormScreen.Showing([" " + labels[index] + ":", .. rows], form, index));
+        }
+    }
 
     [Theory]
     [InlineData(false, false)]
@@ -134,7 +155,7 @@ public sealed class CopilotTallFormTests
         Assert.True(CopilotFormScreen.Untouched(rows, form, 2));
         Assert.Equal(FormCheck.FieldHeading, CopilotFormScreen.Diagnose(rows, form, 1).Check);
         Assert.False(CopilotFormScreen.Untouched(rows, form, 1));
-        Assert.Null(CopilotFormScreen.Showing(rows.Skip(1).ToList(), form, 2));
+        Assert.NotNull(CopilotFormScreen.Showing(rows.Skip(1).ToList(), form, 2));
         rows.Insert(0, " Expected:");
         Assert.NotNull(CopilotFormScreen.Showing(rows, form, 1));
         Assert.NotNull(CopilotFormScreen.Showing(rows, form, 2));
