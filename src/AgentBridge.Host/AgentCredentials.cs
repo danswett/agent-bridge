@@ -553,8 +553,12 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
 
     AgentHelloDecision Outside(AgentCredential credential, string why, ProcessAncestry ancestry)
     {
-        log($"agent credentials: credential presented from outside its session ({why}); credential {credential.Id}; principal {PrincipalOf(credential)}; caller chain {Chain(ancestry)}");
-        return AgentHelloDecision.Refused($"credential presented from outside its session: {why}");
+        var unverifiedCaller = why == "the session's process isn't among the caller's ancestors";
+        var refusal = unverifiedCaller
+            ? "callerOutsideSession: the session's process is absent from the caller's ancestry and membership in its session Job could not be verified; a matching token alone does not identify the caller"
+            : $"credential presented from outside its session: {why}";
+        log($"agent credentials: credential presented from outside its session ({(unverifiedCaller ? refusal : why)}); credential {credential.Id}; principal {PrincipalOf(credential)}; caller chain {Chain(ancestry)}");
+        return AgentHelloDecision.Refused(refusal);
     }
 
     // The caller's chain for the log: pids and image file names only (letters, digits and . _ - +, at most 40), never a command line, a

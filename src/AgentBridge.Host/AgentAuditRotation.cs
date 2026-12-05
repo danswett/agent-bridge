@@ -52,6 +52,9 @@ public sealed partial class AgentAuditLog
                 if (File.Exists(Path.Combine(profile, Fleet.Grants.GrantStore.FileName)) || !complete || retained > 0
                     || rows.Any(r => r.Action.StartsWith("grant.", StringComparison.OrdinalIgnoreCase)) || !HasHeads(folder) && rows.Any(r => r.Gate is not null))
                 { return "grant history cannot be proved absent; rotating could hide it"; }
+                if (rows.LastOrDefault(row => row.Action == "fleet.role.accounting") is { } binding
+                    && (binding.Gate is not null || binding.Target is not { Length: 64 } digest || !digest.All(char.IsAsciiHexDigit)))
+                { return "the role accounting binding is invalid"; }
                 var record = Sign(key, new(Guid.NewGuid().ToString(), FirstGrantReason, grant.ToString(), time.GetUtcNow().ToUnixTimeSeconds(), Seal(folder), ""));
                 Durable(JournalFile(folder), s => s.Write(JsonSerializer.SerializeToUtf8Bytes(record, Strict)));
                 RotationStep?.Invoke(0);
@@ -79,22 +82,49 @@ public sealed partial class AgentAuditLog
     {
         foreach (var launch in Streams)
         {
-            if (GenesisOf(folder, launch, key) == r.Request) { continue; }
+            var completed = GenesisOf(folder, launch, key) == r.Request;
+            if (completed && !launch) { continue; }
             var (mine, name) = (launch ? r.Seal.Launches : r.Seal.Agents, RetiredName(launch, r.Request));
             var retired = Path.Combine(folder, name);
             if (mine.Length > 0 && !File.Exists(retired))
             {
+                if (completed) { throw new IOException("a pending rotation lost its sealed launch history"); }
                 PrivateFolder.Ensure(Path.GetDirectoryName(retired)!, "the retired audit folder", "the audit is not rotated");
                 Durable(retired, output => { foreach (var file in Files(folder, launch)) { using var input = File.OpenRead(file); input.CopyTo(output); } });
                 RotationStep?.Invoke(launch ? 4 : 1);
             }
             if (mine.Length > 0 && !Matches(retired, mine)) { throw new IOException("the retired audit does not match its rotation record"); }
+            Line? binding = null;
+            if (launch && mine.Length > 0)
+            {
+                // Rebind only the latest accounting digest from bytes the existing device-MACed seal authenticates.
+                foreach (var raw in File.ReadLines(retired))
+                {
+                    using var doc = JsonDocument.Parse(raw.TrimStart('\uFEFF'));
+                    if (doc.RootElement.TryGetProperty("action", out var action) && action.GetString() == "fleet.role.accounting")
+                    { binding = doc.RootElement.Deserialize<Line>(Json) ?? throw new IOException("missing role accounting binding"); }
+                }
+            }
+            if (completed && binding is null) { continue; }
+            var genesis = JsonSerializer.Serialize(new { v = 1, previousSha256 = mine.Tail, rotation = new GenesisRotation(name, mine.Length, mine.Sha256, r) }, Json);
+            var content = genesis + "\n";
+            if (binding is not null)
+            {
+                if (binding.Gate is not null || binding.Target is not { Length: 64 } digest || !digest.All(char.IsAsciiHexDigit))
+                { throw new IOException("invalid role accounting binding"); }
+                content += JsonSerializer.Serialize(binding with { At = DateTimeOffset.FromUnixTimeSeconds(r.At),
+                    PreviousSha256 = Hash(Encoding.UTF8.GetBytes(genesis)), PreviousTailIncomplete = false }, Json) + "\n";
+            }
+            var data = Encoding.UTF8.GetBytes(content);
+            if (launch && data.Length > MaxLaunchBytes) { throw new IOException("the rebound launch audit quota is full"); }
+            var day = Path.Combine(folder, FileFor(time.GetUtcNow(), launch));
+            if (completed && ReadHead(folder, launch) is not null && File.Exists(day) && File.ReadAllBytes(day).AsSpan().SequenceEqual(data)
+                && VerifyProfile(profile, launch, log, synchronize: false, key: key).Intact) { continue; }
             // The journal blocks appends, so what remains is the retired content or a torn genesis.
             foreach (var file in Files(folder, launch).Append(HeadFile(folder, launch)).ToArray()) { File.Delete(file); }
             RotationStep?.Invoke(launch ? 5 : 2);
-            var genesis = JsonSerializer.Serialize(new { v = 1, previousSha256 = mine.Tail, rotation = new GenesisRotation(name, mine.Length, mine.Sha256, r) }, Json);
-            var day = Path.Combine(folder, FileFor(time.GetUtcNow(), launch));
-            using (var stream = PrivateFolder.CreateNew(day)) { stream.Write(Encoding.UTF8.GetBytes(genesis + "\n")); stream.Flush(flushToDisk: true); }
+            if (binding is not null) { Durable(day, stream => stream.Write(data)); RotationStep?.Invoke(7); }
+            else { using var stream = PrivateFolder.CreateNew(day); stream.Write(data); stream.Flush(flushToDisk: true); }
             if (OperatingSystem.IsWindows()) { NarrowFileWindows(day); }
             WriteHead(folder, launch, null, 0, "none");
             RotationStep?.Invoke(launch ? 6 : 3);

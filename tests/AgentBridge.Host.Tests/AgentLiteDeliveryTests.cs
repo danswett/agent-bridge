@@ -654,7 +654,8 @@ public sealed class AgentLiteDeliveryTests
             await pump.WhenIdleAsync();
             Assert.Single(f.Typed);
             Assert.False(reopened.HasPending(Target));
-            Assert.Equal(DeliveryOfferState.Unconfirmed, reopened.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
+            Assert.Equal(outcome == AnswerOutcome.Delivered ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed,
+                reopened.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
@@ -802,6 +803,34 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(2, f.Typed.Count);
         Assert.Equal(DeliveryOfferState.Delivered, lane.Status(raw, Target, new("SENDER/sess-9"))!.State);
         Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
+    }
+
+    [Fact]
+    public async Task Each_batch_fence_reads_shared_settings_once_but_checks_every_members_authority()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
+        var reads = 0; var checks = 0; var revocations = 0; var enabled = true;
+        using var lane = new LaneComposition(() =>
+        {
+            reads++;
+            return new AgentMessagingSettings { LaneDelivery = true, Remote = enabled ? AgentMessagingSettings.OwnAccount : "off",
+                RemoteSet = true, AllowAllLaunchedTargets = true };
+        }, () => true, new DeliveryGate(), f,
+            new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add,
+            f.Clock, () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add),
+            () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add));
+        var fence = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true)(Target);
+        for (var i = 0; i < 20; i++)
+            lane.Offer(Guid.NewGuid(), Target, new("agent" + i), "body", () => { checks++; return fence(); },
+                () => { revocations++; return false; });
+        f.OnWait = _ => { reads = 0; checks = 0; revocations = 0; };
+        f.AfterKeys = () => { Assert.Equal(2, reads); Assert.Equal(40, checks); Assert.Equal(40, revocations); };
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        lane.Offer(Guid.NewGuid(), Target, new("agent"), "later", fence);
+        f.OnWait = _ => enabled = false;
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        Assert.Single(f.Typed);
     }
 
     [Fact]
@@ -1237,6 +1266,7 @@ public sealed class AgentLiteDeliveryTests
             Lane = new(Journal, new DeliveryGate(), _ => (f.Status == SessionStatus.Idle, f.Rows == EmptyBox),
                 (_, _, _) => throw new InvalidOperationException("legacy dispatch"), n => f.Log.Add(n.Reason), f.Clock)
             {
+                BatchDispatch = true,
                 Dispatch = (request, _) =>
                 {
                     if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
@@ -1251,6 +1281,31 @@ public sealed class AgentLiteDeliveryTests
         public IEnumerable<DeliveryJournalRecord> Records => Disk.Select(bytes =>
             System.Text.Json.JsonSerializer.Deserialize<DeliveryJournalRecord>(bytes, ProtocolJson.Options)!);
         public void Dispose() => Journal.Dispose();
+    }
+
+    [Fact]
+    public async Task Composer_trimming_frames_and_attributes_only_the_reserved_Lite_prefix()
+    {
+        var f = new Fixture { Drivers = new SessionDrivers() }; f.Launch(LaunchProtocol.Ask);
+        var driver = f.Drivers.For(Target);
+        driver.Observe(Shown(1, SessionStatus.Idle, "before"), f.Clock.GetUtcNow(), f.Drivers.Arm);
+        using var lane = Composition(f);
+        var deliver = f.Build(composition: lane);
+        var second = Guid.NewGuid().ToString();
+        await deliver.DeliverAsync(Envelope("first"), "first", default);
+        await deliver.DeliverAsync(Envelope("second", second), "second", default);
+        f.OnReply = () => Assert.True(f.LastReply!.LimitHandoff!(
+            LiteDeliver.FramedBytes(Envelope("first").Body.Principal, Req, "first")));
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        var text = Assert.Single(f.Typed).Text!;
+        Assert.EndsWith("not typed by your user] first", text);
+        Assert.DoesNotContain("second", text);
+        Assert.DoesNotContain("[ab:", text);
+        Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
+        Assert.Equal(DeliveryOfferState.Pending, lane.Status(Guid.Parse(second), Target, new("SENDER/sess-9"))!.State);
+        driver.Observe(Shown(2, SessionStatus.Working, text), f.Clock.GetUtcNow(), f.Drivers.Arm);
+        Assert.Equal((true, "sess-9 on SENDER"), driver.PromptSender);
     }
 
     [Fact]
@@ -1269,12 +1324,11 @@ public sealed class AgentLiteDeliveryTests
         Assert.True(r.Journal.VerifyHandoff(Target, handoffs[0].Header, "hi"));
         Assert.True(r.Journal.VerifyHandoff(Target, handoffs[1].Header, "second"));
         Assert.All(handoffs, e => Assert.Equal(new DeliverySender("SENDER/sess-9").From, e.Header.From));
-        Assert.EndsWith("] hi", f.Typed[0].Text);
-        Assert.EndsWith("] second", f.Typed[1].Text);
+        Assert.EndsWith("] hi  second", Assert.Single(f.Typed).Text);
         Assert.All(f.Typed, t => Assert.True(t.RequireIdle));
         Assert.Equal(LiteKind.Delivered, (await r.Send()).Outcome);
         Assert.Equal(LiteKind.Refused, (await r.Send("changed")).Outcome);
-        Assert.Equal(2, f.Typed.Count);
+        Assert.Single(f.Typed);
     }
 
     [Theory]
@@ -1397,7 +1451,7 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
         Assert.Contains($"request {next} \u00B7 not typed by your user] new", Assert.Single(f.Typed).Text);
         Assert.Equal(next, Assert.Single(r.Records, record => record.State == "handoff").Header.Id);
-        Assert.Equal("revoked authority", (await r.Send()).Code);
+        Assert.Equal("revokedAuthority", (await r.Send()).Code);
         Assert.DoesNotContain(r.Records, record => record.Header.Id == Req && record.State == "handoff");
     }
 
@@ -2173,6 +2227,51 @@ public sealed class AgentLiteDeliveryTests
 
     sealed class NoBridge : IAgentHaBridgeProbe { public string? Active() => null; }
     sealed class NoGuard : ITargetGuard { public string? Refuse(int processId) => null; }
+
+    [Theory]
+    [InlineData(400, false)]
+    [InlineData(1000, false)]
+    [InlineData(1000, true)]
+    public async Task Real_lane_handoffs_fit_the_composer_and_require_unchanged_recorded_frame_boundaries(int width, bool altered)
+    {
+        using var home = new global::Fixture();
+        var events = home.CopilotSession(Target, 42);
+        global::Fixture.Append(events, Copilot.User("go", 1));
+        var f = new Fixture { ProcessAt = global::Fixture.T0, Rows = [EmptyBox[0], "",
+            "\u257B" + new string('\u2584', width - 1), "\u2503",
+            "\u2579" + new string('\u2580', width - 1), EmptyBox[^1]] };
+        home.Processes.Run(AgentKind.Copilot, 42, startedAt: f.ProcessAt);
+        var pasted = "";
+        f.OnInject = plan =>
+        {
+            if (plan.Sends[0].Text.Length > 0)
+            {
+                pasted = plan.Sends[0].Text;
+                f.Rows = [f.Rows[0], "", f.Rows[2],
+                    .. Enumerable.Range(0, (pasted.Length + width - 5) / (width - 4))
+                        .Select(i => "\u2503 " + pasted.Substring(i * (width - 4), Math.Min(width - 4, pasted.Length - i * (width - 4)))),
+                    f.Rows[^2], EmptyBox[^1]];
+            }
+            else global::Fixture.Append(events, Copilot.User(altered ? pasted.Replace(" [ab:", "  [ab:") : pasted, 2));
+        };
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, f, home.Processes, new NoBridge(), new NoGuard(), f,
+            new ReplyOptions { CopilotHome = home.CopilotHome, PlatformSupported = true, PreRead = false,
+                ConfirmTimeout = TimeSpan.Zero });
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, f.Log.Add);
+        var lane = new DeliveryLaneScheduler(journal, gate, _ => (true, true), (_, _, _) => Task.CompletedTask,
+            _ => { }, f.Clock) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct), BatchDispatch = true };
+        var sender = new DeliverySender("agent");
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        foreach (var id in ids) { lane.Offer(id, Target, sender, new string('x', 100), () => true); }
+        Assert.Equal(altered ? LaneResult.Unconfirmed : LaneResult.HandedOff, await lane.DeliverNextAsync(Target));
+        Assert.Equal(2, f.Plans.Count);
+        var words = Assert.Single(f.Plans[0].Sends).Text;
+        Assert.True(Encoding.UTF8.GetByteCount(words) <= (width - 4) * 3);
+        Assert.Equal(altered ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered,
+            lane.Query(ids[1], Target, sender).State);
+        Assert.Equal(altered ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered, lane.Query(ids[0], Target, sender).State);
+    }
 
     [Fact]
     public async Task Text_the_envelope_does_not_bind_and_text_over_the_cap_are_refused()
