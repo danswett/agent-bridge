@@ -43,12 +43,15 @@ static class CiSpeedCommand
             foreach (var run in runs)
                 if (!ids.Add(run.Id)) throw new FormatException($"Duplicate run id: {run.Id}.");
             var jobs = new Dictionary<long, IReadOnlyList<CiSpeed.Job>>();
-            foreach (var run in runs.OrderByDescending(r => r.Created).Take(count))
+            foreach (var entry in jobDocument.RootElement.EnumerateObject())
             {
-                if (!jobDocument.RootElement.TryGetProperty(run.Id.ToString(CultureInfo.InvariantCulture), out var value)
-                    || value.ValueKind == JsonValueKind.Null) continue;
+                if (!long.TryParse(entry.Name, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0
+                    || entry.Name != id.ToString(CultureInfo.InvariantCulture))
+                    throw new FormatException("Each jobs key must be a positive numeric run ID.");
+                var value = entry.Value;
+                if (value.ValueKind == JsonValueKind.Null) continue;
                 if (value.ValueKind != JsonValueKind.Array) throw new FormatException("Each known jobs entry must be an array.");
-                jobs[run.Id] = value.EnumerateArray().Select(ReadJob).ToArray();
+                jobs[id] = value.EnumerateArray().Select(ReadJob).ToArray();
             }
             var result = CiSpeed.Evaluate(runs, jobs, count,
                 options.GetValueOrDefault("--gate-pattern") ?? @"^(product|quality-gate)( \(|$)");

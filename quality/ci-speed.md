@@ -17,7 +17,9 @@ Jobs use the existing offline format: `{"123":[{"name":"quality-gate",...}]}`.
 Missing or null entries mean unread evidence; an empty array means known empty.
 Job clocks (`created_at`, `started_at`, `completed_at`) may be absent or null.
 Supplied clocks require UTC or an explicit offset. Invalid evidence is refused,
-not partially reported.
+not partially reported. Every jobs key must be a canonical positive decimal run ID
+(no leading zeros); all supplied entries are validated before `--runs` selects the
+reporting window.
 
 `--runs N` selects the newest positive N runs (default 100); `--gate-pattern REGEX`
 defaults to product and quality-gate. Output preserves the evaluator's separate
