@@ -1,3 +1,6 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using AgentBridge.App.Core;
 using AgentBridge.HostLauncher;
@@ -51,7 +54,9 @@ public sealed class UpdateCoordinatorStartInfoTests
             ?? throw new InvalidDataException("The closed-helper artifact path disappeared.");
         using var image = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         var digest = new PackageDigest(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(image)));
-        HostwBundle.Verify(image, digest, CoordinatorHandoff.RuntimeTarget);
+        var framework = typeof(UpdateCoordinatorStartInfo).Assembly.GetCustomAttribute<TargetFrameworkAttribute>()
+            ?? throw new InvalidDataException("The launcher target framework is unavailable.");
+        HostwBundle.Verify(image, digest, framework.FrameworkName + "/" + RuntimeInformation.RuntimeIdentifier);
     }
 }
 
