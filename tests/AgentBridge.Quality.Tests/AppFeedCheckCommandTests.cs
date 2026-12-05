@@ -29,6 +29,7 @@ public sealed class AppFeedCheckCommandTests : IDisposable
     void Write(JsonNode feed) => File.WriteAllText(Feed, feed.ToJsonString());
     void Refused(string[] args, string? reason = null)
     {
+        output.GetStringBuilder().Clear();
         Assert.Equal(2, Program.Run(["app-feed-check", .. args], output));
         Assert.Contains("app-feed-check:", output.ToString());
         if (reason is not null) Assert.Contains(reason, output.ToString());
@@ -172,9 +173,11 @@ public sealed class AppFeedCheckCommandTests : IDisposable
     {
         foreach (var flag in new[] { "--help", "-h" })
         {
+            output.GetStringBuilder().Clear();
             Assert.Equal(0, Program.Run(["app-feed-check", flag], output));
             Assert.Contains("--types", output.ToString());
         }
+        output.GetStringBuilder().Clear();
         Assert.Equal(0, Program.Run(["--help"], output));
         Assert.Contains("app-feed-check", output.ToString());
         Refused([]);
