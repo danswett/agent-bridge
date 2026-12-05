@@ -80,6 +80,17 @@ public sealed class FleetAgencyMcpTests : LaunchFlowFixture
         Assert.Equal(3, runner.Probes.Count);
     }
 
+    [Fact]
+    public async Task An_empty_fleet_prompt_keeps_the_Agency_session_idle()
+    {
+        Repository();
+        var request = Request() with { Prompt = "" };
+        var result = await Service(new Runner()).LaunchFleetAsync(request, "fleet:test", _ => _ => { });
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.Equal("fleet-base", result.Launched!.Profile);
+        Assert.DoesNotContain("-i", Assert.Single(starter.Specs).Arguments);
+    }
+
     [Theory]
     [InlineData("profiles", "[]")]
     [InlineData("profiles", "not-json")]

@@ -133,7 +133,7 @@ public sealed class LaunchPieceTests : IDisposable
         }
         var result = await runner.RunAsync(program, ["--args", "relative.json", "fixture"], cwd, TimeSpan.FromSeconds(30));
         Assert.Equal((true, false, 0), (result.Ran, result.TimedOut, result.ExitCode));
-        Assert.Equal(["fixture"], JsonSerializer.Deserialize<string[]>(File.ReadAllText(Path.Combine(cwd, "relative.json"))));
+        Assert.Equal(["fixture"], Assert.IsType<string[]>(JsonSerializer.Deserialize<string[]>(File.ReadAllText(Path.Combine(cwd, "relative.json")))));
         Assert.Equal(before, Environment.CurrentDirectory);
     }
 

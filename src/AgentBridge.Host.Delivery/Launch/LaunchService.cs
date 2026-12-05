@@ -1336,7 +1336,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 plan = plan with
                 {
                     Profile = WorkerMcp.AgencyProfile,
-                    Prompt = restoring ? plan.Prompt : $"Applied Agency profile: {WorkerMcp.AgencyProfile}; {plan.Prompt}"
+                    Prompt = restoring || plan.Prompt.Length == 0 ? plan.Prompt : $"Applied Agency profile: {WorkerMcp.AgencyProfile}; {plan.Prompt}"
                 };
                 extras = [.. extras, .. WorkerMcp.AgencyArguments];
             }
