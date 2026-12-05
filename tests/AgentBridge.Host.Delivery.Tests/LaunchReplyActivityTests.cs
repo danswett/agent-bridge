@@ -10,6 +10,38 @@ using Xunit;
 
 public sealed partial class LaunchReplyActivityTests
 {
+    static readonly TimeSpan HangGuard = TimeSpan.FromMinutes(1);
+
+    [Fact]
+    public async Task A_startup_question_is_not_read_until_the_fake_screen_wait_has_passed()
+    {
+        var wait = TimeSpan.FromSeconds(2);
+        await using var r = new Rig(remote: false, screenAfter: wait, readyWait: TimeSpan.FromSeconds(3));
+        var began = r.Now;
+        var reads = new List<DateTimeOffset>();
+        r.ReadRows = () => { reads.Add(r.Now); return Rig.Trust; };
+
+        await r.BeginAsync(followed: false);
+
+        Assert.NotEmpty(reads);
+        Assert.All(reads, at => Assert.Equal(began + wait, at));
+        Assert.Single(r.Launcher.TrustQuestions());
+        Assert.Empty(r.Typed);
+    }
+
+    [Fact]
+    public async Task An_unregistered_launch_with_no_question_returns_unconfirmed_on_fake_time_and_is_followed_to_the_end()
+    {
+        await using var r = new Rig { Registers = false };
+
+        await r.BeginAsync(followed: false);
+        await r.EndFollowingAsync();
+
+        Assert.Contains(r.Logged, line => line.Contains("did not register within 1 minutes", StringComparison.Ordinal));
+        Assert.DoesNotContain(r.Logged, line => line.Contains("following it failed", StringComparison.Ordinal));
+        Assert.Empty(r.Typed);
+    }
+
     [Fact]
     public async Task A_launch_with_an_unreadable_first_screen_is_observed_without_an_extra_screen_read()
     {
@@ -269,6 +301,8 @@ public sealed partial class LaunchReplyActivityTests
         readonly SessionSource source;
         readonly FollowClock clock;
         Task following = Task.CompletedTask;
+        TaskCompletionSource followingStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool atPoll;
         readonly CancellationTokenSource stopping = new();
         readonly string workspace;
         public readonly LaunchService Launcher;
@@ -280,7 +314,7 @@ public sealed partial class LaunchReplyActivityTests
 
         public Rig() : this(false) { }
 
-        public Rig(bool remote, int mostListed = 16)
+        public Rig(bool remote, int mostListed = 16, TimeSpan? screenAfter = null, TimeSpan? readyWait = null)
         {
             Remote = remote;
             workspace = Directory.CreateDirectory(Path.Combine(f.Root, "workspace")).FullName;
@@ -292,7 +326,7 @@ public sealed partial class LaunchReplyActivityTests
             Launcher = new(gate, source, this, this, this, this, new AgencyCatalog(this), new LaunchServiceOptions
             {
                 Time = clock,
-                FollowingStarted = task => following = task,
+                FollowingStarted = task => { following = task; followingStarted.SetResult(); },
                 MachineName = "Test box",
                 MostLeftListed = mostListed,
                 Config = LaunchConfig.Default with { Workspaces = [new("App", workspace, false)], RemoteFolderTrust = remote, RemoteFolderTrustDevices = remote ? ["phone"] : [] },
@@ -302,8 +336,8 @@ public sealed partial class LaunchReplyActivityTests
                 PlatformSupported = true,
                 IsSystemDirectory = _ => false,
                 RegistrationWait = TimeSpan.FromSeconds(5),
-                ReadyWait = TimeSpan.Zero,
-                ScreenAfter = TimeSpan.Zero,
+                ReadyWait = readyWait ?? TimeSpan.Zero,
+                ScreenAfter = screenAfter ?? TimeSpan.Zero,
                 // Once at the start, and once more when a test runs the following out.
                 ScreenEvery = TimeSpan.FromSeconds(30),
                 PollInterval = TimeSpan.FromSeconds(1),
@@ -318,15 +352,14 @@ public sealed partial class LaunchReplyActivityTests
                 PreRead = false,
                 ConfirmTimeout = TimeSpan.FromSeconds(1),
                 PollInterval = TimeSpan.FromMilliseconds(1),
+                Time = f.Time,
             })
             { LaunchHeld = Launcher.HeldForReply, Stopping = stopping.Token };
         }
 
         public async Task BeginAsync(bool followed, string? prompt = null)
         {
-            var result = await Launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Resume = Id, Prompt = prompt }, "fixture");
-            Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
-            await clock.WaitForPollAsync(following);
+            await BeginLaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Resume = Id, Prompt = prompt });
             if (followed) { await FinishFollowingAsync(); }
         }
 
@@ -334,9 +367,25 @@ public sealed partial class LaunchReplyActivityTests
 
         public async Task BeginCodexAsync()
         {
-            var result = await Launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "codex", Workspace = "App", Prompt = "go" }, "fixture");
-            Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
-            await clock.WaitForPollAsync(following);
+            await BeginLaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "codex", Workspace = "App", Prompt = "go" });
+        }
+
+        async Task BeginLaunchAsync(LaunchRequest request)
+        {
+            Assert.True(following.IsCompleted);
+            followingStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            atPoll = false;
+            var result = Launcher.LaunchAsync(request, "fixture");
+            await Task.WhenAny(result, followingStarted.Task).WaitAsync(HangGuard);
+            Assert.True(followingStarted.Task.IsCompleted, "the launch returned without starting its follower");
+            await followingStarted.Task;
+            while (!result.IsCompleted)
+            {
+                Assert.True(await ReachPollAsync(), "the follower ended before deciding the launch");
+                if (!result.IsCompleted) { AdvancePoll(TimeSpan.FromSeconds(1)); }
+            }
+            Assert.Equal(LaunchOutcome.Unconfirmed, (await result).Outcome);
+            Assert.True(await ReachPollAsync(), "the follower ended before arming its next poll");
         }
 
         public async Task EndCodexFollowingAsync(Func<bool>? until = null)
@@ -377,14 +426,26 @@ public sealed partial class LaunchReplyActivityTests
         {
             while (!following.IsCompleted)
             {
-                f.Time.Advance(TimeSpan.FromMinutes(1));
-                if (await Task.WhenAny(following, clock.Polls.Reader.WaitToReadAsync().AsTask()) == following) { break; }
-                Assert.True(clock.Polls.Reader.TryRead(out _));
+                if (!await ReachPollAsync()) { break; }
+                AdvancePoll(TimeSpan.FromMinutes(1));
             }
             await following;
         }
 
-        public Task<ReplyResult> ReplyAsync() => Replier.ReplyAsync(new ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "continue" });
+        async Task<bool> ReachPollAsync()
+        {
+            if (!atPoll) { atPoll = await clock.WaitForPollAsync(following); }
+            return atPoll;
+        }
+
+        void AdvancePoll(TimeSpan by)
+        {
+            Assert.True(atPoll);
+            atPoll = false;
+            f.Time.Advance(by);
+        }
+
+        public Task<ReplyResult> ReplyAsync() => Replier.ReplyAsync(new ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "continue" }).WaitAsync(HangGuard);
         public string? Unavailable() => null;
         public string? Active() => null;
         public string? Refuse(int pid) => null;
@@ -429,13 +490,27 @@ public sealed partial class LaunchReplyActivityTests
 
     sealed class FollowClock(FakeTimeProvider time) : TimeProvider
     {
-        public Channel<bool> Polls { get; } = Channel.CreateUnbounded<bool>();
-        public async Task WaitForPollAsync(Task following)
+        readonly Channel<bool> polls = Channel.CreateUnbounded<bool>();
+        public async Task<bool> WaitForPollAsync(Task following)
         {
-            var poll = Polls.Reader.ReadAsync().AsTask();
-            await Task.WhenAny(poll, following);
-            Assert.True(poll.IsCompleted, "the follower ended before arming its next poll");
-            await poll;
+            using var stop = new CancellationTokenSource();
+            var poll = polls.Reader.ReadAsync(stop.Token).AsTask();
+            try
+            {
+                if (await Task.WhenAny(poll, following).WaitAsync(HangGuard) == following)
+                {
+                    await following;
+                    return false;
+                }
+                await poll;
+                return true;
+            }
+            finally
+            {
+                stop.Cancel();
+                try { await poll; }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            }
         }
 
         public override DateTimeOffset GetUtcNow() => time.GetUtcNow();
@@ -445,7 +520,7 @@ public sealed partial class LaunchReplyActivityTests
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
             var timer = time.CreateTimer(callback, state, dueTime, period);
-            if (dueTime == TimeSpan.FromSeconds(1)) { Assert.True(Polls.Writer.TryWrite(true)); }
+            if (dueTime == TimeSpan.FromSeconds(1)) { Assert.True(polls.Writer.TryWrite(true)); }
             return timer;
         }
     }
