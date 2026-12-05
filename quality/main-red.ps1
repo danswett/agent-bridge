@@ -97,25 +97,17 @@ function Format-MainRedBody($Run, [string]$Repository, $Jobs, [bool]$PostMergeOn
     $text + "`n" + '```'
 }
 
-# --- The red classifier (#2558): each failure in an entry, labelled, so triage is a table, not a log read. ---
-# FLAKE: an open, trusted flaky issue names the test (exact), or only its class or spec file (class-only, marked).
-# NEW: none does. INFRA: the job failed with no test in its log, or its log was unreadable. AGGREGATE: quality-gate,
-# which only sums the other jobs. -REPEATED: the same test failed in the previous attempt of the same run.
-
-# The open flaky issues, one bounded read, shaped as Find-FlakyIssue expects (author.login). $null if unreadable.
 function Get-FlakyIssues([string]$Repository) {
     try {
         $items = @(Invoke-Gh api "repos/$Repository/issues?labels=flaky&state=open&per_page=100" | ConvertFrom-Json)
         if ($items.Count -ge 100) { Write-Warning 'Flaky issue page is full; classification is UNKNOWN.'; return $null }
-        # The comma keeps an empty list a list: no open flaky issue is not the same as an unreadable list.
+        # Keep an empty list distinct from an unreadable one.
         , @(foreach ($i in $items) {
                 if ($i.PSObject.Properties['pull_request'] -and $i.pull_request) { continue }
                 [pscustomobject]@{ number = $i.number; title = [string]$i.title; body = [string]$i.body; author = @{ login = [string]$i.user.login } }
             })
     } catch { $global:LASTEXITCODE = 0; $null }
 }
-
-# A test's family: its class (Class.Method, any namespace) or its spec file's name (test/x.spec.mjs:80 -> x.spec.mjs).
 function Get-TestFamily([string]$Test) {
     if ($Test -cmatch '^(?:[\w.-]+/)*([\w-]+\.spec\.mjs):\d+$') { return $Matches[1] }
     if ($Test.Contains(':')) { return $null }
@@ -123,9 +115,6 @@ function Get-TestFamily([string]$Test) {
     if ($parts.Count -ge 2 -and $parts[-2] -cmatch '^[A-Za-z_]\w*$') { return $parts[-2] }
     $null
 }
-
-# The open, trusted flaky issue that names the family standing alone (a namespace before it, or .Method or :line
-# after it, is fine; FakeHostTestsX or XFakeHostTests is not), or $null.
 function Find-FlakyFamily([string]$Family, $Issues) {
     if (-not $Family) { return $null }
     $pattern = '(?<![\w-])' + [regex]::Escape($Family) + '(?![\w-])'
@@ -135,8 +124,6 @@ function Find-FlakyFamily([string]$Family, $Issues) {
     }
     $null
 }
-
-# The tests an earlier entry lists under its jobs (no sentinel lines).
 function Get-EntryTests([string]$Entry) {
     $tests = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $inJob = $false
@@ -147,13 +134,9 @@ function Get-EntryTests([string]$Entry) {
     }
     , $tests
 }
-
-# The issue body and its comments' bodies, each only if present (StrictMode).
 function Get-EntryBodies($Issue, $Comments) {
     foreach ($o in @($Issue) + @($Comments)) { if ($o -and $o.PSObject.Properties['body'] -and $o.body) { [string]$o.body } }
 }
-
-# Pure: one row per failed test (or per job, when it has none). $Issues $null means the flaky list was unreadable.
 function Get-RedClassification($Jobs, $Issues, [Collections.Generic.HashSet[string]]$Previous, [hashtable]$Earlier = @{}) {
     $gateJobs = @('quality-gate')
     if (@($Jobs | Where-Object { $_.Name -match '^product(?: \(|$)' }).Count) { $gateJobs += 'product-complete' }
@@ -172,10 +155,6 @@ function Get-RedClassification($Jobs, $Issues, [Collections.Generic.HashSet[stri
         }
     }
 }
-
-# For NEW failures: the commits since the last green main, top 3 by how near their pull request's files are to a
-# failing test's family (its name, then its product name without Tests). Two reads: compare, then one GraphQL read of
-# each commit's pull request files. Never throws: a suspect list is help, not evidence.
 function Get-SuspectCommits([string]$Repository, [string]$Base, [string]$Head, [string[]]$Tests) {
     if (-not $Base) { return @('suspects: no green main in the last 100 runs to compare with') }
     if ($Base -cnotmatch '^[0-9a-f]{7,40}$' -or $Head -cnotmatch '^[0-9a-f]{7,40}$') { return @('suspects: unavailable (commit ids unreadable)') }
@@ -219,27 +198,47 @@ function Get-SuspectCommits([string]$Repository, [string]$Base, [string]$Head, [
             })
     } catch { $global:LASTEXITCODE = 0; @('suspects: unavailable (the compare read failed)') }
 }
-
 function Get-SafeText([string]$Text, [int]$Max = 300) {
     $clean = $Text.Replace('@', '[at]').Replace('`', "'").Replace('|', '/') -replace '\p{C}', ''
     $clean = [regex]::Replace($clean, '[&\\\[\]()*_!<>~]', { param($m) "&#$([int][char]$m.Value);" })
     if ($clean.Length -gt $Max) { return $clean.Substring(0, $Max) + ' [truncated]' }
     $clean
 }
-
 # The table under an entry. No line starts with two spaces, so an entry's test list (B3b) never reads a row as a test.
 function Format-RedClassification($Rows, [string[]]$Suspects) {
-    $rows = @($Rows)
-    $count = ($rows | Group-Object Verdict | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', '
+    $count = ($Rows | Group-Object Verdict | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', '
     $lines = @('', "classification (#2558): $count", '', '| job | test | verdict | evidence |', '|---|---|---|---|')
-    $lines += @($rows | Select-Object -First 40 | ForEach-Object {
+    $lines += @($Rows | ForEach-Object {
             "| $(Get-SafeText $_.Job 80) | $(if ($_.Test) { Get-SafeText $_.Test 160 } else { '-' }) | $($_.Verdict) | $(Get-SafeText $_.Evidence 120) |"
         })
-    if ($rows.Count -gt 40) { $lines += "($($rows.Count - 40) more rows not shown)" }
     if (@($Suspects).Count) { $lines += '' ; $lines += @($Suspects) }
     $lines -join "`n"
 }
-
+function Write-MainRedEntry($Issue, $Comments, [string]$Repository, [string]$Title, [string]$Body, [long]$RunId, [int]$Attempt) {
+    $parts = [Collections.Generic.List[string]]::new()
+    $part = ''; $bytes = 0
+    foreach ($line in $Body -split "`n") {
+        $size = [Text.Encoding]::UTF8.GetByteCount($line) + 1
+        if ($bytes + $size -gt 60000) {
+            $parts.Add($part)
+            $part = "classification continuation: run=$RunId attempt=$Attempt part=$($parts.Count + 1)`n`n| job | test | verdict | evidence |`n|---|---|---|---|"
+            $bytes = [Text.Encoding]::UTF8.GetByteCount($part)
+        }
+        $part += $(if ($part) { "`n" }) + $line; $bytes += $size
+    }
+    $parts.Add($part)
+    # Publish the attempt marker last; failed continuations remain retryable and successful ones are reused.
+    foreach ($entry in @($parts | Select-Object -Skip 1) + @($parts[0])) {
+        if (@(Get-EntryBodies $Issue $Comments | Where-Object { [string]::Equals($_, $entry, [StringComparison]::Ordinal) }).Count) { continue }
+        if ($Issue) { Invoke-Gh issue comment $Issue.number --repo $Repository --body $entry | Out-Null }
+        else {
+            Invoke-Gh label create main-red --repo $Repository --color B60205 --description 'CI is red on main' --force | Out-Null
+            $url = (Invoke-Gh issue create --repo $Repository --title $Title --label main-red --body $entry) -join "`n"
+            if ($url -cnotmatch ('^https://github\.com/' + [regex]::Escape($Repository) + '/issues/(\d+)$')) { throw 'Created main-red issue URL is unreadable; publication is incomplete.' }
+            $Issue = [pscustomobject]@{ number = [long]$Matches[1]; body = $entry }
+        }
+    }
+}
 # B3b (#3210): the one test an entry names when every failed job but quality-gate is post-merge tier and
 # names only that test; otherwise $null. Entries are parsed, not jobs, so the previous run reads the same way.
 function Get-QuarantineTest([string]$Entry) {
@@ -412,7 +411,6 @@ function Publish-MainRed($run, [string]$Repository, $Recovery, $SuspectBaseline)
             elseif ($id -gt $RunId -or ($id -eq $RunId -and $n -ge $run.run_attempt)) { return }
         }
     }
-    # #2558: the previous attempt of this same run, if its red entry is recorded: a retry's verdict reads against it.
     $previousEntry = if ($issue -and $run.run_attempt -gt 1) {
         @(Get-EntryBodies $issue $comments | Where-Object { $_ -cmatch "^main-red: run=$RunId attempt=$($run.run_attempt - 1) sha=" }) | Select-Object -Last 1
     }
@@ -461,8 +459,6 @@ function Publish-MainRed($run, [string]$Repository, $Recovery, $SuspectBaseline)
         $generate = $eligible -and [string]::Equals($flag, "quarantine-request: test=$test", [StringComparison]::Ordinal) -and
             [Array]::IndexOf([string[]]$lines, $completed) -lt 0 -and -not (Test-QuarantineCompleted $issue $comments $test $Recovery)
     }
-    # #2558: label each failure. One read of the open flaky issues; two more (compare, pull request files) only for NEW.
-    # How often each test already failed in this open incident's earlier entries: a recurring NEW is a missing flaky issue.
     $earlier = @{}
     foreach ($e in @(Get-EntryBodies $issue $comments | Where-Object {
                 $_ -cmatch '^main-red: run=(\d+) attempt=(\d+) sha=' -and (Test-AfterRecovery $Matches[1] $Matches[2] $Recovery)
@@ -490,11 +486,8 @@ function Publish-MainRed($run, [string]$Repository, $Recovery, $SuspectBaseline)
         if (-not $postMergeOnly -and $issue.title -clike 'Main red, post-merge tier only (*)') {
             Invoke-Gh issue edit $issue.number --repo $Repository --title $title | Out-Null
         }
-        Invoke-Gh issue comment $issue.number --repo $Repository --body $body | Out-Null
-    } else {
-        Invoke-Gh label create main-red --repo $Repository --color B60205 --description 'CI is red on main' --force | Out-Null
-        Invoke-Gh issue create --repo $Repository --title $title --label main-red --body $body | Out-Null
     }
+    Write-MainRedEntry $issue $comments $Repository $title $body $RunId $run.run_attempt
     # The intent is stored first: a failed write must not leave a generator run that no later tick can see.
     # Completion is its own write, so a failure there only retries the generator on a later attempt. It names
     # the requesting run and attempt so it never suppresses a later streak after a recovery (#3268).

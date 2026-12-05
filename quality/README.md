@@ -1696,13 +1696,13 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Older-run red evidence is not backfilled across a newer decisive run; output explains this explicitly.
   A missing old-run entry still leaves automatic revert fail-safe, with no change to its evidence requirements.
   Evidence contains capped, mention-neutralised job/test names, never raw logs; unreadable logs are noted.
-  An advisory classification table in each red entry and the step summary labels trusted exact or explicitly
-  `class-only` matches FLAKE, unmatched tests NEW, unreadable/full flaky-list pages UNKNOWN, and jobs without
-  test evidence INFRA. `quality-gate` is AGGREGATE; `product-complete` is too only beside a failed product leg.
-  `-REPEATED` names tests from the previous attempt; recurrence counts only entries after the latest recovery.
-  NEW failures rank up to three suspects by test/product PR paths since the green preceding that red attempt.
-  Unreadable baselines, incomplete/unreadable compare or PR-file evidence, or over 20 commits, say unavailable.
-  Step-summary write failures warn without suppressing incidents. A green retry names the tests that passed.
+  Each failure has a row in its entry/step-summary table: FLAKE for trusted exact/`class-only` matches,
+  NEW if unmatched, UNKNOWN for unreadable/full flaky lists, INFRA for no test evidence. `quality-gate` is
+  AGGREGATE, as is `product-complete` only beside a failed product leg. `-REPEATED` marks previous-attempt
+  failures; recurrence resets on recovery. NEW failures rank up to three suspects by test/product PR paths
+  since preceding green; missing/incomplete baseline, compare or PR-file evidence, or over 20 commits, says unavailable.
+  Large entries publish <=60,000-byte UTF-8 continuations before the attempt marker; retries reuse identical parts.
+  Summary write failures warn without suppressing incidents; green retries name the tests that passed.
   GitHub issues and the label are the only alert channel: no assignee, owner mention or phone notification.
   Tiered gating B3 ([issue 3210](https://github.com/danswett/agent-bridge/issues/3210)): a failed job named
   in a `tier: post-merge` suite's `tier_jobs` in `catalog.yml` is listed as `Job (post-merge-tier)`. When
