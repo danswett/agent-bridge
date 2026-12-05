@@ -37,7 +37,9 @@ static class ReadingStampCommand
             return Error(output, "clock must be a parseable time including a complete ISO date.");
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllBytes(options["--path"]));
+            var bytes = File.ReadAllBytes(options["--path"]);
+            var offset = bytes.AsSpan().StartsWith(System.Text.Encoding.UTF8.Preamble) ? System.Text.Encoding.UTF8.Preamble.Length : 0;
+            using var document = JsonDocument.Parse(bytes.AsMemory(offset));
             var reading = document.RootElement;
             if (reading.ValueKind != JsonValueKind.Object ||
                 reading.EnumerateObject().Select(JsonName).Distinct(StringComparer.Ordinal).Count() !=

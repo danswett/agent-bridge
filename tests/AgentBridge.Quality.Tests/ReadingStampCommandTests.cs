@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 
 namespace AgentBridge.Quality.Tests;
@@ -10,10 +11,10 @@ public sealed class ReadingStampCommandTests : IDisposable
 
     public ReadingStampCommandTests() => Directory.CreateDirectory(root);
 
-    (int Exit, string Text) Run(string json, string id = "opaque-ID", string clock = Now, string limit = "5")
+    (int Exit, string Text) Run(string json, string id = "opaque-ID", string clock = Now, string limit = "5", bool bom = false)
     {
         var path = Path.Combine(root, "reading, fixture.json");
-        File.WriteAllText(path, json);
+        File.WriteAllText(path, json, new UTF8Encoding(bom));
         using var output = new StringWriter();
         var exit = Program.Run(["reading-stamp", "--clock", clock, "--path", path,
             "--limit-minutes", limit, "--id", id], output);
@@ -22,6 +23,16 @@ public sealed class ReadingStampCommandTests : IDisposable
 
     static string Reading(string readAt = Now, string since = Since) =>
         JsonSerializer.Serialize(new { host = "opaque-ID", readAt, since });
+
+    [Fact]
+    public void A_valid_UTF8_archive_with_a_BOM_succeeds()
+    {
+        var result = Run(Reading(), bom: true);
+        Assert.Equal(0, result.Exit);
+        using var parsed = JsonDocument.Parse(result.Text);
+        Assert.True(parsed.RootElement.GetProperty("hostMatches").GetBoolean());
+        Assert.Equal("ok", parsed.RootElement.GetProperty("code").GetString());
+    }
 
     [Theory]
     [InlineData("\"opaque-ID\"", true)]
