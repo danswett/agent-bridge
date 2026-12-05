@@ -20,6 +20,7 @@ Supplied clocks require UTC or an explicit offset. Invalid evidence is refused,
 not partially reported. Every jobs key must be a canonical positive decimal run ID
 (no leading zeros); all supplied entries are validated before `--runs` selects the
 reporting window.
+Duplicate properties in either snapshot, including nested objects, are refused.
 
 `--runs N` selects the newest positive N runs (default 100); `--gate-pattern REGEX`
 defaults to product and quality-gate. Output preserves the evaluator's separate

@@ -89,18 +89,25 @@ public sealed class CiSpeedCommandTests
         });
 
     [Theory]
-    [InlineData("""{"1":{}}""", "Each known jobs entry must be an array.")]
-    [InlineData("""{"1":[{"name":"quality-gate","completed_at":"bad"}]}""", "completed_at must be an ISO8601 timestamp with UTC or an offset.")]
-    [InlineData("""{"1":[{"name":"quality-gate","started_at":"2026-11-24T08:19:00"}]}""", "started_at must be an ISO8601 timestamp with UTC or an offset.")]
-    [InlineData("""{"3":[{"name":"quality-gate","completed_at":"bad"}]}""", "completed_at must be an ISO8601 timestamp with UTC or an offset.")]
-    [InlineData("""{"jobs":[]}""", "Each jobs key must be a positive numeric run ID.")]
-    [InlineData("""{"0":[]}""", "Each jobs key must be a positive numeric run ID.")]
-    [InlineData("""{"-1":[]}""", "Each jobs key must be a positive numeric run ID.")]
-    [InlineData("""{"9223372036854775808":[]}""", "Each jobs key must be a positive numeric run ID.")]
-    [InlineData("""{"01":[]}""", "Each jobs key must be a positive numeric run ID.")]
-    [InlineData("""{"1":[{"name":"quality-gate"}],"01":[]}""", "Each jobs key must be a positive numeric run ID.")]
-    public void Invalid_supplied_jobs_exit_two_without_output_regardless_of_window(string jobs, string diagnostic)
-        => WithFiles(Runs, jobs, (r, j) =>
+    [InlineData("""{"1":{}}""", "Each known jobs entry must be an array.", false)]
+    [InlineData("""{"1":[{"name":"quality-gate","completed_at":"bad"}]}""", "completed_at must be an ISO8601 timestamp with UTC or an offset.", false)]
+    [InlineData("""{"1":[{"name":"quality-gate","started_at":"2026-11-24T08:19:00"}]}""", "started_at must be an ISO8601 timestamp with UTC or an offset.", false)]
+    [InlineData("""{"3":[{"name":"quality-gate","completed_at":"bad"}]}""", "completed_at must be an ISO8601 timestamp with UTC or an offset.", false)]
+    [InlineData("""{"jobs":[]}""", "Each jobs key must be a positive numeric run ID.", false)]
+    [InlineData("""{"0":[]}""", "Each jobs key must be a positive numeric run ID.", false)]
+    [InlineData("""{"-1":[]}""", "Each jobs key must be a positive numeric run ID.", false)]
+    [InlineData("""{"9223372036854775808":[]}""", "Each jobs key must be a positive numeric run ID.", false)]
+    [InlineData("""{"01":[]}""", "Each jobs key must be a positive numeric run ID.", false)]
+    [InlineData("""{"1":[{"name":"quality-gate"}],"01":[]}""", "Each jobs key must be a positive numeric run ID.", false)]
+    [InlineData(Jobs, "Invalid CI-speed snapshot JSON.", true)]
+    [InlineData("""{"1":[{"name":"quality-gate"}],"1":[]}""", "Invalid CI-speed snapshot JSON.", false)]
+    [InlineData("""{"1":[{"name":"quality-gate"}],"1":null}""", "Invalid CI-speed snapshot JSON.", false)]
+    [InlineData("""{"1":[{"name":"quality-gate","name":"other"}]}""", "Invalid CI-speed snapshot JSON.", false)]
+    [InlineData("""{"1":[{"name":"quality-gate"}],"\u0031":[]}""", "Invalid CI-speed snapshot JSON.", false)]
+    public void Invalid_supplied_evidence_exit_two_without_output_regardless_of_window(string jobs, string diagnostic, bool duplicateConclusion)
+        => WithFiles(duplicateConclusion
+            ? Runs.Replace("\"conclusion\":\"failure\"", "\"conclusion\":\"failure\",\"conclusion\":\"success\"")
+            : Runs, jobs, (r, j) =>
         {
             var savedError = Console.Error;
             var savedOutput = Console.Out;

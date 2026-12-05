@@ -32,8 +32,8 @@ static class CiSpeedCommand
             throw new ArgumentException("--runs must be a positive integer.");
         try
         {
-            using var runDocument = JsonDocument.Parse(ReadSnapshot(runsFile));
-            using var jobDocument = JsonDocument.Parse(ReadSnapshot(jobsFile));
+            using var runDocument = JsonDocument.Parse(ReadSnapshot(runsFile), new JsonDocumentOptions { AllowDuplicateProperties = false });
+            using var jobDocument = JsonDocument.Parse(ReadSnapshot(jobsFile), new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = runDocument.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("workflow_runs", out var array)
                 || array.ValueKind != JsonValueKind.Array || jobDocument.RootElement.ValueKind != JsonValueKind.Object)
