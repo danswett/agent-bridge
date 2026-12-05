@@ -500,8 +500,8 @@ public static partial class CopilotFormScreen
                 && Drawn(rows, ref at, Headed(form.Fields[other]), width) && at == end;
         });
 
-    // The question's identity comes from its still-pending main-agent call, not from text
-    // above the window. Here the screen only checks the keyboard model's focused field.
+    // The pending main-agent call verifies the question, not which form currently receives
+    // keys. Visible elicitation and field evidence must still identify the focused input.
     static string? Focused(IReadOnlyList<string> rows, CopilotForm form, int index, Found found)
     {
         if (CopilotPermissionScreen.Ends(rows, rows.Count)) { return found.Fail(FormCheck.Prompted, -1, Prompted); }
@@ -544,6 +544,13 @@ public static partial class CopilotFormScreen
             }
             if (contentTop == inputEnd + 1) { return found.Fail(FormCheck.FieldHeading, -1, NotForm); }
         }
+        var conflicting = Enumerable.Range(0, Math.Max(0, contentTop)).FirstOrDefault(r =>
+            Indent(frame[r]) == anchor && frame[r].TrimEnd(' ').EndsWith(" needs information.", StringComparison.Ordinal)
+                && frame[r].Trim(' ') != Heading, -1);
+        if (conflicting >= 0)
+        {
+            return found.Fail(FormCheck.Heading, conflicting, "the visible elicitation heading belongs to another tool; answer at the machine");
+        }
         // Numbered options belong to this input, not to a permission above it.
         if (Enumerable.Range(1, Math.Max(0, contentTop)).Any(before => CopilotPermissionScreen.Ends(frame, before)))
         {
@@ -565,13 +572,18 @@ public static partial class CopilotFormScreen
             if (at == contentTop) { headings.Add(at - 1); }
         }
         if (headings.Count > 1) { return found.Fail(FormCheck.FieldHeading, headings[1], NotForm); }
-        // A list may itself be taller than the window. Its heading then disappears too;
-        // the tracked field index and its hints still hold its value/index keyboard walk.
-        // A visible heading (including another field's) must not contradict that model.
+        // A headingless list's hints must identify one list field: a local Tab is not
+        // recorded in the host's committed-field count.
         if (headings.Count == 0 && (typed || frame.Take(start).Any(r =>
             Indent(r) == Indent(rule) + 1 && r.TrimEnd(' ').EndsWith(':') && !r.TrimStart(' ').StartsWith('\u276F'))))
         {
             return found.Fail(FormCheck.FieldHeading, -1, NotForm);
+        }
+        if (headings.Count == 0 && Enumerable.Range(0, form.Fields.Count).Any(other =>
+            other != index && form.Fields[other].Kind is not (CopilotFieldKind.Text or CopilotFieldKind.Number)
+                && Hints(frame, 0, other, form.Fields.Count, typed: false) is not null))
+        {
+            return found.Fail(FormCheck.FieldHeading, -1, "the headingless option list could be at more than one field; answer at the machine");
         }
         (found.Heading, found.Hints, found.Cancels) = (headings.SingleOrDefault(-1), start, cancels);
         return null;
