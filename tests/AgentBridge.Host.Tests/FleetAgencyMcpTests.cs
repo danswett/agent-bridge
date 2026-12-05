@@ -159,6 +159,16 @@ public sealed class FleetAgencyMcpTests : LaunchFlowFixture
             Assert.True(data.TryGetProperty("mcpProfiles", out var applied));
             Assert.Equal(expected, applied.EnumerateArray().Select(p => p.GetString()));
         }
+        var replayTask = service.ReplayAsync(request, "agent:test/parent");
+        Assert.NotNull(replayTask);
+        var replay = await replayTask;
+        Assert.Equal(LaunchOutcome.Started, replay.Outcome);
+        Assert.NotNull(replay.Launched);
+        Assert.Null(replay.Launched.Profile);
+        Assert.Null(replay.Launched.McpProfiles);
+        Assert.Equal("fleet-base", result.Launched!.Profile);
+        Assert.Equal(expected, result.Launched.McpProfiles);
+        Assert.Single(starter.Specs);
         service.PublishAlias("agent:test/parent", Guid.NewGuid().ToString("D"), request, result);
         var persisted = JsonSerializer.SerializeToElement(Assert.Single(Service(runner).LaunchStatuses()), ProtocolJson.Options);
         Assert.Equal(expected, persisted.GetProperty("mcpProfiles").EnumerateArray().Select(p => p.GetString()));
