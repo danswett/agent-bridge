@@ -866,7 +866,7 @@ recorded machine (`Resolve-DaemonRequestedLaunch`), the outcome record and the c
   published newest first on `new_session_result`'s `recent`, which is what the bridge's MCP
   `launch_agent_session` reads. The host keeps each request in its launch request store
   (`launch-requests.json` in the host profile folder, #3237): `recent` lists every request it
-  still holds (finished ones for 15 minutes), up to 20 entries and 15,000 bytes so the attribute
+  still holds (finished ones for 24 hours), up to 20 entries and 15,000 bytes so the attribute
   stays under Home Assistant's 16 KiB recorder limit. Without a store (tests, other callers) it
   keeps the newest five, as before. A request published after the press waits for
   its own; one more than 60 s older than the press, or with no publish time, is skipped, words
