@@ -803,9 +803,13 @@ returns false and the audited action is refused until the next day. A future-dat
 stepped back) does not count toward the size. Age pruning never trusts a clock that has jumped ahead of the newest earlier
 file, and size pruning stops at a file it cannot delete. A line torn by a crash is not joined to
 the next event. An unwritable log (a read-only folder, a full disk) refuses the action being
-audited, as the #1401 row in design/agent-launch-scope.md requires: the log says so once in the
-host log and again when writing resumes, and the caller must refuse and release any slot when the
-write returns false.
+audited, as the #1401 row in design/agent-launch-scope.md requires. The host log records
+the exception message and HResult for each failed IO append-open attempt and final IO refusal;
+other failures are reported once until writing resumes. Opening the daily append stream retries
+only sharing/lock contention, at most three attempts with two 25 ms waits (50 ms total).
+Writes, flushes and head updates are never retried: an IO failure may follow durable bytes.
+The host log reports recovery, and the caller must refuse and release any slot when the write
+returns false. No message text, prompt text or credential is included in these diagnostics.
 
 At the machine, a person can run `agent-bridge-host audit archive [--profile <name>]`.
 It holds the audit folder's exclusive lock, verifies both streams and their durable heads,
