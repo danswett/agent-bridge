@@ -13,7 +13,7 @@ internal static class SessionConsoleImage
     static Snapshot Current
     {
         get { lock (Gate) { return current ??= Describe(AppContext.BaseDirectory,
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Slipgates", "session-console")); } }
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentBridge", "session-console")); } }
     }
     internal sealed record Snapshot(string Source, string Folder, string[] Files)
     {
@@ -90,6 +90,8 @@ internal static class SessionConsoleImage
 
     internal static void Prune(Snapshot image)
     {
+        // Only Windows sharing checks prove that a runtime has no startup lease or loaded image.
+        if (!OperatingSystem.IsWindows()) { return; }
         foreach (var folder in Directory.EnumerateDirectories(Path.GetDirectoryName(image.Folder)!))
         {
             var name = Path.GetFileName(folder);

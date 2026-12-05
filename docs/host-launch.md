@@ -100,9 +100,9 @@ empties, not merely until its launcher exits: Agency/Copilot may hand off to a c
 Closing the console or terminating its bootstrap kills all members, including detached
 descendants. The existing guarded `session.stop` still targets the agent process alone.
 The session-long bootstrap runs from a content-addressed runtime copy under the user's
-local `Slipgates/session-console` cache, outside the installed package. The app updater
+local `AgentBridge/session-console` cache, outside the installed package. The app updater
 neither holds nor ends this copy; existing package-process guards are not bypassed.
-Runtime copies contain no launch prompts or credentials. Preparing a new copy prunes idle versions;
+Runtime copies contain no launch prompts or credentials. On Windows, preparing a new copy prunes idle versions;
 loaded images and startup leases protect live versions, and abandoned staging ages out after an hour.
 The job and its accounting live only in that machine's bootstrap: a host restart leaves
 it running; losing the machine ends it. No machine is a fleet-wide state owner.
