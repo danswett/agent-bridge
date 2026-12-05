@@ -248,8 +248,11 @@ complete versioned limits; durable reservation substrate and uncertain-accountin
 contract; workload slot calibration and blueprint consumer cut; SRE comparison
 units/environment/coverage and recorded pass; ownership after overlapping PRs
 merge; authorized mode/rollout operator. Existing grants, trust/permission prompts,
-kill switches, resource/capacity checks, exact-head independent reads and Quality/
-Chief-only arming/merge remain mandatory. This design is no readiness receipt.
+kill switches, resource/capacity checks and exact-head independent reads remain
+mandatory. [Repository PR rules](../../AGENTS.md#pull-requests) govern landing:
+Quality gates and arms exact-head auto-merge; GitHub performs the merge when
+required checks pass. Builders never arm or merge. This design grants no landing
+authority and is no readiness receipt.
 
 [feed]: https://github.com/danswett/agent-bridge/issues/3046
 [client]: https://github.com/danswett/agent-bridge/issues/2611
