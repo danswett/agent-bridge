@@ -56,9 +56,13 @@ CI status and capacity warnings are not page reasons. A reference is a
 validated GitHub issue/PR URL in the caller capability's person-approved repo
 allowlist, never an arbitrary navigation target. Show summaries as untrusted
 plain text, not Markdown, commands, links or words attributed to the person.
-Reject unknown fields, malformed IDs/URLs, control characters, blank summaries
-and invalid UTF-8. The summary is at most 1,024 UTF-8 bytes and the whole request
-at most 4,096 bytes. Reject, never truncate, oversized input.
+Reject unknown fields, malformed IDs/URLs, blank summaries, invalid UTF-8
+and all control characters. Also reject any summary for which
+`ShownText.HasHidden` (`src\AgentBridge.Protocol\ShownText.cs`) is true,
+including Unicode Format/default-ignorable characters such as U+202E and U+200B.
+Do not strip, normalize or escape such input into acceptance.
+The summary is at most 1,024 UTF-8 bytes and the whole request at most
+4,096 bytes. Reject, never truncate, oversized input.
 The host supplies the brand/title and labels the source as a fleet agent.
 
 The owner is always the authenticated caller's own account. The caller cannot
@@ -216,6 +220,13 @@ These whole-record bounds do not waive Azure Table's per-property limits.
 
 ## App, PWA and audit
 
+Both clients revalidate summaries before any display or display acknowledgement:
+reject all controls plus the host-equivalent hidden-text predicate
+(app `HiddenText.HasHidden`, PWA `hasHidden` in `pwa\js\hidden-text.js`).
+Reuse those helpers and shared rejection vectors rather than new Unicode lists.
+Invalid summaries produce `refused: badPayload` and no display acknowledgement;
+never sanitize them into a successful page.
+
 The app advertises page support and registers consent over its authenticated
 channel. A dedicated page event reaches its page presenter and Windows toast
 sink; a foreground view may show the same page without a second toast.
@@ -264,6 +275,8 @@ or the approval above are missing. Reuse existing issues, helpers and tests.
 1. **Wire contract** (no effects). New `src\AgentBridge.Protocol\OwnerPage.cs`,
    `docs\protocol\owner-page.md`, `tests\AgentBridge.Protocol.Tests\OwnerPageTests.cs`.
    Pin sizes, closed fields, per-kind partial/empty results and uncertainty.
+   Reuse `ShownText.HasHidden`; add shared summary vectors rejecting U+202E,
+   U+200B, U+034F, controls and invalid encoding while allowing visible accents.
 2. **Inert host admission** (1, approved authority). New
    `src\AgentBridge.Host\Fleet\OwnerPageAdmission.cs` and
    `tests\AgentBridge.Host.Tests\OwnerPageAdmissionTests.cs`;
@@ -321,10 +334,12 @@ or the approval above are missing. Reuse existing issues, helpers and tests.
 13. **App receiver** (11). New `src\AgentBridge.App.Core\OwnerPagePresenter.cs`,
     `tests\AgentBridge.App.Tests\OwnerPageTests.cs`; existing
     `src\AgentBridge.App.Core\HostConnection.cs`, `src\AgentBridge.App\Toasts.cs`.
-    Pin display ack, dedupe, quiet/offline behavior and harmless account-bound taps.
+    Pin matching summary validation/no display ack on refusal, display ack,
+    dedupe, quiet/offline behavior and harmless account-bound taps.
 14. **PWA display** (11). Existing `pwa\js\push.js`, `pwa\sw.js`;
     new `pwa\js\owner-page.js`, `pwa\test\unit\owner-page.test.mjs`.
-    Pin distinct kind, capability, post-display ack creation and harmless taps.
+    Pin distinct kind, capability, matching summary validation/no display ack
+    on refusal, post-display ack creation and harmless taps.
 15. **PWA ack return/recovery** (14, 8). Extend `pwa\js\owner-page.js`,
     `pwa\js\host-session.js`, `pwa\test\unit\owner-page.test.mjs`.
     Pin authenticated ack return, expiry, reconnect/account fences and
