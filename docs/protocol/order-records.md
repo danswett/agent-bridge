@@ -1,9 +1,12 @@
 # Sealed order and marker records (#759, slice S2)
 
-Status: **proposal**, for review before any code. What the person sees, and what roams, is
+Status: **owner-approved relay direction** (Dec 2, 2026, 09:21 PT): one sealed relay record per
+order; version compare-and-swap writes, client rebase via the existing merge function on conflict,
+offline cache and pending-edit queue; collapse stays per device. Sync stays off pending roster
+enforcement and the [account key](account-key.md) activation prerequisites. What roams is in
 [session-order-roaming.md](../design/session-order-roaming.md) §§2-5 and §9; this file is the byte
 level. The relay's store for these records is slice S3 (#3044), the epoch key and its wrap are K1
-([devices.md](devices.md)), and sealing and opening them in code is K2. **This slice holds no relay
+([account-key.md](account-key.md)), and sealing and opening them in code is K2. **This slice holds no relay
 code and no key code.** The worked examples are [vectors/order-records.json](vectors/order-records.json).
 
 The relay sees ciphertext, a size, a version and a time, nothing else. Hosts never hold the key.
@@ -31,7 +34,7 @@ size of what it is sent, never the plaintext). All integers are big-endian.
 | 5 | `0x00`; a reader refuses any other |
 | 6-21 | epoch id, 16 bytes (K1) |
 | 22-37 | writer: the writing device's id, 16 bytes (the 32 hex characters of [roster.md](roster.md)) |
-| 38-45 | counter: the writer's seal counter for this record, 8 bytes; never goes backward for one writer |
+| 38-45 | counter: the writer's seal counter for this record and epoch, 8 bytes; never goes backward for one writer within that epoch |
 | 46-77 | predecessor: SHA-256 of the sealed object this writer last read for this record; 32 zero bytes if none |
 | 78-89 | nonce: 12 random bytes, fresh for every seal |
 | 90- | AES-256-GCM ciphertext, then its 16-byte tag |
@@ -42,6 +45,15 @@ bytes 0-77 of the header, so the epoch, writer, counter, predecessor and the rec
 authenticated: an object moved to another record, account, epoch or writer fails to open. The record
 key (HKDF from the epoch key) and the refusal of a replayed or backward counter are K1's and K2's;
 the vectors give the record key as an input.
+
+Counter floors are scoped to the exact account/generation/epoch/kind/id and writer
+admission (device id AND add-entry hash), as in [account-key.md section 3.1](account-key.md#31-shared-seal-accounting-activation-prerequisite).
+A fresh epoch starts fresh counters; retaining the key/id does not. Callers select
+the floor map for the independently accepted epoch and record when invoking either
+RecordSeal primitive; neither primitive manages epoch admission or floor storage.
+Never select a fresh floor merely because an unauthenticated header names another epoch.
+Predecessors still hash the last authenticated sealed object read, including across
+an authorized rotation; changing epoch does not discard that continuity.
 
 ## 3. The order record (plaintext)
 
@@ -85,8 +97,14 @@ form (more with 32-hex host ids). The expansion is exact, so the merge ports are
 { "v": 1, "h": ["<host id>", …], "t": { "<h>\n<session id>": <turn> } }   // turn: integer ≥ 0
 ```
 
-Merged by the maximum turn per key; a marker for a session with no row is kept. At most 1,500
-entries. Row keys and host entries follow §3. Its validator and vectors are the next piece.
+Merged by the maximum turn per key; a marker for a session with no row is kept. At most 90
+entries in the single `all` record. Row keys and host entries follow §3. This is the largest
+multiple of ten that always fits: 64 hosts of 64 four-byte characters, 90 session ids of 128
+four-byte characters and maximum safe turns seal to 64,931 bytes (100 entries: 70,291).
+An over-limit writer leaves out ended sessions first, oldest first, then entries past the limit
+in this device's row order. Left-out markers stay on this device, not deleted.
+The marker codec, merge and fit vectors are in [vectors/order-records.json](vectors/order-records.json),
+replayed by `pwa/test/unit/marker-record.test.mjs`.
 
 ## 5. Limits, aging and what goes first
 

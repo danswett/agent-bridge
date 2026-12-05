@@ -153,7 +153,7 @@ public sealed class RelayRegistryCacheTests
         var signals = 0;
         cache.ResyncNeeded += () => signals++;
         var lease = cache.BeginBaseline();
-        var changes = bytes ? new[] { Delta(fields: """{"machine":"M","online":true,"record":{},"extra":""" + "\"" + new string('\u00e9', 600_000) + "\"}") }
+        var changes = bytes ? new[] { Delta(fields: """{"machine":"M","online":true,"record":{},"extra":""" + "\"" + new string('\u00e9', 1_100_000) + "\"}") }
             : Enumerable.Range(1, 257).Select(i => Delta(i)).ToArray();
         foreach (var change in changes) { cache.ApplyChanged(change); }
         Assert.Equal(1, signals);

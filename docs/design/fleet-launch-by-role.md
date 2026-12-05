@@ -94,8 +94,6 @@ account-scoped policy/version read at dispatch; an offline or stale read refuses
 Policy writes must require person authority, not merely a same-account host key.
 Do not silently enable a fallback when policy storage is unavailable.
 
-Roles are classes with multiple stable seats (`quality-2`, `eng-lane-ci`), with
-one live holder and at most one pending successor per seat, not per class.
 Successor requests name the predecessor's exact session and stable seat ID,
 matching its recorded class and seat. Chief-seat successors may be launched by
 any admitted lead. Other seat successors may be launched by an admitted Chief
@@ -113,8 +111,6 @@ bounds, the Chief (or later placement controller) opens a seat when the ratio is
 exceeded and closes an idle seat when below it, without person intervention.
 Creating a new role class or raising ratios/caps remains person-only; succession
 reuses an existing seat, never creates one or bypasses its reservation.
-Seat identity preserves lanes/custody and routes to its current
-holder; class routing uses subject custody, otherwise the least-loaded seat.
 
 ## Small ordinary PRs
 

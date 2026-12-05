@@ -109,6 +109,37 @@ public sealed class SilentRevertLimitsTests : GitRepoTestBase
         Assert.DoesNotContain("lines from #7", Out("--head", "main"), StringComparison.Ordinal);                                    // --head is read: main against main deletes nothing
     }
 
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-1")]
+    public void A_nonpositive_own_pull_request_number_is_a_visible_refusal_not_a_clean_report(string pr)
+    {
+        Commit("Add without a pull request", ("a.cs", "old\n"));
+        Git("switch", "-q", "-c", "feature");
+        Commit("Delete", ("a.cs", ""));
+        var output = new StringWriter();
+
+        Assert.Equal(0, Program.Run(["silent-revert", "--repo", Repo, "--base", "main", "--pr", pr], output));
+
+        Assert.Contains("pull request number must be positive", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("nothing was checked", output.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("No lines removed", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_valid_own_pull_request_number_does_not_hide_unattributed_deletions()
+    {
+        Commit("Add without a pull request", ("a.cs", "old\n"));
+        Git("switch", "-q", "-c", "feature");
+        Commit("Delete", ("a.cs", ""));
+        var output = new StringWriter();
+
+        Assert.Equal(0, Program.Run(["silent-revert", "--repo", Repo, "--base", "main", "--pr", "7"], output));
+
+        Assert.Contains("this PR removes lines from a commit with no PR number", output.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("not checked:", output.ToString(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void A_renamed_file_is_deleted_lines_and_a_re_indented_test_is_not_a_deleted_test()
     {

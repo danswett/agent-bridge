@@ -38,6 +38,9 @@ static class EfficiencyBaseline
 
     [QualityCommand("efficiency-baseline", Usage, 12)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+        => Dispatch(args, options => Run(options));
+
+    internal static int Dispatch(IReadOnlyList<string> args, Func<Dictionary<string, string>, int> run)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         string? pending = null;
@@ -48,7 +51,8 @@ static class EfficiencyBaseline
             {
                 if (arg.StartsWith("--", StringComparison.Ordinal) || isAlias)
                     throw new ArgumentException($"--{pending} needs a value.");
-                options[pending] = options.TryGetValue(pending, out var existing) && existing.Length > 0 ? existing + "," + arg : arg;
+                if (!options.TryAdd(pending, arg))
+                    throw new ArgumentException($"--{pending} may only be specified once.");
                 pending = null;
             }
             else if (isAlias)
@@ -59,7 +63,7 @@ static class EfficiencyBaseline
                 throw new ArgumentException($"Unexpected argument '{arg}'.");
         }
         if (pending is not null) throw new ArgumentException($"--{pending} needs a value.");
-        try { return Run(options); }
+        try { return run(options); }
         catch (UnauthorizedAccessException e)
         {
             Console.Error.WriteLine($"agent-bridge-quality: {e.Message}");

@@ -15,7 +15,7 @@ namespace AgentBridge.Injector;
 // agent-ha-bridge's ConsoleInjector.Send has long delivered with. It reports on stdout,
 // one line each, flushed:
 //
-//   writing <n>[ enter|queue] before every write, so whoever started it knows
+//   writing <n>[ enter|queue|tab] before every write, so whoever started it knows
 //                         a key may have landed whatever happens next
 //   wrote <n>             send n is complete
 //   ok                    every send is complete
@@ -162,7 +162,7 @@ internal static unsafe partial class Program
                 // A separate keystroke after a pause: a burst of characters is a paste, and
                 // an Enter inside it would not submit.
                 if (send.EnterDelayMs > 0) { Thread.Sleep(send.EnterDelayMs); }
-                Say($"writing {index} {(send.Submit == SubmitKey.Queue ? "queue" : "enter")}");
+                Say($"writing {index} {send.Submit.ToString().ToLowerInvariant()}");
                 if (Write(input, ConsoleKeyInput.Submit(send.Submit)) is { } failed) { return failed; }
             }
         }
