@@ -544,18 +544,13 @@ public static partial class CopilotFormScreen
             }
             if (contentTop == inputEnd + 1) { return found.Fail(FormCheck.FieldHeading, -1, NotForm); }
         }
-        var conflicting = Enumerable.Range(0, Math.Max(0, contentTop)).FirstOrDefault(r =>
-            OtherElicitation(frame, r, anchor, width), -1);
-        if (conflicting >= 0)
-        {
-            return found.Fail(FormCheck.Heading, conflicting, "the visible elicitation heading belongs to another tool; answer at the machine");
-        }
         // Numbered options belong to this input, not to a permission above it.
         if (Enumerable.Range(1, Math.Max(0, contentTop)).Any(before => CopilotPermissionScreen.Ends(frame, before)))
         {
             return found.Fail(FormCheck.Prompted, -1, Prompted);
         }
         var headings = new List<int>();
+        var headingFrom = contentTop;
         for (var r = 0; r < start; r++)
         {
             if (Indent(frame[r]) != anchor) { continue; }
@@ -568,9 +563,16 @@ public static partial class CopilotFormScreen
             if (!Drawn(frame, ref at, Headed(field), width, anchor) || at > start) { continue; }
             if (Ambiguous(frame, form, index, r, at, width)) { return found.Fail(FormCheck.FieldHeading, r, NotForm); }
             // Neither question text nor an indented option is the heading immediately above the input.
-            if (at == contentTop) { headings.Add(at - 1); }
+            if (at == contentTop) { headings.Add(at - 1); headingFrom = Math.Min(headingFrom, r); }
         }
         if (headings.Count > 1) { return found.Fail(FormCheck.FieldHeading, headings[1], NotForm); }
+        // A verified field title may itself end with the elicitation suffix, including across a wrap.
+        var conflicting = Enumerable.Range(0, Math.Max(0, headingFrom)).FirstOrDefault(r =>
+            OtherElicitation(frame, r, anchor, width), -1);
+        if (conflicting >= 0)
+        {
+            return found.Fail(FormCheck.Heading, conflicting, "the visible elicitation heading belongs to another tool; answer at the machine");
+        }
         // A headingless list's hints must identify one list field: a local Tab is not
         // recorded in the host's committed-field count.
         if (headings.Count == 0 && (typed || frame.Take(start).Any(r =>

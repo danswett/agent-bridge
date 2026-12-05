@@ -331,7 +331,10 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     count does not track a person's local Tab/Shift+Tab.
     A visible conflicting elicitation heading is refused even when its top border is clipped
     or its tool name and `needs information.` suffix wrap across rows. Only a complete
-    Copilot heading is exempt; a wrapped tool-name prefix is not ignored.
+    Copilot heading is exempt; a wrapped tool-name prefix is not ignored. The verified
+    field heading immediately above its input is not an elicitation heading, even when a
+    text/number title ends with `needs information.` or wraps across rows; a separate
+    conflicting heading above that field still refuses.
     List headings are read at the form's heading
     column immediately above the options, never from an option's label, even one ending in a colon.
     A structurally recognized permission block above the input or below its hints

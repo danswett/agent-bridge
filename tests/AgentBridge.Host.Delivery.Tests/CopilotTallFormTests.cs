@@ -313,6 +313,40 @@ public sealed class CopilotTallFormTests
             " " + new string(framed ? '\u2580' : '\u2500', 116), MiddleHints, new string('\u2500', 120)];
 
     [Theory]
+    [InlineData("string", false, false)]
+    [InlineData("string", false, true)]
+    [InlineData("string", true, false)]
+    [InlineData("string", true, true)]
+    [InlineData("number", false, false)]
+    [InlineData("number", false, true)]
+    [InlineData("number", true, false)]
+    [InlineData("number", true, true)]
+    public void A_verified_typed_field_title_is_not_a_conflicting_elicitation_heading(string type, bool clipped, bool wrapped)
+    {
+        var title = wrapped ? new string('D', 105) + " needs information." : "Deployment needs information.";
+        var form = Verified(JsonSerializer.SerializeToElement(new { message = "Describe deployment.", requestedSchema = new
+        {
+            properties = new { deployment = new { type, title } },
+        } }));
+        var rows = ClippedBox(" " + title, framed: false);
+        rows[^2] = " enter accept \u00B7 ctrl+d decline \u00B7 esc cancel";
+        if (wrapped) { rows[0] = " " + new string('D', 105) + " needs"; rows.Insert(1, " information."); }
+        if (!clipped) { rows = [rows[^1], " Copilot needs information.", " Describe deployment.", "", .. rows]; }
+
+        Assert.Equal(FormCheck.Shown, CopilotFormScreen.Diagnose(rows, form, 0).Check);
+        Assert.True(CopilotFormScreen.Untouched(rows, form, 0));
+        Assert.NotNull(CopilotFormScreen.Input(rows, form, 0));
+        Assert.True(CopilotFormScreen.Cancels(rows, form, 0));
+        if (!clipped) { return; }
+
+        rows = [" " + title, "", .. rows];
+        Assert.Equal(FormCheck.Heading, CopilotFormScreen.Diagnose(rows, form, 0).Check);
+        Assert.False(CopilotFormScreen.Untouched(rows, form, 0));
+        Assert.Null(CopilotFormScreen.Input(rows, form, 0));
+        Assert.False(CopilotFormScreen.Cancels(rows, form, 0));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void A_clipped_headingless_list_must_not_accept_a_text_box(bool framed)
