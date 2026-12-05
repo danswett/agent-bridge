@@ -2427,6 +2427,41 @@ public sealed class AgentLiteDeliveryTests
     };
 
     [Theory]
+    [InlineData(AgentKind.Copilot, false, false)]
+    [InlineData(AgentKind.Copilot, true, false)]
+    [InlineData(AgentKind.Claude, false, false)]
+    [InlineData(AgentKind.Claude, true, false)]
+    [InlineData(AgentKind.Claude, false, true)]
+    [InlineData(AgentKind.Claude, true, true)]
+    public async Task Raw_attribution_preserves_transcript_trailing_spaces_instead_of_the_display_trim(AgentKind agent, bool changed, bool blocks)
+    {
+        using var home = new global::Fixture();
+        var drivers = new SessionDrivers();
+        var events = agent == AgentKind.Copilot ? home.CopilotSession(Target, 42) : home.ClaudeTranscript(Target);
+        if (agent == AgentKind.Claude) { home.ClaudeRegistration(Target, 42, events); }
+        string User(string text, int at)
+        {
+            if (agent == AgentKind.Copilot) { return Copilot.User(text, at); }
+            var entry = System.Text.Json.Nodes.JsonNode.Parse(Claude.User(text, at))!;
+            if (blocks && text.StartsWith(' '))
+                entry["message"]!["content"] = new System.Text.Json.Nodes.JsonArray(
+                    new System.Text.Json.Nodes.JsonObject { ["type"] = "text", ["text"] = "" },
+                    new System.Text.Json.Nodes.JsonObject { ["type"] = "text", ["text"] = text[1..] });
+            return entry.ToJsonString();
+        }
+        global::Fixture.Append(events, User("before", 1));
+        home.Processes.Run(agent, 42);
+        await using var source = home.Source(drivers: drivers);
+        await source.RefreshAsync();
+        var typed = " " + new string('x', 2600) + "  ";
+        drivers.For(Target).ArmAgent(home.Time.GetUtcNow(), "sender", typed, "sender");
+        global::Fixture.Append(events, User(changed ? typed[..^1] : typed, 5));
+        await source.RefreshAsync();
+        Assert.Equal(!changed, drivers.For(Target).PromptIsAgents);
+        Assert.Equal(!changed, source.Get(Target)!.Activity.UserMessageFrom == UserMessageFrom.Agent);
+    }
+
+    [Theory]
     [InlineData(false, "none")]
     [InlineData(false, "tail")]
     [InlineData(true, "none")]

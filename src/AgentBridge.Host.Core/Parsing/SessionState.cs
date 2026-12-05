@@ -12,6 +12,9 @@ internal sealed class SessionState
     // The session's set name (Claude's custom-title: a rename, a hook's or a branch's): beats ai-title.
     public string? CustomTitle;
     public string? UserMessage;
+    // Host-only exact attribution keeps the recorded text, separate from display trimming.
+    public string? RawUserMessage;
+    public void UserSaid(string text, string? raw = null) => (UserMessage, RawUserMessage) = (text, raw ?? text);
     // Who wrote UserMessage when it was not the person, and its label (activity.userMessageFrom,
     // #489). Only Copilot's transcripts say so; null is the person.
     public UserMessageFrom? UserMessageFrom;
@@ -137,7 +140,7 @@ internal sealed class SessionState
     public void Reset()
     {
         FirstUserMessage = null;
-        CustomTitle = null; AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
+        CustomTitle = null; AgentTitle = null; UserMessage = RawUserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
         ResponseBy = null; ReasoningBy = null; OwnResponse = null; OwnResponseCut = false; OwnReasoning = null; OwnAt = null;
         Notice = null; ResponseId = null;
         MainText = null;
