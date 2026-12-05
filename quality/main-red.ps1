@@ -181,22 +181,28 @@ function Get-SuspectCommits([string]$Repository, [string]$Base, [string]$Head, [
     if ($Base -cnotmatch '^[0-9a-f]{7,40}$' -or $Head -cnotmatch '^[0-9a-f]{7,40}$') { return @('suspects: unavailable (commit ids unreadable)') }
     try {
         $cmp = Invoke-Gh api "repos/$Repository/compare/$Base...$Head" | ConvertFrom-Json
-        $commits = @(@($cmp.commits) | Select-Object -Last 20)
+        $commits = @($cmp.commits)
+        if ($cmp.total_commits -ne $commits.Count -or $commits.Count -gt 20) { return @('suspects: unavailable (comparison coverage incomplete or over 20 commits)') }
         if (-not $commits.Count) { return @("suspects: none (no commits since green $($Base.Substring(0, 8)))") }
         $owner, $name = $Repository -split '/', 2
         $i = 0; $alias = @{}
-        $fields = ($commits | ForEach-Object { $alias[$_.sha] = "c$i"; $i++; "$($alias[$_.sha]): object(oid: `"$($_.sha)`") { ... on Commit { associatedPullRequests(first: 1) { nodes { number files(first: 100) { nodes { path } } } } } }" }) -join ' '
+        $fields = ($commits | ForEach-Object { $alias[$_.sha] = "c$i"; $i++; "$($alias[$_.sha]): object(oid: `"$($_.sha)`") { ... on Commit { associatedPullRequests(first: 1) { nodes { number files(first: 100) { nodes { path } pageInfo { hasNextPage } } } } } }" }) -join ' '
         $repo = $null
         try { $repo = ((Invoke-Gh api graphql -f "query=query { repository(owner: `"$owner`", name: `"$name`") { $fields } }") -join "`n" | ConvertFrom-Json).data.repository }
         catch { $global:LASTEXITCODE = 0; return @('suspects: unavailable (pull request files unreadable)') }
         if (-not $repo) { return @('suspects: unavailable (pull request files unreadable)') }
+        $prs = @{}
+        foreach ($c in $commits) {
+            $node = $repo.PSObject.Properties[$alias[$c.sha]]
+            if (-not $node -or -not $node.Value) { return @('suspects: unavailable (pull request files unreadable)') }
+            $pr = $node.Value.associatedPullRequests.nodes | Select-Object -First 1
+            if ($pr -and $pr.files.pageInfo.hasNextPage) { return @('suspects: unavailable (pull request files incomplete)') }
+            $prs[$c.sha] = $pr
+        }
         $families = @($Tests | ForEach-Object { Get-TestFamily $_ } | Where-Object { $_ } | Sort-Object -Unique)
         $ranked = for ($k = 0; $k -lt $commits.Count; $k++) {
-            $c = $commits[$k]; $pr = $null; $paths = @()
-            if ($repo -and $repo.PSObject.Properties[$alias[$c.sha]] -and $repo.($alias[$c.sha])) {
-                $pr = $repo.($alias[$c.sha]).associatedPullRequests.nodes | Select-Object -First 1
-                if ($pr) { $paths = @($pr.files.nodes | ForEach-Object { [string]$_.path }) }
-            }
+            $c = $commits[$k]; $pr = $prs[$c.sha]
+            $paths = @(if ($pr) { $pr.files.nodes | ForEach-Object { [string]$_.path } })
             $score = 0; $why = ''
             foreach ($f in $families) {
                 $stem = $f -replace '\.spec\.mjs$', '' -replace 'Tests$', ''
@@ -306,23 +312,24 @@ function Invoke-MainRed([long]$RunId, [string]$Repository) {
     if (-not $verdict) { return }
     # A success event may arrive after the next failure. Recover its boundary for quarantine counting,
     # without closing the incident over a newer red verdict.
-    $recovery = if ($verdict.conclusion -eq 'success') { $verdict } else { $null }
-    if (-not $recovery) {
-        :recovery foreach ($r in @($ordered | Where-Object { $_.run_number -le $verdict.run_number })) {
-            $start = if ($r.id -eq $verdict.id) { $verdict.run_attempt - 1 } else { $r.run_attempt }
+    function Get-GreenBefore($Before) {
+        foreach ($r in @($ordered | Where-Object { $_.run_number -le $Before.run_number })) {
+            $start = if ($r.id -eq $Before.id) { $Before.run_attempt - 1 } else { $r.run_attempt }
             for ($n = $start; $n -ge 1; $n--) {
                 $a = Get-Attempt $r.id $n
-                if ($a.status -eq 'completed' -and $a.conclusion -eq 'success') { $recovery = $a; break recovery }
+                if ($a.status -eq 'completed' -and $a.conclusion -eq 'success') { return $a }
             }
         }
+        $null
     }
+    $recovery = if ($verdict.conclusion -eq 'success') { $verdict } else { Get-GreenBefore $verdict }
     # The completed event's own failure stays evidence when a retry of the same run already decided main's state.
     if ($run.id -eq $verdict.id -and $run.run_attempt -lt $verdict.run_attempt -and (Get-RedVerdict $run.conclusion) -eq 'red') {
-        Publish-MainRed $run $Repository -Recovery $recovery
+        Publish-MainRed $run $Repository -Recovery $recovery -SuspectBaseline { Get-GreenBefore $run }
     } elseif ($run.id -ne $verdict.id -and (Get-RedVerdict $run.conclusion) -eq 'red') {
         Write-Host "Red evidence for run=$($run.id) attempt=$($run.run_attempt) is not backfilled: newer decisive run=$($verdict.id) attempt=$($verdict.run_attempt) determines main. A missing old-run entry keeps auto-revert fail-safe."
     }
-    Publish-MainRed $verdict $Repository -Recovery $recovery
+    Publish-MainRed $verdict $Repository -Recovery $recovery -SuspectBaseline $recovery
 }
 
 function Test-MainPush($Run, [string]$Repository) {
@@ -384,7 +391,7 @@ function Test-QuarantineCompleted($Issue, $Comments, [string]$Test, $Recovery) {
     $done
 }
 
-function Publish-MainRed($run, [string]$Repository, $Recovery) {
+function Publish-MainRed($run, [string]$Repository, $Recovery, $SuspectBaseline) {
     $RunId = $run.id
     $verdict = Get-RedVerdict $run.conclusion
     if ($verdict -eq 'none') { return }
@@ -464,10 +471,19 @@ function Publish-MainRed($run, [string]$Repository, $Recovery) {
     }
     $rows = @(Get-RedClassification $jobs (Get-FlakyIssues $Repository) $previousTests $earlier)
     $newTests = [string[]]@($rows | Where-Object { $_.Verdict -like 'NEW*' } | ForEach-Object { $_.Test })
-    $suspects = if ($newTests.Count) { @(Get-SuspectCommits $Repository $(if ($Recovery) { [string]$Recovery.head_sha }) ([string]$run.head_sha) $newTests) } else { @() }
+    $suspects = if ($newTests.Count) {
+        try {
+            $baseline = if ($SuspectBaseline -is [scriptblock]) { & $SuspectBaseline } else { $SuspectBaseline }
+            @(Get-SuspectCommits $Repository $(if ($baseline) { [string]$baseline.head_sha }) ([string]$run.head_sha) $newTests)
+        }
+        catch [Management.Automation.RuntimeException] { $global:LASTEXITCODE = 0; Write-Warning 'Suspect baseline could not be read; incident publication continues.'; @('suspects: unavailable (green baseline unreadable)') }
+    } else { @() }
     $table = Format-RedClassification $rows $suspects
     $body += "`n" + $table
-    if ($env:GITHUB_STEP_SUMMARY) { "### Main red: run $RunId attempt $($run.run_attempt)`n$table" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 }
+    if ($env:GITHUB_STEP_SUMMARY) {
+        try { "### Main red: run $RunId attempt $($run.run_attempt)`n$table" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 }
+        catch [IO.IOException], [UnauthorizedAccessException] { Write-Warning 'Step summary could not be written; incident publication continues.' }
+    }
     $title = if ($postMergeOnly) { "Main red, post-merge tier only ($sha)" } else { "Main red: CI failing on main ($sha)" }
     if ($issue) {
         # A blocking failure must not stay filed under a title that says it never blocks.

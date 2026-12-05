@@ -34,14 +34,15 @@ function Reset-Scenario {
         body = ''; comments = @(); writes = @(); calls = @(); foreign = $false; extraJobs = @(); title = ''; failComment = ''; created = $false
         closeFails = 0; closeAttempts = 0; clock = 0
         # #2558 classifier: open flaky issues (REST shape), compare commits, each commit's pull request files.
-        flaky = @(); flakyFails = $false; commits = @(); prFiles = @{}; compareFails = $false; graphqlFails = $false; nullRepo = $false }
+        flaky = @(); flakyFails = $false; commits = @(); prFiles = @{}; compareFails = $false; graphqlFails = $false; nullRepo = $false
+        totalCommits = $null; runShas = @{} }
 }
 # $s.runs maps run number to its attempts' conclusions, oldest first; 'running' is an unfinished attempt.
 function Get-FakeTime([int]$Second) { [DateTime]::new(2026, 11, 20, 12, 0, 0, [DateTimeKind]::Utc).AddSeconds($Second).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
 function New-FakeAttempt([int]$Id, [int]$N) {
     $c = $s.runs[$Id][$N - 1]
     @{ id = $Id; run_number = $Id; run_attempt = $N; status = $(if ($c -eq 'running') { 'in_progress' } else { 'completed' })
-        conclusion = $(if ($c -ne 'running') { $c }); head_sha = 'abcdef0123456789'; head_branch = 'main'; event = 'push'
+        conclusion = $(if ($c -ne 'running') { $c }); head_sha = $(if ($s.runShas.ContainsKey($Id)) { $s.runShas[$Id] } else { 'abcdef0123456789' }); head_branch = 'main'; event = 'push'
         path = '.github/workflows/ci.yml'; head_repository = @{ full_name = 'o/r' } }
 }
 function Fake-Gh {
@@ -71,6 +72,7 @@ function Fake-Gh {
             @{ workflow_runs = @($runs) } | ConvertTo-Json -Depth 5; return
         }
         '^api repos/o/r/actions/runs/(\d+)/attempts/(\d+)$' {
+            if ($s.ContainsKey('attemptReadFails')) { throw 'Attempt read failed' }
             if ($s.ContainsKey('runs')) { New-FakeAttempt $Matches[1] $Matches[2] | ConvertTo-Json -Depth 5; return }
             $run.id = [long]$Matches[1]; $run.run_number = $run.id; $run.run_attempt = [int]$Matches[2]
             $run.status = 'completed'
@@ -90,7 +92,8 @@ function Fake-Gh {
         }
         '^api repos/o/r/compare/([0-9a-f]+)\.\.\.([0-9a-f]+)$' {
             if ($s.compareFails) { $global:LASTEXITCODE = 1; return }
-            @{ commits = @($s.commits | ForEach-Object { @{ sha = $_.sha; commit = @{ message = $_.message } } }) } | ConvertTo-Json -Depth 5; return
+            @{ total_commits = $(if ($null -ne $s.totalCommits) { $s.totalCommits } else { $s.commits.Count })
+                commits = @($s.commits | ForEach-Object { @{ sha = $_.sha; commit = @{ message = $_.message } } }) } | ConvertTo-Json -Depth 5; return
         }
         '^api graphql -f query=' {
             if ($s.graphqlFails) { $global:LASTEXITCODE = 1; return }
@@ -98,7 +101,9 @@ function Fake-Gh {
             $repo = [ordered]@{}
             foreach ($m in [regex]::Matches($a, '(c\d+): object\(oid: "([0-9a-f]+)"\)')) {
                 $pr = $s.prFiles[$m.Groups[2].Value]
-                $repo[$m.Groups[1].Value] = @{ associatedPullRequests = @{ nodes = @(if ($pr) { @{ number = $pr.number; files = @{ nodes = @($pr.files | ForEach-Object { @{ path = $_ } }) } } }) } }
+                $repo[$m.Groups[1].Value] = @{ associatedPullRequests = @{ nodes = @(if ($pr) { @{ number = $pr.number; files = @{
+                    pageInfo = @{ hasNextPage = $pr.ContainsKey('moreFiles') -and $pr.moreFiles }
+                    nodes = @($pr.files | ForEach-Object { @{ path = $_ } }) } } }) } }
             }
             @{ data = @{ repository = $repo } } | ConvertTo-Json -Depth 9; return
         }
@@ -148,6 +153,18 @@ try { Get-MainRedIssue 'o/r' | Out-Null } catch { $lookupError = $_.Exception.Me
 Assert ($null -eq $lookupError) "issue lookup sends one comma-joined JSON field argument ($lookupError)"
 Reset-Scenario; Detect
 Assert (($s.writes -join ',') -eq 'label,create') 'red creates one labelled issue'
+foreach ($existing in $false, $true) {
+    Reset-Scenario; $s.open = $existing
+    $env:GITHUB_STEP_SUMMARY = $tierPath
+    $summaryLock = [IO.File]::Open($tierPath, 'Open', 'ReadWrite', 'None')
+    $summaryError = $null; $summaryWarnings = @()
+    try { $summaryWarnings = @(Invoke-MainRed -RunId 100 -Repository 'o/r' 3>&1) }
+    catch { $summaryError = $_.Exception }
+    finally { $summaryLock.Dispose(); $env:GITHUB_STEP_SUMMARY = $null }
+    Assert ($null -eq $summaryError -and $s.writes -contains $(if ($existing) { 'comment' } else { 'create' }) -and
+        ($summaryWarnings -join "`n") -match 'summary') "an unwritable advisory summary warns without suppressing the incident (existing=$existing)"
+}
+Reset-Scenario; Detect
 Assert ($s.body -match 'product' -and $s.body -match 'A.B.C.Method' -and $s.body -match 'https://github.com/o/r/actions/runs/100') 'issue names failed jobs, tests and run'
 Assert (-not (($s.calls | ForEach-Object { $_ -join ' ' }) -join "`n").Contains('--assignee') -and -not $s.body.Contains('@')) 'no assignee or mention'
 Detect
@@ -503,6 +520,13 @@ $s.prFiles = @{ 'a1a1a1a1a1' = @{ number = 41; files = @('docs/readme.md') }; 'b
 $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
 Assert ($lines[1] -match '^- c3c3c3c3 #43 Tweak \(touches FakeHostTests\)$' -and $lines[2] -match '^- b2b2b2b2 #42 Host shutdown rework \(touches FakeHost\)$' -and $lines[3] -match '^- a1a1a1a1 #41 Docs only$' -and
     @($s.calls | Where-Object { $_[0] -eq 'api' }).Count -eq 2) 'suspects: the commit touching the test ranks first, then its product; two reads'
+$s.prFiles['c3c3c3c3c3'].files = @('tests/X/FakeHostTests.cs') + @(1..99 | ForEach-Object { "docs/$_.md" })
+$lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
+Assert ($lines[1] -match 'touches FakeHostTests') 'a complete 100-file PR remains rankable'
+$s.prFiles['c3c3c3c3c3'].moreFiles = $true
+$lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
+Assert ($lines.Count -eq 1 -and $lines[0] -match 'unavailable') 'an incomplete PR-file page cannot produce a successful suspect ranking'
+$s.prFiles['c3c3c3c3c3'].moreFiles = $false
 foreach ($failure in 'graphqlFails', 'nullRepo') {
     $s[$failure] = $true
     $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
@@ -512,6 +536,12 @@ foreach ($failure in 'graphqlFails', 'nullRepo') {
 $s.prFiles = @{}
 $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
 Assert ($lines.Count -eq 4 -and $lines[1] -match '^- c3c3c3c3 Tweak$') 'commits with no associated PR remain valid unranked suspects'
+foreach ($count in 20, 21) {
+    Reset-Scenario; $s.totalCommits = 21
+    $s.commits = @(1..$count | ForEach-Object { @{ sha = $_.ToString('x40'); message = "Commit $_" } })
+    $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('FakeHostTests.A_host_that_stops'))
+    Assert ($lines.Count -eq 1 -and $lines[0] -match 'unavailable' -and $s.calls.Count -eq 1) "an incomplete or over-budget comparison is disclosed before GraphQL ($count of 21 commits)"
+}
 Reset-Scenario; $s.compareFails = $true
 $lines = @(Get-SuspectCommits 'o/r' 'abcdef0123' 'fedcba9876' @('A.B.C'))
 Assert ($lines[0] -match 'unavailable' -and (@(Get-SuspectCommits 'o/r' '' 'fedcba9876' @('A.B.C')))[0] -match 'no green main') 'suspects never throw: a failed read or no green baseline says so'
@@ -527,8 +557,12 @@ $s.commits = @(@{ sha = 'd4d4d4d4d4'; message = 'Change C' }); $s.prFiles = @{ '
 Detect
 Assert ($s.body -match 'NEW \| no open flaky issue names it' -and $s.body -match '(?m)^suspects since green abcdef01 \(1 commit\(s\)\):$' -and $s.body -match '(?m)^- d4d4d4d4 #44 Change C \(touches C\)$') 'a NEW failure lists the commits since the last green main'
 Reset-Scenario
-$s.runs = @{ 100 = @('failure', 'success') }; $s.attempt = 1
+$s.runs = @{ 99 = @('success'); 100 = @('failure', 'success') }; $s.attempt = 1
+$s.runShas[99] = '9999999999999999'
+$s.commits = @(@{ sha = 'd4d4d4d4d4'; message = 'Change C' })
 Detect
+Assert ($s.body -match 'suspects since green 99999999' -and
+    @($s.calls | Where-Object { ($_ -join ' ') -match 'compare/9999999999999999\.\.\.abcdef0123456789' }).Count -eq 1) 'a delayed red attempt ranks from the preceding green, not its successful retry'
 $s.attempt = 2
 Detect
 Assert ($s.comments[-1].body -match '(?m)^classification \(#2558\): flake confirmed, passed on retry: A\.B\.C\.Method$' -and -not $s.open) 'a retry that goes green records which tests passed on retry'
@@ -537,6 +571,16 @@ $s.runs[100] += @('success', 'failure'); $s.attempt = 3; Detect
 Assert ($s.comments[-1].body -notmatch 'earlier entr') 'a delayed recovery resets classifier recurrence'
 $s.runs[100] += 'failure'; $s.attempt = 4; Detect
 Assert ($s.comments[-1].body -match 'also in 1 earlier entry') 'recurrence counts only failures after recovery'
+$workflow = Get-Content -Raw (Join-Path $PSScriptRoot '..\.github\workflows\main-red.yml')
+Assert ($workflow -match '(?ms)^    permissions:\s*\n(?:(?:      [^\n]+)\n)*      pull-requests: read\s*$') 'the detector grants PR-file reads to the suspect query'
+foreach ($knownFlake in $false, $true) {
+    Reset-Scenario; $s.runs = @{ 99 = @('failure', 'failure'); 100 = @('failure', 'success') }; $s.attempt = 1; $s.attemptReadFails = $true
+    if ($knownFlake) { $s.flaky = @(Flaky 41 'Flaky: A.B.C.Method') }
+    $baselineError = $null
+    try { Detect } catch { $baselineError = $_.Exception }
+    Assert ($null -eq $baselineError -and -not $s.open -and
+        $s.body -match $(if ($knownFlake) { 'FLAKE' } else { 'suspects: unavailable' })) "advisory baseline reads cannot suppress delayed evidence or recovery (flake=$knownFlake)"
+}
 
 # Tonight's 8 red entries (#4001, Nov 23) with the 60 open flaky issues then.
 $fx = Get-Content -Raw (Join-Path $PSScriptRoot 'fixtures' 'main-red-2026-11-23.json') | ConvertFrom-Json
