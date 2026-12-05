@@ -258,6 +258,52 @@ public sealed class DeliveryDispatchPumpTests
         }
     }
 
+    [Theory]
+    [InlineData("unknown", false)]
+    [InlineData("running", false)]
+    [InlineData("faulted", false)]
+    [InlineData("exited", true)]
+    public async Task A_resumed_target_waiting_to_type_rechecks_another_targets_failed_worker(string worker, bool exited)
+    {
+        await using var f = new Fake { Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed)) };
+        var old = f.Offer(); await f.Pump.WhenIdleAsync();
+        Task? proof = worker switch
+        {
+            "unknown" => null,
+            "running" => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task,
+            "faulted" => Task.FromException(new IOException("fake worker proof")),
+            _ => Task.CompletedTask,
+        };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Gate.TypingQueued = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Sending = async () =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            f.Gate.MarkWorkerUncertain(proof);
+            f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+            return new(AnswerOutcome.Unconfirmed);
+        };
+        Guid fresh;
+        var other = f.Offer("other");
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            fresh = f.Offer();
+            await f.Gate.TypingQueued.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally { release.TrySetResult(); }
+        await f.Pump.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(exited ? new[] { "t", "other", "t" } : new[] { "t", "other" }, f.Sent);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Status(old, "t", new("agent"))!.State);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Lane.Status(other, "other", new("agent"))!.State);
+        Assert.Equal(exited ? DeliveryOfferState.Delivered : DeliveryOfferState.Pending, f.Lane.Status(fresh, "t", new("agent"))!.State);
+        Assert.DoesNotContain(fresh.ToString(), f.SentText[1]);
+        if (exited) { Assert.Contains(fresh.ToString(), f.SentText[2]); }
+        else { Assert.Equal(DeliveryState.Enqueued, f.Journal!.State("t", fresh.ToString())); }
+    }
+
     [Fact]
     public async Task BeginStop_blocks_wakes_but_never_aborts_an_admitted_handoff()
     {
