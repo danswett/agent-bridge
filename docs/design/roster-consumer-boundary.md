@@ -133,7 +133,7 @@ merely because role metadata was admitted or discovery returned one candidate.
 entry-point census covers `FleetEndCommands`, `StopCommands`, `SendCommands`,
 `SessionReaperHost`, `SessionReaperService`, `SessionReaperPolicy`,
 `SessionWatchLoop`, `SessionWatch`, `StaleSessionPolicy` and `BusyQueueWatcher`.
-It follows statically resolved method references, delegate targets and
+It follows statically resolved method references, type initializers, delegate targets and
 async/iterator bodies across the host, host-core, delivery and HA assemblies.
 A referenced HA
 client/reader or local launch/owner ledger dependency fails, including a read

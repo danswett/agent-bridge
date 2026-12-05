@@ -57,6 +57,7 @@ public sealed class HostDecisionBoundaryTests
     [InlineData(nameof(StatusLedgerRead), nameof(LaunchStatusLedger))]
     [InlineData(nameof(RequestLedgerRead), nameof(LaunchRequestStore))]
     [InlineData(nameof(GenericHaDependency), nameof(IHomeAssistant))]
+    [InlineData(nameof(StaticLedgerRead), nameof(McpTools.LaunchLedger))]
     [InlineData(nameof(RawLedgerRead), "lite-launches.bin")]
     public void Restoring_a_forbidden_read_through_a_helper_or_async_body_is_detected(string method, string evidence)
     {
@@ -76,6 +77,12 @@ public sealed class HostDecisionBoundaryTests
     static object? RequestLedgerRead() => LaunchRequestStore.Open("fixture", TimeProvider.System).Store;
     static IHomeAssistant GenericHaDependency() => Fact<IHomeAssistant>();
     static T Fact<T>() => default!;
+    static JsonObject StaticLedgerRead() => StaticLedger.Read();
+    static class StaticLedger
+    {
+        static readonly JsonObject Result = new McpTools.LaunchLedger().Read("fixture");
+        public static JsonObject Read() => Result;
+    }
     static string RawLedgerRead() => File.ReadAllText(Path.Combine("fixture", "lite-launches.bin"));
 
     static IEnumerable<MethodBase> Methods(Type type) =>
@@ -95,6 +102,7 @@ public sealed class HostDecisionBoundaryTests
         {
             var (method, chain) = next;
             if (!visited.Add(method)) { continue; }
+            if (method.DeclaringType?.TypeInitializer is { } initializer) { Enqueue(initializer); }
             // Async/iterator entry methods only construct the compiler-generated body.
             if (method.GetCustomAttribute<StateMachineAttribute>() is { } state)
             {
