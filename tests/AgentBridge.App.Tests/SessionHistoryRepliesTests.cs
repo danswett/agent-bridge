@@ -265,6 +265,34 @@ public sealed class SessionHistoryRepliesTests
     }
 
     [Fact]
+    public async Task A_textless_page_part_cannot_adopt_a_reply_first_observed_during_the_request()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(HistoryProtocol.Op, async _ => {
+            captured.SetResult();
+            await release.Task;
+            return new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
+                new HistoryPart { Id = "empty", Kind = HistoryPartKind.Response, At = T0 }] }] };
+        });
+        var loading = history.LoadNewestAsync();
+        try
+        {
+            await captured.Task.WaitAsync(FakeHost.Patience);
+            history.Observe(SaidRef(null, "First", "r1"));
+            release.SetResult();
+            await loading;
+            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 }] }] });
+            await history.LoadNewestAsync();
+            Assert.Equal(["First"], Replies(history));
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Fact]
     public async Task The_same_id_updates_one_part()
     {
         await using var host = Serving(() => 0);

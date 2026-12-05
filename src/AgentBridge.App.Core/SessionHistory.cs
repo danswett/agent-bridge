@@ -419,8 +419,8 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
         var parts = prior.Parts.ToList();
         var previous = -1;
         bool IsLive(HistoryPart p) => p.Id.StartsWith($"{prior.Id}:live", StringComparison.Ordinal);
-        bool Matches(HistoryPart p, HistoryPart q) => p.Text?.Trim() == q.Text?.Trim()
-            || requested?.Parts.FirstOrDefault(r => r.Id == p.Id)?.Text?.Trim() == q.Text?.Trim();
+        bool Matches(HistoryPart p, HistoryPart q) => !string.IsNullOrWhiteSpace(q.Text) && (p.Text?.Trim() == q.Text.Trim()
+            || requested?.Parts.FirstOrDefault(r => r.Id == p.Id)?.Text?.Trim() == q.Text.Trim());
         for (var n = 0; n < page.Parts.Count; n++)
         {
             var part = page.Parts[n];

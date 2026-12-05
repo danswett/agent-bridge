@@ -282,6 +282,21 @@ test('a truncated same-ref snapshot cannot replace a complete adopted reply', as
   assert.equal(currentReply(store.get('h', ID), live), 'Complete');
 });
 
+test('a textless page part cannot adopt a reply first observed during the request', async () => {
+  const { store, page, delay } = await refPages();
+  page([['empty', null]]);
+  const release = delay();
+  const loading = store.open('h', ID);
+  await new Promise(setImmediate);
+  store.live('h', sayRef(null, 'First', 'r1'));
+  release();
+  await loading;
+  page([['a', 'First']]);
+  await store.open('h', ID);
+  assert.deepEqual(replyTexts(store), ['First']);
+  assert.equal(store.get('h', ID).turns.at(-1).parts.find((p) => p.id === 'empty')?.ref, undefined);
+});
+
 test('finished history parts replace live slots by identity without duplicating equal replies', async () => {
   let page = [];
   const store = new HistoryStore({ current: () => ({ client: {

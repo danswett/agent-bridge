@@ -63,7 +63,7 @@ function adopt(page, held, requested) {
   const retained = held.parts.slice();
   const used = new Set();
   let previous = -1;
-  const matches = (q, p) => [q, requested?.parts.find((r) => r.id === q.id)].some((r) => r?.text?.trim() === p.text?.trim());
+  const matches = (q, p) => !!p.text?.trim() && [q, requested?.parts.find((r) => r.id === q.id)].some((r) => r?.text?.trim() === p.text.trim());
   const parts = page.parts.map((p, n) => {
     if (p.kind !== 'response') { return p; }
     let at = held.parts.findIndex((q) => q.id === p.id);
