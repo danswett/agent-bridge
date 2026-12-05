@@ -1213,6 +1213,11 @@ connector's Install button on a machine the dashboard drives.
   Manifest v1 and site links must use the actual uploaded branded installers together (#1177),
   with complete dual-architecture metadata and required SHA-256; otherwise keep the release-page
   fallback rather than a partial or old-name manifest. Portable files do not expand schema v1.
+  The additive offline `agent-bridge-quality app-feed-check --feed FILE --channel win|win-arm64
+  --version SEMVER --dir DIR --types Full[,Delta]` validates exactly the expected package entries,
+  case-sensitive package metadata, size and local SHA256. It opens only generated expected leaves,
+  refuses malformed or unreadable inputs and changes no files. This ports `Get-AppFeedProblem`
+  without activating callers or retiring `build/app-channels.ps1`.
 * **Release notes:** `build/release-notes.ps1` lists the commits since the latest release, newest
   first (GitHub's compare API; the commit alone when that cannot be read), and `pack-app.ps1
   -ReleaseNotes` packs them (`vpk pack --releaseNotes`), so they are in the feed's
