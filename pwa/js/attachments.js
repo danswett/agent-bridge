@@ -173,12 +173,12 @@ const RELAY_REFUSALS = {
 
 async function sendThroughBlobStore(client, file, onProgress, { blobs, hostId, signal, pollMs }) {
   const half = file.size / 2;
-  if (blobs?.max > 0 && storedSize(file.size) > blobs.max) {
-    throw new AttachmentError(`${file.name} is over the current ${describeSize(maxPlain(blobs.max))} limit for the relay's blob store`);
-  }
   // Uploaded once per file: a resend after a lost response, or a reply sent again after it
   // was refused, reuses the blob while its ticket lasts.
   if (!file.blob || Date.now() - file.blob.at > TICKET_REUSE_MS) {
+    if (blobs?.max > 0 && storedSize(file.size) > blobs.max) {
+      throw new AttachmentError(`${file.name} is over the current ${describeSize(maxPlain(blobs.max))} limit for the relay's blob store`);
+    }
     if (!blobs || blobs.max <= 0 || !hostId) { throw new AttachmentError(`${file.name} is over 256 KiB, and this machine cannot take larger files right now`); }
     let slot;
     try { slot = await blobs.put(hostId, storedSize(file.size)); } catch (e) {

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { AttachmentLimits, attachmentName, base64url, prepareAttachment, uploadAttachment } from '../../js/attachments.js';
 import { CANCELLED, ReplyService } from '../../js/reply-service.js';
 import { DemoBlobStore } from '../../js/demo.js';
-import { blobIdOf, fromBase64url, maxPlain, openBlob, storedSize } from '../../js/blobs.js';
+import { TICKET_REUSE_MS, blobIdOf, fromBase64url, maxPlain, openBlob, storedSize } from '../../js/blobs.js';
 import { HostClient, HostError } from '../../js/host-client.js';
 import { SentImages } from '../../js/sent-images.js';
 
@@ -330,6 +330,28 @@ test('the relay\'s and storage\'s refusals fail the file with a reason a person 
     { fromHost: true, message: "couldn't upload scan.pdf: storage answered 403 to the upload" });
   await assert.rejects(uploadAttachment(client, f, () => {}, { blobs: null, hostId: 'h1' }),
     { fromHost: true, message: 'scan.pdf is over 256 KiB, and this machine cannot take larger files right now' });
+});
+
+test('a reusable blob reaches the host after the relay limit falls, but an expired ticket needs a new upload', async () => {
+  const store = new DemoBlobStore();
+  const { client, log, got } = blobHost(store);
+  const f = await prepareAttachment(file(filled(700000), 'photo.jpg', 'image/jpeg'), { uuid: ids(), largeMax: 100 * 1024 * 1024 });
+  await uploadAttachment(client, f, () => {}, { blobs: store, hostId: 'h1', pollMs: 1 });
+  const ticket = f.blob;
+  store.maxStored = 512 * 1024;
+  log.length = 0;
+
+  await uploadAttachment(client, f, () => {}, { blobs: store, hostId: 'h1' });
+  assert.deepEqual(log, [['start', f.id, 'blob']]);
+  assert.deepEqual(got.get(f.id), f.bytes);
+  assert.equal(f.blob, ticket);
+  assert.deepEqual(store.log.map((l) => l.op), ['put', 'upload']);
+
+  f.blob.at -= TICKET_REUSE_MS + 1;
+  await assert.rejects(uploadAttachment(client, f, () => {}, { blobs: store, hostId: 'h1' }),
+    { fromHost: true, message: "photo.jpg is over the current 512 KiB limit for the relay's blob store" });
+  assert.equal(log.length, 1);
+  assert.deepEqual(store.log.map((l) => l.op), ['put', 'upload']);
 });
 
 test('a blob the machine could not use is uploaded again on the next try', async () => {
