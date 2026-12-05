@@ -81,7 +81,7 @@ public sealed partial class SlotPreparationTests
         var payload = SlotPreparation.Payload(zip, Version, static v => v);
         var error = Assert.Throws<InvalidDataException>(() => SlotPreparation.Validate(Slot, payload.Files,
             directory => directory == Slot
-                ? Directory.EnumerateFileSystemEntries(directory).Append(Path.Combine(Slot, "AgentBridge.exe"))
+                ? Directory.EnumerateFileSystemEntries(directory).Append(Path.Combine(Slot, "aGENTbRIDGE.EXE"))
                 : Directory.EnumerateFileSystemEntries(directory)));
         Assert.Contains("duplicate", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.False(File.Exists(Path.Combine(Slot, "dependency.dll")));
@@ -119,6 +119,14 @@ public sealed partial class SlotPreparationTests
         File.AppendAllText(Package, "changed");
         Assert.Throws<PackageMismatchException>(() =>
             SlotPreparation.Prepare(Root, Package, Version, expected, static v => v));
+        Assert.False(Directory.Exists(Root));
+    }
+
+    [Fact]
+    public void An_incomplete_package_creates_no_slot_directory()
+    {
+        MakePackage(omit: "dependency.dll");
+        Assert.Throws<InvalidDataException>(() => Prepare());
         Assert.False(Directory.Exists(Root));
     }
 
