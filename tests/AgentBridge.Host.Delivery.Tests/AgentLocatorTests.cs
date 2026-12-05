@@ -91,6 +91,48 @@ public sealed class AgentLocatorTests : IDisposable
         Assert.Equal(expected, Find(new AgentLocator(time)));
     }
 
+    [Theory]
+    [InlineData(".cmd")]
+    [InlineData(".bat")]
+    public void Copilot_prefers_the_first_native_executable_over_an_earlier_batch_shim(string extension)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var first = Dir("npm");
+        var second = Dir("native");
+        var third = Dir("other-native");
+        Touch(first, Agent.Command + extension);
+        var expected = Touch(second, Agent.Command + ".exe");
+        Touch(third, Agent.Command + ".exe");
+        SetPath(first, second, third);
+
+        Assert.Equal(expected, new AgentLocator(time).Find(Agent with { Id = "copilot" }, AgentConfig.Default));
+    }
+
+    [Fact]
+    public void An_explicit_Copilot_batch_path_is_not_replaced_by_an_executable_on_PATH()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var configured = Touch(Dir("own"), Agent.Command + ".cmd");
+        var onPath = Dir("native");
+        Touch(onPath, Agent.Command + ".exe");
+        SetPath(onPath);
+
+        Assert.Equal(configured, new AgentLocator(time).Find(Agent with { Id = "copilot" }, new AgentConfig { Path = configured }));
+    }
+
+    [Fact]
+    public void Other_agents_keep_their_first_PATH_batch_shim_even_when_a_later_executable_exists()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var first = Dir("first");
+        var second = Dir("second");
+        var expected = Touch(first, Agent.Command + ".cmd");
+        Touch(second, Agent.Command + ".exe");
+        SetPath(first, second);
+
+        Assert.Equal(expected, Find(new AgentLocator(time)));
+    }
+
     [Fact]
     public void Nothing_is_found_when_no_PATH_directory_has_the_agent()
     {
