@@ -394,6 +394,28 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         injector.OnInject = () => { if (Enters() == 2) { Fixture.Append(events, Recorded("q2", recorded)); } };
     }
 
+    // Owner decision (Nov 23): a required multi-select needs at least one choice, for Copilot as for every agent. The
+    // shared check refuses the empty list before any key is planned, so nothing is typed and the question stays open.
+    [Fact]
+    public async Task A_required_multi_select_answered_with_nothing_ticked_is_refused_with_nothing_typed_and_stays_answerable()
+    {
+        Fixture.Append(events, Recorded("q1", new { pick = "a" }), Copilot.ToolDone("q1", second++),
+            Copilot.ToolStart("q2", "ask_user", new
+            {
+                message = "Which?",
+                requestedSchema = new { properties = new { l = new { type = "array", items = new { @enum = new[] { "a", "b" } } } }, required = new[] { "l" } },
+            }, second++));
+        await source.RefreshAsync();
+        var ch = await OpenAsync();
+
+        var (outcome, reason) = await AnswerAsync(ch, new { l = Array.Empty<string>() }, question: "q2");
+
+        Assert.Equal("refused", outcome);
+        Assert.EndsWith("\"l\" needs an answer", reason);
+        Assert.Empty(injector.Plans);
+        Assert.Equal("q2", source.Get(Id)?.Question?.Id);
+    }
+
     [Fact]
     public async Task An_answer_that_would_be_added_to_a_pre_filled_default_is_refused_with_nothing_typed_and_the_question_stays_answerable()
     {
@@ -656,15 +678,17 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_forms_words_the_CLI_is_slow_to_draw_get_their_Enter_only_once_they_show_on_its_screen()
     {
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock));
         await AskFormAsync();
-        var drawAt = DateTime.MaxValue;
+        long? typedAt = null;
         injector.Shows = Feedback;
-        injector.Screen = () => FormScreen(Picked(), DateTime.UtcNow >= drawAt, moved: Moved());
+        injector.Screen = () => FormScreen(Picked(), typedAt is { } at && clock.GetElapsedTime(at) >= TimeSpan.FromMilliseconds(700), moved: Moved());
         injector.OnInject = () =>
         {
             var plan = injector.Plans[^1].Plan;
             // A busy CLI takes the words in, and draws them, well after they were typed.
-            if (plan.Sends.Any(s => s.Text == Feedback)) { drawAt = DateTime.UtcNow.AddMilliseconds(700); }
+            if (plan.Sends.Any(s => s.Text == Feedback)) { typedAt = clock.GetTimestamp(); }
             if (Submits(plan)) { Fixture.Append(events, Recorded("q2", FormAnswer)); }
         };
         var ch = await OpenAsync();
@@ -1967,20 +1991,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
 
     static readonly string TallMessage = string.Join("\n", Enumerable.Range(1, 12).Select(n => $"{n}. {TallParagraph}"));
 
-    static List<string> TallScreen()
-    {
-        List<string> rows = [" [Current]  Sessions   Issues   Pull requests   Gists", ""];
-        foreach (var n in Enumerable.Range(4, 9))
-        {
-            var line = $"{n}. {TallParagraph}";
-            var cut = n < 10 ? "asks, so" : "asks,";
-            var end = line.IndexOf(cut, StringComparison.Ordinal) + cut.Length;
-            rows.AddRange([$" {line[..end]}", $" {line[end..].TrimStart(' ')}"]);
-        }
-        rows.AddRange(["", " [Which approach]  Proceed now   Notes", "", " Which approach:", " \u276F first", "   second", "   third", "",
-            " \u2191/\u2193 select \u00B7 enter accept \u00B7 tab next \u00B7 ctrl+d decline \u00B7 esc cancel", new string('\u2500', 120)]);
-        return rows;
-    }
+    static List<string> TallScreen() =>
+        [.. File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "fixtures", "screens", "copilot-tall-form.txt"))];
 
     async Task AskTallAsync(string firstTitle = "Which approach") => await AskFieldsAsync(new
     {
@@ -1990,19 +2002,18 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     }, 3, new { approach = "second", proceed = true, notes = "Go" }, TallMessage);
 
     [Fact]
-    public async Task A_form_taller_than_the_sessions_window_gets_no_key_and_is_named_as_too_tall_for_the_machine()
+    public async Task A_form_taller_than_the_sessions_window_is_answered_using_its_event_stream()
     {
         await AskTallAsync();
-        injector.Screen = TallScreen;
+        injector.Screen = () => Enters() == 0 ? TallScreen()
+            : FieldsScreen(["approach", "proceed", "notes"], message: TallMessage, labels: ["Which approach", "Proceed now", "Notes"]);
         Assert.Equal(30, TallScreen().Count);
         var ch = await OpenAsync();
 
         var (outcome, reason) = await AnswerAsync(ch, new { approach = "second", proceed = true, notes = "Go" }, question: "q2");
 
-        Assert.Equal("refused", outcome);
-        Assert.Contains($"This question is taller than the session window, so {Product.Name} cannot check it. Make the window taller, or answer it at the machine.", reason);
-        Assert.Empty(injector.Attempts);
-        Assert.Contains("check=tall@", await AttemptLineAsync());
+        Assert.Equal(("delivered", (string?)null), (outcome, reason));
+        Assert.Equal(3, Enters());
     }
 
     [Fact]
@@ -2017,7 +2028,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Equal("refused", outcome);
         Assert.Contains("no longer showed the question's form", reason);
         Assert.Empty(injector.Attempts);
-        Assert.Contains("check=heading", await AttemptLineAsync());
+        Assert.Contains("check=field-heading", await AttemptLineAsync());
     }
 
     [Fact]
@@ -2321,12 +2332,14 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         // Other sessions' replies landing make the agent stream output for seconds, the form not
         // drawn meanwhile: past FormRecheck the answer used to stop with "the session's screen
         // changed before the next key could go" (#1497). The screen is still moving, so it waits.
-        DateTime? refusedAt = null;
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock));
+        long? refusedAt = null;
         var reads = 0;
-        injector.Screen = () => refusedAt is { } at && DateTime.UtcNow - at < TimeSpan.FromMilliseconds(2600)
+        injector.Screen = () => refusedAt is { } at && clock.GetElapsedTime(at) < TimeSpan.FromMilliseconds(2600)
             ? [$"\u25CF streaming output {Interlocked.Increment(ref reads)}"]
             : WhichOne;
-        injector.Holding = _ => { if (injector.Attempts.Count == 1) { refusedAt = DateTime.UtcNow; } };
+        injector.Holding = _ => { if (injector.Attempts.Count == 1) { refusedAt = clock.GetTimestamp(); } };
         injector.OnInject = () => { if (Enters() == 1) { Fixture.Append(events, Recorded("q1", new { pick = "b" })); } };
         var ch = await OpenAsync();
 
@@ -2334,6 +2347,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
 
         Assert.Equal(("delivered", (string?)null), (outcome, reason));
         Assert.Equal(1, Enters());
+        Assert.Single(injector.Refused);
+        Assert.True(refusedAt is { } at && clock.GetElapsedTime(at) >= TimeSpan.FromMilliseconds(2600));
     }
 
     [Fact]
@@ -3687,23 +3702,33 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Contains("resume=resumed resumes=1", await AttemptLineAsync());
     }
 
-    [Fact]
-    public async Task A_reset_form_asked_again_exactly_is_answered_afresh_once_for_the_same_card()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_reset_form_asked_again_exactly_is_answered_afresh_once_for_the_same_card(bool observeAfterResult)
     {
-        Serve(Answerer(resume: true));
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock, resume: true));
         await AskFieldsAsync(TwoLists, 2, TwoPicked);
         var asked = false;
+        var reset = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         injector.Screen = () => StuckScreen(() => asked);
         injector.OnInject = () => { if (EntersAfterEscape() == 2) { Fixture.Append(events, Recorded("q3", TwoPicked)); } };
+        // The CLI takes Esc before injection completes, not when a test observer next runs.
+        injector.OnInjectAsync = async () =>
+        {
+            if (!IsEscape(injector.Plans[^1].Plan)) { return; }
+            Assert.Equal(0, EntersAfterEscape());
+            Fixture.Append(events, Copilot.ToolDone("q2", second++), Copilot.ToolStart("q3", "ask_user", new { message = "Tell me", requestedSchema = new { properties = TwoLists } }, second++));
+            asked = true;
+            await source.RefreshAsync();
+            reset.SetResult();
+        };
         var ch = await OpenAsync();
 
         var answering = AnswerResultAsync(ch, TwoPicked, Guid.NewGuid().ToString());
-        await Wait.UntilAsync(() => Escaped(), "the Esc that resets the form", Patience);
-        // Cancelled, the session asks the very same question again, under a new call id.
-        Assert.Equal(0, EntersAfterEscape());
-        Fixture.Append(events, Copilot.ToolDone("q2", second++), Copilot.ToolStart("q3", "ask_user", new { message = "Tell me", requestedSchema = new { properties = TwoLists } }, second++));
-        asked = true;
-        await source.RefreshAsync();
+        if (observeAfterResult) { await answering; }
+        await reset.Task.WaitAsync(Patience);
         var result = await answering;
 
         Assert.Equal("delivered", result.GetProperty("outcome").GetString());
@@ -3834,32 +3859,40 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_form_whose_keys_were_cut_short_is_given_the_whole_quiet_wait_before_its_Esc()
     {
-        Serve(Answerer(resume: true));
+        await using var clock = new PollClock();
+        Serve(Answerer(time: clock, resume: true));
         await AskFieldsAsync(TwoLists, 2, TwoPicked);
         // The second field's keys are cut short partway (Interrupted): it cannot be resumed, but
         // the Esc still waits out ResumeWait (2 s here) for the person or the session.
-        injector.Holding = plan => injector.Result = !IsEscape(plan) && !HasEnterOnly(plan) && Enters() == 1
-            ? new InjectionResult(InjectionStatus.Interrupted, "cut short")
-            : new InjectionResult(InjectionStatus.Typed, "ok");
+        long cutShortAt = 0;
+        var gap = TimeSpan.Zero;
+        injector.Holding = plan =>
+        {
+            injector.Result = !IsEscape(plan) && !HasEnterOnly(plan) && Enters() == 1
+                ? new InjectionResult(InjectionStatus.Interrupted, "cut short")
+                : new InjectionResult(InjectionStatus.Typed, "ok");
+            if (injector.Result.Status == InjectionStatus.Interrupted) { cutShortAt = clock.GetTimestamp(); }
+        };
+        injector.OnInjectAsync = async () =>
+        {
+            if (!IsEscape(injector.Plans[^1].Plan)) { return; }
+            gap = clock.GetElapsedTime(cutShortAt);
+            Fixture.Append(events, Copilot.ToolDone("q2", second++));
+            await source.RefreshAsync();
+        };
         injector.Screen = () => Framed("Tell me", TwoNames, Math.Min(Enters(), 1), [$"Field: {TwoNames[Math.Min(Enters(), 1)]}", .. Input("")]);
         var ch = await OpenAsync();
 
-        var answering = AnswerResultAsync(ch, TwoPicked, Guid.NewGuid().ToString());
-        await Wait.UntilAsync(() => Escaped(), "the Esc that resets the form", Patience);
-        Fixture.Append(events, Copilot.ToolDone("q2", second++));
-        await source.RefreshAsync();
-        var result = await answering;
+        var result = await AnswerResultAsync(ch, TwoPicked, Guid.NewGuid().ToString());
 
         Assert.Equal("stale", result.GetProperty("outcome").GetString());
         Assert.Equal(AnswerReasons.FormReset, result.GetProperty("code").GetString());
         // The first list's keys and Enter, the second's keys cut short, then the Esc, no sooner
         // than the wait allows.
-        TimeSpan gap;
         lock (injector.Plans)
         {
             Assert.Equal(3, injector.Plans.FindIndex(p => IsEscape(p.Plan)));
             Assert.DoesNotContain(injector.Plans[2].Plan.Sends, s => s.Enter);
-            gap = injector.At[3] - injector.At[2];
         }
         Assert.True(gap >= TimeSpan.FromSeconds(1.5), $"the Esc went {gap.TotalMilliseconds:0} ms after the keys were cut short");
         Assert.Empty(AfterEscape());

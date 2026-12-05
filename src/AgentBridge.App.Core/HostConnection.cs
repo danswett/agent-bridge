@@ -92,6 +92,7 @@ public sealed class HostConnection : IAsyncDisposable
     public IReadOnlyList<string> Capabilities => Hello?.Capabilities ?? [];
     public HostStatus? Status { get; private set; }
     public UsageReport Usage { get; private set; } = UsageReport.Empty;
+    internal IUiDispatcher Ui => ui;
     // Another machine's updates (update.subscribe, #51), through the relay: null where the host
     // offers none (this machine's own pipe, a read-only host, an older host).
     public UpdateState? Update { get; private set; }
@@ -522,8 +523,10 @@ public sealed class HostConnection : IAsyncDisposable
     // when asked rather than announcing). Applied only when something changed.
     async Task RefreshAsync(IClientChannel ch, CancellationToken ct)
     {
+        var connection = Volatile.Read(ref current);
         var hello = await ch.HelloAsync(ct, changes: true);
         announces = Announces(hello);
+        var heardStatus = Interlocked.Read(ref statusEvents);
         HostStatus? status = hello.Capabilities.Contains(HostOps.Capability) ? await ch.CallAsync<HostStatus>(HostOps.Status, ct: ct) : null;
         // Updates offered again (agent-ha-bridge stopped there): followed from now. Subscribing
         // again where they already are changes nothing at the host.
@@ -535,10 +538,13 @@ public sealed class HostConnection : IAsyncDisposable
         }
         ui.Post(() =>
         {
+            if (!ReferenceEquals(Volatile.Read(ref current), connection)) { return; }
             var changed = false;
             if (Hello is not null && Differs(Hello, hello)) { Hello = hello; changed = true; }
             if (update is not null && Interlocked.Read(ref updateEvents) == heardUpdate) { Update = update; changed = true; }
-            if (status is not null && Status is { } now && (now.AgentHaBridge != status.AgentHaBridge || now.RestartRequired != status.RestartRequired))
+            if (status is not null && Interlocked.Read(ref statusEvents) == heardStatus && Status is { } now
+                && (now.AgentHaBridge != status.AgentHaBridge || now.RestartRequired != status.RestartRequired
+                    || !(now.AgentVerifications ?? []).SequenceEqual(status.AgentVerifications ?? [])))
             {
                 Status = status;
                 changed = true;

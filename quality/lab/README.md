@@ -48,6 +48,14 @@ Where this file and those comments disagree, the comments win and this file is f
 The catalog's `lab-e2e-simulated` stays `planned` and `lab-e2e-agents` stays `partial` (the
 shadow soak, not this lab) until a scenario runs here.
 
+`agent-bridge-quality lab-nightly-gate --help` describes the additive native offline
+validation/refusal command ([bounded cut](https://github.com/danswett/agent-bridge/issues/4997)).
+It requires an explicit `--root DIR`, observes only provisioner/runner file presence,
+and always refuses execution: all ten source-owned prerequisites and the extra PPE
+hold remain unmet. Invalid values are not echoed. No accepted job/run ID is produced.
+The active PowerShell guard, callers and workflow remain unchanged; this is neither
+lab execution permission nor retirement of the source's unreachable accepted path.
+
 ## 2. Ownership
 
 - **Engineering** owns `run.ps1`, the scenarios and the run's bounded cleanup.
@@ -333,7 +341,7 @@ where that session has a working audio endpoint, shown by the control below.
 
 These never count as a target:
 
-- the owner's machines, or VM4 or any other development VM;
+- the owner's machines, or any development VM;
 - a session that has an endpoint only while someone's RDP connection is attached;
 - a machine with no render endpoint at all, which is what an Azure VM has unless its image
   provides one.
