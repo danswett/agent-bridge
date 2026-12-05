@@ -155,8 +155,7 @@ Expiry is suspended while an irreversible attempt remains unreconciled.
 Those entries still consume the store's bounded quota; a full store refuses
 new clears rather than deleting unresolved escrow.
 No revoked device is silently re-approved, and no other account gains access.
-If the store cannot guarantee
-whole-draft recovery after permanent receiving-node loss, refuse before keys.
+If whole-draft recovery cannot survive permanent node loss, refuse before keys.
 
 ## Where recovery runs and what survives node departure
 
