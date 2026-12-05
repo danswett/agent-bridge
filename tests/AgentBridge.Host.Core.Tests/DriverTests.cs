@@ -574,6 +574,58 @@ public class DriverTests
         return row.ToJsonString();
     }
 
+    [Fact]
+    public async Task A_seen_owner_prompt_reconstructed_with_an_unexpired_agent_arm_stays_the_owners()
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(drivers: drivers);
+        var owner = Copilot.User("continue", 1);
+        Fixture.Append(events, owner, Copilot.User("another owner task", 2));
+        await source.RefreshAsync();
+        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Later sender");
+        await Until(source, s => s.Driver == DriverKind.Agent);
+        File.WriteAllText(events, owner + "\n");
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Known_human_words_cannot_take_an_unconfirmed_agents_sender_even_when_the_box_read_is_delayed(bool delayed, bool wordsAfterRead)
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(drivers: drivers);
+        Fixture.Append(events, Copilot.User("owner task", 1));
+        await source.RefreshAsync();
+        var drive = drivers.For(Id);
+        drive.ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Unconfirmed sender");
+        drive.ArmAgent(f.Time.GetUtcNow(), Principal, "different report", "Other sender");
+        var human = drive.ArmDriver(SessionDrivers.Human, f.Time.GetUtcNow(), words: delayed ? null : "continue", wordsToCome: delayed);
+        if (delayed)
+        {
+            drive.ArmAgent(f.Time.GetUtcNow(), Principal, "newer unrelated", "Newer sender");
+            if (!wordsAfterRead) { drive.Expect("continue", human); }
+        }
+        Fixture.Append(events, Copilot.User("continue", 2));
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
+        if (wordsAfterRead) { drive.Expect("continue", human); }
+        Fixture.Append(events, Copilot.User("different report", 3));
+        await source.RefreshAsync();
+        Assert.Equal((UserMessageFrom.Agent, "Other sender"),
+            (source.Get(Id)!.Activity.UserMessageFrom, source.Get(Id)!.Activity.UserMessageLabel));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

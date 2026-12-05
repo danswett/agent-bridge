@@ -209,7 +209,7 @@ public sealed partial class SessionDriver
                     expectedPrompts[index] = expectedPrompts[index] with { Words = said };
                 }
                 else if (target == generation && pendingAt is { } at && driver == SessionDrivers.Agent && openingPrompt is null)
-                { ExpectPrompt(generation, at, said, armedLabel); }
+                { ExpectPrompt(generation, at, said, armedLabel, isAgent: true); }
                 if (target == generation) { (expected, wordsToCome) = (said, false); }
             }
         }
@@ -235,8 +235,8 @@ public sealed partial class SessionDriver
             var before = ShownLocked();
             var nextExpected = words is null ? null : Collapse(words) is { Length: > 0 } said ? said : null;
             var nextLabel = by == SessionDrivers.Agent && pending is not null ? Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel) : null;
-            if (by == SessionDrivers.Agent && pending is { } at && opening is null && (nextExpected is not null || toCome))
-            { ExpectPrompt(generation + 1, at, nextExpected, nextLabel); }
+            if (pending is { } at && opening is null && (nextExpected is not null || toCome))
+            { ExpectPrompt(generation + 1, at, nextExpected, nextLabel, isAgent: by == SessionDrivers.Agent); }
             expected = nextExpected;
             wordsToCome = toCome && expected is null;
             driver = by;

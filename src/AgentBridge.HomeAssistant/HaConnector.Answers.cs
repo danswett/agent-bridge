@@ -243,6 +243,7 @@ public sealed partial class HaConnector
         p.ArmedSlots = plan.UsesFieldSlots ? plan.Fields.Count : 0;
         p.Cleared = false;
         // A Send waiting on the box's words was for a reply; the question takes the box now.
+        if (p.Reply.PendingPress is not null) { p.Drive.CompleteReply(p.Reply.PendingGeneration, null); }
         p.Reply.PendingPress = null;
         // Replies still waiting their turn would reach a session that is asking something: said,
         // not sent and not dropped silently.

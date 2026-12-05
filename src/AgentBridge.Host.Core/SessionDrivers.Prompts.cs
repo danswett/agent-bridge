@@ -6,12 +6,14 @@ namespace AgentBridge.Host.Core;
 internal sealed record PromptPrefix(long Count, string Hash);
 internal sealed record DriverPrompt(string Turn, string Text, UserMessageFrom? From, TranscriptRecord? Record, PromptPrefix? Prefix = null);
 
+public sealed class PromptAttributionCapacityException() : InvalidOperationException("Too many pending agent prompt attributions");
+
 public sealed partial class SessionDriver
 {
     // Exact-word attribution outlives the short driver arm, but never becomes indefinite
     // authority for a future identical owner prompt. It is presentation only, not a driver arm.
     static readonly TimeSpan PromptRetention = TimeSpan.FromHours(24);
-    sealed record ExpectedPrompt(long Generation, DateTimeOffset At, string? Words, string? Label, TranscriptRecord? After, PromptPrefix? Prefix);
+    sealed record ExpectedPrompt(long Generation, DateTimeOffset At, string? Words, string? Label, TranscriptRecord? After, PromptPrefix? Prefix, bool IsAgent);
     readonly List<ExpectedPrompt> expectedPrompts = [];
     readonly HashSet<string> seenPrompts = new(StringComparer.Ordinal);
     readonly Queue<string> seenPromptOrder = new();
@@ -20,12 +22,17 @@ public sealed partial class SessionDriver
     TranscriptRecord? lastPromptRecord;
     PromptPrefix? lastPromptPrefix;
 
-    void ExpectPrompt(long nextGeneration, DateTimeOffset now, string? words, string? label)
+    void ExpectPrompt(long nextGeneration, DateTimeOffset now, string? words, string? label, bool isAgent)
     {
         expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
-        expectedPrompts.RemoveAll(p => p.Generation == nextGeneration || (words is null && p.Words is null));
-        if (expectedPrompts.Count >= HistoryLimits.Kept) { throw new InvalidOperationException("Too many pending agent prompt attributions"); }
-        expectedPrompts.Add(new(nextGeneration, now, words, label, lastPromptRecord, lastPromptPrefix));
+        expectedPrompts.RemoveAll(p => p.Generation == nextGeneration || (words is null && p.Words is null && p.IsAgent == isAgent));
+        if (expectedPrompts.Count >= HistoryLimits.Kept)
+        {
+            if (isAgent) { throw new PromptAttributionCapacityException(); }
+            // A person can always take back the driver; lost competing evidence cannot name an agent.
+            expectedPrompts.Clear();
+        }
+        expectedPrompts.Add(new(nextGeneration, now, words, label, lastPromptRecord, lastPromptPrefix, isAgent));
     }
 
     internal (bool IsAgent, string? Label)? AttributionFor(string turn)
@@ -77,7 +84,7 @@ public sealed partial class SessionDriver
             if (discarded || (expected is not null && openingPrompt is null))
             {
                 // Complete raw text overrides the legacy budgeted-display match, including a mismatch.
-                foreach (var prompt in fresh) { promptAttributions[prompt.Turn] = (false, null); }
+                foreach (var prompt in prompts) { promptAttributions.TryAdd(prompt.Turn, (false, null)); }
             }
             var groups = expectedPrompts.Where(p => p.Words is not null).GroupBy(p => p.Words!).ToArray();
             foreach (var group in groups)
@@ -87,8 +94,9 @@ public sealed partial class SessionDriver
                 // Identical agent/owner words in one read cannot be assigned safely.
                 // Consume ambiguous expectations too, so they cannot claim a later owner prompt.
                 foreach (var match in matches) { promptAttributions[match.Turn] = (false, null); }
-                if (matches.Length == 1 && group.Count() == 1
-                    && groups.Count(g => Matches(g.Key, matches[0].Text, truncated: false)) == 1)
+                if (matches.Length == 1 && group.Count() == 1 && group.First().IsAgent
+                    && groups.Count(g => Matches(g.Key, matches[0].Text, truncated: false)) == 1
+                    && !expectedPrompts.Any(p => !p.IsAgent && p.Words is null && AfterSend(p, matches[0])))
                 {
                     var match = matches[0];
                     if (match.From is null or UserMessageFrom.Agent)

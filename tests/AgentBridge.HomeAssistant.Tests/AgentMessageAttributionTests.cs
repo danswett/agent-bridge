@@ -99,6 +99,110 @@ public sealed class AgentMessageAttributionTests
         Assert.Null(source.Get(id)!.Activity.UserMessageFrom);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_full_attribution_queue_refuses_only_that_reply_and_keeps_processing_other_sessions(bool box)
+    {
+        using var f = new Fixture();
+        var ids = new[] { Guid.NewGuid().ToString(), Guid.NewGuid().ToString() };
+        var drivers = new SessionDrivers();
+        for (var i = 0; i < ids.Length; i++)
+        {
+            Fixture.Append(f.CopilotSession(ids[i], 100 + i), Copilot.User("Owner prompt", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+            f.Processes.Run(AgentKind.Copilot, 100 + i);
+        }
+        await using var source = f.Source(drivers: drivers);
+        await source.RefreshAsync();
+        var ha = new FakeHomeAssistant();
+        var delivered = new List<string>();
+        await using var connector = Connector(f, ha, source, drivers, () => null, (reply, _) =>
+        {
+            delivered.Add(reply.SessionId);
+            return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        });
+        await connector.TickAsync();
+        var drive = drivers.For(ids[0]);
+        for (var i = 0; i < HistoryLimits.Kept; i++) { drive.ArmAgent(f.Time.GetUtcNow(), "Agent", "queued " + i, "Agent"); }
+        var generation = drive.Generation;
+        if (box)
+        {
+            connector.Observe(ha.Type(SessionEntities.Reply(HaContract.NodeId(ids[0])), "Refused message"));
+            connector.Observe(ha.Press(SessionEntities.Submit(HaContract.NodeId(ids[0])), "agent-user"));
+        }
+        else { connector.Observe(ha.SendFromCard(HaContract.NodeId(ids[0]), "Refused message", driver: "agent", rid: "full")); }
+        connector.Observe(ha.SendFromCard(HaContract.NodeId(ids[1]), "Other message", driver: "agent", rid: "other"));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await connector.TickAsync();
+        await connector.DeliveredAsync();
+        Assert.Equal(ids[1], Assert.Single(delivered));
+        Assert.Equal(generation, drive.Generation);
+        Assert.Contains(ha.Log, p => p.Payload == "Reply NOT sent");
+        await connector.TickAsync();
+        await connector.DeliveredAsync();
+        Assert.Single(delivered);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task A_human_box_that_finished_waiting_does_not_block_later_agent_sender_labels(bool sends, bool question)
+    {
+        using var f = new Fixture();
+        var id = Guid.NewGuid().ToString();
+        var events = f.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("Owner prompt", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var drivers = new SessionDrivers();
+        await using var source = f.Source(drivers: drivers);
+        await source.RefreshAsync();
+        var ha = new FakeHomeAssistant();
+        await using var connector = Connector(f, ha, source, drivers, () => null,
+            (_, _) => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)));
+        await connector.TickAsync();
+        var node = HaContract.NodeId(id);
+        connector.Observe(ha.Press(SessionEntities.Submit(node), "person-user"));
+        await connector.TickAsync();
+        Assert.Contains(ha.Log, p => p.Payload == "Waiting for your text");
+        drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Interleaved", "Other message", "Interleaved");
+        if (question)
+        {
+            var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            source.Changed += (_, change) =>
+            {
+                if (change.Id == id && source.Get(id)?.Question?.Id == "ask") { changed.TrySetResult(); }
+            };
+            f.Time.Advance(TimeSpan.FromSeconds(1));
+            Fixture.Append(events, Copilot.TurnStart(4), Copilot.Assistant("", 5, tools: ["ask"]), Copilot.ToolStart("ask", "ask_user", new
+            {
+                message = "Pick one",
+                requestedSchema = new { properties = new { answer = new { type = "string" } } },
+            }, 6));
+            await source.RefreshAsync();
+            f.Time.Advance(TimeSpan.FromSeconds(1));
+            await changed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(SessionStatus.Waiting, source.Get(id)!.Status);
+            Assert.NotNull(source.GetForms(id)?.Budgeted.Question);
+        }
+        else if (sends) { connector.Observe(ha.Type(SessionEntities.Reply(node), "Human message")); }
+        else { f.Time.Advance(TimeSpan.FromHours(1)); }
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await connector.TickAsync();
+        await connector.DeliveredAsync();
+        if (question)
+        {
+            Assert.Contains(ha.Log, p => p.Payload.Contains("Pick one", StringComparison.Ordinal));
+            Fixture.Append(events, Copilot.ToolDone("ask", 7), Copilot.TurnEnd(8));
+            await source.RefreshAsync();
+        }
+        drivers.For(id).ArmAgent(f.Time.GetUtcNow(), "Later sender", "Later message", "Later sender");
+        Fixture.Append(events, Copilot.User("Later message", 10));
+        await source.RefreshAsync();
+        Assert.Equal((UserMessageFrom.Agent, "Later sender"),
+            (source.Get(id)!.Activity.UserMessageFrom, source.Get(id)!.Activity.UserMessageLabel));
+    }
+
     static HaConnector Connector(Fixture f, FakeHomeAssistant ha, ISessionSource source, SessionDrivers drivers,
         Func<string?> daemon, Func<HaReply, CancellationToken, Task<ReplyResult>> reply) => new(new HaConnectorOptions
         {
@@ -106,6 +210,8 @@ public sealed class AgentMessageAttributionTests
             Version = "0.1.0",
             StateFile = Path.Combine(f.Root, "ha-connector.json"),
             Drivers = drivers,
+            AgentUserIds = ["agent-user"],
+            ReplyCommitWait = TimeSpan.Zero,
             FieldPinDelay = TimeSpan.Zero,
             SelectDelay = TimeSpan.Zero,
         }, ha, source, daemon, time: f.Time,
