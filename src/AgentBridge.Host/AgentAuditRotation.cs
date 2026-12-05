@@ -52,6 +52,9 @@ public sealed partial class AgentAuditLog
                 if (File.Exists(Path.Combine(profile, Fleet.Grants.GrantStore.FileName)) || !complete || retained > 0
                     || rows.Any(r => r.Action.StartsWith("grant.", StringComparison.OrdinalIgnoreCase)) || !HasHeads(folder) && rows.Any(r => r.Gate is not null))
                 { return "grant history cannot be proved absent; rotating could hide it"; }
+                if (rows.LastOrDefault(row => row.Action == "fleet.role.accounting") is { } binding
+                    && (binding.Gate is not null || binding.Target is not { Length: 64 } digest || !digest.All(char.IsAsciiHexDigit)))
+                { return "the role accounting binding is invalid"; }
                 var record = Sign(key, new(Guid.NewGuid().ToString(), FirstGrantReason, grant.ToString(), time.GetUtcNow().ToUnixTimeSeconds(), Seal(folder), ""));
                 Durable(JournalFile(folder), s => s.Write(JsonSerializer.SerializeToUtf8Bytes(record, Strict)));
                 RotationStep?.Invoke(0);
@@ -107,7 +110,7 @@ public sealed partial class AgentAuditLog
             var content = genesis + "\n";
             if (binding is not null)
             {
-                if (binding.Gate is not null || binding.Target.Length != 64 || !binding.Target.All(char.IsAsciiHexDigit))
+                if (binding.Gate is not null || binding.Target is not { Length: 64 } digest || !digest.All(char.IsAsciiHexDigit))
                 { throw new IOException("invalid role accounting binding"); }
                 content += JsonSerializer.Serialize(binding with { At = DateTimeOffset.FromUnixTimeSeconds(r.At),
                     PreviousSha256 = Hash(Encoding.UTF8.GetBytes(genesis)), PreviousTailIncomplete = false }, Json) + "\n";
@@ -115,7 +118,7 @@ public sealed partial class AgentAuditLog
             var data = Encoding.UTF8.GetBytes(content);
             if (launch && data.Length > MaxLaunchBytes) { throw new IOException("the rebound launch audit quota is full"); }
             var day = Path.Combine(folder, FileFor(time.GetUtcNow(), launch));
-            if (completed && File.Exists(day) && File.ReadAllBytes(day).AsSpan().SequenceEqual(data)
+            if (completed && ReadHead(folder, launch) is not null && File.Exists(day) && File.ReadAllBytes(day).AsSpan().SequenceEqual(data)
                 && VerifyProfile(profile, launch, log, synchronize: false, key: key).Intact) { continue; }
             // The journal blocks appends, so what remains is the retired content or a torn genesis.
             foreach (var file in Files(folder, launch).Append(HeadFile(folder, launch)).ToArray()) { File.Delete(file); }

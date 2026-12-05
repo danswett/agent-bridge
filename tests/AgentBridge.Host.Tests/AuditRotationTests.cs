@@ -47,6 +47,19 @@ public sealed class AuditRotationTests : IDisposable
     { RoleAuthorization = new("session.launch", "Engineering", "unknown", "builder", null, null, null) };
 
     [Fact]
+    public void An_invalid_role_accounting_digest_refuses_rotation_before_any_journal_or_retired_state_is_written()
+    {
+        Legacy();
+        Assert.True(Log().Bootstrap());
+        Assert.True(Log().Append(Accounting("not-a-digest")));
+        var before = Snapshot();
+        Assert.NotNull(Rotate(Log(), device));
+        Assert.Equal(before, Snapshot());
+        Assert.False(File.Exists(Journal));
+        Assert.True(Log().Append(Ordinary));
+    }
+
+    [Fact]
     public void The_first_person_grant_preserves_the_latest_role_accounting_binding_without_requiring_retired_history_afterwards()
     {
         Legacy();
@@ -128,6 +141,7 @@ public sealed class AuditRotationTests : IDisposable
         }
         Assert.True(issued.Usable);
         Assert.False(File.Exists(Journal));
+        Assert.True(File.Exists(Path.Combine(AuditFolder, "launches.head")));
         var (rows, complete) = GateAuditProjection.Load(Folder);
         Assert.True(complete);
         Assert.Equal(binding.Target, Assert.Single(rows, r => r.Action == binding.Action).Target);
