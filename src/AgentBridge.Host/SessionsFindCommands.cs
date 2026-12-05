@@ -60,8 +60,8 @@ public static class SessionsFindCommands
                 if (snapshot.Machines.Any(m => (machine is null || Text(m, "machine") == machine)
                     && Text(m, "state") == "online" && !m.GetProperty("complete").GetBoolean()))
                 { throw new HostErrorException("refused: name lookup needs a complete online registry"); }
-                var candidates = snapshot.Sessions.Where(s => FleetListCommands.Name(s) == name
-                    && (machine is null || Text(s, "machine") == machine) && s.GetProperty("machineOnline").GetBoolean()
+                var candidates = snapshot.Names.Find(name).Where(s =>
+                    (machine is null || Text(s, "machine") == machine) && s.GetProperty("machineOnline").GetBoolean()
                     && FleetSessionMatch.Active(Text(s, "state"))
                     && !(s.TryGetProperty("stale", out var stale) && stale.ValueKind == JsonValueKind.True)).ToList();
                 foreach (var candidate in candidates)
