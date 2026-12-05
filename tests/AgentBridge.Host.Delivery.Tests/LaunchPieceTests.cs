@@ -327,8 +327,11 @@ public sealed class LaunchPieceTests : IDisposable
         try
         {
             child = await FixtureChild(pidFile, TimeSpan.FromSeconds(30));
+            _ = child.SafeHandle;
             using var wrapper = await FixtureChild(wrapperPid, TimeSpan.FromSeconds(30));
             using var middle = await FixtureChild(intermediatePid, TimeSpan.FromSeconds(30));
+            _ = wrapper.SafeHandle;
+            _ = middle.SafeHandle;
             File.WriteAllText(release, "continue");
             await Task.WhenAll(wrapper.WaitForExitAsync(), middle.WaitForExitAsync()).WaitAsync(TimeSpan.FromMinutes(1));
             if (!closeOutput)

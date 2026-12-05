@@ -33,13 +33,32 @@ public sealed partial class LaunchReplyActivityTests
     public async Task An_unregistered_launch_with_no_question_returns_unconfirmed_on_fake_time_and_is_followed_to_the_end()
     {
         await using var r = new Rig { Registers = false };
+        var began = r.Now;
 
         await r.BeginAsync(followed: false);
+        Assert.Equal(began + TimeSpan.FromSeconds(5), r.Now);
         await r.EndFollowingAsync();
 
         Assert.Contains(r.Logged, line => line.Contains("did not register within 1 minutes", StringComparison.Ordinal));
         Assert.DoesNotContain(r.Logged, line => line.Contains("following it failed", StringComparison.Ordinal));
         Assert.Empty(r.Typed);
+    }
+
+    [Fact]
+    public async Task A_launch_decision_releases_the_clock_wait_before_the_outer_launch_continuation()
+    {
+        var time = new FakeTimeProvider();
+        var clock = new FollowClock(time);
+        var following = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var decided = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiting = clock.WaitForPollAsync(following.Task, decided.Task);
+
+        decided.SetResult();
+
+        Assert.False(await waiting.WaitAsync(HangGuard));
+        Assert.False(following.Task.IsCompleted);
+        using var poll = clock.CreateTimer(_ => { }, null, TimeSpan.FromSeconds(1), Timeout.InfiniteTimeSpan);
+        Assert.True(await clock.WaitForPollAsync(following.Task));
     }
 
     [Fact]
@@ -301,6 +320,7 @@ public sealed partial class LaunchReplyActivityTests
         readonly SessionSource source;
         readonly FollowClock clock;
         Task following = Task.CompletedTask;
+        Task decided = Task.CompletedTask;
         TaskCompletionSource followingStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         bool atPoll;
         readonly CancellationTokenSource stopping = new();
@@ -326,7 +346,7 @@ public sealed partial class LaunchReplyActivityTests
             Launcher = new(gate, source, this, this, this, this, new AgencyCatalog(this), new LaunchServiceOptions
             {
                 Time = clock,
-                FollowingStarted = task => { following = task; followingStarted.SetResult(); },
+                FollowingStarted = (task, decision) => { following = task; decided = decision; followingStarted.SetResult(); },
                 MachineName = "Test box",
                 MostLeftListed = mostListed,
                 Config = LaunchConfig.Default with { Workspaces = [new("App", workspace, false)], RemoteFolderTrust = remote, RemoteFolderTrustDevices = remote ? ["phone"] : [] },
@@ -379,12 +399,14 @@ public sealed partial class LaunchReplyActivityTests
             await Task.WhenAny(result, followingStarted.Task).WaitAsync(HangGuard);
             Assert.True(followingStarted.Task.IsCompleted, "the launch returned without starting its follower");
             await followingStarted.Task;
-            while (!result.IsCompleted)
+            while (!decided.IsCompleted)
             {
-                Assert.True(await ReachPollAsync(), "the follower ended before deciding the launch");
-                if (!result.IsCompleted) { AdvancePoll(TimeSpan.FromSeconds(1)); }
+                var reached = await ReachPollAsync(decided);
+                if (decided.IsCompleted) { break; }
+                Assert.True(reached, "the follower ended before deciding the launch");
+                AdvancePoll(TimeSpan.FromSeconds(1));
             }
-            Assert.Equal(LaunchOutcome.Unconfirmed, (await result).Outcome);
+            Assert.Equal(LaunchOutcome.Unconfirmed, (await result.WaitAsync(HangGuard)).Outcome);
             Assert.True(await ReachPollAsync(), "the follower ended before arming its next poll");
         }
 
@@ -432,9 +454,9 @@ public sealed partial class LaunchReplyActivityTests
             await following;
         }
 
-        async Task<bool> ReachPollAsync()
+        async Task<bool> ReachPollAsync(Task? decision = null)
         {
-            if (!atPoll) { atPoll = await clock.WaitForPollAsync(following); }
+            if (!atPoll) { atPoll = await clock.WaitForPollAsync(following, decision); }
             return atPoll;
         }
 
@@ -491,25 +513,25 @@ public sealed partial class LaunchReplyActivityTests
     sealed class FollowClock(FakeTimeProvider time) : TimeProvider
     {
         readonly Channel<bool> polls = Channel.CreateUnbounded<bool>();
-        public async Task<bool> WaitForPollAsync(Task following)
+        public async Task<bool> WaitForPollAsync(Task following, Task? decided = null)
         {
             using var stop = new CancellationTokenSource();
             var poll = polls.Reader.ReadAsync(stop.Token).AsTask();
+            var ended = decided is null ? following : Task.WhenAny(following, decided);
             try
             {
-                if (await Task.WhenAny(poll, following).WaitAsync(HangGuard) == following)
-                {
-                    await following;
-                    return false;
-                }
+                await Task.WhenAny(poll, ended).WaitAsync(HangGuard);
+            }
+            finally { stop.Cancel(); }
+            try
+            {
                 await poll;
                 return true;
             }
-            finally
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
             {
-                stop.Cancel();
-                try { await poll; }
-                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+                if (following.IsCompleted) { await following; }
+                return false;
             }
         }
 
