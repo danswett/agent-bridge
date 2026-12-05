@@ -178,19 +178,13 @@ jobs:
         run: |
           npm ci --prefix spikes/s2-noise-interop
           npm ci --prefix spikes/s4-relay
-      - name: Which Playwright
-        id: playwright
-        working-directory: spikes/s4-relay
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
-      # Playwright's browsers come from a cache only ci.yml's runs on main write, keyed by the Playwright version
-      # npm ci installed (#459). The install below still runs every time: it fetches the browsers
-      # on a miss and installs their system packages either way.
+      # Only the main-push producer writes this all-consumer bundle. No prefix restore crosses a lock or OS.
       - name: Playwright's browsers from main's cache
         id: browsers
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-chromium-webkit
+          key: playwright-browsers-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pwa/package-lock.json', 'spikes/s2-noise-interop/package-lock.json', 'spikes/s4-relay/package-lock.json') }}-chromium-webkit
       # Their system packages first, so a slow apt mirror can be left (as in pwa-ui; the action's
       # download.sh says why). The second spike's finds them downloaded while the two agree.
       - name: Download Playwright's system packages, S2
@@ -206,6 +200,7 @@ jobs:
       # In each spike, so a spike that moves to another Playwright still gets its own browsers;
       # the second is quick while they agree.
       - name: Playwright's browsers, for both
+        if: steps.browsers.outputs.cache-hit != 'true'
         run: |
           (cd spikes/s2-noise-interop && npx playwright install chromium webkit)
           (cd spikes/s4-relay && npx playwright install chromium webkit)
@@ -251,22 +246,20 @@ jobs:
           dotnet build ../spikes/s4-relay/src/S4.DevStack -c Release --nologo
           test -f ../spikes/s4-relay/src/S4.DevStack/bin/Release/net10.0/s4-devstack.dll || { echo "::error::the dev stack built no s4-devstack.dll, so the e2e specs would skip"; exit 1; }
       - run: npm ci
-      - name: Which Playwright
-        id: playwright
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
       - name: Playwright's browsers from main's cache
         id: browsers
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-chromium-webkit
+          key: playwright-browsers-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pwa/package-lock.json', 'spikes/s2-noise-interop/package-lock.json', 'spikes/s4-relay/package-lock.json') }}-chromium-webkit
       # As in pwa-ui: the system packages first, so a slow apt mirror can be left.
       - name: Download Playwright's system packages
         uses: ./.github/actions/playwright-system-packages
         with:
           browsers: chromium webkit
           working-directory: pwa
-      - run: npx playwright install chromium webkit
+      - if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx playwright install chromium webkit
       - run: npx playwright test test/e2e
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
@@ -333,20 +326,16 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - name: Which Playwright
-        id: playwright
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
-      # Playwright's browser from main's cache, as in spikes-linux, keyed by browser so each leg
-      # restores only the one it runs.
+      # The bundle includes both browsers and every consumer's pinned revisions.
       - name: Playwright's browsers from main's cache
         id: browsers
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-${{ matrix.project }}
+          key: playwright-browsers-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pwa/package-lock.json', 'spikes/s2-noise-interop/package-lock.json', 'spikes/s4-relay/package-lock.json') }}-chromium-webkit
       # Playwright's system packages, downloaded before its install so a slow apt mirror can be
       # left after a bounded attempt for Canonical's HTTPS archive (#799; the action's download.sh says
-      # how). The install below then finds them all downloaded; it, and the packages, are as before.
+      # how). System packages are still installed on browser-cache hits.
       # The action's force-apt-fallback (the by-hand proof of quality/README.md §4.7) is not passed here: a run of this workflow by hand takes no input (#4254's CodeQL fix), so the
       # proof has no trigger in FULL until one is chosen (see the pull request). Every run uses the action exactly as before.
       - name: Download Playwright's system packages
@@ -354,7 +343,8 @@ jobs:
         with:
           browsers: ${{ matrix.project }}
           working-directory: pwa
-      - run: npx playwright install "$PROJECT"
+      - if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx playwright install "$PROJECT"
       - run: npx playwright test --project="$PROJECT" --shard="$SHARD" --fully-parallel
       # Every test that failed, then passed on the one WebKit retry (#1692): listed in the run's
       # summary and as a warning, so a retry never hides a flake. Never fails the job.
