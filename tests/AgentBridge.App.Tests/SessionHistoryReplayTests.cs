@@ -128,6 +128,10 @@ public sealed class SessionHistoryReplayTests
             AssertShown(card, turns[..3], shown, disclosures);
             Assert.False(card.HasVoice);
             card.Update(followup with { Activity = followup.Activity with { Response = "Fourth" } });
+            AssertShown(card,
+                [.. turns[..3], turns[3] with { Parts = [turns[3].Parts[0] with { Text = "Fourth" }] }],
+                shown, disclosures);
+            Assert.All(retainedBlocks.Zip(shown.SelectMany(row => row.Blocks)), pair => Assert.Same(pair.First, pair.Second));
             card.Update(followup);
             card.Update(followup);
             AssertShown(card, turns, shown, disclosures);
