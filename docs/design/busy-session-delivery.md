@@ -127,10 +127,18 @@ durable proof/claim store, concurrency and restart settlement semantics before C
 ## Proposed bound, fairness, batching and privacy
 
 **OPEN bound:** 120 seconds to handoff-or-visible-blocker, not unconditional delivery.
-Reuse first-enqueue `Header.At`, including prepare/send age; do not reset on reoffer.
-Use monotonic elapsed time in-run and original age on recovery. Old recovered
+`Header.At` measures host-queue age only: `DeliveryLaneScheduler.Enqueue` overwrites
+it with target-host time before journaling, excluding prepare/send age.
+The end-to-end bound needs a separate immutable proposed `PreparedAt`, captured at
+original preparation and durably bound to the request UUID, authenticated sender/account
+and target incarnation before acceptance. Preserve it across enqueue, reoffer, retry
+and recovery; never derive it from the overwritten `Header.At`.
+Runtime binding must identify trusted preparation/clock evidence; no current field
+or approved timestamp producer is claimed here. Use proven prepare/send age plus
+monotonic elapsed time in-run, and original preparation age on recovery. Old recovered
 offers may be immediately overdue, labelled recovery-aged rather than live attempts.
-An unprovable/backwards clock gives `waitClockUnproven`, never a fresh budget.
+A missing preparation timestamp or unprovable/backwards clock gives
+`waitClockUnproven`, never a fresh budget or a host-queue-age fallback.
 This differs from the existing continuous-draft timer and Claude consumption watch.
 
 At the bound retain the payload/UUID and expose nonterminal `Queued` plus
@@ -202,7 +210,9 @@ settings owner. Normative policy changes land in the SAME activating PR.
 5. Prove exact late settlement, all-member durable outcomes and only new-UUID release;
    race duplicate settlement/restart/journal failure without loss or double delivery.
 6. Fake 119999/120000 ms, reoffer/recovery/clock reversal and blocked confirmation:
-   one visible bound, no budget reset/drop; verify fairness across batches/targets.
+   one visible bound, no budget reset/drop. Preparation older than 120 seconds is
+   already overdue at first host enqueue even when `Header.At` is fresh; missing
+   preparation proof stays clock-unproven. Verify fairness across batches/targets.
 7. Claude acceptance versus consumption, composer-sized batches and fixture-secret
    log exclusion. No live session, installed host, stress/soak, trace or dump.
 
