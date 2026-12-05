@@ -384,6 +384,11 @@ out of the session is useless once the process ends, and unusable from another s
   adoption dialog.
 * **Why not adopt automatically.** A manually started session may be one the person is using for
   something private. Decision 3 is explicit that those get nothing.
+* **App retries.** The host keeps an existing pending window or live adopted credential when
+  the app repeats the same process and scope; a retry never renews it or invalidates its open
+  connections. Explicit CLI re-adoption still replaces it. Credentialed pipe connections cannot
+  authorize adoption or revocation as a person, even after their credential ends. The session-card
+  confirmation UI remains the next [AP3c slice](https://github.com/danswett/agent-bridge/issues/1299).
 
 ### 3.6 How #45's MCP server fits
 
@@ -1094,6 +1099,14 @@ listing them (Q47):
   see) receives an agent's message **only** if the target's owner approves that exact message
   with presence (§5.7 G), or enabled own-account allow-all targets (§5.7 O). Otherwise it is
   refused. Forced-ask becomes an optimisation (no prompt needed), not the only safety boundary.
+
+**Current AP1 refusal slice:** an `ask` launch flag, even in an authenticated live-process
+record, does not prove (A). The lite target gate and its dispatch/recovery fence default to
+no forced-ask proof and refuse that route as `notReplyTarget` (gate reason
+`forcedAskUnproven`). No production isolation provider is implemented yet. Existing
+person-enabled allow-all target grants are unchanged; no grant is inferred or enabled.
+The narrower v1 [launch contract](agent-launch-scope.md#3-what-an-agent-launch-may-contain)
+still permits personal settings and is not an unattended-reply isolation attestation.
 
 **What isolation has to neutralise.** The table is the inventory that (A) is checked against, not
 a list the host reads one by one:

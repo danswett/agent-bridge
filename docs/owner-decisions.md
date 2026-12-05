@@ -3,6 +3,29 @@
 Dated product decisions, Pacific time. Standing pipeline rules remain in the
 [Fleet register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md).
 
+## Dec 3, 2026
+
+**22:45 PT (ask_user to Chief S29): native-launcher answers Q1-Q5.**
+The [owner's recorded answers](https://github.com/danswett/agent-bridge/issues/5292#issuecomment-7403826121)
+resolve section 8 of the
+[native-launcher design](https://github.com/danswett/agent-bridge/pull/5313):
+
+- **Q1:** after a host restart, re-queue launch records that never started,
+  with a full recheck.
+- **Q2:** the host stops a process it started that never showed ready or
+  registered by the deadline, only when no question is pending.
+- **Q3:** claimed launches ship only once the relay's atomic reservation
+  lands; there is no interim single-host mode.
+- **Q4:** the launch grant that started a session with `--end-when-idle`
+  also authorizes ending it, as in design section 4.6.
+- **Q5:** the queue deadline is 10 minutes and the per-host queue limit is
+  32 launches, both settings within the existing caps.
+
+The same record says S4, S5 and S13 are unblocked and records the owner's
+99.999% reliability target for roster, messaging and launches/ends.
+These are decisions and a target, not implementation, rollout, launch/end
+permission or measured reliability evidence.
+
 ## Dec 2, 2026
 
 **17:01 PT (as relayed by Chief S25): negotiated roster cap raise.**
