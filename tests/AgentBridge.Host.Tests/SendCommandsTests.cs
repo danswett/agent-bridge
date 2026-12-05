@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -426,5 +427,56 @@ public sealed class SendCommandsTests
         Assert.Equal(1, sends);
         Assert.Contains("unconfirmed", error.ToString());
         Assert.DoesNotContain("private detail", error.ToString());
+    }
+
+    [Theory]
+    [InlineData("agent.send", "refused: badSession: session is agent_bridge_ and 16 lowercase hex digits", 2)]
+    [InlineData("agent.send", "refused: auditUnwritable: the terminal agent audit outcome could not be written; the message may have been sent", 2)]
+    [InlineData("agent.hello", "refused: expired credential", 1)]
+    public async Task Host_refusals_preserve_the_reason_exit_code_and_delivery_warning(string stage, string reason, int expected)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var calls = new List<string>();
+        var code = await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-credential", (op, _) =>
+        {
+            calls.Add(op);
+            if (op == stage) { throw new HostErrorException(reason); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+        });
+        Assert.Equal(expected, code);
+        Assert.Equal(expected == 2 ? "unconfirmed" : "refused", SingleReply(output).GetProperty("outcome").GetString());
+        Assert.Equal($"send: {(expected == 2 ? "unconfirmed; do not resend" : "not sent")}; {reason}{Environment.NewLine}", error.ToString());
+        Assert.Equal(stage == AgentProtocol.Hello ? new[] { "hello", "agent.hello" } : ["hello", "agent.hello", "agent.send"], calls);
+    }
+
+    [Fact]
+    public async Task Host_diagnostics_are_scrubbed_without_losing_the_refusal_reason()
+    {
+        const string credential = "abat1_fixture_credential_not_real";
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(2, await SendCommands.RunAsync(Normal, "unused", output, error, credential,
+            (op, _) => op == LiteAgentSend.Op
+                ? throw new HostErrorException($"refused: auditFailed:\u001b[31m audit unavailable\u001b[0m\n{credential}")
+                : Task.FromResult(JsonSerializer.SerializeToElement(new { }))));
+        Assert.Contains("refused: auditFailed: audit unavailable [redacted]", error.ToString());
+        Assert.DoesNotContain(credential, error.ToString());
+        Assert.DoesNotContain("\u001b", error.ToString(), StringComparison.Ordinal);
+        Assert.StartsWith("send: unconfirmed; do not resend; ", error.ToString());
+    }
+
+    [Theory]
+    [InlineData("agent.hello", 1, "not sent")]
+    [InlineData("agent.send", 2, "unconfirmed; do not resend")]
+    public async Task Transport_failures_keep_conservative_warnings_without_exposing_exception_details(string stage, int expected, string warning)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(expected, await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-credential",
+            (op, _) => op == stage ? throw new TimeoutException("private transport detail")
+                : Task.FromResult(JsonSerializer.SerializeToElement(new { }))));
+        Assert.Equal($"send: {warning}; TimeoutException{Environment.NewLine}", error.ToString());
+        Assert.Equal(expected == 2 ? "unconfirmed" : "refused", SingleReply(output).GetProperty("outcome").GetString());
     }
 }

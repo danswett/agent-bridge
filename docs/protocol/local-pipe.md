@@ -40,6 +40,19 @@ One host runs per profile: `serve` holds `<profile>/host.lock`, and a second one
 with code 3. On macOS and Linux a stopping host removes its socket file before it stops
 listening, never after, so it cannot remove the file of a host started just after it.
 
+If the TPM provider returns `NTE_DEVICE_NOT_READY`, `serve` keeps that lock and retries
+the original key after 1, 2, 4, 8, 16, then at most 30 seconds, without replacing it
+or choosing software storage. While waiting, the pipe answers every request (including
+`hello` and `host.status`) with `ok: false`, `error: "TPM not ready (0x80090030)"`.
+The app's existing connection state displays this error; Start sees the host as alive,
+while Stop/update explicitly refuse until readiness rather than claiming it stopped.
+No identity, capabilities, credentials or actions are offered. The relay roster cannot
+be authenticated until the original key opens; the host remains offline there.
+Recovery closes the startup pipe and continues normal serving in the same process,
+without a manual restart.
+For a fresh TPM key, its reference is saved immediately after native creation, before
+public-key export or secondary provider initialization; a not-ready retry reopens it.
+
 ## Framing
 
 Each message is a 4-byte little-endian length, then that many bytes of UTF-8 JSON. A
@@ -400,6 +413,18 @@ unavailable launch request record, or an id this caller has no kept record of (a
 one that expired, one never sent) is refused. A pipe launch that was launching when the host stopped
 is `failed` with code `restarted`, and one still queued is `failed` with code `unconfirmed`
 (`AgentPipeLaunch.Restore`, at host start), so neither is ever launched again.
+
+### `launch.watch`
+
+After `agent.hello`, `{ "request": UUID, "deadline": timestamp }` waits on the same
+principal-scoped local record until terminal or the deadline, then returns the
+`launch.status` shape (possibly still pending). The live-session and scope rules,
+retention and refusal behavior are identical. Unknown, duplicate or malformed fields
+refuse. The host waits on durable record changes, not polling; disconnect cancels
+the wait and liveness is checked again before returning. Local clients derive the
+default timeout from the absolute deadline plus five seconds, not 15 seconds;
+an explicit timeout still wins. Expiry never cancels or repeats the launch.
+Remote continuation and new queue states are not implemented by this slice.
 
 ### `fleet.resume` (#4318)
 

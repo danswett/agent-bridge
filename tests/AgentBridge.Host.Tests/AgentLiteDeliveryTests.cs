@@ -34,7 +34,7 @@ public sealed class AgentLiteDeliveryTests
         public int? PidOnRecheck;
         public readonly List<string> Others = [];
         public bool HideOthersFromSnapshot;
-        public Action? OnSnapshot, OnReadScreen, OnReply;
+        public Action? OnSnapshot, OnReadScreen, OnReply, OnDeliveryGet;
         // KeysGo: the keys would go (a refusal before them leaves it false); OnWait: what the owner does while the typing slot is awaited.
         public bool KeysGo = true;
         public bool InjectorStops;   // the replier ran KeysGoing, then the injector's own fence or screen check stopped before any key (ReplyService AgentAsync)
@@ -85,9 +85,10 @@ public sealed class AgentLiteDeliveryTests
         {
             AllowAllTargets = true; AllowAllTargetSessions = [Target]; Launch(LaunchProtocol.AllowAll);
         }
-        public long Revision => 0; public SessionList List(string? cursor = null) => new([], 0);
+        public long Revision { get; set; } public SessionList List(string? cursor = null) => new([], Revision);
+        public long? StopSafetyGeneration { get; set; } = 0;
         public event EventHandler<SessionChange>? Changed;
-        public void DiscoveryChanged() => Changed?.Invoke(this, new(SessionChangeKind.Upserted, Target, Get(Target), Revision));
+        public void DiscoveryChanged(bool removed = false) => Changed?.Invoke(this, new(removed ? SessionChangeKind.Removed : SessionChangeKind.Upserted, Target, Get(Target), Revision));
         public Session? Get(string id)
         {
             if (ForbidDiscovery) { throw new InvalidOperationException("history must not resolve live discovery"); }
@@ -95,6 +96,7 @@ public sealed class AgentLiteDeliveryTests
             if (id == Target && Exists) { return Live(id, PidOnRecheck is { } pid && ++TargetGets >= 2 ? pid : ProcessId); }
             return Others.Contains(id) ? Live(id, 43) : null;
         }
+        public Session? GetForDelivery(string id) { var found = Get(id); OnDeliveryGet?.Invoke(); return found; }
         public SessionProcess? ProcessOf(string id) =>
             id == Target && Exists && ProcessKnown ? new(ProcessId, ProcessAt) : null;
         public IReadOnlyList<Session> Snapshot()
@@ -142,10 +144,90 @@ public sealed class AgentLiteDeliveryTests
     }
 
     static Task<LiteDelivery> Send(Fixture f, string text = "hi") => f.Build().DeliverAsync(Envelope(text), text, default);
-    static LaneComposition Composition(Fixture f, bool flag = true, Func<DeliveryJournal>? open = null, Func<bool>? flagNow = null, bool realScreens = false) => new(
+    static LaneComposition Composition(Fixture f, bool flag = true, Func<DeliveryJournal>? open = null, Func<bool>? flagNow = null, bool realScreens = false,
+        Func<SessionProcess, bool>? processEnded = null) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flagNow?.Invoke() ?? flag }, () => true,
-        new DeliveryGate(), f, realScreens ? LaneScreens.Create(f, f, f.Clock) : new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
+        new DeliveryGate(), f, realScreens ? LaneScreens.Create(f, f, f.Clock, f.Log.Add, processEnded) : new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
         "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)), open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add))) { ReceivingAccount = () => f.Account };
+
+    [Theory]
+    [InlineData("ended")]
+    [InlineData("noBinding")]
+    [InlineData("deadProcess")]
+    [InlineData("unknown")]
+    [InlineData("unreadable")]
+    [InlineData("held")]
+    [InlineData("heldBinding")]
+    [InlineData("heldDuringRead")]
+    [InlineData("changing")]
+    [InlineData("bindingViewLag")]
+    [InlineData("endedBindingViewLag")]
+    [InlineData("passInProgress")]
+    [InlineData("generationChanges")]
+    [InlineData("ending")]
+    public async Task A_pending_lane_ends_once_only_when_discovery_proves_the_target_ended(string change)
+    {
+        var f = new Fixture { Rows = ["unknown screen"] }; f.Launch(LaunchProtocol.Ask);
+        var records = new List<byte[]>();
+        var ended = false;
+        var reads = 0; f.OnReadScreen = () => reads++;
+        using var lane = Composition(f, realScreens: true,
+            processEnded: _ => ended,
+            open: () => new DeliveryJournal(new byte[32], records.Add, f.Log.Add));
+        using var notices = new LaneNoticeSink(lane);
+        var terminalNotice = new TaskCompletionSource<LaneNoticeEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lane.Notices += n => { if (n.Notice.Cause == DeliveryNoticeCause.TargetEnded) terminalNotice.TrySetResult(n); };
+        await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
+        var deliver = f.Build(composition: lane, notices: notices);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        await pump.WhenIdleAsync();
+        if (change == "ended") f.Exists = false;
+        if (change == "noBinding") f.ProcessKnown = false;
+        if (change is "deadProcess" or "endedBindingViewLag") ended = true;
+        if (change == "unreadable") f.OnReadScreen = () => throw new IOException("unreadable");
+        if (change is "held" or "heldBinding")
+        {
+            f.Held = new DiscoveryHeld("unknown", [AgentKind.Copilot]);
+            if (change == "held") f.Exists = false;
+            else f.ProcessKnown = false;
+        }
+        if (change == "heldDuringRead")
+        {
+            f.Exists = false;
+            f.OnDeliveryGet = () => f.Held = new DiscoveryHeld("unknown", [AgentKind.Copilot]);
+        }
+        if (change == "changing") { f.Exists = false; f.OnDeliveryGet = () => f.Revision++; }
+        if (change is "bindingViewLag" or "endedBindingViewLag") f.PidOnRecheck = 43;
+        if (change == "passInProgress") { f.Exists = false; f.StopSafetyGeneration = null; }
+        if (change == "generationChanges") { f.Exists = false; f.OnDeliveryGet = () => f.StopSafetyGeneration++; }
+        if (change == "ending") f.Status = SessionStatus.Ending;
+        f.DiscoveryChanged(removed: change == "ended");
+        await pump.WhenIdleAsync();
+        var terminal = change is "ended" or "deadProcess";
+        var status = lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!;
+        Assert.Equal(terminal ? DeliveryOfferState.Dropped : DeliveryOfferState.Pending, status.State);
+        Assert.Equal(terminal, !lane.HasPending(Target));
+        Assert.Equal(terminal ? 0 : 1, lane.ReadQueue(Target).Count);
+        Assert.Empty(f.Typed);
+        var drops = records.Count(b => Encoding.UTF8.GetString(b).Contains("\"state\":\"dropped\""));
+        Assert.Equal(terminal ? 1 : 0, drops);
+        if (terminal)
+        {
+            Assert.False((await terminalNotice.Task.WaitAsync(TimeSpan.FromSeconds(5))).JournalUncertain);
+            Assert.Equal("targetEnded", status.Code);
+            Assert.Equal("targetEnded", (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Code);
+            Assert.Contains(f.Log, l => l.Contains("reason=targetEnded"));
+            var before = reads;
+            f.Clock.Advance(TimeSpan.FromMinutes(10)); await pump.WhenIdleAsync();
+            Assert.Equal(before, reads);
+            Assert.Equal(drops, records.Count(b => Encoding.UTF8.GetString(b).Contains("\"state\":\"dropped\"")));
+        }
+        else
+        {
+            f.Clock.Advance(TimeSpan.FromSeconds(2)); await pump.WhenIdleAsync();
+            Assert.True(lane.HasPending(Target));
+        }
+    }
 
     [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true)]
     public async Task Person_issued_urgent_reaches_a_working_Copilot_but_revoke_or_exhaustion_waits_for_idle(bool revoked, bool exhausted)
@@ -572,7 +654,8 @@ public sealed class AgentLiteDeliveryTests
             await pump.WhenIdleAsync();
             Assert.Single(f.Typed);
             Assert.False(reopened.HasPending(Target));
-            Assert.Equal(DeliveryOfferState.Unconfirmed, reopened.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
+            Assert.Equal(outcome == AnswerOutcome.Delivered ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed,
+                reopened.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
@@ -1315,7 +1398,7 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
         Assert.Contains($"request {next} \u00B7 not typed by your user] new", Assert.Single(f.Typed).Text);
         Assert.Equal(next, Assert.Single(r.Records, record => record.State == "handoff").Header.Id);
-        Assert.Equal("revoked authority", (await r.Send()).Code);
+        Assert.Equal("revokedAuthority", (await r.Send()).Code);
         Assert.DoesNotContain(r.Records, record => record.Header.Id == Req && record.State == "handoff");
     }
 
