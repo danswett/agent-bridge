@@ -21,7 +21,7 @@ The source anchors below name immutable main commit
 | [Submit guard][submit] and [lane screens][screens] | Readiness excludes questions and requires verified safe input. The bounded screen projection is only idle/empty; its coarse non-idle deferral reason is `busy`. An already admitted item may wait through a later question without losing its queue identity. |
 | [Form answering][answer] | The person answer path checks exact call, main-agent ownership, schema, current prompt set, process and focused screen before and between writes. Offscreen or ambiguous input is a refusal, not permission to guess focus. |
 | [Stop][stop] and [stop prompt check][stop-check] | Current source already supports person-confirmed Stop of an asking session. It rechecks the held process/prompt and does not type `/exit` or Enter into the ask. The confirmation hint is generic; this is not evidence that remote Stop is wholly absent. |
-| [Reaper policy][reaper-policy] and [native evidence][reaper-evidence] | The native producer does not populate role/custody evidence: otherwise complete native rows ordinarily KEEP for `protected or unknown role`, before the state test. With synthetic/proven role/host evidence, Waiting fails freshly-idle; question then precedes custody checks. Preservation/stop-intent overrides retain their existing precedence. |
+| [Reaper policy][reaper-policy] and [native evidence][reaper-evidence] | The native producer leaves proof-bearing stop intents and role/custody unproved. With readable preservation settings, native rows KEEP for `recorded stop intents unreadable`; complete stop-intent evidence instead exposes `protected or unknown role`, before the state test. With synthetic/proven role/host evidence, Waiting fails freshly-idle; question then precedes custody checks. Preservation/stop-intent overrides retain their existing precedence. |
 | [Reaper service][reaper-service] and [host wiring][reaper-host] | The present service emits dry-run receipts and keeps every session. Native wiring has no input-observer dependency. Its 15-minute loop and bounded evidence read are not an automatic form recovery service. |
 | [Health reducer][health] and [stale policy][stale] | The existing supervisor reducer has `WaitingOnQuestion`; conflicting/incomplete facts are unknown. Stale planning proposes actions for AgentError/Unresponsive, not Waiting forms. Neither reducer nor policy authorizes effects. |
 
@@ -143,7 +143,10 @@ the person to the machine. Show the actual refusal, not a successful recovery.
 Confirmed Stop is the existing remote escape when answering is unsafe. Require
 the normal person-only confirmation, held process identity and audited Stop
 path; do not send an exit command into the form. An expired confirmation,
-changed prompt/process or unverified end is not success. Agents, reapers and
+changed process or unverified end is not success. Stop confirmation is
+session/process-bound, not question-bound: a changed form in the same process
+does not invalidate a still-valid token. Answer remains exact-question-bound.
+Agents, reapers and
 watchers gain **no answer, dismiss, confirmation or form-end authority**.
 Existing non-form agent lifecycle grants are unchanged.
 
@@ -270,8 +273,10 @@ Compose with the dry-run integration's final seam rather than copying its diff.
 Focused fake process/source/clock tests cover unsafe-answer/confirmed Stop with
 no typed exit, expired token and process reuse, agent refusal, unchanged KEEP
 precedence, stale evidence and restart. Assert no reaper effects, fabricated age
-or raw form contents. Check a cold observer and absent adapter, unchanged unknown
-role outcome beside the annotation, and additive receipt round-tripping.
+or raw form contents. Check a cold observer and absent adapter, unchanged
+`recorded stop intents unreadable` KEEP beside the annotation, and the
+`protected or unknown role` KEEP when stop-intent evidence is complete.
+Check additive receipt round-tripping.
 Existing answer-focus regressions remain required. Budget 100 code WHOLE,
 220 focused test lines and 50 documentation lines; measure before publication.
 
@@ -297,9 +302,11 @@ These questions do not block the design-only PR. The issue stays open: this is
 **Part of**, not Fixes. Its final implementation slice must demonstrate actionable
 form refusal, preserved delivery safety, person recovery and visible KEEP reasons,
 then state explicitly whether dismissal is supported or remains separately open.
-Until proven role/custody evidence lands, native reaper completion proves only a
-form annotation beside the existing unknown-role KEEP, not a form-specific
-eligibility decision or an ability to reap Waiting.
+Until proof-bearing stop-intent and role/custody evidence lands, native reaper
+completion proves only a form annotation beside the existing
+`recorded stop intents unreadable` KEEP (or `protected or unknown role` KEEP
+with complete stop-intent evidence), not a form-specific eligibility decision
+or an ability to reap Waiting.
 
 [issue]: https://github.com/danswett/agent-bridge/issues/5244
 [epic]: https://github.com/danswett/agent-bridge/issues/5292
