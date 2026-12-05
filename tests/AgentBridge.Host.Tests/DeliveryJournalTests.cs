@@ -45,6 +45,54 @@ public sealed class DeliveryJournalTests : IDisposable
         Assert.Null(Assert.Single(DeliveryEnvelope.Parse("other", DeliveryEnvelope.Format(Header, "secret words"), journal.VerifyHandoff)).Header);
     }
 
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(7, false)]
+    [InlineData(3, true)]
+    public void Replay_logs_one_summary_of_state_and_unavailable_body_record_counts(int deliveries, bool emptyBody)
+    {
+        var lines = new List<byte[]>();
+        var body = emptyBody ? "" : "secret words";
+        var states = new[] { DeliveryState.Enqueued, DeliveryState.Handoff, DeliveryState.Typed, DeliveryState.Delivered, DeliveryState.Acked };
+        var headers = Enumerable.Range(0, deliveries)
+            .Select(i => DeliveryEnvelope.Prepare(Header with { Id = $"private-request-{i}", Seq = $"q{i + 1}" }, body).Header).ToArray();
+        using (var journal = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            foreach (var header in headers)
+            {
+                foreach (var state in states)
+                { journal.Write("private-session", state == DeliveryState.Enqueued ? header with { Seq = null } : header, body, state); }
+            }
+        }
+        var logs = new List<string>();
+        using var replay = new DeliveryJournal(new byte[32], _ => Assert.Fail("Replay must not append records."), logs.Add,
+            lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!));
+        var summary = Assert.Single(logs);
+        Assert.Contains($"records={deliveries * states.Length};", summary);
+        foreach (var state in states) { Assert.Contains($"{state.ToString().ToLowerInvariant()}={deliveries}", summary); }
+        Assert.Contains($"body unavailable={(emptyBody ? 0 : deliveries * 4)};", summary);
+        Assert.Contains("replay is unconfirmed and inert for authority", summary);
+        Assert.DoesNotContain("secret words", summary);
+        Assert.DoesNotContain("private-", summary);
+        Assert.DoesNotContain('\n', summary);
+        Assert.DoesNotContain('\r', summary);
+        foreach (var header in headers)
+        {
+            Assert.Equal(DeliveryState.Unconfirmed, replay.State("private-session", header.Id));
+            Assert.True(replay.VerifyHandoff("private-session", header, body));
+            Assert.Throws<InvalidOperationException>(() => replay.ReserveHandoff("private-session", header, body, 'q'));
+        }
+        Assert.Empty(replay.PendingRecords());
+    }
+
+    [Fact]
+    public void A_fresh_journal_has_no_replay_summary()
+    {
+        var logs = new List<string>();
+        using var journal = new DeliveryJournal(new byte[32], _ => Assert.Fail("Nothing is written."), logs.Add, []);
+        Assert.Empty(logs);
+    }
+
     [Fact]
     public void Inline_batch_headers_require_an_authenticated_exact_length_predecessor_and_their_own_MAC()
     {
@@ -172,9 +220,14 @@ public sealed class DeliveryJournalTests : IDisposable
         first = first with { Priority = "normal" };
         journal.Write("s", first, "secret words", DeliveryState.Demoted, reason: "expired");
         Check(journal, "second", "first");
-        using (var replay = new DeliveryJournal(new byte[32], _ => { }, Assert.Fail,
+        var replayLogs = new List<string>();
+        using (var replay = new DeliveryJournal(new byte[32], _ => { }, replayLogs.Add,
             lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!)))
         { Check(replay, "second", "first"); }
+        var summary = Assert.Single(replayLogs);
+        Assert.Contains("enqueued=3", summary);
+        Assert.Contains("demoted=1", summary);
+        Assert.Contains("body unavailable=0;", summary);
         journal.ReserveHandoff("s", second, "secret words", 'q');
         Check(journal, "first");
         journal.Write("s", third, "secret words", DeliveryState.Enqueued);
