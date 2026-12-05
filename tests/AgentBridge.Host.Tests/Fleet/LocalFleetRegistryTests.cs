@@ -12,7 +12,7 @@ public sealed class LocalFleetRegistryTests
         machine = "M", online = true, record = new { epoch = "0123456789abcdef", seq, at = Now,
             sessions = new[] { new { node = "agent_bridge_aaaaaaaaaaaaaaaa", name = "session", state = "idle", since = Now } } },
     });
-    sealed class Connection : ILocalFleetRegistry
+    internal sealed class Connection : ILocalFleetRegistry
     {
         public string AccountId { get; init; } = "account";
         public RelayRegistrySnapshot? RegistrySnapshot { get; set; } = new("0123456789abcdef", 1, [Frame()]);
@@ -143,6 +143,28 @@ public sealed class LocalFleetRegistryTests
         var recovered = await reader.ReadScopedAsync(default);
         Assert.Same(recovered.Machines, recovered.CompleteRead(() => recovered.Machines));
         Assert.Equal(3, Assert.Single(recovered.Machines).Order!.Value.Seq);
+    }
+
+    [Fact]
+    public async Task Malformed_peer_start_invalidates_the_view_without_faulting_the_registry_callback()
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        var captured = await reader.ReadScopedAsync(default);
+        var malformed = JsonSerializer.Deserialize<JsonElement>(Frame(2).GetRawText()
+            .Replace("\"state\":\"idle\"", "\"state\":\"idle\",\"startedAt\":42", StringComparison.Ordinal));
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [malformed]);
+
+        connection.Registry();
+
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
+        Assert.Contains("invalid session evidence", refusal.Message);
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        connection.RegistrySnapshot = new("0123456789abcdef", 3, [Frame(3)]);
+        connection.Registry();
+        Assert.Single((await reader.ReadAsync(default)).Single().Sessions);
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
     }
 
     [Fact]

@@ -53,6 +53,8 @@ public static class DurableMessageCapsule
     {
         Validate(expected);
         if (capsule.Length is <= Header + Tag or > MaxBytes) { throw new CapsuleException("size"); }
+        // A delegated key provider may run while the caller reuses its input buffer.
+        capsule = capsule.ToArray();
         if (!capsule[..4].SequenceEqual("ABMC"u8)) { throw new CapsuleException("format"); }
         if (capsule[4] != 1) { throw new CapsuleException("version"); }
         CheckKey(targetKey?.Public, expected.TargetHost);

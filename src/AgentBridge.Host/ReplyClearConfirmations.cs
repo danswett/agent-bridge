@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 
@@ -29,6 +30,19 @@ public sealed class ReplyClearConfirmations(P256KeyPair key, string policy, Func
     // The check ReplyRequest.ClearConfirmation runs with the digest of the box as read now, or null when the reply carries no clear.
     public Func<string, string?>? For(string peer, ReplyRequest request) =>
         request.Clear is null ? null : digest => Check(peer, request, digest);
+
+    internal ReplyClearAuthorization? Authorization(string peer, ReplyRequest request)
+    {
+        if (request.Clear is null || Trust is not { Enabled: true } trust
+            || trust.Store.FindDevice(peer) is not { Role: TrustedPeerStore.Person } lease) return null;
+        var (command, _) = person.Verify(peer, request.Clear, ReplyClear.Action);
+        if (command?.Target.Shown is not { } digest || Check(peer, request, digest) is not null) return null;
+        // Per-dispatch closures are not authority generations. Bind every wire field, the
+        // verifier/policy instance and the current pin instead; recheck before any disclosure.
+        return new((this, lease, peer, JsonSerializer.Serialize(request, ProtocolJson.Options)),
+            () => request.Intent == ReplyIntent.Steer && trust.Store.FindDevice(peer) == lease
+                && Check(peer, request, digest) is null);
+    }
 
     string? Check(string peer, ReplyRequest request, string digest)
     {
