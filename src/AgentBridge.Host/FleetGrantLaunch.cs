@@ -142,6 +142,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             if (effective.Permission != context.Request!.Permissions || effective.Model != context.Request.Model
                 || effective.Effort != context.Request.Effort || effective.Context != context.Request.Context
                 || context.Input.Agent == "agency" && effective.Profile != context.Request.Profile) { return "scope"; }
+            var dispatch = credentials.LaunchGate.CheckDispatch(Principal(context.Subject), context.Input.Request.ToString("D"), context.Binding);
+            if (!dispatch.Allowed) { return dispatch.Reason; }
             return launcher.FleetConfig is { } running ? credentials.FleetGrant.CheckDispatch(running, context.Request) : "policy";
         }
         catch (FleetLaunchDenied e) { return e.Message; }
@@ -187,7 +189,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal static FleetLaunchReceipt Receipt(FleetLaunchContext? context, LaunchResult result, FleetLaunchInput? input, string? reason) =>
         new((input ?? context?.Input)?.Request ?? Guid.Empty, (input ?? context?.Input)?.Grant ?? Guid.Empty, context?.Grant?.Generation ?? 0,
             result, null, false, null, context?.Caps, reason);
-    static string Reason(LaunchResult result) => result.Reason is "scope" or "policy" or "kill-switch" or "diskLow" ? result.Reason
+    static string Reason(LaunchResult result) => result.Reason is "scope" or "policy" or "kill-switch" or "diskLow" or "live-limit" ? result.Reason
         : result.Reason is { } reason && reason.StartsWith("grant-", StringComparison.Ordinal) ? reason
         : result.Reason?.Contains("audit", StringComparison.OrdinalIgnoreCase) == true ? "audit-unavailable"
         : result.Reason?.Contains("fleetName", StringComparison.Ordinal) == true ? "name-gate" : "policy";

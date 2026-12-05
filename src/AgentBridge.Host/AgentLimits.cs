@@ -80,6 +80,20 @@ public sealed class AgentLimits
     public AgentLimitVerdict ReserveLaunch(string origin, string request, string requestSha256, AgentLaunchLimits limits) =>
         CheckLaunch(origin, request, requestSha256, limits, reserveLive: true);
 
+    public AgentLimitVerdict CheckDispatch(string origin, string request, string requestSha256, AgentLaunchLimits limits)
+    {
+        var liveLimit = Positive(limits.LiveAgentLaunched);
+        lock (gate)
+        {
+            var key = (origin, request);
+            if (!launchRequests.TryGetValue(key, out var admitted) || admitted.Hash != requestSha256
+                || !liveLaunches.TryGetValue(key, out var own) || own.Session is not null)
+            { return new(false, "policy", 0); }
+            // Admission already counted this request; a recheck never spends another quota hit.
+            return liveLaunches.Count > liveLimit ? new(false, AgentLimitVerdict.LiveLimited, 0) : AgentLimitVerdict.Admit;
+        }
+    }
+
     AgentLimitVerdict CheckLaunch(string origin, string request, string requestSha256, AgentLaunchLimits limits, bool reserveLive)
     {
         var originLimit = Positive(limits.LaunchesPerOriginPerHour);

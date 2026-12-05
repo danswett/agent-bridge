@@ -1275,6 +1275,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (account.Refusal is { } why) { return Refused(why); }
                 copilotToken = account.Token;
             }
+            if (dispatch?.Invoke() is { } afterAccount) { return Refused(afterAccount); }
 
             // A worker launched for a role keeps only the MCP servers launch.workerMcp lists for it
             // (#1525). Only the direct copilot launcher: Agency is already narrowed by --profile-only,
@@ -1463,6 +1464,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // with no worker credential, whatever permissions it asks.
             if (agentPrincipal is not null && plan.Launcher.Kind == AgentKind.Codex && !credentialIssued)
             { provenance.Abandon(key); return Refused("a Codex worker credential could not be issued"); }
+            // Worktree/audit/credential preparation may have outlived the slot's first authority check.
+            if (dispatch?.Invoke() is { } beforeStart)
+            {
+                if (credentialIssued) { credentials!.Abandon(launchId); }
+                provenance.Abandon(key);
+                return Refused(beforeStart);
+            }
             Started started;
             try
             {

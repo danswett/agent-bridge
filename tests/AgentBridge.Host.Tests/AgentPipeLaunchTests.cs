@@ -493,9 +493,36 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var (pipe, grant, store) = Granted(key);
         launcher.BeforeDispatch = () => Assert.True(store.Revoke(grant.Id, 1).Usable);
         Assert.Equal("grant-revoked", (await GrantedLaunch(pipe, GrantBody(grant))).Reason);
+        Assert.Equal("grant-revoked", (await Status(pipe, StatusBody())).Code);
         Assert.Equal(0, launcher.Launches);
         Assert.Equal(LaunchOutcome.Started, (await Launch(pipe, Body(Guid.NewGuid().ToString()))).Outcome);
         Assert.Equal(1, launcher.Launches);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_agent_live_cap_is_rechecked_at_dispatch_for_plain_and_granted_launches(bool granted)
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key);
+        var gate = pipe.Credentials.LaunchGate;
+        Assert.True(gate.CheckLaunch("other", "reserved", "hash").Allowed);
+        gate.LaunchStarted("other", "reserved", "running");
+        launcher.BeforeDispatch = () =>
+        {
+            var path = Path.Combine(folder, HostSettings.FileName);
+            var policy = JsonNode.Parse(File.ReadAllText(path))!;
+            policy["agents"]!["limits"]!["liveAgentLaunched"] = 1;
+            File.WriteAllText(path, policy.ToJsonString());
+        };
+        var result = granted ? (await GrantedLaunch(pipe, GrantBody(grant))).Result : await Launch(pipe, Body());
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Equal("live-limit", (await Status(pipe, StatusBody())).Code);
+        Assert.Equal(0, launcher.Launches);
+        Assert.True(gate.SessionEnded("running"));
+        Assert.Equal("policy", gate.CheckDispatch("other", "reserved", "hash").Reason);
+        if (granted) { Assert.Equal("live-limit", (await GrantedLaunch(pipe, GrantBody(grant))).Reason); }
     }
 
     [Fact]
@@ -1435,14 +1462,16 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Null(receipt.Reason);
     }
 
-    [Fact]
-    public async Task A_peer_reply_with_a_reason_outside_the_fixed_codes_is_a_refusal_with_one_generic_code()
+    [Theory]
+    [InlineData("made-up-code", "policy")]
+    [InlineData("live-limit", "live-limit")]
+    public async Task A_peer_reply_preserves_fixed_slot_codes_and_maps_unknown_reasons_to_policy(string reason, string expected)
     {
         using var key = P256KeyPair.Generate();
         var s = OpenSender(key, serve: data => Task.FromResult(JsonSerializer.SerializeToElement(
-            FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), data.GetProperty("launch").Deserialize<FleetLaunchInput>(ProtocolJson.Options), "made-up-code"), ProtocolJson.Options)));
+            FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), data.GetProperty("launch").Deserialize<FleetLaunchInput>(ProtocolJson.Options), reason), ProtocolJson.Options)));
         var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
-        Assert.Equal((LaunchOutcome.Refused, "policy", 1), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
+        Assert.Equal((LaunchOutcome.Refused, expected, 1), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
     }
 
     // G9c2: a present host that is not a trusted own-account peer is peer-not-trusted (CLI doc refusal table), not target-offline.

@@ -36,6 +36,17 @@ public sealed class AgentLaunchGate(string folder, Func<DateTimeOffset>? clock =
             RetryAfterSeconds = result.RetryAfterSeconds, Duplicate = result.Duplicate };
     }
 
+    public AgentLaunchPolicyVerdict CheckDispatch(string origin, string request, string requestSha256)
+    {
+        var (settings, problem) = HostSettings.Load(folder);
+        if (problem is not null || settings.SectionProblems.Any()) { return new(false, "policy", null); }
+        if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled)
+        { return new(false, "kill-switch", null); }
+        var current = settings.Agents.Limits.Launch;
+        var result = limits.CheckDispatch(origin, request, requestSha256, current);
+        return new(result.Allowed, result.Reason, current);
+    }
+
     // Host lifecycle API for the ingress/idle-loop composition; never exposed as agent operations.
     public void LaunchStarted(string origin, string request, string session, bool fleet = false) => limits.LaunchStarted(origin, request, session, fleet);
     public bool LaunchFinished(string origin, string request) => limits.LaunchFinished(origin, request);

@@ -42,7 +42,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
     }
 
     // Again at dispatch, after the launch service's own waits: the credential, grant and policy as they are now.
-    string? Still(AgentCredential caller, LaunchRequest r)
+    string? Still(AgentCredential caller, LaunchRequest r, string binding)
     {
         if (!credentials.IsLive(caller)) { return "the credential is no longer live"; }
         var (policy, problem) = HostSettings.CurrentAgents(folder);
@@ -50,7 +50,8 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         if (grant is null || !grant.Agents.Contains(r.Agent ?? "", StringComparer.Ordinal) || !grant.Workspaces.Contains("approved", StringComparer.Ordinal)
             && !grant.Workspaces.Contains(r.Workspace ?? "", StringComparer.Ordinal))
         { return "this machine no longer lets agents launch this agent in this workspace"; }
-        return credentials.LaunchGate.CheckPolicy() is { Allowed: false } off ? off.Reason ?? "agent launch is off on this machine" : null;
+        return credentials.LaunchGate.CheckDispatch(credentials.PrincipalOf(caller), r.Request!, binding)
+            is { Allowed: false } off ? off.Reason ?? "policy" : null;
     }
 
     // Who is launching: a local credential, or (G9) a remote subject its source host attested, with no local credential.
@@ -171,7 +172,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         // An exception from here leaves the record launching and the slot held: something may have started.
         if (fleet is not null) { fleet.Starting = true; }
         var result = await sessions.LaunchAgentAsync(request with { Request = id.ToString("D") }, principal, audit,
-            () => fleet is null ? Still(caller.Credential!, request)
+            () => fleet is null ? Still(caller.Credential!, request, binding)
                 : caller.Credential is { } local ? fleetGrants!.Check(fleet, local) : fleetGrants!.CheckRemote(fleet), fleet?.Input.Grant.ToString(),
             confirmed: fleet is null ? null : session => Registered(id, session, confirmed: true));
         sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, result);
@@ -185,7 +186,8 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         else if (result.Outcome is LaunchOutcome.Busy or LaunchOutcome.Refused)
         {
             if (Take(id) is not null) { gate.LaunchFinished(principal, request.Request); }
-            Save(() => store.Refuse(key, result.Outcome == LaunchOutcome.Busy ? "busy" : "refused"));
+            Save(() => store.Refuse(key, result.Outcome == LaunchOutcome.Busy ? "busy"
+                : result.Reason is "grant-revoked" or "kill-switch" or "policy" or "live-limit" ? result.Reason : "refused"));
             try { LocalApi.AuditRefusal(principal, caller.Chain, LaunchProtocol.Launch, data, audit, result.Reason ?? "the launch service refused", refusals); }
             catch (InvalidOperationException) { }
         }
