@@ -33,7 +33,7 @@ public static class RosterFields
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
     static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health"];
-    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "metadata", .. SessionEvidence.Members];
+    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "metadata", "fieldObservedAt", .. SessionEvidence.Members];
     static readonly HashSet<string> States = ["working", "waiting", "idle", "ending"];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
@@ -96,6 +96,7 @@ public static class RosterFields
         try
         {
             _ = SessionEvidence.Read(s);
+            _ = RosterFieldObservedAt.Read(s);
             if (seen.Contains("metadata")) { _ = RosterRoleMetadata.Read(s.GetProperty("metadata")); }
         }
         catch (InvalidDataException) { return false; }

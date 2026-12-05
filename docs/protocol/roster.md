@@ -166,6 +166,29 @@ listed again and its notifications resume.
 A host also tells the relay its sessions so one read gives an agent the whole account's picture
 (design: [fleet-session-registry.md](../design/fleet-session-registry.md)).
 
+### Per-field observation times
+
+Relays advertise `rosterFieldObservedAt`. Only that connection's negotiated
+publishers add session `fieldObservedAt`, a closed object with required `state`
+and optional `name`, `sessionRole`, `displayRole` timestamps, each exactly
+`YYYY-MM-DDTHH:mm:ss.fffZ`. Each optional stamp requires its corresponding value.
+Malformed, duplicate, unknown or unbound fields reject the whole record.
+Legacy rows without the object remain readable, with unknown field observation times.
+
+Times identify the host's first snapshot observation of the current value/binding,
+not its publication heartbeat or the source event's time. State also tracks `since`.
+Unchanged fields retain their own times; clears remove optional values and stamps,
+and a changed process binding resets them. A failed put retains the measurement for
+retry. Source/name/role commits use the existing fixed 75 ms publication window.
+`fleet.list` preserves the stamps, with name's content gate and live-role gates.
+Legacy `observedAt` keeps its existing attention publication-time meaning.
+This bounded stamp slice does not implement the inventory's full revision/source/
+expiry envelopes, per-field merging, consumer cutover or clock verification.
+Whole-record signatures and `(epoch,seq,at)` ordering remain authoritative; times
+alone never override omission, stale/offline status, scope, or a clock discontinuity.
+Deploy reader hosts before enabling publishers; strict older readers may refuse
+the added field. No rollout or new action authority is claimed.
+
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
   `error` null, or `too-large` (over 96 KiB), `bad-record` or `stale` (a sequence not above the
   one held; a new `epoch` needs a later `at`). The socket stays open on every refusal.

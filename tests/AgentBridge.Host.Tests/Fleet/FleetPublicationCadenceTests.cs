@@ -19,10 +19,11 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
 
     public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock, launchOffers: () => new(1, true, [], []));
     public Task InitializeAsync() => Task.CompletedTask;
-    void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false)
+    void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false, bool observations = false)
     {
         disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true);
+        running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true,
+            relaySupportsFieldObservedAt: observations);
     }
     Task Put(JsonElement record, CancellationToken token)
     {
@@ -31,6 +32,27 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         return Task.CompletedTask;
     }
     Task<JsonElement> Read() => sent.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+    [Fact]
+    public async Task A_state_change_has_its_own_observation_at_the_fixed_publication_deadline()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        var heartbeat = clock.Expect(20000);
+        Start(observations: true);
+        var first = await Read();
+        await heartbeat;
+        var coalescing = clock.Expect(75);
+        source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
+        source.Notify();
+        await coalescing;
+        clock.Time.Advance(TimeSpan.FromMilliseconds(74));
+        Assert.False(sent.Reader.TryPeek(out _));
+        clock.Time.Advance(TimeSpan.FromMilliseconds(1));
+        var row = (await Read()).GetProperty("sessions")[0];
+        Assert.Equal("working", row.GetProperty("state").GetString());
+        Assert.Equal(clock.Time.GetUtcNow(), row.GetProperty("fieldObservedAt").GetProperty("state").GetDateTimeOffset());
+        Assert.NotEqual(first.GetProperty("sessions")[0].GetProperty("fieldObservedAt").GetRawText(), row.GetProperty("fieldObservedAt").GetRawText());
+    }
     public async Task DisposeAsync()
     {
         await stop.CancelAsync();
