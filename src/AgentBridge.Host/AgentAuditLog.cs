@@ -29,7 +29,7 @@ public sealed record AgentAuditEntry(string Direction, string Request, string Pr
 internal sealed record AuditLockTiming(Func<long> TickCount, Action Wait);
 
 // Agent actions and person host-CLI management, one JSON line per event in <profile>\audit\agents-YYYY-MM-DD.jsonl
-// or launches-YYYY-MM-DD.jsonl for session.launch, with a separate 16 MiB launch-history quota,
+// or launches-YYYY-MM-DD.jsonl for session.launch and fleet.role.accounting, with a separate 16 MiB launch-history quota,
 // in a folder only this user can open. It keeps the SHA-256 and length of any text an event
 // carried and never the text, so reading the log leaks nothing a prompt held. Agent files target
 // 30 days and 64 MiB, oldest files first, never deleting the day's file being written.
@@ -150,7 +150,7 @@ public sealed partial class AgentAuditLog
                     }
                     line = line with { Gate = metadata, Reason = metadata.ReasonCode, DataSha256 = null, TextLength = null };
                 }
-                var launch = entry.Action == "session.launch";
+                var launch = entry.Action is "session.launch" or "fleet.role.accounting";
                 var anchored = evidence || HasHeads(folder);
                 var expected = ReadHead(folder, launch);
                 string[] faults = anchored ? new[] { Continuity(profile, false, log), Continuity(profile, true, log) } : [];
