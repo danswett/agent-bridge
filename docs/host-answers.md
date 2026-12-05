@@ -330,6 +330,8 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     same next/previous hints are refused without a field heading: the host's Enter count
     cannot detect a person's local Tab or Shift+Tab.
     A visible conflicting elicitation heading is refused even when its top rule is clipped.
+    A standalone message row drawn like that heading cannot be distinguished from it and is
+    also refused; a verified pending call does not prove which prompt currently receives keys.
     List headings are read at the form's heading
     column immediately above the options, never from an option's label, even one ending in a colon.
     A structurally recognized permission block above the input or below its hints
