@@ -111,6 +111,47 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task Acquisition_faults_are_contained_only_when_non_fatal(bool config, bool aggregate, bool fatal)
+    {
+        Exception cause = fatal ? new OutOfMemoryException("private fatal detail")
+            : new ApplicationException("private nonfatal detail");
+        if (aggregate) { cause = new AggregateException(new ApplicationException("first fixture"), new IOException("wrapper", cause)); }
+        Exception fault = config ? new InvalidOperationException("private config detail", cause)
+            : new IOException("private discovery detail", cause);
+        await using var service = Service(
+            _ => config ? Task.FromResult(Evidence) : throw fault,
+            () => config ? throw fault : Settings);
+        var completed = false;
+        service.Completed += _ => completed = true;
+        if (fatal)
+        {
+            var error = await Assert.ThrowsAnyAsync<Exception>(() => service.CycleAsync());
+            Assert.Same(fault, error);
+            Assert.False(completed);
+            Assert.False(Directory.Exists(folder));
+            Assert.DoesNotContain(log, line => line.Contains("evidence unavailable"));
+        }
+        else
+        {
+            var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+            Assert.Equal($"evidence unavailable ({fault.GetType().Name}); all sessions kept", result.Problem);
+            Assert.True(completed);
+            Assert.Empty(result.Kept);
+            Assert.Empty(result.Ended);
+            Assert.Single(Directory.GetFiles(Path.Combine(folder, "reaper", "receipts"), "*.json"));
+        }
+        Assert.DoesNotContain(log, line => line.Contains("private"));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Stalled_config_or_snapshot_times_out_blocks_overlap_and_does_not_hold_shutdown(bool config)

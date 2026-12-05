@@ -36,6 +36,7 @@ public sealed class RelayMessageComposer(RelayTargetKeyStore keys, TimeProvider 
         try
         {
             var hash = SHA256.HashData(body);
+            ct.ThrowIfCancellationRequested();
             // Retries retain the original ciphertext even after acceptance/key changes. This
             // is not a new key lookup or authority check; admission remains a separate cut.
             if (original is not null)
