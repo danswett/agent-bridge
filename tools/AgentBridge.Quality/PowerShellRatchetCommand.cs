@@ -59,7 +59,7 @@ static class PowerShellRatchetCommand
             return 0;
         }
         catch (Exception e) when (e is FormatException or IOException or UnauthorizedAccessException or
-            InvalidOperationException or ArgumentException or NotSupportedException)
+            InvalidOperationException or ArgumentException or NotSupportedException or System.ComponentModel.Win32Exception)
         {
             output.WriteLine($"powershell-ratchet: {e.Message}");
             return 1;

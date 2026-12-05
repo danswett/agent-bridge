@@ -160,6 +160,16 @@ public sealed class PowerShellRatchetCommandTests
     }
 
     [Fact]
+    public void Git_process_start_failure_reports_evidence_failure()
+    {
+        using var output = new StringWriter();
+        Assert.Equal(1, PowerShellRatchetCommand.Run([], output,
+            (_, _) => throw new System.ComponentModel.Win32Exception("git did not start"),
+            _ => throw new Exception("must not read files")));
+        Assert.Contains("git did not start", output.ToString());
+    }
+
+    [Fact]
     public void Command_is_self_registered_with_offline_help()
     {
         using var output = new StringWriter();
