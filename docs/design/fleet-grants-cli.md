@@ -93,6 +93,13 @@ recovery may already depend on them.
 fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
 emits a structured `bad-argument` refusal (exit 2) without contacting the host.
 
+With flags, `--prompt-file <path|->` supplies the opening prompt instead of
+`--prompt`; `-` reads stdin. It cannot be combined with `--prompt` or `--json`.
+The CLI reads the text with the caller's file access and sends the whole prompt,
+never the path. More than 16 KiB of UTF-8 refuses `bad-argument` (exit 2) before
+contacting the host or staging a request. The existing request-size and host
+safety gates still apply; see [native-launcher.md section 4.2](native-launcher.md#42-native-verbs-callable-from-any-agent-session).
+
 ```json
 {
   "version": 1,

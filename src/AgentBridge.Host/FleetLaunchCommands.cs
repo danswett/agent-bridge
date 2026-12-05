@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBridge.Host.Delivery.Launch;
@@ -28,7 +29,8 @@ public static class FleetLaunchCommands
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In);
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
-        string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader input)
+        string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader input,
+        Func<string, TextReader>? openPromptFile = null)
     {
         var view = new View();
         var exit = 2;
@@ -36,7 +38,7 @@ public static class FleetLaunchCommands
         var sent = false;
         try
         {
-            var (launch, profile) = await ParseAsync(args, input);
+            var (launch, profile) = await ParseAsync(args, input, openPromptFile);
             view = view with { Request = launch.Request, Grant = launch.Grant, Target = launch.Target ?? "local" };
             if (string.IsNullOrWhiteSpace(token)) { view = view with { Reason = "person-required" }; exit = 4; }
             else
@@ -73,7 +75,8 @@ public static class FleetLaunchCommands
         return exit;
     }
 
-    static async Task<(FleetLaunchInput Input, string Profile)> ParseAsync(IReadOnlyList<string> args, TextReader input)
+    static async Task<(FleetLaunchInput Input, string Profile)> ParseAsync(IReadOnlyList<string> args, TextReader input,
+        Func<string, TextReader>? openPromptFile)
     {
         void Invalid() => throw new FleetLaunchDenied("bad-argument");
         if (args.Count < 2 || args[0] != "fleet" || args[1] != "launch") { Invalid(); }
@@ -81,6 +84,7 @@ public static class FleetLaunchCommands
         var values = new Dictionary<string, object?> { ["version"] = 1 };
         var profile = "default";
         string? file = null;
+        string? promptFile = null;
         for (var i = 2; i < args.Count; i++)
         {
             var flag = args[i];
@@ -90,12 +94,29 @@ public static class FleetLaunchCommands
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
             else if (flag == "--json") { if (value.Length == 0) { Invalid(); } file = value; }
+            else if (flag == "--prompt-file")
+            {
+                if (value.Length == 0 || value.Contains('\0')) { Invalid(); }
+                promptFile = value;
+            }
             else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent"
                 or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role")
             { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
             else { Invalid(); }
         }
-        if (!Identity.IsValidProfile(profile) || file is not null && values.Count != 1) { Invalid(); }
+        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null)
+            || promptFile is not null && values.ContainsKey("prompt")) { Invalid(); }
+        if (promptFile is not null)
+        {
+            using var promptReader = promptFile == "-" ? null
+                : openPromptFile?.Invoke(promptFile) ?? new StreamReader(promptFile, new UTF8Encoding(false, true));
+            var reader = promptReader ?? input;
+            var buffer = new char[LaunchProtocol.MaxPrompt + 1];
+            var count = await reader.ReadBlockAsync(buffer.AsMemory());
+            var prompt = new string(buffer, 0, count);
+            if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { Invalid(); }
+            values.Add("prompt", prompt);
+        }
         JsonElement data;
         if (file is null) { data = JsonSerializer.SerializeToElement(values, ProtocolJson.Options); }
         else
