@@ -8,6 +8,31 @@ The contract below is historical design and a reference for existing enforcement
 not the new issuance workflow. Until replacement admission is wired and tested,
 old host/wire checks remain binding; this notice authorizes no bypass or rollout.
 
+## Retirement when role permission is live
+
+Per-process fleet grants are retired once role permission is live for the
+affected native lead launch/end path, not when a policy foundation or this
+documentation merges. The [dated decision](../owner-decisions.md#dec-1-2026)
+records the December 1 21:35 PT change and its 21:40/21:45 successor-seat
+amendments; the [role plan](fleet-launch-by-role.md) owns the replacement.
+This is the documentation slice of
+[5589](https://github.com/danswett/agent-bridge/issues/5589), not runtime cutover.
+
+Before retiring an affected grant gate, verify every local/CLI/remote ingress
+and its callers reaches authenticated role admission with durable caps,
+replay fencing, attributed effect audit and dispatch-time policy checks.
+End retains exact process identity and the existing stop safety gates.
+An unavailable replacement or an uncertain result refuses; never fall back
+to an unchecked no-grant path. Tested admission and separately authorized
+deployment are prerequisites, not outcomes claimed here.
+
+Do not delete shared grant storage, issuance/revocation, wire contracts or
+adapters still used by non-native or other grant callers. Preserve their
+audited state, revocations, reservations and existing enforcement until
+their own caller migration is verified. Role-accounting compatibility with
+first-grant audit rotation remains required while those paths coexist.
+This document changes no caller, enabled policy, host setup or grant state.
+
 **Status: design contract; implementation in progress, brief 246, updated November 21, 2026 (Pacific Time).**
 No code, grant issuance, policy change, rollout or tool retirement is authorized
 by this document. Implementation needs separately assigned briefs and review.
@@ -94,9 +119,12 @@ Reuse these mechanisms, not parallel launchers or stopping code:
 This contract supersedes the older AP1 design's unconditional prohibition on
 agent stop only for the explicit granted path. It does not silently expand AP1
 launch permissions or implement the role-identity design. The
-[Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026) unpauses display-role metadata,
-canonical successor-stable role-ID/presentation binding and role-addressed routing;
-holder authority, grants and autonomous succession remain paused.
+[Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026) unpaused display-role metadata,
+canonical successor-stable role-ID/presentation binding and role-addressed routing,
+while holder authority, grants and autonomous succession were then paused.
+The later 21:35/21:40/21:45 decisions supersede that pause only for the scoped
+standing lead-role permission and fenced seat succession in the role plan.
+They do not enable runtime admission or authorize new generic grants.
 
 ## Grant shape
 
