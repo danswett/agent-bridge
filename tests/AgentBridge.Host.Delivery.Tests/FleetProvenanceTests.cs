@@ -206,4 +206,19 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Preparing(Guid.NewGuid(), Session, depth: 1);
         Assert.False(Open().AgentOriginKept(Session));
     }
+
+    [Fact]
+    public void Rebinding_preserves_person_launch_scope_and_recovery_hold_for_non_fleet_agent_origin()
+    {
+        var request = Guid.NewGuid();
+        var store = Open();
+        store.Preparing(request, Session, depth: 1, scope: "read+reply+launch", agentOrigin: true);
+        store.Bound(request, Session, Process);
+        Assert.True(store.HoldRecoveryTree(Session, Process, true));
+        var reopened = Open();
+        reopened.Bound(request, Session, Process);
+        Assert.True(Open().IsAgentLaunched(Session, Process));
+        Assert.Equal("read+reply+launch", Open().ScopeOf(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().Preparing(request, Session));
+    }
 }
