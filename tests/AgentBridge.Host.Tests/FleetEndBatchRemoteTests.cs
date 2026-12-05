@@ -74,6 +74,8 @@ public sealed class FleetEndBatchRemoteTests
     [InlineData("unauthorized", "unavailable", false)]
     [InlineData("invalid-data", "unavailable", false)]
     [InlineData("http", "unavailable", false)]
+    [InlineData("socket", "unavailable", false)]
+    [InlineData("websocket", "unavailable", false)]
     public async Task A_failed_machine_affects_only_its_sessions_and_never_retries(string failure, string reason, bool refused)
     {
         var outcome = refused ? Batch.State.Refused : Batch.State.Unproved;
@@ -92,6 +94,8 @@ public sealed class FleetEndBatchRemoteTests
                 "unauthorized" => new UnauthorizedAccessException("private transport detail"),
                 "invalid-data" => new InvalidDataException("private transport detail"),
                 "http" => new HttpRequestException("private transport detail"),
+                "socket" => new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionReset),
+                "websocket" => new System.Net.WebSockets.WebSocketException("private transport detail"),
                 _ => new IOException("private transport detail")
             };
         });

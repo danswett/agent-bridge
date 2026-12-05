@@ -48,6 +48,7 @@ internal static class FleetEndBatchRemote
             // These failures do not prove whether a receiver acted. Never resend or expose peer exception text.
             catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException
                 or InvalidOperationException or UnauthorizedAccessException or InvalidDataException or HttpRequestException
+                or System.Net.Sockets.SocketException or System.Net.WebSockets.WebSocketException
                 or JsonException or HostErrorException or System.Security.Cryptography.CryptographicException)
             { return Failed(State.Unproved, "unavailable"); }
             if (reply is null || reply.Id != input.Id || reply.Machine != input.Machine || reply.Sessions.IsDefault
