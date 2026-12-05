@@ -1404,6 +1404,32 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     // The persisted automatic mode now means immediate install (#2869).
     void InstallBetweenTurns() => prefs = prefs with { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns };
 
+    [Theory]
+    [InlineData("manual-mode")]
+    [InlineData("install-hold")]
+    [InlineData("policy-unreadable")]
+    [InlineData("idle-wait")]
+    [Trait("Category", "Network")]
+    public async Task Install_deferrals_log_a_reason_once_on_change_and_again_hourly(string code)
+    {
+        if (code != "manual-mode") { InstallBetweenTurns(); }
+        if (code == "install-hold") { prefs = prefs with { InstallHold = true }; }
+        if (code == "policy-unreadable") { updater.HaltPolicy = new(null, Make.T0, false); }
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+
+        if (code == "idle-wait") { await AskedAsync(UpdateAskKind.Install); }
+        else { await auto.TickAsync(); }
+        await auto.TickAsync();
+
+        Assert.Single(log, l => l.StartsWith("auto-update: deferring ", StringComparison.Ordinal) && l.Contains($"reason={code}:", StringComparison.Ordinal));
+        time.Advance(AutoUpdater.SayAgainAfter);
+        await auto.TickAsync();
+
+        Assert.Equal(2, log.Count(l => l.StartsWith("auto-update: deferring ", StringComparison.Ordinal) && l.Contains($"reason={code}:", StringComparison.Ordinal)));
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
     [Fact]
     public void Immediate_install_is_the_default_and_an_explicit_manual_choice_is_kept()
     {
@@ -2060,6 +2086,8 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.False(updater.Applied);
         Assert.Equal(UpdateBackoff.First, prefs.UpdateRetryAt!.Value - time.GetUtcNow());
         Assert.Contains(log, l => l.Contains("DiagTrack, pid 4242", StringComparison.Ordinal) && l.Contains("update failed, retrying at", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("reason=files-busy:", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("reason=update-failed", StringComparison.Ordinal));
         Assert.Equal("update failed; trying again soon, or at Restart to update", auto.State.Waiting);
 
         var wait = UpdateBackoff.First;
@@ -2112,6 +2140,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.Equal("update failed; trying again soon, or at Restart to update", auto.State.Waiting);
+        Assert.Single(log, l => l.Contains("reason=retry-backoff:", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -4172,6 +4201,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.True(updater.Applied);
         Assert.Equal(Third, prefs.UpdateRequest);
         Assert.Equal([Third], Departed());
+        Assert.Equal(2, log.Count(l => l.Contains("reason=superseded", StringComparison.Ordinal)));
         Assert.Equal(1, updater.Downloads);
         Assert.Empty(host.Sent(HostOps.ProbeHold));
     }
@@ -4365,16 +4395,16 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.False(updater.Applied);
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task A_press_that_replaces_an_Update_now_while_the_host_leaves_for_it_doesnt_take_its_place_in_the_install()
+    public async Task A_press_during_an_install_is_refused_busy_without_replacing_the_install(bool signed)
     {
         await StartAsync();
-        // A plain Install from another device arrives while the host is asked to leave; the host
-        // left for the Update now.
         host.On(HostOps.UpdateDepart, d =>
         {
-            _ = auto.Ask(UpdateAskKind.Install, Again);
+            _ = signed ? NowAsync(Again) : auto.Ask(UpdateAskKind.Install, Again);
             return Committed;
         });
 
@@ -4382,6 +4412,11 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         Assert.True(updater.Applied);
         Assert.Equal(Press, prefs.UpdateRequest);
+        var refusal = Assert.IsType<UpdateResult>(auto.State.Last);
+        Assert.Equal((Again, UpdateOutcome.Refused, signed ? ManageReason.Busy : null), (refusal.Request, refusal.Outcome, refusal.Code));
+        var reason = Assert.IsType<string>(refusal.Reason);
+        Assert.Equal("an update is already being installed on this machine", reason);
+        Assert.Contains(log, l => l.Contains(reason, StringComparison.Ordinal) && l.Contains("reason=busy", StringComparison.Ordinal));
     }
 
     [Fact]
