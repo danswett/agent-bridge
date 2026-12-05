@@ -1,0 +1,154 @@
+using System.Reflection;
+using System.Xml.Linq;
+using AgentBridge.App.Core;
+using AgentBridge.App.Core.Feedback;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Xunit;
+
+public sealed class FeedbackDialogTests
+{
+    static readonly string Root = FindRoot();
+    static readonly Lazy<Type> Dialog = new(Compile);
+    static string FindRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AgentBridge.slnx"))) { dir = dir.Parent; }
+        return dir!.FullName;
+    }
+    static object Make(Source? source = null, Sender? sender = null) => Activator.CreateInstance(Dialog.Value,
+        BindingFlags.Instance | BindingFlags.NonPublic, null, [source, sender, "session-one", "Build fix", (Func<Task<byte[]?>>)(() => Task.FromException<byte[]?>(new InvalidDataException()))], null)!;
+    static object? Read(object view, string name) => Dialog.Value.GetProperty(name)!.GetValue(view);
+    static void Act(object view, string name) => Dialog.Value.GetMethod(name)!.Invoke(view, null);
+
+    [Fact]
+    public void Unavailable_dialog_neither_gathers_nor_offers_to_send()
+    {
+        var source = new Source();
+        var view = Make(source);
+        Act(view, "Open");
+        Assert.Equal(FeedbackSenderFactory.UnavailableText, Read(view, "Availability"));
+        Assert.False((bool)Read(view, "SendVisible")!);
+        Assert.Empty(source.Requests);
+    }
+
+    [Fact]
+    public void Sending_locks_edits_and_Close_cancels_and_clears_the_review()
+    {
+        var sender = new Sender("sent") { Hold = new() };
+        var view = Make(new Source(), sender);
+        Act(view, "Open");
+        Assert.True((bool)Read(view, "Editable")!);
+        Act(view, "SendReport");
+        Assert.False((bool)Read(view, "Editable")!);
+        Act(view, "CloseReport");
+        Assert.True(sender.Cancellation.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData("sent")]
+    [InlineData("failed")]
+    [InlineData("large")]
+    [InlineData("refused")]
+    public void The_dialog_sends_only_the_reviewed_bundle_and_surfaces_the_result_and_manual_retry(string outcome)
+    {
+        var source = new Source();
+        var sender = new Sender(outcome);
+        var view = Make(source, sender);
+        Act(view, "Open");
+        Assert.Equal(source.Bundle.Text, Read(view, "PreviewText"));
+        Assert.Equal("Include the last turns of \"Build fix\"", Read(view, "TurnsLabel"));
+        Assert.Null(Assert.Single(source.Requests).SessionTurnsFor);
+        Assert.Empty(sender.Bundles);
+        Act(view, "AttachScreenshot"); Assert.NotEmpty((string)Read(view, "ScreenshotError")!);
+        Act(view, "SendReport");
+        Assert.Same(source.Bundle, Assert.Single(sender.Bundles));
+        Assert.NotEmpty((string)Read(view, "ResultText")!);
+        Assert.Equal(outcome == "failed", Read(view, "RetryEnabled"));
+        if (outcome == "failed") { Act(view, "RetryReport"); Assert.Equal(2, sender.Bundles.Count); }
+        Act(view, "CloseReport");
+        Assert.Equal("", Read(view, "PreviewText"));
+        Assert.False((bool)Read(view, "SendEnabled")!);
+    }
+
+    [Fact]
+    public void The_review_controls_have_accessible_names_and_exact_payload_is_read_only()
+    {
+        var xml = XDocument.Load(Path.Combine(Root, "src", "AgentBridge.App", "FeedbackDialog.xaml"));
+        var controls = xml.Descendants().Where(e => e.Name.LocalName is "Button" or "TextBox" or "CheckBox" or "Expander");
+        Assert.All(controls, e => { Assert.NotNull(e.Attribute("AutomationProperties.AutomationId")); Assert.NotNull(e.Attribute("AutomationProperties.Name")); });
+        Assert.Equal("True", xml.Descendants().Single(e => (string?)e.Attribute("AutomationProperties.AutomationId") == "FeedbackPreview").Attribute("IsReadOnly")?.Value);
+        Assert.Contains("RowsExpanded", xml.Descendants().Single(e => e.Name.LocalName == "Expander").Attribute("IsExpanded")?.Value);
+        Assert.Equal("False", xml.Descendants().Single(e => e.Name.LocalName == "CheckBox").Attribute("IsChecked")?.Value);
+    }
+
+    sealed class Source : IFeedbackBundleSource
+    {
+        public readonly List<FeedbackRequest> Requests = [];
+        public readonly FeedbackBundle Bundle = new(System.Text.Encoding.UTF8.GetBytes("{\"note\":\"[redacted]\"}"), new byte[16], DateTimeOffset.UnixEpoch, []);
+        public Task<FeedbackGatherResult> GatherAsync(FeedbackRequest request, IProgress<FeedbackGatherStage>? progress, CancellationToken ct)
+        { Requests.Add(request); return Task.FromResult<FeedbackGatherResult>(new FeedbackGatherResult.Ready(Bundle)); }
+    }
+    sealed class Sender(string outcome) : IFeedbackSender
+    {
+        public readonly List<FeedbackBundle> Bundles = [];
+        public TaskCompletionSource<FeedbackSendResult>? Hold;
+        public CancellationToken Cancellation;
+        public Task<FeedbackSendResult> SendAsync(FeedbackBundle bundle, CancellationToken ct)
+        {
+            Bundles.Add(bundle);
+            Cancellation = ct;
+            if (Hold is not null) { ct.Register(() => Hold.TrySetCanceled(ct)); return Hold.Task; }
+            return Task.FromResult<FeedbackSendResult>(outcome switch {
+                "failed" => new FeedbackSendResult.Failed(FeedbackFailureReason.Offline, FeedbackRetry.WhenOnline),
+                "large" => new FeedbackSendResult.TooLarge(3, 2),
+                "refused" => new FeedbackSendResult.Refused(FeedbackSendRefusal.NoKey),
+                _ => new FeedbackSendResult.Sent(DateTimeOffset.UnixEpoch) });
+        }
+    }
+    static Type Compile()
+    {
+        var refs = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator)
+            .Append(typeof(FeedbackSendViewModel).Assembly.Location).Distinct().Select(p => MetadataReference.CreateFromFile(p));
+        var compilation = CSharpCompilation.Create("FeedbackDialogProbe", [
+            CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root, "src", "AgentBridge.App", "FeedbackDialog.xaml.cs"))),
+            CSharpSyntaxTree.ParseText(Stubs), CSharpSyntaxTree.ParseText("global using System; global using System.IO; global using System.Threading.Tasks;")],
+            refs, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        using var output = new MemoryStream();
+        var result = compilation.Emit(output);
+        Assert.True(result.Success, string.Join("\n", result.Diagnostics));
+        return Assembly.Load(output.ToArray()).GetType("AgentBridge.App.FeedbackDialog")!;
+    }
+    const string Stubs = """
+        namespace Microsoft.UI.Xaml {
+            public enum Visibility { Visible, Collapsed } public enum FocusState { Programmatic }
+            public class RoutedEventArgs : EventArgs { }
+            public class DispatcherTimer { public TimeSpan Interval { get; set; } public event Action<object, object>? Tick; public void Start() { _ = Tick; } public void Stop() { } }
+        }
+        namespace Microsoft.UI.Xaml.Controls {
+            public class Control { public Microsoft.UI.Xaml.Visibility Visibility { get; set; } public bool IsEnabled { get; set; } public object? Content { get; set; } public object? DataContext { get; set; } public bool Focus(Microsoft.UI.Xaml.FocusState state) => true; }
+            public class ContentDialog : Control { public object DispatcherQueue => this; public event Action<object, object>? Opened, Closed; protected object GetTemplateChild(string name) => new Button(); public void Open() => Opened?.Invoke(this, this); public void Hide() => Closed?.Invoke(this, this); }
+            public class Button : Control { } public class CheckBox : Control { public bool? IsChecked { get; set; } }
+            public class TextBox : Control { public string Text { get; set; } = ""; }
+            public class TextBlock : TextBox { } public class TextChangedEventArgs { }
+            public class ItemsControl : Control { public object? ItemsSource { get; set; } }
+        }
+        namespace Microsoft.UI.Xaml.Automation { public static class AutomationProperties { public static void SetLiveSetting(object e, object value) { } public static void SetAutomationId(object e, string value) { } public static void SetName(object e, string? value) { } } }
+        namespace Microsoft.UI.Xaml.Automation.Peers { public enum AutomationLiveSetting { Assertive, Polite } public enum AutomationEvents { LiveRegionChanged } public class FrameworkElementAutomationPeer { public static FrameworkElementAutomationPeer CreatePeerForElement(object e) => new(); public void RaiseAutomationEvent(AutomationEvents e) { } } }
+        namespace AgentBridge.App {
+            class QueueDispatcher(object queue) : AgentBridge.App.Core.IUiDispatcher { public void Post(Action action) => action(); }
+            static class Ui { public static Microsoft.UI.Xaml.Visibility Show(bool value) => value ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed; }
+            public sealed partial class FeedbackDialog {
+                readonly Microsoft.UI.Xaml.Controls.TextBlock Unavailable = new(), Result = new(), RetryHint = new(), ScreenshotProblem = new();
+                readonly Microsoft.UI.Xaml.Controls.TextBox Note = new(), Preview = new();
+                readonly Microsoft.UI.Xaml.Controls.Button ReviewControls = new(), Send = new(), Retry = new(), Screenshot = new(), RemoveScreenshot = new();
+                readonly Microsoft.UI.Xaml.Controls.ItemsControl Rows = new(); readonly Microsoft.UI.Xaml.Controls.CheckBox Turns = new();
+                void InitializeComponent() { }
+                public string Availability => Unavailable.Text; public string PreviewText => Preview.Text; public object? TurnsLabel => Turns.Content; public string ResultText => Result.Text; public string ScreenshotError => ScreenshotProblem.Text;
+                public bool SendVisible => Send.Visibility == Microsoft.UI.Xaml.Visibility.Visible; public bool SendEnabled => Send.IsEnabled; public bool RetryEnabled => Retry.IsEnabled;
+                public bool Editable => Note.IsEnabled && Turns.IsEnabled;
+                public void SendReport() => OnSend(this, new()); public void RetryReport() => OnRetry(this, new()); public void CloseReport() { Hide(); Draw(); } public void AttachScreenshot() => OnScreenshot(this, new());
+            }
+        }
+        """;
+}

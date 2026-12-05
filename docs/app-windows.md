@@ -95,8 +95,8 @@ slice; recovery UI and the existing feedback submission remain separate work.
 The Core recovery-feedback component can build and validate a strict structured-only
 bundle from an in-memory previous-run snapshot, then use the existing encrypted sender.
 It excludes diagnostic text, names, machine/session identifiers, notes, images and turns.
-No production caller, recovery consent/send UI or ordinary feedback activation is added;
-the Windows app still collects and sends nothing from its feedback dialog.
+No recovery production caller or recovery consent/send UI is added.
+Ordinary feedback is available only with a configured recipient and accepting relay, and sends only after the person reviews the redacted bundle and presses Send.
 
 ## Decisions
 
@@ -1495,10 +1495,14 @@ arriving after a restart. The app needs no restart-on-failure and nothing more t
 Explorer's startup list, so a `Run` entry is enough for it. Either can be turned off in
 Settings, and stays off. Closing the window keeps the app in the notification area; its
 menu opens the window, quits it (which leaves the host running), or offers Send feedback
-(#738). Send feedback, there and at the top of Settings, opens one dialog saying feedback
-isn't available in the Windows app yet, with only Close: nothing is collected or sent, and
-there is no plaintext fallback until the encrypted upload lands. The self-test opens it from
-both (the tray's choice through `TrayIcon.Run`, from a hidden window).
+(#738). Send feedback, there and at the top of Settings, opens the same review/send dialog:
+a note, optional PNG screenshot, expandable "What's included" with exact redacted payload,
+and an off-by-default session-turns choice naming the selected session. It says "encrypted
+on this device, processed automatically"; nothing uploads until Send. Failed offers manual
+Try again where permitted; Sent, TooLarge and Refused remain visible. Without a recipient
+key or accepting relay it shows "Sending feedback isn't available right now" and Close only,
+gathering nothing. Close cancels and clears the draft; no plaintext fallback or offline queue.
+The self-test opens it from Settings and the tray (`TrayIcon.Run`, from a hidden window).
 
 An elevated app (for example one started by an elevated installer) never starts the host
 directly: the host would be elevated too, unable to type into ordinary consoles and
