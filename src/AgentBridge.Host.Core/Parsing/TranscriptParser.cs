@@ -15,6 +15,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     string? _mainText;
     bool _completePrefix = true;
     internal event Action<MainTextPublication>? MainTextPublished;
+    internal event Action<DriverPrompt>? PromptRead;
 
     public virtual void Reset()
     {
@@ -65,7 +66,11 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
 
     // The id of the turn the record being read starts, for activity.turn.
     protected string? RecordId => _line.IsEmpty ? null : Conversation.TurnIds.Of(_line.Span);
-    protected void TurnStarts() => S.TurnId = RecordId;
+    protected void TurnStarts(UserMessageFrom? from = null)
+    {
+        S.TurnId = RecordId;
+        if (S.TurnId is { } turn && S.UserMessage is { } text) { PromptRead?.Invoke(new(turn, text, from)); }
+    }
 
     // What a record that may start a turn carries (Conversation.TurnMarks); null for an agent
     // without history.
@@ -175,7 +180,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         S.UserMessageFrom = from;
         S.UserMessageLabel = label;
         S.UserMessageKey = key;
-        TurnStarts();
+        TurnStarts(from);
     }
 
     // from and label: who wrote it, when not the person (#489). injected: context the agent was
