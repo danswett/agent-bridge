@@ -27,6 +27,19 @@ to the existing quality-tool product tests, without a PowerShell process or work
 
 `agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
 
+### PowerShell retirement ratchet
+
+`agent-bridge-quality powershell-ratchet [--base REF] [--repo DIR]` counts indexed
+`.ps1` paths case-insensitively, not untracked files or `.psm1` modules.
+`quality/powershell-ceiling.txt` is one integer line, initially 100 at main
+`fdf305db41d6d4faebc33b6c21a0818b2a1b9318`. Stage script deletions and lower that
+ceiling to the new count in the same change. Counts above or below the ceiling fail;
+raising both count and ceiling also fails against the merge base with `--base`
+(default `origin/main`). A base without a ceiling uses its actual tracked count.
+Missing/malformed evidence fails closed; exit 0 is valid, 1 is a ratchet/evidence
+failure, and 2 is invalid arguments. The command only reads local git and files:
+no fetch, script execution, workflow wiring or required-check change.
+
 ### Offline stale-PWA alarm
 
 `agent-bridge-quality stale-pwa --config-path config.js --newest-path newest.json [--max-age-hours 24]`
