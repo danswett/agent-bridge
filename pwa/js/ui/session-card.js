@@ -741,7 +741,7 @@ export class SessionCard {
     }
     // "Jump to latest" (ui.md §6.4 H3, #1720): in no layout (a row with no height), so it never changes what is read.
     e.jump = h('button', { type: 'button', class: 'jump-latest', hidden: true, onclick: () => this.#jump() }, jumpText({}));
-    e.jumpRow = h('div', { class: 'jump-row' }, e.jump);
+    e.jumpRow = h('div', { class: 'jump-row' }, e.waiting, e.jump);
     // A wheel over the pill is a wheel over the conversation behind it (the pill is a button, so it would take the wheel).
     e.jump.addEventListener('wheel', (ev) => {
       if (ev.ctrlKey || Math.abs(ev.deltaY) < Math.abs(ev.deltaX)) { return; }
@@ -763,7 +763,7 @@ export class SessionCard {
     }, { passive: false });
     for (const type of ['touchend', 'touchcancel']) { e.jump.addEventListener(type, () => { pan = null; }, { passive: true }); }
     e.conversation = h('div', { class: 'conversation', id: this.ids.conversation, role: 'tabpanel', 'aria-labelledby': this.ids.tabC },
-      e.scroll, e.jumpRow, e.waiting, e.reply, e.replyBar);
+      e.scroll, e.jumpRow, e.reply, e.replyBar);
 
     // The inspector: Details, then Tools.
     e.facts = h('dl', { class: 'facts' });

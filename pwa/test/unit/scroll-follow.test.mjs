@@ -245,3 +245,22 @@ test('a smooth jump ends following the end: landing with or without scrollend, a
     assert.deepEqual([follow.away, pane.scrollTop], [false, pane.scrollHeight - pane.clientHeight], `${name}: and following it`);
   }
 });
+
+test('an explicit jump reaches a growing end while question follow is held, unless the reader interrupts it', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const completion of ['scrollend', 'timeout', 'wheel']) {
+    const pane = new JumpPane();
+    const follow = new ScrollFollow(pane, { canFollow: () => false });
+    t.after(() => follow.dispose());
+    at(pane, 300);
+    follow.jump('smooth');
+    pane.scrollHeight += 300;
+    at(pane, 900);
+    if (completion === 'wheel') { pane.dispatchEvent(new Event('wheel')); }
+    if (completion === 'scrollend') { pane.dispatchEvent(new Event('scrollend')); }
+    t.mock.timers.tick(1500);
+    assert.equal(pane.scrollTop, completion === 'wheel' ? 900 : 1200, completion);
+    assert.equal(follow.following, completion !== 'wheel', completion);
+    assert.equal(follow.away, completion === 'wheel', completion);
+  }
+});

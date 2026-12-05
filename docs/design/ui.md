@@ -1873,7 +1873,8 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
       wheel on). It is a 44 px target. On a phone, and installed on an iPhone or iPad at any width, it rides above
       the reply area (`--foot-h`). A jump scrolls the app's own way (the header and reply area hold as for Scroll to a
       question), is the reader's to interrupt, and ends following the end even if the end moved. While it shows, the
-      "Question waiting" bar (#1657) leaves it the place.
+      "Question waiting" bar (#1657) leaves it the place. Both indicators share the zero-height row at every width,
+      so swapping them never resizes the conversation.
   - **H3a A question while reading back:** a question or approval that arrives while the person
     reads history is added at the end like any message, and the pill reads "Question · Jump to
     latest" in Needs you's text colour. Nothing scrolls on its own (Scroll to a question never

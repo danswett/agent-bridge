@@ -141,7 +141,13 @@ export class ScrollFollow {
     });
     // Over: it landed, it stopped (scrollend), or it has gone on too long. The end may have moved while it scrolled (a
     // reply grew below), so it carries on to the end there is now.
-    const finish = () => { done(); this.remember(); this.after(); onMove(); };
+    const finish = () => {
+      done();
+      // This explicit jump must land even when a waiting question holds automatic following.
+      this.scroll(() => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight); });
+      this.after(false);
+      onMove();
+    };
     const atEnd = () => el.scrollHeight - el.clientHeight - el.scrollTop <= BOTTOM_TOLERANCE_PX;
     if (atEnd()) { finish(); return; }
     const { signal } = ended;

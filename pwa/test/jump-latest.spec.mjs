@@ -123,6 +123,28 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       expect(await top(v)).toBe(position);
     });
 
+    test('an existing question swaps indicators across the threshold without resizing or moving the conversation', async ({ page }) => {
+      const v = await session(page);
+      await page.evaluate(({ ID, q, until }) => {
+        const d = window.agentBridgeDemo;
+        d.upsert({ ...d.host.get(ID), status: 'waiting', statusSince: until, updatedAt: until, question: q });
+      }, { ID, q: choices, until: later() });
+      await wheel(page, v, 100000);
+      const screen = await client(v);
+      await wheel(page, v, -Math.round(screen * 0.9));
+      await expect(v.locator('.question-waiting')).toBeVisible();
+      await expect(pill(v)).toBeHidden();
+      expect(await client(v)).toBe(screen);
+      for (const dy of [-Math.round(screen * 0.2), Math.round(screen * 0.2)]) {
+        const before = await top(v);
+        await wheel(page, v, dy);
+        await expect(pill(v))[dy < 0 ? 'toBeVisible' : 'toBeHidden']();
+        await expect(v.locator('.question-waiting'))[dy < 0 ? 'toBeHidden' : 'toBeVisible']();
+        expect(await client(v), 'swapping the indicators takes no transcript space').toBe(screen);
+        expect((await top(v)) - before).toBe(dy);
+      }
+    });
+
     for (const reducedMotion of ['no-preference', 'reduce']) test(`a message or a question arriving meanwhile is counted or said, without moving the view; choosing the pill scrolls to the end and guards an existing question (${reducedMotion})`, async ({ page }) => {
       await page.emulateMedia({ reducedMotion });
       const v = await session(page);
