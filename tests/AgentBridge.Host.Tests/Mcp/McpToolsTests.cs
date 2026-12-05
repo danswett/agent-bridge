@@ -134,6 +134,29 @@ public sealed class McpToolsTests
         Assert.NotNull(reply["since"]);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Local_alias_resolution_follows_pages_but_never_treats_held_discovery_as_absence(bool held)
+    {
+        const string id = "11111111-1111-4111-8111-111111111111";
+        var host = new FakeHost { Answer = (op, data) => op switch
+        {
+            "session.get" => (string?)data?["id"] == id ? Session(id) : new JsonObject { ["missing"] = true },
+            "sessions.list" => data?["cursor"] is null
+                ? new JsonObject { ["sessions"] = new JsonArray(), ["next"] = "page2", ["discoveryHeld"] = held ? new JsonObject() : null }
+                : new JsonObject { ["sessions"] = new JsonArray(Session(id)) },
+            _ => new JsonObject { ["outcome"] = "refused" },
+        } };
+        if (held) { await Assert.ThrowsAsync<McpToolException>(() => McpTools.ReplyAsync(host, "1111111111114111", "hi")); }
+        else
+        {
+            Assert.Equal("refused", (string?)(await McpTools.ReplyAsync(host, "1111111111114111", "hi"))["outcome"]);
+            Assert.Equal(id, (string?)host.Calls.Single(c => c.Op == "session.reply").Data!["id"]);
+        }
+        Assert.DoesNotContain(host.Calls, c => c.Op is "fleet.find" or "agent.send");
+    }
+
     sealed class TimingOutHost(Func<bool> failNow) : IMcpCalls
     {
         public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default) =>

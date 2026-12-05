@@ -2,17 +2,22 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.Host.Core.Intake;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Host.Lite;
+using AgentBridge.Transport;
 
 namespace AgentBridge.Host.Mcp;
 
 // What the tools need of a host: one request over its pipe. McpHost is the real one; tests have fakes.
 public interface IMcpCalls
 {
+    string? MachineId => null;
     Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default);
 }
 
 // The tools, with agent-ha-bridge's names and the results mcp/src/tools.mjs gives, over one host's pipe. Arguments arrive already
-// validated (the server does that, PR7b); nothing here widens what the host allows, and no tool reaches another machine.
+// validated (the server does that, PR7b); nothing here widens what the host allows.
 public static class McpTools
 {
     static readonly string[] LaunchSettings = ["agent", "workspace", "profile", "resume", "model", "effort", "context", "permissions", "role"];
@@ -93,11 +98,35 @@ public static class McpTools
     public static async Task<JsonObject> ReplyAsync(IMcpCalls host, string id, string text, CancellationToken ct = default)
     {
         var before = Node(await host.CallAsync("session.get", new { id }, ct: ct));
-        if (before is not JsonObject b || b["missing"] is not null) { return new JsonObject { ["id"] = id, ["outcome"] = "refused", ["reason"] = "No such session." }; }
+        var localId = id;
+        if ((before is not JsonObject || before["missing"] is not null) && FleetSessionMatch.IsId(id) && id.Length != 36)
+        {
+            string? cursor = null;
+            do
+            {
+                var page = Node(await host.CallAsync("sessions.list", cursor is null ? new { } : new { cursor }, ct: ct));
+                var sessions = page?["sessions"] as JsonArray ?? throw new McpToolException("The host did not return its local sessions.", McpFailure.Refused);
+                var match = sessions.FirstOrDefault(s => s?["id"] is JsonValue v && v.TryGetValue<string>(out var key)
+                    && FleetSessionMatch.MatchesId(HookHandlers.NodeId(key), key, id));
+                if (match?["id"] is JsonValue value && value.TryGetValue<string>(out var fullId))
+                {
+                    localId = fullId;
+                    before = Node(await host.CallAsync("session.get", new { id = localId }, ct: ct));
+                    break;
+                }
+                if (page?["discoveryHeld"] is not null) { throw new McpToolException("Local discovery is held; no remote reply was sent.", McpFailure.Refused); }
+                cursor = page?["next"]?.GetValue<string>();
+            } while (!string.IsNullOrEmpty(cursor));
+        }
+        if (before is not JsonObject b || b["missing"] is not null)
+        {
+            return localId == id && FleetSessionMatch.IsId(id) ? await RemoteReplyAsync(host, id, text, ct)
+                : new JsonObject { ["id"] = id, ["outcome"] = "refused", ["reason"] = "No such session." };
+        }
         var sent = Encoding.UTF8.GetByteCount(text);
         var since = TurnMarker(b);
         JsonObject? result;
-        try { result = Node(await host.CallAsync("session.reply", new { id, request = Guid.NewGuid().ToString(), text }, ct: ct))?.AsObject(); }
+        try { result = Node(await host.CallAsync("session.reply", new { id = localId, request = Guid.NewGuid().ToString(), text }, ct: ct))?.AsObject(); }
         catch (McpToolException e)
         {
             // A timeout leaves the reply possibly delivered: say so, with since, rather than throwing.
@@ -111,6 +140,52 @@ public static class McpTools
         answer["sent"] = sent;
         if (outcome != "refused") { answer["since"] = since; }
         return answer;
+    }
+
+    static async Task<JsonObject> RemoteReplyAsync(IMcpCalls host, string id, string text, CancellationToken ct)
+    {
+        var answer = new JsonObject { ["id"] = id, ["outcome"] = "refused", ["sent"] = Encoding.UTF8.GetByteCount(text) };
+        var sending = false;
+        try
+        {
+            var found = Node(await host.CallAsync(FleetList.FindOp, new { sessionId = id }, ct: ct)) as JsonObject;
+            var target = found?["session"] as JsonObject;
+            var node = Text(target, "node");
+            var machine = Text(target, "machine");
+            if (Text(found, "result") != "found" || string.IsNullOrWhiteSpace(Text(found, "fleetScope"))
+                || target is null || target["online"] is not JsonValue online || !online.TryGetValue<bool>(out var live) || !live
+                || Text(target, "trust") != LiteFleetRoster.Trust || !FleetSessionMatch.Active(Text(target, "state") ?? "")
+                || machine is null || !Wire.IsDeviceId(machine) || node is not { Length: 29 } || !FleetSessionMatch.IsId(node)
+                || !Wire.IsDeviceId(host.MachineId) || string.Equals(machine, host.MachineId, StringComparison.OrdinalIgnoreCase)
+                || !FleetSessionMatch.MatchesId(node, Text(target, "sessionId"), id))
+            {
+                answer["reason"] = "fleet.find did not resolve one live matching own-account session on another machine; nothing was sent.";
+                return answer;
+            }
+            // Same pipe, same agent credential: agent.send owns scope, receiver fences and both audit records.
+            sending = true;
+            var receipt = Node(await host.CallAsync(LiteAgentSend.Op, new { machine, session = node, text }, ct: ct)) as JsonObject;
+            var outcome = Text(receipt, "outcome");
+            answer["outcome"] = outcome is "delivered" or "refused" or "undeliverable" or "unconfirmed" or "off" ? outcome : "unconfirmed";
+            if (outcome is "pending" or "queued") { answer["reason"] = "Accepted by the target, but delivery is not confirmed; do not resend."; }
+            else if (outcome is not ("delivered" or "refused" or "undeliverable" or "unconfirmed" or "off"))
+            { answer["reason"] = "Invalid agent.send response; delivery is not confirmed; do not resend."; }
+            foreach (var key in new[] { "code", "request" })
+            {
+                if (Text(receipt, key) is { } value) { answer[key] = value; }
+            }
+        }
+        catch (McpToolException e)
+        {
+            var uncertain = sending && (e.Kind != McpFailure.Refused
+                || e.Message.StartsWith("refused: auditUnwritable: the terminal", StringComparison.Ordinal));
+            answer["outcome"] = uncertain ? "unconfirmed" : e.Kind == McpFailure.Unavailable ? "undeliverable" : "refused";
+            answer["reason"] = e.Message;
+        }
+        return answer;
+
+        static string? Text(JsonObject? value, string key) =>
+            value?[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
     }
 
     const string NoGrant = "00000000-0000-0000-0000-000000000000";
