@@ -39,24 +39,34 @@ public sealed class HaRunning : IAsyncDisposable
             : stops.StopAsync;
 
     internal static Func<AgentBridge.Protocol.LaunchRequest, CancellationToken, Task<AgentBridge.Protocol.LaunchResult>> LaunchDelegate(
-        AgentBridge.Host.Delivery.Launch.ISessionLauncher launcher, AgentAuditLog? audit, Func<FleetRoleLaunchPolicy>? fleetRoleLaunch = null) =>
+        AgentBridge.Host.Delivery.Launch.ISessionLauncher launcher, AgentAuditLog? audit,
+        Func<(FleetRoleLaunchPolicy Policy, string? Problem)>? fleetRoleLaunch = null) =>
         (request, ct) =>
         {
-            if (fleetRoleLaunch?.Invoke() is { Enabled: true } policy)
+            var (policy, problem) = fleetRoleLaunch?.Invoke() ?? (FleetRoleLaunchPolicy.Off, null);
+            if (policy.Enabled || problem is not null)
             {
                 bool FleetRole(string? role) => role is "builder" or "reviewer"
                     || role is not null && policy.LeadRoles.Contains(role, StringComparer.Ordinal);
                 if (FleetRole(request.Role) || FleetRole(request.CoordinatorRole) || SessionRoles.Known(request.SessionRole) is not null
-                    || request.Resume is { } resumed && (launcher.WasFleetLaunched(resumed)
-                        || SessionRoles.Known(launcher.SessionRoleKept(resumed)) is not null || FleetRole(launcher.LaunchRole(resumed))))
+                    || request.Resume is { } resumed && launcher.HasFleetLaunchProvenance(resumed))
                 {
                     return Task.FromResult(new LaunchResult(LaunchOutcome.Refused,
-                        "Home Assistant fleet launch is disabled; use the native fleet launch route.") { Code = "ha-fleet-launch-disabled" });
+                        problem is null ? "Home Assistant fleet launch is disabled; use the native fleet launch route."
+                            : "Home Assistant fleet launch is refused: its native fleet launch policy could not be read.")
+                    { Code = problem is null ? "ha-fleet-launch-disabled" : "ha-fleet-launch-policy-unavailable" });
                 }
             }
             return audit is null ? launcher.LaunchAsync(request, "home-assistant", ct)
                 : GateLaunchAudit.LaunchAsync(launcher, request, "home-assistant", audit, new("legacy-ha", "ha-component", Principal, audit.ControlWriterRun), ct);
         };
+
+    internal static (FleetRoleLaunchPolicy Policy, string? Problem) ReadRoleLaunch(string folder, Action<string> log)
+    {
+        var (policy, problem) = HostSettings.CurrentAgents(folder);
+        if (problem is not null) { log($"config.json: {problem}"); }
+        return (policy.FleetRoleLaunch, problem);
+    }
 
     public static HaRunning? Start(HostSettings settings, string folder, ISessionSource source, UsageMonitor? usage,
         Func<string?>? agentHaBridge, bool devBuild, string version, Action<string> log, ISessionAnswerer? answers = null,
@@ -108,12 +118,7 @@ public sealed class HaRunning : IAsyncDisposable
         // (#2743): each id launches once, and its outcome is readable for 15 minutes.
         var (requests, requestsProblem) = launcher is null ? (null, null) : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(folder, TimeProvider.System);
         if (requestsProblem is not null) { log($"Home Assistant launch requests with an id are refused: {requestsProblem}"); }
-        FleetRoleLaunchPolicy CurrentRoleLaunch()
-        {
-            var (policy, problem) = HostSettings.CurrentAgents(folder);
-            if (problem is not null) { log($"config.json: {problem}"); }
-            return policy.FleetRoleLaunch;
-        }
+        (FleetRoleLaunchPolicy Policy, string? Problem) CurrentRoleLaunch() => ReadRoleLaunch(folder, log);
         var launch = launcher is null ? null : new HaLauncher(() => launcher.Available, launcher.OptionsAsync, LaunchDelegate(launcher, launchAudit, CurrentRoleLaunch))
         { Requests = requests, RequestsProblem = requestsProblem, PublishStatus = (id, request, result) => launcher.PublishAlias("home-assistant", id, request, result) };
         var connector = new HaConnector(new HaConnectorOptions

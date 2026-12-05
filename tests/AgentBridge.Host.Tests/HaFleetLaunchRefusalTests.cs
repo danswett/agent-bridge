@@ -29,7 +29,7 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
     {
         foreach (var audit in new AgentAuditLog?[] { null, new(folder) })
         {
-            var result = await HaRunning.LaunchDelegate(launcher, audit, () => Enabled)(Request(field, role), CancellationToken.None);
+            var result = await HaRunning.LaunchDelegate(launcher, audit, () => (Enabled, null))(Request(field, role), CancellationToken.None);
 
             Assert.Equal(LaunchOutcome.Refused, result.Outcome);
             Assert.Equal("ha-fleet-launch-disabled", result.Code);
@@ -47,7 +47,7 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
     public async Task Disabled_native_fleet_launch_and_non_fleet_roles_keep_the_existing_HA_route(bool enabled, string? field, string? role)
     {
         var request = Request(field, role) with { Prompt = "SG Builder is only prompt text", FleetName = "SG Builder is only a label", DisplayRole = "builder" };
-        var result = await HaRunning.LaunchDelegate(launcher, new(folder), () => Enabled with { Enabled = enabled })(request, CancellationToken.None);
+        var result = await HaRunning.LaunchDelegate(launcher, new(folder), () => (Enabled with { Enabled = enabled }, null))(request, CancellationToken.None);
 
         Assert.Equal(LaunchOutcome.Started, result.Outcome);
         Assert.Equal(1, launcher.Calls);
@@ -67,7 +67,7 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
         launcher.RecordedSessionRole = sessionRole;
         launcher.RecordedCoordinatorRole = coordinatorRole;
         var request = Request() with { Resume = "recorded-session", Prompt = null };
-        var result = await HaRunning.LaunchDelegate(launcher, null, () => Enabled)(request, CancellationToken.None);
+        var result = await HaRunning.LaunchDelegate(launcher, null, () => (Enabled, null))(request, CancellationToken.None);
 
         var refused = fleet || sessionRole is not null || coordinatorRole is not null;
         Assert.Equal(refused ? LaunchOutcome.Refused : LaunchOutcome.Started, result.Outcome);
@@ -79,7 +79,7 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
     {
         var audit = new AgentAuditLog(folder);
         var request = Request("role", "builder");
-        Assert.Equal(LaunchOutcome.Refused, (await HaRunning.LaunchDelegate(launcher, audit, () => Enabled)(request, CancellationToken.None)).Outcome);
+        Assert.Equal(LaunchOutcome.Refused, (await HaRunning.LaunchDelegate(launcher, audit, () => (Enabled, null))(request, CancellationToken.None)).Outcome);
 
         var native = await GateLaunchAudit.LaunchAsync(launcher, request, "app", audit,
             new("local", "person-client", "person:fixture", null));
@@ -93,7 +93,7 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
     public async Task The_HA_refusal_reads_the_native_enable_flag_again_for_each_request()
     {
         var policy = Enabled with { Enabled = false };
-        var launch = HaRunning.LaunchDelegate(launcher, null, () => policy);
+        var launch = HaRunning.LaunchDelegate(launcher, null, () => (policy, null));
         Assert.Equal(LaunchOutcome.Started, (await launch(Request("sessionRole", "one-shot"), CancellationToken.None)).Outcome);
         policy = Enabled;
 
@@ -107,11 +107,36 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, AgentAuditLog.FolderName), "not a directory");
 
-        var result = await HaRunning.LaunchDelegate(launcher, new(folder), () => Enabled)(Request("sessionRole", "one-shot"), CancellationToken.None);
+        var result = await HaRunning.LaunchDelegate(launcher, new(folder), () => (Enabled, null))(Request("sessionRole", "one-shot"), CancellationToken.None);
 
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Equal("ha-fleet-launch-disabled", result.Code);
         Assert.Equal(0, launcher.Calls);
+    }
+
+    [Theory]
+    [InlineData(false, "{ not json")]
+    [InlineData(true, "{ not json")]
+    [InlineData(false, """{"version":1,"agents":{"fleetRoleLaunch":false}}""")]
+    [InlineData(true, """{"version":1,"agents":{"fleetRoleLaunch":false}}""")]
+    public async Task Unreadable_policy_refuses_fleet_launches_but_preserves_non_fleet_HA_launches(bool audited, string broken)
+    {
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(path, """{"version":1,"agents":{"fleetRoleLaunch":{"enabled":true,"livePerMachine":6,"launchesPerCallerPerHour":3,"leadRoles":["quality-lead"]}}}""");
+        var problems = new List<string>();
+        var launch = HaRunning.LaunchDelegate(launcher, audited ? new(folder) : null, () => HaRunning.ReadRoleLaunch(folder, problems.Add));
+        Assert.Equal(LaunchOutcome.Refused, (await launch(Request("sessionRole", "one-shot"), CancellationToken.None)).Outcome);
+        File.WriteAllText(path, broken);
+
+        var refused = await launch(Request("sessionRole", "one-shot"), CancellationToken.None);
+
+        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+        Assert.Equal("ha-fleet-launch-policy-unavailable", refused.Code);
+        Assert.NotEmpty(problems);
+        Assert.Equal(0, launcher.Calls);
+        Assert.Equal(LaunchOutcome.Started, (await launch(Request(), CancellationToken.None)).Outcome);
+        Assert.Equal(1, launcher.Calls);
     }
 
     public void Dispose()
@@ -128,9 +153,8 @@ public sealed class HaFleetLaunchRefusalTests : IDisposable
         public bool Fleet { get; set; }
         public string? RecordedSessionRole { get; set; }
         public string? RecordedCoordinatorRole { get; set; }
-        public bool WasFleetLaunched(string session) => Fleet && session == "recorded-session";
-        public string? SessionRoleKept(string session) => session == "recorded-session" ? RecordedSessionRole : null;
-        public string? LaunchRole(string session) => session == "recorded-session" ? RecordedCoordinatorRole : null;
+        public bool HasFleetLaunchProvenance(string session) => session == "recorded-session"
+            && (Fleet || SessionRoles.Known(RecordedSessionRole) is not null || RecordedCoordinatorRole is not null);
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default)
         {
