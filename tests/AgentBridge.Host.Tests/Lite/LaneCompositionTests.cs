@@ -2,6 +2,7 @@ using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using AgentBridge.Host.Fleet.Grants;
@@ -158,6 +159,48 @@ public sealed class LaneCompositionTests : IDisposable
         Assert.Equal(LaneStatus.Ready, first.Status);
         Assert.Same(first.Scheduler, lane.Resolve().Scheduler);
         Assert.Single(Directory.GetFiles(root, "delivery.key", SearchOption.TopDirectoryOnly));
+    }
+
+    [WindowsFact("restart recovery uses Windows journal custody")]
+    public async Task Restart_restores_a_queued_body_but_waits_for_fresh_authority_before_handoff()
+    {
+        var saved = new DeliveryQueueItem(Guid.NewGuid(), "t", "t", new("user"), "survive restart",
+            "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow());
+        using (var original = Create(recover: true))
+        {
+            Assert.Equal(DeliveryOfferState.Queued, original.Offer(saved.Request, "t", saved.Sender,
+                saved.Body, () => true, durable: saved).State);
+        }
+        var current = false;
+        var sent = new List<string>();
+        using var restarted = new LaneComposition(
+            () => new AgentMessagingSettings { LaneDelivery = true }, () => true, new DeliveryGate(clock),
+            new CapturingReplier(sent), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock,
+            recovery: _ => (() => current, () => false));
+        var scheduler = Assert.IsType<DeliveryLaneScheduler>(restarted.Resolve().Scheduler);
+        Assert.Equal(saved.Body, Assert.Single(restarted.ReadQueue("t", request: saved.Request.ToString("D")).Messages).Text);
+        await restarted.Screens.RefreshAsync("t");
+        await scheduler.DeliverNextAsync("t");
+        Assert.Empty(sent);
+        Assert.True(restarted.HasPending("t"));
+
+        current = true;
+        await restarted.Screens.RefreshAsync("t");
+        await scheduler.DeliverNextAsync("t");
+
+        Assert.Contains(saved.Body, Assert.Single(sent), StringComparison.Ordinal);
+        Assert.False(restarted.HasPending("t"));
+    }
+
+    sealed class CapturingReplier(List<string> sent) : ISessionReplier
+    {
+        public bool Available => true;
+        public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null)
+        {
+            if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused)); }
+            sent.Add(request.HandoffText!());
+            return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        }
     }
 
     [Fact]
