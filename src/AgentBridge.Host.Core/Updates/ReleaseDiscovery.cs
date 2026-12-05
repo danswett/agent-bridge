@@ -53,6 +53,8 @@ public sealed partial class ReleaseDiscovery : IDisposable
     const string AssetApiPrefix = "https://api.github.com/repos/danswett/agent-bridge/releases/assets/";
     // A relay copy older than this is not used: GitHub is asked, or its backoff says when it will be.
     public static readonly TimeSpan CdnOldest = TimeSpan.FromHours(1);
+    // A person's press reads the CDN fresh (owner, Nov 22): a copy older than this is not used for it.
+    public static readonly TimeSpan PressCdnOldest = TimeSpan.FromMinutes(5);
     // A relay copy older than this can still OFFER a newer release (an offer meets the halt and digest checks as any does) but can never say there
     // is nothing newer: it may predate a publish (a 27-minute-old copy said "up to date" while the next release existed). That is "unknown": the check
     // fails with words and tries again, as for any refused answer. The length of the check interval: a copy kept for it is never older than twice this.
@@ -179,11 +181,30 @@ public sealed partial class ReleaseDiscovery : IDisposable
             var floor = channel is not null && state.Url == url && state.Floors?.TryGetValue(Floor(channel, prereleases), out var f) == true ? f : null;
             var askCdn = cdn && url == GitHubList && channel is not null;
             // Only GitHub's own answer moves this, so a relay can't renew its own list's welcome.
-            var revalidate = state.RelayExpired || state.GitHubAnsweredAt is not { } answered || answered > now || now - answered >= GithubRevalidateEvery;
-            // A person's press (#3441) is not answered from what was kept for background checks:
-            // the relay's copy may predate the latest publish by most of CdnOldest (37 minutes, on
-            // a dev VM), so GitHub is asked, conditionally on a list it gave. Its backoff still holds.
+            var revalidate = GitHubRevalidationDue(state, now);
             var press = pressed && !holding;
+            // A person's press reads the CDN first, fresh, past any copy kept here (owner, Nov 22): its
+            // answer is used when it validates as a background one does and is at most PressCdnOldest old.
+            // Not while GitHub's revalidation is due (it answers that first, as before) and under the same
+            // grace as the background check while GitHub is limited. Otherwise GitHub, as before.
+            if (pressed && askCdn && RelayAllowed(state, now, holding))
+            {
+                var (fresh, freshAge, freshRefused) = await AskCdnAsync(floor, installed, channel!, prereleases, cancellationToken, PressCdnOldest);
+                now = time.GetUtcNow();
+                holding = state.NotBefore is { } retry && now < retry;
+                press = pressed && !holding;
+                revalidate = GitHubRevalidationDue(state, now);
+                if (!RelayAllowed(state, now, holding)) { fresh = null; freshRefused = "GitHub revalidation or the relay grace deadline was reached"; }
+                if (fresh is not null && freshAge is { } freshBy && Readable(fresh, read, out var freshList))
+                {
+                    state = state with { Url = url, Body = fresh, ETag = null, FetchedAt = now - freshBy, FreshUntil = now + Interval + IntervalJitter * random(), Source = Sources.Cdn };
+                    Write(state);
+                    log?.Invoke($"update check: the release list came from the CDN for a pressed check, from its copy of {Span(freshBy)} ago");
+                    return freshList;
+                }
+                log?.Invoke($"update check: the CDN's fresh list was not used for the pressed check, as {freshRefused ?? "it could not be read"}; {(holding ? "GitHub is not asked again yet" : "asking GitHub")}");
+                if (holding) { throw Held(state); }
+            }
             if (cached && now < state.FreshUntil && (!holding || state.Source == Sources.Cdn))
             {
                 // A relay's list kept here is judged for every caller as a fresh one would be: it
@@ -191,7 +212,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
                 // not be this one's (a list with a pre-release above GitHub's floor and an older
                 // stable release would take a stable caller back; review 6712185589).
                 var problem = state.Source != Sources.Cdn ? null : KeptCdnProblem(state, now, holding, channel, prereleases, floor, installed);
-                if (problem is null) { if (!press) { return releases; } }
+                if (problem is null) { if (!pressed) { return releases; } }
                 else
                 {
                     log?.Invoke($"update check: the CDN's release list kept here was not used for this check, as {problem}; {(holding ? "GitHub is not asked again yet" : "asking GitHub")}");
@@ -226,11 +247,10 @@ public sealed partial class ReleaseDiscovery : IDisposable
             }
             if (askCdn)
             {
-                var (body, age, refused) = await AskCdnAsync(floor, installed, channel!, prereleases, cancellationToken);
+                var (body, age, refused) = await AskCdnAsync(floor, installed, channel!, prereleases, cancellationToken, pressed ? PressCdnOldest : CdnOldest);
                 now = time.GetUtcNow();
                 // The deadline may have passed while the relay was answering.
-                if ((state.GitHubAnsweredAt is not { } before || before > now || now - before >= GithubRevalidateEvery)
-                    && (!holding || state.Problem != Problems.Limited || !RelayWindow(state, now)))
+                if (!RelayAllowed(state, now, holding))
                 {
                     body = null;
                     refused = $"GitHub has not answered here in the last {Span(GithubRevalidateEvery)}";
@@ -299,12 +319,17 @@ public sealed partial class ReleaseDiscovery : IDisposable
 
     string? KeptCdnProblem(State state, DateTimeOffset now, bool holding, string? channel, bool prereleases, string? floor, string? installed)
     {
-        var revalidate = state.RelayExpired || state.GitHubAnsweredAt is not { } answered || answered > now || now - answered >= GithubRevalidateEvery;
         return channel is null ? "this check's channel isn't known"
-            : revalidate && (!holding || state.Problem != Problems.Limited || !RelayWindow(state, now)) ? $"GitHub has not answered here in the last {Span(GithubRevalidateEvery)}"
+            : !RelayAllowed(state, now, holding) ? $"GitHub has not answered here in the last {Span(GithubRevalidateEvery)}"
             : state.FetchedAt is not { } copied || now - copied > CdnOldest ? $"its copy is more than {Span(CdnOldest)} old now"
             : CdnProblem(state.Body!, channel, prereleases, floor, installed, now - copied);
     }
+
+    static bool GitHubRevalidationDue(State state, DateTimeOffset now) =>
+        state.RelayExpired || state.GitHubAnsweredAt is not { } answered || answered > now || now - answered >= GithubRevalidateEvery;
+
+    bool RelayAllowed(State state, DateTimeOffset now, bool holding) =>
+        !state.RelayExpired && (!GitHubRevalidationDue(state, now) || holding && state.Problem == Problems.Limited && RelayWindow(state, now));
 
     bool RelayWindow(State state, DateTimeOffset now)
     {
@@ -370,7 +395,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
     // The relay's list and how old its copy is, or why it is not used: words for the log, never
     // an exception's text or the relay's body. A copy of unknown age is not used: it could be any
     // age, and counted fresh it would end holds only a new answer may end (#934, review 6711939053).
-    async Task<(string? Body, TimeSpan? Age, string? Refused)> AskCdnAsync(string? floor, string? installed, string channel, bool prereleases, CancellationToken cancellationToken)
+    async Task<(string? Body, TimeSpan? Age, string? Refused)> AskCdnAsync(string? floor, string? installed, string channel, bool prereleases, CancellationToken cancellationToken, TimeSpan? oldest = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, CdnList);
         request.Headers.Accept.ParseAdd("application/vnd.github+json");
@@ -384,7 +409,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
             // page: a redirect followed elsewhere is not it.
             if (response.RequestMessage?.RequestUri?.AbsoluteUri is { } answered && answered != CdnList) { return (null, null, "the CDN sent the check elsewhere"); }
             if (response.Headers.Age is not { } age) { return (null, null, "the CDN didn't say how old its copy is"); }
-            if (age > CdnOldest) { return (null, age, $"its copy was {Span(age)} old"); }
+            if (age > (oldest ?? CdnOldest)) { return (null, age, $"its copy was {Span(age)} old"); }
             // Read as UTF-8 whatever charset it claims (GitHub's list is JSON), and only so much:
             // a reply this can't decode or that never ends is the relay's failure, not the check's.
             if (response.Content.Headers.ContentLength > CdnLargest) { return (null, age, "its list was too large"); }
