@@ -631,8 +631,8 @@ controls consume that same contract; this extraction does not disable or remove 
   the plain reason it wasn't used, never an exception's text.
 
   **A person's press reads the CDN first, fresh** (owner decision, Nov 22; extends #2225). This slice
-  wires the Home Assistant press; Settings' **Check for updates** does not yet pass the press distinction.
-  The host press asks the relay before GitHub and bypasses the kept list on that path:
+  wires the Home Assistant press and Settings' **Check for updates**.
+  Both ask the relay before GitHub and bypass the kept list on that path:
   `ReleaseDiscovery.PressCdnOldest` (five minutes) is the oldest live relay copy it accepts, including
   the fallback after a GitHub refusal, where
   a background check accepts an hour. The list is judged exactly as a background relay list is
