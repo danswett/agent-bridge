@@ -6,10 +6,12 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { once } from 'node:events';
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const contract = JSON.parse(readFileSync(path.join(here, 'contract', 'cases.json'), 'utf8'));
@@ -22,7 +24,7 @@ const ids = (v) => (v === '$long' ? 'x'.repeat(17000) : typeof v === 'string' ? 
 
 /** Subset match: objects by the expected keys, arrays by length then element, strings exactly unless a placeholder. */
 export function matches(actual, want, where = 'value') {
-  if (want === '$any') return;
+  if (want === '$any') return assert.notEqual(actual, undefined, `${where} must be present`);
   if (want === '$absent') return assert.equal(actual, undefined, `${where} must be absent`);
   if (want === '$uuid') return assert.match(String(actual), UUID, `${where} must be a UUID`);
   if (typeof want === 'string' && want.startsWith('re:')) return assert.match(String(actual), new RegExp(want.slice(3), 'i'), where);
@@ -37,6 +39,30 @@ export function matches(actual, want, where = 'value') {
   assert.deepEqual(actual, want, where);
 }
 
+test('the any-value wildcard rejects missing fields but accepts present values', () => {
+  assert.throws(() => matches({}, { request: '$any' }), /request must be present/);
+  for (const value of [null, false, 0, '']) matches({ request: value }, { request: '$any' });
+});
+
+async function callTool(client, params) {
+  try {
+    return await client.callTool(params);
+  } catch (error) {
+    if (!(error instanceof McpError) || ![ErrorCode.MethodNotFound, ErrorCode.InvalidParams, ErrorCode.InternalError].includes(error.code)) throw error;
+    return { isError: true, content: [{ text: error.message }] };
+  }
+}
+
+test('contract calls accept server-side MCP refusals without masking transport failures', async () => {
+  const reject = (error) => ({ callTool: async () => { throw error; } });
+  for (const code of [ErrorCode.MethodNotFound, ErrorCode.InvalidParams, ErrorCode.InternalError]) {
+    assert.equal((await callTool(reject(new McpError(code, 'refused')), {})).isError, true);
+  }
+  for (const error of [new Error('server crashed'), new McpError(ErrorCode.ConnectionClosed, 'closed'), new McpError(ErrorCode.RequestTimeout, 'timed out')]) {
+    await assert.rejects(callTool(reject(error), {}), (actual) => actual === error);
+  }
+});
+
 const frame = (value) => { const body = Buffer.from(JSON.stringify(value)); const head = Buffer.alloc(4); head.writeUInt32LE(body.length); return Buffer.concat([head, body]); };
 
 /** A fake host on the local pipe; `seen` holds every op after the hello pair. */
@@ -44,11 +70,11 @@ async function fakeHost(spec) {
   const id = `slipgates-contract-${process.pid}-${Math.random().toString(36).slice(2)}`;
   const listen = process.platform === 'win32' ? `\\\\.\\pipe\\${id}` : path.join(os.tmpdir(), `${id}.sock`);
   const seen = [];
-  const answer = {
-    hello: () => ({ capabilities: spec.caps ?? [] }),
-    'agent.hello': () => { if (spec.helloError) return { $error: 'refused' }; return { principal: spec.principal ?? 'agent:test/1' }; },
-    ...spec.replies,
-  };
+  const answer = new Map([
+    ['hello', { capabilities: spec.caps ?? [] }],
+    ['agent.hello', spec.helloError ? { $error: 'refused' } : { principal: spec.principal ?? 'agent:test/1' }],
+    ...Object.entries(spec.replies ?? {}),
+  ]);
   const server = net.createServer((socket) => {
     socket.on('error', () => {});
     let buf = Buffer.alloc(0);
@@ -61,7 +87,7 @@ async function fakeHost(spec) {
         if (request.op !== 'hello' && request.op !== 'agent.hello') seen.push({ op: request.op, data: request.data });
         if (spec.hang?.includes(request.op)) continue;
         if (spec.close?.includes(request.op)) { socket.destroy(); return; }
-        let reply = answer[request.op]; if (typeof reply === 'function') reply = reply(request.data);
+        const reply = answer.get(request.op);
         if (reply === undefined) socket.write(frame({ re: request.id, ok: false, error: 'unknown op' }));
         else if (reply?.$error) socket.write(frame({ re: request.id, ok: false, error: reply.$error }));
         else socket.write(frame({ re: request.id, ok: true, result: reply }));
@@ -86,6 +112,23 @@ test('the fake host exposes the complete endpoint that the server listens on', a
   }
 });
 
+test('the fake host refuses inherited operation names without invoking them', async () => {
+  const host = await fakeHost({});
+  const socket = net.connect(host.env);
+  try {
+    await once(socket, 'connect');
+    for (const op of ['toString', 'constructor', '__proto__']) {
+      const response = once(socket, 'data');
+      socket.write(frame({ id: op, op, data: {} }));
+      const [bytes] = await response;
+      assert.deepEqual(JSON.parse(bytes.subarray(4).toString('utf8')), { re: op, ok: false, error: 'unknown op' });
+    }
+  } finally {
+    socket.destroy();
+    await host.close();
+  }
+});
+
 async function connect(spec) {
   const host = spec.hostless ? null : await fakeHost(spec.host);
   const env = { AGENT_BRIDGE_PIPE: host?.env ?? `slipgates-contract-absent-${process.pid}`, AGENT_BRIDGE_TOKEN: spec.host?.token === false || spec.hostless ? '' : 'abat1_contract' };
@@ -102,7 +145,7 @@ for (const spec of contract.cases) {
       for (const [i, step] of (spec.steps ?? []).entries()) {
         const where = `step ${i + 1} (${step.tool})`;
         const before = run.host?.seen.length ?? 0;
-        const result = await run.client.callTool({ name: step.tool, arguments: ids(step.args) }).catch((error) => ({ isError: true, content: [{ text: String(error.message) }] }));
+        const result = await callTool(run.client, { name: step.tool, arguments: ids(step.args) });
         const want = ids(step.expect);
         const ops = run.host?.seen.slice(before) ?? [];
         assert.equal(Boolean(result.isError), Boolean(want.error), `${where}: isError, got ${JSON.stringify(result.content)}`);
