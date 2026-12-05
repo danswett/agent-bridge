@@ -55,6 +55,36 @@ Successors additionally record predecessor, role class and stable seat lineage, 
 projection with [5040](https://github.com/danswett/agent-bridge/issues/5040).
 Refusals contain bounded reason codes, no prompt or credential.
 
+## Receiver authorization core
+
+`FleetRoleAuthorization.Check` evaluates grant-free `session.launch` and
+`fleet.end` authorization and writes an attributed authorization decision through
+`AgentAuditLog`. It intersects local/account role sets and caps, verifies the
+caller's exact recorded seat/subject binding and both devices' account membership,
+and refuses missing authority or an unwritable audit. End targets must be recorded
+builders/reviewers, not caller-asserted worker names; launch caps do not prevent
+ending workers. Fenced ended/unreachable predecessors permit a successor for an
+existing seat: any lead may replace Chief, Chief may replace other lead classes.
+The account authority supplies the exact Chief class identifier; no case-folded
+display-name inference is used.
+
+This is a decision core, NOT runtime admission. Its internal evidence records are
+never wire DTOs. The future trusted adapter must obtain `RecordedCoordinatorRole`
+from authenticated launch provenance, verify the live process/credential, read
+fresh person-authorized account policy/membership and reserve durable caller,
+machine and seat capacity atomically around the check. It must recheck at dispatch,
+bind replay outcomes and retain uncertain reservations. The snapshot alone proves
+none of those properties. A successful authorization audit is not a launch intent,
+reservation or proof of a launch/end. Existing runtime grant gates remain unchanged.
+Outgoing-holder handover, actual successor inheritance and app/roster projections
+remain separate work; no fleet-wide kill or launch availability is claimed.
+`CaptureLocal` binds the recorded lead role to the credential's exact process.
+It intentionally does not copy the legacy grant's depth-zero restriction:
+agent-launched lead successors must inherit role authority at nonzero depth.
+A worker's depth or requested role alone never establishes coordinator authority.
+Today's `RoleFor` still strips coordinator roles from agent launches, so actual
+depth-one successor inheritance remains unavailable until its separate slice.
+
 ## Fleet-wide state and succession
 
 One switch in the app or phone revokes launch, end and successor authority.
