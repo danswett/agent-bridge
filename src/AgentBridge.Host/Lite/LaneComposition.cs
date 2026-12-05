@@ -1,0 +1,283 @@
+using System.Collections.Concurrent;
+using AgentBridge.AgentEnvelope;
+using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Protocol;
+using AgentBridge.Host.Fleet.Grants;
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace AgentBridge.Host.Lite;
+
+internal enum LaneStatus { Off, Refused, Ready, Stopped }
+
+internal readonly record struct LaneResolution(LaneStatus Status, DeliveryLaneScheduler? Scheduler = null, string? Reason = null);
+
+// A scheduler notice with what the journal showed when it was raised. State is the journal's memory, not proof
+// of durable acceptance: a refusal can have no record, and a failed append after a handoff reads Unconfirmed.
+// Durable evidence is State not null with JournalUncertain false.
+internal sealed record LaneNoticeEvent(LaneNotice Notice, DeliveryState? State, bool JournalUncertain);
+
+// Composes the lane delivery path (docs/message-delivery.md, Phase 1) behind agentMessaging.laneDelivery AND
+// liteKill.On. With either off, nothing here is built: no journal, no key, no scheduler. Only Resolve builds them.
+// The journal cannot open: the lane refuses for the rest of this host run (a restart is the retry); there is no
+// legacy idle-only fallback. Restart recovery rechecks the saved account/process against current host authority.
+internal sealed class LaneComposition : IDisposable
+{
+    readonly Func<AgentMessagingSettings> settings;
+    readonly AsyncLocal<Lazy<AgentMessagingSettings>?> fenceSettings = new();
+    readonly Func<bool> modeOn;
+    readonly DeliveryGate gate;
+    readonly ISessionReplier replier;
+    readonly Func<DeliveryJournal> open;
+    readonly Func<DeliveryJournal> openPriority;
+    readonly Action<string> log;
+    readonly Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? recovery;
+    readonly Func<DeliveryQueueStore> openQueue;
+    readonly object sync = new();
+    readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
+    DeliveryJournal? journal;
+    DeliveryJournal? priorityJournal;
+    long? recoveryProbe;
+    ITimer? recoveryWake;
+    bool disposed;
+    DeliveryLaneScheduler? scheduler;
+    Func<bool>? pumpAccepting;
+    string? refusal;
+    int draining;
+
+    public LaneComposition(Func<AgentMessagingSettings> settings, Func<bool> modeOn, DeliveryGate gate, ISessionReplier replier,
+        LaneScreens screens, string folder, Action<string> log, TimeProvider? time = null,
+        Func<DeliveryJournal>? open = null, Func<DeliveryJournal>? openPriority = null,
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? recovery = null,
+        Func<DeliveryQueueStore>? openQueue = null)
+    {
+        this.settings = settings;
+        this.modeOn = modeOn;
+        this.gate = gate;
+        this.replier = replier;
+        Screens = screens;
+        this.log = log;
+        this.recovery = recovery;
+        this.openQueue = openQueue ?? (() => new DeliveryQueueStore(folder));
+        Time = time ?? TimeProvider.System;
+        TypingRate = new(Time);
+        this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log, Time));
+        // Option A: fresh authority/quota each host run; old run files remain audit evidence only.
+        this.openPriority = openPriority ?? (() => new DeliveryJournal(Path.Combine(folder, "priority", Guid.NewGuid().ToString("N"), "diagnostics-journal.jsonl"), log));
+    }
+
+    public TimeProvider Time { get; }
+    internal Func<string?>? ReceivingAccount { get; init; }
+    internal TargetTypingRate TypingRate { get; }
+
+    // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.
+    public LaneScreens Screens { get; }
+
+    // Typed notices, in order, delivered by a drainer outside every scheduler and journal lock; subscribe once, for the host run.
+    public event Action<LaneNoticeEvent>? Notices;
+
+    // Accepted or recovered pending work wakes the pump outside the composition lock.
+    public event Action<string>? Offered;
+
+    public bool Enabled()
+    {
+        try { return modeOn() && ReadSettings().LaneDelivery; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+    }
+
+    internal AgentMessagingSettings ReadSettings() => fenceSettings.Value?.Value ?? settings();
+
+    IDisposable BeginSettingsFence()
+    {
+        var before = fenceSettings.Value;
+        fenceSettings.Value = new(settings);
+        return new SettingsFence(() => fenceSettings.Value = before);
+    }
+
+    sealed class SettingsFence(Action restore) : IDisposable { public void Dispose() => restore(); }
+
+    internal void ObservePump(Func<bool> accepting) { lock (sync) { pumpAccepting = accepting; } }
+    internal bool Accepting { get { lock (sync) { return pumpAccepting?.Invoke() != false; } } }
+
+    public LaneResolution Resolve()
+    {
+        if (!Enabled()) { return new(LaneStatus.Off); }
+        DeliveryLaneScheduler ready;
+        lock (sync)
+        {
+            if (disposed) { return new(LaneStatus.Refused, null, "lane delivery is disposed"); }
+            if (scheduler is not null) { return new(LaneStatus.Ready, scheduler); }
+            if (!Accepting) { return new(LaneStatus.Stopped, null, "the lane pump is stopped"); }
+            if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
+            try
+            {
+                journal = open();
+                priorityJournal = openPriority();
+                priorityJournal.ReceivingAccount = ReceivingAccount;
+                var queue = recovery is null ? null : openQueue();
+                scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
+                    Capture, Time, TypingRate, priorityJournal)
+                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), BeginFence = BeginSettingsFence, QueueStore = queue, BatchDispatch = true, TargetFailure = Screens.TargetFailure };
+                if (queue is not null && recovery is not null)
+                { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
+                ready = scheduler;
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                journal?.Dispose();
+                priorityJournal?.Dispose();
+                priorityJournal = null;
+                journal = null;
+                scheduler = null;
+                refusal = "the delivery journal or queue could not be opened, so lane delivery is refused";
+                log($"lane delivery refused for this run: the delivery journal or queue could not be opened ({e.GetType().Name}); there is no fallback");
+                return new(LaneStatus.Refused, null, refusal);
+            }
+        }
+        foreach (var target in ready.PendingTargets()) { Raise(Offered, target); }
+        return new(LaneStatus.Ready, ready);
+    }
+
+    public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
+        Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
+        string? preview = null, DeliveryQueueItem? durable = null,
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null)
+    {
+        var resolved = Resolve();
+        if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
+        {
+            var reason = resolved.Status == LaneStatus.Stopped ? "the lane pump is stopped" : "lane delivery is not available";
+            return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.",
+                resolved.Status == LaneStatus.Stopped ? LiteCodes.LaneStopped : null);
+        }
+        var stopped = false;
+        bool Admit()
+        {
+            stopped = !Accepting;
+            return !stopped;
+        }
+        // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.
+        var status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
+            preview: preview, durable: durable, dispatch: dispatch, verifiedPrincipal: verifiedPrincipal, admitting: Admit);
+        if (stopped && status.State == DeliveryOfferState.Refused)
+        { return new(DeliveryOfferState.Refused, $"Target {target}: the lane pump is stopped; no new offer was accepted.", LiteCodes.LaneStopped); }
+        if (status.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued) { Raise(Offered, target); }
+        return status;
+    }
+
+    internal object ChangePriority(string op, JsonElement data, Func<string?> account, GrantAudience receiver, Func<bool> person)
+    {
+        lock (sync)
+        {
+            var accepted = account();
+            if (!person() || string.IsNullOrEmpty(accepted) || priorityJournal is null && Resolve().Status != LaneStatus.Ready)
+            { throw new InvalidOperationException("refused: current person, account and available journal required"); }
+            var now = Time.GetUtcNow();
+            var sender = new DeliverySender(accepted, Owner: true);
+            bool Current() => person() && account() == accepted;
+            if (op == "priority.revoke")
+            {
+                var id = data.GetProperty("id").GetGuid();
+                try { priorityJournal!.RevokePriority(id, sender, receiver, Current, now); }
+                finally { if (priorityJournal!.Uncertain) { gate.MarkJournalUncertain(); } }
+                return new { id, state = "revoked" };
+            }
+            var principal = data.GetProperty("principal").GetString() ?? "";
+            var hourly = data.GetProperty("hourly").GetInt32();
+            var minutes = data.GetProperty("minutes").GetInt32();
+            if (op != "priority.issue" || minutes is < 1 or > 1440) { throw new ArgumentException("invalid priority capability"); }
+            var digest = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { principal, hourly, minutes }, ProtocolJson.Options)));
+            var cap = new PriorityCapability(Guid.NewGuid(), principal, new(accepted, receiver.Device, "person:host-cli", now, digest),
+                receiver, now, now.AddMinutes(minutes), hourly);
+            try { priorityJournal!.IssuePriority(cap, sender, receiver, () => Enabled() && Current(), now); }
+            finally { if (priorityJournal!.Uncertain) { gate.MarkJournalUncertain(); } }
+            return cap;
+        }
+    }
+
+    // Built observes only; recovery probes can initialize a newly enabled lane.
+    DeliveryLaneScheduler? Built { get { lock (sync) { return scheduler; } } }
+    internal string[] RecoverTargets()
+    {
+        if (recovery is null) { return []; }
+        lock (sync)
+        {
+            if (disposed) { return []; }
+            var now = Time.GetTimestamp();
+            if (scheduler is null && recoveryProbe is { } at && Time.GetElapsedTime(at, now) < TimeSpan.FromSeconds(30))
+            {
+                recoveryWake ??= Time.CreateTimer(_ => RecoverLater(), null,
+                    TimeSpan.FromSeconds(30) - Time.GetElapsedTime(at, now), Timeout.InfiniteTimeSpan);
+                return [];
+            }
+            recoveryWake?.Dispose(); recoveryWake = null;
+            recoveryProbe = now;
+        }
+        void RecoverLater()
+        {
+            lock (sync) { recoveryWake?.Dispose(); recoveryWake = null; }
+            foreach (var target in RecoverTargets()) { Raise(Offered, target); }
+        }
+        return Resolve().Scheduler?.PendingTargets() ?? [];
+    }
+    internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
+
+    public bool HasPending(string session) => Built?.HasPending(session) == true;
+
+    internal QueueDeferral? ReadDeferral(string session)
+    {
+        var deferral = Built?.ReadDeferral(session);
+        return deferral is not null && Enabled() ? deferral : null;
+    }
+
+    public SessionQueue ReadQueue(string session, string? cursor = null, string? request = null) =>
+        Enabled() ? Built?.ReadQueue(session, cursor, request) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
+
+    public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
+
+    public bool Uncertain => JournalUncertain || Built?.Uncertain == true;
+
+    public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
+
+    // The scheduler can raise a notice while it holds its own lock, so subscribers are never called here.
+    void Capture(LaneNotice notice)
+    {
+        DeliveryState? state = null;
+        try { state = journal?.State(notice.Target, notice.Item.Id); }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+        pending.Enqueue(new(notice, state, journal?.Uncertain == true));
+        if (Interlocked.CompareExchange(ref draining, 1, 0) == 0) { _ = Task.Run(Drain); }
+    }
+
+    void Drain()
+    {
+        do
+        {
+            while (pending.TryDequeue(out var notice))
+            {
+                log($"lane notice: target {notice.Notice.Target} id {notice.Notice.Item.Id} state {notice.State?.ToString() ?? "none"}: {notice.Notice.Reason}");
+                if (Notices is { } handlers)
+                {
+                    foreach (var handler in handlers.GetInvocationList().Cast<Action<LaneNoticeEvent>>()) { Call(() => handler(notice)); }
+                }
+            }
+            Volatile.Write(ref draining, 0);
+        }
+        while (!pending.IsEmpty && Interlocked.CompareExchange(ref draining, 1, 0) == 0);
+    }
+
+    void Raise(Action<string>? handlers, string target)
+    {
+        if (handlers is null) { return; }
+        foreach (var handler in handlers.GetInvocationList().Cast<Action<string>>()) { Call(() => handler(target)); }
+    }
+
+    void Call(Action action)
+    {
+        try { action(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"lane subscriber failed ({e.GetType().Name}); delivery is unaffected"); }
+    }
+
+    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; journal?.Dispose(); priorityJournal?.Dispose(); } }
+}

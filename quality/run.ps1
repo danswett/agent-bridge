@@ -113,7 +113,9 @@ foreach ($s in $selection.suites) {
         continue
     }
     # The selector adds ring 0's test filter (in-process tests only); see RingCommand.cs.
-    $command = $s.runCommand
+    $command = dotnet $tool dotnet-test-command $s.runCommand
+    if ($LASTEXITCODE) { throw 'Building the crash-diagnostic suite command failed.' }
+    $command = $command | ConvertFrom-Json
     Write-Host ""
     Write-Host "== $($s.id): $command" -ForegroundColor Cyan
     $watch = [System.Diagnostics.Stopwatch]::StartNew()

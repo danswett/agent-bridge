@@ -8,7 +8,7 @@ using Xunit;
 // moved in one implementation fails in the other.
 public class ProtocolVectorTests
 {
-    static readonly string[] Names = ["sessions.json", "attachments.json", "push.json", "launch.json", "transfer.json", "update.json", "manage.json", "usage.json", "history.json", "diagnostics.json", "agent-principals.json", "machine-load.json"];
+    static readonly string[] Names = ["sessions.json", "attachments.json", "push.json", "launch.json", "transfer.json", "update.json", "manage.json", "usage.json", "history.json", "diagnostics.json", "agent-principals.json", "machine-load.json", "delivery.json"];
 
     static IEnumerable<(string File, string Record, JsonObject Entry, JsonObject Vector)> All(string kind) =>
         from file in Names
@@ -94,6 +94,17 @@ public class ProtocolVectorTests
 
         var missing = records.Where(r => !covered.Contains(r)).ToList();
         Assert.True(missing.Count == 0, $"no valid vectors for {string.Join(", ", missing)}: add them to {ProtocolVectors.Generator}");
+    }
+
+    [Theory]
+    [InlineData(nameof(ShowWindowRequest))]
+    [InlineData(nameof(ShowWindowResult))]
+    public void Show_window_records_have_valid_and_refused_vectors(string record)
+    {
+        var entry = VectorFiles.Read("sessions.json")["records"]![record];
+        Assert.NotNull(entry);
+        Assert.NotEmpty(entry["valid"]!.AsArray());
+        Assert.NotEmpty(entry["refused"]!.AsArray());
     }
 
     [Fact]

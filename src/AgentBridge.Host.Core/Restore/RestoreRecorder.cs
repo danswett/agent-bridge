@@ -78,7 +78,7 @@ public interface ISessionRestorer
 public static class RestoreJudge
 {
     // Boot times read against the wall clock move with a clock change; two boots closer than this
-    // are one. A machine that ran less than this before it restarted reads as a host crash.
+    // are one. A machine that ran less than this before it restarted reads as an unexpected host stop.
     public static readonly TimeSpan BootTolerance = TimeSpan.FromMinutes(2);
 
     // freshLogon: the person's logon session began since the host last ran (ILogonMarker): a sign-out,
@@ -957,6 +957,16 @@ public sealed class RestoreRecorder : IRestorePending, ISessionRestorer, IAsyncD
         }
     }
 
+    // What this host recorded a session was launched with, live or gone, by its id (a resume in place, #4318); none when unknown.
+    public RestoreLaunch? RecordedLaunch(string id)
+    {
+        lock (gate)
+        {
+            if (live.TryGetValue(id, out var entry) && LaunchOf(entry) is { } now) { return now; }
+            return launched.TryGetValue(id, out var l) ? l : owed.Select(w => w.Entry).Concat(said.Select(w => w.Entry)).FirstOrDefault(e => e.Id == id)?.Launch;
+        }
+    }
+
     // What a session's restore resumes it with: what this host launched it with, else nothing (the
     // machine's defaults, asking permission).
     RestoreLaunch? LaunchOf(RestoreEntry entry) => entry.Launch ?? (launched.TryGetValue(entry.Id, out var l) ? l : null);
@@ -1177,7 +1187,8 @@ public sealed class RestoreRecorder : IRestorePending, ISessionRestorer, IAsyncD
         {
             RestoreCause.Reboot => "a reboot",
             RestoreCause.Restart => "a host restart",
-            _ => "a host crash",
+            RestoreCause.Crash => "the host stopping unexpectedly",
+            _ => "an interruption",
         };
         var at = TimeZoneInfo.ConvertTime(went, zone);
         return string.Create(System.Globalization.CultureInfo.InvariantCulture, $"You were interrupted by {what} at {at:HH:mm}; carry on where you left off");

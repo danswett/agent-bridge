@@ -209,7 +209,11 @@ Message: one line plus a link, for example `PR 2573 head moved 2ea1f1dd -> 77ee2
 comment's first 300 characters as a quote. Times are Pacific.
 
 ## Routing: who owns a PR
-Recipients are resolved by session **name** when sending, never a stored node id (onboarding §1).
+Messages are addressed by session ID, never by name, and never a stored node id (onboarding §1):
+`reply-session.ps1` takes no name ([#4745](https://github.com/danswett/agent-bridge/issues/4745)) and
+`fleet.find` looks up IDs only ([agent-operations.md](protocol/agent-operations.md)). Where a rule
+below names a recipient by session name, the relay cannot send to it until the owner line, the teams
+file and the roster carry session IDs; that change comes before sending is switched on.
 Only trusted PRs (see Trust) are routed.
 
 1. An `Owner-Session: <session name>` line in the PR body is authoritative. Builders add it when they
