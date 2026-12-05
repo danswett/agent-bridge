@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.Security;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -10,17 +11,19 @@ static class RelayProbeCommand
     const string Usage = """
           relay-probe [--target production|production-slipgates|production-names|staging|old|all | --url URL]
                       [--expect-version SHA] [--json]
-              Anonymous relay health, readiness, version, push key and CORS. TLS/DNS not run.
+              Anonymous relay health, readiness, version, push key, CORS, TLS and public DNS.
               Exits 0 for pass, 1 for failures, 2 for warnings only.
         """;
+    internal const string Cname = "agent-bridge-relay.icyflower-4f71155d.westus2.azurecontainerapps.io";
+    internal const string Asuid = "9E5A7D37AE5B378B92399BA82D0EEEF5F4674EE876FF3BF49EB6BB4B53A20E60";
     static readonly (string Name, string Origin)[] Origins =
         [("cors (pwa origin)", "https://danswett.github.io"), ("cors (app origin)", "https://app.slipgates.com")];
-    internal sealed record Target(string Name, string Url, int Timeout);
+    internal sealed record Target(string Name, string Url, int Timeout, bool Dns = false);
     internal sealed record Result(string Target, string Host, string Check, string Status, string Detail);
     static readonly Target[] Targets =
     [
-        new("production", "https://relay.bad-duck.com", 15),
-        new("production-slipgates", "https://relay.slipgates.com", 15),
+        new("production", "https://relay.bad-duck.com", 15, true),
+        new("production-slipgates", "https://relay.slipgates.com", 15, true),
         new("staging", "https://agent-bridge-relay-staging.icyflower-4f71155d.westus2.azurecontainerapps.io", 90),
         new("old", "https://agent-bridge-relay.agreeablepebble-329880d4.westus2.azurecontainerapps.io", 30)
     ];
@@ -118,10 +121,43 @@ static class RelayProbeCommand
                 var cors = transport.Request(new(target.Url + "/v1/auth/device"), target.Timeout, "OPTIONS",
                     new Dictionary<string, string> { ["Origin"] = origin, ["Access-Control-Request-Method"] = "POST", ["Access-Control-Request-Headers"] = "content-type" });
                 var allow = cors.Header("Access-Control-Allow-Origin");
-                var pass = cors.Status is 200 or 204 && string.Equals(allow, origin, StringComparison.OrdinalIgnoreCase);
+                var allowsContentType = cors.Header("Access-Control-Allow-Headers")?.Split(',', StringSplitOptions.TrimEntries)
+                    .Any(header => header == "*" || header.Equals("content-type", StringComparison.OrdinalIgnoreCase)) == true;
+                var pass = cors.Status is 200 or 204 && string.Equals(allow, origin, StringComparison.OrdinalIgnoreCase) && allowsContentType;
                 Add(check, pass ? "PASS" : "FAIL", pass ? $"preflight allows {origin}"
-                    : $"preflight HTTP {cors.Status}, allow-origin '{allow}': {origin} can't sign in");
+                    : $"preflight HTTP {cors.Status}, allow-origin '{allow}', content-type allowed: {allowsContentType}: {origin} can't sign in");
             }
+            if (uri.Scheme != "https") Add("tls certificate", "WARN", $"not checked: {uri.Scheme}, not https");
+            else
+            {
+                try
+                {
+                    var cert = transport.Certificate(uri);
+                    var days = Math.Floor((cert.Expires - now()).TotalDays);
+                    var issuer = Regex.Replace(cert.Issuer.Split(',')[0], "^CN=", "", RegexOptions.IgnoreCase);
+                    var detail = $"expires {Pacific(cert.Expires)} ({days.ToString(CultureInfo.InvariantCulture)} days), issuer {issuer}, {cert.Protocol}";
+                    Add("tls certificate", cert.Errors != SslPolicyErrors.None ? "FAIL" : days < 21 ? "WARN" : "PASS",
+                        cert.Errors != SslPolicyErrors.None ? $"{cert.Errors}; {detail}" : days < 21 ? $"renewal overdue? {detail}" : detail);
+                }
+                catch (Exception e) when (RelayProbeTransport.IsNetworkError(e)) { Add("tls certificate", "FAIL", e.Message); }
+            }
+            if (!target.Dns) continue;
+            try
+            {
+                var cname = transport.Resolve(uri.Host, "CNAME").FirstOrDefault(a => a.Type == 5);
+                Add("dns cname", cname is not null && cname.Data.TrimEnd('.').Equals(Cname, StringComparison.OrdinalIgnoreCase) ? "PASS" : "FAIL",
+                    cname is null ? $"no CNAME for {uri.Host} (proxied, or record removed); certificate renewal will fail"
+                    : !cname.Data.TrimEnd('.').Equals(Cname, StringComparison.OrdinalIgnoreCase) ? $"CNAME to {cname.Data.TrimEnd('.')}, expected {Cname}"
+                    : "CNAME to the production app (DNS only)");
+                var txt = transport.Resolve("asuid." + uri.Host, "TXT").Where(a => a.Type == 16).Select(a => a.Data.Trim('"', ' ')).ToArray();
+                var matches = txt.Contains(Asuid, StringComparer.OrdinalIgnoreCase);
+                Add("dns asuid txt", matches ? "PASS" : "FAIL", txt.Length == 0
+                    ? $"asuid.{uri.Host} TXT missing; certificate renewal will fail"
+                    : matches ? "matches the environment's verification id"
+                    : $"asuid.{uri.Host} TXT doesn't match the environment's verification id (stale or another environment's); renewal will fail");
+            }
+            catch (Exception e) when (RelayProbeTransport.IsNetworkError(e) || e is JsonException or InvalidOperationException or FormatException)
+            { Add("dns", "WARN", $"DNS-over-HTTPS lookup failed: {e.Message}"); }
         }
         var at = Pacific(now());
         if (options.ContainsKey("--json"))
