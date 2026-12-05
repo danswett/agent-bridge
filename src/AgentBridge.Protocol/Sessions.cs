@@ -876,6 +876,9 @@ public sealed record ReplyRequest
 {
     public required string Id { get; init; }
     public required string Request { get; init; }
+    // The receiving host's claim incarnation, never caller-supplied authority.
+    [JsonIgnore]
+    public Guid? ClaimGeneration { get; init; }
     public string? Text { get; init; }
     public IReadOnlyList<AttachmentRef>? Attachments { get; init; }
     // Absent means Steer, preserving older clients' behaviour.

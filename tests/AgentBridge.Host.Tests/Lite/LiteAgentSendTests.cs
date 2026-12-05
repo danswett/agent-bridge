@@ -33,6 +33,28 @@ public sealed class LiteAgentSendTests : IDisposable
     const string Device = "33333333333333333333333333333333";
     const string Body = """{"machine":"33333333333333333333333333333333","session":"agent_bridge_0123456789abcdef","text":"hi"}""";
 
+    [Theory]
+    [InlineData("null")]
+    [InlineData("42")]
+    [InlineData("\"\"")]
+    [InlineData("\"not-a-uuid\"")]
+    [InlineData("\"ABCDEFAB-1234-4234-8234-ABCDEFABCDEF\"")]
+    [InlineData("\"00000000-0000-0000-0000-000000000000\"")]
+    public async Task An_invalid_optional_request_refuses_before_audit_or_sender(string request)
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => Send(hello, Body[..^1] + $",\"request\":{request}}}"));
+        Assert.Empty(sender.Calls);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
+    }
+
+    [Fact]
+    public async Task The_optional_caller_id_survives_local_pipe_parsing()
+    {
+        const string request = "abcdefab-1234-4234-8234-abcdefabcdef";
+        await Send(hello, Body[..^1] + $",\"request\":\"{request}\"}}");
+        Assert.Equal(request, Assert.Single(sender.Calls).Input.Request);
+    }
+
     [Fact]
     public async Task Urgency_and_reason_reach_the_sender_without_changing_the_authenticated_caller()
     {

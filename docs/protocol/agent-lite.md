@@ -79,6 +79,12 @@ Exit 3 is reserved for the fleet script's sender-side outbox, which this command
 does not implement; receiver `queued`/`pending` always exits 6, never 3.
 There is no HA path, fallback, retry or automatic replay on any outcome.
 
+The authenticated local `agent.send` pipe data also accepts optional `request`,
+a nonempty lowercase UUID in D format. The sender preserves it verbatim in the signed
+envelope and returned outcome; omission still generates a fresh UUID. A present
+null, wrong type or malformed UUID refuses as `badRequest` before auditing or
+sending. This adds no CLI flag, retry, durable claim or cross-transport fallback.
+
 The local pipe and authenticated host-to-host request carry `priority` (`normal`
 by default, or `urgent`) and optional `reason` beside the signed envelope.
 These are requests, not signed authority: the receiver retains the verified
