@@ -77,6 +77,15 @@ resolve each OPEN item before the dependent implementation is admitted:
    schemas, authenticated host-read/attestation route and retention/disclosure.
    Generic person-only `records.put` is not an agent/host policy-write API.
    Reuse current account admission/CAS and privacy boundaries; no new keys assumed.
+7. **OPEN first-holder admission/provenance:** a newly opened seat has no
+   predecessor. S6 refuses lead targets; S9/S10 authorize successors only, and
+   S14/S16a supply no first-holder path. Before claiming scaling complete, specify
+   separate first-holder admission and recorded provenance through those ingresses:
+   authenticated caller/controller, existing class, person-set caps, atomic empty-seat
+   reservation, audit and revocation. Keep authority person-issued, capped, audited
+   and revocable; no new keys, grants or succession authority are authorized here.
+   An empty seat is not launch permission; never fabricate a predecessor or inherit
+   custody/permission from an absent holder. Missing admission remains a refusal.
 
 Account policy and seat authority belong in authenticated relay-backed account
 state; receiver accounting belongs in host-owned durable state, never a repo,
@@ -201,7 +210,9 @@ Depends: S9/S5, OPEN 2/5; no runtime launch yet. Avoids: C2/C3 `RoleFor` edits.
 Files: new L `FleetRoleSeatScaler.cs`; new T(L) `FleetRoleSeatScalerTests.cs`.
 Tests first: Chief scales existing classes within ratios/total-seat cap; agent
 cannot create class or raise bounds; busy/uncertain-custody seat cannot close.
-Depends: S9/S10, OPEN 5; consume approved Fleet config, no config rollout.
+Seat creation alone is not complete scaling: first-holder launch/provenance must
+be admitted and wired under OPEN 7 before the seat can become usable.
+Depends: S9/S10, OPEN 5/7; consume approved Fleet config, no config rollout.
 Avoids: C1-C5 and Fleet 1571 files; no unapproved timer/controller enabled.
 
 ### S11b - Class/subject routing to current seat holder (320 WHOLE)
@@ -232,7 +243,8 @@ Avoids: C6 `fleet.js`/`main.js` and shared signer/roster files until S16.
 Files: new H `FleetRoleCommands.cs`; new T(H) `FleetRoleCommandsTests.cs`.
 Tests first: strict worker/successor arguments; no role/seat self-appointment;
 refused versus queued/unconfirmed distinct; no retry/HA fallback after uncertainty.
-Depends: S8/S10, OPEN 2/6. Avoids: C2-C4 roots; no agent command changes policy.
+First-holder arguments stay refused until OPEN 7's distinct admission is wired.
+Depends: S8/S10, OPEN 2/6/7. Avoids: C2-C4 roots; no agent command changes policy.
 
 ### S15 - Fleet Host transport adapter (300 WHOLE, separate Fleet PR)
 Files: proposed new `tools\launch-role-session.ps1` and
@@ -248,7 +260,9 @@ Files: H `Program.cs`, `SessionService.cs`; D `LaunchProvenance.cs`,
 Tests first: each local/remote/CLI ingress reaches receiver's dispatch fence;
 only authorized successor records inherited role; script/HA/legacy paths cannot
 bypass it; unknown outcome never creates another holder or grants answer/trust.
-Depends: S6-S14, OPEN 2/3, C2-C4 release. Avoids: those files until release;
+OPEN 7 must supply distinct first-holder admission/provenance, not successor
+inheritance; test competing first holders and uncertain registration fail closed.
+Depends: S6-S14, OPEN 2/3/7, C2-C4 release. Avoids: those files until release;
 if measured wiring exceeds cap, split ingress and provenance with both disabled.
 
 ### S16b - UI/roster integration and cutover evidence (350 WHOLE)
@@ -269,8 +283,10 @@ and intermediate slices use `Part of`. Verify every Done-when item and amendment
 person control/caps (S1-S4, S12/S13), every receiving host (S6-S8/S16a),
 successor/seat inheritance and routing/scaling (S9-S11), visible audit (S5/S12/S13/
 S16b), one fleet-wide kill (S2/S3 plus all dispatch/continuation paths), and
-person-only boundaries (negative cases throughout). All OPEN rulings, custody
-releases and cross-project/Fleet prerequisites must be resolved and recorded.
+person-only boundaries (negative cases throughout). Scaling also requires OPEN 7's
+first-holder admission/provenance wired and verified at S14/S16a, not just empty
+seats. All OPEN rulings, custody releases and cross-project/Fleet prerequisites
+must be resolved and recorded.
 No source, tests, host configuration, credentials, deployment or live agent
 experiment is changed here. CI/independent receipts and merge judgment remain
 with Quality/Chief; the mandatory author self-review is not a receipt.
