@@ -90,7 +90,15 @@ public sealed class LaneScreensTests
         Assert.Contains("reason=busy idle=false composerEmpty=true footer=turn", lines[0]);
         Assert.Contains("reason=composerNotEmpty idle=true composerEmpty=false footer=idle", lines[1]);
         log.Note("other", null, null, "unreadable");
-        Assert.Contains("reason=other idle=unknown composerEmpty=unknown footer=unreadable", lines[2]);
+        Assert.Contains("reason=screenUnreadable idle=unknown composerEmpty=unknown footer=unreadable", lines[2]);
+    }
+
+    [Theory, InlineData("targetEnded"), InlineData("noBinding")]
+    public void Known_target_failures_keep_their_closed_deferral_cause(string cause)
+    {
+        var lines = new List<string>();
+        new SubmitDeferralLog(clock, lines.Add).Note("t", null, null, cause);
+        Assert.Equal($"submit deferred: target t reason={cause} idle=unknown composerEmpty=unknown footer={cause}", Assert.Single(lines));
     }
 
     [Theory]

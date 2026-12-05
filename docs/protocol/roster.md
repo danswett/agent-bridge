@@ -175,7 +175,7 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   frame listing every machine of the account, online or not, so a count matches the app's.
   A known-only machine uses this socket `online` flag even before it publishes; a held
   record's liveness still takes precedence. Older relays can omit the flag.
-* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig`; a
+* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
   session is `id, node, name, state, since` (`state`: `working`, `waiting`, `idle`, `ending`;
   name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
@@ -203,9 +203,26 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
   Unknown words, nonstrings and duplicate members refuse the record. Hosts send it only when this connection's
   `ready` advertises `rosterDisplayRole`; older peers omit it. It follows existing whole-record stream replacement,
   sharing, byte/session caps and publish cadence; it grants no authority. `name` remains content-gated at read time.
+  Optional machine `health` is sent only when this connection's `ready` advertises
+  `rosterMachineHealthV1` and sharing is on. `hostVersion` and `updateState` each contain
+  only `value` and `observedAt` (ISO 8601). Version is a bounded numeric release version;
+  update state is `current`, `pending` or `failed`, from the locally reporting updater,
+  never its diagnostic text. Unknown fields are absent. Both observations refresh on
+  the existing heartbeat without causing extra publishes; update state observes the
+  last local report only while that app channel is open. This timestamp is the host's
+  reading of held state, not the app report's time. The PWA's signed registry reader
+  accepts health without exposing it in its session projection. `fleet.list` includes health in its per-machine projection
+  (paged or unpaged) only from a matching machine record signed by its pinned, serving,
+  noncolliding roster hostSign key with AcceptHostSign enabled. Offline, replayed or
+  older-than-60-second records and observations are omitted; an observation more than
+  60 seconds ahead is omitted too. Authority and age are rechecked on every page; health is informational, never authorization.
+  The publisher reserves signature room before signing once, retaining health inside
+  its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
-  observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished`, with the bounded types and
+  observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished, startedAt`, with the bounded types and
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
+  `startedAt` is the publishing host's bound process start, UTC whole seconds only;
+  it remains absent when unknown and is preserved by host peer reads, including stale cached rows.
 * **Same account only; memory only.** Records are never logged, never in the roster blob, and
   are dropped when the host's socket closes. `online` is false, and `record` null, when the host
   is gone or has sent nothing for 60 seconds.

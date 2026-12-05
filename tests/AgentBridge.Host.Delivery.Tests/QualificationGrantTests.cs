@@ -11,12 +11,19 @@ public sealed class QualificationGrantTests
     { int next; public override DateTimeOffset GetUtcNow() => times[Math.Min(next++, times.Length - 1)]; }
     internal sealed class Trust : IQualificationTrust
     {
-        public QualificationAccess Access { get; set; } = QualificationAccess.SreCli;
-        public QualificationHostKind HostKind { get; set; } = QualificationHostKind.Disposable;
-        public QualificationBinding Binding { get; set; } = new(new string('a', 40), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+        readonly object gate = new();
+        QualificationTrustSnapshot snapshot = new(QualificationAccess.SreCli, QualificationHostKind.Disposable,
+            new(new string('a', 40), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
             new(42, 100, "200:44:101", 7, @"C:\agent\cli.exe", "1.2", new string('a', 64),
                 @"C:\agent\injector.exe", "2.3", new string('b', 64), KeyPlan.Header),
-            "agent-bridge-qualify:" + new string('a', 64));
+            "agent-bridge-qualify:" + new string('a', 64)));
+        public QualificationTrustSnapshot Capture() { lock (gate) { return snapshot; } }
+        public QualificationAccess Access
+        { get => Capture().Access; set { lock (gate) { snapshot = snapshot with { Access = value }; } } }
+        public QualificationHostKind HostKind
+        { get => Capture().HostKind; set { lock (gate) { snapshot = snapshot with { HostKind = value }; } } }
+        public QualificationBinding Binding
+        { get => Capture().Binding; set { lock (gate) { snapshot = snapshot with { Binding = value }; } } }
     }
 
     internal sealed class Journal : IQualificationGrantJournal
@@ -89,6 +96,147 @@ public sealed class QualificationGrantTests
         Assert.NotNull(run.Consume().Refusal);
         run.Trust.Access = QualificationAccess.SreCli;
         Assert.Null(run.Consume().Refusal);
+    }
+
+    static Run FleetRun()
+    {
+        var run = new Run();
+        run.Trust.HostKind = QualificationHostKind.Fleet;
+        run.Trust.Access = QualificationAccess.OwnerApproval;
+        return run;
+    }
+
+    [Theory]
+    [InlineData(false)][InlineData(true)]
+    public void Reclassification_during_issue_cannot_mint_a_fleet_grant_without_person_approval(bool atTimeCheckpoint)
+    {
+        var run = new Run();
+        Action reclassify = () => run.Trust.HostKind = QualificationHostKind.Fleet;
+        if (atTimeCheckpoint) { run.Journal.TimeRacing = reclassify; }
+        else { run.Journal.Racing = reclassify; }
+        var issued = run.Issue();
+        Assert.NotNull(run.Consume().Refusal);
+        Assert.Equal(QualificationAccess.SreCli, run.Trust.Access);
+        Assert.Equal(QualificationHostKind.Fleet, run.Trust.HostKind);
+        Assert.Equal(QualificationHostKind.Disposable, issued.HostKind);
+        Assert.Equal(issued, Assert.Single(run.Journal.Entries));
+    }
+
+    [Fact]
+    public void A_named_person_approved_fleet_host_consumes_once_and_audits_the_exact_scratch_binding()
+    {
+        var run = FleetRun(); var issued = run.Issue();
+        Assert.Equal(run.Trust.Binding, Assert.Single(run.Journal.Entries).Binding);
+        Assert.Equal(QualificationHostKind.Fleet, issued.HostKind);
+        Assert.NotEqual(Guid.Empty, issued.Binding.Host);
+        Assert.NotNull(run.Consume().Refusal);
+        run.Trust.Access = QualificationAccess.SreCli;
+        var grant = Assert.IsType<QualificationGrant>(run.Consume().Grant);
+        Assert.True(run.Current(grant));
+        Assert.NotNull(run.Consume().Refusal);
+        var original = run.Trust.Binding;
+        run.Trust.Binding = original with { Target = original.Target with { ProcessId = 43 } };
+        Assert.NotNull(run.Consume().Refusal);
+        Assert.False(run.Current(grant));
+        run.Trust.Binding = original;
+        Assert.Null(run.Grants().Revoke(run.Id).Refusal);
+        Assert.False(run.Current(grant));
+        Assert.Equal(new[] { QualificationGrantState.Issued, QualificationGrantState.Consumed, QualificationGrantState.Revoked },
+            run.Journal.Entries.Select(x => x.State));
+    }
+
+    [Theory]
+    [InlineData("host")][InlineData("unnamed")][InlineData("unknown")][InlineData("personal")]
+    [InlineData("disposable")][InlineData("invalidKind")][InlineData("session")][InlineData("run")]
+    public void A_fleet_grant_cannot_authorize_another_host_kind_or_scratch_session(string change)
+    {
+        var run = FleetRun(); run.Issue(); run.Trust.Access = QualificationAccess.SreCli;
+        var b = run.Trust.Binding;
+        if (change == "host") { run.Trust.Binding = b with { Host = Guid.NewGuid() }; }
+        if (change == "unnamed") { run.Trust.Binding = b with { Host = Guid.Empty }; }
+        if (change == "session") { run.Trust.Binding = b with { Target = b.Target with { ProcessId = 43 } }; }
+        if (change == "run") { run.Trust.Binding = b with { Run = Guid.NewGuid() }; }
+        if (change == "unknown") { run.Trust.HostKind = QualificationHostKind.Unknown; }
+        if (change == "personal") { run.Trust.HostKind = QualificationHostKind.Personal; }
+        if (change == "disposable") { run.Trust.HostKind = QualificationHostKind.Disposable; }
+        if (change == "invalidKind") { run.Trust.HostKind = (QualificationHostKind)99; }
+        Assert.NotNull(run.Consume().Refusal);
+        Assert.NotNull(run.Grants().Revoke(run.Id).Refusal);
+        Assert.Single(run.Journal.Entries);
+    }
+
+    [Theory]
+    [InlineData(0)][InlineData(3)][InlineData(99)]
+    public void Unknown_personal_or_unrecognized_host_evidence_never_issues_a_grant(int kind)
+    {
+        var run = FleetRun(); run.Trust.HostKind = (QualificationHostKind)kind;
+        Assert.NotNull(run.Grants().Issue(run.Id, TimeSpan.FromMinutes(1)).Refusal);
+        Assert.Empty(run.Journal.Entries);
+    }
+
+    [Fact]
+    public void Fleet_issue_requires_person_approval_a_named_host_and_a_durable_journal()
+    {
+        var run = FleetRun(); run.Trust.Access = QualificationAccess.SreCli;
+        Assert.NotNull(run.Grants().Issue(run.Id, TimeSpan.FromMinutes(1)).Refusal);
+        run.Trust.Access = QualificationAccess.OwnerApproval;
+        Assert.NotNull(new QualificationGrants(run.Trust, clock: run.Clock).Issue(run.Id, TimeSpan.FromMinutes(1)).Refusal);
+        var binding = run.Trust.Binding;
+        run.Trust.Binding = binding with { Host = Guid.Empty };
+        Assert.NotNull(run.Grants().Issue(run.Id, TimeSpan.FromMinutes(1)).Refusal);
+        Assert.Empty(run.Journal.Entries);
+        run.Trust.Binding = binding; run.Journal.Available = false;
+        Assert.Throws<IOException>(() => run.Grants().Issue(run.Id, TimeSpan.FromMinutes(1)));
+        Assert.Empty(run.Journal.Entries);
+        run.Journal.Available = true; run.Issue(); run.Trust.Access = QualificationAccess.SreCli;
+        run.Journal.Available = false;
+        Assert.Throws<IOException>(() => run.Consume());
+        Assert.Single(run.Journal.Entries);
+    }
+
+    [Fact]
+    public void Fleet_restart_preserves_one_shot_host_scope_and_expiry()
+    {
+        var run = FleetRun(); run.Issue(); run.Trust.Access = QualificationAccess.SreCli;
+        var restored = run.Journal.Restart();
+        var grants = new QualificationGrants(run.Trust, restored, run.Clock);
+        var grant = Assert.IsType<QualificationGrant>(grants.Consume(run.Id, run.Trust.Binding.Target, run.Challenge).Grant);
+        restored = restored.Restart(); grants = new(run.Trust, restored, run.Clock);
+        Assert.NotNull(grants.Consume(run.Id, run.Trust.Binding.Target, run.Challenge).Refusal);
+        Assert.True(grants.IsCurrent(grant, run.Trust.Binding.Target, run.Challenge));
+        run.Trust.HostKind = QualificationHostKind.Disposable;
+        Assert.False(grants.IsCurrent(grant, run.Trust.Binding.Target, run.Challenge));
+        run.Trust.HostKind = QualificationHostKind.Fleet;
+        run.Clock.Advance(TimeSpan.FromMinutes(60));
+        Assert.False(grants.IsCurrent(grant, run.Trust.Binding.Target, run.Challenge));
+        Assert.Equal(QualificationGrantState.Expired, restored.Entries.Last().State);
+    }
+
+    [Theory]
+    [InlineData(false)][InlineData(true)]
+    public void Legacy_journal_entries_without_host_kind_remain_disposable_and_never_authorize_fleet(bool consumed)
+    {
+        var run = new Run(); var original = run.Issue();
+        if (consumed) { original = Assert.IsType<QualificationGrant>(run.Consume().Grant); }
+        var json = JsonSerializer.Serialize(new { original.Id, original.Binding, original.Issued, original.Expires, original.State });
+        using var document = JsonDocument.Parse(json);
+        Assert.False(document.RootElement.TryGetProperty(nameof(QualificationGrant.HostKind), out _));
+        var legacy = Assert.IsType<QualificationGrant>(JsonSerializer.Deserialize<QualificationGrant>(json));
+        Assert.Equal(original.Binding, legacy.Binding);
+        var restored = new Journal { HighWater = run.Journal.HighWater };
+        restored.Entries.Add(legacy);
+        var grants = new QualificationGrants(run.Trust, restored, run.Clock);
+
+        run.Trust.HostKind = QualificationHostKind.Fleet;
+        Assert.NotNull(grants.Consume(run.Id, run.Trust.Binding.Target, run.Challenge).Refusal);
+        Assert.False(grants.IsCurrent(legacy, run.Trust.Binding.Target, run.Challenge));
+        Assert.Equal(legacy, Assert.Single(restored.Entries));
+
+        run.Trust.HostKind = QualificationHostKind.Disposable;
+        var grant = consumed ? legacy
+            : Assert.IsType<QualificationGrant>(grants.Consume(run.Id, run.Trust.Binding.Target, run.Challenge).Grant);
+        Assert.True(grants.IsCurrent(grant, run.Trust.Binding.Target, run.Challenge));
+        Assert.NotNull(grants.Consume(run.Id, run.Trust.Binding.Target, run.Challenge).Refusal);
     }
 
     [Theory]

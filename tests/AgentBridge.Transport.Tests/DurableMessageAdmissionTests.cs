@@ -87,6 +87,25 @@ public class DurableMessageAdmissionTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(31)]
+    [InlineData(33)]
+    public void Impossible_proof_lengths_refuse_without_target_agreement(int length)
+    {
+        using var e = new Example();
+        var target = e.Current.TargetKey!; var calls = 0;
+        using var external = P256KeyPair.FromAgreement(target.Public.ToArray(), peer =>
+        {
+            calls++;
+            return target.Dh(peer);
+        });
+        e.Current = e.Current with { TargetKey = external };
+        e.Proof = new byte[length];
+        e.Refuses("device-proof");
+        Assert.Equal(0, calls);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void Target_agreement_failures_refuse_without_admitting(bool providerThrows)
