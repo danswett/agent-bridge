@@ -94,14 +94,15 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [Theory]
     [InlineData("cobaltwillow", 6)]
     [InlineData("!@#$%^&*", 4)]
-    public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output(string value, int split)
+    [InlineData("orchard7", 4, "PWD")]
+    public void Inherited_credential_values_are_redacted_even_without_the_variable_name_in_output(string value, int split, string suffix = "API_KEY")
     {
-        var name = $"LAUNCH_DIAGNOSTICS_{Guid.NewGuid():N}_API_KEY";
+        var name = $"EXIT_{Guid.NewGuid().ToString("N")[..8]}_{suffix}";
         try
         {
             Environment.SetEnvironmentVariable(name, value);
             var spec = new StartSpec("fixture.exe", [], app);
-            var output = $"{value}\n{value[..split]}\n{value[split..]}\nx{value.ToUpperInvariant()}y\n"
+            var output = $"{name}={value}\n{value}\n{value[..split]}\n{value[split..]}\nx{value.ToUpperInvariant()}y\n"
                 + $"prefix{value[..split]}\n{value[split..]}suffix\nnormal failure";
             var result = LaunchExitDiagnostics.Describe((5, output),
                 LaunchExitDiagnostics.PrivateOutput(spec));
@@ -130,6 +131,9 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [InlineData("password:  hunter2 failed to login", "hunter2", 11)]
     [InlineData("Authorization: Basic YWxpY2U6b3J rejected by server", "YWxpY2U6b3J", 21)]
     [InlineData("abcdefghijklmnopqrst\nprivate-model", "private", 20, "private-model")]
+    [InlineData("DB_PWD=orchard7 rejected by server", "orchard7", 10)]
+    [InlineData("prefixprivatewordsuffix", "privateword", 0, "privateword")]
+    [InlineData("prefixprivatewordsuffix", "privateword", 16, "privateword")]
     public async Task Wrapped_credentials_are_redacted_before_result_and_log_publication(string output, string continuation, int columns = 0, string prompt = "")
     {
         output += columns > 0 ? "\n\nnormal failure" : "\nnormal failure";

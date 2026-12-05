@@ -22,7 +22,7 @@ internal static partial class LaunchExitDiagnostics
         output = PrivateKey.Replace(output, "[redacted]");
         output = OrphanPrivateKeyEnd.Replace(output, "[redacted]");
         output = UrlCredentials().Replace(output, "$1[redacted]@");
-        foreach (var value in privateOutput.Values.OrderByDescending(value => value.Length))
+        foreach (var value in privateOutput.Values.Concat(privateOutput.Words.Where(word => word.Length >= 3)).OrderByDescending(value => value.Length))
         { output = Regex.Replace(output, Wrapped(value), "[redacted]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant); }
         output = SensitiveRows.Replace(output, "[redacted]");
         output = Words.Replace(output, m => privateOutput.Words.Concat(privateOutput.Values).Any(word =>
@@ -42,7 +42,7 @@ internal static partial class LaunchExitDiagnostics
     static readonly string KeyEnd = Wrapped("-----END ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY-----");
     static readonly Regex PrivateKey = new(Wrapped("-----BEGIN ") + @"[A-Z \n\u2028\u2029]*" + Wrapped("PRIVATE KEY-----") + @"[\s\S]*?(?:" + KeyEnd + "|$)");
     static readonly Regex OrphanPrivateKeyEnd = new(@"\A[\s\S]*?" + KeyEnd);
-    static readonly Regex Sensitive = new(string.Join('|', "token|secret|password|passwd|authorization|credential|api.key|private.key|connection.string|bearer|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-".Split('|')
+    static readonly Regex Sensitive = new(string.Join('|', "token|secret|password|passwd|pwd|authorization|credential|api.key|private.key|connection.string|bearer|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-".Split('|')
         .Select(value => Wrapped(value).Replace(@"\.", ".?", StringComparison.Ordinal))) + @"|[A-Za-z0-9+/=_-](?:\u2028*[A-Za-z0-9+/=_-]){47,}",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     // Captured padding is ambiguous: sensitive rows own continuations until a blank row.
