@@ -12,8 +12,8 @@ public sealed class RelayQueueException(string code) : Exception("Relay message 
     public string Code => code;
 }
 
-// Inert storage foundation: callers must authenticate admission and durable host acknowledgements.
-// No socket handler, background worker, default backend or DI registration activates this queue.
+// Storage foundation: callers must authenticate admission and durable host acknowledgements.
+// Defaults-off message ingress owns custody; no background delivery worker is activated.
 // One account document makes cross-mailbox admission atomic, including on different replicas.
 // Permanent request bindings still consume document space after receipt retention expires.
 public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQueue> log,
@@ -68,13 +68,19 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
                     new(e.Request, e.SenderHost, e.Principal, e.Session, e.Capsule!.ToArray()), e.AcceptedAt)).ToArray();
         }, ct);
 
+    internal bool IsExpired(Delivery delivery) => IsExpired(delivery.AcceptedAt, clock.GetUtcNow());
+
     // The host argument must be the acknowledging socket's authenticated device, not message input.
     public Task<Receipt> AcknowledgeAsync(string account, string host, Guid request, CancellationToken ct = default) =>
+        AcknowledgeAsync(account, host, request, null, ct);
+
+    public Task<Receipt> AcknowledgeAsync(string account, string host, Guid request, string? session, CancellationToken ct = default) =>
         ChangeAsync(account, host, entries =>
         {
             var index = entries.FindIndex(e => e.TargetHost == host.ToLowerInvariant() && e.Request == request);
             if (index < 0) { throw new RelayQueueException("not-found"); }
             var entry = entries[index];
+            if (session is not null && entry.Session != session) { throw new RelayQueueException("request-conflict"); }
             if (entry.State != Queued) { return (ReceiptFor(entry), false); }
             // Preserve the digest and binding after retirement so an old UUID cannot acquire new text.
             entries[index] = entry with { Capsule = null, State = DeliveredToHost, TerminalAt = clock.GetUtcNow() };
@@ -104,7 +110,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             foreach (var delivery in heads)
             {
                 ct.ThrowIfCancellationRequested();
-                if (IsExpired(delivery.AcceptedAt, clock.GetUtcNow())) { continue; }
+                if (IsExpired(delivery)) { continue; }
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5), clock);
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
                 try

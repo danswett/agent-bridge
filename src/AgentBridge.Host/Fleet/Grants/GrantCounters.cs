@@ -151,9 +151,9 @@ public sealed class GrantCounters(GrantStore store, TimeProvider? time = null)
             return (state with { Reservations = reservations.ToArray() }, new(GrantCounterProblem.None));
         }, auditGrant: grant);
 
-    internal static GrantStore.State HoldTree(GrantStore.State state, StopTarget target, bool pending)
+    internal static GrantStore.State HoldTree(GrantStore.State state, StopTarget target, bool pending, DateTimeOffset now)
     {
-        var counters = state.Counters ?? new GrantCounterState(DateTimeOffset.UtcNow, []);
+        var counters = state.Counters ?? new GrantCounterState(now, []);
         var targets = (counters.RecoveryTargets ?? []).Where(t => t != target).ToArray();
         if (pending && targets.Length >= MaxRequests) { throw new InvalidOperationException("refused: recovery holds are full"); }
         // A reservation may not bind until registration arrives after recovery or a restart.

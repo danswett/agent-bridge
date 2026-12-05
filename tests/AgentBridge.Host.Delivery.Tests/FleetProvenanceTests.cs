@@ -22,6 +22,7 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Bound(request, Session, Process);
         var reopened = Open();
         Assert.Equal(fleet, reopened.IsFleetWorker(Session, Process));
+        Assert.Equal(fleet, reopened.IsAgentLaunched(Session, Process));
         Assert.False(reopened.IsFleetWorker(Guid.NewGuid().ToString(), Process));
         Assert.False(reopened.IsFleetWorker(Session, Process with { Id = 701 }));
         Assert.False(reopened.IsFleetWorker(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
@@ -165,8 +166,10 @@ public sealed class FleetProvenanceTests : IDisposable
     public void Missing_or_corrupt_launch_records_never_grant_fleet_authority()
     {
         Assert.False(Open().IsFleetWorker(Session, Process));
+        Assert.False(Open().IsAgentLaunched(Session, Process));
         File.WriteAllText(Path, "{");
         Assert.Throws<InvalidOperationException>(() => Open().IsFleetWorker(Session, Process));
+        Assert.Throws<InvalidOperationException>(() => Open().IsAgentLaunched(Session, Process));
     }
 
     [Fact]
@@ -174,7 +177,7 @@ public sealed class FleetProvenanceTests : IDisposable
     {
         var request = Guid.NewGuid();
         var store = Open();
-        store.Preparing(request, Session, depth: 1, scope: "read+reply+launch", agentOrigin: true);
+        store.Preparing(request, Session, "fleet", depth: 1, scope: "read+reply+launch", agentOrigin: true);
         store.Bound(request, Session, Process);
         Assert.True(store.HoldRecoveryTree(Session, Process, true));
         var reopened = Open();
@@ -182,6 +185,8 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.True(Open().IsAgentLaunched(Session, Process));
         Assert.Equal("read+reply+launch", Open().ScopeOf(Session));
         Assert.Throws<InvalidOperationException>(() => Open().Preparing(request, Session));
+        Assert.Throws<InvalidOperationException>(() => Open().Preparing(Guid.NewGuid(), Session, "fleet", supersedes: true));
+        Assert.Contains("1 live", Open().ReserveFleet(Guid.NewGuid(), "next", null, new(10, 1), DateTimeOffset.UtcNow, _ => null));
     }
 
     [Theory]
@@ -200,5 +205,20 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.False(Open().IsAgentLaunched(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
         store.Preparing(Guid.NewGuid(), Session, depth: 1);
         Assert.False(Open().AgentOriginKept(Session));
+    }
+
+    [Fact]
+    public void Rebinding_preserves_person_launch_scope_and_recovery_hold_for_non_fleet_agent_origin()
+    {
+        var request = Guid.NewGuid();
+        var store = Open();
+        store.Preparing(request, Session, depth: 1, scope: "read+reply+launch", agentOrigin: true);
+        store.Bound(request, Session, Process);
+        Assert.True(store.HoldRecoveryTree(Session, Process, true));
+        var reopened = Open();
+        reopened.Bound(request, Session, Process);
+        Assert.True(Open().IsAgentLaunched(Session, Process));
+        Assert.Equal("read+reply+launch", Open().ScopeOf(Session));
+        Assert.Throws<InvalidOperationException>(() => Open().Preparing(request, Session));
     }
 }

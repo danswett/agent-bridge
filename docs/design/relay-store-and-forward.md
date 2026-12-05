@@ -21,7 +21,7 @@ The first storage cut reuses `IRosterStore`'s conditional-write contract, not
 the roster's delayed writer or its container/lifecycle policy.
 
 A logical mailbox holds one account/target-host pair, with session addresses
-inside it. The inert v2 store co-locates an account's mailboxes in one conditional
+inside it. The v2 store co-locates an account's mailboxes in one conditional
 document: storage names hash the account under `messages/v2/`, and each entry
 binds its canonical target host. One CAS atomically checks account-wide capacity
 and accepts a message, so different target mailboxes cannot race past the ceiling.
@@ -84,6 +84,10 @@ and lite operations retain their contracts.
 1. Sender submits `message-put` with request id, exact target host/session and
    capsule. After the conditional storage commit, `message-result` says
    `queued`. Retrying an identical request returns its existing receipt.
+   Success and refusal results include the validated, lowercase target `host`
+   and `request`, so equal UUIDs in different mailboxes remain distinguishable.
+   A missing or invalid target produces a null `host`, never an unchecked echo.
+   Results include `reason` only when the stored receipt has one, such as `expired`.
 2. A capable host subscribes after its durable lane adapter is attached.
    The replica holding that subscription reads the shared mailbox immediately
    and reconciles it periodically while the host stays connected, at a bounded
@@ -91,6 +95,7 @@ and lite operations retain their contracts.
    Shared storage alone does not wake another replica's process-local socket:
    accepting on A must not require the host on B to reconnect. Each reconciliation
    forwards the oldest queued entry of each target session as `message-deliver`.
+   After approval awaits, each offer rechecks expiry using the queue's clock and TTL.
    Subscription/reconnect restarts reconciliation; optional cross-replica
    notifications may accelerate it but never replace periodic storage reads.
    Missing acknowledgements trigger bounded-backoff retransmission, not failure.
@@ -199,6 +204,17 @@ relay control handlers and subscription/reconnect reconciliation worker;
 host adapter above the landed durable lane; sender/key discovery and receipt
 lookup; then TTL/bounds, roster/ended-seat handling and rollout. Each PR stays
 below 400 whole lines.
+The `RelayMessageQueue` and inert per-socket `RelayMessageHandlers` cores are
+implemented, including periodic shared-store reconciliation and bounded retry.
+Defaults-off `Relay:Messages:Enabled` now wires put-only socket ingress: an enforce-mode
+signed roster must currently approve both authenticated sender and target as hosts.
+`Relay:Messages:AccountUrl`, `Container` (default `messages`) and optional
+`ManagedIdentityClientId` configure a dedicated Azure store; enabling without a
+store fails startup, never falls back to memory. Only tests inject shared storage.
+Ingress checks capsule framing, commits before returning a receipt, and refuses
+subscribe/ack. It does not authenticate encrypted sender evidence or advertise
+`agentStoreForwardV1`. Production admission/evidence/key policy, forward-until-durable-host-ack,
+sender status, successor routing and worker lifecycle wiring remain deferred.
 Do not advertise the capability until all required production pieces exist.
 Mixed versions explicitly report unsupported; never downgrade an accepted
 durable message to legacy immediate typing or ask the sender to resend a new id.

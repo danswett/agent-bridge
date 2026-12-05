@@ -117,30 +117,49 @@ public sealed class GrantCountersTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Recovery_target_holds_are_exact_and_only_proven_tree_exit_releases_late_bound_quota(bool abandoned)
+    [InlineData(false, false, "start")]
+    [InlineData(true, false, "pid")]
+    [InlineData(false, false, "session")]
+    [InlineData(true, true, "start")]
+    [InlineData(false, true, "pid")]
+    [InlineData(true, true, "session")]
+    public void Recovery_target_holds_are_exact_and_only_proven_tree_exit_releases_late_bound_quota(bool abandoned, bool commit, string changed)
     {
         var grant = Issue(new(4, 4, 1));
         var request = Reserve(Open(), grant).Reservation!.Request;
         if (abandoned) { Assert.True(Open().Abandon(request, false).Accepted); }
         var target = Target();
         void Hold(bool pending) => Assert.True(Store().Transaction(state =>
-            (GrantStore.Next(GrantCounters.HoldTree(state, target, pending), grant.Id, "grant.update"),
+            (GrantStore.Next(GrantCounters.HoldTree(state, target, pending, clock.GetUtcNow()), grant.Id, "grant.update"),
                 new(GrantStoreProblem.None)), allowNew: false).Usable);
         Hold(true);
+        if (commit) { Assert.True(Open().Commit(request, target).Accepted); Assert.Equal(1, Open().Read(grant.Id, 1).Usage!.Live); }
         Assert.True(Open().Reconcile(grant.Id, _ => new(target), _ => new(GrantProcessStatus.Exited)).Accepted);
         Assert.Equal(GrantCounterProblem.Live, Reserve(Open(), grant).Problem);
         Hold(false);
         Assert.True(Open().Reconcile(grant.Id, _ => new(null), _ => new(GrantProcessStatus.Exited)).Accepted);
         Assert.True(Reserve(Open(), grant).Accepted);
-        // A hold for a different process instance must not pin this reservation.
+        // A hold for a different session or process instance must not pin this reservation.
         target = Target();
         Hold(true);
-        Assert.True(Open().Reconcile(grant.Id, _ => new(target with
-            { ProcessInstance = target.ProcessInstance with { StartedAt = target.ProcessInstance.StartedAt.AddTicks(1) } }),
-            _ => new(GrantProcessStatus.Exited)).Accepted);
+        var different = changed == "session" ? target with { Session = Guid.NewGuid().ToString() }
+            : target with { ProcessInstance = changed == "pid" ? target.ProcessInstance with { Pid = 100 }
+                : target.ProcessInstance with { StartedAt = target.ProcessInstance.StartedAt.AddTicks(1) } };
+        Assert.True(Open().Reconcile(grant.Id, _ => new(different), _ => new(GrantProcessStatus.Exited)).Accepted);
         Assert.True(Reserve(Open(), grant).Accepted);
+    }
+
+    [Fact]
+    public void A_recovery_hold_created_before_reservation_uses_the_supplied_counter_clock()
+    {
+        var grant = Issue(new(2, 2, 1));
+        var target = Target();
+        Assert.True(Store().Transaction(state =>
+            (GrantStore.Next(GrantCounters.HoldTree(state, target, true, clock.GetUtcNow()), grant.Id, "grant.update"),
+                new(GrantStoreProblem.None)), allowNew: false).Usable);
+        Assert.True(Reserve(Open(), grant).Accepted);
+        Assert.True(Open().Reconcile(grant.Id, _ => new(target), _ => throw new Exception("held target must not be inspected")).Accepted);
+        Assert.Equal(GrantCounterProblem.Live, Reserve(Open(), grant).Problem);
     }
 
     [Fact]

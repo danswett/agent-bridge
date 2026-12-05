@@ -133,6 +133,15 @@ internal sealed class LaunchProvenance
         }
     }
 
+    public bool Matches(Guid request, string session, SessionProcess process)
+    {
+        lock (gate)
+        {
+            Check();
+            return origins.TryGetValue(request, out var origin) && origin.Session == session && origin.Process == process;
+        }
+    }
+
     public bool Contains(string session, SessionProcess? process)
     {
         lock (gate)

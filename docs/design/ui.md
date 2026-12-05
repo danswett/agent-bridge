@@ -1827,6 +1827,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   cancels it in flight; a wheel event that raises no view change lets go after 250 ms (#4243). A wheel
   turned toward the edge the view is already at (down at the end) leaves the pin and the view alone, so a
   reply streaming in is still followed (#4313).
+  A downward wheel at a pinned end retains that direction until its final view event or the same
+  250 ms lapse: a delayed backward SDK landing (including 20 px with no extent change) is not a reader
+  retreat. It keeps the pin and is corrected even under the pointer; scrolling away, pressing the
+  scrollbar or requesting navigation cancels that intent immediately (#4243). Another downward notch
+  before the correction settles retains the end destination while still waiting out its scrolling hold.
   The person's own scroll landing on the very end (wheel, arrow, key) re-engages the pin (#4243).
   End-following also waits while a finger is down or a mouse button or pen is pressed in the
   conversation, then follows the latest measured end when the last hold ends, if still pinned;
@@ -2191,6 +2196,12 @@ machine, online ones first, then the account's offline machines (#213):
   start (#1064). The host's reason
   is never on the row: it is the line's tooltip and its accessible description, both reasons
   where there are two. No device id on the row.
+  In Windows, the count and Running both say "Not confirmed yet" until a connected,
+  online machine has a complete snapshot confirmed after any connection loss or event gap,
+  with no discovery hold. This applies to this machine too; retained counts are not current
+  measurements. A hold makes the count unknown immediately without showing "Discovery held"
+  or its reason before the existing two-minute threshold. Confirmed zero keeps "0 sessions"
+  on line 2 and "No sessions running" in Running; positive counts keep their existing words.
 - **Inside the row, under its two lines, in its text column:** the machine's updates (what its
   app found, how the last update ended, Check and Install) and, for an offline machine, Forget.
   Its update line shows a "Needs you" line from the host (#800) in any phase, in the host's words.
@@ -2198,6 +2209,10 @@ machine, online ones first, then the account's offline machines (#213):
   "Update ready · waiting for a question to be answered", never "answer at the machine".
   Actions use small secondary buttons, except the primary Update now. Check for updates, for
   every machine at once, sits under the rows in the same column.
+- **Windows Host version (#5023):** a read-only detail inside the row, outside its two-fact
+  summary. "Host version: *reported value*" preserves the current hello's value as plain text.
+  An empty value says "Host version: Not reported"; disconnected, offline, discovery-held or
+  snapshot-unconfirmed evidence says "Host version: Not confirmed yet", never a cached version.
 - **PWA update block (#2187):** one glyph and status line, one text2 "Checked 36 min ago"
   line when known, then a 44 px secondary **Check now** button, never a link. Status reads
   "Up to date · *version*", "Update available · *version* (running *version*)", "Checking…",
@@ -2842,7 +2857,12 @@ Collaboration (§6.7) keeps its own section, after Accounts, whose Devices it fo
     list can't be read.
 - **Dev Box keep-awake** is shown only on a Dev Box, Off by default, with its consequence on
   its row ("Signs in with az login · an awake Dev Box keeps billing").
-- **Workspaces and trust** is **Parked (#699)**, except its two answer toggles, which ship
+- **Workspaces and trust** remains mostly **Parked (#699)**. **Project folders > Add folder...**
+  now uses the local Windows folder picker and an explicit **Approve folder** confirmation
+  (Cancel default), showing the full path, optional label and exact-folder scope. It calls
+  the existing person-only backend; no remote approval, automatic restart or CLI trust is
+  implied. Saved approvals require a safe host restart and reloading launch choices.
+  Listing/removal and subfolder scope remain parked. Its two answer toggles ship
   today on Settings' page: "Let this app and my devices approve Copilot permission prompts",
   On by default, and "Answer folder-trust questions from my devices", Off by default. The
   rest of this item is the parked design, kept for when #699 resumes: four groups, each a

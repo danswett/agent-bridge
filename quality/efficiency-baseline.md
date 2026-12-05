@@ -13,7 +13,8 @@ inaccessible targets report `unavailable.process` with an explicit-ID hint, whil
 other targets continue. The original single-dash parameter names remain accepted
 as case-insensitive aliases; recovery hints use the native double-dash options.
 A following option is rejected as a missing value, never used as an output filename. `out/` is already
-ignored. Results can contain machine
+ignored. Each normalized option may appear only once, including native/alias combinations;
+repeats are refused before opening output, discovering processes or sampling. Results can contain machine
 names and executable versions: review before publishing; do not commit captures.
 
 Schema: [efficiency-baseline.schema.json](efficiency-baseline.schema.json), version 1.

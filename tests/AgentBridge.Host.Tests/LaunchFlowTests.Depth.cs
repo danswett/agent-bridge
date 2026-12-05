@@ -44,6 +44,18 @@ public sealed partial class LaunchFlowTests
             .IsAgentLaunched(FleetId, source.ProcessOf(FleetId)));
     }
 
+    [Fact]
+    public async Task A_proven_agent_origin_survives_a_real_resume_and_restart()
+    {
+        Resumable(FleetId, app, "Earlier");
+        EarlierDepths("1,\"agentOrigin\":true");
+        var launcher = Launcher(Config(c => c with { ResumeCount = 0 }));
+        var result = await launcher.ResumeAsync(new ResumeAsk(FleetId, AgentKind.Copilot,
+            new RestoreLaunch("copilot", "App", null, null, null, null, null, LaunchProtocol.Ask), RestoreRecorder.RestorePrincipal));
+        Assert.True(result.Outcome == LaunchOutcome.Started, result.Reason);
+        Assert.True(new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).AgentOriginKept(FleetId));
+    }
+
     [Theory]
     [InlineData("phone")]
     [InlineData("home-assistant")]

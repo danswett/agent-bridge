@@ -58,12 +58,18 @@ across reconciliation and host restarts, released only after proven tree exit in
 operation. Root-only exit never clears a hold; unresolved holds can persist indefinitely.
 Recovery also persists an exact-target hold for reservations not yet bound to a process;
 late registration or commit cannot let root-only reconciliation release their live quota.
-Losing the root from discovery during the graceful wait or final tree check remains unconfirmed and never
-authorizes termination after a failed fence.
+Without held-handle exit proof, losing the root from discovery during the graceful wait
+or final tree check remains unconfirmed and never authorizes termination after a failed fence.
 Grant, provenance,
 process identity, exclusions and question/trust protections are rechecked before
 termination. Healthy working sessions still require a person; this adds no confirm
-token and never recovers a person-started session.
+token and never recovers a person-started session. A held handle proving the root
+exited permits child cleanup after discovery removes it, but only after rechecking
+the original identity, grant, provenance, workspace, exclusions and safety fences.
+Once the recovery intent is durable, any later denial is unconfirmed and retains
+the holds, even if a final fence suppresses all typing. Holds may then persist
+without a process action; they are not rolled back because an earlier uncertain
+recovery may already depend on them.
 
 ## Request ids
 

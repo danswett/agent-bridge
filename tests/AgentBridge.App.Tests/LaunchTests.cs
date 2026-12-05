@@ -544,11 +544,27 @@ public sealed class LaunchTests : IAsyncLifetime
         options = options with { Workspaces = [], Resumable = [] };
         await launch.RefreshAsync();
 
-        Assert.Equal("No folder on Test PC is approved for launching yet. At the machine, run: agent-bridge-host workspace add <folder>", launch.Note);
+        Assert.Equal($"No folder on Test PC is approved for launching yet. Use {LaunchViewModel.ApproveHint}.", launch.Note);
         Assert.True(launch.NoteWarns);
         ui.Post(launch.Launch);
-        Assert.Equal("Not launched: no workspace is approved on this machine yet; approve one at the machine (agent-bridge-host workspace add <folder>).", launch.Problem);
+        Assert.Equal($"Not launched: no workspace is approved on this machine yet; use {LaunchViewModel.ApproveHint}.", launch.Problem);
         Assert.Empty(Sent());
+    }
+
+    [Fact]
+    public async Task A_non_Windows_machine_keeps_its_local_workspace_approval_route()
+    {
+        await connection.DisposeAsync();
+        host.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo("host-id", "Test PC", "linux", "0.1.0"), [.. host.Capabilities]));
+        connection = host.Connect(ui);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "reconnected");
+        main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel());
+        launch = new LaunchViewModel(main, ui);
+        options = options with { Workspaces = [], Resumable = [] };
+        launch.Opened();
+        await launch.RefreshAsync();
+        Assert.Contains("workspace add", launch.Note);
+        Assert.DoesNotContain("Windows app", launch.Note);
     }
 
     [Fact]

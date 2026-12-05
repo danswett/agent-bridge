@@ -32,6 +32,7 @@ public interface IHeldProcess : IDisposable
 {
     int Id { get; }
     DateTimeOffset StartedAt => default;
+    bool RootExited => false;
 
     // True once the process has exited; false if it is still running after timeout.
     Task<bool> WaitForExitAsync(TimeSpan timeout);
@@ -145,12 +146,13 @@ public sealed class StopService : ISessionStopper
 
     public Task<StopResult> StopAuditedAsync(StopRequest request, Func<int, DateTimeOffset, bool>? beforeDispatch,
         CancellationToken cancellationToken = default, string? principal = null, Action? onConflict = null,
-        Action? onReplay = null, bool personConfirmation = true, bool fleetRecovery = false)
+        Action? onReplay = null, bool personConfirmation = true, bool fleetRecovery = false,
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
         if (!personConfirmation && request.Confirm is not null) { return Task.FromResult(Refused("person-required")); }
         if (fleetRecovery && (personConfirmation || beforeDispatch is null)) { return Task.FromResult(Refused("person-required")); }
-        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery), result =>
+        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch), result =>
             log($"end {key.ToString()[..8]} for {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Forced == true ? " (terminated)" : "")}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
             owner: (principal, request.Id), foreign: () =>
             {
@@ -159,7 +161,8 @@ public sealed class StopService : ISessionStopper
             }, repeated: onReplay is null ? null : result => { onReplay(); return result; });
     }
 
-    async Task<StopResult> EndAsync(StopRequest request, Guid key, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery)
+    async Task<StopResult> EndAsync(StopRequest request, Guid key, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch)
     {
         Session session;
         int processId;
@@ -218,7 +221,7 @@ public sealed class StopService : ISessionStopper
         StopResult result;
         try
         {
-            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery); }
+            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch); }
             catch (Exception e)
             {
                 log($"end of {Short(session.Id)} (pid {processId}) failed part way: {e.Message}");
@@ -255,21 +258,24 @@ public sealed class StopService : ISessionStopper
     // that was idle when it arrived is checked again once the typing turn is taken, which can
     // be a while if another session is being typed into: a session that has started working
     // or asking meanwhile needs a second press like any other.
-    async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery)
+    async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch)
     {
-        StopResult AfterDispatch(StopResult refusal) => fleetRecovery
-            && (refusal.Outcome == StopOutcome.Stale || source.GetForStop(session.Id) is null)
-                ? Failed("still-running") : refusal;
-        StopResult? CheckAgent()
+        StopResult? CheckAgent(bool rootExited = false)
         {
-            if (beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
+            var authorize = rootExited ? beforeTreeDispatch : beforeDispatch;
+            if ((rootExited && authorize is null) || authorize?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
             if (probe.Active() is { } changed) { return Refused(changed); }
-            if (source.Held is not null || source.GetForStop(session.Id) is not { } current
+            var current = source.GetForStop(session.Id) ?? (rootExited ? session : null);
+            if (source.Held is not null || current is null
                 || (fleetRecovery ? !Recoverable(current) : current.Status != SessionStatus.Idle))
             { return new(StopOutcome.Confirm, "person-required"); }
             if (ConfirmationHint(current, unaged: true, recovery: fleetRecovery) is not null) { return new(StopOutcome.Confirm, "person-required"); }
-            if (source.ProcessOf(session.Id) is not { StartedAt: { } bound } instance || instance.Id != pid || !Same(bound, startedAt)
-                || processes.GetAgentProcesses(current.Agent).FirstOrDefault(p => p.Id == pid) is not { StartedAt: { } live } || !Same(live, startedAt))
+            var instance = source.ProcessOf(session.Id);
+            var live = processes.GetAgentProcesses(current.Agent).FirstOrDefault(p => p.Id == pid);
+            if (instance is null ? !rootExited : instance.Id != pid || instance.StartedAt is not { } bound || !Same(bound, startedAt))
+            { return Stale("the session's process has changed"); }
+            if (live is null ? !rootExited : live.StartedAt is not { } at || !Same(at, startedAt))
             { return Stale("the session's process has changed"); }
             return null;
         }
@@ -278,8 +284,8 @@ public sealed class StopService : ISessionStopper
         // Gone between the press and now: what the press asked for has happened.
         if (opened.Process is not { } held)
         {
-            if (!personConfirmation && beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
             if (fleetRecovery) { return Failed("still-running"); }
+            if (!personConfirmation && beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
             return Ended(false);
         }
         Task? pendingWorker = null;
@@ -313,9 +319,9 @@ public sealed class StopService : ISessionStopper
                 }
                 if (personConfirmation && beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
                 await SetEndingAsync(session.Id, true);
-                if (!personConfirmation && CheckAgent() is { } agentRefusal) { return agentRefusal; }
                 if (fleetRecovery && held.CaptureTree() is { Complete: false } capture)
                 { log($"end of {Short(session.Id)} could not bind its tree: {capture.Diagnostic}"); return Failed("still-running"); }
+                if (!personConfirmation && CheckAgent() is { } agentRefusal) { return agentRefusal; }
                 if (ownsTyping && !asking)
                 {
                     InjectionResult typing;
@@ -347,7 +353,8 @@ public sealed class StopService : ISessionStopper
             finally { if (ownsTyping && pendingWorker is null) { gate.DoneTyping(); } }
 
             var remaining = options.Grace - options.Time.GetElapsedTime(began);
-            if ((typed || fleetRecovery) && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero))
+            if ((typed || fleetRecovery) && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero)
+                && (!fleetRecovery || pendingWorker is null && gate.WorkerProof() is null))
             {
                 log($"ended {Short(session.Id)}: exited cleanly (pid {pid})");
                 return Ended(false);
@@ -357,8 +364,8 @@ public sealed class StopService : ISessionStopper
                 return Failed($"{started}, so the host stopped short of terminating the session; check at the machine");
             }
             // An agent cannot confirm interrupting work that began during the graceful wait.
-            if (!personConfirmation && CheckAgent() is { } terminationRefusal)
-            { return AfterDispatch(terminationRefusal); }
+            if (!personConfirmation && CheckAgent(fleetRecovery && held.RootExited) is { } terminationRefusal)
+            { return fleetRecovery && (typed || pendingWorker is not null) ? Failed("still-running") : terminationRefusal; }
             // A failed injector worker, this stop's or an earlier delivery's, may still be typing:
             // terminating would let the id pass to another process it could type into.
             if (pendingWorker is not null || gate.WorkerProof() is not null)
@@ -368,12 +375,12 @@ public sealed class StopService : ISessionStopper
                 return Failed("a typing attempt may still be running, so the host kept the session's process held and did not end it; check at the machine");
             }
             StopResult? treeRefusal = null;
-            bool Authorized() { treeRefusal = CheckAgent(); return treeRefusal is null; }
+            bool Authorized() { treeRefusal = CheckAgent(held.RootExited); return treeRefusal is null; }
             var tree = fleetRecovery ? held.TerminateTree(Authorized) : null;
             var refused = fleetRecovery ? tree!.Diagnostic : held.Terminate();
-            if (treeRefusal is not null) { return AfterDispatch(treeRefusal); }
+            if (treeRefusal is not null) { return typed ? Failed("still-running") : treeRefusal; }
             if (refused is not null) { log($"end of {Short(session.Id)} (pid {pid}) could not terminate: {refused}"); }
-            if (await held.WaitForExitAsync(options.TerminateWait) && (!fleetRecovery || tree!.Complete))
+            if (await held.WaitForExitAsync(options.TerminateWait) && (!fleetRecovery || tree!.Complete && gate.WorkerProof() is null))
             {
                 log($"ended {Short(session.Id)}: {(typed ? $"did not exit within {options.Grace.TotalSeconds:0} s; " : "")}terminated pid {pid}");
                 return Ended(true);
