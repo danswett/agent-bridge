@@ -92,7 +92,6 @@ public sealed partial class SettingsViewModel : Observable
 
     public SettingsViewModel(HostConnection host, HostManager manager, IUpdater updater, IAppAtSignIn appAtSignIn, Func<AppPreferences> prefs, Action<AppPreferences> savePrefs, string appVersion, string defaultRelay, bool relayEditable = true, TimeProvider? time = null)
     {
-        clock = time ?? TimeProvider.System;
         this.host = host;
         ScriptCredentials = new ScriptCredentialsModel(host);
         this.manager = manager;

@@ -17,8 +17,8 @@ namespace AgentBridge.App.Core;
 //   goes quiet installs anyway after WaitAtMost (and ReturnGrace after the machine last stopped
 //   refusing), over a turn running, but never while a question waits or whether one does cannot
 //   be told: the update stops the host, and the question must not be stranded (Product's rule).
-//   It says "Needs you" instead. All of it only inside the update window, 02:00-05:00 Pacific Time by default (#4468),
-//   as the host's heal (HealHostAsync); a person's press is never held by the window.
+//   It says "Needs you" instead. Downloaded updates do not wait for the host recovery window;
+//   the person's explicit hold still applies.
 // "Download updates automatically", on by default, per profile beside "Include pre-releases",
 // checks on start and every half hour; a release it finds is downloaded at once. A download that fails is tried again in the background, more rarely each time
 // (ObservedUpdater.HoldAfter), and never ends the app. A release that has waited longer than
@@ -61,11 +61,11 @@ namespace AgentBridge.App.Core;
 //
 // Update now (#1159, docs/protocol/v1-update.md, Going): an Install whose press the host verified
 // as signed by the person, carrying what they confirmed it may go over. It is refused at once as an
-// Install is, then found, downloaded and checked; it waits for a Codex usage check to end
-// (usage-check, at most UsageCheckAtMost), but never for IdleFor or the backstop; then the host is
+// Install is, then found, downloaded and checked without waiting for usage probes, IdleFor or
+// the backstop; then the host is
 // asked to leave (host.update.depart), which takes #805's quiet lease and compares what is busy with
-// the confirmation. Sent back by it, the download is kept and the press waits for the next quiet
-// moment (SettleFor). It lives 15 minutes from its signature, then is dropped expired, the release
+// the confirmation. If the host cannot commit, the press ends with its exact refusal and the
+// download is kept for a fresh press. It lives 15 minutes from its signature, then is dropped expired, the release
 // still offered. How it ended carries a code (UpdateResult.Code), and why it waits one too
 // (UpdateState.WaitingCode). UpdateReporter tells the host this app carries it.
 public sealed class AutoUpdater
@@ -434,7 +434,7 @@ public sealed class AutoUpdater
 
     string? Skipping(DateTimeOffset now) =>
         BetweenTurns && Asked(UpdateAskKind.Install) is null && Ready is not null && lastWhyNot is null && foundAt is not null
-            && now >= ForcedAt(now) && InUpdateWindow(now) && BackstopHeld() == QuestionWaits ? QuestionLine : null;
+            && now >= ForcedAt(now) && !prefs().InstallHold && BackstopHeld() == QuestionWaits ? QuestionLine : null;
 
     string Busyness()
     {
@@ -445,7 +445,7 @@ public sealed class AutoUpdater
         }
         // Install between turns: the update window, the gap settling, or the backstop's time.
         var now = time.GetUtcNow();
-        if (!InUpdateWindow(now)) { return Window.Held ? "updates are held on this machine; it waits for your press" : $"it waits for the update window {Window.Label}"; }
+        if (prefs().InstallHold) { return "updates are held on this machine; it waits for your press"; }
         if (FailedRetryAt(now) is not null) { return "update failed; trying again soon, or at Restart to update"; }
         if (PolicyUnchecked) { return PolicyHold; }
         var at = ForcedAt(now);
@@ -457,9 +457,7 @@ public sealed class AutoUpdater
     // Set to Install between turns (Settings' "When an update is ready").
     bool BetweenTurns => prefs().WhenReady == UpdateWhenReady.InstallBetweenTurns;
 
-    // The update window (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between
-    // turns (its gap and its backstop) and the host's heal, goes only inside it; outside it a ready release waits and the
-    // state says so. A person's press (Restart to update, a device's Install, Update now) never waits for it.
+    // The window limits host-only version recovery, never a downloaded update (#2869).
     InstallWindow Window => InstallWindow.Of(prefs());
     bool InUpdateWindow(DateTimeOffset now) => Window.IsOpen(now);
 
@@ -517,7 +515,7 @@ public sealed class AutoUpdater
             if (Asked(UpdateAskKind.Install) is not null) { return lastProbe ?? Busyness(); }
             // Install between turns: only the backstop held by a question (or not knowing) keeps
             // it; until then it installs at the first gap, or at ForcedAt.
-            if (BetweenTurns) { return now >= ForcedAt(now) && InUpdateWindow(now) ? BackstopHeld() : null; }
+            if (BetweenTurns) { return now >= ForcedAt(now) && !prefs().InstallHold ? BackstopHeld() : null; }
             return WaitsForRestart;
         }
         // Not offered: a newer release found since, whose download keeps failing, is the reason,
@@ -713,7 +711,7 @@ public sealed class AutoUpdater
         // so the host idle for IdleFor, never a settled gap or the backstop (Copilot, r4488279902).
         // Install between turns governs only what installs unasked.
         if (asked) { return Due(now) ? $"another device asked for it and no session has been busy for {IdleFor.TotalMinutes:0} minutes" : null; }
-        if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || !InUpdateWindow(now)) { return null; }
+        if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || prefs().InstallHold) { return null; }
         if (IdleSince(now, SettleFor)) { return "it installs between turns and no session here has a turn running or a question waiting"; }
         if (now >= ForcedAt(now) && BackstopHeld() is null) { return $"it installs between turns and has waited {WaitAtMost.TotalHours:0} hours with a turn always running"; }
         if (idleSince is not null) { Arm(now); }
@@ -1000,32 +998,6 @@ public sealed class AutoUpdater
             // feed): still the release downloaded, or nothing is stopped. Should it change even
             // while the host stops, ApplyAndRestart refuses it and the host is started again.
             if (Stale()) { return; }
-            // Update now still reports its usage-check phase before asking the host to depart.
-            // Other installs abandon usage probes; ordinary host Stop retains its own wait.
-            if (NowPress && await ProbeBusyAsync() is { } probe)
-            {
-                if (probe != lastProbe) { log($"auto-update: waiting to install {Pending}: {probe}"); }
-                lastProbe = probe;
-                // An Update now waits in usage-check, a hold of its own that spends no restart slot
-                // and touches no lease, for at most UsageCheckAtMost from when it began (a new press
-                // replacing it there keeps that start), then ends refused usage-check; or expired,
-                // should its own life end first.
-                if (NowPress && !DropExpired())
-                {
-                    var at = time.GetUtcNow();
-                    string? request;
-                    DateTimeOffset since;
-                    lock (asks)
-                    {
-                        request = installRequest;
-                        since = usageHoldSince ??= at;
-                        nowWaiting = UpdateWaitingCode.UsageCheck;
-                    }
-                    if (at - since >= UsageCheckAtMost) { Finish(ref installRequest, request, UpdateOutcome.Refused, UsageCheckHeld, code: UpdateCode.UsageCheck); }
-                }
-                Changed();
-                return;
-            }
             lastProbe = null;
             // The hold over: what is busy is compared with the confirmation again, by the host when
             // it is asked to leave (below), before the lease.
@@ -1140,23 +1112,6 @@ public sealed class AutoUpdater
             Finish(ref checkRequest, check, UpdateOutcome.Failed, e.Message, to, step: "downloading");
             Finish(ref installRequest, install, UpdateOutcome.Failed, e.Message, to, step: "downloading");
             throw;
-        }
-    }
-
-    // Why the host may not be stopped for the install yet, or null. Only an older host's "unknown
-    // op" counts as nothing to wait for: it runs no such probe. A refusal, or a host that does not
-    // answer, is waited for, not stopped under it.
-    async Task<string?> ProbeBusyAsync()
-    {
-        try
-        {
-            var held = await host.CallAsync<ProbeHoldResult>(HostOps.ProbeHold, timeout: TimeSpan.FromSeconds(10));
-            return held.Busy ? held.Why ?? "a usage probe on the host is finishing" : null;
-        }
-        catch (HostErrorException e) when (e.Message.StartsWith($"unknown op {HostOps.ProbeHold}", StringComparison.Ordinal)) { return null; }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
-        {
-            return $"the host could not say whether a usage probe it started is still finishing: {e.Message}";
         }
     }
 
@@ -1472,13 +1427,13 @@ public sealed class AutoUpdater
         public string When { get; } = when;
     }
 
-    // An Update now, its download checked and its probe hold over (Going, step 3): the release it
+    // An Update now, its download checked: the release it
     // goes to must be the one the person was shown (else release-changed), and nothing may keep it
     // from replacing the installation (asked before the host is asked to leave, so a departure is
     // never spent on an update that can't finish); then the host is asked to leave
     // (host.update.depart), which takes #805's lease, compares what is busy with the confirmation,
     // announces and commits. Committed, the host is stopped and the release installed, as every
-    // install is. Waiting, the download is kept and the press waits for the next quiet moment.
+    // install is. Waiting, the press ends refused with the host's reason; the download is kept.
     // Refused, it ends refused with the host's code (or expired, its life having ended meanwhile),
     // the release still offered. A host that can't be asked, or doesn't answer, ends it refused
     // unavailable and nothing is installed: one that committed unseen is restarted by its own
@@ -1537,21 +1492,10 @@ public sealed class AutoUpdater
                 await InstallAsync(because, (request, true), fileBudget: fileBudget);
                 return;
             case UpdateDepartOutcome.Waiting:
+                if (DropExpired()) { return; }
                 var code = UpdateProtocol.IsCode(left.Code) ? left.Code : UpdateWaitingCode.Unknown;
-                lock (asks)
-                {
-                    if (installRequest != request) { return; }
-                    (nowWaiting, quietCode, nowWaitsForQuiet) = (code, code, true);
-                }
-                // What the app saw idle before the host found it busy is no evidence about the
-                // moment after: a quiet moment is one seen from now, and one that has already
-                // begun is settled from now rather than missed until the next session change.
-                idleSince = null;
-                Gap();
-                log($"update now: the host found the machine busier than confirmed ({code}); it installs at the next quiet moment");
-                Changed();
-                // Its life may have ended while the host was asked.
-                DropExpired();
+                Finish(ref installRequest, request, UpdateOutcome.Refused,
+                    $"the host did not leave for the update: {code}; choose Update now again to confirm the current sessions", code: code);
                 return;
             default:
                 // Its life ended while the host was asked: that is how it ended, wherever it was.
@@ -1647,7 +1591,7 @@ public sealed class AutoUpdater
                 // release chosen, from the source it was chosen on, is applied (Copilot, r4487830884).
                 if (updater.Ready != to || updater.Source != source) { throw new PackageReplacedException(); }
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
-            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: departed is null);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: true);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What
