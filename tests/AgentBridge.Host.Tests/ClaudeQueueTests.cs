@@ -95,4 +95,20 @@ public sealed class ClaudeQueueTests : IDisposable
         Append(EnqueueAt(Req, "2026-11-23T10:05:00.000Z"), IdlePrompt("22222222-2222-2222-2222-222222222222"), QueuedTaken("44444444-4444-4444-4444-444444444444"));
         Assert.True(ClaudeQueue.Unconsumed(path, Since));
     }
+
+    [Fact]
+    public void Earlier_consumption_does_not_clear_a_later_enqueue_of_the_same_request()
+    {
+        Append(QueuedTaken(Req), EnqueueAt(Req, "2026-11-23T10:05:00.000Z"));
+        Assert.True(ClaudeQueue.Unconsumed(path, Since));
+        Append(QueuedTaken(Req));
+        Assert.False(ClaudeQueue.Unconsumed(path, Since));
+    }
+
+    [Fact]
+    public void A_persons_request_id_without_a_relay_header_is_not_consumption()
+    {
+        Append(Line(new { type = "user", message = new { role = "user", content = "please inspect request " + Req + " now" } }));
+        Assert.False(ClaudeQueue.Taken(path, 0, Req));
+    }
 }

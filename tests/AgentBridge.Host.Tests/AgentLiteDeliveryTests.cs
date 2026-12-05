@@ -2126,11 +2126,22 @@ public sealed class AgentLiteDeliveryTests
     // D2b-2c (#3856): the slot survives a host restart (derived from the transcript), a Claude restart frees it, and a held send keeps its arm.
     static string FramedEarlier(string request) => $"[Slipgates · from an agent on SENDER · session sess-9 · request {request} · not typed by your user] earlier message";
     static string EnqueueRowAt(string framed, string at) => System.Text.Json.JsonSerializer.Serialize(new { type = "queue-operation", operation = "enqueue", timestamp = at, content = framed });
-    [Fact]
-    public async Task After_a_host_restart_an_unconsumed_relay_prompt_in_the_transcript_still_holds_the_slot_and_rows_older_than_the_claude_process_do_not()
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task After_a_host_restart_every_real_frame_holds_the_slot_until_consumed_and_rows_older_than_the_claude_process_do_not(bool script, bool stale, bool ignored)
     {
         var path = Path.Combine(Path.GetTempPath(), "lite-derived-" + Guid.NewGuid().ToString("N") + ".jsonl");
-        File.WriteAllText(path, EnqueueRowAt(FramedEarlier("55555555-5555-5555-5555-555555555555"), "2026-11-23T10:05:00.000Z") + "\n");
+        var principal = Envelope("hi").Body.Principal with { Kind = script ? "script" : "agent", Identity = "script:SENDER/script-9" };
+        var frame = LiteDeliver.Frame(principal, Req, "earlier message", stale ? First : null, ignored);
+        var other = LiteDeliver.Frame(principal with { Machine = "OTHER", Identity = "script:OTHER/other-script" }, Req, "other message");
+        File.WriteAllText(path, TakenRow(other) + "\n" + EnqueueRowAt(frame, "2026-11-23T10:05:00.000Z") + "\n" + TakenRow(other) + "\n");
         try
         {
             var restarted = BusyClaude(ReplyStage.Queued); restarted.Transcript = path; restarted.ProcessAt = DateTimeOffset.Parse("2026-11-23T10:00:00Z"); restarted.Launch(LaunchProtocol.Ask);
@@ -2139,6 +2150,8 @@ public sealed class AgentLiteDeliveryTests
             Assert.Empty(restarted.Store.Records());                                                   // no record is left behind
             var newer = BusyClaude(ReplyStage.Queued); newer.Transcript = path; newer.ProcessAt = DateTimeOffset.Parse("2026-11-23T11:00:00Z"); newer.Launch(LaunchProtocol.Ask);
             Assert.Equal(LiteKind.Queued, (await SendNew(newer.Build())).Outcome);                     // Claude restarted since: that queue is gone
+            File.AppendAllText(path, TakenRow(frame) + "\n");
+            Assert.Equal(LiteKind.Queued, (await SendNew(restarted.Build())).Outcome);
         }
         finally { File.Delete(path); }
     }
@@ -2154,6 +2167,33 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal((BusyQueueStore.Unconfirmed, false), (old.State, old.Held));
     }
     [Fact]
+    public void A_restart_settlement_does_not_regress_a_holder_the_watcher_already_delivered()
+    {
+        var f = BusyClaude(); f.Store.TryBegin(Req, "p", Target); f.Store.KeysWent(Req, "p");
+        f.Store.Track(Req, null, 0, DateTimeOffset.UnixEpoch, "p");
+        var held = f.Store.Holder(Target);
+        f.Store.Settle(Req, BusyQueueStore.Delivered, null, false, "p");
+        LiteDeliver.Restarted(f.Store, held, DateTimeOffset.UnixEpoch.AddMinutes(1));
+        Assert.Equal((BusyQueueStore.Delivered, (string?)null, false), (f.Store.Get(Req, "p")!.State, f.Store.Get(Req, "p")!.Reason, f.Store.Get(Req, "p")!.Held));
+    }
+    [Fact]
+    public async Task A_prompt_consumed_before_a_claude_restart_is_delivered_not_unconfirmed()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "lite-consumed-" + Guid.NewGuid().ToString("N") + ".jsonl");
+        File.WriteAllText(path, "");
+        try
+        {
+            var f = BusyClaude(ReplyStage.Queued); f.Transcript = path; var lite = f.Build();
+            await SendNew(lite);
+            var first = Assert.Single(f.Store.Records());
+            File.AppendAllText(path, TakenRow(Assert.Single(f.Typed).Text!) + "\n");
+            f.ProcessAt = DateTimeOffset.UnixEpoch.AddMinutes(1); f.Launch(LaunchProtocol.Ask);
+            Assert.Equal(LiteKind.Queued, (await SendNew(lite)).Outcome);
+            Assert.Equal(BusyQueueStore.Delivered, f.Store.Get(first.Request, first.Principal)!.State);
+        }
+        finally { File.Delete(path); }
+    }
+    [Fact]
     public async Task A_held_unconfirmed_send_keeps_its_arm_so_a_prompt_taken_later_still_shows_as_the_agents()
     {
         var f = BusyClaude(outcome: AnswerOutcome.Unconfirmed); f.Drivers = new SessionDrivers(); f.Launch(LaunchProtocol.Ask);
@@ -2162,6 +2202,21 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(LiteKind.Unconfirmed, (await SendNew(f.Build())).Outcome);
         d.Observe(Shown(2, SessionStatus.Working, Assert.Single(f.Typed).Text), DateTimeOffset.UnixEpoch.AddSeconds(30), f.Drivers.Arm);
         Assert.True(d.PromptIsAgents);
+    }
+    [Fact]
+    public async Task A_watcher_confirmed_unconfirmed_reply_keeps_its_exact_arm_without_a_held_record()
+    {
+        var f = BusyClaude(outcome: AnswerOutcome.Unconfirmed); f.Drivers = new SessionDrivers();
+        var d = f.Drivers.For(Target);
+        d.Observe(Shown(1, SessionStatus.Working, "first"), f.Clock.GetUtcNow(), f.Drivers.Arm);
+        var envelope = Envelope("hi"); const string peer = "agent:SENDER/sess-9";
+        f.Store.TryBegin(Req, peer, Target);
+        await f.Build().ReplyAsAgentAsync(new ReplyRequest { Id = Target, Request = Req, Text = "hi", KeysGoing = () => f.Store.KeysWent(Req, peer) },
+            envelope, default, f.Store, _ => f.Store.Settle(Req, BusyQueueStore.Delivered, null, false, peer));
+        Assert.NotNull(d.PendingAt);
+        d.Observe(Shown(2, SessionStatus.Working, Assert.Single(f.Typed).Text), f.Clock.GetUtcNow(), f.Drivers.Arm);
+        Assert.True(d.PromptIsAgents);
+        Assert.False(f.Store.SlotHeld(Target));
     }
     [Theory]
     [InlineData(AnswerOutcome.Delivered, false)]

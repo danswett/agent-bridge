@@ -32,7 +32,7 @@ public static class ClaudeQueue
             {
                 var e = doc.RootElement;
                 if (e.ValueKind != JsonValueKind.Object || Flag(e, "isSidechain") || Flag(e, "isMeta")) { return; }
-                if (ClaudePrompts.Text(e) is { } text && text.Contains(" request " + requestId + " ", StringComparison.Ordinal)) { found = true; }
+                if (ClaudePrompts.Text(e) is { } text && RelayPrompt(text) is { } prompt && prompt.Request == requestId) { found = true; }
             }
         }
     }
@@ -41,10 +41,9 @@ public static class ClaudeQueue
     public static bool Unconsumed(string path, DateTimeOffset since)
     {
         var from = Math.Max(0, Jsonl.Length(path) - TailBytes);
-        var enqueued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var enqueued = new HashSet<string>(StringComparer.Ordinal);
         if (Jsonl.Lines(path, from, skipFirst: from > 0, Line) is null) { return false; }
-        return enqueued.Any(r => !taken.Contains(r));
+        return enqueued.Count > 0;
 
         void Line(ReadOnlySpan<byte> bytes, long start)
         {
@@ -61,17 +60,19 @@ public static class ClaudeQueue
                 {
                     // A row with no time stays: a relay prompt that cannot be placed before the process is held, the safe side.
                     if (ClaudePrompts.Str(e, "operation") == "enqueue" && ClaudePrompts.Str(e, "content") is { } content
-                        && RelayId(content) is { } id && (Jsonl.Timestamp(e) is not { } at || at >= since)) { enqueued.Add(id); }
+                        && RelayPrompt(content) is { } prompt && (Jsonl.Timestamp(e) is not { } at || at >= since)) { enqueued.Add(prompt.Key); }
                 }
-                else if (ClaudePrompts.Text(e) is { } text && RelayId(text) is { } taken1) { taken.Add(taken1); }
+                else if (ClaudePrompts.Text(e) is { } text && RelayPrompt(text) is { } prompt) { enqueued.Remove(prompt.Key); }
             }
         }
     }
 
     // How far back the slot is looked for. A relay prompt older than this tail is treated as gone.
     const long TailBytes = 4L << 20;
-    static readonly Regex Relay = new(@"^\[[^\]]*? · request ([0-9a-fA-F-]{36}) · not typed by your user\]", RegexOptions.CultureInvariant);
-    static string? RelayId(string text) => Relay.Match(text) is { Success: true } m ? m.Groups[1].Value : null;
+    // The key keeps the sender and request, but not optional presentation markers or message text.
+    static readonly Regex Relay = new(@"^(\[[^\]]*? · request )([0-9a-fA-F-]{36})(?: · STALE: sent [0-9]{2}:[0-9]{2} PT, a newer message from this sender was delivered first)?(?: · send time not given)? · not typed by your user\]", RegexOptions.CultureInvariant);
+    static (string Key, string Request)? RelayPrompt(string text) => Relay.Match(text) is { Success: true } m
+        && Guid.TryParseExact(m.Groups[2].Value, "D", out var request) ? (m.Groups[1].Value + request.ToString("D"), m.Groups[2].Value) : null;
 
     static bool Flag(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
 }
