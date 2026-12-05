@@ -161,10 +161,13 @@ Task/Latest/summary text in the Inspector use the same rules. Only explicitly
 recognised non-approval question kinds opt in; an unknown kind is ineligible,
 and remains on the literal protected path for this feature. For plain-text
 surfaces, use the recogniser's literal/reference pieces without interpreting that
-surface as Markdown. Needs you currently exposes a host-owned line and, when
-allowed, an approval's literal prompt, not ordinary question prose. Make no
-linkification or eligibility change there: its session-open target stays separate
-and it gets regression checks for no new anchors. Approval previews/cards stay literal.
+surface as Markdown. Needs you already derives a plain-text summary of ordinary
+question prose from the question's message (`questionLine` in the PWA and
+`NeedsYouEntry.LineOf` on Windows) and, when allowed, shows an approval's literal
+prompt. Reference links in these summaries are explicitly deferred, not an
+unavailable prose surface. Make no linkification or eligibility change there:
+its session-open target stays separate and it gets regression checks for no new
+anchors. Approval previews/cards stay literal.
 Host-owned UI identifiers, schedule counters such as "Scheduled #4", fragments
 and status labels are not message prose and never enter the recogniser.
 
