@@ -55,6 +55,16 @@ zero. Reject duplicate/unknown fields, invalid ranges/times, nonfinite numbers,
 identity mismatches and unsupported versions before use, with a fixed diagnostic.
 Known zero is retained. Partial required data excludes a placement candidate.
 
+**L1 numeric-encoding prerequisite:** `FleetRecordSigning.CanonicalBytes` and
+the PWA `fleet-registry-reader.js` canonicalizer accept only Int64 JSON integers.
+Fractional source totals such as CPU 54.25 or queue average 1.5 cannot be copied
+directly into signed `health.load`. Before L2a publishes, L1 must specify compatible
+encoding (such as scaled integers with explicit units, scale, rounding and
+range/overflow rules), or explicitly negotiate a canonicalization revision.
+The choice remains **OPEN**. Shared host/PWA signing and verification vectors must
+prove matching canonical bytes for fractional source samples, null vs zero and
+numeric boundaries/overflow before publication.
+
 Accept only same-account, pinned serving host signatures under existing
 `AcceptHostSign`, capability and sharing gates. A signature does not grant launch
 rights. Preserve disconnect/revocation/replay and page-generation fences.
@@ -208,7 +218,7 @@ Sensitive surfaces keep the merge rule's required independent families.
 
 | Order / estimated WHOLE | Files and bounded cut | Failing-first acceptance / dependency |
 |---|---|---|
-| L1 / 320-390 | `src/AgentBridge.Protocol/MachineHealth.cs`, new `MachineLoadObservation.cs`; `tests/AgentBridge.Protocol.Tests/ProtocolVectors.cs`; roster protocol doc | Closed typed totals/capability/consent contract; null vs zero, malformed/duplicate/future/identity-invalid data rejected; no content fields. Existing signed envelope unchanged; disclosure ruling and protocol/health custody handover below first. |
+| L1 / 320-390 | `src/AgentBridge.Protocol/MachineHealth.cs`, new `MachineLoadObservation.cs`; `tests/AgentBridge.Protocol.Tests/ProtocolVectors.cs`; roster protocol doc | Closed typed totals/capability/consent contract; compatible numeric encoding and shared host/PWA canonicalization vectors required before L2a publication; null vs zero, malformed/duplicate/future/identity-invalid data rejected; no content fields. Existing signed envelope unchanged; disclosure ruling and protocol/health custody handover below first. |
 | L2a / 300-390 | `src/AgentBridge.Host/Fleet/FleetPublisher.cs`, `FleetPublication.cs`, `src/AgentBridge.Host/Program.cs`; existing `tests/AgentBridge.Host.Tests/Fleet/MachineHealthTests.cs` | After L1: one sampler, original sample time, sharing/capability off, sample-event publication, unchanged heartbeat does not rejuvenate load; full record density. Wait for publisher custody below. |
 | L2b / 300-390 | `src/AgentBridge.Relay/RosterFields.cs`, `RelayHub.cs`; `src/AgentBridge.Host/Fleet/FleetList.cs`, `FleetList.Pages.cs`; existing `LocalFleetRegistryTests.cs` and Transport `RosterFieldsTests.cs` | After L1/L2a: strict ingress, authorized projection; invalid signature, gap/replay/offline, late page/reconnect and unsupported capability stay unknown; no local-pipe widening or silent row loss. Wait for ingress custody below. |
 | L2c / 280-390 | New `src/AgentBridge.Protocol/PlacementMachineFacts.cs`, `tests/AgentBridge.Protocol.Tests/PlacementMachineFactsTests.cs`; roster protocol doc | After L1/canonical R6-health owner handover: bounded separate role/protection/discovery/availability, complete state/role counts and revisioned pending/failure counter contract; no content leakage or load nesting. Existing offer contract reused; unknown/partial cannot qualify. |
