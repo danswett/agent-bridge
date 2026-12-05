@@ -111,6 +111,7 @@ Proposed new names below must likewise be checked at admission.
 | C4 | `Program.cs` and `SessionService.cs` have many open owners, including [5191][queue-pr] and [5144][trust-pr]. Isolated helpers below are not permission to edit these composition roots. |
 | C5 | App settings files belong to 5144, [5156][settings-pr], [5079][read-only-pr], [5078][workspace-pr] and [4292][launch-settings-pr]. Protocol/roster docs and host config also have multiple owners; postpone shared UI/doc wiring. |
 | C6 | [3454](https://github.com/danswett/agent-bridge/pull/3454) owns `GateLaunchAudit.cs`; [4338](https://github.com/danswett/agent-bridge/pull/4338) owns `pwa\js\main.js`; [3795](https://github.com/danswett/agent-bridge/pull/3795) owns `pwa\js\fleet.js`. Audit/UI wiring waits for these releases too. |
+| C7 | Lead must confirm live custody/release for relay `RelayApp.cs`/`RelayHub.cs` and `docs\owner-decisions.md` before their composition/closure slices; the snapshot above supplies no clearance for them. |
 
 File shorthand: H = `src\AgentBridge.Host`; D =
 `src\AgentBridge.Host.Delivery\Launch`; R = `src\AgentBridge.Roster`;
@@ -137,14 +138,27 @@ Depends: OPEN 6. Avoids: C1-C5; reuse landed local policy, do not rewrite it.
 Files: new L `FleetRolePolicyStore.cs`; new T(L) `FleetRolePolicyStoreTests.cs`.
 Tests first: agent/host write refused; competing CAS and replay; durable OFF
 survives restart and refuses stale generation. Audit failure cannot commit enable.
+Use a dedicated policy namespace outside generic account records; generic
+person `records.put` cannot bypass this store's audit/kill checks.
 Depends: S1, OPEN 3/6; existing account-admission/storage adapters, no public ingress.
 Avoids: C2/C4 roots; generic `AccountRecords.cs` stays person-only.
+### S2b - Authenticated policy relay ingress (340 WHOLE)
+Files: L `RelayApp.cs`, `RelayHub.cs`; new L `FleetRolePolicyIngress.cs`;
+new T(L) `FleetRolePolicyIngressTests.cs`.
+Tests first: admitted same-account host reads versioned policy; pending/revoked/
+foreign hosts refused; stale/unavailable policy fails closed; host/agent policy
+writes refused; person writes require S2's CAS/audit/kill checks, and generic
+record writes cannot change policy. Wire S2's store through dedicated host-read
+and person-only policy-write routes; S12/S13 use the latter with existing person
+authentication. Generic `records.get`/`records.put` remains person-only and
+cannot address the policy namespace; no `AccountRecords.cs` kind change.
+Depends: S2, OPEN 3/6, C7 custody release. No seat CAS or host launch wiring yet.
 ### S3 - Receiver policy and live-caller adapter (320 WHOLE)
 Files: new H `FleetRoleAuthorityReader.cs`; H `FleetRoleAuthorization.cs`;
 new T(H) `FleetRoleAuthorityReaderTests.cs`.
 Tests first: forged role/process/chain, revoked membership and foreign receiver
 refused; offline/stale/account OFF refuses; local ceiling intersects account cap.
-Depends: S2, OPEN 3/6. Avoids: C1-C4 roots; internal evidence is not a wire DTO.
+Depends: S2b, OPEN 3/6. Avoids: C1-C4 roots; internal evidence is not a wire DTO.
 ### S4a - Receiver durable reservations (350 WHOLE)
 Files: proposed H `FleetRoleAccounting.cs`; T(H) `FleetRoleAccountingTests.cs`
 (reuse the C1 lead's follow-on names/work if assigned, do not create a rival store).
@@ -197,6 +211,19 @@ Tests first: competing successors yield one pending holder; exact predecessor/
 epoch required; old authority fenced before activation; two same-class seats
 independent; crash/uncertain registration keeps reservation occupied.
 Depends: S2/S4b, OPEN 2/6. Avoids: C2/C3 provenance, no timeout succession.
+Use a dedicated seat namespace outside generic account records; typed seat CAS
+cannot be bypassed by a generic person record write.
+Store-only seam: host-requested successor CAS remains unavailable until S9b.
+
+### S9b - Authenticated host seat-CAS relay ingress (340 WHOLE)
+Files: L `RelayApp.cs`, `RelayHub.cs`; new L `FleetRoleSeatIngress.cs`;
+new T(L) `FleetRoleSeatIngressTests.cs`.
+Tests first: authenticated live lead/chain/seat/predecessor binding; foreign,
+pending/revoked hosts, stale epoch and OFF refused; competing requests reserve
+once; replay/uncertain response cannot appoint another holder.
+Wire S9's store through the dedicated attested route, never generic records writes.
+Depends: S9/S7/S2b, OPEN 2/3/6, C7 custody release. S9's pure store does not
+depend on this ingress; successor effects remain unwired until S16a.
 
 ### S10 - Successor permission and custody continuation (350 WHOLE)
 Files: H `FleetRoleAuthorization.cs`; new H `FleetRoleContinuation.cs`;
@@ -204,7 +231,7 @@ new T(H) `FleetRoleContinuationTests.cs`.
 Tests first: any admitted lead replaces Chief; other class only Chief/outgoing
 holder; fresh credential at nonzero depth keeps seat/class/lanes/open-PR custody
 and permission; worker/forged predecessor cannot inherit; global OFF refuses.
-Depends: S9/S5, OPEN 2/5; no runtime launch yet. Avoids: C2/C3 `RoleFor` edits.
+Depends: S9b/S5, OPEN 2/5; no runtime launch yet. Avoids: C2/C3 `RoleFor` edits.
 
 ### S11a - Bounded class-seat scaling (320 WHOLE)
 Files: new L `FleetRoleSeatScaler.cs`; new T(L) `FleetRoleSeatScalerTests.cs`.
@@ -229,14 +256,14 @@ Files: new A `FleetRolePermissionViewModel.cs`; new U
 Tests first: OFF first use; person-confirmed save/CAS failure visible; one OFF
 action updates account policy; principal/chain/predecessor/seat audit displayed,
 unknown records explicit; no prompts, paths, credentials or answer capability.
-Depends: S2/S5/S10, OPEN 6. Avoids: C5 settings owners; integrate page in S16.
+Depends: S2b/S5/S10, OPEN 6. Avoids: C5 settings owners; integrate page in S16.
 
 ### S13 - Phone policy control and audit view (350 WHOLE)
 Files: new `pwa\js\fleet-role-permission.js`, `pwa\js\ui\fleet-role-permission-view.js`;
 new `pwa\test\unit\fleet-role-permission.test.mjs`.
 Tests first: authorized person toggles OFF, failed write is not success; stale
 policy/audit explicit; lineage same as desktop; host/session cannot act as person.
-Depends: S2/S5/S10/S12, OPEN 6; page/record transport uses existing person gates.
+Depends: S2b/S5/S10/S12, OPEN 6; dedicated policy writes use existing person gates.
 Avoids: C6 `fleet.js`/`main.js` and shared signer/roster files until S16.
 
 ### S14 - Native no-grant CLI contract (300 WHOLE)
@@ -269,11 +296,14 @@ if measured wiring exceeds cap, split ingress and provenance with both disabled.
 Files: U `SettingsView.xaml.cs`; `pwa\js\main.js`; L `RosterFields.cs`;
 new T(A)/T(L) `FleetRolePermissionWiringTests.cs`;
 new `pwa\test\unit\fleet-role-permission-wiring.test.mjs`;
-`docs\design\fleet-launch-by-role.md`, `docs\design\fleet-grants.md`.
+`docs\design\fleet-launch-by-role.md`, `docs\design\fleet-grants.md`,
+`docs\owner-decisions.md` (the December 1 21:35/21:40/21:45 amendments,
+with issue/comment provenance, supersession and no rollout claim).
 Tests first: desktop/phone control reachable; authorized complete audit/seat
 projection visible, unknown explicit; kill reaches every ingress and successor;
 old-host capability mismatch refuses rather than silently treating config as live.
-Depends: S11b-S16a, C1/C2/C5/C6 release, OPEN 6. Avoids owned files until release.
+Depends: S2b/S9b/S11b-S16a, C1/C2/C5/C6/C7 release, OPEN 6.
+Avoids owned files until release; the decision record counts in measured scope.
 Remeasure: split UI, roster and doc closure if needed; none claims partial availability.
 
 ## Completion gate
@@ -287,6 +317,9 @@ person-only boundaries (negative cases throughout). Scaling also requires OPEN 7
 first-holder admission/provenance wired and verified at S14/S16a, not just empty
 seats. All OPEN rulings, custody releases and cross-project/Fleet prerequisites
 must be resolved and recorded.
+Host policy reads and successor CAS require S2b/S9b's implemented authenticated
+relay routes, not only OPEN 6's wire decision. Before `Fixes`, verify S16b updates
+both canonical designs and `docs\owner-decisions.md` with all three amendments.
 No source, tests, host configuration, credentials, deployment or live agent
 experiment is changed here. CI/independent receipts and merge judgment remain
 with Quality/Chief; the mandatory author self-review is not a receipt.
