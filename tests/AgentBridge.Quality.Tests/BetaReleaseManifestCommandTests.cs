@@ -74,6 +74,12 @@ public sealed class BetaReleaseManifestCommandTests : IDisposable
     {
         var release = Release();
         var target = field.StartsWith("asset:", StringComparison.Ordinal) ? release["assets"]![0]! : release;
+        if (field == "tag_name" && JsonNode.Parse(json) is JsonValue value && value.TryGetValue<string>(out var tag))
+        {
+            release["html_url"] = release["html_url"]!.GetValue<string>().Replace("v0.1.600", tag);
+            foreach (var asset in release["assets"]!.AsArray().Take(2))
+                asset!["browser_download_url"] = asset["browser_download_url"]!.GetValue<string>().Replace("v0.1.600", tag);
+        }
         target[field.Split(':')[^1]] = JsonNode.Parse(json); Write(release);
         Assert.Equal(2, Run());
         Assert.Contains("beta-release-manifest:", output.ToString());
@@ -131,8 +137,8 @@ public sealed class BetaReleaseManifestCommandTests : IDisposable
             case "directory": Directory.CreateDirectory(Destination); break;
             case "missing-parent": args[7] = Path.Combine(folder, "absent", "manifest.json"); break;
             case "missing-option": args = args[2..]; break;
-            case "repository": args[3] = "../foreign/repo"; break;
-            case "product": args[5] = "../secret-bearing-input"; break;
+            case "repository": args[3] = "../foreign/repo"; File.WriteAllText(Input, File.ReadAllText(Input).Replace(Repository, args[3])); break;
+            case "product": args[5] = "../secret-bearing-input"; File.WriteAllText(Input, File.ReadAllText(Input).Replace("Slipgates", args[5])); break;
         }
         var directories = Directory.GetDirectories(folder);
         Assert.Equal(2, Run(args));
