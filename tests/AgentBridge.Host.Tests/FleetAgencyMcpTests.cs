@@ -61,6 +61,40 @@ public sealed class FleetAgencyMcpTests : LaunchFlowFixture
     static LaunchRequest ProfilesRequest(string json) => Assert.IsType<LaunchRequest>(JsonSerializer.Deserialize<LaunchRequest>(
         $$"""{"request":"{{Guid.NewGuid():D}}","agent":"agency","workspace":"App","prompt":"go","mcpProfiles":{{json}}}""", ProtocolJson.Options));
 
+    [Theory, InlineData(null), InlineData("[]"), InlineData("""["fleet-kusto","fleet-ado"]""")]
+    public async Task A_granted_Fleet_script_dispatches_task_profiles_after_base_and_sanitizes_the_reply(string? json)
+    {
+        Repository();
+        var folder = Directory.CreateDirectory(Path.Combine(f.Root, "script")).FullName;
+        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), JsonSerializer.Serialize(new
+        {
+            agents = new { enabled = true, fleetLaunch = new { enabled = true }, fleet = new { workspaces = new[] { "App" } } },
+            launch = new { workspaces = new[] { new { label = "App", path = app, isolate = true } } },
+        }));
+        var credentials = new AgentCredentials(folder, "machine");
+        var script = credentials.MintScript("dispatcher").Credential;
+        credentials.SetFleetLaunch("dispatcher", true);
+        await using var channel = (LocalChannel)ScriptCallerTests.Local(
+            new ProcessAncestry([new PeerProcess(300, DateTimeOffset.UtcNow, "pwsh.exe")], true));
+        credentials.Accept(channel, script);
+        var service = Service(new Runner { Profiles = Inventory });
+        var sessions = new SessionService(source, new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: service)
+            { FleetLaunchSwitch = () => true };
+        var handle = LocalApi.Handler(sessions, null!, new FixedCallerGuard(new Caller(CallerKind.HostCli, "fixture")),
+            credentials: credentials, audit: new AgentAuditLog(folder));
+        var request = (json is null ? Request() : ProfilesRequest(json)) with { Permissions = LaunchProtocol.AllowAll };
+        var result = Assert.IsType<LaunchResult>(await handle(channel, LaunchProtocol.Launch,
+            JsonSerializer.SerializeToElement(request, ProtocolJson.Options)));
+
+        Assert.True(result.Outcome == LaunchOutcome.Started, result.Reason);
+        Assert.Null(result.Launched!.McpProfiles);
+        Assert.Null(result.Launched.Profile);
+        var expected = new[] { "fleet-base" }.Concat(request.McpProfiles ?? []).ToArray();
+        var args = Assert.Single(starter.Specs).Arguments;
+        Assert.Equal(expected, args.Select((a, i) => (a, i)).Where(x => x.a == "--profile-only").Select(x => args[x.i + 1]));
+        Assert.Equal(json is null ? null : expected, Assert.Single(service.LaunchStatuses()).McpProfiles);
+    }
+
     [Theory, InlineData(false), InlineData(true)]
     public async Task Raw_session_launch_carries_task_profiles_through_admission_and_sanitizes_replays(bool malformed)
     {
