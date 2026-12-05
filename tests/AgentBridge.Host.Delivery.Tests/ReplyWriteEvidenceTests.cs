@@ -4,6 +4,16 @@ using Xunit;
 
 public sealed class ReplyWriteEvidenceTests
 {
+    [Fact]
+    public void Split_paste_records_prove_partial_text_and_no_submit()
+    {
+        var evidence = new WorkerInjector.ReplyWriteEvidence(new KeyPlan([new("report", SubmitKey.None, 0, 0)]));
+        evidence.Read("writing 0"); evidence.Read("fail partial 5");
+        var result = evidence.Apply(new(InjectionStatus.Interrupted, "stopped"));
+        Assert.Equal(3, result.TextWritten);
+        Assert.Equal(InjectionResult.Fingerprint("rep"), result.TextFingerprint);
+        Assert.False(result.SubmitWritten);
+    }
     [Theory]
     [InlineData(SubmitKey.Queue, "writing 0|wrote 0|writing 1 queue", null)]
     [InlineData(SubmitKey.Queue, "writing 0|wrote 0|writing 1 queue|fail partial 0", false)]

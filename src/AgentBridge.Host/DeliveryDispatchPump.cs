@@ -106,12 +106,14 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 await lane.Screens.RefreshAsync(session);
                 if (!Current(session, slot) || !Available() || !lane.Enabled()) { return; }
                 var result = await scheduler.DeliverNextAsync(session);
-                if (result == LaneResult.Unconfirmed)
+                if (result == LaneResult.Unconfirmed && !scheduler.CanResume(session))
                 {
                     lock (run.Sync) { run.Unconfirmed.Add(session); slot.Dirty = false; }
                     _ = Available();
                     return;
                 }
+                if (scheduler.CanResume(session) || scheduler.ReadDeferral(session) is { })
+                    log($"lane parked {session} reason={scheduler.ReadDeferral(session)?.LaneError ?? scheduler.ReadDeferral(session)?.Reason ?? "composer-unverified"}; retry at safe point");
                 if (!Current(session, slot) || !Available() || !lane.HasPending(session)) { return; }
                 lock (run.Sync)
                 {

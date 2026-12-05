@@ -107,6 +107,9 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     sealed class BatchConsole(string events, string recordedChange, string beforeEnter) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
     {
+        public bool InterruptPaste;
+        public bool SubmitUnknown;
+        public bool FingerprintWrong;
         public string Text = "";
         public int Width = 100;
         public bool Current = true;
@@ -143,6 +146,12 @@ public sealed partial class DeliveryLaneSchedulerTests
                     || (send.Checks ?? []).Any(c => !c.Passes(rows)))
                     return Task.FromResult(new InjectionResult(pasted ? InjectionStatus.Interrupted : InjectionStatus.NothingTyped, "screen-changed-partway"));
                 Text += send.Text;
+                if (InterruptPaste && send.Text.Length > 0)
+                {
+                    InterruptPaste = false; Text = send.Text[..12];
+                    return Task.FromResult(new InjectionResult(InjectionStatus.Interrupted, "interrupted type")
+                    { TextWritten = 12, TextFingerprint = FingerprintWrong ? new string('0', 64) : InjectionResult.Fingerprint(Text), SubmitWritten = SubmitUnknown ? null : false });
+                }
                 if (send.Text.Length > 0)
                 {
                     pasted = true;

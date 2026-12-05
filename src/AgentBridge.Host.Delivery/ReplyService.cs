@@ -285,7 +285,7 @@ public sealed partial class ReplyService : ISessionReplier
             { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             var refs = request.Attachments ?? [];
             if (refs.Count > 0 && attachments is null) { return Refused("this host does not take attachments; send the text alone, or attach at the machine"); }
-            var session = source.Get(request.Id);
+            var session = source.GetForDelivery(request.Id);
             if (session is null) { return Stale("the session has ended"); }
             if (request.QueueSubmit && !QueueSubmitPolicy.CanEnqueue(session.Agent, DeliveryTerminalKind.Unknown))
             { return Refused("native queue submission is unverified for this adapter and terminal"); }
@@ -479,7 +479,7 @@ public sealed partial class ReplyService : ISessionReplier
         {
             if (Freshness() is { } stale) { return Done(Stale(stale)); }
             if (probe.Active() is { } active) { return Done(Refused(active)); }
-            var now = source.Get(session.Id);
+            var now = source.GetForDelivery(session.Id);
             if (now is null) { return Done(Stale("the session has ended")); }
             if (now.Question is { } asking) { return Done(Asking(asking)); }
             bool MayWait(Session live) => requireIdle && request.AllowBackgroundWait && SubmitGuard.BackgroundWaitCandidate(live);
@@ -574,7 +574,7 @@ public sealed partial class ReplyService : ISessionReplier
                 {
                     if (probe.Active() is not null || LaunchHeld?.Invoke(session.Id) is not null || guard.Refuse(pid) is not null)
                         return Changed();
-                    if (source.Get(session.Id) is not { Agent: AgentKind.Copilot, Question: null } live
+                    if (source.GetForDelivery(session.Id) is not { Agent: AgentKind.Copilot, Question: null } live
                         || (request.HandoffText is null || requireIdle) && live.Status != SessionStatus.Idle && !MayWait(live)
                         || requireIdle && !SubmitGuard.Ready(live, state, request.AllowBackgroundWait)
                         || live.Status is not (SessionStatus.Idle or SessionStatus.Working)
@@ -618,6 +618,11 @@ public sealed partial class ReplyService : ISessionReplier
                 return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"reply delivery to {Short(session.Id)} is uncertain after an injector failure; no background recovery will type further keys", e), null, KeysWent: true);
             }
             finally { timeline.InjectEnd(); }
+            if (request.HandoffText is not null && result.Status == InjectionStatus.Interrupted)
+            {
+                return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; the interrupted lane will verify the composer at safe points")
+                    with { ResumeHandoff = ResumeHandoff(session, request, keys, words, result) }, null, KeysWent: true);
+            }
             if (stillCurrent is null && result.Status == InjectionStatus.Interrupted
                 && !result.Detail.Contains("console closed", StringComparison.Ordinal))
             {
@@ -683,7 +688,7 @@ public sealed partial class ReplyService : ISessionReplier
         string? Proceed() => !cleanup.IsCancellationRequested
             && processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == process.Id && p.StartedAt == process.StartedAt)
             && probe.Active() is null && guard.Refuse(process.Id) is null && LaunchHeld?.Invoke(session.Id) is null
-            && source.Get(session.Id) is { Agent: AgentKind.Copilot, Status: SessionStatus.Idle, Question: null } live && live.ProcessId == process.Id
+            && source.GetForDelivery(session.Id) is { Agent: AgentKind.Copilot, Status: SessionStatus.Idle, Question: null } live && live.ProcessId == process.Id
             && inputs.TryGetValue(transcript, out var input)
             // Any transcript advance relinquishes ownership, including before the worker's keys.
             // ScannedTo moves only at a newline, so the file's own length must still be the

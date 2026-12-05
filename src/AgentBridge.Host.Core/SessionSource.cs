@@ -1512,6 +1512,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         var guardForm = SessionBudget.Fit(shown);
         shown = shown with { QueueDeferral = deferral };
+        if (deferral?.LaneError is { } laneError && shown.Status != SessionStatus.Ending && shown.Attention is null && shown.Question is null)
+            shown = shown with { Status = SessionStatus.Errored, StatusSince = deferral.Since,
+                Attention = new() { Kind = AttentionKind.Error, Since = deferral.Since, Code = "lane-parked", Reason = laneError,
+                    Message = $"Lane parked: {laneError}; clear the input box at the machine" } };
         if (attempted && shown.Question is { } question)
         {
             shown = shown with { Question = question with { AnswerAtMachine = true } };

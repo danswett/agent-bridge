@@ -1,4 +1,16 @@
 # Message delivery: envelope, lanes and journal (#2568)
+
+Interrupted Copilot lane handoffs retain request-bound native write evidence in memory.
+At safe points, a proven exact own prefix with positively unattempted submission gets one
+fenced Enter; it logs `lane recovered`, but the original UUID remains honestly unconfirmed.
+Fresh queued UUIDs drain only after a positive empty-composer observation. Foreign or
+unverified text is never submitted: the card shows `lane-parked`, its reason and queued
+count, with "clear the input box at the machine". Parked lanes retry on source changes
+and the existing bounded timer, without clearing worker/journal uncertainty or restart latches.
+Registry `errored` plus the closed `{kind:not-responding,code:lane-parked,reason}` error
+requires `registryLaneErrors`; older relays receive `waiting`, never false `idle`.
+Backlog expiry and per-sender coalescing remain the named "4791 backlog policy" follow-up
+under [issue 4791](https://github.com/danswett/agent-bridge/issues/4791), not this recovery slice.: envelope, lanes and journal (#2568)
 Status, 2026-11-30 PT: Phase 1 S1-S6 are merged, including production Lite composition, dispatch, notices and shutdown wiring; `agentMessaging.laneDelivery` remains default off and enabling is a separate owner act. Native Copilot queue submission/qualification remains unwired. Inputs: #2568
 rulings 6867525734, 6867631192, 6867667571, 6867669427; owner evidence 6867540072. **Change**: a departure, with ID-first addressing approved below.
 

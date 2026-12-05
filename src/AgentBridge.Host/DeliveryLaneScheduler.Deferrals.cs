@@ -22,7 +22,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         if (!deferrals.TryGetValue(session, out var state))
         { if (ready) { return; } deferrals[session] = state = new(); }
-        if (ready) { state.Reason = null; state.Snapshot = null; return; }
+        if (ready) { state.Reason = null; state.Snapshot = state.Snapshot?.LaneError is null ? null : state.Snapshot with { DraftBlocked = false }; return; }
         var reason = SubmitGuard.Cause(box.Idle, box.Empty);
         var now = time.GetUtcNow();
         var changed = state.Reason != reason || time.GetElapsedTime(state.Observed) > ObservationLifetime;
@@ -35,7 +35,8 @@ internal sealed partial class DeliveryLaneScheduler
             state.Updated = time.GetTimestamp();
             var lanes = sessions[session];
             var oldest = lanes.Urgent.Concat(lanes.Queueable).Min(i => i.Header.At);
-            state.Snapshot = new(reason, state.Since, oldest, Math.Max(0, (long)(now - oldest).TotalSeconds), blocked);
+            state.Snapshot = new(reason, state.Since, oldest, Math.Max(0, (long)(now - oldest).TotalSeconds), blocked)
+            { LaneError = box.Empty != true ? "composer-unverified" : state.Snapshot?.LaneError };
         }
     }
 
@@ -43,8 +44,11 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            return Head(session) is not null && deferrals.GetValueOrDefault(session) is { } state
-                && time.GetElapsedTime(state.Observed) <= ObservationLifetime ? state.Snapshot : null;
+            var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Count + lanes.Queueable.Count : 0;
+            if (parked.TryGetValue(session, out var entry)) { return ParkedDeferral(entry) with { PendingCount = count }; }
+            return Head(session) is not null && deferrals.GetValueOrDefault(session) is { Snapshot: { } snapshot } state
+                && (state.Snapshot?.LaneError is not null || time.GetElapsedTime(state.Observed) <= ObservationLifetime)
+                    ? snapshot with { PendingCount = count } : null;
         }
     }
 }

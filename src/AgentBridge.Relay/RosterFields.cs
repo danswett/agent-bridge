@@ -34,7 +34,7 @@ public static class RosterFields
 
     static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health"];
     static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "metadata", .. SessionEvidence.Members];
-    static readonly HashSet<string> States = ["working", "waiting", "idle", "ending"];
+    static readonly HashSet<string> States = ["working", "waiting", "idle", "ending", "errored"];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
     public static string? Check(JsonElement record, string machine, out string epoch, out long seq, out DateTimeOffset at)

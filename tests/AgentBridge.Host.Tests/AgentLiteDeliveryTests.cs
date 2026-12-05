@@ -13,6 +13,26 @@ namespace AgentBridge.Host.Tests;
 
 public sealed class AgentLiteDeliveryTests
 {
+    [Fact]
+    public async Task Parked_display_does_not_revoke_Lite_admission_current_or_restored_current_fences()
+    {
+        var f = new Fixture { Rows = ["unknown screen"] }; f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f, realScreens: true);
+        var deliver = f.Build(composition: lane);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        await lane.Screens.RefreshAsync(Target);
+        var scheduler = lane.Resolve().Scheduler!;
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
+        f.LaneParked = true;
+        Assert.Equal(SessionStatus.Errored, f.Get(Target)!.Status);
+        Assert.Equal(LiteKind.Pending, (await deliver.DeliverAsync(Envelope("next", Guid.NewGuid().ToString()), "next", default)).Outcome);
+        var saved = new DeliveryQueueItem(Guid.Parse(Req), Target, Target, new("sender"), "hi", "acct", f.ProcessOf(Target)!, f.Clock.GetUtcNow());
+        Assert.True(LiteComposition.RecoveryFence(f, _ => () => true, () => "acct")(saved).Current());
+        f.Rows = EmptyBox;
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
+        Assert.False(lane.HasPending(Target));
+    }
     const string Target = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", Req = "22222222-2222-2222-2222-222222222222";
     static readonly string[] EmptyBox = ["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584", "\u2503", "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580", " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 / commands \u00B7 ? help \u00B7 tab next tab"];
 
@@ -23,6 +43,7 @@ public sealed class AgentLiteDeliveryTests
         public Background? Background;
         public bool Exists = true, FlipAfterFirstGet, AllowAllTargets, BusyQueue, BusyQueueThrows, Asking;
         public bool FenceCurrent = true, ProcessKnown = true;
+        public bool LaneParked;
         public bool ForbidDiscovery;
         public int ProcessId = 42;
         public AgentKind Agent = AgentKind.Copilot;
@@ -93,10 +114,10 @@ public sealed class AgentLiteDeliveryTests
         {
             if (ForbidDiscovery) { throw new InvalidOperationException("history must not resolve live discovery"); }
             if (FlipAfterFirstGet && ++Gets >= 2) { Status = SessionStatus.Working; }
-            if (id == Target && Exists) { return Live(id, PidOnRecheck is { } pid && ++TargetGets >= 2 ? pid : ProcessId); }
+            if (id == Target && Exists) { var live = Live(id, PidOnRecheck is { } pid && ++TargetGets >= 2 ? pid : ProcessId); return LaneParked ? live with { Status = SessionStatus.Errored } : live; }
             return Others.Contains(id) ? Live(id, 43) : null;
         }
-        public Session? GetForDelivery(string id) { var found = Get(id); OnDeliveryGet?.Invoke(); return found; }
+        public Session? GetForDelivery(string id) { var found = Get(id); OnDeliveryGet?.Invoke(); return LaneParked && found is not null ? found with { Status = Status } : found; }
         public SessionProcess? ProcessOf(string id) =>
             id == Target && Exists && ProcessKnown ? new(ProcessId, ProcessAt) : null;
         public IReadOnlyList<Session> Snapshot()
