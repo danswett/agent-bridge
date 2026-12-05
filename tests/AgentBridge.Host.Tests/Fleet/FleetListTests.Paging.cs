@@ -98,6 +98,68 @@ public sealed partial class FleetListTests
     }
 
     [Fact]
+    public void An_expired_snapshot_releases_roster_and_projected_rows_without_another_request()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var (_, machines, sessions) = TakeHeldSnapshot(op, chan);
+        CollectHeldData();
+        Assert.True(machines.IsAlive);
+        Assert.True(sessions.IsAlive);
+        time.Advance(TimeSpan.FromSeconds(15));
+        CollectHeldData();
+        Assert.False(machines.IsAlive);
+        Assert.False(sessions.IsAlive);
+        GC.KeepAlive(op);
+        GC.KeepAlive(chan);
+    }
+
+    [Fact]
+    public async Task Replacing_a_snapshot_releases_it_without_expiring_the_new_snapshot_at_the_old_deadline()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var (_, oldMachines, oldSessions) = TakeHeldSnapshot(op, chan);
+        time.Advance(TimeSpan.FromSeconds(10));
+        var (cursor, machines, sessions) = TakeHeldSnapshot(op, chan);
+        CollectHeldData();
+        Assert.False(oldMachines.IsAlive);
+        Assert.False(oldSessions.IsAlive);
+        time.Advance(TimeSpan.FromSeconds(5));
+        await List(op, chan, Next(cursor));
+        CollectHeldData();
+        Assert.True(machines.IsAlive);
+        Assert.True(sessions.IsAlive);
+        time.Advance(TimeSpan.FromSeconds(10));
+        CollectHeldData();
+        Assert.False(machines.IsAlive);
+        Assert.False(sessions.IsAlive);
+        await Refused(op, chan, Next(cursor));
+        GC.KeepAlive(op);
+        GC.KeepAlive(chan);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    (string Cursor, WeakReference Machines, WeakReference Sessions) TakeHeldSnapshot(FleetList op, Chan chan)
+    {
+        roster.Machines = BigFleet();
+        var machines = new WeakReference(roster.Machines);
+        var page = Assert.IsType<FleetList.Page>(op.HandleAsync(chan, Body(First)).GetAwaiter().GetResult());
+        var sessions = new WeakReference(page.Sessions);
+        roster.Machines = [];
+        return (page.Info.Next!, machines, sessions);
+    }
+
+    static void CollectHeldData()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+    }
+
+    [Fact]
     public async Task A_bad_foreign_or_superseded_cursor_is_refused()
     {
         if (!OperatingSystem.IsWindows()) { return; }
