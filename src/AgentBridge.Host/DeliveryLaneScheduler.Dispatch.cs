@@ -5,7 +5,7 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-internal enum DeliveryOfferState { Pending, Queued, Unconfirmed, Delivered, Dropped, Refused }
+internal enum DeliveryOfferState { Pending, Queued, Unconfirmed, Delivered, Dropped, Refused, Discarded }
 internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Reason = null, string? Code = null, DateTimeOffset? At = null);
 
 internal sealed partial class DeliveryLaneScheduler
@@ -114,12 +114,13 @@ internal sealed partial class DeliveryLaneScheduler
                     DeliveryState.Delivered or DeliveryState.Acked => DeliveryOfferState.Delivered,
                     DeliveryState.Handoff or DeliveryState.Typed or DeliveryState.Unconfirmed => DeliveryOfferState.Unconfirmed,
                     DeliveryState.Dropped => DeliveryOfferState.Dropped,
+                    DeliveryState.Discarded => DeliveryOfferState.Discarded,
                     _ => recoverable.Contains(request) ? DeliveryOfferState.Queued : DeliveryOfferState.Pending,
                 },
             };
             var demoted = priorities.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
             // The demotion reason sits beside, never instead of, the delivery reason; a demoted record's own reason repeats it.
-            var latest = demoted.Length > 0 && record.State == "demoted" ? null : record.Reason;
+            var latest = record.QueueActor is not null || demoted.Length > 0 && record.State == "demoted" ? null : record.Reason;
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
                 state == DeliveryOfferState.Queued ? "Recoverable on this host; awaiting a safe point." :
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
@@ -132,7 +133,7 @@ internal sealed partial class DeliveryLaneScheduler
     // A grant that lapsed (revoked, expired, journal doubt) fails closed: the item may only wait as normal.
     bool GrantLapsed(string session, Item item, DeliverySender sender)
     {
-        if (item.Sender != DeliveryClass.Agent || item.Header.Priority != "urgent") { return false; }
+        if (item.PersonUrgent || item.Sender != DeliveryClass.Agent || item.Header.Priority != "urgent") { return false; }
         try { return !priorities.PriorityCurrent(Guid.Parse(item.Header.Id), session, sender, item.Receiver, time.GetUtcNow()); }
         catch (InvalidOperationException) { return true; }
         finally { LatchJournalUncertainty(); }

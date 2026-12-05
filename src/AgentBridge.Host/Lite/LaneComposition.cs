@@ -222,6 +222,13 @@ internal sealed class LaneComposition : IDisposable
     public SessionQueue ReadQueue(string session, string? cursor = null, string? request = null) =>
         Enabled() ? Built?.ReadQueue(session, cursor, request) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
 
+    internal QueueActionResult ActOnQueue(string session, Guid request, string action, string actor, string? reason)
+    {
+        var result = Enabled() && Built is { } lane ? lane.ActOnQueue(session, request, action, actor, reason) : new("unavailable");
+        if (result.Outcome is "promoted" or "queued") { Raise(Offered, session); }
+        return result;
+    }
+
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
 
     public bool Uncertain => JournalUncertain || Built?.Uncertain == true;

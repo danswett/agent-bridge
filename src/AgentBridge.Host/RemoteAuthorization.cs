@@ -13,7 +13,7 @@ public sealed class RemoteAuthorization : IDisposable
         FleetAutoLaunch.Op, FleetRemoteLaunch.Op];
     static readonly HashSet<string> PersonOperations =
     [
-        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show,
+        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show, SessionQueueActions.Op,
         // A session's earlier turns: a person's devices only, never the HA connector's service role,
         // whose connector-read profile is the latest exchange (docs/protocol/v1-history.md).
         HistoryProtocol.Op,

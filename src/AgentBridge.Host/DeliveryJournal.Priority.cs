@@ -208,7 +208,8 @@ public sealed partial class DeliveryJournal
     {
         if (facts.Length == 0) { return false; }
         var ordinary = record.State != "priority" && record.Capability is null && record.PriorityReason is null &&
-            record.PriorityPrevious is null && record.PriorityBinding is null && record.Header.N == 0 && Matches(record, "");
+            record.PriorityPrevious is null && record.PriorityBinding is null &&
+            (record.Header.N == 0 || record.State is "promoted" or "discarded") && Matches(record, "");
         var linked = record.State == "priority" || record.Capability is not null || record.PriorityReason is not null ||
             record.PriorityPrevious is not null || record.PriorityBinding is not null || facts.Any(r => r.PriorityPrevious == record.Hmac || ordinary &&
                 r.Capability is { } c && (r.Header.Id == record.Header.Id || c.Id.ToString("D") == record.Header.Id));

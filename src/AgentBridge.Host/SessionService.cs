@@ -54,6 +54,7 @@ public sealed class SessionService
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Fleet.FleetNames? FleetNames { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
+    internal Func<string, Guid, string, string, string?, QueueActionResult>? QueueAction { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
@@ -364,6 +365,19 @@ public sealed class SessionService
                 return await Load.HandleAsync(channel, op);
             case Ops.SessionsList:
                 return source.List(String(data, "cursor"));
+            case SessionQueueActions.Op:
+                if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > 2048 ||
+                    data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1) ||
+                    data.EnumerateObject().Any(p => p.Name is not ("id" or "request" or "action" or "reason")) ||
+                    String(data, "id") is not { Length: > 0 and <= 256 } target ||
+                    !Guid.TryParseExact(String(data, "request"), "D", out var queued) || queued == Guid.Empty ||
+                    String(data, "action") is not ("discard" or "promote" or "deliverNow") ||
+                    data.TryGetProperty("reason", out var why) && why.ValueKind is not (JsonValueKind.String or JsonValueKind.Null) ||
+                    String(data, "reason")?.Length > 256 ||
+                    String(data, "action") == "discard" && string.IsNullOrWhiteSpace(String(data, "reason")))
+                { throw new ArgumentException("invalid queue action or missing discard reason"); }
+                return source.Get(target) is null ? new QueueActionResult("missing") :
+                    QueueAction?.Invoke(target, queued, String(data, "action")!, channel.PeerId, String(data, "reason")) ?? new("unavailable");
             case Ops.SessionGet:
                 {
                     var id = String(data, "id") ?? throw new ArgumentException("session.get needs an id");

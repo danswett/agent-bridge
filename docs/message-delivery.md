@@ -68,7 +68,15 @@ normalized `text`, never with a cursor and never in ordinary reads or subscripti
 nonpending requests and text exceeding the 8 KiB queue JSON budget fail explicitly.
 All existing person-only gates apply to pages and full text; reads never open a
 journal or initiate recovery. Fleet-wide registry propagation remains deferred.
-No UI or queue actions are added.
+The person can apply [`session.queue.action`](protocol/v1-sessions.md#sessionqueueaction)
+to one pending UUID: discard with a reason, promote to urgent, or deliver-now through
+existing urgent dispatch. Signed journal metadata binds action, person and body
+without recording text. Success follows durable append; recovery retains promotion
+or discard. Lite sender outcomes and receipt propagation are a dependent slice.
+Handoff and actions share the
+scheduler fence, so a handed-off/delivered item refuses and no text is replayed.
+Only the selected item moves; all other relative ordering and read bounds remain.
+No App UI, batch action, native queue qualification or flag activation is added.
 
 ## Never-full lanes (https://github.com/danswett/agent-bridge/issues/4877)
 The lane no longer has a per-target item-count ceiling: normal, fyi, owner and system

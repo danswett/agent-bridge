@@ -19,7 +19,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
 {
     internal TargetTypingRate TypingRate { get; } = typingRate ?? new(time);
     readonly DeliveryJournal priorities = priorityJournal ?? journal;
-    sealed record Item(DeliveryHeader Header, string Body, DeliveryClass Sender, GrantAudience? Receiver = null, string Preview = "");
+    sealed record Item(DeliveryHeader Header, string Body, DeliveryClass Sender, GrantAudience? Receiver = null, string Preview = "", bool PersonUrgent = false);
     sealed class Lanes { public readonly List<Item> Urgent = []; public readonly List<Item> Queueable = []; }
     readonly object sync = new();
     readonly Dictionary<string, Lanes> sessions = new(StringComparer.Ordinal);
