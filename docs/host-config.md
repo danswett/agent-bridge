@@ -17,6 +17,9 @@ Local Windows Settings controls and the host's commands edit this file at the ma
 remaining settings are hand-edited by the person. This page is their shared schema.
 The operational agent-launch policy keys remain hand-edit only; `config set` accepts
 `agents.fleetRoleLaunch` as a foundation-only exception, not launch admission.
+That whole policy also has a [local pipe read/set operation](protocol/local-pipe.md#who-may-manage-the-host):
+only the person in the local app may set it; a live session read credential may
+read it. No UI or remote setting operation is provided by this slice.
 The proposed remote app flow below is not available.
 
 ## Person-confirmed remote agent policy (proposed, not enabled)

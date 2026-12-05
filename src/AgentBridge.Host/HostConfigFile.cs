@@ -46,7 +46,8 @@ public static class HostConfigFile
     // replaced by one that has lost whatever the person meant it to say. check, if given, sees the
     // text about to be written and throws to refuse it, leaving the file as it was.
     public static void Patch(string folder, bool? remoteApproval, string? name, bool? remoteFolderTrust = null, IReadOnlyList<string>? remoteFolderTrustDevices = null,
-        bool? devBoxKeepAwake = null, Action<string, string>? check = null, bool? phoneSignIn = null, string? fleetLaunchRule = null, string? agentMessagingScope = null)
+        bool? devBoxKeepAwake = null, Action<string, string>? check = null, bool? phoneSignIn = null, string? fleetLaunchRule = null, string? agentMessagingScope = null,
+        FleetRoleLaunchPolicy? fleetRoleLaunch = null)
     {
         if (fleetLaunchRule is not (null or "on" or "off")) { throw new ArgumentException("fleetNames.launchRule must be on or off"); }
         if (agentMessagingScope is not (null or "same-person" or "off")) { throw new ArgumentException("agentMessaging.scope must be same-person or off"); }
@@ -119,6 +120,15 @@ public static class HostConfigFile
         {
             if (CleanName(name) is { } n) { root["name"] = n; }
             else { root.Remove("name"); }
+        }
+        if (fleetRoleLaunch is not null)
+        {
+            if (root["agents"] is not JsonObject agents)
+            {
+                if (root.ContainsKey("agents")) { throw new InvalidOperationException("refused: agents must be an object"); }
+                root["agents"] = agents = [];
+            }
+            agents["fleetRoleLaunch"] = JsonSerializer.SerializeToNode(fleetRoleLaunch, ProtocolJson.Options);
         }
         // Written beside and moved over, so a crash mid-write never leaves half a file.
         var text = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });

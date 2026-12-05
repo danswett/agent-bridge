@@ -67,6 +67,26 @@ public static class LocalApi
                 actual => credentials.FleetGrant.CheckDispatch(actual, request));
         }
         if (op is "launches.status" or "launches.list") { return sessions.LaunchStatus(data, op == "launches.list"); }
+        if (op == FleetRoleLaunchSettings.Op)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            var read = data.ValueKind == JsonValueKind.Object && !data.EnumerateObject().Any();
+            var person = caller.Kind == CallerKind.App && credentials?.IsCredentialed(channel) != true;
+            var policyReader = read && caller.Kind == CallerKind.Agent && credentials?.Of(channel) is { Kind: "session" } held
+                && held.Scope != AgentPolicy.ScopeNone;
+            if (channel is not LocalChannel || !person && !policyReader)
+            { throw Refuse(op, caller, "person-only: only the local app may change role launch settings; reads need the app or a live session read credential", log); }
+            void AuthorizeChange()
+            {
+                var now = callers.Classify(channel, fresh: true);
+                if (now.Kind != CallerKind.App || credentials?.IsCredentialed(channel) == true)
+                { throw Refuse(op, now, "person-only: the local app must still authorize the setting change", log); }
+            }
+            var result = control.RoleLaunchSettings(data, AuthorizeChange);
+            if (policyReader && credentials?.Of(channel) is null)
+            { throw Refuse(op, caller, "the credential is no longer live", log); }
+            return result;
+        }
         if (op == FleetWorkerSettings.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
