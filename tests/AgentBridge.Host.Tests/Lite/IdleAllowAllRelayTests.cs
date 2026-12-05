@@ -6,6 +6,7 @@ using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -14,20 +15,19 @@ public sealed class IdleAllowAllRelayTests
 {
     const string Target = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
-    [Theory]
+    [WindowsTheory("relay delivery uses Windows process attribution")]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
     public Task An_allow_all_lite_offer_drains_at_idle_despite_the_unproven_forced_ask_gate(bool initiallyBusy, bool background) =>
         CheckDelivery(initiallyBusy, background);
 
-    [Fact]
+    [WindowsFact("relay delivery uses Windows process attribution")]
     public Task A_new_allow_all_message_drains_at_idle_after_an_older_unconfirmed_handoff_without_replaying_it() =>
         CheckDelivery(false, false, priorUnconfirmed: true);
 
     static async Task CheckDelivery(bool initiallyBusy, bool background, bool priorUnconfirmed = false)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         await using var h = new Harness(initiallyBusy, background);
         await h.Source.RefreshAsync();
         var settings = new AgentMessagingSettings
@@ -102,6 +102,14 @@ public sealed class IdleAllowAllRelayTests
             new AgentPrincipal("SENDER", "add", "sender", "inst", "cred", "copilot", "launcher"),
             new AgentChain("root", 0, null, 0, 1, []), new AgentProvenance(null, default, null),
             "message", new AgentTarget("acct", "HOST", Target, null), hash, 0, 0), []);
+    }
+
+    sealed class WindowsTheoryAttribute : TheoryAttribute
+    {
+        public WindowsTheoryAttribute(string why)
+        {
+            if (!OperatingSystem.IsWindows()) { Skip = why; }
+        }
     }
 
     sealed class Harness : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard, IAsyncDisposable
