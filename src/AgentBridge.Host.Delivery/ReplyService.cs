@@ -243,7 +243,11 @@ public sealed partial class ReplyService : ISessionReplier
             log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}"),
             owner: owner, foreign: () => Task.FromResult(
                 Refused("the request belongs to another sender, target or authorization; no remembered outcome can be disclosed; check the original reply before sending again")));
-        return authority is not null && !authority.Current()
+        // Callback identity alone does not prove that its confirmation still permits disclosing escrow.
+        var revoked = authority is not null ? !authority.Current()
+            : result.Cleared is { } cleared && request.ClearConfirmation is { } confirmation
+                && (request.Intent != ReplyIntent.Steer || confirmation(EscapedApproval.Shown(cleared.Text)) is not null);
+        return revoked
             ? Refused(Revoked) with { KeyDisposition = result.KeyDisposition } : result;
     }
 
