@@ -585,13 +585,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      together the seven run every spec. The one PWA job these replace took a median of 15
      minutes. Each `pwa-ui` leg, `pwa-e2e` and `spikes-linux` downloads and offline-installs
      Playwright's system packages through `.github/actions/playwright-system-packages`.
-     Update attempts have a 60-second bound; downloads get 180 seconds on Azure and 600 on
-     Canonical per attempt, allowing cold WebKit/e2e downloads. An Azure timeout switches to the runner's Canonical fallback,
+     Update attempts have a 60-second bound; downloads get at most 180 seconds per attempt, on Azure and on
+     Canonical alike (a connection silent for 30 seconds is dead sooner: curl's 1 kB/s floor and apt's own Acquire::http(s)::Timeout). The step as a whole has one 600-second deadline: no attempt starts after it, the first download attempt and a retry after its backoff sleep included (the deadline is checked again after the sleep), unless the package-by-package prefetch before apt's own download already fetched and verified every package; that prefetch is at most half of what is left. An Azure timeout switches to the runner's Canonical fallback,
      `https://archive.ubuntu.com` (main run 41927187905 lost a WebKit shard to that mirror at
      100 kB/s, and main run 41952998347 `pwa-e2e`). Before updating apt, a five-second Azure
      DNS probe switches immediately if lookup fails; an Azure DNS error during update or
      download also switches without backoff. An update timeout now switches rather than
-     repeating the same mirror. Downloads get three attempts with 5/20-second backoff.
+     repeating the same mirror. Downloads get three attempts on Azure and six on Canonical, with 5/20/30-second backoff, and from the second attempt on Canonical apt is given the next listed mirror (the list is rotated).
      Updates get an initial attempt plus three retries with 15/30/60-second backoff for
      classified network errors and HTTP 429; this also admits transient errors from the
      runner's existing `https://packages.microsoft.com/` feed, only during updates.
@@ -733,6 +733,20 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    need BOTH independent, distinct-family receipts. Copilot NEVER counts.
    Green evaluator/bot credit is insufficient; missing proof holds the PR.
    Reader requirements below describe policy, not complete technical enforcement.
+   - **PR size cap (machine-enforced):** `size_cap` in [`merge-rule.yml`](merge-rule.yml)
+     sets sensitive soft/hard 400/460 and non-sensitive 800/920 WHOLE (trial to Dec 8).
+     WHOLE is additions plus deletions against the merge base, including tests/docs/carried
+     unmerged work, not per-push totals. Main-merge lines are excluded by the three-dot
+     comparison; the body must separate them and readers read the own delta.
+     Any `sensitive_paths` match (including a rename's old path) selects the sensitive band.
+     At/below soft passes; over soft through hard passes with an exact overage note;
+     the PR body and reader prompt must also state that overage. Above hard fails with
+     WHOLE, class, soft, hard and full head. Incomplete counts fail closed.
+     The command log and summary list every ordered reason separately from the compact
+     status description, so mixed gates never hide overage notes or other blockers.
+     Written Chief exceptions live in `size_cap.exceptions` as `pr`, full `head` and
+     `reason`; they lift only that PR/head's hard cap, never other gates or unknown counts.
+     Quality's Dec 8 band decision changes config values only, not evaluator code.
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed
@@ -1175,7 +1189,7 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   starts the app, so it is the Arm64 self-test; #4159), **but never silently**: the train's publish summary carries a notice listing every waived Arm64 result
   (`Format-WaivedNotice`), and `full-red.yml`'s alert opens for a red Arm64 job too while publish continues. **x64 stays strict:** its self-test,
   pack, installer and SBOM are each required, and an absent, skipped or cancelled x64 job is no pass. The Arm64 package is never optional,
-  and the packages and both SBOMs (the Arm64 one is what attestation needs) must be the FAST run's number, **never FULL's own run number**. FULL's run is found by the
+  and the packages, both SBOMs (the Arm64 one is what attestation needs) and both installer inputs (the train's verify downloads them; they are kept 7 days, the packages and SBOMs 30, so the train must run within 7 days of the FULL run) must be the FAST run's number, **never FULL's own run number**. FULL's run is found by the
   commit's `head_sha`, never by branch. `publish` is the train's, not `ci.yml`'s. Until the train publishes by itself, "Releases and updates" in docs/app-windows.md
   describes what runs.
 * **Pages waits for FULL** (owner decision B, R8b on #4104: a Pages deploy is a release, so it never goes out on the FAST run alone. It deploys **when the
@@ -1242,10 +1256,18 @@ start within about a minute; a queue that grows is the signal to add runners or 
   `pull_request_target` or `workflow_run` can run all fail (`CiRunnerRoutingTests`, `CiRunnerGuardProbeTests`). It
   fails closed: a runner is hosted only when every value it can take is on the hosted allowlist (`ubuntu-*`,
   `windows-latest`, `windows-20xx`, `windows-11-arm`, `macos-*`), the self-hosted value is a literal, and the one runtime
-  matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by `quality/product-os-pin.ps1`. The pin reads
-  `plan.ps1` with the PowerShell parser (`ProductOsPinTests`). It allow-lists command, type and function names and refuses the
-  member and variable forms that reach around them. It catches accidents and plain-text edits; it does not claim to stop
-  deliberately obfuscated PowerShell by an author who can also edit the pin (review does). This lint passing is a precondition of setting
+  matrix allowed, `ci.yml` product's `product-os`, is pinned to that list by `quality/product-os-pin.ps1`.
+  `RunnerRouting.ProductOsProblems` defaults to the native `PlanCommand.cs` source. The pin uses Roslyn bundled with the
+  required PowerShell runtime: it parses, never executes, the target; missing parser/source or unsupported syntax fails
+  closed. It pins the native mapping, selection/fallback, output ordering, serialization and newline check before either
+  append. Outside pinned statements, closed locals, identifiers and calls reject alternate writes, aliasing,
+  helper replacement and exception suppression. Pattern, out and deconstruction variable bindings are also forbidden
+  outside pinned statements (`ProductOsPinTests`).
+  Changes to those source statements need a corresponding reviewed pin update; comments and formatting are ignored.
+  The legacy PowerShell AST branch, its negative tests, and `CiRunnerResolutionTests`' legacy-map check remain active:
+  the workflow and native byte-oracle tests still need `plan.ps1`. No caller or script retirement is claimed here.
+  Both source lints catch accidents and plain-text edits, not deliberately obfuscated code by an author who can also
+  edit the pin (review does). This lint passing is a precondition of setting
   `AB_CI_SELF_HOSTED` to `true`.
 
   **Native capacity check:** build with `dotnet build tools/AgentBridge.Quality -c Release`, then run

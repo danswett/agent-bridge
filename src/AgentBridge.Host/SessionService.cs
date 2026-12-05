@@ -127,6 +127,11 @@ public sealed class SessionService
     // Whether the host's own launch record shows an agent started this session's current process through the fleet route (#2741).
     // Throws, so the caller refuses, when the record is unfinished or unreadable.
     internal bool IsFleetWorker(string session) => launcher?.IsFleetWorker(session, source.ProcessOf(session)) == true;
+    internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
+    internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
+        new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
+    internal bool HoldRecoveryTree(Fleet.Grants.StopTarget target, bool pending) => launcher?.HoldRecoveryTree(target.Session,
+        new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt), pending) == true;
     internal Fleet.Grants.StopTarget? GrantTarget(string session) => source.Get(session) is not null
         && source.ProcessOf(session) is { Id: > 0, StartedAt: { } started } process ? new(session, new(process.Id, started)) : null;
     internal async Task<LaunchResult> LaunchAgentAsync(LaunchRequest request, string principal, AgentAuditLog audit, Func<string?> authorized, string? grant = null, Action<string>? confirmed = null)
@@ -802,7 +807,10 @@ public sealed class SessionService
         var (watch, progress) = Watch(request.Progress);
         if (replies is null) { return new ReplyResult(AnswerOutcome.Refused, "this host does not take replies; reply at the machine"); }
         var takeBack = BeginTakeBack(request.Id, request.Request);
-        var result = await replies.ReplyAsync(request, channel.PeerId, watch: watch);
+        // Clear and send (#804): only a relay device's clear is acted on, with the screen as its draft source; everyone else loses it.
+        var relayPeer = channel is SecureChannel relayed ? relayed.PeerId : null;
+        request = ReplyClearWiring.Apply(request, relayPeer, ReplyClear);
+        var result = ReplyClearWiring.Offer(await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
         if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
         {
             push?.Replied(channel.PeerId, request.Id);
