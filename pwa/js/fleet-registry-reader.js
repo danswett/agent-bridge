@@ -7,7 +7,7 @@ import { checkRosterSignature, verify } from './roster/p256.js';
 import { isUtc } from './roster/entry.js';
 import { instant, instantOfMs, compareInstants } from './roster/commands.js';
 
-const recordFields = ['v', 'machine', 'epoch', 'seq', 'at', 'truncated', 'total', 'sessions', 'launch', 'sig'];
+const recordFields = ['v', 'machine', 'epoch', 'seq', 'at', 'truncated', 'total', 'sessions', 'launch', 'health', 'sig'];
 const sessionFields = ['id', 'node', 'name', 'state', 'since'];
 const hex16 = (v) => typeof v === 'string' && /^[0-9a-f]{16}$/.test(v);
 const members = (v, allowed) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every((k) => allowed.includes(k));

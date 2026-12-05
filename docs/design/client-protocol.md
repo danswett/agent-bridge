@@ -128,10 +128,12 @@ and unsupported agent input modes remain explicit implementation gaps, not
 silently successful answers. The host's answer-at-machine/escaped-approval rules
 cannot be weakened for a notification, HA card or third-party renderer.
 
-`fleet.find` is the canonical ID-only live-roster lookup: explicit `sessionId`,
+`fleet.find`'s routing branch is the canonical ID-only live-roster lookup: explicit `sessionId`,
 person-confirmed exact device-ID pin and the
 [documented trust/completeness precedence](../protocol/agent-operations.md#fleetfind).
-Names are display only, never selectors; a title in `workspace.yaml` is not identity.
+Names are display only, never routing selectors; a title in `workspace.yaml` is not identity.
+The separate display-role branch returns discovery candidates, never routing authority;
+candidate names require `include: "content"`.
 Unknown, stale or offline IDs refuse loudly and hold, without name, fragment or HA
 fallback. Unverified, ambiguous, incomplete or unpinned results never become routable
 success; the documented own-account exception is messaging-only, not roster verification

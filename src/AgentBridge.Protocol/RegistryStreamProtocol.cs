@@ -18,6 +18,12 @@ public static class RegistryStreamProtocol
     public static int ReadCap(JsonElement message, string field, int legacy, int ceiling) =>
         Cap(message, field) is int n && n >= legacy ? Math.Min(n, ceiling) : legacy;
 
+    // The signed-record budget for this connection, from the relay's ready: its advertised record cap
+    // clamped to ours, or exactly 16 KiB unless it advertises a valid record and frame cap.
+    // R2 uses the same budget to select enrichment.
+    public static int RecordBudget(JsonElement ready) =>
+        Cap(ready, "maxFrameBytes") > LegacyMaxRecordBytes ? ReadCap(ready, "maxRecordBytes", LegacyMaxRecordBytes, MaxRecordBytes) : LegacyMaxRecordBytes;
+
     static int? Cap(JsonElement message, string field) =>
         message.ValueKind == JsonValueKind.Object && message.TryGetProperty("registry", out var caps) && caps.ValueKind == JsonValueKind.Object
         && caps.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var n) ? n : null;

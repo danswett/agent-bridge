@@ -29,6 +29,24 @@ A restart recovers authenticated never-handed-off payloads after rechecking acco
 A possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
 
+## Native expected-reply foundation (S12a; https://github.com/danswett/agent-bridge/issues/5292)
+`ReplyExpectations` is an unwired durable engine, not completed S12 or an idle-reaper
+permission. It records a fresh correlation, account, full local sender session,
+AP1 PID/start incarnation and addressee device/full session before returning.
+The private profile snapshot is flushed and atomically replaced; one live store
+owns it. Damaged state fails closed; failed writes retain the previous live state.
+Queued, held and unknown evidence never clear a marker, including across restart.
+Clearance requires verified delivery and a later Working observation attributed
+to that exact request and incarnation, or a separately authorized person stop.
+No expiry, eviction, routing, grants or session termination are introduced.
+S12b owns CLI/wire, verified attribution, queue recovery and production wiring.
+`HasOutstanding(account, sender, incarnation)` is the read-only roster seam for
+https://github.com/danswett/agent-bridge/issues/5316; inject the shared store's query.
+An incomplete process binding returns unknown (`null`), not a false clear signal.
+R8n's protocol-surface ruling: `--reply-to` will be authenticated-channel metadata
+like priority, checked against verified sender and persisted local AP1 PID/start;
+it is not signed data. S12a does not change the signed envelope or ship the flags.
+
 ## Native pending-queue read (part of https://github.com/danswett/agent-bridge/issues/4891)
 A person's `session.get { id, include: "queue" }` can observe a bounded snapshot of
 the current host lane: sender display, queued time/age, priority, normalized body
@@ -60,6 +78,9 @@ still demotes agent urgent, without evicting another message. Authorization, jou
 failure and final typing fences still fail closed.
 The core group now adds protected durable payload recovery and startup pump resumption.
 Offers without a positive process start stamp remain memory-only `pending`; no recovery guesses a process.
+Normalized blank and command-prefixed
+new replies are refused before enqueue, regardless of FIFO position; UUID history is checked first.
+Authenticated restored blank/command bodies are journal-dropped before authority lookup or FIFO admission.
 Per-sender abuse coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
@@ -94,8 +115,21 @@ never retries the batch or invents per-item delivery. Inline frames use spaces, 
 terminal control characters: attribution requires a verified exact-length predecessor
 and each member's own session-bound journal MAC. An agent-containing batch spends
 one target handoff slot; a full window never blocks an owner/system-only prefix.
+Before reservation, the visible composer further bounds the batch using conservative UTF-8
+sizing across the viewport height minus both borders and the footer; sizing never removes a still-fitting stale member.
+An item larger than the visible composer stays pending before reservation or typing,
+until a larger window can safely show it; nothing is pasted into a known undersized box.
+After pasting, the whole complete composer is read again and held, with its current
+footer and mode, to the separately fenced Enter. A fresh narrow window rejects a working
+footer; an idle-required handoff retains its no-turn guard unless the background-only wait
+above was positively verified and remains so through Enter. Each fence snapshots shared
+settings once while checking every member's authority and revocation.
+Delivered requires the recorded prompt to retain the exact framed text and every separator,
+without trimming or whitespace collapsing.
+
 Verified-attributed Lite offers batch only with the same complete verified principal,
 framing every member's joined body once for host-only exact-prompt attribution.
+After composer sizing trims a batch, that frame and attribution contain only the reserved prefix.
 They never batch with recovered payloads lacking that verified principal; those
 retain their original journal-envelope presentation without promoted attribution.
 
@@ -244,7 +278,15 @@ The older design below does not authorize an idle-Enter fallback or capability t
 The host-only grant kernel accepts one approval id once, bound to exact SHA,
 disposable VM/run/host identities, the complete `QueueTarget` snapshot and the
 exact `QueueQualification` challenge nonce, for at most 60 minutes. Only trusted
-owner approval or SRE may issue; only SRE CLI on that disposable run may consume by CAS.
+owner approval or SRE may issue for a disposable run. A trusted non-personal Fleet
+host additionally requires person approval (`OwnerApproval`) to issue; SRE CLI alone
+cannot issue a Fleet grant. The existing nonempty host device GUID names exactly
+one host, and the complete target snapshot names exactly one scratch session.
+Unknown, personal and unrecognized host kinds refuse. The journal retains the
+approved host kind with the binding; changing either cannot reuse that approval.
+The host-owned trust adapter captures access, host kind and binding as one coherent
+immutable snapshot; issuance authorizes and journals that same snapshot, never a later kind read.
+Only SRE CLI on the approved disposable or Fleet run may consume by CAS.
 Every target field and binding id must be present and well formed, or issue refuses. A nonce is
 issued once: any journaled grant holding it, in any state and after restart, refuses a new approval id.
 Consume and current-grant checks require that same target and nonce; a second consume or any
@@ -356,7 +398,13 @@ The source-only [relay P2 follow-up](https://github.com/danswett/agent-bridge/is
 adds an optional explicit `Revoked` predicate: `Current=false` alone never drops.
 Only positive incarnation (PID/start stamp), account change or explicit revocation
 evidence permits a flushed `dropped: revoked authority` and notice before progress
-past the stale item. Missing evidence stays pending. Authenticated node-history
+past the stale item. A false authority fence alone stays pending. Independently,
+an absent live session or positively ended bound process whose PID matches the committed session
+settles never-handed-off items as `dropped` with the named outcome `targetEnded`.
+Missing or mismatched process bindings remain pending even after a completed, stable discovery pass;
+a failed tracker update can leave the committed session and process binding inconsistent.
+Discovery-held or changing evidence, an in-progress `Ending` status, and an unknown
+or unreadable live screen are not proof of an ended target. Authenticated node-history
 queries retain the UUID's recorded full target without new routing or admission.
 State stays node-bound injector evidence; protected cross-node recoverable payloads remain held.
 The dispatcher must not hold ReplyService's shared claim/typing slot across its callback.
@@ -366,7 +414,10 @@ It refreshes the bounded-age screen before dispatch and retains the existing sha
 An Unconfirmed result latches that session until host restart only; removal, re-offer, flag toggles
 and pump recreation never clear the latch. Journal/dispatch uncertainty (notice.JournalUncertain or any
 pump exception) stops the whole pump. A second pump on one ISessionSource throws: the host owns one.
-Removing a session cancels its timers and drops its pending state.
+Removing a session wakes a final dispatch pass to flush `targetEnded` before removing
+pending items. Their authenticated status and same-UUID sender result retain the cause;
+no pending items means no retry timer. Known deferral diagnostics name `noBinding`,
+`targetEnded` or `screenUnreadable`, never infer end-of-session from screen text.
 BeginStop cancels retries and new wakes, never an admitted injector; S6 owns its shutdown wiring.
 The composition checks its owning pump before new admission: a stopped/faulted
 pump refuses a new UUID without an enqueue or journal write, even if its journal

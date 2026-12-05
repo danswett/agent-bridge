@@ -104,6 +104,46 @@ public sealed class LiteAgentSendTests : IDisposable
     JsonElement[] AuditLines() => Directory.GetFiles(Path.Combine(root, AgentAuditLog.FolderName), "agents-*.jsonl")
         .SelectMany(File.ReadAllLines).Select(line => JsonSerializer.Deserialize<JsonElement>(line)).Where(line => line.TryGetProperty("action", out _)).ToArray();
 
+    [Theory]
+    [InlineData(2, true)]
+    [InlineData(3, false)]
+    public async Task Transient_audit_open_failures_retry_before_sending_but_exhaustion_sends_nothing(int failures, bool succeeds)
+    {
+        var opens = 0;
+        var logged = new List<string>();
+        var retrying = new AgentAuditLog(root, log: logged.Add)
+        {
+            OpenAppendStream = (file, options) =>
+            {
+                if (++opens <= failures) { throw new IOException("fixture sharing violation", unchecked((int)0x80070020)); }
+                return new FileStream(file, options);
+            },
+        };
+        sender.BeforeSend = () => Assert.Single(AuditLines());
+        var send = () => LiteAgentSend.HandleAsync(store, sender, hello, Json(), windows: true, appendAttempt: retrying.Append);
+        if (succeeds)
+        {
+            Assert.Equal("delivered", Assert.IsType<LiteSendReply>(await send()).Outcome);
+            Assert.Single(sender.Calls);
+            Assert.Equal(new[] { "attempted", "delivered" }, AuditLines().Select(r => r.GetProperty("outcome").GetString()));
+        }
+        else
+        {
+            Assert.Contains("auditUnwritable", (await Assert.ThrowsAsync<InvalidOperationException>(send)).Message);
+            Assert.Empty(sender.Calls);
+            Assert.Empty(Directory.GetFiles(Path.Combine(root, AgentAuditLog.FolderName), "*.jsonl"));
+        }
+        Assert.Equal(succeeds ? 4 : 3, opens);
+        Assert.Equal(failures, logged.Count(l => l.Contains("append open attempt", StringComparison.Ordinal)));
+        Assert.All(logged.Where(l => l.Contains("IOException", StringComparison.Ordinal)), l =>
+        {
+            Assert.Contains("fixture sharing violation", l);
+            Assert.Contains("0x80070020", l);
+            Assert.DoesNotContain("\"hi\"", l);
+        });
+        if (!succeeds) { Assert.Contains(logged, l => l.Contains("could not write", StringComparison.Ordinal)); }
+    }
+
     [Fact]
     public async Task A_send_writes_a_credential_attributed_attempt_before_delivery_without_the_message_text()
     {

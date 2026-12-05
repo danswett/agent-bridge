@@ -223,22 +223,28 @@ public sealed partial class ReplyService : ISessionReplier
     public bool TakesAttachments => attachments is not null && Available;
 
     // peer: the device the request came from. A reply can only use attachments that device sent.
-    public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null)
+    public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key))
         {
-            return Task.FromResult(Refused("request must be a UUID"));
+            return Refused("request must be a UUID");
         }
-        // Clear callbacks identify this host-verified authority generation; new or revoked
-        // authority cannot inherit escrow, even with the same device and request UUID.
-        var owner = (peer ?? "", request.Id, request.ClearConfirmation, request.ClearDraftSource,
-            request.ClearConfirmation is null ? null : request.IntentSource,
+        const string Revoked = "the clear authorization changed; no remembered outcome can be disclosed";
+        var authority = request.ClearAuthorization;
+        if (authority is not null && !authority.Current()) return Refused(Revoked);
+        // Signed relay redispatches use stable authority, while host-only callers retain
+        // callback ownership. Neither path shares escrow with another authorization.
+        var owner = (peer ?? "", request.Id, authority?.Owner ?? (object?)request.ClearConfirmation, request.ClearDraftSource, request.ClearDraftFromScreen,
+            request.ClearConfirmation is null || authority is not null ? null : request.IntentSource,
             request.ClearConfirmation is null ? ReplyIntent.Unknown : request.Intent, request.HandoffText,
             // The caller class: a refusal that shows a person the box is never replayed from the cache to anyone else (#804).
             request.Intent == ReplyIntent.Steer);
-        return requests.Once(key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log), t => DeliverAsync(request, key, peer ?? "", t), result =>
-            log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Reason is null ? "" : $" ({ReplyReasons.Shared(result.Reason)})")}"),
-            owner: owner, foreign: () => Task.FromResult(Refused("the request belongs to another sender, target or authorization; use a new request") with { KeyDisposition = ReplyKeyDisposition.NoKeysSent }));
+        var result = await requests.Once(key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log), t => DeliverAsync(request, key, peer ?? "", t), settled =>
+            log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}"),
+            owner: owner, foreign: () => Task.FromResult(
+                Refused("the request belongs to another sender, target or authorization; no remembered outcome can be disclosed; check the original reply before sending again")));
+        return authority is not null && !authority.Current()
+            ? Refused(Revoked) with { KeyDisposition = result.KeyDisposition } : result;
     }
 
     // Whether any key could have reached the session while a reply is delivered (docs/design/reply-deduplication.md "Preserve delivery outcomes").
@@ -306,7 +312,7 @@ public sealed partial class ReplyService : ISessionReplier
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, request, value => cleared = value)
                     : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox);
                 keysWent = outcome.KeysWent;
-                track.MayHaveBeenSent = outcome.KeysWent;
+                track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
                 typed = outcome.Typed!;
                 if (claim is not null && session.Agent is AgentKind.Copilot or AgentKind.Claude)
@@ -590,6 +596,9 @@ public sealed partial class ReplyService : ISessionReplier
             if (request.HandoffText is { } handoff)
             {
                 if (keys.Proceed?.Invoke() is { } changed) { return Done(Stale(changed)); }
+                // Bound the visible wrapped composer, not just its first row. Bytes overestimate display cells.
+                if (request.LimitHandoff?.Invoke(Math.Max(0, box.Rows[^1].Text.TrimEnd().Length - 4) * Math.Max(0, box.ViewportHeight - 3)) == false)
+                { return Done(Refused("the message is too large to verify in the visible composer; widen the window before delivery")); }
                 words = InjectableText.Collapse(handoff());
                 keys = keys with { Sends = [keys.Sends[0] with { Text = words }, keys.Sends[1]] };
             }
@@ -597,7 +606,8 @@ public sealed partial class ReplyService : ISessionReplier
             try
             {
                 request.KeysGoing?.Invoke();
-                result = await injector.InjectAsync(pid, keys);
+                result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) :
+                    await InjectHandoffAsync(session.Id, pid, keys, words, requireIdle, request.AllowBackgroundWait);
             }
             catch (Exception e)
             {
@@ -615,6 +625,8 @@ public sealed partial class ReplyService : ISessionReplier
         // Before the log line, which writes a file: the client hears it as soon as it can.
         if (result.Status == InjectionStatus.Typed) { timeline.Typed(working); }
         log($"typed a reply into {Short(session.Id)} (pid {pid}){(staged.Count > 0 ? $" with {staged.Count} attachment(s)" : "")}: {keys.Describe()} -> {result.Status} {result.Detail}");
+        bool Matches(string recorded) => request.HandoffText is not null
+            ? string.Equals(words, recorded, StringComparison.Ordinal) : CopilotReply.Matches(words, recorded);
         return result.Status switch
         {
             InjectionStatus.NothingTyped when retryChanged => Done(Stale(retryChangedReason)),
@@ -624,8 +636,8 @@ public sealed partial class ReplyService : ISessionReplier
             InjectionStatus.Interrupted when result.Detail == WorkerInjector.ScreenChangedPartway =>
                 new Attempt(Unconfirmed("reply delivery is uncertain after the input box changed; automatic recovery has ended and will not type further keys"), null, KeysWent: true),
             InjectionStatus.Interrupted => new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; part of the reply may have reached the session"), null, KeysWent: true),
-            _ => Typing(AgentKind.Copilot, () => FirstOf(CopilotPrompts.Since(transcript, from).Prompts, p => CopilotReply.Matches(words, p.Content), p => p.At),
-                seen => ConfirmAsync(transcript, from, words, staged, timeline, seen)),
+            _ => Typing(AgentKind.Copilot, () => FirstOf(CopilotPrompts.Since(transcript, from).Prompts, p => Matches(p.Content), p => p.At),
+                seen => ConfirmAsync(transcript, from, Matches, staged, timeline, seen)),
         };
 
         static Attempt Done(ReplyResult r) => new(r, null);
@@ -1029,7 +1041,7 @@ public sealed partial class ReplyService : ISessionReplier
 
     // Watches the transcript, from where it stood before the keys went, for the person's
     // prompt that is this reply.
-    async Task<ReplyResult> ConfirmAsync(string transcript, long from, string words, IReadOnlyList<string> attached, DeliveryTimeline timeline, Seen seen)
+    async Task<ReplyResult> ConfirmAsync(string transcript, long from, Func<string, bool> matches, IReadOnlyList<string> attached, DeliveryTimeline timeline, Seen seen)
     {
         var started = options.Time.GetTimestamp();
         var other = false;
@@ -1039,7 +1051,7 @@ public sealed partial class ReplyService : ISessionReplier
             var since = CopilotPrompts.Since(transcript, from);
             foreach (var prompt in since.Prompts)
             {
-                if (!CopilotReply.Matches(words, prompt.Content)) { other = true; continue; }
+                if (!matches(prompt.Content)) { other = true; continue; }
                 if (!TakePrompt(transcript, prompt.Offset)) { continue; }
                 seen.At ??= timeline.Elapsed();
                 timeline.Recorded(prompt.At);
@@ -1106,7 +1118,8 @@ public sealed partial class ReplyService : ISessionReplier
         return Refused(person ? reason : ReplyReasons.Shared(reason)) with
         {
             Refusal = occupied ? ReplyRefusal.Occupied : ReplyRefusal.ComposerUnverified,
-            Input = occupied && person ? ComposerInput.From(box!.Content) : null,
+            // Marked clearable when the host could clear this box: one row that fits whole (the clear's own rule). The policy and the device decide who is offered it.
+            Input = occupied && person ? ComposerInput.From(box!.Content) is var input ? input with { Clearable = !box.Working && box.Lines == 1 && !input.Truncated } : null : null,
         };
     }
 

@@ -171,6 +171,25 @@ public sealed class ShardFilterTests
     }
 
     [Fact]
+    public void A_plan_with_more_than_64_shards_is_refused_before_building_its_lists()
+    {
+        var error = Assert.Throws<ArgumentException>(() => ShardPlanFile.Parse("""{ "shards": 65 }"""));
+
+        Assert.Contains("64", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_64_shard_plan_keeps_listed_tests_and_the_remainder_in_exactly_one_shard()
+    {
+        var plan = ShardPlanFile.Parse("""{ "shards": 64, "projects": { "P": { "1": ["First"], "63": ["LastListed"] } } }""");
+
+        Assert.Equal(new[] { 1 }, plan.RunningShards("P", "First.Test"));
+        Assert.Equal(new[] { 63 }, plan.RunningShards("P", "LastListed.Test"));
+        Assert.Equal(new[] { 64 }, plan.RunningShards("P", "New.Test"));
+        Assert.Equal(new[] { 64 }, plan.RunningShards("Unlisted", "New.Test"));
+    }
+
+    [Fact]
     public void The_shard_filter_command_prints_all_none_or_the_filter()
     {
         var file = Path.Combine(Path.GetTempPath(), $"shards-{Guid.NewGuid():N}.json");

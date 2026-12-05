@@ -12,8 +12,8 @@ public sealed class RelayQueueException(string code) : Exception("Relay message 
     public string Code => code;
 }
 
-// Inert storage foundation: callers must authenticate admission and durable host acknowledgements.
-// No socket handler, background worker, default backend or DI registration activates this queue.
+// Storage foundation: callers must authenticate admission and durable host acknowledgements.
+// Defaults-off message ingress owns custody; no background delivery worker is activated.
 // One account document makes cross-mailbox admission atomic, including on different replicas.
 // Permanent request bindings still consume document space after receipt retention expires.
 public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayMessageQueue> log,
