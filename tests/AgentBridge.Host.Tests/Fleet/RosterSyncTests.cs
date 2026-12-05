@@ -275,7 +275,7 @@ public sealed class RosterSyncTests
     }
 
     [Fact]
-    public void Wall_clock_corrections_between_records_do_not_override_sequence_order_or_cache_age()
+    public void Legacy_reads_accept_clock_corrections_between_records_and_expire_by_monotonic_age()
     {
         var clock = new SplitClock(Start);
         var timed = new RelayFleetRoster(() => signed, clock);
@@ -301,7 +301,7 @@ public sealed class RosterSyncTests
     }
 
     [Fact]
-    public void A_future_at_is_the_new_epoch_baseline_but_sequence_still_orders_the_same_epoch()
+    public void Legacy_reads_use_future_at_for_new_epochs_but_sequence_for_the_same_epoch()
     {
         var future = Assert.Single(reader.Read([Frame("H", seq: 5, at: 3600, ids: ["a"])]));
         Assert.True(future.Online);
