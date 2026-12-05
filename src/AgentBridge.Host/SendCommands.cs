@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Host.Lite;
+using AgentBridge.Host.Mcp;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -17,7 +18,8 @@ public static class SendCommands
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null);
 
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
-        string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader? input = null, Func<Stream>? standardInput = null)
+        string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader? input = null, Func<Stream>? standardInput = null,
+        Func<TimeSpan, Task>? lookupRetryDelay = null)
     {
         var sent = false;
         var byId = args.Contains("--session-id");
@@ -62,7 +64,12 @@ public static class SendCommands
                 var buffer = new char[LiteAgentSend.MaxText + 1];
                 text = new string(buffer, 0, await reader.ReadBlockAsync(buffer, 0, buffer.Length));
             }
-            if (string.IsNullOrWhiteSpace(text) || text.Length > LiteAgentSend.MaxText ||
+            if (text is { Length: > LiteAgentSend.MaxText })
+            {
+                error.WriteLine($"send: refused; textTooLong: text is over {LiteAgentSend.MaxText} characters");
+                return Finish(new("refused", "textTooLong", ""), byId ? 1 : 2);
+            }
+            if (string.IsNullOrWhiteSpace(text) ||
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
             if (string.IsNullOrWhiteSpace(token))
             { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", ""), 1); }
@@ -84,7 +91,7 @@ public static class SendCommands
                 await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
                 if (byId)
                 {
-                    var found = await exchange(FleetList.FindOp, new { sessionId, machine });
+                    var found = await FindAsync();
                     var result = SessionsFindCommands.Text(found, "result");
                     if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified")
                     {
@@ -103,13 +110,34 @@ public static class SendCommands
                 if ((response.Outcome != "off" || response.Request != "") &&
                     (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }
                 return response;
+
+                async Task<JsonElement> FindAsync()
+                {
+                    var pin = machine;
+                    // Match FleetList.Find's exact refusal; changed wording deliberately fails closed.
+                    var unavailable = $"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline";
+                    try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin }); }
+                    catch (HostErrorException e) when (e.Message == unavailable)
+                    {
+                        var delay = TimeSpan.FromSeconds(1);
+                        await (lookupRetryDelay is null ? Task.Delay(delay) : lookupRetryDelay(delay));
+                        try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
+                        catch (HostErrorException retry) when (retry.Message == unavailable ||
+                            retry.Message == "refused: local fleet registry update is still being published")
+                        {
+                            throw new HostErrorException(retry.Message == unavailable
+                                ? "refused: lookupUnavailable" : "refused: registryIncomplete");
+                        }
+                    }
+                }
             }
         }
         catch (ArgumentException) when (!sent)
         { error.WriteLine("usage: " + Usage); return Finish(new("refused", "invalidArgument", ""), byId ? 1 : 2); }
         catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException or ArgumentException)
         {
-            error.WriteLine($"send: {(sent ? "unconfirmed; do not resend" : "not sent")}; {e.GetType().Name}");
+            var reason = e is HostErrorException ? McpHost.Scrub(e.Message, token) : e.GetType().Name;
+            error.WriteLine($"send: {(sent ? "unconfirmed; do not resend" : "not sent")}; {reason}");
             return Finish(new(sent ? "unconfirmed" : "refused", sent ? "unconfirmed" : "notSent", ""), sent ? 2 : 1);
         }
 

@@ -596,6 +596,9 @@ public sealed partial class ReplyService : ISessionReplier
             if (request.HandoffText is { } handoff)
             {
                 if (keys.Proceed?.Invoke() is { } changed) { return Done(Stale(changed)); }
+                // Bound the visible wrapped composer, not just its first row. Bytes overestimate display cells.
+                if (request.LimitHandoff?.Invoke(Math.Max(0, box.Rows[^1].Text.TrimEnd().Length - 4) * Math.Max(0, box.ViewportHeight - 3)) == false)
+                { return Done(Refused("the message is too large to verify in the visible composer; widen the window before delivery")); }
                 words = InjectableText.Collapse(handoff());
                 keys = keys with { Sends = [keys.Sends[0] with { Text = words }, keys.Sends[1]] };
             }
@@ -603,7 +606,8 @@ public sealed partial class ReplyService : ISessionReplier
             try
             {
                 request.KeysGoing?.Invoke();
-                result = await injector.InjectAsync(pid, keys);
+                result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) :
+                    await InjectHandoffAsync(session.Id, pid, keys, words, requireIdle, request.AllowBackgroundWait);
             }
             catch (Exception e)
             {
@@ -621,6 +625,8 @@ public sealed partial class ReplyService : ISessionReplier
         // Before the log line, which writes a file: the client hears it as soon as it can.
         if (result.Status == InjectionStatus.Typed) { timeline.Typed(working); }
         log($"typed a reply into {Short(session.Id)} (pid {pid}){(staged.Count > 0 ? $" with {staged.Count} attachment(s)" : "")}: {keys.Describe()} -> {result.Status} {result.Detail}");
+        bool Matches(string recorded) => request.HandoffText is not null
+            ? string.Equals(words, recorded, StringComparison.Ordinal) : CopilotReply.Matches(words, recorded);
         return result.Status switch
         {
             InjectionStatus.NothingTyped when retryChanged => Done(Stale(retryChangedReason)),
@@ -630,8 +636,8 @@ public sealed partial class ReplyService : ISessionReplier
             InjectionStatus.Interrupted when result.Detail == WorkerInjector.ScreenChangedPartway =>
                 new Attempt(Unconfirmed("reply delivery is uncertain after the input box changed; automatic recovery has ended and will not type further keys"), null, KeysWent: true),
             InjectionStatus.Interrupted => new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; part of the reply may have reached the session"), null, KeysWent: true),
-            _ => Typing(AgentKind.Copilot, () => FirstOf(CopilotPrompts.Since(transcript, from).Prompts, p => CopilotReply.Matches(words, p.Content), p => p.At),
-                seen => ConfirmAsync(transcript, from, words, staged, timeline, seen)),
+            _ => Typing(AgentKind.Copilot, () => FirstOf(CopilotPrompts.Since(transcript, from).Prompts, p => Matches(p.Content), p => p.At),
+                seen => ConfirmAsync(transcript, from, Matches, staged, timeline, seen)),
         };
 
         static Attempt Done(ReplyResult r) => new(r, null);
@@ -1035,7 +1041,7 @@ public sealed partial class ReplyService : ISessionReplier
 
     // Watches the transcript, from where it stood before the keys went, for the person's
     // prompt that is this reply.
-    async Task<ReplyResult> ConfirmAsync(string transcript, long from, string words, IReadOnlyList<string> attached, DeliveryTimeline timeline, Seen seen)
+    async Task<ReplyResult> ConfirmAsync(string transcript, long from, Func<string, bool> matches, IReadOnlyList<string> attached, DeliveryTimeline timeline, Seen seen)
     {
         var started = options.Time.GetTimestamp();
         var other = false;
@@ -1045,7 +1051,7 @@ public sealed partial class ReplyService : ISessionReplier
             var since = CopilotPrompts.Since(transcript, from);
             foreach (var prompt in since.Prompts)
             {
-                if (!CopilotReply.Matches(words, prompt.Content)) { other = true; continue; }
+                if (!matches(prompt.Content)) { other = true; continue; }
                 if (!TakePrompt(transcript, prompt.Offset)) { continue; }
                 seen.At ??= timeline.Elapsed();
                 timeline.Recorded(prompt.At);

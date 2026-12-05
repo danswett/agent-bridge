@@ -6,7 +6,7 @@ using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-public sealed class DeliveryLaneSchedulerTests
+public sealed partial class DeliveryLaneSchedulerTests
 {
     static readonly DeliverySender Person = new("person", Owner: true);
     static readonly GrantAudience Receiver = new(new string('a', 32), "profile");
@@ -18,6 +18,7 @@ public sealed class DeliveryLaneSchedulerTests
         public readonly List<(string Id, string Reason)> Notices = [];
         public readonly List<(string Id, DeliveryNoticeCause Cause)> Causes = [];
         public readonly List<DeliveryHeader> Sent = [];
+        public readonly List<string> Frames = [];
         public readonly DeliveryGate Gate;
         public readonly DeliveryJournal Journal;
         public readonly DeliveryLaneScheduler Scheduler;
@@ -25,8 +26,12 @@ public sealed class DeliveryLaneSchedulerTests
         public Func<Task> Sending = () => Task.CompletedTask;
         public Action? Noticing;
         public bool FailWrite;
+        public Action? Writing;
+        public Action? BeforeLimit;
+        public int FailWriteAt = -1;
         public int? FailAtWrite;
         public int Dispatches;
+        public int ComposerBudget = 16 * 1024;
         public string? LastFrame;
         public bool Active = true;
         public DeliverySender? LastSender;
@@ -39,7 +44,8 @@ public sealed class DeliveryLaneSchedulerTests
             Gate = new(Clock);
             Journal = new(new byte[32], b =>
             {
-                if (FailWrite || Disk.Count == FailAtWrite) { throw new IOException("full"); }
+                Writing?.Invoke();
+                if (FailWrite || Disk.Count == FailWriteAt || Disk.Count == FailAtWrite) { throw new IOException("full"); }
                 Disk.Add(b);
             }, _ => { }, reservations, anchor) { ReceivingAccount = () => Person.Id };
             Scheduler = new(Journal, Gate, _ => Screen, async (_, header, _) =>
@@ -61,8 +67,12 @@ public sealed class DeliveryLaneSchedulerTests
                     try
                     {
                         if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
+                        BeforeLimit?.Invoke();
+                        if (request.LimitHandoff?.Invoke(ComposerBudget) == false) { return new(AnswerOutcome.Refused); }
+                        if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
                         LastSender = request.Sender; LastRequireIdle = request.RequireIdle;
                         var frame = request.HandoffText!();
+                        Frames.Add(frame);
                         Dispatches++; LastFrame = frame;
                         Sent.AddRange(DeliveryEnvelope.Parse(request.Id, frame, Journal.VerifyHandoff)
                             .Where(e => e.Header is not null).Select(e => e.Header!));
@@ -243,14 +253,223 @@ public sealed class DeliveryLaneSchedulerTests
         Assert.Empty(f.Notices);
         Assert.Equal(count, f.Records.Count(r => r.State == "enqueued"));
         f.Screen = (true, true);
-        foreach (var id in ids)
+        while (f.Scheduler.HasPending("target"))
         {
             if (!owner && f.Sent.Count > 0 && f.Sent.Count % TargetTypingRate.MaxPerMinute == 0)
             { Assert.Equal(LaneResult.Waiting, await f.Next()); f.Clock.Advance(TimeSpan.FromMinutes(1)); }
             Assert.Equal(LaneResult.HandedOff, await f.Next());
-            Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(id, "target", sender).State);
         }
+        Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(id, "target", sender).State));
         Assert.Equal(ids.Select(id => id.ToString()), f.Sent.Select(h => h.Id));
+    }
+
+    [Fact]
+    public async Task One_idle_boundary_delivers_a_FIFO_batch_with_each_senders_own_evidence()
+    {
+        using var f = new Fake(dispatch: true, batch: true) { Screen = (false, true) };
+        var offers = Enumerable.Range(0, 51).Select(i => (Id: Guid.NewGuid(), Sender: new DeliverySender("agent" + i))).ToArray();
+        foreach (var offer in offers) { f.Scheduler.Offer(offer.Id, "target", offer.Sender, new string('x', 1000), () => true); }
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        f.Screen = (true, true);
+        f.Sending = () => { f.Screen = (false, true); return Task.CompletedTask; };
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Single(f.Frames);
+        Assert.InRange(f.Sent.Count, 2, 20);
+        Assert.True(f.Sent.Count < offers.Length);
+        Assert.DoesNotContain('\n', f.Frames[0]);
+        Assert.Equal(offers.Take(f.Sent.Count).Select(o => o.Sender.From), f.Sent.Select(h => h.From));
+        Assert.Equal(offers.Take(f.Sent.Count).Select(o => o.Id.ToString()), f.Sent.Select(h => h.Id));
+        Assert.All(offers.Take(f.Sent.Count), o => Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(o.Id, "target", o.Sender).State));
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(offers[f.Sent.Count].Id, "target", offers[f.Sent.Count].Sender).State);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+    }
+
+    [Fact]
+    public async Task A_fitting_member_that_loses_authority_during_sizing_holds_the_whole_attempt()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        var current = true;
+        var sender = new DeliverySender("agent");
+        var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", sender, "first", () => true);
+        f.Scheduler.Offer(second, "target", sender, "second", () => current);
+        f.BeforeLimit = () => current = false;
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Empty(f.Sent);
+        Assert.DoesNotContain(f.Records, r => r.State == "handoff");
+    }
+
+    [Theory]
+    [InlineData("\u2800")]
+    [InlineData("\u0301")]
+    [InlineData("\u200D")]
+    public async Task Each_invisible_body_is_refused_even_behind_visible_text_but_history_is_preserved(string body)
+    {
+        using var f = new Fake(dispatch: true);
+        var sender = new DeliverySender("agent");
+        f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "visible", () => true);
+        Assert.Equal(DeliveryOfferState.Refused, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, body, () => true).State);
+        Assert.Single(f.Records);
+        var id = Guid.NewGuid();
+        f.Journal.Write("target", new(sender.From, id.ToString(), null, f.Clock.GetUtcNow(), "normal", 0), body, DeliveryState.Enqueued);
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(id, "target", sender, body, () => false).State);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Single(f.Sent);
+    }
+
+    [Theory]
+    [InlineData("\u2800")]
+    [InlineData("\u200D/command")]
+    [InlineData("\uFF01command")]
+    public async Task Invalid_restored_bodies_are_dropped_before_authority_or_FIFO_admission(string body)
+    {
+        using var original = new Fake(dispatch: true);
+        var sender = new DeliverySender("agent"); var id = Guid.NewGuid(); var next = Guid.NewGuid();
+        original.Journal.Write("target", new(sender.From, id.ToString(), null, original.Clock.GetUtcNow(), "normal", 0),
+            body, DeliveryState.Enqueued);
+        original.Scheduler.Offer(next, "target", sender, "visible", () => true);
+        using var f = new Fake(original.Records, dispatch: true, batch: true);
+        var checkedIds = new List<Guid>();
+        f.Scheduler.Restore([Saved(id, DeliveryEnvelope.NormalizeBody(body), sender), Saved(next, "visible", sender)],
+            saved => { checkedIds.Add(saved.Request); return (() => true, () => false); });
+        Assert.Equal([next], checkedIds);
+        Assert.Equal(DeliveryOfferState.Dropped, f.Scheduler.Offer(id, "target", sender, body, () => false).State);
+        Assert.Contains(f.Records, record => record.Header.Id == id.ToString() && record.State == "dropped");
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(next.ToString(), Assert.Single(f.Sent).Id);
+    }
+
+    [Fact]
+    public async Task Owner_overtaking_a_batch_never_exempts_its_agents_from_the_target_rate()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        for (var i = 0; i < TargetTypingRate.MaxPerMinute; i++) { Assert.True(f.Scheduler.TypingRate.Allows("target", spend: true)); }
+        var sender = new DeliverySender("agent");
+        var first = Guid.NewGuid(); var second = Guid.NewGuid(); var owner = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", sender, "first", () => true);
+        f.Scheduler.Offer(second, "target", sender, "second", () => true);
+        f.Scheduler.Offer(owner, "target", Person, "owner", () => true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(owner.ToString(), Assert.Single(f.Sent).Id);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(first, "target", sender).State);
+        f.Clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(new[] { owner, first, second }.Select(id => id.ToString()), f.Sent.Select(h => h.Id));
+        Assert.Equal(2, f.Frames.Count);
+    }
+
+    [Fact]
+    public async Task A_standalone_head_that_exactly_fits_does_not_pay_a_batch_separator()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        var id = Guid.NewGuid(); var sender = new DeliverySender("agent");
+        f.Scheduler.Offer(id, "target", sender, "body", () => true);
+        f.ComposerBudget = System.Text.Encoding.UTF8.GetByteCount(DeliveryEnvelope.Format(
+            Assert.Single(f.Records).Header with { Seq = "q9223372036854775807" }, "body"));
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(id.ToString(), Assert.Single(f.Sent).Id);
+    }
+
+    [Fact]
+    public async Task A_batch_stops_before_a_large_UTF8_member_without_losing_it()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        var sender = new DeliverySender("agent");
+        f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "first", () => true);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "second", () => true);
+        var last = Guid.NewGuid();
+        f.Scheduler.Offer(last, "target", sender, new string('\u754c', 6000), () => true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(2, f.Sent.Count);
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(last, "target", sender).State);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(Assert.Single(f.Frames)) <= 16 * 1024);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(last, "target", sender).State);
+        f.ComposerBudget = 32 * 1024;
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(last, "target", sender).State);
+    }
+
+    [Theory]
+    [InlineData(" /command")]
+    [InlineData("!command")]
+    [InlineData("\uFF01command")]
+    [InlineData("\u200D/command")]
+    public async Task Prohibited_bodies_are_refused_before_entering_any_FIFO_position(string body)
+    {
+        using var f = new Fake(dispatch: true);
+        var sender = new DeliverySender("agent");
+        f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "first", () => true);
+        Assert.Equal(DeliveryOfferState.Refused, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, body, () => true).State);
+        Assert.Single(f.Records);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.False(f.Scheduler.HasPending("target"));
+        Assert.Equal(DeliveryOfferState.Refused, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, body, () => true).State);
+    }
+
+    [Fact]
+    public async Task A_batch_rechecks_every_sender_after_waiting_for_the_typing_slot()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        var sender = new DeliverySender("agent"); var current = true;
+        var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", sender, "first", () => true);
+        f.Scheduler.Offer(second, "target", sender, "second", () => current);
+        await f.Gate.WaitToTypeAsync();
+        var waiting = f.Next();
+        current = false; f.Gate.DoneTyping();
+        Assert.Equal(LaneResult.Waiting, await waiting);
+        Assert.Empty(f.Sent);
+        Assert.DoesNotContain(f.Records, r => r.State == "handoff");
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(first.ToString(), Assert.Single(f.Sent).Id);
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(second, "target", sender).State);
+    }
+
+    [Theory]
+    [InlineData("result")]
+    [InlineData("throws")]
+    [InlineData("journal")]
+    public async Task Every_member_of_an_uncertain_batch_stays_unconfirmed_without_retry(string failure)
+    {
+        using var f = new Fake(dispatch: true, batch: true) { DispatchResult = new(failure == "journal" ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed) };
+        var sender = new DeliverySender("agent");
+        var ids = Enumerable.Range(0, 3).Select(_ => Guid.NewGuid()).ToArray();
+        foreach (var id in ids) { f.Scheduler.Offer(id, "target", sender, "body", () => true); }
+        f.Sending = () => { if (failure == "throws") { throw new IOException("injector"); } f.FailWrite = failure == "journal"; return Task.CompletedTask; };
+        if (failure == "throws") { await Assert.ThrowsAsync<IOException>(() => f.Next()); }
+        else { Assert.Equal(LaneResult.Unconfirmed, await f.Next()); }
+        Assert.Equal(ids.Length, f.Sent.Count);
+        Assert.All(ids, id => Assert.Equal(DeliveryOfferState.Unconfirmed, f.Scheduler.Query(id, "target", sender).State));
+        Assert.Equal(ids.Length, f.Causes.Count);
+        await f.Next();
+        Assert.Single(f.Frames);
+    }
+
+    [Fact]
+    public async Task A_failed_second_reservation_sends_no_batch_keys_and_freezes_the_lane()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        var sender = new DeliverySender("agent");
+        var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", sender, "first", () => true);
+        f.Scheduler.Offer(second, "target", sender, "second", () => true);
+        var lanes = (System.Collections.IDictionary)typeof(DeliveryLaneScheduler).GetField("sessions",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(f.Scheduler)!;
+        var target = lanes["target"]!;
+        var queue = (System.Collections.ICollection)target.GetType().GetField("Queueable")!.GetValue(target)!;
+        List<int> depths = [];
+        f.Writing = () => depths.Add(queue.Count);
+        f.FailWriteAt = 3;
+        await Assert.ThrowsAsync<IOException>(() => f.Next());
+        Assert.Equal(new[] { 2, 2 }, depths.Take(2));
+        Assert.Single(queue.Cast<object>());
+        Assert.Empty(f.Sent); Assert.Empty(f.Frames);
+        Assert.True(f.Scheduler.Uncertain);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Scheduler.Query(first, "target", sender).State);
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(second, "target", sender).State);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
     }
 
     [Fact]
@@ -852,13 +1071,13 @@ public sealed class DeliveryLaneSchedulerTests
             original.Journal.RevokePriority(original.Records[0].Capability!.Id, Person, Receiver, () => true, original.Clock.GetUtcNow());
             Assert.Equal(LaneResult.Waiting, await original.Next());
         }
-        using var f = new Fake(original.Records, dispatch: true);
+        using var f = new Fake(original.Records, dispatch: true, batch: true);
         f.Scheduler.Restore([Saved(urgent, "body", sender), Saved(normal, "body", sender)], _ => (() => true, () => false));
         Assert.Equal(DeliveryOfferState.Queued, f.Scheduler.Query(normal, "target", sender).State);
         if (!demoted) { Assert.Equal(LaneResult.Waiting, await f.Next()); }
         Assert.Empty(f.Sent);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(LaneResult.Waiting, await f.Next());
         Assert.Equal([normal.ToString(), urgent.ToString()], f.Sent.Select(h => h.Id));
         Assert.All(f.Sent, h => Assert.Equal("normal", h.Priority));
     }
