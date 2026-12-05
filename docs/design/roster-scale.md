@@ -74,7 +74,8 @@ Current `fleet.find` deliberately rejects names. Its separate
 filters the existing roster projection linearly by exact normalized `displayRole`
 and optional state. It returns stable candidate rows, never a holder or send
 target; incomplete machines remain marked without suppressing other candidates.
-Names retain the content gate. A discovery index and Fleet adapter are follow-ups,
+Names retain the content gate. The native Fleet CLI adapter calls this branch,
+without indexing or selecting a holder. A discovery index and legacy Fleet adapter are follow-ups,
 not duplicates of the exact-ID index or end-to-end SLO harness. Successor-stable
 role-ID routing still needs its own binding/holder contract.
 

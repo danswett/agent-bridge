@@ -28,7 +28,7 @@ public sealed partial class FleetList
         return new(known, state, content);
     }
 
-    static bool DiscoveryState(string? state) => state is "working" or "waiting" or "idle" or "ending";
+    internal static bool DiscoveryState(string? state) => state is "working" or "waiting" or "idle" or "ending";
 
     object Discover(FleetRosterSnapshot snapshot, DiscoveryFilter filter)
     {

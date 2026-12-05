@@ -116,7 +116,12 @@ on incomplete machines. Scope, fresh-read, audit and completion fences still app
 This is a linear filter over the roster projection, not a holder, class, seat or
 assignment resolver. Even one candidate is never `found`, verified or routing
 authority. A send still requires an explicit node ID and its normal checks.
-The Fleet `Get-FleetList` adapter and discovery index are separate follow-ups.
+The native `agent-bridge-host fleet list --display-role <role> [--state <state>]`
+adapter uses this operation, requesting `include: "content"` like ordinary CLI
+listing. With `--json` it emits the descriptive reply envelope; plain output
+labels candidates and retains each machine's completeness. Empty discovery exits
+successfully, never `notFound`; even one candidate is not a routing result.
+The legacy Fleet `Get-FleetList` adapter and discovery index remain separate follow-ups.
 
 ### Historical name enrollment and replacement proposal (#2360)
 
