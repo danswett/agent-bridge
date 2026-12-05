@@ -38,9 +38,27 @@ public sealed class HaRunning : IAsyncDisposable
             ? (request, ct) => StopAudit.StopAsync(audited, source, audit, request, "legacy-ha", Principal, ct)
             : stops.StopAsync;
 
-    internal static Func<AgentBridge.Protocol.LaunchRequest, CancellationToken, Task<AgentBridge.Protocol.LaunchResult>> LaunchDelegate(AgentBridge.Host.Delivery.Launch.ISessionLauncher launcher, AgentAuditLog? audit) =>
-        (request, ct) => audit is null ? launcher.LaunchAsync(request, "home-assistant", ct)
-            : GateLaunchAudit.LaunchAsync(launcher, request, "home-assistant", audit, new("legacy-ha", "ha-component", Principal, audit.ControlWriterRun), ct);    public static HaRunning? Start(HostSettings settings, string folder, ISessionSource source, UsageMonitor? usage,
+    internal static Func<AgentBridge.Protocol.LaunchRequest, CancellationToken, Task<AgentBridge.Protocol.LaunchResult>> LaunchDelegate(
+        AgentBridge.Host.Delivery.Launch.ISessionLauncher launcher, AgentAuditLog? audit, Func<FleetRoleLaunchPolicy>? fleetRoleLaunch = null) =>
+        (request, ct) =>
+        {
+            if (fleetRoleLaunch?.Invoke() is { Enabled: true } policy)
+            {
+                bool FleetRole(string? role) => role is "builder" or "reviewer"
+                    || role is not null && policy.LeadRoles.Contains(role, StringComparer.Ordinal);
+                if (FleetRole(request.Role) || FleetRole(request.CoordinatorRole) || SessionRoles.Known(request.SessionRole) is not null
+                    || request.Resume is { } resumed && (launcher.WasFleetLaunched(resumed)
+                        || SessionRoles.Known(launcher.SessionRoleKept(resumed)) is not null || FleetRole(launcher.LaunchRole(resumed))))
+                {
+                    return Task.FromResult(new LaunchResult(LaunchOutcome.Refused,
+                        "Home Assistant fleet launch is disabled; use the native fleet launch route.") { Code = "ha-fleet-launch-disabled" });
+                }
+            }
+            return audit is null ? launcher.LaunchAsync(request, "home-assistant", ct)
+                : GateLaunchAudit.LaunchAsync(launcher, request, "home-assistant", audit, new("legacy-ha", "ha-component", Principal, audit.ControlWriterRun), ct);
+        };
+
+    public static HaRunning? Start(HostSettings settings, string folder, ISessionSource source, UsageMonitor? usage,
         Func<string?>? agentHaBridge, bool devBuild, string version, Action<string> log, ISessionAnswerer? answers = null,
         Func<HaReply, CancellationToken, Task<AgentBridge.Protocol.ReplyResult>>? reply = null, ISessionStopper? stops = null,
         AgentBridge.Host.Delivery.Launch.ISessionLauncher? launcher = null, IHostUpdates? updates = null, SessionDrivers? drivers = null,
@@ -90,7 +108,13 @@ public sealed class HaRunning : IAsyncDisposable
         // (#2743): each id launches once, and its outcome is readable for 15 minutes.
         var (requests, requestsProblem) = launcher is null ? (null, null) : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(folder, TimeProvider.System);
         if (requestsProblem is not null) { log($"Home Assistant launch requests with an id are refused: {requestsProblem}"); }
-        var launch = launcher is null ? null : new HaLauncher(() => launcher.Available, launcher.OptionsAsync, LaunchDelegate(launcher, launchAudit))
+        FleetRoleLaunchPolicy CurrentRoleLaunch()
+        {
+            var (policy, problem) = HostSettings.CurrentAgents(folder);
+            if (problem is not null) { log($"config.json: {problem}"); }
+            return policy.FleetRoleLaunch;
+        }
+        var launch = launcher is null ? null : new HaLauncher(() => launcher.Available, launcher.OptionsAsync, LaunchDelegate(launcher, launchAudit, CurrentRoleLaunch))
         { Requests = requests, RequestsProblem = requestsProblem, PublishStatus = (id, request, result) => launcher.PublishAlias("home-assistant", id, request, result) };
         var connector = new HaConnector(new HaConnectorOptions
         {
