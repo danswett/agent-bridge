@@ -144,6 +144,18 @@ agent-bridge-host shadow summary [--days 7] [--gate] [--json]
 
 ## Running it
 
+### Staged native tooling
+
+The Quality tool's `shadow-task-xml --user USER --launcher PATH --description TEXT
+[--delay DURATION] [-- ARGUMENT...]` command prints the shadow logon task XML
+offline. Arguments after `--` are the launcher's ordered arguments; `--delay PT1M`
+adds the comparison task's one-minute logon delay. It never registers tasks,
+starts processes, reads profile configuration, or changes the live installation.
+This is only the XML-generation slice of the native port: the PowerShell installer,
+its tests and all current callers below remain in use until their separate migration.
+
+### Current installer
+
 On the machine being cut over (a dev VM first), as the user agent-ha-bridge runs for,
 from a checkout of the commit to be compared, in PowerShell 7, not elevated, and from an ordinary terminal: inside an agent session agent-bridge-host refuses to change its own config (#44), and the install stops saying so:
 
@@ -304,6 +316,10 @@ dashboard. Never the owner's Home Assistant: the driver refuses any address but 
 which the tunnel forwards to VM-W. Everything in the VMs goes through `az vm run-command`
 (`rehearsal-azure-vmw.ps1 -InvokeScript`), so it runs as a scheduled task of the VM's user, not
 from an agent session, and the #67 guard does not stand in its way.
+
+Both scripts run as the account `az` is already signed in as, and print which one. There is no
+owner step. To pin a different account, set the optional `AGENT_BRIDGE_REHEARSAL_AZURE_USER`
+environment variable ([parity-checklist.md](parity-checklist.md), VM-W in Azure).
 
 ```powershell
 ./build/rehearsal-azure-vmw.ps1 -Subscription <id> -Start; ./build/rehearsal-azure-vmw.ps1 -Subscription <id> -Role M -Start
@@ -554,6 +570,7 @@ which is #261 below, unchanged.
 | `background.shells`, daemon higher | Every start of each extra id since its last end is in a subagent's tool result | agent-ha-bridge#261 |
 | `background.shells`, daemon higher | Each extra id's only start of the session's own is an "is still running" line that is not its tool result's last line | agent-ha-bridge#262 |
 | `background.shells`, daemon lower | Each shell the host counts and the daemon does not list ended (an end the host takes: the session's own result's last line, a whole stop, or `shell_completed`) and was then started again under the same id by the session, in a start both take. The end and the restart are both before the daemon's `Offset`; since the restart there is no end the host takes, none the daemon has read, and no `session.shutdown` | agent-ha-bridge#276 |
+| `background.shells`, daemon higher, a session idle for hours | The shell's latest start or "still running" mark is over `Limits.BackgroundShellStale` (4 h) old, so the host no longer counts it in the shown `background` while the daemon counts it until a completion line it may never get; the host keeps it unaged for an agent's End. The shadow has NO classifier for this yet: it reports a `background.shells` mismatch, to be read by hand as the host's own limit (#1396), not as a daemon bug or a host fault | #1396 |
 | `question.missingOnHost`, and `status` daemon `waiting` | The daemon's question is the `ask_user` its marker names (by call id, else the one started within 10 s of the marker being armed); that `ask_user` has completed in the transcript, and its start lies more than 4 MiB before the end of the line that completed it. For `status`, the daemon's own status must also be the host's; when it is not, the mismatch stands and names the two statuses | agent-ha-bridge#259 (filed as #263, closed as its duplicate) |
 | `resumable.count`, `resumable.missingOnHost`, `resumable.missingOnDaemon` | Every Copilot session in the host's list from Copilot's own store (not Agency's) whose `workspace.yaml` has a `name:` and no `summary:` is relabelled as the daemon labels it: by its first prompt, read from the first and last 128 KiB of `events.jsonl` (the daemon's `Read-BridgeFileEnds`), or left out when those hold none. The host's label must be the one its own rule makes from the name, and the labels are told apart again as the host tells them apart. A label the host told apart with an id suffix is freed only when its namesake is earlier in the same list; one reserved by a session not offered (a live one) leaves the list unexplained. When a session left out was the only one of its kind, the agent names come off, as the daemon would drop them for a single-kind list, unless the host has a live session of another kind, which leaves the list unexplained. So does any title in the rebuilt list that a live session not in it could hold (its summary or first prompt, in its folder), a transcript or `workspace.yaml` that is there but cannot be read, or any live session of another agent when the list does not name agents. At least one must have been relabelled, and the result must then be the daemon's list exactly, in count and in labels. The whole list is explained together or not at all: any other difference in it keeps every resume-list difference a mismatch | agent-ha-bridge#278 |
 | `compactions`, daemon 0, Codex sessions only | The rollout the daemon's own registration for the session names (`runtime/agent-bridge-codex/<id>.json`, a `rollout-*-<id>.jsonl` of that session) holds exactly as many top-level `"type":"compacted"` lines as the host counts, read from where it was last read unless it shrank or the bytes before that point changed. Claude's and Copilot's compactions, a daemon counting any, or a host count the rollout does not hold, stay mismatches | agent-ha-bridge#279 |
