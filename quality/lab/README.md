@@ -31,8 +31,8 @@ Where this file and those comments disagree, the comments win and this file is f
 | `test-provision.ps1`: its checks against a stand-in `az` | **Written**, catalog suite `lab-scripts` (ring 0, ci.yml `light` on Linux, so a draft's fast ring runs it). Never run against Azure | Engineering |
 | `run.ps1` (§5) | **Nonexecuting interface draft.** Validates requests and plans only; `-Apply` always refuses. No scenario, result or evidence is produced | Engineering |
 | `test-run.ps1`: offline runner-interface checks | **Written**, in the same `lab-scripts` suite; no Azure or product execution | Engineering |
-| `beta-acceptance.ps1` and `.github/workflows/beta-acceptance.yml` (#1185): the Beta installer on hosted `windows-latest` and `windows-11-arm`, not the Azure lab | **Draft.** Steps 1, 2, 3, 6 (download and verify, silent install and first run, simulated agent, uninstall); pairing and driving from the PWA (a relay built from the Beta's source against a fake GitHub, no secrets) and feedback are NOT RUN. Not yet dispatched | Engineering |
-| `tools/AgentBridge.AcceptRelay` (#1272): the product relay beside an auto-approving fake GitHub, both on 127.0.0.1, so acceptance signs a host in with no secret or real account. `dotnet run --project tools/AgentBridge.AcceptRelay -- serve --port 0` prints `READY relay=http://127.0.0.1:<port>` | **Written**; catalog `accept-relay-build` builds it. No script uses it yet | Engineering |
+| `beta-acceptance.ps1` and `.github/workflows/beta-acceptance.yml` (#1185): the Beta installer on hosted `windows-latest` and `windows-11-arm`, not the Azure lab | **Draft.** Steps 1, 2, 3, 4, 6 are written; step 4 builds the Beta tag's relay, signs in the installed host against fake GitHub and confirms presence. PWA driving and feedback remain NOT RUN. No live acceptance proof claimed | Engineering |
+| `tools/AgentBridge.AcceptRelay` (#1272): the product relay beside an auto-approving fake GitHub, both on 127.0.0.1, so acceptance signs a host in with no secret or real account. `dotnet run --project tools/AgentBridge.AcceptRelay -- serve --port 0` prints `READY relay=http://127.0.0.1:<port>` | **Written**; catalog `accept-relay-build` builds it; Beta step 4 consumes it from the resolved release commit | Engineering |
 | `fleet.yml`, the images and their S0 snapshots | **Unbuilt** | SRE |
 | Scenarios and the simulated agent (`tests/AgentBridge.AgentSim`) | **Unbuilt** | Engineering |
 | The `lab` environment, OIDC principal and reusable workflow | **Unbuilt**; nothing is scheduled or dispatchable | SRE, owner (bootstrap) |
@@ -47,6 +47,16 @@ Where this file and those comments disagree, the comments win and this file is f
 
 The catalog's `lab-e2e-simulated` stays `planned` and `lab-e2e-agents` stays `partial` (the
 shadow soak, not this lab) until a scenario runs here.
+
+Beta step 4 requires a published host supporting `AGENT_BRIDGE_PROFILE_ROOT`; older
+hosts fail before sign-in rather than touching the normal identity. The source archive,
+ephemeral software test key, identity and process output stay in a unique temporary
+folder outside uploaded artifacts. Commands, readiness and presence have bounded waits;
+presence means the initially empty relay reports exactly one connected device, the
+only host this step starts. Cleanup runs on success, failure and PowerShell cancellation;
+hard process/job termination still requires the disposable runner to be discarded.
+Only offline fakes are exercised by `test-beta-acceptance.ps1`. Step 5, feedback,
+architecture-specific workflow dispatch and full acceptance remain separate work.
 
 `agent-bridge-quality lab-nightly-gate --help` describes the additive native offline
 validation/refusal command ([bounded cut](https://github.com/danswett/agent-bridge/issues/4997)).
