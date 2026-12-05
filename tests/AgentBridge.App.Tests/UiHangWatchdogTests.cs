@@ -314,6 +314,23 @@ public sealed class UiHangWatchdogTests
         Assert.Contains(said, line => line.Contains("last UI state", StringComparison.Ordinal) && line.Contains("none was recorded", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_skipped_or_failed_dump_still_logs_the_last_ui_state(bool skipped)
+    {
+        IHangDumpWriter writer = skipped ? new SkippingDump("not enough free disk") : new FakeDump(throws: true);
+        var watchdog = Watchdog(writer, uiState: () => "focus: Button 'SendButton'");
+        watchdog.Tick();
+        ui.Run();
+        time.Advance(Beat);
+
+        Hang(watchdog, TimeSpan.FromSeconds(40));
+
+        Assert.Contains(said, line => line.Contains("minidump was not written", StringComparison.Ordinal));
+        Assert.Single(said, line => line.Contains("last UI state", StringComparison.Ordinal) && line.Contains("SendButton", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void Without_a_ui_state_reader_the_freeze_log_has_no_state_line()
     {

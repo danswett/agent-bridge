@@ -45,7 +45,7 @@ public sealed class UiHangWatchdog : IDisposable
     readonly ManualResetEventSlim stop = new(false);
     Thread? thread;
 
-    // Touched by the watchdog thread only (or by a test calling Tick); the UI thread's answer is the one volatile field.
+    // The UI thread publishes its answer and state; other fields belong to the watchdog thread (or a test calling Tick).
     sealed record StateAt(string Text, long Stamp);
 
     StateAt? lastState;   // written by the UI thread's ping, read by this thread
@@ -135,7 +135,6 @@ public sealed class UiHangWatchdog : IDisposable
             Say(path is null
                 ? $"UI hang: the UI thread has not answered for {Seconds(waited)}; the minidump was not written"
                 : $"UI hang: the UI thread has not answered for {Seconds(waited)}; minidump written to {path}");
-            SayLastState(now);
         }
         catch (HangDumpSkipped skipped)
         {
@@ -145,6 +144,7 @@ public sealed class UiHangWatchdog : IDisposable
         {
             Say($"UI hang: the UI thread has not answered for {Seconds(waited)}; the minidump was not written ({e.GetType().Name})");
         }
+        SayLastState(now);
     }
 
     // Runs ON the UI thread, as the ping: it answers, and first records what the UI looks like (names only; the reader may throw and must not stop the answer).

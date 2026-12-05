@@ -1,5 +1,4 @@
 using AgentBridge.App.Core;
-using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.App.Tests;
@@ -25,7 +24,7 @@ public sealed class UiStateSnapshotTests
     }
 
     [Fact]
-    public void An_element_holding_the_pointer_is_named_wherever_it_is_found()
+    public void A_popup_child_or_focused_element_holding_the_pointer_is_named()
     {
         var text = UiStateSnapshot.Describe([El("Popup", null, 1)], El("Button", "SendButton", 2));
 
@@ -35,6 +34,8 @@ public sealed class UiStateSnapshotTests
     [Theory]
     [InlineData("alice@example.com's draft", "")]            // not an identifier: dropped, never echoed
     [InlineData("Send Button\nwith a secret", "")]
+    [InlineData("SearchBox\n", "")]
+    [InlineData("SearchBox\r\n", "")]
     [InlineData("Search_1", " 'Search_1'")]
     public void Only_a_plain_identifier_is_ever_shown_as_a_name(string name, string shown)
     {
@@ -54,6 +55,14 @@ public sealed class UiStateSnapshotTests
         Assert.Contains("focus: Unknown '" + new string('N', 40) + "'", text, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("TextBox\n")]
+    [InlineData("TextBox\r\n")]
+    public void A_type_with_a_trailing_newline_is_never_written_to_the_log(string type)
+    {
+        Assert.Equal("popups: none; focus: Unknown; pointer capture: none", UiStateSnapshot.Describe([], El(type)));
+    }
+
     [Fact]
     public void A_long_popup_list_is_cut_and_counted()
     {
@@ -64,5 +73,16 @@ public sealed class UiStateSnapshotTests
         Assert.StartsWith("popups: 12 (", text, StringComparison.Ordinal);
         Assert.Contains("Flyout 'F8', +4 more)", text, StringComparison.Ordinal);
         Assert.DoesNotContain("F9", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_long_pointer_capture_list_is_cut_and_counted()
+    {
+        var popups = Enumerable.Range(1, 12).Select(i => El("Popup", "P" + i, 1)).ToArray();
+
+        var text = UiStateSnapshot.Describe(popups, El("Button", "SendButton", 1));
+
+        Assert.EndsWith("pointer capture: Popup 'P1', Popup 'P2', Popup 'P3', Popup 'P4', Popup 'P5', Popup 'P6', Popup 'P7', Popup 'P8', +5 more",
+            text, StringComparison.Ordinal);
     }
 }
