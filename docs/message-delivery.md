@@ -47,6 +47,32 @@ R8n's protocol-surface ruling: `--reply-to` will be authenticated-channel metada
 like priority, checked against verified sender and persisted local AP1 PID/start;
 it is not signed data. S12a does not change the signed envelope or ship the flags.
 
+## Ruling deadline planning (part of https://github.com/danswett/agent-bridge/issues/5316)
+
+`RulingDeadlines` is an unwired, side-effect-free 15-minute planner over an existing
+`ReplyMarker`, with an injected clock. It returns the original question, its fixed
+deadline, a named current-owner route and, at expiry, a Chief escalation record
+keyed by the question correlation and deadline. Re-evaluation does not restart
+the clock. An attributable answer at or before the deadline prevents escalation;
+a later answer retains the expiration record and its ask-to-answer duration.
+The record describes a deadline crossing, not an attempted or delivered message.
+
+The caller must supply authenticated, fresh current-holder and Chief routes,
+including a verified successor when the original owner ended or handed over.
+Each route carries the device, full session and exact process incarnation;
+unknown PID/start bindings refuse a plan rather than routing by a short node.
+Routing changes preserve the original question's attribution and deadline.
+Missing/incomplete routes or nonchronological evidence refuse the plan. This
+planner neither verifies holder authority nor sends, clears or persists markers;
+`ReplyExpectations` remains their sole producer/store. A caller must retain the
+answer event and plan if it needs history after the marker clears.
+
+Production composition, the `awaitingAnswer` roster projection, authenticated
+successor resolution, explicit decision-by acknowledgements, durable escalation
+delivery/deduplication, the 30-minute owner card and KPI publication remain later
+slices. No automatic escalation, live routing, end-when-idle hold or completion
+of the issue's acceptance drill is claimed by this foundation.
+
 ## Native pending-queue read (part of https://github.com/danswett/agent-bridge/issues/4891)
 A person's `session.get { id, include: "queue" }` can observe a bounded snapshot of
 the current host lane: sender display, queued time/age, priority, normalized body
