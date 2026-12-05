@@ -131,12 +131,18 @@ public class RelayMessageReceiptHandlerTests
         Assert.Equal(reads, store.Reads);
     }
 
-    [Fact]
-    public async Task Invalid_terminal_state_is_storage_unavailable_not_returned_to_the_sender()
+    [Theory]
+    [InlineData("delivered-to-session")]
+    [InlineData("failed:queue-bound")]
+    [InlineData("failed:target-ended")]
+    [InlineData("failed:revoked")]
+    [InlineData("failed:key-unavailable")]
+    [InlineData("private storage details")]
+    public async Task Unsupported_terminal_state_is_storage_unavailable_not_returned_to_the_sender(string state)
     {
         var store = new Store(); var request = await store.Seed("failed");
         var name = Assert.Single(store.Inner.Names); var stored = (await store.Inner.ReadAsync(name, default))!;
-        var doc = JsonNode.Parse(stored.Body)!; doc["Entries"]![0]!["State"] = "private storage details";
+        var doc = JsonNode.Parse(stored.Body)!; doc["Entries"]![0]!["State"] = state;
         await store.Inner.WriteAsync(name, JsonSerializer.SerializeToUtf8Bytes(doc), stored.ETag, default);
         var result = await Query(store, new Peer(), request);
         Result(result, null, error: "unavailable");

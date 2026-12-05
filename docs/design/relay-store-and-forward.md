@@ -209,6 +209,13 @@ implemented, including periodic shared-store reconciliation and bounded retry.
 An inert receipt-query handler now reads sender-authorized mailbox receipts,
 including failed-expiry outcomes and permanent `expired-retention` tombstones.
 Responses include target host/request correlation; non-owners see only unknown.
+The current v2 reader accepts only `queued`, `delivered-to-host`, `failed:expired`
+and `expired-retention` records. Reads of `delivered-to-session` and non-expiry
+failures (`queue-bound`, `target-ended`, `revoked`, `key-unavailable`) are deferred
+with their terminal-outcome writers and schema support; seeded records with those
+states currently return storage `unavailable`, not a receipt. The schema has no
+stored `Reason` or `ReceiptExpiresAt` fields; expiry uses `TerminalAt` and the
+configured retention duration. Admission refusals are not stored failure receipts.
 Production socket/admission adapters and worker lifecycle wiring remain deferred.
 Do not advertise the capability until all required production pieces exist.
 Mixed versions explicitly report unsupported; never downgrade an accepted
