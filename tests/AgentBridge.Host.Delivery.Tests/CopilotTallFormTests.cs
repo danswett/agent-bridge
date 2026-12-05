@@ -90,6 +90,60 @@ public sealed class CopilotTallFormTests
         Assert.NotNull(CopilotFormScreen.Showing(rows, Verified(Arguments()), 0));
     }
 
+    [Theory]
+    [InlineData("github needs", "information.")]
+    [InlineData("github needs", " information.")]
+    [InlineData("github", "needs information.")]
+    [InlineData("github needs informa", "tion.")]
+    [InlineData("github-", "Copilot needs information.")]
+    public void A_wrapped_other_tool_heading_with_a_clipped_border_refuses_all_form_keys(string first, string second)
+    {
+        List<string> rows = [" " + first, " " + second, .. Screen()];
+        var form = Verified(Arguments());
+
+        Assert.Equal(FormCheck.Heading, CopilotFormScreen.Diagnose(rows, form, 0).Check);
+        Assert.False(CopilotFormScreen.Untouched(rows, form, 0));
+        Assert.Null(CopilotFormScreen.Input(rows, form, 0));
+        Assert.False(CopilotFormScreen.Cancels(rows, form, 0));
+    }
+
+    [Theory]
+    [InlineData("Copilot needs", "information.")]
+    [InlineData("Copilot needs", " information.")]
+    [InlineData("Copilot", "needs information.")]
+    public void A_wrapped_Copilot_heading_with_a_clipped_border_keeps_the_verified_form(string first, string second)
+    {
+        List<string> rows = [" " + first, " " + second, .. Screen()];
+        var form = Verified(Arguments());
+
+        Assert.Null(CopilotFormScreen.Showing(rows, form, 0));
+        Assert.True(CopilotFormScreen.Untouched(rows, form, 0));
+    }
+
+    [Fact]
+    public async Task A_wrapped_other_tool_heading_stops_the_answer_service_before_any_key_is_sent()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("q1", "ask_user", Arguments(), 3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new Replay(events, (_, rows) => [" " + new string('g', 105) + " needs", " information.", .. rows]);
+        var service = new AnswerService(source, f.Processes, injector, injector, injector, new AnswerOptions
+        {
+            CopilotHome = f.CopilotHome, PlatformSupported = true, ResumeWait = TimeSpan.Zero,
+            PollInterval = TimeSpan.FromMilliseconds(1), FormRecheck = TimeSpan.Zero,
+        });
+        var answer = CopilotPlannerTests.Answer(new { approach = "second-value", proceed = true, notes = "Go" }) with { Id = Id, Question = "q1" };
+
+        var result = await service.AnswerAsync(answer, sender: "phone");
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Empty(injector.Sends);
+        Assert.Equal(0, injector.Entered);
+    }
+
     [Fact]
     public void An_option_list_whose_heading_is_also_offscreen_uses_the_verified_keyboard_field()
     {

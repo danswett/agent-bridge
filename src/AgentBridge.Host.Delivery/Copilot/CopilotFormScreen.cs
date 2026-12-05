@@ -545,8 +545,7 @@ public static partial class CopilotFormScreen
             if (contentTop == inputEnd + 1) { return found.Fail(FormCheck.FieldHeading, -1, NotForm); }
         }
         var conflicting = Enumerable.Range(0, Math.Max(0, contentTop)).FirstOrDefault(r =>
-            Indent(frame[r]) == anchor && frame[r].TrimEnd(' ').EndsWith(" needs information.", StringComparison.Ordinal)
-                && frame[r].Trim(' ') != Heading, -1);
+            OtherElicitation(frame, r, anchor, width), -1);
         if (conflicting >= 0)
         {
             return found.Fail(FormCheck.Heading, conflicting, "the visible elicitation heading belongs to another tool; answer at the machine");
@@ -587,6 +586,30 @@ public static partial class CopilotFormScreen
         }
         (found.Heading, found.Hints, found.Cancels) = (headings.SingleOrDefault(-1), start, cancels);
         return null;
+    }
+
+    static bool OtherElicitation(IReadOnlyList<string> rows, int end, int anchor, int width)
+    {
+        if (Indent(rows[end]) < anchor || rows[end].Trim(' ').Length == 0) { return false; }
+        var from = end;
+        while (from > 0 && Indent(rows[from - 1]) >= anchor && rows[from - 1].Trim(' ').Length > 0) { from--; }
+        const string suffix = " needs information.";
+        var p = suffix.Length;
+        for (var r = end; r >= from && p > 0; r--)
+        {
+            var row = rows[r].TrimEnd(' ');
+            for (var c = row.Length - 1; c >= anchor && p > 0; c--)
+            {
+                if (row[c] != suffix[p - 1]) { return false; }
+                p--;
+            }
+            // The renderer may omit a space only where it wraps a row.
+            if (p > 0 && suffix[p - 1] == ' ') { p--; }
+        }
+        if (p > 0) { return false; }
+        var at = from;
+        // A suffix is enough to refuse, but only the complete heading proves Copilot.
+        return !Drawn(rows, ref at, Heading, width, anchor) || at != end + 1;
     }
 
     static bool Permission(string row) => PermissionRow().IsMatch(row);

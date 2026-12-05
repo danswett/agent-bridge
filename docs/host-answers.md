@@ -329,7 +329,9 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     list field. Multiple middle list fields share next/previous hints, so without a field
     heading the host refuses before sending any selection, Tab or Enter; its own committed-field
     count does not track a person's local Tab/Shift+Tab.
-    A visible conflicting elicitation heading is refused even when its top border is clipped.
+    A visible conflicting elicitation heading is refused even when its top border is clipped
+    or its tool name and `needs information.` suffix wrap across rows. Only a complete
+    Copilot heading is exempt; a wrapped tool-name prefix is not ignored.
     List headings are read at the form's heading
     column immediately above the options, never from an option's label, even one ending in a colon.
     A structurally recognized permission block above the input or below its hints
@@ -480,7 +482,8 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     immediately above a readable input box. Visible conflicting or ambiguous field
     headings refuse; a clipped list with no heading needs navigation hints that uniquely
     identify one list field, never the tracked field index alone. A visible other-tool elicitation
-    heading refuses even without its top border. Missing usable hints or an unverified clipped form still stops
+    heading refuses even without its top border or when wrapped across rows.
+    Missing usable hints or an unverified clipped form still stops
     delivery. A windowed tab bar is supported (#1554); a bar the host cannot identify
     still refuses.
   * An optional text field left
