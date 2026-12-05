@@ -38,7 +38,7 @@ import { HISTORY, alignHistoryTurns } from './history.js';
 const MAX_WALK = 100;
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-function mergeParts(held, incoming, newer = false) {
+function mergeParts(held, incoming, newer = false, beforeLive = false) {
   const parts = held.slice();
   let previous = -1;
   for (const [n, p] of incoming.entries()) {
@@ -48,7 +48,7 @@ function mergeParts(held, incoming, newer = false) {
       previous = i;
     } else {
       const next = incoming.slice(n + 1).find((q) => parts.some((r) => r.id === q.id));
-      const later = next ? parts.findIndex((q) => q.id === next.id) : parts.findIndex((q) => Date.parse(q.at) > Date.parse(p.at));
+      const later = next ? parts.findIndex((q) => q.id === next.id) : parts.findIndex((q) => (beforeLive && q.live && q.ref) || Date.parse(q.at) > Date.parse(p.at));
       previous = previous >= 0 ? previous + 1 : later < 0 ? parts.length : later;
       parts.splice(previous, 0, p);
     }
@@ -61,30 +61,33 @@ function keepReplies(parts) {
 }
 function adopt(page, held, requested) {
   const retained = held.parts.slice();
-  const used = new Set();
-  let previous = -1;
-  const matches = (q, p) => !!p.text?.trim() && [q, requested?.parts.find((r) => r.id === q.id)].some((r) => r?.text?.trim() === p.text.trim());
+  const slots = requested?.parts.filter((p) => p.kind === 'response') ?? [];
+  const matches = (q, p) => p.kind === 'response' && (q.id === p.id || q.live && !!p.text?.trim()
+    && q.text?.trim() === p.text.trim() && !held.parts.some((r) => r.id === p.id));
+  const align = (reverse) => {
+    const found = new Map();
+    let previous = reverse ? page.parts.length : -1;
+    for (const q of reverse ? slots.slice().reverse() : slots) {
+      const at = reverse ? page.parts.findLastIndex((p, i) => i < previous && matches(q, p))
+        : page.parts.findIndex((p, i) => i > previous && matches(q, p));
+      if (at >= 0) { found.set(q.id, at); previous = at; }
+    }
+    return found;
+  };
+  const first = align(false), last = align(true);
   const parts = page.parts.map((p, n) => {
     if (p.kind !== 'response') { return p; }
     let at = held.parts.findIndex((q) => q.id === p.id);
-    if (at < 0) {
-      at = held.parts.findIndex((q, i) => i > previous && !used.has(i) && q.live
-        && matches(q, p));
-      // Do not consume a later live slot before an earlier slot that this page also contains.
-      if (at >= 0 && held.parts.some((q, i) => i > previous && i < at && !used.has(i) && q.live
-        && page.parts.slice(n + 1).some((r) => r.kind === 'response' && matches(q, r)))) { at = -1; }
-    }
+    // Equal words alone are not identity: both ordered alignments must agree.
+    if (at < 0) { at = held.parts.findIndex((q) => first.get(q.id) === n && last.get(q.id) === n); }
     if (at < 0) { return p; }
-    previous = at;
-    used.add(at);
     const ref = held.parts[at].ref;
     retained[at] = { ...held.parts[at], id: p.id, live: undefined };
     return ref ? { ...p, ref } : p;
   });
   return { ...page, ...(held.live ? { live: held.live } : {}),
-    // Rename a matched live slot in place; dropping it first can reverse a delayed prefix.
     parts: page.truncated || held.truncated || page.partsMore || held.partsMore ? parts
-      : mergeParts(retained.filter((p) => p.kind === 'response' && p.text), parts),
+      : mergeParts(retained.filter((p) => p.kind === 'response' && p.text), parts, false, true),
     ...(held.carried ? { carried: true, prompt: page.prompt ?? held.prompt, kind: page.kind ?? held.kind } : {}),
   };
 }

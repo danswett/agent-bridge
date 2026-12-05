@@ -417,26 +417,35 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
     {
         if (!liveRefs.TryGetValue(prior.Id, out var refs)) { return prior; }
         var parts = prior.Parts.ToList();
-        var previous = -1;
-        bool IsLive(HistoryPart p) => p.Id.StartsWith($"{prior.Id}:live", StringComparison.Ordinal);
-        bool Matches(HistoryPart p, HistoryPart q) => !string.IsNullOrWhiteSpace(q.Text) && (p.Text?.Trim() == q.Text.Trim()
-            || requested?.Parts.FirstOrDefault(r => r.Id == p.Id)?.Text?.Trim() == q.Text.Trim());
+        var slots = requested?.Parts.Where(p => p.Kind == HistoryPartKind.Response).ToArray() ?? [];
+        bool Matches(HistoryPart p, HistoryPart q) => q.Kind == HistoryPartKind.Response && (p.Id == q.Id
+            || p.Id.StartsWith($"{prior.Id}:live", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(q.Text)
+            && p.Text?.Trim() == q.Text.Trim() && !prior.Parts.Any(r => r.Id == q.Id));
+        Dictionary<string, int> Align(bool reverse)
+        {
+            var found = new Dictionary<string, int>(StringComparer.Ordinal);
+            var previous = reverse ? page.Parts.Count : -1;
+            foreach (var slot in reverse ? slots.Reverse() : slots)
+            {
+                var candidates = Enumerable.Range(0, page.Parts.Count).Where(i => (reverse ? i < previous : i > previous) && Matches(slot, page.Parts[i]));
+                var at = (reverse ? candidates.Reverse() : candidates).FirstOrDefault(-1);
+                if (at >= 0) { found[slot.Id] = at; previous = at; }
+            }
+            return found;
+        }
+        var first = Align(false);
+        var last = Align(true);
         for (var n = 0; n < page.Parts.Count; n++)
         {
             var part = page.Parts[n];
             if (part.Kind != HistoryPartKind.Response) { continue; }
             var at = parts.FindIndex(p => p.Id == part.Id);
-            if (at < 0)
-            {
-                at = parts.FindIndex(p => parts.IndexOf(p) > previous && IsLive(p) && Matches(p, part));
-                if (at >= 0 && parts.Skip(previous + 1).Take(at - previous - 1).Any(p => IsLive(p)
-                    && page.Parts.Skip(n + 1).Any(q => q.Kind == HistoryPartKind.Response && Matches(p, q)))) { at = -1; }
-            }
+            // Equal words alone are not identity: both ordered alignments must agree.
+            if (at < 0) { at = parts.FindIndex(p => first.GetValueOrDefault(p.Id, -1) == n && last.GetValueOrDefault(p.Id, -1) == n); }
             if (at < 0) { continue; }
-            previous = at;
             var oldId = parts[at].Id;
             if (oldId == part.Id) { continue; }
-            parts[at] = parts[at] with { Id = part.Id };
+            parts[at] = parts[at] with { Id = part.Id, At = part.At };
             if (refs.Remove(oldId, out var reference)) { refs[part.Id] = reference; }
             if (live.TryGetValue(prior.Id, out var versions) && versions.Remove(oldId, out var version)) { versions[part.Id] = version; }
         }
@@ -459,7 +468,7 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                 continue;
             }
             var next = page.Skip(n + 1).FirstOrDefault(p => parts.Any(h => h.Id == p.Id));
-            var later = next is null ? -1 : parts.FindIndex(p => p.Id == next.Id);
+            var later = next is null ? parts.FindIndex(p => p.At == default && refs?.Contains(p.Id) == true) : parts.FindIndex(p => p.Id == next.Id);
             previous = previous >= 0 ? previous + 1 : later < 0 ? parts.Count : later;
             parts.Insert(previous, part);
         }

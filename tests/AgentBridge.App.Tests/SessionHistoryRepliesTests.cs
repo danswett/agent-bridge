@@ -82,8 +82,6 @@ public sealed class SessionHistoryRepliesTests
         Assert.Equal(["Partial answer"], Replies(history));
     }
 
-    // #4245 (#2667, #3649): the host sends no id for a reply it cannot identify, so two such replies in a row were one live slot and the second rewrote the
-    // first. responseRef is the host saying, not the text, whether a reply is a new one; used only when present, so an older host behaves as before.
     static Session SaidRef(string? id, string text, string? reference) =>
         Said(id, text) with { Activity = Said(id, text).Activity with { ResponseRef = reference } };
 
@@ -111,32 +109,21 @@ public sealed class SessionHistoryRepliesTests
         finally { card.Detach(); }
     }
 
-    [Fact]
-    public async Task With_a_response_ref_two_id_less_replies_are_two_parts_and_the_second_still_grows_in_place()
+    [Theory]
+    [InlineData("First reply.", "Second reply, after the tools.")]
+    [InlineData("Done.", "Done.")]
+    public async Task Different_refs_are_two_replies_even_with_equal_words_and_the_same_ref_replays_or_grows_in_place(string first, string second)
     {
         await using var host = Serving(() => 0);
         var history = await OpenAsync(host);
-        history.Observe(SaidRef(null, "First reply.", "r1"));
-        history.Observe(SaidRef(null, "Second reply, after the tools.", "r2"));
-        Assert.Equal(["First reply.", "Second reply, after the tools."], Replies(history));
-        history.Observe(SaidRef(null, "Second reply, after the tools. And a little more.", "r2"));
-        Assert.Equal(["First reply.", "Second reply, after the tools. And a little more."], Replies(history));
+        history.Observe(SaidRef(null, first, "r1"));
+        history.Observe(SaidRef(null, second, "r2"));
+        Assert.Equal([first, second], Replies(history));
         Assert.Equal(2, history.Turns.Single().Parts.Select(p => p.Id).Distinct().Count());
-    }
-
-    // #4333 review P1: two id-less replies with the SAME words and DIFFERENT refs are two replies (the PWA already shows both); the restate rule is for a
-    // part a page stored, not for a live part, whose own ref says whether it is the same reply.
-    [Fact]
-    public async Task Two_id_less_replies_with_the_same_words_and_different_refs_are_two_parts_and_the_same_ref_is_one()
-    {
-        await using var host = Serving(() => 0);
-        var history = await OpenAsync(host);
-        history.Observe(SaidRef(null, "Done.", "r1"));
-        history.Observe(SaidRef(null, "Done.", "r2"));
-        Assert.Equal(["Done.", "Done."], Replies(history));
-        Assert.Equal(2, history.Turns.Single().Parts.Select(p => p.Id).Distinct().Count());
-        history.Observe(SaidRef(null, "Done.", "r2"));
-        Assert.Equal(["Done.", "Done."], Replies(history));
+        history.Observe(SaidRef(null, second, "r2"));
+        Assert.Equal([first, second], Replies(history));
+        history.Observe(SaidRef(null, second + " And a little more.", "r2"));
+        Assert.Equal([first, second + " And a little more."], Replies(history));
     }
     [Fact]
     public async Task Without_a_response_ref_an_id_less_reply_is_the_legacy_single_slot_as_before()
@@ -220,76 +207,78 @@ public sealed class SessionHistoryRepliesTests
         finally { card.Detach(); }
     }
 
-    [Fact]
-    public async Task A_distinct_equal_text_reply_received_during_a_page_request_survives_adoption()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false, true)]
+    public async Task Replies_received_during_a_page_request_survive_adoption_and_truncation(bool unseenOlder, bool grow, bool textless = false)
     {
         await using var host = Serving(() => 0);
         var history = await OpenAsync(host);
-        history.Observe(SaidRef(null, "First", "r1"));
-        history.Observe(SaidRef(null, "Second", "r2"));
+        if (!textless)
+        {
+            history.Observe(SaidRef(null, "First", "r1"));
+            history.Observe(SaidRef(null, "Second", "r2"));
+        }
+        var page = new HistoryTurn { Id = "t1", At = T0, Parts = [
+            new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
+            new HistoryPart { Id = "c", Kind = HistoryPartKind.Response, Text = "Second", At = T0 }] };
+        if (textless) { page = page with { Parts = [new HistoryPart { Id = "empty", Kind = HistoryPartKind.Response, At = T0 }] }; }
+        if (unseenOlder)
+        {
+            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [page] });
+            await history.LoadNewestAsync();
+            page = page with { Parts = [new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "Done.", At = T0 }, .. page.Parts] };
+        }
         var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         host.OnAsync(HistoryProtocol.Op, async _ => {
             captured.SetResult();
             await release.Task;
-            return new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
-                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
-                new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "Second", At = T0 }] }] };
+            return new HistoryResult { Turns = [page] };
         });
         var loading = history.LoadNewestAsync();
         try
         {
             await captured.Task.WaitAsync(FakeHost.Patience);
-            history.Observe(SaidRef(null, "Second", "r3"));
+            history.Observe(SaidRef(null, textless ? "First" : grow ? "Second grows" : unseenOlder ? "Done." : "Second", textless ? "r1" : grow ? "r2" : "r3"));
             release.SetResult();
             await loading;
-            Assert.Equal(["First", "Second", "Second"], Replies(history));
+            if (textless)
+            {
+                host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [page with { Parts = [new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 }] }] });
+                await history.LoadNewestAsync();
+                Assert.Equal(["First"], Replies(history));
+                return;
+            }
+            Assert.Equal(grow ? ["First", "Second grows"] : unseenOlder ? ["Done.", "First", "Second", "Done."] : ["First", "Second", "Second"], Replies(history));
+            var update = SaidRef(null, grow ? "Cut" : "Done. More.", grow ? "r2" : "r3");
+            history.Observe(update with { Activity = update.Activity with { ResponseTruncated = grow } });
+            if (grow) { Assert.Equal(["First", "Second grows"], Replies(history)); }
+            if (unseenOlder) { Assert.Equal("Done.", history.Turns.Single().Parts.Single(p => p.Id == "a").Text); }
         }
         finally { release.TrySetResult(); }
     }
 
-    [Fact]
-    public async Task Page_adoption_aligns_repeated_text_even_when_the_earlier_stored_reply_was_not_held()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Page_adoption_aligns_only_unambiguous_replies_when_the_earlier_stored_reply_was_not_held(bool ambiguous)
     {
         await using var host = Serving(() => 0);
         var history = await OpenAsync(host);
-        history.Observe(SaidRef(null, "First", "r1"));
+        history.Observe(SaidRef(null, ambiguous ? "Done." : "First", "r1"));
         history.Observe(SaidRef(null, "Done.", "r2"));
         host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
             new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "Done.", At = T0 },
-            new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
+            new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = ambiguous ? "Done." : "First", At = T0 },
             new HistoryPart { Id = "c", Kind = HistoryPartKind.Response, Text = "Done.", At = T0 }] }] });
         await history.LoadNewestAsync();
         history.Observe(SaidRef(null, "Done. More.", "r2"));
-        Assert.Equal(["Done.", "First", "Done. More."], Replies(history));
-    }
-
-    [Fact]
-    public async Task A_textless_page_part_cannot_adopt_a_reply_first_observed_during_the_request()
-    {
-        await using var host = Serving(() => 0);
-        var history = await OpenAsync(host);
-        var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.OnAsync(HistoryProtocol.Op, async _ => {
-            captured.SetResult();
-            await release.Task;
-            return new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
-                new HistoryPart { Id = "empty", Kind = HistoryPartKind.Response, At = T0 }] }] };
-        });
-        var loading = history.LoadNewestAsync();
-        try
-        {
-            await captured.Task.WaitAsync(FakeHost.Patience);
-            history.Observe(SaidRef(null, "First", "r1"));
-            release.SetResult();
-            await loading;
-            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
-                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 }] }] });
-            await history.LoadNewestAsync();
-            Assert.Equal(["First"], Replies(history));
-        }
-        finally { release.TrySetResult(); }
+        Assert.Equal(ambiguous ? ["Done.", "Done.", "Done.", "Done.", "Done. More."] : ["Done.", "First", "Done. More."], Replies(history));
+        Assert.Equal("Done.", history.Turns.Single().Parts.Single(p => p.Id == "a").Text);
+        if (ambiguous) { Assert.Equal("Done.", history.Turns.Single().Parts.Single(p => p.Id == "c").Text); }
     }
 
     [Fact]

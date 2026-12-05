@@ -152,18 +152,11 @@ test('a stored part that follows an id-less live reply stays deferred in the liv
   assert.equal(currentReply(store.get('h', ID), live), 'Live words.');
 });
 test('a stored page adopts ref-only replies without losing the live cutoff or duplicating replayed updates', async () => {
-  let page = [];
-  const store = new HistoryStore({ current: () => ({ client: {
-    capabilities: [HISTORY.capability],
-    history: async () => readHistoryResult({ turns: page }),
-  } }) });
-  await store.open('h', ID);
+  const { store, page } = await refPages();
   store.live('h', sayRef(null, 'Same reply.', 'r1'));
   const live = sayRef(null, 'Same reply.', 'r2');
   store.live('h', live);
-  page = [{ id: turn(6), at: '2026-11-21T22:00:00Z', parts: [['a', 'Same reply.'], ['b', 'Same reply.'], ['c', 'Deferred reply.']].map(([id, text]) => ({
-    id, kind: 'response', text, at: '2026-11-21T22:00:01Z',
-  })) }];
+  page([['a', 'Same reply.'], ['b', 'Same reply.'], ['c', 'Deferred reply.']]);
   await store.open('h', ID);
   assert.deepEqual(replyTexts(store), ['Same reply.', 'Same reply.', 'Deferred reply.']);
   assert.equal(currentReply(store.get('h', ID), live), 'Same reply.\n\nSame reply.');
@@ -207,67 +200,62 @@ async function refPages() {
   } };
 }
 
-for (const known of [false, true]) {
-test(`page adoption aligns repeated text with retained replies: predecessor known ${known}`, async () => {
+for (const [known, ambiguous] of [[false, false], [true, false], [false, true]]) {
+test(`page adoption aligns only unambiguous replies: predecessor known ${known}, ambiguous ${ambiguous}`, async () => {
   const { store, page } = await refPages();
   if (known) { page([['a', 'Done.']]); await store.open('h', ID); }
-  store.live('h', sayRef(null, 'First', 'r1'));
+  store.live('h', sayRef(null, ambiguous ? 'Done.' : 'First', 'r1'));
   const live = sayRef(null, 'Done.', 'r2');
   store.live('h', live);
-  page([['a', 'Done.'], ['b', 'First'], ['c', 'Done.'], ['d', 'Deferred']]);
+  page([['a', 'Done.'], ['b', ambiguous ? 'Done.' : 'First'], ['c', 'Done.'], ['d', 'Deferred']]);
   await store.open('h', ID);
+  if (ambiguous) {
+    const parts = () => store.get('h', ID).turns.at(-1).parts;
+    assert.ok(parts().filter((p) => ['a', 'b', 'c'].includes(p.id)).every((p) => !p.ref));
+    assert.equal(currentReply(store.get('h', ID), live), 'Done.\n\nDone.\n\nDone.\n\nDeferred\n\nDone.\n\nDone.');
+    store.live('h', sayRef(null, 'Done. More.', 'r2'));
+    assert.equal(parts().find((p) => p.id === 'c').text, 'Done.');
+    assert.equal(parts().find((p) => p.ref === 'r2').text, 'Done. More.');
+    return;
+  }
   assert.equal(currentReply(store.get('h', ID), live), 'Done.\n\nFirst\n\nDone.');
   assert.deepEqual(store.get('h', ID).turns.at(-1).parts.map((p) => p.ref), [undefined, 'r1', 'r2', undefined]);
 });
 }
 
-test('a distinct equal-text reply received during a page request survives adoption', async () => {
-  const { store, page, delay } = await refPages();
-  store.live('h', sayRef(null, 'First', 'r1'));
-  store.live('h', sayRef(null, 'Second', 'r2'));
-  page([['a', 'First'], ['b', 'Second']]);
-  const release = delay();
-  const loading = store.open('h', ID);
-  await new Promise(setImmediate);
-  const live = sayRef(null, 'Second', 'r3');
-  store.live('h', live);
-  release();
-  await loading;
-  assert.deepEqual(replyTexts(store), ['First', 'Second', 'Second']);
-  assert.equal(currentReply(store.get('h', ID), live), 'First\n\nSecond\n\nSecond');
-});
-
-test('adopting a prefix page keeps the first reply before a later live reply', async () => {
-  const { store, page, delay } = await refPages();
-  store.live('h', sayRef(null, 'First', 'r1'));
-  page([['a', 'First']]);
-  const release = delay();
-  const loading = store.open('h', ID);
-  await new Promise(setImmediate);
-  const live = sayRef(null, 'Second', 'r2');
-  store.live('h', live);
-  release();
-  await loading;
-  assert.deepEqual(replyTexts(store), ['First', 'Second']);
-  assert.equal(currentReply(store.get('h', ID), live), 'First\n\nSecond');
-});
-
-for (const adopted of [false, true]) {
-  test(`a delayed page preserves a same-ref streaming update: already adopted ${adopted}`, async () => {
+for (const [mode, adopted] of [['new', false], ['new', true], ['prefix', false], ['grow', false], ['grow', true], ['textless', false]]) {
+  test(`a delayed page preserves reply identity, words and order: ${mode}, already adopted ${adopted}`, async () => {
     const { store, page, delay } = await refPages();
-    store.live('h', sayRef(null, 'First', 'r1'));
-    store.live('h', sayRef(null, 'Second', 'r2'));
-    page([['a', 'First'], ['b', 'Second']]);
+    if (mode !== 'textless') { store.live('h', sayRef(null, 'First', 'r1')); }
+    if (mode === 'new' || mode === 'grow') { store.live('h', sayRef(null, 'Second', 'r2')); }
+    const replies = mode === 'textless' ? [['empty', null]] : mode === 'prefix' ? [['b', 'First']] : [['b', 'First'], ['c', 'Second']];
+    page(replies);
     if (adopted) { await store.open('h', ID); }
+    const unseenOlder = mode === 'new' && adopted;
+    if (unseenOlder) { page([['a', 'Done.'], ...replies]); }
     const release = delay();
     const loading = store.open('h', ID);
     await new Promise(setImmediate);
-    const live = sayRef(null, 'Second grows', 'r2');
+    const text = mode === 'textless' ? 'First' : mode === 'grow' ? 'Second grows' : unseenOlder ? 'Done.' : 'Second';
+    const reference = mode === 'textless' ? 'r1' : mode === 'new' ? 'r3' : 'r2';
+    const live = sayRef(null, text, reference);
     store.live('h', live);
     release();
     await loading;
-    assert.deepEqual(replyTexts(store), ['First', 'Second grows']);
-    assert.equal(currentReply(store.get('h', ID), live), 'First\n\nSecond grows');
+    if (mode === 'textless') { page([['b', 'First']]); await store.open('h', ID); }
+    const expected = mode === 'textless' ? ['First'] : mode === 'prefix' ? ['First', 'Second']
+      : mode === 'grow' ? ['First', 'Second grows'] : unseenOlder ? ['Done.', 'First', 'Second', 'Done.'] : ['First', 'Second', 'Second'];
+    assert.deepEqual(replyTexts(store), expected);
+    assert.equal(currentReply(store.get('h', ID), live), expected.join('\n\n'));
+    if (mode === 'grow') {
+      store.live('h', { ...live, activity: { ...live.activity, response: 'Cut', responseTruncated: true } });
+      assert.deepEqual(replyTexts(store), expected);
+    }
+    if (unseenOlder) {
+      store.live('h', sayRef(null, 'Done. More.', 'r3'));
+      assert.equal(store.get('h', ID).turns.at(-1).parts.find((p) => p.id === 'a').text, 'Done.');
+    }
+    if (mode === 'textless') { assert.equal(store.get('h', ID).turns.at(-1).parts.find((p) => p.id === 'empty')?.ref, undefined); }
   });
 }
 
@@ -282,20 +270,6 @@ test('a truncated same-ref snapshot cannot replace a complete adopted reply', as
   assert.equal(currentReply(store.get('h', ID), live), 'Complete');
 });
 
-test('a textless page part cannot adopt a reply first observed during the request', async () => {
-  const { store, page, delay } = await refPages();
-  page([['empty', null]]);
-  const release = delay();
-  const loading = store.open('h', ID);
-  await new Promise(setImmediate);
-  store.live('h', sayRef(null, 'First', 'r1'));
-  release();
-  await loading;
-  page([['a', 'First']]);
-  await store.open('h', ID);
-  assert.deepEqual(replyTexts(store), ['First']);
-  assert.equal(store.get('h', ID).turns.at(-1).parts.find((p) => p.id === 'empty')?.ref, undefined);
-});
 
 test('finished history parts replace live slots by identity without duplicating equal replies', async () => {
   let page = [];
