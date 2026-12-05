@@ -70,7 +70,7 @@
         <StackPanel Spacing="8" Visibility="{x:Bind local:Ui.Some(Card.FleetName), Mode=OneWay, FallbackValue=Collapsed}">
             <TextBlock Text="{x:Bind Card.FleetName.Disclosure, Mode=OneWay}" TextWrapping="Wrap"
                        Style="{StaticResource AbTypeMeta}" AutomationProperties.AutomationId="FleetNameDisclosure" />
-            <TextBox Header="Public fleet label" MaxLength="64" Text="{x:Bind Card.FleetName.Name, Mode=TwoWay}"
+            <TextBox Header="Public fleet label" MaxLength="64" Text="{x:Bind Card.FleetName.Name, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                      IsEnabled="{x:Bind Card.FleetName.CanSave, Mode=OneWay, FallbackValue=False}"
                      AutomationProperties.AutomationId="FleetNameInput" />
             <Button Content="Save label" Click="OnSaveFleetName"
