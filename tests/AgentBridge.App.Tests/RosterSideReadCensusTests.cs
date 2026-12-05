@@ -1,0 +1,259 @@
+using AgentBridge.Host.Core;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
+using Xunit;
+
+namespace AgentBridge.App.Tests;
+
+public sealed class RosterSideReadCensusTests
+{
+    const string Begin = "<!-- roster-side-read-census -->";
+    const string End = "<!-- /roster-side-read-census -->";
+    static readonly HashSet<string> SourceReads = typeof(ISessionSource).GetMembers().Select(member => member.Name)
+        .Where(name => name is not ("StartAsync" or "SetEndingAsync" or "SetSignInRecoveryAsync" or "DisposeAsync")).ToHashSet();
+
+    [Fact]
+    public void Every_non_roster_read_site_in_src_has_an_exact_reviewed_census_entry()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent; }
+        Assert.NotNull(root);
+        var files = Directory.EnumerateFiles(Path.Combine(root.FullName, "src"), "*.cs", SearchOption.AllDirectories)
+            .Where(path => !Path.GetRelativePath(root.FullName, path).Split(Path.DirectorySeparatorChar)
+                .Any(part => part is "bin" or "obj"))
+            .Select(path => (Path: Path.GetRelativePath(root.FullName, path).Replace('\\', '/'), Text: File.ReadAllText(path)))
+            .ToArray();
+        var actual = Census(files);
+        var document = File.ReadAllText(Path.Combine(root.FullName, "docs", "design", "roster-consumer-boundary.md"));
+        Assert.Equal(1, document.Split(Begin).Length - 1);
+        Assert.Equal(1, document.Split(End).Length - 1);
+        var section = document.Split(Begin)[1].Split(End)[0];
+        var listed = section.Split('\n').Select(line => line.Trim())
+            .Where(line => line.StartsWith("| `src/", StringComparison.Ordinal))
+            .SelectMany(line => line.Split('`')[3].Split("; ").Select(site => line.Split('`')[1] + "/" + site)).ToArray();
+        Assert.Equal(listed.Length, listed.Distinct(StringComparer.Ordinal).Count());
+        Assert.True(actual.SequenceEqual(listed.Order(StringComparer.Ordinal)),
+            "Unlisted reads:\n" + string.Join("\n", actual.Except(listed)) +
+            "\nRemoved reads (delete their entries):\n" + string.Join("\n", listed.Except(actual)));
+    }
+
+    [Fact]
+    public void Aliases_conditional_access_and_method_groups_cannot_hide_a_second_local_session_read()
+    {
+        var rows = Census([("src/Probe.cs", """
+            using AgentBridge.Host.Core;
+            class Probe { void Decide(ISessionSource source) {
+                    var alias = source;
+                    alias.Get("one");
+                    alias?.Get("two");
+                    System.Func<string, AgentBridge.Protocol.Session?> read = alias.Get;
+                    alias.Get(123); // An unresolved overload must retain its candidate read.
+                    dynamic dynamicSource = source;
+                    dynamicSource.Get("dynamic");
+            } }
+            """)]);
+        Assert.Equal(["src/Probe.cs::Probe.Decide::ISessionSource.Get x4", "src/Probe.cs::Probe.Decide::unresolved:Get x1"], rows);
+    }
+
+    [Fact]
+    public void A_new_read_in_an_existing_member_changes_its_count_and_comments_do_not_count()
+    {
+        string[] Read(string body) => Census([("src/Probe.cs",
+            "using AgentBridge.Host.Core; class Probe { void Decide(ISessionSource source) { " + body + " } }")]);
+        Assert.NotEqual(Read("source.Snapshot();"), Read("source.Snapshot(); source.Snapshot();"));
+        Assert.Equal(Read("source.Snapshot();"), Read("source.Snapshot(); /* source.Get(\"ignored\"); */"));
+    }
+
+    [Fact]
+    public void Protocol_aliases_and_raw_file_reads_are_recorded_without_executing_them()
+    {
+        var rows = Census([("src/Probe.cs", """
+            using IO = System.IO.File;
+            class Probe { void Decide() {
+                    const string op = "sessions.subscribe";
+                    CallAsync(op);
+                    Ask("session.get");
+                    AskPeer("peer", "account", "usage.get");
+                    DefaultAsk(ignored: 1);
+                    CallAsync("new.session.probe");
+                    CallAsync(System.Console.ReadLine()!);
+                    IO.ReadAllText("events.jsonl");
+                    System.IO.StreamReader reader = new("session.json");
+                    _ = new System.IO.FileInfo("events.jsonl").LastWriteTimeUtc;
+                    System.Diagnostics.Process.GetProcesses();
+                    _ = new System.Diagnostics.ProcessStartInfo("git");
+                    _ = new System.Net.Http.HttpClient().GetStringAsync("https://example.invalid");
+                    _ = System.Net.Http.Json.HttpClientJsonExtensions.GetFromJsonAsync<object>(new System.Net.Http.HttpClient(), "https://example.invalid");
+                    System.Console.WriteLine("load");
+                    System.Console.WriteLine("hello");
+                    Observe(null!);
+            #if AGENT_BRIDGE_HOSTW
+                    IO.ReadAllText("hostw.json");
+            #else
+                    IO.ReadAllText("host.json");
+            #endif
+                }
+                void CallAsync(string op) {}
+                void Ask(string op) {}
+                void AskPeer(string peer, string account, string op) {}
+                void DefaultAsk(string op = "session.get", int ignored = 0) {}
+                void Observe(AgentBridge.HomeAssistant.IHomeAssistant ha) { ha.WatchAsync(); ha.PublishAsync(); }
+            }
+            namespace AgentBridge.HomeAssistant { interface IHomeAssistant { void WatchAsync(); void PublishAsync(); } }
+            """)]);
+        Assert.Equal([
+            "src/Probe.cs::Probe.Decide::File.ReadAllText x3",
+            "src/Probe.cs::Probe.Decide::FileSystemInfo.LastWriteTimeUtc x1",
+            "src/Probe.cs::Probe.Decide::HttpClient.GetStringAsync x1",
+            "src/Probe.cs::Probe.Decide::HttpClientJsonExtensions.GetFromJsonAsync x1",
+            "src/Probe.cs::Probe.Decide::Process.GetProcesses x1",
+            "src/Probe.cs::Probe.Decide::file-open x1",
+            "src/Probe.cs::Probe.Decide::open:ProcessStartInfo x1",
+            "src/Probe.cs::Probe.Decide::wire:<indirect> x1",
+            "src/Probe.cs::Probe.Decide::wire:new.session.probe x1",
+            "src/Probe.cs::Probe.Decide::wire:session.get x2",
+            "src/Probe.cs::Probe.Decide::wire:sessions.subscribe x1",
+            "src/Probe.cs::Probe.Decide::wire:usage.get x1",
+            "src/Probe.cs::Probe.Observe::IHomeAssistant.WatchAsync x1"], rows);
+    }
+
+    static string[] Census((string Path, string Text)[] files)
+    {
+        // Retain both product/platform arms without executing production source.
+        var sites = new Dictionary<(string Path, int Position, string Api), string>();
+        foreach (var symbols in new[] { Array.Empty<string>(), new[] { "WINDOWS", "AGENT_BRIDGE_HOSTW", "INJECTOR" } })
+        {
+            var trees = files.Select(file => CSharpSyntaxTree.ParseText(file.Text,
+                new CSharpParseOptions(preprocessorSymbols: symbols), file.Path)).ToArray();
+            foreach (var source in trees)
+            {
+                var directives = source.GetRoot().DescendantTrivia(descendIntoTrivia: true).Select(trivia => trivia.GetStructure())
+                    .Where(node => node is IfDirectiveTriviaSyntax or ElifDirectiveTriviaSyntax).ToArray();
+                Assert.True(directives.Length <= 1, "Review multiple/nested conditional configurations before extending the census.");
+                foreach (var directive in directives)
+                {
+                    var condition = directive!.ChildNodes().OfType<ExpressionSyntax>().Single();
+                    Assert.True(condition is IdentifierNameSyntax or PrefixUnaryExpressionSyntax { Operand: IdentifierNameSyntax }, "Review new conditional configurations before extending the census.");
+                    Assert.All(condition.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>(),
+                        name => Assert.Contains(name.Identifier.ValueText, new[] { "WINDOWS", "AGENT_BRIDGE_HOSTW", "INJECTOR" }));
+                }
+            }
+            var references = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator)
+                .Append(typeof(ISessionSource).Assembly.Location).Distinct(StringComparer.Ordinal)
+                .Select(path => MetadataReference.CreateFromFile(path));
+            var compilation = CSharpCompilation.Create("SideReadCensus", trees.Append(CSharpSyntaxTree.ParseText(
+                "global using System; global using System.IO; global using System.Linq; global using System.Collections.Generic; global using System.Net.Http; global using System.Threading; global using System.Threading.Tasks;")),
+                references, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            foreach (var tree in trees)
+            {
+                var model = compilation.GetSemanticModel(tree);
+                foreach (var node in tree.GetRoot().DescendantNodes())
+                {
+                    if (node is MemberAccessExpressionSyntax or MemberBindingExpressionSyntax or IdentifierNameSyntax or GenericNameSyntax)
+                    {
+                        if (node is SimpleNameSyntax id && id.Parent is MemberAccessExpressionSyntax or MemberBindingExpressionSyntax)
+                            continue;
+                        var binding = model.GetSymbolInfo(node);
+                        if (binding.Symbol is null && binding.CandidateSymbols.IsEmpty)
+                        {
+                            var receiver = node switch { MemberAccessExpressionSyntax access => access.Expression, MemberBindingExpressionSyntax => node.Ancestors().OfType<ConditionalAccessExpressionSyntax>().First().Expression, _ => null };
+                            var readName = node switch { MemberAccessExpressionSyntax access => access.Name.Identifier.ValueText, MemberBindingExpressionSyntax access => access.Name.Identifier.ValueText, _ => "" };
+                            var kind = receiver is null ? TypeKind.Unknown : model.GetTypeInfo(receiver).Type?.TypeKind;
+                            if (kind == TypeKind.Dynamic || readName.Length > 0 && readName is not ("GetType" or "GetHashCode" or "Equals" or "ToString"))
+                                Add(node, "unresolved:" + readName);
+                        }
+                        foreach (var member in binding.Symbol is { } bound ? [bound] : binding.CandidateSymbols)
+                        {
+                            var type = member.ContainingType;
+                            if (type is not null && (type.ToDisplayString() == "AgentBridge.Host.Core.ISessionSource" ||
+                                type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.Host.Core.ISessionSource")) &&
+                                SourceReads.Contains(member.Name))
+                            {
+                                Add(node, "ISessionSource." + member.Name);
+                            }
+                            else if (type?.ToDisplayString() is "System.IO.File" or "System.IO.Directory" or "System.IO.FileInfo" or "System.IO.DirectoryInfo" or "System.IO.FileSystemInfo" or
+                                "System.IO.Stream" or "System.IO.FileStream" or "System.IO.TextReader" or "System.IO.StreamReader" or "System.IO.BinaryReader" ||
+                                type?.BaseType?.ToDisplayString() is "System.IO.Stream" or "System.IO.TextReader")
+                            {
+                                if (member.Name.StartsWith("Read", StringComparison.Ordinal) ||
+                                    member.Name.StartsWith("Enumerate", StringComparison.Ordinal) ||
+                                    member.Name.StartsWith("Get", StringComparison.Ordinal) ||
+                                    member is IPropertySymbol || member.Name is "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenText" or "OpenHandle" or "Exists" or "Length" or "Refresh" or
+                                    "LastWriteTime" or "LastWriteTimeUtc" or "LastAccessTime" or "LastAccessTimeUtc" or "CreationTime" or "CreationTimeUtc" or "Attributes" or "LinkTarget")
+                                    Add(node, type.Name + "." + member.Name);
+                            }
+                            else if (type is not null && (type.ToDisplayString() == "AgentBridge.HomeAssistant.IHomeAssistant" ||
+                                type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.HomeAssistant.IHomeAssistant")) &&
+                                member is IMethodSymbol or IPropertySymbol &&
+                                member.Name is not ("PublishAsync" or "RenameEntityAsync" or "CallServiceAsync" or "DeleteImageAsync" or "CreateInputBooleanAsync" or "DeleteInputBooleanAsync" or "SetEntityNameAsync" or "Dispose" or "DisposeAsync"))
+                                Add(node, "IHomeAssistant." + member.Name);
+                            else if (type?.ToDisplayString() is "System.Diagnostics.Process" or "System.Diagnostics.ProcessStartInfo" or "System.Net.Http.HttpClient" or "System.Net.Http.HttpMessageInvoker" or "System.Net.Http.HttpContent" &&
+                                member is IMethodSymbol or IPropertySymbol)
+                                Add(node, type.Name + "." + member.Name);
+                            else if (member is IMethodSymbol { IsExtensionMethod: true } extension &&
+                                (extension.ReducedFrom ?? extension).Parameters.FirstOrDefault()?.Type.ToDisplayString() == "System.Net.Http.HttpClient")
+                                Add(node, type!.Name + "." + member.Name);
+                            else if (member is IMethodSymbol native && native.GetAttributes().Any(attribute =>
+                                attribute.AttributeClass?.ToDisplayString() is "System.Runtime.InteropServices.DllImportAttribute" or "System.Runtime.InteropServices.LibraryImportAttribute"))
+                                Add(node, "native:" + type!.Name + "." + member.Name);
+                            else if (type?.ToDisplayString() == "System.IO.Path" && member.Name == "Exists")
+                                Add(node, "Path.Exists");
+                        }
+                    }
+                    if (node is BaseObjectCreationExpressionSyntax creation &&
+                        model.GetTypeInfo(creation).Type?.ToDisplayString() is "System.IO.FileStream" or "System.IO.StreamReader")
+                        Add(node, "file-open");
+                    else if (node is BaseObjectCreationExpressionSyntax process &&
+                        model.GetTypeInfo(process).Type?.ToDisplayString() == "System.Diagnostics.ProcessStartInfo")
+                        Add(node, "open:ProcessStartInfo");
+                    else if (node is BaseObjectCreationExpressionSyntax opaque && model.GetTypeInfo(opaque).Type is { TypeKind: TypeKind.Error } missing)
+                        Add(node, "open:unresolved:" + missing.Name);
+                    if (node is InvocationExpressionSyntax call)
+                    {
+                        var name = call.Expression switch { MemberAccessExpressionSyntax access => access.Name, MemberBindingExpressionSyntax access => access.Name, SimpleNameSyntax simple => simple, _ => null };
+                        var binding = model.GetSymbolInfo(call);
+                        var method = binding.Symbol as IMethodSymbol ?? binding.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault();
+                        var operation = method?.Parameters.FirstOrDefault(parameter => parameter.Name == "op");
+                        var wireCall = operation is not null || name?.Identifier.ValueText is "CallAsync" or "CallOrderedAsync" or "RequestAsync" or "RequestOrderedAsync" or "ExtraAsync" ||
+                            name is GenericNameSyntax { Identifier.ValueText: "ReadAsync" };
+                        if (!wireCall && name?.Identifier.ValueText == "HelloAsync") { Add(call, "wire:hello"); }
+                        if (wireCall)
+                        {
+                            var mapped = (model.GetOperation(call) as IInvocationOperation)?.Arguments.FirstOrDefault(arg => arg.Parameter?.Name == "op");
+                            SyntaxNode argument = call;
+                            if (mapped is not null) { argument = mapped.Syntax; }
+                            else if ((call.ArgumentList.Arguments.FirstOrDefault(arg => arg.NameColon?.Name.Identifier.ValueText == "op")
+                                ?? (operation is not null ? call.ArgumentList.Arguments.ElementAtOrDefault(operation.Ordinal) : call.ArgumentList.Arguments.FirstOrDefault())) is { } supplied)
+                                argument = supplied;
+                            var constant = argument is ArgumentSyntax explicitArgument ? model.GetConstantValue(explicitArgument.Expression) : mapped?.Value.ConstantValue ?? default;
+                            if (constant is { HasValue: true, Value: string op })
+                            {
+                                if (op is not ("fleet.list" or "fleet.find")) { Add(argument, "wire:" + op); }
+                            }
+                            else
+                                Add(argument, "wire:<indirect>");
+                        }
+                    }
+                }
+                void Add(SyntaxNode node, string api)
+                {
+                    var owner = node.Ancestors().OfType<BaseTypeDeclarationSyntax>().FirstOrDefault()?.Identifier.ValueText ?? "Program";
+                    var member = node.Ancestors().FirstOrDefault(n => n is MemberDeclarationSyntax and not BaseTypeDeclarationSyntax);
+                    var name = member switch
+                    {
+                        MethodDeclarationSyntax method => method.Identifier.ValueText,
+                        ConstructorDeclarationSyntax => ".ctor",
+                        PropertyDeclarationSyntax property => property.Identifier.ValueText,
+                        FieldDeclarationSyntax field => field.Declaration.Variables.First().Identifier.ValueText,
+                        _ => "<top-level>"
+                    };
+                    sites[(tree.FilePath, node.SpanStart, api)] = tree.FilePath + "::" + owner + "." + name + "::" + api;
+                }
+            }
+        }
+        return sites.Values.GroupBy(site => site, StringComparer.Ordinal)
+            .Select(group => group.Key + " x" + group.Count()).Order(StringComparer.Ordinal).ToArray();
+    }
+}
