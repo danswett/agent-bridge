@@ -9,7 +9,6 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     sealed class Run
     {
         public readonly object Sync = new();
-        public readonly HashSet<string> Unconfirmed = new(StringComparer.Ordinal);
         public bool Uncertain;
         public DeliveryDispatchPump? Owner;
     }
@@ -20,7 +19,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         public bool Dirty, Running;
         public int Delay = 250, Epoch;
     }
-    // Session discovery lives for the host run: replacing a pump or toggling the flag cannot clear its latches.
+    // Session discovery lives for the host run: replacing a pump or toggling the flag cannot clear journal/worker uncertainty.
     static readonly ConditionalWeakTable<ISessionSource, Run> runs = new();
     readonly Run run;
     readonly LaneComposition lane;
@@ -60,7 +59,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     }
     bool Current(string session, Slot slot)
     {
-        lock (run.Sync) { return !stopping && !run.Uncertain && !run.Unconfirmed.Contains(session); }
+        lock (run.Sync) { return !stopping && !run.Uncertain; }
     }
     public void Wake(string session)
     {
@@ -68,7 +67,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         if (!lane.HasPending(session) || !Available() || !lane.Enabled()) { return; }
         lock (run.Sync)
         {
-            if (stopping || run.Uncertain || run.Unconfirmed.Contains(session)) { return; }
+            if (stopping || run.Uncertain) { return; }
             if (!slots.TryGetValue(session, out var slot)) { slots[session] = slot = new(); }
             Cancel(slot); slot.Dirty = true; slot.Delay = 250;
             if (!slot.Running) { Start(session, slot); }
@@ -106,16 +105,11 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 await lane.Screens.RefreshAsync(session);
                 if (!Current(session, slot) || !Available() || !lane.Enabled()) { return; }
                 var result = await scheduler.DeliverNextAsync(session);
-                if (result == LaneResult.Unconfirmed)
-                {
-                    lock (run.Sync) { run.Unconfirmed.Add(session); slot.Dirty = false; }
-                    _ = Available();
-                    return;
-                }
+                // Handed-off UUIDs are already removed and journaled; only later items may reach the next screen refresh.
                 if (!Current(session, slot) || !Available() || !lane.HasPending(session)) { return; }
                 lock (run.Sync)
                 {
-                    if (result == LaneResult.HandedOff) { slot.Delay = 250; }
+                    if (result is LaneResult.HandedOff or LaneResult.Unconfirmed) { slot.Delay = 250; }
                     else if (!slot.Dirty && Current(session, slot))
                     {
                         var epoch = ++slot.Epoch;
