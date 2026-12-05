@@ -57,27 +57,27 @@ public sealed partial class ReplyService
     {
         string? owned = write.TextWritten is int length && length > 0 && length <= words.Length
             && (write.SubmitWritten ?? write.EnterWritten) == false && write.TextFingerprint == InjectionResult.Fingerprint(words[..length]) ? words[..length] : null;
-        bool foreign = false;
+        var reason = "composer-unverified";
         bool Current(bool ready) => (!ready || gate.WorkersExited) && authority(ready) is null
             && (!ready || source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
         return async () =>
         {
             var key = Guid.Parse(request.Request);
-            if (!gate.TryClaim(session.Id, key)) { return "composer-unverified"; }
+            if (!gate.TryClaim(session.Id, key)) { return reason; }
             try
             {
                 await gate.WaitToTypeAsync();
                 try
                 {
-                    if (!gate.WorkersExited) { return "composer-unverified"; }
+                    if (!gate.WorkersExited) { return reason; }
                     var screen = await InputBoxAsync(session.ProcessId!.Value);
                     if (screen.Box is not null) { owned = null; return null; }
                     if (screen.State is not { Main: true, Complete: true, Shell: false,
                         Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box || !Current(false))
-                    { owned = null; return "composer-unverified"; }
+                    { owned = null; return reason; }
                     if (owned is null || !Holds(box.Content, owned))
-                    { foreign |= owned is not null; owned = null; return foreign ? "foreign-draft" : "composer-unverified"; }
-                    if (box.Working || !Current(true)) { return "composer-unverified"; }
+                    { if (owned is not null) { reason = "foreign-draft"; } owned = null; return reason; }
+                    if (box.Working || !Current(true)) { return reason; }
                     var footer = box.Rows[^1].Row + 1;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
                     [
@@ -89,7 +89,7 @@ public sealed partial class ReplyService
                     ])]) { Proceed = () => Current(true) ? null : "recovery authority changed" };
                     owned = null;
                     if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status == InjectionStatus.Typed) { log($"lane recovered {request.Request}"); }
-                    return "composer-unverified";
+                    return reason;
                 }
                 finally { gate.DoneTyping(); }
             }

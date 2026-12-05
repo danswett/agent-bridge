@@ -283,14 +283,12 @@ internal sealed partial class DeliveryLaneScheduler
             }
             if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
             if (result.ResumeHandoff is { } resume && !journal.Uncertain)
-            {
                 lock (sync)
                 {
                     var since = time.GetUtcNow();
                     parked[session] = new(resume, handedOff.Select(member => member.Header.Id).ToArray(),
                         new("composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
                 }
-            }
             foreach (var header in unconfirmed) { Unconfirmed(header); }
             return LaneResult.Unconfirmed;
         }

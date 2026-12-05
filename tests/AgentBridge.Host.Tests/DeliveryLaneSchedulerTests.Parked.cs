@@ -43,8 +43,10 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(LaneResult.Waiting, await resuming);
         console.BeforeInject = null; worker.TrySetResult();
         Assert.Equal((recovered ? 1 : 0, recovered ? 1 : 0), (console.Submits, logs.Count(line => line.Contains("lane recovered", StringComparison.Ordinal))));
-        Assert.Equal((mode == "foreign" ? "foreign-draft" : "composer-unverified", 1), (scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.PendingCount));
+        current &= mode != "foreign";
         recovered |= mode == "worker"; Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(recovered ? 1 : 0, console.Submits);
+        Assert.Equal((mode == "foreign" ? "foreign-draft" : "composer-unverified", 1), (scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.PendingCount));
+        Assert.Equal(scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.Reason); current |= mode == "foreign";
         if (recovered) Fixture.Append(events, Copilot.TurnEnd(6)); console.Text = ""; await screens.RefreshAsync(id);
         Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id)); Assert.Equal(1, scheduler.ReadDeferral(id)!.PendingCount);
         if (mode == "foreign") { console.Text = "later draft"; await screens.RefreshAsync(id); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));

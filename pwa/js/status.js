@@ -59,9 +59,7 @@ export function sessionStatus(s) {
 const SEPARATOR = ' \u00b7 ';
 
 function pick(s) {
-  if (s.status !== 'ending' && !s.question && s.queueDeferral?.laneError && s.status === 'errored') return { rule: 11, glyph: 'failed', view: 'failed',
-    facts: [laneParkingFact(s)], tone: 'needs' };
-  if (s.status === 'errored') return { rule: 11, glyph: 'failed', view: 'failed', facts: ['Session error'], tone: 'needs' };
+  if (s.status === 'errored') return { rule: 11, glyph: 'failed', view: 'failed', facts: [!s.question && s.queueDeferral?.laneError ? laneParkingFact(s) : 'Session error'], tone: 'needs' };
   const q = s.question;
   const atMachine = q?.answerAtMachine ? 'answer at the machine' : null;
   // Not one of §2.2's rows: the host is ending the session (session.stop), so nothing it was

@@ -114,8 +114,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                     return;
                 }
                 var reason = scheduler.ReadDeferral(session)?.LaneError;
-                if (reason is not null && reason != slot.Deferral)
-                    log($"lane parked {session} reason={reason}; retry at safe point");
+                if (reason is not null && reason != slot.Deferral) log($"lane parked {session} reason={reason}; retry at safe point");
                 slot.Deferral = reason;
                 if (!Current(session, slot) || !Available() || !lane.HasPending(session)) { return; }
                 lock (run.Sync)

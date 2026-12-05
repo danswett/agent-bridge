@@ -11,9 +11,8 @@ internal sealed partial class DeliveryLaneScheduler
         Parked entry;
         lock (sync)
         {
-            if (admission is null || uncertain || dispatching.Contains(session) || !parked.TryGetValue(session, out entry!))
+            if (admission is null || uncertain || !parked.TryGetValue(session, out entry!) || !dispatching.Add(session))
                 return LaneResult.Waiting;
-            dispatching.Add(session);
         }
         try
         {
