@@ -47,9 +47,12 @@ public sealed partial class MainViewModel : Observable
     public MainViewModel(HostConnection host, CardContext cards, UsageViewModel usage, SettingsViewModel? settings = null, ToastPlanner? toasts = null, SessionOrder? order = null)
         : this(new Machine(Machine.LocalKey, host, cards, toasts), usage, settings, order) { }
 
-    public MainViewModel(Machine local, UsageViewModel usage, SettingsViewModel? settings = null, SessionOrder? order = null)
+    public MainViewModel(Machine local, UsageViewModel usage, SettingsViewModel? settings = null, SessionOrder? order = null, SessionRecovery? recovery = null)
     {
         this.local = local;
+        Recovery = recovery;
+        pendingReading = recovery?.Current;
+        restoreSelection = recovery is not null;
         Usage = usage;
         Settings = settings;
         Order = order ?? new SessionOrder(null);
@@ -97,7 +100,7 @@ public sealed partial class MainViewModel : Observable
     HostConnection host => local.Host;
 
     public bool Connected => host.State == LinkState.Connected;
-    public bool Empty => Connected && Sessions.Count == 0;
+    public bool Empty => Connected && Sessions.Count == 0 && TrailingGroupHeaders.All(h => h.Count == 0);  // folded rows are still sessions
     public string EmptyText => SelectedMachine?.Key is { } key && key != Machine.LocalKey
         ? $"No agent sessions on {MachineOf(key)?.Name ?? "that machine"} right now."
         : machines.Count > 1 && SelectedMachine?.Key is null
@@ -294,9 +297,9 @@ public sealed partial class MainViewModel : Observable
 
     // Each machine's rows as last drawn: whether they can be acted on, and whether it is away
     // (offline, or its link down) and so says so.
-    readonly Dictionary<Machine, (bool Current, bool Offline, bool Connected)> currency = [];
+    readonly Dictionary<Machine, (bool Current, bool Offline, bool Connected, bool SnapshotCurrent)> currency = [];
 
-    static (bool Current, bool Offline, bool Connected) CurrencyOf(Machine m) => (m.Current, m.Offline, m.Host.State == LinkState.Connected);
+    static (bool Current, bool Offline, bool Connected, bool SnapshotCurrent) CurrencyOf(Machine m) => (m.Current, m.Offline, m.Host.State == LinkState.Connected, m.SnapshotCurrent);
 
     // A machine left the relay's presence or came back (Fleet), its link went or came, or a snapshot
     // began or confirmed its rows (#269): its cards say whether they can be acted on, Needs you and
@@ -559,6 +562,7 @@ public sealed partial class MainViewModel : Observable
         finally { askedNow = null; }
         Raise(nameof(Empty));
         if (pendingOpens.Contains((m.Key, s.Id)) || launchOpens.Contains((m.Key, s.Id))) { Open(m.Key, s.Id); }
+        if (m.Host.Sessions.Complete) { RestoreSelection(m); }
     }
 
     void OnRemoved(Machine m, string id)
@@ -595,6 +599,7 @@ public sealed partial class MainViewModel : Observable
         focusOpens.RemoveWhere(p => p.Machine == m.Key && !byId.ContainsKey(CardKey(p.Machine, p.Session)) && !launchOpens.Contains(p));
         Order.Synced(m.Key, owner.Where(p => p.Value == m).Select(p => p.Key.Id).ToHashSet(StringComparer.Ordinal));
         Rearrange();
+        RestoreSelection(m);
         RefreshLabels();
         Restale(m);
         SyncNeedsYou();
@@ -614,6 +619,7 @@ public sealed partial class MainViewModel : Observable
     // Every second, on the UI thread.
     public void Tick()
     {
+        ReleaseRecent();
         foreach (var m in machines) { m.Toasts?.Tick(); }
         foreach (var o in OfflineMachines) { o.Tick(); }
         SyncBanner();
@@ -632,6 +638,8 @@ public sealed partial class MainViewModel : Observable
             // A flush that failed turned the list to Most recent: arrange it so, and tell the picker.
             if (Order.Sort != toldSort) { Rearrange(); }
         }
+        // A signed-in hold ends on its second, not at the next sweep (#902).
+        else if (signInFlows.Values.Any(f => f.Held)) { SyncSignIns(); }
         if (ticks % 30 == 0)
         {
             Usage.Refresh();

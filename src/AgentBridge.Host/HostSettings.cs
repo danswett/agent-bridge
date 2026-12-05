@@ -4,6 +4,7 @@ using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Core.DevBox;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Reaping;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -44,12 +45,14 @@ namespace AgentBridge.Host;
 // devBox: keeping a Microsoft Dev Box from hibernating on disconnect (DevBoxSettings,
 // KeepAwakeService). Off unless turned on; a file that cannot be read leaves it off.
 //
-// agentMessaging (#728): the temporary AP5-lite mode (AgentMessagingSettings). remote "off" (the
-// default) or "own-account"; allowAllTargets false (the default) or true. Anything else, or a file
-// that cannot be read, is off and false. Read afresh by CurrentAgentMessaging: no restart needed.
+// agentMessaging (#728): the temporary AP5-lite mode (AgentMessagingSettings). remote "own-account"
+// (the default for an absent key, owner decision Nov 19, 2026) or "off"; allowAllTargets false (the default) or true, with allow-all sessions
+// also requiring an exact id in allowAllTargetSessions; allowAllLaunchedTargets separately grants live host launches; laneDelivery (default false) is the owner-gated lane delivery flag. Invalid values, unknown keys, a misspelt section name and unreadable files fail closed. Read afresh by
+// CurrentAgentMessaging: no restart needed.
 //
 // agents (#1295): the agents policy (AgentPolicy, docs/host-config.md). Absent means agents are off;
-// a section that cannot be read denies everything and is said; a bad key takes its narrowest value.
+// a section that cannot be read turns that policy off and is said (agent.send and Home Assistant launches do not read it and
+// carry on); a bad key takes its default.
 //
 // sessions.restoreOnStart: whether sessions a reboot or a crash took are kept offered to resume,
 // and later (#780) resumed, idle, when the host starts again (docs/host-launch.md). On when absent.
@@ -68,8 +71,8 @@ namespace AgentBridge.Host;
 // absent. A value that is not true or false turns everything off, as remoteApproval's does.
 //
 // security.roster: what is done with the account's signed device roster (SecuritySettings,
-// HostRoster). Only "off" so far: verify and log, enforce nothing; anything else is said and read
-// as off.
+// HostRoster, HostRosterObserve). "off" (default) verifies and logs; "observe" also feeds the pinned
+// reader, read-only; enforce nothing either way; anything else is said and read as off.
 //
 // version: the schema's. A file from a newer schema is not guessed at: both are off.
 public sealed record HostSettings(bool RemoteApproval)
@@ -103,8 +106,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public SecuritySettings Security { get; init; } = SecuritySettings.Default;
     public IReadOnlyList<string> SecurityProblems { get; init; } = [];
 
-    // The temporary AP5-lite messaging mode (#728): off unless turned on here, and off whenever
-    // the file cannot be read (Off keeps the default).
+    // The temporary AP5-lite messaging mode (#728): on for an absent key, and off whenever the
+    // file cannot be read (Off sets Closed).
     public AgentMessagingSettings AgentMessaging { get; init; } = AgentMessagingSettings.Default;
 
     public IReadOnlyList<string> AgentMessagingProblems { get; init; } = [];
@@ -114,7 +117,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public static AgentMessagingSettings CurrentAgentMessaging(string folder) => Load(folder).Settings.AgentMessaging;
 
     // What agents may do on this machine (#1295, design/agent-principals.md 5.1): off unless
-    // turned on here, and off for everything whenever the section or the file cannot be read.
+    // turned on here, and off whenever the section or the file cannot be read, for what reads it: a broken section stops
+    // neither agent.send nor Home Assistant launches.
     // Changed only at the machine; agent launch policy reads it afresh before each check.
     public AgentPolicy Agents { get; init; } = AgentPolicy.Off;
 
@@ -132,11 +136,13 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public bool Push { get; init; } = true;
     public bool FleetShare { get; init; } = true;
+    public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
     public bool LoadEnabled { get; init; } = true;
     public string LoadStatus => $"relay load sharing is {(LoadEnabled ? "on" : "off")} (load.enabled); machine totals and per-session numbers only";
 
     public bool ReadOnly { get; init; }
+    public SessionReaperSettings Reaper { get; init; } = SessionReaperSettings.Default;
     public bool TrustedPeers { get; init; }
     // permissions.remoteManage: a person's device may restart this host and repair its hooks
     // through the relay (docs/protocol/v1-sessions.md, "Managing a machine"; #801). On unless turned off here; the one
@@ -146,6 +152,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool RestoreOnStart { get; init; } = true;
     // permissions.phoneSignIn: off unless set true.
     public bool PhoneSignIn { get; init; }
+    // replies.clearAndSend (#804): ReplyClear.Confirm or .Off. Off unless it is exactly confirm.
+    public string ClearAndSend { get; init; } = AgentBridge.Protocol.ReplyClear.Off;
     // permissions.escapedApproval: EscapedApproval.Confirm or .Machine.
     public string EscapedApproval { get; init; } = AgentBridge.Protocol.EscapedApproval.Confirm;
 
@@ -169,6 +177,7 @@ public sealed record HostSettings(bool RemoteApproval)
         RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Push = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
         Usage = UsageSettings.Default with { Publish = false }, TrustedPeers = true, RemoteManage = false, RestoreOnStart = false, RestoreKept = true,
         EscapedApproval = AgentBridge.Protocol.EscapedApproval.Machine, EscapedApprovalDevices = [],
+        AgentMessaging = AgentMessagingSettings.Closed,
     };
 
     public static (HostSettings Settings, string? Problem) Load(string folder)
@@ -208,11 +217,12 @@ public sealed record HostSettings(bool RemoteApproval)
             var (homeAssistant, homeAssistantProblems) = HaSettings.Read(root.TryGetProperty("homeAssistant", out var h) ? h : null);
             var (usage, usageProblems) = UsageSettings.Read(root.TryGetProperty("usage", out var u) ? u : null);
             var (devBox, devBoxProblems) = DevBoxSettings.Read(root.TryGetProperty("devBox", out var d) ? d : null);
-            var (agentMessaging, agentMessagingProblems) = AgentMessagingSettings.Read(root.TryGetProperty("agentMessaging", out var am) ? am : null);
+            var (agentMessaging, agentMessagingProblems) = AgentMessagingSettings.ReadRoot(root);
             var (agents, agentsProblems) = AgentPolicy.Read(root.TryGetProperty("agents", out var ag) ? ag : null);
             var (security, securityProblems) = SecuritySettings.Read(root.TryGetProperty("security", out var sec) ? sec : null);
             var settings = Default with
             {
+                Reaper = SessionReaperSettings.Read(root),
                 FleetLaunchRule = ReadFleetLaunchRule(root),
                 Agents = agents,
                 AgentsProblems = agentsProblems.Count == 0 ? [] : agentsProblems,
@@ -296,6 +306,14 @@ public sealed record HostSettings(bool RemoteApproval)
             if (root.TryGetProperty("fleet", out var fleet))
             {
                 if (fleet.ValueKind != JsonValueKind.Object) { throw new JsonException("fleet is not an object"); }
+                if (fleet.TryGetProperty("rosterSnapshot", out var snapshot))
+                {
+                    settings = settings with { FleetRosterSnapshot = snapshot.ValueKind switch
+                    {
+                        JsonValueKind.True => true, JsonValueKind.False => false,
+                        _ => throw new JsonException("fleet.rosterSnapshot is not true or false"),
+                    } };
+                }
                 if (fleet.TryGetProperty("share", out var share))
                 {
                     settings = settings with { FleetShare = share.ValueKind switch
@@ -304,6 +322,11 @@ public sealed record HostSettings(bool RemoteApproval)
                         _ => throw new JsonException("fleet.share is not true or false"),
                     } };
                 }
+            }
+            if (root.TryGetProperty("replies", out var replies) && replies.ValueKind == JsonValueKind.Object && replies.TryGetProperty("clearAndSend", out var clear))
+            {
+                // Read in the direction that does least: anything but the exact word confirm is off.
+                settings = settings with { ClearAndSend = clear.ValueKind == JsonValueKind.String && clear.GetString() == AgentBridge.Protocol.ReplyClear.Confirm ? AgentBridge.Protocol.ReplyClear.Confirm : AgentBridge.Protocol.ReplyClear.Off };
             }
             if (!root.TryGetProperty("permissions", out var permissions)) { return (settings, null); }
             if (permissions.ValueKind != JsonValueKind.Object) { throw new JsonException("permissions is not an object"); }

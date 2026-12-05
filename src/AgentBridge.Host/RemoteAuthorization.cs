@@ -8,10 +8,12 @@ namespace AgentBridge.Host;
 public sealed class RemoteAuthorization : IDisposable
 {
     static readonly HashSet<string> Reads = [Ops.Hello, Ops.SessionsList, Ops.SessionGet, Ops.SessionsSubscribe];
-    static readonly HashSet<string> HostOperations = [Ops.Hello, UsageProtocol.Get, TransferProtocol.Op, Lite.LiteReceiver.Op];
+    static readonly HashSet<string> HostOperations = [Ops.Hello, UsageProtocol.Get, TransferProtocol.Op, Lite.LiteReceiver.Op, Lite.LiteKill.Op,
+        // G9: a host of this account launching under a grant; the receiver judges the same channel rule and its own grant.
+        FleetAutoLaunch.Op, FleetRemoteLaunch.Op];
     static readonly HashSet<string> PersonOperations =
     [
-        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop,
+        .. Reads, Ops.SessionsFocus, Ops.SessionAnswer, Ops.SessionReply, Ops.SessionStop, SessionWindows.Show,
         // A session's earlier turns: a person's devices only, never the HA connector's service role,
         // whose connector-read profile is the latest exchange (docs/protocol/v1-history.md).
         HistoryProtocol.Op,
@@ -88,7 +90,9 @@ public sealed class RemoteAuthorization : IDisposable
 
     public Func<SecureChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, AgentAuditLog? launchAudit = null) => async (channel, op, data) =>
     {
-        var audit = op == LaunchProtocol.Launch ? launchAudit : null;
+        if (op == SessionWindows.Show && !IsPinnedPerson(channel))
+        { throw new InvalidOperationException("showing a session window requires a current person pin"); }
+        var audit = op is LaunchProtocol.Launch or Ops.SessionAnswer ? launchAudit : null;
         var ingress = audit is null ? null : new GateLaunchIngress("relay", "person-client", $"person:{channel.PeerId}", audit.ControlWriterRun);
         if (!Enabled) { return await sessions.HandleAsync(channel, op, data, hello => DiagnosticsFor(channel, hello), op == Ops.SessionStop ? launchAudit : audit, ingress); }
         if (!Allows(channel) || !leases.TryGetValue(channel, out var lease)) { throw new InvalidOperationException("the peer is not authorized"); }
@@ -100,6 +104,9 @@ public sealed class RemoteAuthorization : IDisposable
             _ => throw new InvalidOperationException("the peer role is not authorized"),
         };
         if (!operations.Contains(op)) { throw new InvalidOperationException("the peer role does not allow this operation"); }
+        if (op == Ops.SessionGet && lease.Role != TrustedPeerStore.Person && data.ValueKind == JsonValueKind.Object
+            && data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "queue")
+        { throw new InvalidOperationException("the peer role does not allow this operation"); }
         ReplyIntent ReplyIntentNow() => !channel.Closed.IsCompleted && Store.Current(lease, channel.Relay.AccountId)
             ? ReplyIntent.Steer : ReplyIntent.Unknown;
         return await sessions.HandleAsync(channel, op, data, hello => Shape(channel, hello), op == Ops.SessionStop ? launchAudit : audit, ingress,
@@ -128,6 +135,7 @@ public sealed class RemoteAuthorization : IDisposable
 
     HelloResult DiagnosticsFor(SecureChannel channel, HelloResult hello) => hello with
     {
+        Capabilities = [.. hello.Capabilities.Where(c => c != SessionWindows.Capability || IsPinnedPerson(channel))],
         Machine = hello.Machine with
         {
             DiagnosticsReason = hello.Machine.DiagnosticsReason is null ? null

@@ -35,7 +35,7 @@ public sealed class MainTests : IAsyncLifetime
         connection.Sessions.Synced += () => Interlocked.Increment(ref syncs);
         var deliveries = new Deliveries(connection, ui);
         var planner = new ToastPlanner(new Sink(shown), clock) { Capabilities = () => connection.Capabilities };
-        main = new MainViewModel(connection, new CardContext { Deliveries = deliveries, Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel(), toasts: planner);
+        main = new MainViewModel(connection, new CardContext { Deliveries = deliveries, Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection, Time = clock }, new UsageViewModel(), toasts: planner) { Time = clock };
         connection.Start();
         return Task.CompletedTask;
     }
@@ -85,6 +85,201 @@ public sealed class MainTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => main.Sessions.Single(c => c.Id == "old").Session.Status == SessionStatus.Working, "the update");
         Assert.Equal(["old", "asking"], Order());
+    }
+
+    // The app ticks every second on the UI thread (MainViewModel.Tick); a test moves the clock and ticks.
+    void Pass(TimeSpan by)
+    {
+        clock.Advance(by);
+        ui.Post(main.Tick);
+    }
+
+    [Fact]
+    public async Task Most_recent_applies_pending_activity_in_one_batch_five_seconds_after_the_last_without_another_host_event()
+    {
+        await SnapshotAsync();
+        ui.Post(() => main.SortIndex = (int)SessionSort.Recent);
+        await Update("old", 2);
+        Assert.Equal(["old", "asking"], Order());
+        Pass(TimeSpan.FromSeconds(1));
+        await Update("asking", 3);
+        Assert.Equal(["old", "asking"], Order());
+        Pass(TimeSpan.FromMilliseconds(3999));
+        Assert.Equal(["old", "asking"], Order());
+        Pass(TimeSpan.FromMilliseconds(1));
+        Assert.Equal(["asking", "old"], Order());
+    }
+
+    [Fact]
+    public async Task Ending_the_last_typing_hold_applies_pending_activity_without_another_host_event()
+    {
+        await SnapshotAsync();
+        ui.Post(() =>
+        {
+            main.SortIndex = (int)SessionSort.Recent;
+            Card("asking").Editing = true;
+            Card("old").Editing = true;
+        });
+        await Update("old", 2);
+        Pass(TimeSpan.FromSeconds(6));
+        ui.Post(() => Card("old").Editing = false);
+        Assert.Equal(["asking", "old"], Order());
+        ui.Post(() => Card("asking").Editing = false);
+        Assert.Equal(["old", "asking"], Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_new_session_or_question_alone_bypasses_the_hold_and_keeps_focus_and_typing_on_its_row(bool question)
+    {
+        await SnapshotAsync();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("third", updated: Make.T0.AddMinutes(2)));
+        await Wait.UntilAsync(() => main.Sessions.Count == 3, "the third row");
+        var focused = Card("third");
+        ui.Post(() =>
+        {
+            main.SortIndex = (int)SessionSort.Recent;
+            main.Selected = focused;
+            focused.Editing = true;
+        });
+        await Update("old", 10);
+        Assert.Equal(["third", "asking", "old"], Order());
+        var attention = question ? "asking" : "new";
+        await host.SendAsync(Events.SessionUpsert, Make.Session(attention, question: question ? Make.Choice() with { Id = "new-question" } : null, updated: Make.T0));
+        await Wait.UntilAsync(() => question ? Card(attention).Session.Question?.Id == "new-question" : main.Sessions.Count == 4, "attention");
+        Assert.Equal(question ? ["asking", "third", "old"] : ["new", "third", "asking", "old"], Order());
+        Assert.Same(focused, TestUi.Read(() => main.Selected));
+        Assert.True(TestUi.Read(() => focused.Editing));
+    }
+
+    [Theory]
+    [InlineData(ListHold.Pointer)]
+    [InlineData(ListHold.Focus)]
+    public async Task A_pointer_over_the_list_or_focus_in_it_holds_pending_activity_until_it_ends(ListHold hold)
+    {
+        await SnapshotAsync();
+        ui.Post(() =>
+        {
+            main.SortIndex = (int)SessionSort.Recent;
+            main.Hold(hold, true);
+        });
+        await Update("old", 2);
+        Pass(TimeSpan.FromSeconds(6));
+        Assert.Equal(["asking", "old"], Order());
+        ui.Post(() => main.Hold(hold, false));
+        Assert.Equal(["old", "asking"], Order());
+    }
+
+    [Fact]
+    public async Task A_focused_row_that_a_new_question_moves_asks_for_its_focus_back()
+    {
+        await SnapshotAsync();
+        ui.Post(() =>
+        {
+            main.SortIndex = (int)SessionSort.Recent;
+            main.Hold(ListHold.Focus, true, Card("old"));
+        });
+        await host.SendAsync(Events.SessionUpsert, Make.Session("old", question: Make.Choice() with { Id = "other" }, updated: Make.T0));
+        await Wait.UntilAsync(() => Card("old").Session.Question?.Id == "other", "the question");
+        Assert.Equal(["old", "asking"], Order());
+        Assert.True(TestUi.Read(() => Card("old").WantsRowFocus));
+    }
+
+    // A view ends one hold before the next begins (LostFocus before GotFocus): the release waits for
+    // the events that follow, and asks again.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Passing_from_one_hold_to_the_next_applies_nothing(bool typing)
+    {
+        await SnapshotAsync();
+        var queued = new Queue<Action>();
+        void Set(string id, bool on)
+        {
+            if (typing) { Card(id).Editing = on; } else { main.Hold(ListHold.Focus, on); }
+        }
+        ui.Post(() =>
+        {
+            main.AfterEvents = queued.Enqueue;
+            main.SortIndex = (int)SessionSort.Recent;
+            Set("asking", true);
+        });
+        await Update("old", 2);
+        Pass(TimeSpan.FromSeconds(6));
+        ui.Post(() => Set("asking", false));
+        // News between the two events moves nothing either.
+        await Update("old", 3);
+        Pass(TimeSpan.FromSeconds(1));
+        Assert.Equal(["asking", "old"], Order());
+        ui.Post(() => { Set("old", true); queued.Dequeue()(); });
+        Assert.Equal(["asking", "old"], Order());
+        ui.Post(() => { Set("old", false); queued.Dequeue()(); });
+        Assert.Equal(["old", "asking"], Order());
+    }
+
+    [Fact]
+    public async Task A_new_session_after_the_interval_goes_to_the_top_alone()
+    {
+        await SnapshotAsync();
+        ui.Post(() => main.SortIndex = (int)SessionSort.Recent);
+        await Update("old", 2);
+        await Update("asking", 3);
+        Assert.Equal(["old", "asking"], Order());
+        clock.Advance(TimeSpan.FromSeconds(6));
+        await host.SendAsync(Events.SessionUpsert, Make.Session("new", updated: Make.T0));
+        await Wait.UntilAsync(() => main.Sessions.Count == 3, "the new row");
+        Assert.Equal(["new", "old", "asking"], Order());
+    }
+
+    // Opening, leaving or ending a session in a collapsed group, and unfolding one, arrange the list again: under a hold that
+    // moves nothing, and the group keeps its header.
+    [Theory]
+    [InlineData("open")]
+    [InlineData("leave")]
+    [InlineData("end")]
+    [InlineData("unfold")]
+    public async Task Most_recent_with_a_collapsed_group_keeps_a_held_batch_waiting(string action)
+    {
+        await SnapshotAsync();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("third", updated: Make.T0.AddMinutes(2)));
+        await Wait.UntilAsync(() => main.Sessions.Count == 3, "the third row");
+        var work = "";
+        ui.Post(() =>
+        {
+            main.SortIndex = (int)SessionSort.Recent;
+            work = main.CreateGroup("Work");
+            main.MoveToGroup(Card("asking"), work);
+            main.SetGroupCollapsed(work, true);
+            if (action is "leave" or "end") { main.Selected = Card("asking"); }
+            main.Hold(ListHold.Pointer, true);
+        });
+        await Update("old", 10);
+        Pass(TimeSpan.FromSeconds(6));
+        Assert.Equal(["asking", "third", "old"], Order());
+        if (action == "end")
+        {
+            await host.SendAsync(Events.SessionRemove, new SessionRemoved("asking"));
+            await Wait.UntilAsync(() => main.Sessions.Count == 2, "the session's end");
+        }
+        else
+        {
+            ui.Post(() =>
+            {
+                if (action == "unfold") { main.SetGroupCollapsed(work, false); }
+                else { main.Selected = Card(action == "open" ? "asking" : "old"); }
+            });
+        }
+        Assert.Equal(action == "end" ? ["third", "old"] : ["asking", "third", "old"], Order());
+        Assert.Equal(work, TestUi.Read(() => Assert.Single(main.Sessions[0].GroupHeaders).Id));
+        ui.Post(() => main.Hold(ListHold.Pointer, false));
+        Assert.Equal(action == "end" ? ["old", "third"] : ["asking", "old", "third"], Order());
+    }
+
+    async Task Update(string id, int minute)
+    {
+        await host.SendAsync(Events.SessionUpsert, Make.Session(id, status: SessionStatus.Working, response: $"update {minute}", updated: Make.T0.AddMinutes(minute)));
+        await Wait.UntilAsync(() => Card(id).Response == $"update {minute}", "meaningful activity");
     }
 
     [Fact]
@@ -209,6 +404,26 @@ public sealed class MainTests : IAsyncLifetime
         ui.Post(() => Assert.True(old.Row!.MoveUp()));
 
         Assert.Equal(["old", "asking"], Order());
+    }
+
+    [Fact]
+    public async Task A_list_with_every_session_folded_away_does_not_say_there_are_none()
+    {
+        await SnapshotAsync();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("asking", updated: Make.T0.AddMinutes(3)));
+        await Wait.UntilAsync(() => Card("asking").Question is null, "the answer");
+        var empty = TestUi.Read(() =>
+        {
+            var told = new List<bool>();
+            main.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(MainViewModel.Empty)) { told.Add(main.Empty); } };
+            var work = main.CreateGroup("Work");
+            foreach (var c in main.Sessions.ToList()) { main.MoveToGroup(c, work); }
+            main.SetGroupCollapsed(work, true);
+            Assert.Empty(main.Sessions);
+            Assert.NotEmpty(told);
+            return told[^1] || main.Empty;
+        });
+        Assert.False(empty);
     }
 
     [Fact]
@@ -403,6 +618,47 @@ public sealed class MainTests : IAsyncLifetime
         var plain = Find("a session");
         Assert.Equal(["asking", "old"], plain.Select(h => h.SessionId));
         Assert.All(plain, h => Assert.Equal(("A session", "danswett/agent-bridge", (string?)null), (h.Title, h.Detail, h.Machine)));
+    }
+
+    // Owner request 09:33 PT Nov 24: search finds a session by its id too, the full GUID or any prefix of 4 or more hex characters, in any case,
+    // with or without dashes. A match on the id shows the session even when no word of its title matches; fewer than 4 characters match names only.
+    [Fact]
+    public async Task Search_also_finds_a_session_by_its_id_a_full_guid_or_a_prefix_of_four_or_more_hex_characters_any_case_with_or_without_dashes()
+    {
+        await SnapshotAsync();
+        const string guid = "0287fdf0-1a2b-4c3d-8e9f-0123456789ab";
+        await host.SendAsync(Events.SessionUpsert, Make.Session(guid, title: "Zebra planning", updated: Make.T0.AddMinutes(3)));
+        await Wait.UntilAsync(() => main.Sessions.Count == 3, "the new card");
+        IReadOnlyList<SearchHit> Find(string q) => TestUi.Read(() => main.Search(q));
+
+        foreach (var query in new[] { guid, guid.ToUpperInvariant(), guid.Replace("-", ""), "0287fdf0", "0287FDF0", "0287-fdf0", "0287-FDF0-1a2b", "0287", "0287fd" })
+        {
+            Assert.Equal([guid], Find(query).Select(h => h.SessionId));        // the name matches none of these words
+        }
+        // Fewer than 4 characters, a prefix the id does not start with, and a query longer than an id match nothing by id.
+        foreach (var query in new[] { "0", "02", "028", "8700", "fdf0", "0287fdf1", guid + "c", "0287 fdf0" }) { Assert.Empty(Find(query)); }
+        Assert.Empty(Find("askin"));                                       // not hex: never an id match, though "asking" starts with it
+        // The name still matches as before, and a title match is not lost to the id rule.
+        Assert.Equal([guid], Find("zebra").Select(h => h.SessionId));
+        Assert.Equal([guid], Find("ZEBRA plan").Select(h => h.SessionId));
+        Assert.Equal(["asking", "old"], Find("a session").Select(h => h.SessionId));
+    }
+
+    [Fact]
+    public async Task Search_lists_the_session_whose_id_the_query_names_first_so_newer_title_matches_never_push_it_past_the_cap()
+    {
+        await SnapshotAsync();
+        const string guid = "cafe2026-1a2b-4c3d-8e9f-0123456789ab";
+        await host.SendAsync(Events.SessionUpsert, Make.Session(guid, title: "Zebra planning", updated: Make.T0.AddMinutes(1)));
+        for (var i = 0; i < 8; i++)
+        {
+            await host.SendAsync(Events.SessionUpsert, Make.Session($"note{i}", title: $"cafe2026 notes {i}", updated: Make.T0.AddMinutes(2 + i)));
+        }
+        await Wait.UntilAsync(() => main.Sessions.Count == 11, "the new cards");
+
+        var found = TestUi.Read(() => main.Search("cafe2026")).Select(h => h.SessionId).ToList();
+
+        Assert.Equal([guid, "note7", "note6", "note5", "note4", "note3", "note2", "note1"], found);
     }
 
     [Fact]

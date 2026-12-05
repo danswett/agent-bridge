@@ -10,6 +10,28 @@ public class SourceTests
     static List<SessionEvent> Drain(SessionSubscription s) => DiscoveryTests.Drain(s);
 
     [Fact]
+    public async Task Queue_deferrals_update_list_get_and_upserts_without_changing_the_delivery_guard()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        using var subscription = source.Subscribe();
+        await source.RefreshAsync(); Drain(subscription);
+        QueueDeferral? deferral = new("composerNotEmpty", f.Time.GetUtcNow(), f.Time.GetUtcNow(), 120, true);
+        source.QueueDeferral = _ => deferral;
+        f.Time.Advance(TimeSpan.FromSeconds(1)); await source.RefreshAsync();
+        Assert.Equal(deferral, source.Get(Id)!.QueueDeferral);
+        Assert.Equal(deferral, Assert.Single(source.List().Sessions).QueueDeferral);
+        Assert.Equal(deferral, ((Session)Assert.Single(Drain(subscription)).Data).QueueDeferral);
+        Assert.Null(source.GetForDelivery(Id)!.QueueDeferral);
+        deferral = null;
+        f.Time.Advance(TimeSpan.FromSeconds(1)); await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.QueueDeferral);
+        Assert.Null(((Session)Assert.Single(Drain(subscription)).Data).QueueDeferral);
+    }
+
+    [Fact]
     public async Task An_unbound_start_stays_unknown_across_an_unobserved_return_host_restart_and_replacement()
     {
         using var f = new Fixture();
@@ -42,6 +64,21 @@ public class SourceTests
         Assert.Null(beforeRestart);
         Assert.Null(afterRestart);
         Assert.Null(restarted.Get(Id)!.StartedAt);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Neither_workspace_creation_nor_transcript_metadata_proves_a_tracker_session_start(bool workspace)
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        var discovered = new DiscoveredSession(Id, AgentKind.Copilot, null,
+            workspace ? Path.GetDirectoryName(events) : null, 100, ProcessStartedAt: Fixture.T0);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time, hostId: "host-id");
+        tracker.State.StartedAt = Fixture.T0.AddDays(-1);
+
+        Assert.Null(tracker.Update(discovered).StartedAt);
     }
 
     [Fact]
