@@ -112,6 +112,9 @@ still demotes agent urgent, without evicting another message. Authorization, jou
 failure and final typing fences still fail closed.
 The core group now adds protected durable payload recovery and startup pump resumption.
 Offers without a positive process start stamp remain memory-only `pending`; no recovery guesses a process.
+Normalized blank and command-prefixed
+new replies are refused before enqueue, regardless of FIFO position; UUID history is checked first.
+Authenticated restored blank/command bodies are journal-dropped before authority lookup or FIFO admission.
 Per-sender abuse coalescing, backlog metrics and episode alarms are subsequent slices of the issue;
 this is not completion of those requirements or permission to enable a flag.
 
@@ -146,8 +149,21 @@ never retries the batch or invents per-item delivery. Inline frames use spaces, 
 terminal control characters: attribution requires a verified exact-length predecessor
 and each member's own session-bound journal MAC. An agent-containing batch spends
 one target handoff slot; a full window never blocks an owner/system-only prefix.
+Before reservation, the visible composer further bounds the batch using conservative UTF-8
+sizing across the viewport height minus both borders and the footer; sizing never removes a still-fitting stale member.
+An item larger than the visible composer stays pending before reservation or typing,
+until a larger window can safely show it; nothing is pasted into a known undersized box.
+After pasting, the whole complete composer is read again and held, with its current
+footer and mode, to the separately fenced Enter. A fresh narrow window rejects a working
+footer; an idle-required handoff retains its no-turn guard unless the background-only wait
+above was positively verified and remains so through Enter. Each fence snapshots shared
+settings once while checking every member's authority and revocation.
+Delivered requires the recorded prompt to retain the exact framed text and every separator,
+without trimming or whitespace collapsing.
+
 Verified-attributed Lite offers batch only with the same complete verified principal,
 framing every member's joined body once for host-only exact-prompt attribution.
+After composer sizing trims a batch, that frame and attribution contain only the reserved prefix.
 They never batch with recovered payloads lacking that verified principal; those
 retain their original journal-envelope presentation without promoted attribution.
 
