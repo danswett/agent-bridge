@@ -3,7 +3,6 @@ import { HistoryView } from './history-view.js';
 import { awayFrom } from './jump-latest.js';
 
 export const BOTTOM_TOLERANCE_PX = 4;
-// A smooth jump with no scrollend (Safari) is over after this.
 const JUMP_LIMIT_MS = 1500;
 const streamedTurns = new WeakMap();
 
@@ -70,12 +69,9 @@ export class ScrollFollow {
     this.#tell();
   }
 
-  // The reader has gone back more than a screen (the "Jump to latest" pill, ui.md §6.4 H3), and how many turns have come
-  // in below since, from what it holds. A session still laying out is not the reader going back: while following, not away.
   get away() { return !this.following && awayFrom({ top: this.#top, max: this.#max, client: this.#client }); }
   get newCount() { return this.#pending.size; }
 
-  // Said once for each change of those two, not for each scroll.
   #tell() {
     if (!this.#client) { return; }
     const state = { away: this.away, count: this.#pending.size };
@@ -123,15 +119,15 @@ export class ScrollFollow {
     return el.scrollTop;
   }
 
-  // The "Jump to latest" pill: to the end, with what waits there drawn, and following it from there. A smooth scroll
-  // is the person's to interrupt; one that lands (with scrollend or without it) hands the view back to following.
   jump(behavior = 'auto', onMove = () => {}) {
+    if (this.#listeners.signal.aborted) { return; }
     const el = this.element;
     this.following = true;
     this.resume();
     const ended = new AbortController();
     let release = () => {};
     const done = () => { ended.abort(); release(); };
+    this.#listeners.signal.addEventListener('abort', done, { signal: ended.signal, once: true });
     onMove();
     this.scroll(() => {
       release = this.appScroll(() => {
@@ -139,11 +135,8 @@ export class ScrollFollow {
         el.scrollTo({ top: Math.max(0, el.scrollHeight - el.clientHeight), behavior });
       }, false);
     });
-    // Over: it landed, it stopped (scrollend), or it has gone on too long. The end may have moved while it scrolled (a
-    // reply grew below), so it carries on to the end there is now.
     const finish = () => {
       done();
-      // This explicit jump must land even when a waiting question holds automatic following.
       this.scroll(() => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight); });
       this.after(false);
       onMove();
@@ -155,7 +148,6 @@ export class ScrollFollow {
     el.addEventListener('scrollend', finish, { signal });
     const limit = setTimeout(finish, JUMP_LIMIT_MS);
     signal.addEventListener('abort', () => clearTimeout(limit));
-    // The person's own touch or wheel takes it over: where they are now is where they read.
     for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) {
       (this.input ?? el).addEventListener(type, () => { done(); this.following = atEnd(); this.remember(); }, { signal, capture: true, passive: true });
     }

@@ -739,18 +739,17 @@ export class SessionCard {
     if (typeof IntersectionObserver === 'function') {
       new IntersectionObserver((entries) => { this.#questionSeen = entries.at(-1).isIntersecting; this.#syncWaiting(); }, { root: e.scroll }).observe(e.question);
     }
-    // "Jump to latest" (ui.md §6.4 H3, #1720): in no layout (a row with no height), so it never changes what is read.
     e.jump = h('button', { type: 'button', class: 'jump-latest', hidden: true, onclick: () => this.#jump() }, jumpText({}));
     e.jumpRow = h('div', { class: 'jump-row' }, e.waiting, e.jump);
-    // A wheel over the pill is a wheel over the conversation behind it (the pill is a button, so it would take the wheel).
-    e.jump.addEventListener('wheel', (ev) => {
+    e.jumpRow.addEventListener('wheel', (ev) => {
       if (ev.ctrlKey || Math.abs(ev.deltaY) < Math.abs(ev.deltaX)) { return; }
       ev.preventDefault();
-      e.scroll.scrollBy({ top: ev.deltaY * [1, 40, e.scroll.clientHeight][ev.deltaMode] });
+      const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? e.scroll.clientHeight : 1;
+      e.scroll.scrollBy({ top: ev.deltaY * unit });
     }, { passive: false });
     let pan = null;
-    e.jump.addEventListener('touchstart', (ev) => { pan = ev.touches.length === 1 ? { x: ev.touches[0].clientX, y: ev.touches[0].clientY, axis: null } : null; }, { passive: true });
-    e.jump.addEventListener('touchmove', (ev) => {
+    e.jumpRow.addEventListener('touchstart', (ev) => { pan = ev.touches.length === 1 ? { x: ev.touches[0].clientX, y: ev.touches[0].clientY, axis: null } : null; }, { passive: true });
+    e.jumpRow.addEventListener('touchmove', (ev) => {
       if (ev.touches.length !== 1) { pan = null; }
       if (!pan) { return; }
       const { clientX: x, clientY: y } = ev.touches[0];
@@ -761,7 +760,7 @@ export class SessionCard {
       e.scroll.scrollBy({ top: pan.y - y });
       pan.y = y;
     }, { passive: false });
-    for (const type of ['touchend', 'touchcancel']) { e.jump.addEventListener(type, () => { pan = null; }, { passive: true }); }
+    for (const type of ['touchend', 'touchcancel']) { e.jumpRow.addEventListener(type, () => { pan = null; }, { passive: true }); }
     e.conversation = h('div', { class: 'conversation', id: this.ids.conversation, role: 'tabpanel', 'aria-labelledby': this.ids.tabC },
       e.scroll, e.jumpRow, e.reply, e.replyBar);
 
@@ -1610,8 +1609,8 @@ export class SessionCard {
     const sc = this.els.scroll;
     sc.addEventListener('wheel', gesture, { passive: true });
     sc.addEventListener('touchmove', gesture, { passive: true });
-    this.els.jump.addEventListener('wheel', gesture, { passive: true });
-    this.els.jump.addEventListener('touchmove', gesture, { passive: true });
+    this.els.jumpRow.addEventListener('wheel', gesture, { passive: true });
+    this.els.jumpRow.addEventListener('touchmove', gesture, { passive: true });
     sc.addEventListener('pointerdown', gesture, { passive: true });
     sc.addEventListener('keydown', (ev) => { if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(ev.key)) { gesture(); } });
     this.els.scroll.addEventListener('scroll', () => {
