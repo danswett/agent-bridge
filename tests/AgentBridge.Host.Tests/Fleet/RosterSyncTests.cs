@@ -274,6 +274,57 @@ public sealed class RosterSyncTests
         Assert.Equal(["a"], Ids(Assert.Single(timed.Read([Frame("H", online: false)]))));
     }
 
+    [Fact]
+    public void Wall_clock_corrections_between_records_do_not_override_sequence_order_or_cache_age()
+    {
+        var clock = new SplitClock(Start);
+        var timed = new RelayFleetRoster(() => signed, clock);
+        Assert.True(Assert.Single(timed.Read([Frame("H", at: 0, ids: ["a"])])).Online);
+
+        clock.Advance(TimeSpan.FromHours(23));
+        clock.Wall -= TimeSpan.FromHours(24);
+        var backward = Assert.Single(timed.Read([Frame("H", seq: 2, at: -3600, ids: ["b"])]));
+        Assert.True(backward.Online);
+        Assert.Equal(["b"], Ids(backward));
+
+        clock.Wall += TimeSpan.FromHours(48);
+        var forward = Assert.Single(timed.Read([Frame("H", seq: 3, at: 169200, ids: ["c"])]));
+        Assert.True(forward.Online);
+        Assert.Equal(["c"], Ids(forward));
+
+        clock.Advance(RelayFleetRoster.CacheAge - TimeSpan.FromSeconds(1));
+        var cached = Assert.Single(timed.Read([Frame("H", online: false)]));
+        Assert.False(cached.Online);
+        Assert.Equal(["c"], Ids(cached));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Empty(Assert.Single(timed.Read([Frame("H", online: false)])).Sessions);
+    }
+
+    [Fact]
+    public void A_future_at_is_the_new_epoch_baseline_but_sequence_still_orders_the_same_epoch()
+    {
+        var future = Assert.Single(reader.Read([Frame("H", seq: 5, at: 3600, ids: ["a"])]));
+        Assert.True(future.Online);
+        Assert.Equal(["a"], Ids(future));
+
+        var replay = Assert.Single(reader.Read([Frame("H", seq: 4, at: 7200, ids: ["old"])]));
+        Assert.False(replay.Online);
+        Assert.Equal(["a"], Ids(replay));
+        foreach (var at in new[] { 0, 3600 })
+        {
+            var earlier = Assert.Single(reader.Read([Frame("H", epoch: "00000000000000e2", at: at, ids: ["old"])]));
+            Assert.False(earlier.Online);
+            Assert.Equal(["a"], Ids(earlier));
+        }
+
+        var restarted = Assert.Single(reader.Read([Frame("H", epoch: "00000000000000e2", at: 3601, ids: ["b"])]));
+        Assert.True(restarted.Online);
+        Assert.Equal(["b"], Ids(restarted));
+        var sequenced = Assert.Single(reader.Read([Frame("H", epoch: "00000000000000e2", seq: 2, at: 0, ids: ["c"])]));
+        Assert.True(sequenced.Online);
+        Assert.Equal(["c"], Ids(sequenced));
+    }
+
     static JsonElement Body(string json) => JsonDocument.Parse(json).RootElement.Clone();
 
     // Wall time and the monotonic timestamp move independently, as when the system clock is corrected.
