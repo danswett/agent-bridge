@@ -71,11 +71,12 @@ public sealed class PlanCommandTests : GitRepoTestBase
     [Theory]
     [InlineData("pull_request", "src/AgentBridge.App/View.cs", false, "fast")]
     [InlineData("pull_request", "src/AgentBridge.App/View.cs", false, "")]
-    [InlineData("pull_request", ".github/workflows/ci.yml", true, "")]
+    [InlineData("pull_request", "docs/nested/guide.md", false, "")]
+    [InlineData("pull_request", "quality/merge-rule.yml", true, "")]
     [InlineData("push", "tests/Example.Tests/Test.cs", false, "")]
     [InlineData("push", "quality/merge-rule.yml", true, "")]
-    [InlineData("unknown-base", ".github/workflows/ci.yml", true, "")]
-    [InlineData("workflow_dispatch", ".github/workflows/ci.yml", true, "")]
+    [InlineData("unknown-base", "quality/merge-rule.yml", true, "")]
+    [InlineData("workflow_dispatch", "quality/merge-rule.yml", true, "")]
     public Task Every_native_workflow_branch_preserves_the_legacy_outputs_and_summary(
         string eventName, string changed, bool whole, string ringOverride) =>
         Check(eventName, changed, whole, "", ringOverride, false, workflow: true);
