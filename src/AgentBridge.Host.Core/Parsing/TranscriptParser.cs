@@ -69,7 +69,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     protected void TurnStarts(UserMessageFrom? from = null)
     {
         S.TurnId = RecordId;
-        if (S.TurnId is { } turn && S.UserMessage is { } text) { PromptRead?.Invoke(new(turn, text, from)); }
+        if (S.TurnId is { } turn && S.UserMessage is { } text) { PromptRead?.Invoke(new(turn, text, from, _record)); }
     }
 
     // What a record that may start a turn carries (Conversation.TurnMarks); null for an agent

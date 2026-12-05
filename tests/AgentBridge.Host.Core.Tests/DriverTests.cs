@@ -443,6 +443,79 @@ public class DriverTests
     }
 
     [Theory]
+    [InlineData("timed")]
+    [InlineData("untimed")]
+    [InlineData("skewed")]
+    public async Task A_forgotten_owner_prompt_replayed_after_a_later_send_cannot_take_its_sender(string timing)
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(drivers: drivers);
+        var old = PromptWithTiming("continue", 1, timing);
+        Fixture.Append(events, old);
+        await source.RefreshAsync();
+        var oldTurn = source.Get(Id)!.Activity.Turn;
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Fixture.Append(events, [.. Enumerable.Range(0, 250).Select(i => Copilot.User("filler " + i, 2 + i))]);
+        await source.RefreshAsync();
+        Fixture.Append(events, [.. Enumerable.Range(250, 250).Select(i => Copilot.User("filler " + i, 2 + i))]);
+        await source.RefreshAsync();
+        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "continue", "Later sender");
+        await Until(source, s => s.Driver == DriverKind.Agent);
+        f.Time.Advance(TimeSpan.FromMinutes(11));
+        File.WriteAllText(events, old + "\n");
+        await source.RefreshAsync();
+        Assert.Equal(oldTurn, source.Get(Id)!.Activity.Turn);
+        Assert.Null(source.Get(Id)!.Driver);
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
+        Fixture.Append(events, PromptWithTiming("continue", 600, timing));
+        await source.RefreshAsync();
+        Assert.Equal((UserMessageFrom.Agent, "Later sender"),
+            (source.Get(Id)!.Activity.UserMessageFrom, source.Get(Id)!.Activity.UserMessageLabel));
+        var history = (await source.HistoryAsync(Id, null, 2)).Turns!;
+        Assert.Null(history[0].Prompt!.From);
+        Assert.Equal((UserMessageFrom.Agent, "Later sender"), (history[1].Prompt!.From, history[1].Prompt!.Label));
+    }
+
+    [Theory]
+    [InlineData(true, "untimed")]
+    [InlineData(true, "skewed")]
+    [InlineData(false, "untimed")]
+    public async Task A_delayed_prompt_first_read_during_reconstruction_requires_its_pre_send_prefix(bool knownPrefix, string timing)
+    {
+        using var f = new Fixture();
+        var drivers = new SessionDrivers();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(drivers: drivers);
+        var owner = Copilot.User("owner task", 1);
+        Fixture.Append(events, owner, Copilot.Assistant(new string('x', 2000), 2));
+        await source.RefreshAsync();
+        drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, "delayed report", "Delayed sender");
+        await Until(source, s => s.Driver == DriverKind.Agent);
+        f.Time.Advance(TimeSpan.FromMinutes(11));
+        var delayed = PromptWithTiming("delayed report", 3, timing);
+        File.WriteAllText(events, (knownPrefix ? owner : Copilot.User("unknown history", 1)) + "\n" + delayed + "\n");
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Driver);
+        Assert.Equal(knownPrefix ? UserMessageFrom.Agent : (UserMessageFrom?)null, source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Equal(knownPrefix ? "Delayed sender" : null, source.Get(Id)!.Activity.UserMessageLabel);
+        Assert.Equal(knownPrefix ? UserMessageFrom.Agent : (UserMessageFrom?)null,
+            (await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
+    }
+
+    static string PromptWithTiming(string text, int second, string timing)
+    {
+        var row = System.Text.Json.Nodes.JsonNode.Parse(Copilot.User(text, second))!.AsObject();
+        if (timing == "untimed") { row.Remove("timestamp"); }
+        if (timing == "skewed") { row["timestamp"] = Copilot.At(100000); }
+        return row.ToJsonString();
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message(bool completeReply)

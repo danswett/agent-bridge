@@ -43,6 +43,9 @@ sets the arm timestamp once per generation, so a failed notification publish can
 Complete transcript text requires a whole-word/attachment match; display truncation cannot
 override a raw mismatch. If a refresh discards prompt evidence beyond the bounded buffer,
 pending expectations are invalidated once for that batch. Delayed box words retain their own send generation.
+Evicted turn ids are not evidence of a new arrival. An expectation consumes only an appended
+record or a replayed prompt after the complete pre-send prompt-prefix witness; unknown or incomplete
+replay lineage fails closed without consuming a later send. Transcript timestamps are not ordering proof.
 
 This is presentation, not authority: the 600-second driver arm and approval rules are unchanged.
 Expectations expire after 24 hours and are bounded by `HistoryLimits.Kept`; a full queue refuses

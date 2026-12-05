@@ -22,6 +22,9 @@ internal sealed class SessionTracker
     MainTextPublication? _observedMainText;
     MainTextEnvelope? _candidateMainText;
     Guid? _mainEpoch;
+    Guid? _promptEpoch;
+    string? _promptHash;
+    long _promptCount;
     string? _mainLineage;
     long _mainPosition;
     TranscriptTail? _tail;
@@ -67,6 +70,18 @@ internal sealed class SessionTracker
         if (mainTextIssuer is not null) { _parser.MainTextPublished += ObserveMainText; }
         _parser.PromptRead += prompt =>
         {
+            if (prompt.Record is { } record && _promptEpoch != record.ReadEpoch)
+            {
+                _promptEpoch = record.ReadEpoch;
+                _promptHash = "";
+                _promptCount = 0;
+            }
+            if (prompt.Record is not { CompletePrefix: true }) { _promptHash = null; }
+            if (_promptHash is not null)
+            {
+                _promptHash = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(_promptHash + prompt.Turn)));
+                prompt = prompt with { Prefix = new(++_promptCount, _promptHash) };
+            }
             if (ReadPrompts.Count == HistoryLimits.Kept) { ReadPrompts.RemoveAt(0); PromptsDiscarded = true; }
             ReadPrompts.Add(prompt);
         };

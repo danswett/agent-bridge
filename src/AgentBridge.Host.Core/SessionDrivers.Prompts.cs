@@ -1,27 +1,31 @@
+using AgentBridge.Host.Core.Transcripts;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Core;
 
-internal sealed record DriverPrompt(string Turn, string Text, UserMessageFrom? From);
+internal sealed record PromptPrefix(long Count, string Hash);
+internal sealed record DriverPrompt(string Turn, string Text, UserMessageFrom? From, TranscriptRecord? Record, PromptPrefix? Prefix = null);
 
 public sealed partial class SessionDriver
 {
     // Exact-word attribution outlives the short driver arm, but never becomes indefinite
     // authority for a future identical owner prompt. It is presentation only, not a driver arm.
     static readonly TimeSpan PromptRetention = TimeSpan.FromHours(24);
-    sealed record ExpectedPrompt(long Generation, DateTimeOffset At, string? Words, string? Label);
+    sealed record ExpectedPrompt(long Generation, DateTimeOffset At, string? Words, string? Label, TranscriptRecord? After, PromptPrefix? Prefix);
     readonly List<ExpectedPrompt> expectedPrompts = [];
     readonly HashSet<string> seenPrompts = new(StringComparer.Ordinal);
     readonly Queue<string> seenPromptOrder = new();
     readonly Dictionary<string, (bool IsAgent, string? Label)> promptAttributions = new(StringComparer.Ordinal);
     long completedReply;
+    TranscriptRecord? lastPromptRecord;
+    PromptPrefix? lastPromptPrefix;
 
     void ExpectPrompt(long nextGeneration, DateTimeOffset now, string? words, string? label)
     {
         expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
         expectedPrompts.RemoveAll(p => p.Generation == nextGeneration || (words is null && p.Words is null));
         if (expectedPrompts.Count >= HistoryLimits.Kept) { throw new InvalidOperationException("Too many pending agent prompt attributions"); }
-        expectedPrompts.Add(new(nextGeneration, now, words, label));
+        expectedPrompts.Add(new(nextGeneration, now, words, label, lastPromptRecord, lastPromptPrefix));
     }
 
     internal (bool IsAgent, string? Label)? AttributionFor(string turn)
@@ -51,6 +55,20 @@ public sealed partial class SessionDriver
             if (discarded) { expectedPrompts.Clear(); }
             var fresh = prompts.DistinctBy(p => p.Turn).Where(p => !seenPrompts.Contains(p.Turn)).ToArray();
             var attributed = new List<(string, string?)>();
+            var prefixes = prompts.Where(p => p.Record is not null && p.Prefix is not null)
+                .Select(p => (p.Record!.ReadEpoch, p.Prefix!)).ToHashSet();
+            bool AfterSend(ExpectedPrompt send, DriverPrompt prompt)
+            {
+                if (prompt.Record is not { } record) { return false; }
+                if (record.Kind == TranscriptReadKind.Append)
+                {
+                    return send.After is null || record.ReadEpoch != send.After.ReadEpoch || record.Start >= send.After.End;
+                }
+                // A replay must reproduce the entire observed prompt prefix before the send.
+                // A forgotten turn or a transcript clock alone cannot establish new arrival.
+                return send.Prefix is { } prefix && prompt.Prefix is { } current && current.Count > prefix.Count
+                    && prefixes.Contains((record.ReadEpoch, prefix));
+            }
             if (discarded || (expected is not null && openingPrompt is null))
             {
                 // Complete raw text overrides the legacy budgeted-display match, including a mismatch.
@@ -59,7 +77,7 @@ public sealed partial class SessionDriver
             var groups = expectedPrompts.Where(p => p.Words is not null).GroupBy(p => p.Words!).ToArray();
             foreach (var group in groups)
             {
-                var matches = fresh.Where(p => Matches(group.Key, p.Text, truncated: false)).ToArray();
+                var matches = fresh.Where(p => group.Any(send => AfterSend(send, p)) && Matches(group.Key, p.Text, truncated: false)).ToArray();
                 if (matches.Length == 0) { continue; }
                 // Identical agent/owner words in one read cannot be assigned safely.
                 // Consume ambiguous expectations too, so they cannot claim a later owner prompt.
@@ -87,6 +105,11 @@ public sealed partial class SessionDriver
                     seenPrompts.Remove(gone);
                     promptAttributions.Remove(gone);
                 }
+            }
+            if (prompts.Count > 0)
+            {
+                lastPromptRecord = prompts[^1].Record;
+                lastPromptPrefix = prompts[^1].Prefix;
             }
             return attributed;
         }
