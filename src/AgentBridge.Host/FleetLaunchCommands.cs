@@ -31,7 +31,7 @@ public static class FleetLaunchCommands
             standardInput: Console.OpenStandardInput);
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader input,
-        Func<string, TextReader>? openPromptFile = null, Func<Stream>? standardInput = null)
+        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null)
     {
         var view = new View();
         var exit = 2;
@@ -77,7 +77,7 @@ public static class FleetLaunchCommands
     }
 
     static async Task<(FleetLaunchInput Input, string Profile)> ParseAsync(IReadOnlyList<string> args, TextReader input,
-        Func<string, TextReader>? openPromptFile, Func<Stream>? standardInput)
+        Func<string, Stream>? openPromptFile, Func<Stream>? standardInput)
     {
         void Invalid() => throw new FleetLaunchDenied("bad-argument");
         if (args.Count < 2 || args[0] != "fleet" || args[1] != "launch") { Invalid(); }
@@ -110,13 +110,16 @@ public static class FleetLaunchCommands
         if (promptFile is not null)
         {
             using var promptReader = promptFile == "-" ? null
-                : openPromptFile?.Invoke(promptFile) ?? new StreamReader(promptFile, new UTF8Encoding(false, true));
+                : new StreamReader(openPromptFile?.Invoke(promptFile) ?? File.OpenRead(promptFile),
+                    new UTF8Encoding(false, true), false);
             using var stdin = promptFile == "-" && standardInput is not null
-                ? new StreamReader(standardInput(), new UTF8Encoding(false, true), true, leaveOpen: true) : null;
+                ? new StreamReader(standardInput(), new UTF8Encoding(false, true), false, leaveOpen: true) : null;
             var reader = promptReader ?? stdin ?? input;
-            var buffer = new char[LaunchProtocol.MaxPrompt + 1];
+            // Reserve an optional UTF-8 BOM and one overflow character without switching decoders.
+            var buffer = new char[LaunchProtocol.MaxPrompt + 2];
             var count = await reader.ReadBlockAsync(buffer.AsMemory());
-            var prompt = new string(buffer, 0, count);
+            var start = count > 0 && buffer[0] == '\ufeff' ? 1 : 0;
+            var prompt = new string(buffer, start, count - start);
             if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { Invalid(); }
             values.Add("prompt", prompt);
         }

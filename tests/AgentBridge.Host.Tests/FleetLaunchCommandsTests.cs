@@ -17,9 +17,11 @@ public sealed class FleetLaunchCommandsTests
         "--name", Input.Name, "--workspace", "repo", "--agent", "claude"];
     static FleetLaunchReceipt Receipt(bool registered) => new(Request, Grant, 1,
         new(LaunchOutcome.Started) { Session = Session.ToString() }, "ask", registered, new(1, 2, 1), new(3, 10, 6));
+    static MemoryStream PromptStream(string prompt, bool bom = false) =>
+        new([.. bom ? Encoding.UTF8.GetPreamble() : [], .. Encoding.UTF8.GetBytes(prompt)]);
     static async Task<(int Exit, JsonElement Json, string Error)> Run(string[] args,
         Func<string, object?, Task<JsonElement>> call, string? token = "fixture", string input = "",
-        Func<string, TextReader>? openPromptFile = null, Func<Stream>? standardInput = null)
+        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
@@ -30,11 +32,15 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task Prompt_file_or_stdin_sends_the_whole_text_at_the_utf8_limit(bool file, bool multibyte)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public async Task Prompt_file_or_stdin_sends_the_whole_text_at_the_utf8_limit(bool file, bool multibyte, bool bom)
     {
         var prompt = multibyte ? new string('\u00e9', 8192) : new string('a', 16384);
         Assert.Equal(16384, Encoding.UTF8.GetByteCount(prompt));
@@ -53,26 +59,30 @@ public sealed class FleetLaunchCommandsTests
         {
             opened++;
             Assert.Equal("fixture.txt", path);
-            return new StringReader(prompt);
-        }, standardInput: () => new MemoryStream(Encoding.UTF8.GetBytes(prompt)));
+            return PromptStream(prompt, bom);
+        }, standardInput: () => PromptStream(prompt, bom));
         Assert.Equal(0, result.Exit);
         Assert.Equal(1, launches);
         Assert.Equal(file ? 1 : 0, opened);
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task Prompt_input_one_utf8_byte_over_the_limit_refuses_before_any_host_call(bool file, bool multibyte)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public async Task Prompt_input_one_utf8_byte_over_the_limit_refuses_before_any_host_call(bool file, bool multibyte, bool bom)
     {
         var prompt = (multibyte ? new string('\u00e9', 8192) : new string('a', 16384)) + "b";
         Assert.Equal(16385, Encoding.UTF8.GetByteCount(prompt));
         var result = await Run([.. Flags, "--prompt-file", file ? "fixture.txt" : "-"],
             (_, _) => throw new Exception("must not connect"), input: "must not use console decoding",
-            openPromptFile: _ => new StringReader(prompt),
-            standardInput: () => new MemoryStream(Encoding.UTF8.GetBytes(prompt)));
+            openPromptFile: _ => PromptStream(prompt, bom),
+            standardInput: () => PromptStream(prompt, bom));
         Assert.Equal(2, result.Exit);
         Assert.Equal("refused", result.Json.GetProperty("outcome").GetString());
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
@@ -122,18 +132,23 @@ public sealed class FleetLaunchCommandsTests
             }
             return Task.FromResult(JsonSerializer.SerializeToElement(
                 op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
-        }, input: "must not use console decoding", openPromptFile: _ => new StringReader(prompt),
-            standardInput: () => new MemoryStream(Encoding.UTF8.GetBytes(prompt)));
+        }, input: "must not use console decoding", openPromptFile: _ => PromptStream(prompt),
+            standardInput: () => PromptStream(prompt));
         Assert.Equal(0, result.Exit);
         Assert.Equal(1, launches);
     }
 
-    [Fact]
-    public async Task Invalid_utf8_stdin_refuses_without_contacting_the_host()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Invalid_utf8_prompt_input_refuses_without_contacting_the_host(bool file, bool bom)
     {
-        var result = await Run([.. Flags, "--prompt-file", "-"],
+        byte[] bytes = [.. bom ? Encoding.UTF8.GetPreamble() : [], 0xff];
+        var result = await Run([.. Flags, "--prompt-file", file ? "fixture.txt" : "-"],
             (_, _) => throw new Exception("must not connect"),
-            standardInput: () => new MemoryStream([0xff]));
+            openPromptFile: _ => new MemoryStream(bytes), standardInput: () => new MemoryStream(bytes));
         Assert.Equal(2, result.Exit);
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
