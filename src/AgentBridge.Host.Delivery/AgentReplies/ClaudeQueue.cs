@@ -37,12 +37,12 @@ public static class ClaudeQueue
         }
     }
 
-    // Whether the transcript's tail holds a relay prompt enqueued at or after since and not taken since: the slot a host restart forgot.
+    // Whether a relay prompt enqueued since is untaken, or bounded history cannot prove this session's queue empty.
     public static bool Unconsumed(string path, DateTimeOffset since)
     {
-        var from = Math.Max(0, Jsonl.Length(path) - TailBytes);
+        if (Jsonl.Length(path) > TailBytes) { return true; }
         var enqueued = new HashSet<string>(StringComparer.Ordinal);
-        if (Jsonl.Lines(path, from, skipFirst: from > 0, Line) is null) { return false; }
+        if (Jsonl.Lines(path, 0, skipFirst: false, Line) is null) { return false; }
         return enqueued.Count > 0;
 
         void Line(ReadOnlySpan<byte> bytes, long start)
@@ -67,7 +67,7 @@ public static class ClaudeQueue
         }
     }
 
-    // How far back the slot is looked for. A relay prompt older than this tail is treated as gone.
+    // Bound transcript-derived admission; omitted history leaves the slot held/unknown, never proven free.
     const long TailBytes = 4L << 20;
     // The key keeps the sender and request, but not optional presentation markers or message text.
     static readonly Regex Relay = new(@"^(\[[^\]]*? · request )([0-9a-fA-F-]{36})(?: · STALE: sent [0-9]{2}:[0-9]{2} PT, a newer message from this sender was delivered first)?(?: · send time not given)? · not typed by your user\]", RegexOptions.CultureInvariant);

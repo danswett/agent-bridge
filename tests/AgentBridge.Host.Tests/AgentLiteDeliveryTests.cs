@@ -2127,31 +2127,35 @@ public sealed class AgentLiteDeliveryTests
     static string FramedEarlier(string request) => $"[Slipgates · from an agent on SENDER · session sess-9 · request {request} · not typed by your user] earlier message";
     static string EnqueueRowAt(string framed, string at) => System.Text.Json.JsonSerializer.Serialize(new { type = "queue-operation", operation = "enqueue", timestamp = at, content = framed });
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(false, false, true)]
-    [InlineData(false, true, false)]
-    [InlineData(false, true, true)]
-    [InlineData(true, false, false)]
-    [InlineData(true, false, true)]
-    [InlineData(true, true, false)]
-    [InlineData(true, true, true)]
-    public async Task After_a_host_restart_every_real_frame_holds_the_slot_until_consumed_and_rows_older_than_the_claude_process_do_not(bool script, bool stale, bool ignored)
+    [InlineData(false, false, false, false, true)]
+    [InlineData(false, false, true, false, true)]
+    [InlineData(false, true, false, false, true)]
+    [InlineData(false, true, true, false, true)]
+    [InlineData(true, false, false, false, true)]
+    [InlineData(true, false, true, false, true)]
+    [InlineData(true, true, false, false, true)]
+    [InlineData(true, true, true, false, true)]
+    [InlineData(false, false, false, true, true)]
+    [InlineData(false, false, false, true, false)]
+    public async Task Transcript_derived_admission_on_a_live_or_restarted_host_requires_complete_history_to_prove_the_slot_free(bool script, bool stale, bool ignored, bool truncated, bool enqueued)
     {
         var path = Path.Combine(Path.GetTempPath(), "lite-derived-" + Guid.NewGuid().ToString("N") + ".jsonl");
         var principal = Envelope("hi").Body.Principal with { Kind = script ? "script" : "agent", Identity = "script:SENDER/script-9" };
         var frame = LiteDeliver.Frame(principal, Req, "earlier message", stale ? First : null, ignored);
         var other = LiteDeliver.Frame(principal with { Machine = "OTHER", Identity = "script:OTHER/other-script" }, Req, "other message");
-        File.WriteAllText(path, TakenRow(other) + "\n" + EnqueueRowAt(frame, "2026-11-23T10:05:00.000Z") + "\n" + TakenRow(other) + "\n");
+        File.WriteAllText(path, enqueued ? TakenRow(other) + "\n" + EnqueueRowAt(frame, "2026-11-23T10:05:00.000Z") + "\n" + TakenRow(other) + "\n" : "");
+        if (truncated) { File.AppendAllText(path, System.Text.Json.JsonSerializer.Serialize(new { type = "assistant", content = new string('x', 4 << 20) }) + "\n"); }
         try
         {
-            var restarted = BusyClaude(ReplyStage.Queued); restarted.Transcript = path; restarted.ProcessAt = DateTimeOffset.Parse("2026-11-23T10:00:00Z"); restarted.Launch(LaunchProtocol.Ask);
-            Assert.Equal(new LiteDelivery(false, "queueHeld"), await SendNew(restarted.Build()));   // the store is empty, the transcript is not
-            Assert.Empty(restarted.Typed);
-            Assert.Empty(restarted.Store.Records());                                                   // no record is left behind
+            var host = BusyClaude(ReplyStage.Queued); host.Transcript = path; host.ProcessAt = DateTimeOffset.Parse("2026-11-23T10:00:00Z"); host.Launch(LaunchProtocol.Ask);
+            Assert.Equal(new LiteDelivery(false, "queueHeld"), await SendNew(host.Build()));   // the store is empty, the transcript is not
+            Assert.Empty(host.Typed);
+            Assert.Empty(host.Store.Records());                                                   // no record is left behind
             var newer = BusyClaude(ReplyStage.Queued); newer.Transcript = path; newer.ProcessAt = DateTimeOffset.Parse("2026-11-23T11:00:00Z"); newer.Launch(LaunchProtocol.Ask);
-            Assert.Equal(LiteKind.Queued, (await SendNew(newer.Build())).Outcome);                     // Claude restarted since: that queue is gone
+            Assert.Equal(truncated ? new LiteDelivery(false, "queueHeld") : new LiteDelivery(false, null) { Outcome = LiteKind.Queued }, await SendNew(newer.Build()));
             File.AppendAllText(path, TakenRow(frame) + "\n");
-            Assert.Equal(LiteKind.Queued, (await SendNew(restarted.Build())).Outcome);
+            Assert.Equal(truncated ? new LiteDelivery(false, "queueHeld") : new LiteDelivery(false, null) { Outcome = LiteKind.Queued }, await SendNew(host.Build()));
+            if (truncated) { Assert.Empty(newer.Typed); Assert.Empty(host.Typed); }
         }
         finally { File.Delete(path); }
     }
