@@ -118,6 +118,7 @@ public sealed class IdleAllowAllRelayTests
         readonly string transcript;
         readonly bool background;
         bool busy;
+        string composer = "";
         public readonly SessionSource Source;
         public readonly ReplyService Replier;
         public readonly DeliveryGate Gate = new();
@@ -150,12 +151,20 @@ public sealed class IdleAllowAllRelayTests
             await Source.RefreshAsync();
         }
 
-        string[] Rows() =>
-        [
-            new('\u2500', 96), "\u276F ", new('\u2500', 96),
-            busy ? "Working ctrl+c interrupt" :
-                background ? "Interactive \u00B7 ctrl+c stop agents" : "Interactive \u00B7 / commands \u00B7 ? help",
-        ];
+        string[] Rows()
+        {
+            const int columns = 92;
+            var lines = composer.Length == 0 ? new[] { "" } : Enumerable.Range(0, (composer.Length + columns - 1) / columns)
+                .Select(i => composer.Substring(i * columns, Math.Min(columns, composer.Length - i * columns)));
+            string[] rows =
+            [
+                "\u257B" + new string('\u2584', 95), .. lines.Select(line => "\u2503 " + line),
+                "\u2579" + new string('\u2580', 95),
+                busy ? "Working ctrl+c interrupt" : background ? "Interactive \u00B7 ctrl+c stop agents" :
+                    composer.Length == 0 ? "Interactive \u00B7 / commands \u00B7 ? help" : "Interactive \u00B7 @ files \u00B7 # issues",
+            ];
+            return rows.Length <= 30 ? [.. rows, .. Enumerable.Repeat("", 30 - rows.Length)] : rows[^30..];
+        }
 
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken ct = default) =>
             Task.FromResult(new ConsoleScreen(Rows(), null));
@@ -170,11 +179,13 @@ public sealed class IdleAllowAllRelayTests
                 Assert.All(send.Expect ?? [], row => Assert.Equal(row.Text.TrimEnd(' '), rows[row.Row].TrimEnd(' ')));
                 Assert.All(send.Checks ?? [], check => Assert.True(check.Passes(rows)));
                 Assert.NotEqual(SubmitKey.Queue, send.Submit);
+                composer += send.Text;
                 if (send.Enter)
                 {
-                    var words = plan.Sends[0].Text;
+                    var words = composer;
                     Typed.Add(words);
                     if (RecordPrompt) Fixture.Append(transcript, Copilot.User(words, 10));
+                    composer = "";
                 }
             }
             return Task.FromResult(new InjectionResult(InjectionStatus.Typed, ""));
