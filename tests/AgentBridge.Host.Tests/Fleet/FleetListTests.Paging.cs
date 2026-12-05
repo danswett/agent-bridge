@@ -97,10 +97,9 @@ public sealed partial class FleetListTests
         await Refused(op, chan, Next(next));
     }
 
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
     public void An_expired_snapshot_releases_roster_and_projected_rows_without_another_request()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
         var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
         var (_, machines, sessions) = TakeHeldSnapshot(op, chan);
@@ -115,10 +114,9 @@ public sealed partial class FleetListTests
         GC.KeepAlive(chan);
     }
 
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
     public async Task Replacing_a_snapshot_releases_it_without_expiring_the_new_snapshot_at_the_old_deadline()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
         var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
         var (_, oldMachines, oldSessions) = TakeHeldSnapshot(op, chan);
