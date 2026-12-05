@@ -99,5 +99,44 @@ public sealed partial class SlotPreparationTests : IDisposable
         Assert.Throws<InvalidDataException>(ReadPayload);
     }
 
+    [Theory]
+    [InlineData("architecture")]
+    [InlineData("dependency")]
+    [InlineData("duplicate-json")]
+    public void Invalid_runtime_closures_are_refused(string damage)
+    {
+        MakePackage();
+        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Update))
+        {
+            zip.GetEntry("lib/app/agent-bridge-host.deps.json")!.Delete();
+            using var writer = new StreamWriter(zip.CreateEntry("lib/app/agent-bridge-host.deps.json").Open());
+            writer.Write(damage switch
+            {
+                "architecture" => """{"runtimeTarget":{"name":"net10/win-arm64"},"targets":{"net10/win-arm64":{}}}""",
+                "dependency" => """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"dependencies":{"missing":"1.0"}}}}}""",
+                _ => """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{},"targets":{}}"""
+            });
+        }
+        if (damage == "duplicate-json") Assert.Throws<System.Text.Json.JsonException>(ReadPayload);
+        else Assert.Throws<InvalidDataException>(ReadPayload);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_sidecar_free_helper_requires_the_shared_closed_bundle_verifier(bool complete)
+    {
+        MakePackage();
+        using (var zip = ZipFile.Open(Package, ZipArchiveMode.Update))
+        {
+            foreach (var suffix in new[] { ".dll", ".deps.json", ".runtimeconfig.json", ".exe" })
+                zip.GetEntry("lib/app/agent-bridge-hostw" + suffix)!.Delete();
+            using var helper = zip.CreateEntry("lib/app/agent-bridge-hostw.exe").Open();
+            helper.Write(HostwBundleTests.Bundle(omit: complete ? null : "dependency.dll"));
+        }
+        if (complete) ReadPayload();
+        else Assert.Throws<InvalidDataException>(ReadPayload);
+    }
+
     public void Dispose() => Directory.Delete(temp, recursive: true);
 }

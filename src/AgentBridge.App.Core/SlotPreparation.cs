@@ -1,0 +1,113 @@
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Xml;
+using System.Xml.Linq;
+
+namespace AgentBridge.App.Core;
+
+public static class SlotPreparation
+{
+    public sealed record Prepared(string RelativePath, string Version, PackageDigest Digest, string ManifestIdentity);
+    static readonly string[] Required = ["AgentBridge.exe", "AgentBridge.pri", "agent-bridge-host.exe",
+        "agent-bridge-hostw.exe", "agent-bridge-injector.exe", "agent-bridge-host-hook.exe",
+        "AgentBridge.dll", "AgentBridge.deps.json", "AgentBridge.runtimeconfig.json",
+        "agent-bridge-host.dll", "agent-bridge-host.deps.json", "agent-bridge-host.runtimeconfig.json",
+        "Assets/AgentBridge.ico", "Assets/AgentBridge.png", "Assets/Fonts/SlipgatesSans.ttc",
+        "Assets/Fonts/SlipgatesSans-OFL.txt", "Assets/Fonts/SlipgatesMono.ttc", "Assets/Fonts/SlipgatesMono-OFL.txt",
+        "coreclr.dll", "hostfxr.dll", "hostpolicy.dll", "System.Private.CoreLib.dll"];
+
+    internal static (Dictionary<string, ZipArchiveEntry> Files, string Identity) Payload(
+        ZipArchive zip, string version, Func<string, string?> releaseIdentity)
+    {
+        const string prefix = "lib/app/";
+        if (zip.Entries.Count > 10000) throw new InvalidDataException("Slot archive exceeds the entry limit.");
+        long expanded = 0;
+        var files = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in zip.Entries)
+        {
+            if (entry.Length < 0 || entry.Length > 512L * 1024 * 1024 || expanded > 1024L * 1024 * 1024 - entry.Length)
+                throw new InvalidDataException("Slot archive exceeds the expanded size limits.");
+            expanded += entry.Length;
+            var path = entry.FullName.TrimEnd('/');
+            if (!SlotPayloadRules.SafeRelative(path) || !names.Add(path)
+                || (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0
+                || ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
+                throw new InvalidDataException($"Slot preparation refused unsafe archive entry: {entry.FullName}");
+            if (!entry.FullName.StartsWith(prefix, StringComparison.Ordinal) || entry.FullName.EndsWith('/')) continue;
+            files.Add(entry.FullName[prefix.Length..].Replace('/', Path.DirectorySeparatorChar), entry);
+        }
+        foreach (var required in Required) Require(files, required);
+        var sidecars = new[] { "agent-bridge-hostw.dll", "agent-bridge-hostw.deps.json", "agent-bridge-hostw.runtimeconfig.json" };
+        var separateHelper = sidecars.Any(files.ContainsKey);
+        if (separateHelper) foreach (var name in sidecars) Require(files, name);
+        var manifests = zip.Entries.Where(e => !e.FullName.Contains('/') && e.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (manifests.Length != 1 || manifests[0].Length > 4 * 1024 * 1024)
+            throw new InvalidDataException("Slot package requires one bounded release manifest.");
+        using var manifest = new PayloadStream(manifests[0]);
+        using var xml = XmlReader.Create(manifest, new() { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+        var metadata = XDocument.Load(xml).Root?.Elements().SingleOrDefault(e => e.Name.LocalName == "metadata");
+        if (metadata?.Elements().SingleOrDefault(e => e.Name.LocalName == "id")?.Value != "AgentBridgeApp"
+            || metadata?.Elements().SingleOrDefault(e => e.Name.LocalName == "version")?.Value is not { } actualVersion
+            || !string.Equals(releaseIdentity(actualVersion), version, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Slot package identity/version does not match the requested release.");
+        string? runtimeTarget = null;
+        foreach (var executable in separateHelper ? new[] { "AgentBridge", "agent-bridge-host", "agent-bridge-hostw" }
+            : new[] { "AgentBridge", "agent-bridge-host" })
+        {
+            var entry = files[executable + ".deps.json"];
+            if (entry.Length > 4 * 1024 * 1024) throw new InvalidDataException("Slot dependency manifest exceeds its limit.");
+            using var stream = new PayloadStream(entry);
+            using var deps = JsonDocument.Parse(stream, new() { AllowDuplicateProperties = false });
+            var target = deps.RootElement.GetProperty("runtimeTarget").GetProperty("name").GetString();
+            if (target is null || (!target.EndsWith("/win-x64", StringComparison.Ordinal) && !target.EndsWith("/win-arm64", StringComparison.Ordinal))
+                || (runtimeTarget is not null && runtimeTarget != target))
+                throw new InvalidDataException("Slot runtime closures must target the same Windows architecture.");
+            runtimeTarget = target;
+            foreach (var (name, _) in SlotPayloadRules.RuntimeAssets(deps.RootElement, target)) Require(files, name);
+        }
+        if (!separateHelper)
+        {
+            using var contents = new PayloadStream(files["agent-bridge-hostw.exe"]);
+            using var image = new MemoryStream();
+            contents.CopyTo(image);
+            image.Position = 0;
+            var digest = new PackageDigest(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(image)));
+            HostwBundle.Verify(image, digest, runtimeTarget ?? throw new InvalidDataException("Missing slot runtime target."));
+        }
+        return (files, "AgentBridgeApp/" + actualVersion);
+    }
+
+    static void Require(Dictionary<string, ZipArchiveEntry> files, string name)
+    {
+        if (!files.TryGetValue(name.Replace('/', Path.DirectorySeparatorChar), out var entry) || entry.Length == 0)
+            throw new InvalidDataException($"Slot payload is incomplete: missing or empty {name}.");
+    }
+
+    sealed class PayloadStream(ZipArchiveEntry entry) : Stream
+    {
+        readonly Stream source = entry.Open();
+        long remaining = entry.Length;
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(Span<byte> buffer)
+        {
+            if (buffer.IsEmpty) return 0;
+            var read = source.Read(buffer[..(int)Math.Min(buffer.Length, remaining + 1)]);
+            if (read > remaining || read == 0 && remaining != 0)
+                throw new InvalidDataException("Slot archive content differs from its declared size.");
+            remaining -= read;
+            return read;
+        }
+        protected override void Dispose(bool disposing) { if (disposing) source.Dispose(); base.Dispose(disposing); }
+        public override bool CanRead => source.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length { get; } = entry.Length;
+        public override long Position { get => Length - remaining; set => throw new NotSupportedException(); }
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}
