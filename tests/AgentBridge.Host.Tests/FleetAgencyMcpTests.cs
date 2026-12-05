@@ -160,12 +160,17 @@ public sealed class FleetAgencyMcpTests : LaunchFlowFixture
         Assert.Single(starter.Specs);
     }
 
-    [Fact]
-    public async Task A_duplicate_task_declaration_is_not_a_valid_inventory()
+    [Theory]
+    [InlineData("fleet-ado", """["fleet-ado"]""")]
+    [InlineData("fleet-kusto", """["fleet-ado"]""")]
+    [InlineData("fleet-kusto", "[]")]
+    [InlineData("personal", null)]
+    public async Task A_duplicate_profile_declaration_is_not_a_valid_inventory(string duplicate, string? json)
     {
         Repository();
-        var runner = new Runner { Profiles = Inventory[..^1] + """,{"name":"fleet-ado","mcps":[],"plugins":[]}]""" };
-        var result = await Service(runner).LaunchAsync(ProfilesRequest("""["fleet-ado"]"""), "agent:test/parent");
+        var runner = new Runner { Profiles = Inventory[..^1] + $$""",{"name":"{{duplicate}}","mcps":[],"plugins":[]}]""" };
+        var request = json is null ? Request() : ProfilesRequest(json);
+        var result = await Service(runner).LaunchAsync(request, "agent:test/parent");
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Empty(starter.Specs);
     }

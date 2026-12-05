@@ -47,6 +47,8 @@ internal static partial class WorkerMcp
             if (rows.Any(r => r.ValueKind != JsonValueKind.Object || !r.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
                 || r.EnumerateObject().Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() != r.EnumerateObject().Count()))
             { throw new JsonException(); }
+            if (rows.Select(r => r.GetProperty("name").GetString()).Distinct(StringComparer.Ordinal).Count() != rows.Length)
+            { return refused + " (duplicate profile names)"; }
             var matching = rows.Where(r => r.GetProperty("name").GetString() == AgencyProfile).ToArray();
             if (matching.Length != 1) { return refused + " (expected exactly one empty fleet-base profile)"; }
             if (taskProfiles.Any(p => rows.Count(r => r.GetProperty("name").GetString() == p) != 1))
