@@ -14,8 +14,9 @@ occupied composers.
 ## Purpose and boundary
 
 A keeper may recover a stuck composer in a specifically enrolled agent session
-without a person using RDP. Recovery means: preserve the complete draft, clear
-only that composer, prove it empty, then deliver one newly authorized message.
+without a person using RDP. Recovery means: preserve the complete screen-derived
+draft except the named outer-whitespace loss, clear only that composer, prove it
+empty, then deliver one newly authorized message.
 It is not permission to interrupt work, answer a question, dismiss a trust or
 permission prompt, repair a host, restart an agent or change a kill switch.
 
@@ -40,7 +41,13 @@ or a host verification callback.
 A person enrolls a role's targets through an authorized person-facing setting,
 default off. The enrollment records the exact target session and process
 activation, the exact keeper principal and its activation, the role binding
-revision, a positive stuck threshold and the person-authorized policy revision.
+revision, a finite stuck threshold and the person-authorized policy revision.
+This design proposes a five-minute minimum and default; shorter thresholds
+refuse. This is a proposed safety bound, not an activated setting.
+Enrollment explicitly warns that an abandoned draft in this agent session may
+include the person's own text and may be cleared after that interval. The host
+does not infer draft authorship from content. Any observed input or progress
+resets the interval; an unchanged draft alone cannot grant recovery authority.
 A lead may arrange enrollment but an agent lead cannot write this setting.
 The host verifies the authenticated caller against that enrollment, not against
 a display name, a claimed role, a repository file or a message header.
@@ -49,6 +56,10 @@ Enrollment is not a new grant system. Use existing authenticated principal,
 launch and policy checks. A replacement keeper, target restart, changed role
 holder, expired binding, revoked authorization or uncertain process identity
 invalidates the old association. A successor gains no authority automatically.
+The person-facing enrollment service may bind an already-approved role policy
+to a new execution only through that policy's explicit current authorization;
+otherwise the person must enroll the new execution again. This re-enrollment
+cost is intentional, not a name-based automatic transfer.
 Missing roster support or an unverifiable enrollment means refusal.
 
 The keeper recovery enablement is separate from the existing person-only
@@ -110,15 +121,25 @@ in a bounded host-owned recovery result reserved for person-authorized access.
 This is not the keeper journal. The keeper sees counts and outcome metadata
 only; raw draft text never enters agent replies, roster, messages or logs.
 When a person-facing result view is present, it shows the literal full
-`Cleared: ...` note, including when clearing or subsequent sending failed.
+`Cleared: ...` note specified by
+[the original person UI design](https://github.com/danswett/agent-bridge/issues/804#issuecomment-6649220075),
+including when clearing or subsequent sending failed.
 It never renders the draft as Markdown or automatically re-sends it.
 
-The result must remain retrievable through the current person's authorized
-channel even without a connected view at deletion time. This retention and
+The retrieval principal is a currently authorized person in the enrolling
+person's account, using a currently pinned approved person device. A keeper
+credential, role holder or enrolling device alone is not retrieval authority.
+The result must remain retrievable through that channel even without a
+connected view at deletion time. This retention and
 retrieval seam is missing today and must ship before enabling keeper clearing.
 Use bounded protected host storage, not a shared TEMP file, plaintext audit or
 general message queue. Its admission, quota, expiry and crash-safe publication
-must be specified and tested in the preservation slice. If it cannot guarantee
+must be specified and tested in the preservation slice. Keeper/enrollment
+revocation does not erase escrow or remove the account's independent person
+retrieval route. A revoked person device cannot retrieve it; another currently
+authorized person device in the same account can, until the recorded expiry.
+No revoked device is silently re-approved, and no other account gains access.
+If the store cannot guarantee
 whole-draft recovery for the admitted attempt, refuse before keys.
 
 ## One fenced attempt
@@ -149,7 +170,12 @@ identity with different message, caller, target or activation refuses.
 An in-flight, partially cleared, unconfirmed or crash-interrupted attempt is
 not replayable, including under a new request identity for the same episode.
 Recovery must reconcile its original disposition; inability to prove no keys
-went preserves uncertainty and blocks another clear.
+went preserves uncertainty and blocks recovery of that target activation,
+regardless of keeper replacement. It is not a fleet-wide block. A person may
+release it only after retrieving the draft and reconciling the original attempt,
+including proof no injector/handoff can still act. An acknowledgement alone
+is insufficient. Ending that exact execution and explicitly enrolling a new
+one also starts a new scope; the old attempt is never replayed.
 
 ## Sender outcome, audit and failures
 
@@ -160,7 +186,7 @@ Distinguish these outcomes:
 | Outcome | Meaning and sender action |
 |---|---|
 | Refused before keys | No deletion or message typing; report the fixed cause. |
-| Clear attempted, message not sent | Deletion may have occurred; preserve the full draft result and report the stopped stage. Never present as untouched. |
+| Clear attempted, message not sent | Preserve the draft and report the stage to the responsible lead/person. Do not automatically use ordinary send to finish this recovery. |
 | Queued or pending | Accepted, not delivered. Track the original attempt; never resend. |
 | Delivered | The normal reply confirmation proves this message was taken. An empty box alone is not delivery proof. |
 | Unconfirmed | A clear or send may have acted; preserve its result and do not retry. |
@@ -170,7 +196,9 @@ execution, attempt ID, policy revision, time, character count, stage and outcome
 Keep the draft, message text, escape marks and draft digest out of that journal.
 Refusals have fixed codes and no content. Reserve audit capacity before keys;
 if later audit finalization fails, surface that failure alongside the actual
-key disposition, retain the pending record and block further recovery.
+key disposition, retain the pending record and block this target activation
+until the original audit is reconciled. An unavailable shared audit store also
+refuses new admissions; it does not imply that other targets had keys sent.
 Never rewrite a post-key failure as a no-key refusal.
 
 The person-only preserved result has independent access checks, including on
@@ -203,50 +231,97 @@ and queue integration are not adopted or edited by this design.
 
 ## Small buildable slices
 
-Each slice targets at most 350 WHOLE lines, including tests and its update to
-this canonical document, with a strict soft ceiling of 400. Split further if
+Each slice must stay under 400 WHOLE lines, targeting 350 or fewer, including
+tests and its update to this canonical document. Split further if
 implementation exceeds it. Proposed new file names below are not shipped APIs.
 Land inert layers first; no slice enables recovery through a partial contract.
 
-1. **Enrollment and admission, 250-350 WHOLE.** New
+1. **Enrollment policy and admission, 200-300 WHOLE.** New
    `src/AgentBridge.Host.Core/KeeperClearPolicy.cs` and
    `tests/AgentBridge.Host.Core.Tests/KeeperClearPolicyTests.cs`; existing
    `src/AgentBridge.Host/HostSettings.cs`. Test default off, malformed threshold,
    non-keeper caller, person's non-agent target, absent/revoked association,
    role revision and both caller/target activation changes. No effect producer.
-2. **Host-observed stuck episode, 250-350 WHOLE.** New
+2. **Person enrollment service, 250-350 WHOLE.** New
+   `src/AgentBridge.Host/KeeperClearEnrollment.cs` and
+   `tests/AgentBridge.Host.Tests/KeeperClearEnrollmentTests.cs`; existing
+   `src/AgentBridge.Host/LocalApi.cs` and
+   `src/AgentBridge.Protocol/Sessions.cs`. Add a person-authorized write/read/
+   revoke route, never an agent settings operation. Tests cover consent to
+   clearing abandoned person-entered drafts, exact activation binding,
+   restart/re-enrollment, revoked person device and forged role/name.
+3. **Host-observed stuck episode, 200-300 WHOLE.** New
    `src/AgentBridge.Host.Core/KeeperComposerEpisode.cs` and
-   `tests/AgentBridge.Host.Core.Tests/KeeperComposerEpisodeTests.cs`; existing
-   `src/AgentBridge.Host/Lite/LaneScreens.cs`. Fake time/screen tests cover
+   `tests/AgentBridge.Host.Core.Tests/KeeperComposerEpisodeTests.cs`.
+   Define an explicit input containing draft digest, mode, progress,
+   background counts, open asks, identity and original observation time.
+   Fake time/evidence tests cover
    exact threshold, draft changes, progress, all background counts, open asks,
    unreadable/missing/ambiguous box and observation gaps. No keeper-side scan.
-3. **Whole-draft preservation, 250-350 WHOLE.** New
+4. **Host evidence producer, 250-350 WHOLE.** New
+   `src/AgentBridge.Host/KeeperComposerObserver.cs` and
+   `tests/AgentBridge.Host.Tests/KeeperComposerObserverTests.cs`; existing
+   `src/AgentBridge.Host/SessionService.cs` and
+   `src/AgentBridge.Host/Lite/LaneScreens.cs`. The host-owned observation loop
+   feeds slice 3 from structured session progress/background/asks and the
+   existing adapter screen reader. LaneScreens' idle/empty snapshot alone is
+   insufficient; produce digest/mode and original timestamps explicitly.
+   Test unavailable producers, missing background/progress fields, stale reads,
+   interrupted observation and shutdown. Missing trustworthy source fields
+   remain unknown and are a prerequisite under the roster contract, not
+   permission to synthesize them. No separate keeper timer or transcript scan.
+5. **Whole-draft preservation, 250-350 WHOLE.** New
    `src/AgentBridge.Host/KeeperClearRecoveryStore.cs` and
-   `tests/AgentBridge.Host.Tests/KeeperClearRecoveryStoreTests.cs`; existing
-   `src/AgentBridge.Host/ReplyClearWiring.cs`. Define bounded person-only protected
+   `tests/AgentBridge.Host.Tests/KeeperClearRecoveryStoreTests.cs`.
+   Define bounded person-only protected
    retention/retrieval and expiry before integration. Test quota/write failure
    before keys, complete escaped recovery, no agent disclosure, revocation,
    restart recovery and unsupported wrapping/overlength refusal.
-4. **Inert keeper clear transaction, 250-350 WHOLE.** New
+6. **Person retrieval route, 200-300 WHOLE.** New
+   `src/AgentBridge.Host/KeeperClearRecoveryApi.cs` and
+   `tests/AgentBridge.Host.Tests/KeeperClearRecoveryApiTests.cs`; existing
+   `src/AgentBridge.Host/SessionService.cs`,
+   `src/AgentBridge.Protocol/Sessions.cs` and
+   `docs/protocol/v1-sessions.md`. Add the authenticated person-only relay
+   request/result contract and its vectors in
+   `docs/protocol/vectors/sessions.json`, with
+   `tests/AgentBridge.Protocol.Tests/ProtocolVectors.cs`.
+   Test keeper denial, guessed attempt IDs, current person-device checks,
+   same-account recovery after keeper revocation, expiry and cross-account denial.
+7. **Inert keeper clear transaction, 250-350 WHOLE.** New
    `src/AgentBridge.Host.Delivery/KeeperClearService.cs` and
    `tests/AgentBridge.Host.Delivery.Tests/KeeperClearServiceTests.cs`; existing
-   `src/AgentBridge.Host.Delivery/ReplyService.Clear.cs`. Reuse/extract its clear
+   `src/AgentBridge.Host.Delivery/ReplyService.Clear.cs` and
+   `src/AgentBridge.Host.Delivery/ReplyService.cs`. Reuse/extract its clear
    primitive without loosening the person verifier. Fake-injector tests prove
    late prompts/identity changes stop keys, slow redraw waits for two reads,
    timeout stops sending and partial/uncertain deletion preserves the result.
-5. **Authenticated action and durable disposition, 250-350 WHOLE.** New
+8. **Durable attempt and count-only audit, 250-350 WHOLE.** New
+   `src/AgentBridge.Host/KeeperClearJournal.cs` and
+   `tests/AgentBridge.Host.Tests/KeeperClearJournalTests.cs`.
+   Reserve the irreversible attempt before keys, link its person-only escrow,
+   and record count-only outcomes. Test audit unavailable before/after keys,
+   crash reconciliation, target-activation block scope, person-reconciled
+   release, replacement execution, conflicting request reuse and fresh-ID
+   replay prevention. No action is exposed yet.
+9. **Authenticated keeper action, 250-350 WHOLE.** New
    `src/AgentBridge.Host/KeeperClearAction.cs` and
    `tests/AgentBridge.Host.Tests/KeeperClearActionTests.cs`; existing
-   `src/AgentBridge.Host/LocalApi.cs`. Wire only the verified keeper route using
-   slices 1-4 and existing reply guards; no broad clear on ordinary send.
+   `src/AgentBridge.Host/LocalApi.cs`,
+   `src/AgentBridge.Host.Delivery/ReplyService.cs` and
+   `src/AgentBridge.Protocol/Sessions.cs` for host-only request/result seams.
+   Wire only the verified keeper route after slices 1-8 and existing reply
+   guards; no broad clear on ordinary send.
    Test forged host-only evidence, kill switch, exact message before submit,
-   count-only audit, audit failure, duplicate/different requests and a crash
-   after reservation. Unknown prior keys must block even a fresh episode request.
-6. **Person recovery view and qualification, 250-350 WHOLE.** Existing
+   no draft in keeper results, duplicate/different requests and unknown prior
+   keys blocking a fresh episode request. Do not set person Steer intent.
+10. **Person recovery view and qualification, 250-350 WHOLE.** Existing
    `src/AgentBridge.App.Core/ReplyViewModel.cs`; new
    `tests/AgentBridge.App.Tests/KeeperClearRecoveryViewTests.cs`; this document.
-   Connect the authorized retrieval seam, showing the complete literal cleared
-   note and separate deletion/delivery states without sending the draft.
+   Connect slice 6's authorized retrieval seam in the Windows app, showing the
+   complete literal cleared note and separate deletion/delivery states without
+   sending the draft. PWA/Apple parity follows in separate UI slices; do not
+   claim those views shipped or make them a second keeper-authority path.
    Test no connected view at clear time, later authorized retrieval, expiry,
    revocation and unconfirmed copy. Qualify clear keys and delayed redraw only
    on an owner-approved disposable Azure VM; no load tests, test agent sessions
