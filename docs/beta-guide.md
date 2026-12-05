@@ -313,7 +313,7 @@ permission to enable every wide switch; normal CLI trust and paid-usage warnings
    register the MCP server as above, and enable **Let my agents message each other across
    my machines** if you want messaging. If previously killed, re-enable locally as above.
    A blocked provider credential or missing server/control is **blocked**, not complete.
-2. **Two sessions:** from Windows **New session**, launch fresh Copilot/Agency-Copilot
+2. **Two sessions:** from Windows **New session**, launch fresh Copilot
    or Claude Code sessions A and B, not Codex.
    Keep **Ask permission** unless you explicitly choose the wider receive test below.
    First message: "Reply READY and wait; do not use tools until I request a specific check."
@@ -326,7 +326,7 @@ permission to enable every wide switch; normal CLI trust and paid-usage warnings
 3. **One test message, only with deliberate receiver opt-in:** default Ask B cannot receive
    lite text today. If you do not want Allow all, mark this check **blocked by missing
    forced-Ask proof**. Otherwise launch a **new B2** explicitly with **Allow all** and a
-   no-tools READY prompt, using Copilot/Agency-Copilot or Claude Code, not Codex.
+   no-tools READY prompt, using Copilot or Claude Code, not Codex.
    Obtain B2's full UUID from `id` in the receiving PC's local MCP `list_agent_sessions`;
    use A's `fleet list --json` only to verify B2's node and device ID. At the receiving PC,
    add only B2's actual full UUID to the narrow receiving allowlist above. This does not
