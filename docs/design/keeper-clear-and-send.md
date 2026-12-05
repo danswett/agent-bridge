@@ -136,11 +136,13 @@ The result must remain retrievable through that channel even without a
 connected view at deletion time. This retention and
 retrieval seam is missing today and must ship before enabling keeper clearing.
 The receiving host's disk must not be the only copy of the draft, its locator
-or its decryption material. Before keys, durably commit ciphertext and the
-person-only retrieval metadata, and obtain durable person-device acknowledgement
-of the recovery key through the existing authenticated person channel.
-Use existing approved person-device key custody, not a new offline recovery key.
-No connected view is required, but unavailable durable key custody refuses.
+or its decryption material. At enrollment, obtain a durable person-device
+acknowledgement of recovery-recipient key custody through the authenticated
+person channel (slice 2 using slice 5). Use existing approved person-device
+keys, not a new offline recovery key. Before keys, verify that custody remains
+authorized, wrap the escrow key for those recipients, and durably commit the
+ciphertext, wrapped keys and retrieval metadata. No connected view is required
+at deletion time; missing, revoked or unacknowledged recipient custody refuses.
 The keeper and relay never receive plaintext or an unwrapped recovery key.
 A newly approved device gains no old escrow access without authorized key rotation.
 Use bounded protected storage, not a shared TEMP file, plaintext audit or
@@ -210,6 +212,10 @@ release it only after retrieving the draft and reconciling the original attempt,
 including proof no injector/handoff can still act. An acknowledgement alone
 is insufficient. Ending that exact execution and explicitly enrolling a new
 one also starts a new scope; the old attempt is never replayed.
+Separately, after retrieving the draft, a person may confirm permanent node
+retirement, revoke that execution's enrollment and durably fence its relay
+reservation to release old escrow/quota. This retention release keeps the
+attempt unconfirmed and old activation blocked; it grants no keys or replay.
 
 ## Sender outcome, audit and failures
 
@@ -280,9 +286,10 @@ Land inert layers first; no slice enables recovery through a partial contract.
    `src/AgentBridge.Host/KeeperClearEnrollment.cs` and
    `tests/AgentBridge.Host.Tests/KeeperClearEnrollmentTests.cs`; existing
    `src/AgentBridge.Host/LocalApi.cs`. Add a local person-App write/read/revoke
-   route, never an agent settings operation. This slice adds no relay wire
-   surface or change to `Sessions.cs`. Tests cover consent to
-   clearing abandoned person-entered drafts, exact activation binding,
+   route, never an agent settings operation. Cache enrollment revisions and
+   recipient custody only after slice 5's durable relay acknowledgement;
+   slice 5 owns the wire surface. Test absent/pending acknowledgement,
+   consent to clearing abandoned person-entered drafts, exact activation binding,
    restart/re-enrollment, revoked person device and forged role/name.
 3. **Host-observed stuck episode, 200-300 WHOLE.** New
    `src/AgentBridge.Host.Core/KeeperComposerEpisode.cs` and
@@ -307,10 +314,15 @@ Land inert layers first; no slice enables recovery through a partial contract.
 5. **Protected relay escrow service, 250-350 WHOLE.** New
    `src/AgentBridge.Relay/KeeperClearEscrow.cs` and
    `tests/AgentBridge.Transport.Tests/KeeperClearEscrowTests.cs`; existing
-   `docs/protocol/blobs.md`. Build the account-scoped durable ciphertext/
-   locator/reservation contract and person-recipient key-custody acknowledgements.
-   Test commit acknowledgement before deletion, node departure, account/recipient
-   isolation, quota refusal and unresolved retention without attachment expiry.
+   `src/AgentBridge.Protocol/Sessions.cs`, `docs/protocol/v1-sessions.md`,
+   `docs/protocol/vectors/sessions.json`,
+   `tests/AgentBridge.Protocol.Tests/ProtocolVectors.cs` and `docs/protocol/blobs.md`.
+   Define authenticated host commit/reserve/outcome and person enrollment/
+   key-ack messages; bind writer auth to the pinned host, account and revision.
+   Persist ciphertext, wrapped keys, locators, reservations, enrollment/revocation
+   revisions and recipient custody independently of hosts. Test wire vectors,
+   pre-key acknowledgement, node loss, writer/account/recipient isolation,
+   quota refusal, unresolved retention and retired-node escrow release.
    This is the prerequisite service, not a new grant or clearing executor.
 6. **Whole-draft preservation, 250-350 WHOLE.** New
    `src/AgentBridge.Host/KeeperClearRecoveryStore.cs` and
@@ -336,10 +348,13 @@ Land inert layers first; no slice enables recovery through a partial contract.
    Also expose person-authorized reconciliation/release of the activation block:
    require retrieved escrow and host proof no injector/handoff can still act,
    using slice 9's disposition checks; until slice 9 lands, release refuses.
+   Separately authorize retired-node escrow release with person retirement,
+   enrollment revocation and relay fencing; never lift the old activation block.
    Test keeper denial, guessed attempt IDs, current person-device checks,
    same-account recovery after keeper revocation or permanent receiving-node loss,
    missing/departed recovery recipient, authorized key rotation, expiry suspension,
-   premature/unauthorized release and cross-account denial.
+   premature/unauthorized release, retirement retaining uncertainty/no replay,
+   and cross-account denial.
 8. **Inert keeper clear transaction, 250-350 WHOLE.** New
    `src/AgentBridge.Host.Delivery/KeeperClearService.cs` and
    `tests/AgentBridge.Host.Delivery.Tests/KeeperClearServiceTests.cs`; existing
