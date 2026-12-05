@@ -332,7 +332,7 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `version` | `1` | The schema. A file with a higher version, written by a newer Slipgates host, is not guessed at: remote approval and launching are both off until the host is updated |
 | `permissions.remoteApproval` | `true` | Copilot permission prompts may be approved or denied from another device ([host-answers.md](host-answers.md)) |
 | `permissions.escapedApproval` | `confirm` | How Approve is given for an approval holding characters the host shows as escapes (bidi controls, hidden characters, right-to-left letters; #803). `confirm`: a two-step confirmation from a person's phone, browser or Windows app this machine approved ([v1-sessions.md](protocol/v1-sessions.md#escaped-approvals)). `machine`: only at the machine. Deny goes from anywhere either way. A value that is neither is read as `machine` and said in the log. Applies when the host restarts |
-| `replies.clearAndSend` | `off` | Whether a person's device may clear what is typed in a session's input box and send its reply ("Clear and send", #804). Only the exact word `confirm` turns it on; anything else, or no setting, is `off`. It uses the same approved devices as `permissions.escapedApprovalDevices`. In this cut it only decides whether `sessions.replyClear` is offered; the clear itself follows (#804 slice 3b). |
+| `replies.clearAndSend` | `off` | Whether a person's device may clear what is typed in a session's input box and send its reply ("Clear and send", #804). Only the exact word `confirm` turns it on; anything else, or no setting, is `off`. It uses the same approved devices as `permissions.escapedApprovalDevices`. It decides whether `sessions.replyClear` is offered and whether a signed `clear` is acted on. |
 | `permissions.escapedApprovalDevices` | absent | The devices, by device id, that may confirm one. Absent or `null`: the devices approved for folder trust (`launch.remoteFolderTrustDevices`, as the Windows app's Settings changes them), and only while `launch.remoteFolderTrust` is on, so a device approved there needs no second visit and turning folder trust off (for a lost phone, say) takes Approve from them too. A list, even an empty one, replaces that. Invalid ids are ignored with a problem; a value that is not a list approves none. At most 64. Applies when the host restarts |
 | `permissions.remoteManage` | `true` | A person's other device (a phone or browser, or the app on another machine; never this machine's app, an agent or Home Assistant) may restart this host and repair the hooks of an agent this installation set up, through the relay, each press signed by that device (#801). Restarts are capped at 2 in 6 hours and wait for the host to be quiet; a read-only host never offers it. Read when the host starts |
 | `permissions.trustedPeers` | `false` | Transitional full-key remote authorization floor (#402), for disposable-host evaluation only. Restart-only; requires explicitly seeded pins. See [trusted peers](#trusted-peers-disposable-host-foundation) |
@@ -803,9 +803,13 @@ returns false and the audited action is refused until the next day. A future-dat
 stepped back) does not count toward the size. Age pruning never trusts a clock that has jumped ahead of the newest earlier
 file, and size pruning stops at a file it cannot delete. A line torn by a crash is not joined to
 the next event. An unwritable log (a read-only folder, a full disk) refuses the action being
-audited, as the #1401 row in design/agent-launch-scope.md requires: the log says so once in the
-host log and again when writing resumes, and the caller must refuse and release any slot when the
-write returns false.
+audited, as the #1401 row in design/agent-launch-scope.md requires. The host log records
+the exception message and HResult for each failed IO append-open attempt and final IO refusal;
+other failures are reported once until writing resumes. Opening the daily append stream retries
+only sharing/lock contention, at most three attempts with two 25 ms waits (50 ms total).
+Writes, flushes and head updates are never retried: an IO failure may follow durable bytes.
+The host log reports recovery, and the caller must refuse and release any slot when the write
+returns false. No message text, prompt text or credential is included in these diagnostics.
 
 At the machine, a person can run `agent-bridge-host audit archive [--profile <name>]`.
 It holds the audit folder's exclusive lock, verifies both streams and their durable heads,
