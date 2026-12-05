@@ -20,3 +20,15 @@ Set `allow-build: 'false'` to fail closed without checkout, SDK install or build
 For checkout-free jobs use the remote action pinned to a reviewed full commit SHA.
 The existing Linux `halts-upload` policy is unchanged: porting its native validator
 also requires a Windows runner and strict mode, never the build fallback.
+
+The standalone `tools/AgentBridge.QualityBootstrap` executable implements the
+native download/verification boundary for [5570](https://github.com/danswett/agent-bridge/issues/5570).
+It consumes the action's `QUALITY_*`, runner and GitHub environment inputs,
+uses `gh api` without copying credentials, and exposes only an allow-listed,
+hash-matched, timestamped, pinned-publisher executable with the requested signed
+commit version. Refusals report `Quality bootstrap: cause=<name>`; strict mode
+fails, while allowed exact-source fallback leaves action outputs unset.
+This is a preparatory slice: the action still uses `download.ps1`. Trusted
+bootstrap distribution and the non-PowerShell action cutover follow separately;
+they must not introduce a tool-download cycle or an SDK/build requirement for
+strict no-build callers. The execution-map design is unchanged.
