@@ -9,6 +9,8 @@ using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Windows;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -16,11 +18,179 @@ public sealed class ReplyClearTests
 {
     const string Id = "99999999-9999-4999-8999-999999999999";
 
+    [Theory, Trait("Category", "Network")]
+    [InlineData(false, "same")]
+    [InlineData(true, "same")]
+    [InlineData(false, "reconnect")]
+    [InlineData(true, "reconnect")]
+    [InlineData(false, "revoked")]
+    [InlineData(true, "revoked")]
+    [InlineData(false, "generation")]
+    [InlineData(true, "generation")]
+    [InlineData(false, "sender")]
+    [InlineData(true, "sender")]
+    [InlineData(false, "target")]
+    [InlineData(true, "target")]
+    [InlineData(false, "command")]
+    [InlineData(true, "command")]
+    [InlineData(false, "text")]
+    [InlineData(true, "text")]
+    [InlineData(false, "approval")]
+    [InlineData(true, "approval")]
+    [InlineData(true, "approval-after-resend")]
+    [InlineData(false, "expired")]
+    [InlineData(true, "expired")]
+    public async Task Signed_clear_redispatch_recovers_only_the_same_current_authority_without_retyping(bool inFlight, string change)
+    {
+        await using var h = await Harness.Create();
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "fixture");
+        var host = await relay.ConnectAsync(token, "Host", "host");
+        var phone = await relay.ConnectAsync(token, "Phone", "pwa");
+        var store = new TrustedPeerStore(Path.Combine(h.Folder, "replay-trust"), host.Key.Public, () => host.Relay.AccountId);
+        store.Reset();
+        void Pin() => store.Put(phone.Key.Public, TrustedPeerStore.Person, DateTimeOffset.UtcNow.AddHours(1));
+        Pin();
+        using var trust = new RemoteAuthorization(true, store);
+        trust.Attach(host.Hub);
+        var approved = true;
+        var confirmationTime = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var verifier = new ReplyClearConfirmations(host.Key, ReplyClear.Confirm, () => approved ? new[] { phone.Id } : [], time: confirmationTime) { Trust = trust };
+        verifier.Attach(host.Relay);
+        var service = new SessionService(h.Source, new MachineInfo(host.Id, "Host", "windows", "0.1.0"), replies: h.Replier)
+        { ReplyClear = verifier };
+        var ingress = trust.Handler(service);
+        var channels = new Dictionary<string, SecureChannel>();
+        host.Hub.Handler = (c, op, data) => { channels[c.PeerId] = c; return ingress(c, op, data); };
+        var channel = await phone.Hub.OpenAsync(host.Id, TimeSpan.FromSeconds(10));
+        await channel.RequestAsync(Ops.Hello, new { });
+        var request = Guid.NewGuid().ToString();
+        SignedCommand Sign(string shown) => SignedCommands.Sign(phone.Key, host.Key.Public, new CommandBody
+        {
+            V = 1, Action = ReplyClear.Action, Request = request,
+            Principal = new() { Kind = "user", Device = phone.Id },
+            Target = new() { Machine = host.Id, Session = Id, Shown = shown }, To = host.Id,
+            IssuedAt = confirmationTime.GetUtcNow().ToUnixTimeSeconds(), ExpiresAt = confirmationTime.GetUtcNow().AddMinutes(5).ToUnixTimeSeconds(),
+        });
+        var signed = Sign(ComposerInput.From(h.Draft).Digest);
+        var wire = JsonSerializer.SerializeToElement(new { id = Id, request, text = "go on", clear = signed }, ProtocolJson.Options);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (inFlight) h.AfterClear = async () => { entered.SetResult(); await release.Task; };
+        // The real handler supplies fresh ingress closures, and SessionService supplies fresh verifier closures.
+        var hostChannel = channels[phone.Id];
+        var first = ingress(hostChannel, Ops.SessionReply, wire);
+        if (inFlight) await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        else Assert.Equal(AnswerOutcome.Delivered, Assert.IsType<ReplyResult>(await first).Outcome);
+        var replayWire = change switch
+        {
+            "target" => JsonSerializer.SerializeToElement(new { id = Guid.NewGuid().ToString(), request, text = "go on", clear = signed }, ProtocolJson.Options),
+            "command" => JsonSerializer.SerializeToElement(new { id = Id, request, text = "go on", clear = Sign(ComposerInput.From("other draft").Digest) }, ProtocolJson.Options),
+            "text" => JsonSerializer.SerializeToElement(new { id = Id, request, text = "send twice", clear = signed }, ProtocolJson.Options),
+            _ => wire,
+        };
+        if (change is "revoked" or "generation")
+        {
+            store.Revoke(phone.Key.Public);
+            if (change == "generation") Pin();
+        }
+        if (change is "generation" or "reconnect")
+        {
+            var renewed = await phone.Hub.OpenAsync(host.Id, TimeSpan.FromSeconds(10));
+            await renewed.RequestAsync(Ops.Hello, new { });
+            hostChannel = channels[phone.Id];
+        }
+        if (change == "approval") approved = false;
+        if (change == "expired") confirmationTime.Advance(TimeSpan.FromMinutes(6));
+        Task<object?> replay;
+        if (change == "sender")
+        {
+            var other = await relay.ConnectAsync(token, "Other", "pwa");
+            store.Put(other.Key.Public, TrustedPeerStore.Person, DateTimeOffset.UtcNow.AddHours(1));
+            var otherChannel = await other.Hub.OpenAsync(host.Id, TimeSpan.FromSeconds(10));
+            await otherChannel.RequestAsync(Ops.Hello, new { });
+            replay = ingress(channels[other.Id], Ops.SessionReply, replayWire);
+        }
+        else replay = ingress(hostChannel, Ops.SessionReply, replayWire);
+        if (change == "approval-after-resend") approved = false;
+        release.TrySetResult();
+        ReplyResult? result = null;
+        try { result = Assert.IsType<ReplyResult>(await replay); }
+        catch (InvalidOperationException e) when (change is "revoked" or "generation")
+        { Assert.Equal("the peer is not authorized", e.Message); }
+        var original = Assert.IsType<ReplyResult>(await first);
+        if (change is "same" or "reconnect")
+        {
+            Assert.Equal(original, result);
+            Assert.Equal("unfinished draft", result!.Cleared!.Text);
+            Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        }
+        else if (result is not null)
+        {
+            Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+            Assert.Null(result.Cleared);
+            Assert.Null(result.Input);
+            Assert.DoesNotContain("use a new request", result.Reason);
+            Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
+        }
+        var withdrawn = inFlight && change is "revoked" or "generation" or "approval" or "approval-after-resend" or "expired";
+        if (withdrawn)
+        {
+            Assert.Null(original.Cleared);
+            Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, original.KeyDisposition);
+        }
+        Assert.Equal(1, h.Clears);
+        Assert.Equal(withdrawn ? 0 : 1, h.Replies);
+    }
+
     static ReplyRequest BackgroundRequest(Harness h) => h.Request() with
     {
         ClearConfirmation = null, ClearDraftSource = null, RequireIdle = true,
         AllowBackgroundWait = true, StillCurrent = () => true, HandoffText = () => "one background-wait handoff",
     };
+
+    [Theory]
+    [InlineData(false, "ctrl+c stop agents")]
+    [InlineData(true, "ctrl+c stop agents")]
+    [InlineData(true, "esc stop agents")]
+    public async Task Idle_with_background_controls_drains_through_the_real_shared_replier_once(bool queued, string control)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work(background: true); await h.EndTurn();
+        Assert.Equal(SessionStatus.Idle, h.Source.Get(Id)!.Status);
+        h.Footer = "Interactive \u00B7 " + control;
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true },
+            () => true, h.Gate, h.Replier, LaneScreens.Create(h.Source, h, h.Clock), "unused", h.Log.Add,
+            open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
+            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
+        var request = BackgroundRequest(h) with { RequireIdle = queued };
+        if (queued)
+        {
+            lane.Offer(Guid.NewGuid(), Id, new("agent"), "one handoff", () => true);
+            await lane.Screens.RefreshAsync(Id);
+            Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+            Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+        }
+        else Assert.Equal(AnswerOutcome.Delivered, (await h.Replier.ReplyAsync(request)).Outcome);
+        Assert.Equal(1, h.Replies); Assert.Equal(0, h.Clears);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Idle_background_controls_do_not_hide_generation_starting_before_paste_or_submit(bool beforeSubmit)
+    {
+        await using var h = await Harness.Create(); h.Draft = "";
+        await h.Work(background: true); await h.EndTurn();
+        h.Footer = "Interactive \u00B7 ctrl+c stop agents";
+        Action generate = () => h.Footer += " ctrl+c interrupt";
+        if (beforeSubmit) h.BeforeEnter = generate; else h.BeforeKeys = generate;
+        var request = BackgroundRequest(h);
+        var result = await h.Replier.ReplyAsync(request);
+        Assert.Equal(beforeSubmit ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal(result, await h.Replier.ReplyAsync(request));
+        Assert.Equal(0, h.Replies); Assert.Equal(1, h.Attempts);
+    }
 
     [Theory]
     [InlineData("own", AnswerOutcome.Delivered)]
@@ -122,12 +292,13 @@ public sealed class ReplyClearTests
             new AgentChain("root", 0, null, 0, 1, []), new AgentProvenance(null, default, null), "message",
             new AgentTarget("acct", "HOST", Id, null), hash, 0, 0), []);
         var launches = new LiteLaunchLog(h.Source.ProcessOf);
-        launches.Launched(Id, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.Ask });
+        launches.Launched(Id, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.AllowAll });
         using var journal = new DeliveryJournal(new byte[32], _ => { }, h.Log.Add);
         using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = laneOn }, () => true,
             h.Gate, h.Replier, LaneScreens.Create(h.Source, h, h.Clock), h.Folder, h.Log.Add, h.Clock, () => journal,
             openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
-        var deliver = new LiteDeliver([new ForcedAskGate(launches)], h.Source, h.Replier, h, h.Log.Add, h.Clock,
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
+            { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [Id] })], h.Source, h.Replier, h, h.Log.Add, h.Clock,
             _ => () => true, () => "acct") { Composition = lane, Drivers = h.Drivers };
         h.BeforeKeys = () =>
         {
@@ -189,14 +360,18 @@ public sealed class ReplyClearTests
         Assert.DoesNotContain("handoffText", JsonSerializer.Serialize(request, ProtocolJson.Options));
     }
 
-    [Fact]
-    public async Task A_reply_refused_for_a_full_copilot_box_shows_the_box_and_offers_no_clear()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_reply_refused_for_a_full_copilot_box_shows_the_box_but_offers_clear_only_when_not_working(bool working)
     {
         await using var h = await Harness.Create(); h.Draft = "rerun the tests";
+        if (working) h.Footer = "Working \u00B7 ctrl+c interrupt";
         var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true });
         Assert.Equal((AnswerOutcome.Refused, ReplyRefusal.Occupied), (result.Outcome, result.Refusal));
         Assert.Equal(("rerun the tests", ComposerInput.From("rerun the tests").Digest), (result.Input!.Text, result.Input.Digest));
-        Assert.False(result.Input!.Clearable);
+        Assert.Equal(!working, result.Input!.Clearable);
+        Assert.Equal(0, h.Clears);
         Assert.Equal(0, h.Replies);
     }
 
@@ -225,6 +400,72 @@ public sealed class ReplyClearTests
         var again = await h.Replier.ReplyAsync(asked with { IntentSource = () => ReplyIntent.Unknown });
         Assert.Null(again.Input);
         Assert.DoesNotContain("someone left", JsonSerializer.Serialize(again, ProtocolJson.Options));
+    }
+
+    // The screen-derived draft source (#804, owner's option A): the box as the screen shows it, outer whitespace the one named loss.
+    [Theory]
+    [InlineData("rerun the tests", "rerun the tests")]
+    [InlineData("  two  spaces  ", "two  spaces")]
+    public async Task A_screen_derived_draft_clears_and_sends_with_one_text_in_the_digest_and_the_cleared_note(string typed, string expected)
+    {
+        await using var h = await Harness.Create(); h.Draft = typed;
+        string? digestSeen = null;
+        var request = h.Request() with { ClearDraftSource = null, ClearDraftFromScreen = true, ClearConfirmation = digest => { digestSeen = digest; return null; } };
+        var result = await h.Replier.ReplyAsync(request);
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(expected, result.Cleared!.Text);
+        Assert.Equal(ComposerInput.From(expected).Digest, digestSeen);
+        Assert.Equal(1, h.Replies);
+    }
+
+    [Fact]
+    public async Task A_screen_derived_draft_changed_between_the_read_and_the_keys_deletes_nothing()
+    {
+        await using var h = await Harness.Create(); h.Draft = "rerun the tests";
+        h.BeforeKeys = () => h.Draft = "rerun the tests and more";
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearDraftSource = null, ClearDraftFromScreen = true, ClearConfirmation = _ => null });
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal("rerun the tests and more", h.Draft);
+        Assert.Equal(0, h.Replies);
+    }
+
+    [Fact]
+    public async Task Neither_a_source_nor_the_screen_flag_refuses_before_any_key()
+    {
+        await using var h = await Harness.Create(); h.Draft = "rerun the tests";
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearDraftSource = null, ClearDraftFromScreen = false, ClearConfirmation = _ => null });
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal("rerun the tests", h.Draft);
+    }
+
+    [Fact]
+    public async Task A_box_that_is_too_long_to_return_whole_is_never_marked_clearable()
+    {
+        await using var h = await Harness.Create(); h.Draft = new string('a', 600);
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true });
+        Assert.Equal(ReplyRefusal.Occupied, result.Refusal);
+        Assert.False(result.Input!.Clearable);
+    }
+
+    [Fact]
+    public async Task A_box_of_more_than_one_row_is_shown_but_never_marked_clearable()
+    {
+        await using var h = await Harness.Create(); h.Draft = "first line\nsecond line";
+        var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true });
+        Assert.Equal(ReplyRefusal.Occupied, result.Refusal);
+        Assert.False(result.Input!.Clearable);
+    }
+
+    [Fact]
+    public async Task A_request_that_adds_the_screen_source_is_never_handed_the_earlier_answer()
+    {
+        await using var h = await Harness.Create(); h.Draft = "rerun the tests";
+        var without = h.Request() with { ClearDraftSource = null, ClearDraftFromScreen = false, ClearConfirmation = _ => null };
+        Assert.Equal(AnswerOutcome.Refused, (await h.Replier.ReplyAsync(without)).Outcome);
+        // The same UUID asking for the screen source is another authorization: it is told so, never handed the cached answer.
+        var other = await h.Replier.ReplyAsync(without with { ClearDraftFromScreen = true });
+        Assert.StartsWith("the request belongs to another", other.Reason);
+        Assert.Equal(0, h.Replies);
     }
 
     [Fact]
@@ -325,11 +566,21 @@ public sealed class ReplyClearTests
     [InlineData("generation")]
     [InlineData("verifier")]
     [InlineData("draft-source")]
+    [InlineData("clear-omitted")]
     public async Task A_clear_replay_never_discloses_escrow_to_another_sender_target_or_authority(string change)
     {
         await using var h = await Harness.Create();
+        using var machine = P256KeyPair.Generate();
+        using var phone = P256KeyPair.Generate();
         var authorized = true;
         var request = h.Request() with { IntentSource = () => authorized ? ReplyIntent.Steer : ReplyIntent.Unknown };
+        request = request with { Clear = SignedCommands.Sign(phone, machine.Public, new CommandBody
+        {
+            V = 1, Action = ReplyClear.Action, Request = request.Request,
+            Principal = new() { Kind = "user", Device = "person-a" },
+            Target = new() { Machine = "host", Session = Id, Shown = ComposerInput.From(h.Draft).Digest }, To = "host",
+            IssuedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds(),
+        }) };
         Assert.Equal(AnswerOutcome.Delivered, (await h.Replier.ReplyAsync(request, "person-a")).Outcome);
         var peer = "person-a";
         switch (change)
@@ -341,10 +592,14 @@ public sealed class ReplyClearTests
             case "generation": request = request with { IntentSource = () => ReplyIntent.Steer }; break;
             case "verifier": request = request with { ClearConfirmation = _ => null }; break;
             case "draft-source": request = request with { ClearDraftSource = () => h.Draft }; break;
+            case "clear-omitted": request = request with { Clear = null, ClearConfirmation = null, ClearDraftSource = null }; break;
         }
         var result = await h.Replier.ReplyAsync(request, peer);
         Assert.Equal(AnswerOutcome.Refused, result.Outcome);
         Assert.Null(result.Cleared);
+        Assert.Null(result.Input);
+        Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
+        Assert.DoesNotContain("use a new request", result.Reason);
         Assert.Equal(1, h.Clears);
         Assert.Equal(1, h.Replies);
     }
@@ -463,8 +718,9 @@ public sealed class ReplyClearTests
     {
         await using var h = await Harness.Create();
         var wire = JsonSerializer.Deserialize<ReplyRequest>(
-            $$"""{"id":"{{Id}}","request":"{{Guid.NewGuid()}}","text":"go on","clearConfirmation":{},"clearDraftSource":{},"intentSource":"Steer"}""", ProtocolJson.Options)!;
+            $$"""{"id":"{{Id}}","request":"{{Guid.NewGuid()}}","text":"go on","clearConfirmation":{},"clearAuthorization":{},"clearDraftSource":{},"intentSource":"Steer"}""", ProtocolJson.Options)!;
         Assert.Null(wire.ClearConfirmation);
+        Assert.Null(wire.ClearAuthorization);
         Assert.Null(wire.ClearDraftSource);
         Assert.Equal(AnswerOutcome.Refused, (await h.Replier.ReplyAsync(wire)).Outcome);
         h.Draft = "";
@@ -550,6 +806,11 @@ public sealed class ReplyClearTests
         {
             Fixture.Append(events, Copilot.TurnStart(4));
             if (background) Fixture.Append(events, Copilot.SubagentStarted("task", "helper", 5));
+            await source.RefreshAsync();
+        }
+        public async Task EndTurn()
+        {
+            Fixture.Append(events, Copilot.TurnEnd(6));
             await source.RefreshAsync();
         }
         public async Task Person(string text)

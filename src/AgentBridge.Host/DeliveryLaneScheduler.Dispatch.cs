@@ -6,7 +6,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 internal enum DeliveryOfferState { Pending, Queued, Unconfirmed, Delivered, Dropped, Refused }
-internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Reason = null, string? Code = null);
+internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Reason = null, string? Code = null, DateTimeOffset? At = null);
 
 internal sealed partial class DeliveryLaneScheduler
 {
@@ -17,6 +17,7 @@ internal sealed partial class DeliveryLaneScheduler
     readonly HashSet<Guid> recoverable = [];
     sealed class TargetRateHeldException : Exception;
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
+    public Func<string, string?>? TargetFailure { private get; init; }
     internal DeliveryQueueStore? QueueStore { private get; init; }
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
@@ -34,20 +35,28 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 if (!SameSender(prior, target, sender) || !journal.MatchesOffer(prior, body))
                 { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
-                if (journal.State(target, id) == DeliveryState.Dropped && prior.State != "dropped")
+                if (journal.Terminal(request, target, sender) is null && journal.State(target, id) == DeliveryState.Dropped && prior.State != "dropped")
                 { Record(target, prior.Header, body, DeliveryState.Dropped, "restart: pending payload unavailable"); }
                 return Query(request, target, sender);
             }
             var revokedProof = false;
             bool Revoked() => revokedProof |= revoked?.Invoke() == true;
+            var header = new DeliveryHeader(sender.From, id, null, time.GetUtcNow(), "normal", 0);
+            DeliveryOfferStatus Refuse(string reason, string code)
+            {
+                LatchJournalUncertainty();
+                if (uncertain) { throw new InvalidOperationException("The delivery journal is uncertain; no refusal can be saved."); }
+                try { journal.Write(target, header, body, DeliveryState.Refused, reason: code); }
+                finally { LatchJournalUncertainty(); }
+                return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.", code);
+            }
             if (Dispatch is null || Revoked() || !current())
-            { return new(DeliveryOfferState.Refused, $"Target {target}: no dispatcher or revoked authority."); }
+            { return Refuse("no dispatcher or revoked authority", Dispatch is null ? "noDispatcher" : revokedProof ? "revokedAuthority" : "authorityChanged"); }
             if (admitting?.Invoke() == false)
-            { return new(DeliveryOfferState.Refused, $"Target {target}: not accepting new offers."); }
+            { return Refuse("not accepting new offers", Lite.LiteCodes.LaneStopped); }
             if (durable is not null && (durable.Request != request || durable.Target != target ||
                 durable.Sender != sender || durable.Body != DeliveryEnvelope.NormalizeBody(body)))
-            { return new(DeliveryOfferState.Refused, $"Target {target}: invalid durable binding."); }
-            var header = new DeliveryHeader(sender.From, id, null, time.GetUtcNow(), "normal", 0);
+            { return Refuse("invalid durable binding", "invalidDurableBinding"); }
             GrantAudience? granted = null;
             // Owner urgent and plain normal offers keep their existing path with no capability or quota.
             if (!sender.Owner && priority is not null && priority.Priority != "normal")
@@ -63,7 +72,7 @@ internal sealed partial class DeliveryLaneScheduler
                         _ => true);
                 }
                 finally { LatchJournalUncertainty(); }
-                if (!decision.Accepted) { return new(DeliveryOfferState.Refused, $"Target {target}: priority {decision.Reason}."); }
+                if (!decision.Accepted) { return Refuse($"priority {decision.Reason}", "priorityRefused"); }
                 header = header with { Priority = decision.Priority };
                 if (decision.Priority == "urgent") { granted = receiver; }
             }
@@ -71,7 +80,7 @@ internal sealed partial class DeliveryLaneScheduler
             if (uncertain) { throw new InvalidOperationException("The delivery journal is uncertain; no offer can be saved."); }
             if (QueueStore is not null && durable is not null)
             {
-                if (!QueueStore.Save(durable)) { return new(DeliveryOfferState.Refused, $"Target {target}: queued UUID is unavailable or bound to another offer."); }
+                if (!QueueStore.Save(durable)) { return Refuse("queued UUID is unavailable or bound to another offer", "queueUnavailable"); }
                 recoverable.Add(request);
             }
             fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
@@ -94,12 +103,19 @@ internal sealed partial class DeliveryLaneScheduler
         {
             if (journal.Find(request) is not { } record || !SameSender(record, target, sender))
             { return new(DeliveryOfferState.Refused, $"Target {target}: unknown UUID or different sender/target."); }
-            var state = journal.State(target, record.Header.Id) switch
+            var terminal = journal.Terminal(request, target, sender);
+            var state = terminal?.Outcome switch
             {
-                DeliveryState.Delivered or DeliveryState.Acked => DeliveryOfferState.Delivered,
-                DeliveryState.Handoff or DeliveryState.Typed or DeliveryState.Unconfirmed => DeliveryOfferState.Unconfirmed,
-                DeliveryState.Dropped => DeliveryOfferState.Dropped,
-                _ => recoverable.Contains(request) ? DeliveryOfferState.Queued : DeliveryOfferState.Pending,
+                "delivered" => DeliveryOfferState.Delivered,
+                "targetEnded" => DeliveryOfferState.Dropped,
+                "refused" => record.State == "refused" ? DeliveryOfferState.Refused : DeliveryOfferState.Dropped,
+                _ => journal.State(target, record.Header.Id) switch
+                {
+                    DeliveryState.Delivered or DeliveryState.Acked => DeliveryOfferState.Delivered,
+                    DeliveryState.Handoff or DeliveryState.Typed or DeliveryState.Unconfirmed => DeliveryOfferState.Unconfirmed,
+                    DeliveryState.Dropped => DeliveryOfferState.Dropped,
+                    _ => recoverable.Contains(request) ? DeliveryOfferState.Queued : DeliveryOfferState.Pending,
+                },
             };
             var demoted = priorities.PriorityOutcome(request) is { } outcome ? $"Priority demoted to normal: {outcome}. " : "";
             // The demotion reason sits beside, never instead of, the delivery reason; a demoted record's own reason repeats it.
@@ -107,7 +123,9 @@ internal sealed partial class DeliveryLaneScheduler
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
                 state == DeliveryOfferState.Queued ? "Recoverable on this host; awaiting a safe point." :
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
-            return new(state, text.Length > 0 ? text : null);
+            return new(state, text.Length > 0 ? text : null,
+                terminal?.Code ?? (terminal?.Outcome == "targetEnded" ||
+                    state == DeliveryOfferState.Dropped && record.Reason == "targetEnded" ? "targetEnded" : null), terminal?.At);
         }
     }
 
@@ -158,13 +176,36 @@ internal sealed partial class DeliveryLaneScheduler
                     notices.Add(new(session, head.Header, $"Target {session}: dropped id={head.Header.Id} reason=revoked authority.", DeliveryNoticeCause.RevokedAuthority));
                     return LaneResult.Waiting;
                 }
+                if (TargetFailure?.Invoke(session) is { } failure)
+                {
+                    var lanes = sessions[session];
+                    HashSet<string> settled = new(StringComparer.Ordinal);
+                    try
+                    {
+                        foreach (var pending in lanes.Urgent.Concat(lanes.Queueable))
+                        {
+                            Record(session, pending.Header, pending.Body, DeliveryState.Dropped, "targetEnded");
+                            settled.Add(pending.Header.Id); fences.Remove((session, pending.Header.Id));
+                            notices.Add(new(session, pending.Header, $"Target {session}: dropped id={pending.Header.Id} outcome=targetEnded reason={failure}.", DeliveryNoticeCause.TargetEnded));
+                        }
+                    }
+                    finally
+                    {
+                        lanes.Urgent.RemoveAll(pending => settled.Contains(pending.Header.Id));
+                        lanes.Queueable.RemoveAll(pending => settled.Contains(pending.Header.Id));
+                    }
+                    NoteReadiness(session, (null, null), ready: true);
+                    return LaneResult.Waiting;
+                }
                 if (GrantLapsed(session, head, authority.Sender))
                 {
                     Demote(session, sessions[session], head, "priority no longer current", "lapsed priority", notices);
                     return LaneResult.Waiting;
                 }
                 var box = screen(session);
-                if (QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent") is not { } key)
+                var selected = QueueSubmitPolicy.Select(AgentKind.Copilot, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
+                NoteReadiness(session, box, selected is not null);
+                if (selected is not { } key)
                 { return LaneResult.Waiting; }
                 batch = BatchFor(session, head);
                 if (batch.Length == 0) { return LaneResult.Waiting; }
@@ -182,7 +223,7 @@ internal sealed partial class DeliveryLaneScheduler
                 return !uncertain && !cancellation.IsCancellationRequested && batch.All(member => ItemCurrent(session, member)) &&
                     (handedOff.Count > 0 || PrefixCurrent(session, batch)) &&
                     (handedOff.Count > 0 || !batch.Any(member => member.Sender == DeliveryClass.Agent) || TypingRate.Allows(session)) &&
-                    QueueSubmitPolicy.Select(DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit;
+                    QueueSubmitPolicy.Select(AgentKind.Copilot, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit;
             }
         }
         string Handoff()

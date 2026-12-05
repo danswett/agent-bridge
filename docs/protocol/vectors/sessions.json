@@ -1364,6 +1364,59 @@
       ],
       "refused": []
     },
+    "QueueDeferral": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "draft-blocked",
+          "json": {
+            "reason": "composerNotEmpty",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+            "oldestAgeSeconds": 150,
+            "draftBlocked": true
+          }
+        },
+        {
+          "name": "busy",
+          "json": {
+            "reason": "busy",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:43.182Z",
+            "oldestAgeSeconds": 0,
+            "draftBlocked": false
+          }
+        },
+        {
+          "name": "other",
+          "json": {
+            "reason": "other",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:43.182Z",
+            "oldestAgeSeconds": 0,
+            "draftBlocked": false
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "reason": 42,
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+            "oldestAgeSeconds": 150,
+            "draftBlocked": true
+          },
+          "reads": {
+            "reason": "",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+            "oldestAgeSeconds": 150,
+            "draftBlocked": true
+          }
+        }
+      ],
+      "refused": []
+    },
     "MachineInfo": {
       "direction": "host",
       "valid": [
@@ -1416,6 +1469,59 @@
             "sessions": 3,
             "readOnly": "agent-ha-bridge is running for this user",
             "instance": "9a8b7c6d5e4f30211203f4e5d6c7b8a9"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "HealthObservation": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "host-version",
+          "json": {
+            "value": "0.1.200",
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-value",
+          "json": {
+            "value": 42,
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "MachineHealth": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "full",
+          "json": {
+            "hostVersion": {
+              "value": "0.1.200",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            },
+            "updateState": {
+              "value": "pending",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-hostVersion",
+          "json": {
+            "hostVersion": "wrong",
+            "updateState": {
+              "value": "pending",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            }
           },
           "refusedBy": "parse"
         }
@@ -3813,6 +3919,24 @@
             "statusSince": "2026-10-28T04:22:43.182Z",
             "updatedAt": "2026-10-28T04:22:43.182Z",
             "activity": {}
+          }
+        },
+        {
+          "name": "draft-blocked-queue",
+          "json": {
+            "id": "b7e1c2d3-0000-4000-8000-000000000001",
+            "agent": "claude",
+            "status": "idle",
+            "statusSince": "2026-10-28T04:22:43.182Z",
+            "updatedAt": "2026-10-28T04:22:43.182Z",
+            "activity": {},
+            "queueDeferral": {
+              "reason": "composerNotEmpty",
+              "since": "2026-10-28T04:22:43.182Z",
+              "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+              "oldestAgeSeconds": 150,
+              "draftBlocked": true
+            }
           }
         },
         {
@@ -10271,6 +10395,14 @@
     },
     {
       "vector": "ToolCall/missing-startedAt",
+      "issue": 446,
+      "differs": "pwa",
+      "step": "read",
+      "csharp": "reads it, the field its type's default",
+      "pwa": "reads it, the field absent or filled in from another"
+    },
+    {
+      "vector": "QueueDeferral/wrong-type-reason",
       "issue": 446,
       "differs": "pwa",
       "step": "read",

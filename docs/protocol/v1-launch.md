@@ -113,6 +113,15 @@ Request `data`:
 | `oneShot` | Optional boolean, default off. `true` requires explicit `agent: "copilot"`, a non-empty flattened prompt and a new session (no `resume` or `transfer`); `fleetName` and configured `extraArgs` are refused before starting a process. A completed turn may never be listed for naming. Runs `-p` with `--no-ask-user` instead of `-i`, so the CLI exits after its turn. Send only when that agent advertises `oneShot: true`. This launch mode is separate from the roster's `sessionRole` and grants no ending authority |
 | `displayRole` | Optional explicit launcher claim: `lead`, `builder`, `reviewer` or `helper`, only on a new session (not resume/transfer). Also accepted by native `fleet.launch` grant input. This opts into relay-visible display metadata when fleet sharing is on. Same-session resume/restore keeps agreeing host-recorded metadata; no successor inherits it. Unknown/legacy sessions stay unknown. Separate from `sessionRole`, `role` and `coordinatorRole`: never grants lifecycle, routing, holder or launch authority |
 | `attachments` | Optional, for an agent with `attachments`: files the same device sent with `attachment.start` and `attachment.chunk` first, at most 10, as for a reply ([Attachments](v1-sessions.md#attachments)) |
+| `claim` | Optional opaque string, 1-200 characters without control characters. Accepted by local agent and native grant launches and stored on the principal-scoped request record. No claim reservation, uniqueness or authority is implemented yet |
+| `endWhenIdle` | Optional boolean, stored only on that record. It does not enable idle ending, authorize ending or change the launch |
+| `queueDeadline`, `followingDeadline` | Optional complete timestamps, stored only on that record; no queue, following timeout, abort or restart behavior changes yet |
+
+These staged fields also belong to native grant input version 1; unknown fields
+still refuse. Omitted fields preserve the existing binding. `displayRole` keeps its
+existing display behavior and is now retained on the request record too. The store
+retains metadata, never prompt text; this does not implement protected pending intent.
+For waiting on a local record, see [`launch.watch`](local-pipe.md#launchwatch).
 
 Friendly names remain in the existing host-local `fleet-names.json`, never imported
 from a workspace title or `workspace.yaml`. A same-session resume retains that
@@ -136,7 +145,7 @@ host also refuses a prompt that does not fit the agent's command line on that ma
 256 bytes; `model`, `effort` and `context` must look like an agent's own values (letters,
 digits, `.` `_` `-` `:` `[` `]`, not starting with `-`), since they reach a command line. A `role` is letters, digits and hyphens, not starting with a hyphen, at most 64.
 
-Result: `{ "outcome", "reason", "session", "launched" }`:
+Result: `{ "outcome", "reason", "code", "session", "launched" }`:
 
 | `outcome` | Meaning | Started? |
 |---|---|---|
@@ -153,6 +162,29 @@ context, permissions, transfer }`, where `cwd` is where the agent starts (a new 
 isolated workspace, with `worktree: true`), and `transfer`, for a session brought from another
 machine, is `{ from, session, bytes }` with `resume` its new id here. A client treats an outcome it does not know as
 `unconfirmed`: something may have started.
+
+When the process starter throws, `failed` also carries an optional machine-readable
+`code` alongside the human `reason`. This does not change successful launches or
+their serialized result; `code` is omitted when unset. The startup codes are:
+
+| `code` | Cause |
+|---|---|
+| `executableNotFound` | The starter reported a missing executable (Win32 error 2 or `FileNotFoundException`) |
+| `pathNotFound` | The starter reported a missing path or invalid directory (Win32 error 3/267 or `DirectoryNotFoundException`) |
+| `accessDenied` | The starter reported access denied (Win32 error 5 or `UnauthorizedAccessException`) |
+| `processStartFailed` | Another startup exception, including an unsuccessful console handshake; no more specific cause is known |
+
+On Windows the host directly creates the console bootstrap. An error creating the
+agent inside that bootstrap currently reaches the host as a failed pipe handshake,
+so it gets `processStartFailed`, not a reconstructed native cause. Agent-facing
+replay retains its existing redaction and omits `code` as well as detailed reasons.
+
+These codes, their human detail and the startup failure diagnostic never use
+exception messages, file names, prompts or credentials. A code is not a retry
+instruction. Other failures may still have no code; clients must continue to
+handle their outcome and reason. This applies to the existing host launch result,
+not the separate durable native launch status/replay contract being designed in
+[the native launcher proposal](https://github.com/danswett/agent-bridge/pull/5313).
 
 For `oneShot: true`, `launched.oneShot` is `true`. A fresh, readable transcript
 showing this session's own activity since process start, with no open question or

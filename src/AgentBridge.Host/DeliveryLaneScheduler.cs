@@ -7,7 +7,7 @@ namespace AgentBridge.Host;
 internal enum DeliveryClass { Owner, System, Agent }
 internal enum LaneResult { Waiting, HandedOff, Unconfirmed }
 // Why the lane is telling anyone: a closed set, so a consumer never reads the reason text to decide (S5).
-internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority }
+internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority, TargetEnded }
 
 internal sealed record LaneNotice(string Target, DeliveryHeader Item, string Reason, DeliveryNoticeCause Cause = DeliveryNoticeCause.Unknown) { public string From => "system"; }
 
@@ -56,6 +56,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
                 Priority = urgent ? "urgent" : header.Priority == "fyi" ? "fyi" : "normal" }, body);
             _ = DeliveryEnvelope.Format(header with { Seq = "q1" }, body);
             if (!sessions.TryGetValue(session, out var lanes)) { sessions[session] = lanes = new(); }
+            if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { NoteReadiness(session, (null, null), ready: true); }
             Record(session, header, body, DeliveryState.Enqueued);
             (urgent ? lanes.Urgent : lanes.Queueable).Add(new(header, body, sender, sender == DeliveryClass.Agent ? granted : null, preview));
             return true;
@@ -96,7 +97,9 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
                     var lane = lanes.Urgent.Count > 0 ? lanes.Urgent : lanes.Queueable;
                     if (lane.Count == 0) { return LaneResult.Waiting; }
                     var box = screen(session);
-                    if (box.Empty != true || box.Idle is null || lane == lanes.Queueable && box.Idle != true)
+                    var ready = box.Empty == true && box.Idle is not null && (lane != lanes.Queueable || box.Idle == true);
+                    NoteReadiness(session, box, ready);
+                    if (!ready)
                     { return LaneResult.Waiting; }
                     item = lane.OrderBy(i => lane == lanes.Urgent ? (int)i.Sender : 0).First();
                     try { item = item with { Header = journal.ReserveHandoff(session, item.Header, item.Body, lane == lanes.Urgent ? 'u' : 'q') }; }
