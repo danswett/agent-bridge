@@ -17,7 +17,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     {
         public Task Flight = Task.CompletedTask;
         public ITimer? Timer;
-        public bool Dirty, Removed, Running;
+        public bool Dirty, Running;
         public int Delay = 250, Epoch;
     }
     // Session discovery lives for the host run: replacing a pump or toggling the flag cannot clear its latches.
@@ -38,6 +38,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
             if (run.Owner is not null) { throw new InvalidOperationException("The host already owns a lane pump."); }
             run.Owner = this;
         }
+        lane.ObservePump(() => { lock (run.Sync) { return !stopping && !run.Uncertain; } });
         lane.Offered += Wake; lane.Notices += Notice; source.Changed += Changed;
         if (!startHeld) { Start(); }
     }
@@ -59,7 +60,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     }
     bool Current(string session, Slot slot)
     {
-        lock (run.Sync) { return !stopping && !run.Uncertain && !slot.Removed && !run.Unconfirmed.Contains(session); }
+        lock (run.Sync) { return !stopping && !run.Uncertain && !run.Unconfirmed.Contains(session); }
     }
     public void Wake(string session)
     {
@@ -69,7 +70,6 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         {
             if (stopping || run.Uncertain || run.Unconfirmed.Contains(session)) { return; }
             if (!slots.TryGetValue(session, out var slot)) { slots[session] = slot = new(); }
-            if (slot.Removed) { return; }
             Cancel(slot); slot.Dirty = true; slot.Delay = 250;
             if (!slot.Running) { Start(session, slot); }
         }
@@ -79,17 +79,13 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         lock (run.Sync)
         {
             if (!started || stopping) { return; }
-            if (slots.TryGetValue(change.Id, out var slot))
-            {
-                slot.Removed = change.Kind == SessionChangeKind.Removed;
-                if (slot.Removed) { Cancel(slot); slot.Dirty = false; }
-            }
         }
         if (change.Kind != SessionChangeKind.Removed)
         {
             if (!lane.Initialized) { foreach (var target in lane.RecoverTargets()) { Wake(target); } }
-            Wake(change.Id);
         }
+        // Removal wakes the final journaled refusal; it must not abandon accepted pending work.
+        Wake(change.Id);
     }
     void Notice(LaneNoticeEvent notice) { if (notice.JournalUncertain) { Stop(true); } }
     void Start(string session, Slot slot)

@@ -1991,20 +1991,8 @@ public sealed class AnswerFlowTests : IAsyncLifetime
 
     static readonly string TallMessage = string.Join("\n", Enumerable.Range(1, 12).Select(n => $"{n}. {TallParagraph}"));
 
-    static List<string> TallScreen()
-    {
-        List<string> rows = [" [Current]  Sessions   Issues   Pull requests   Gists", ""];
-        foreach (var n in Enumerable.Range(4, 9))
-        {
-            var line = $"{n}. {TallParagraph}";
-            var cut = n < 10 ? "asks, so" : "asks,";
-            var end = line.IndexOf(cut, StringComparison.Ordinal) + cut.Length;
-            rows.AddRange([$" {line[..end]}", $" {line[end..].TrimStart(' ')}"]);
-        }
-        rows.AddRange(["", " [Which approach]  Proceed now   Notes", "", " Which approach:", " \u276F first", "   second", "   third", "",
-            " \u2191/\u2193 select \u00B7 enter accept \u00B7 tab next \u00B7 ctrl+d decline \u00B7 esc cancel", new string('\u2500', 120)]);
-        return rows;
-    }
+    static List<string> TallScreen() =>
+        [.. File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "fixtures", "screens", "copilot-tall-form.txt"))];
 
     async Task AskTallAsync(string firstTitle = "Which approach") => await AskFieldsAsync(new
     {
@@ -2014,19 +2002,18 @@ public sealed class AnswerFlowTests : IAsyncLifetime
     }, 3, new { approach = "second", proceed = true, notes = "Go" }, TallMessage);
 
     [Fact]
-    public async Task A_form_taller_than_the_sessions_window_gets_no_key_and_is_named_as_too_tall_for_the_machine()
+    public async Task A_form_taller_than_the_sessions_window_is_answered_using_its_event_stream()
     {
         await AskTallAsync();
-        injector.Screen = TallScreen;
+        injector.Screen = () => Enters() == 0 ? TallScreen()
+            : FieldsScreen(["approach", "proceed", "notes"], message: TallMessage, labels: ["Which approach", "Proceed now", "Notes"]);
         Assert.Equal(30, TallScreen().Count);
         var ch = await OpenAsync();
 
         var (outcome, reason) = await AnswerAsync(ch, new { approach = "second", proceed = true, notes = "Go" }, question: "q2");
 
-        Assert.Equal("refused", outcome);
-        Assert.Contains($"This question is taller than the session window, so {Product.Name} cannot check it. Make the window taller, or answer it at the machine.", reason);
-        Assert.Empty(injector.Attempts);
-        Assert.Contains("check=tall@", await AttemptLineAsync());
+        Assert.Equal(("delivered", (string?)null), (outcome, reason));
+        Assert.Equal(3, Enters());
     }
 
     [Fact]
@@ -2041,7 +2028,7 @@ public sealed class AnswerFlowTests : IAsyncLifetime
         Assert.Equal("refused", outcome);
         Assert.Contains("no longer showed the question's form", reason);
         Assert.Empty(injector.Attempts);
-        Assert.Contains("check=heading", await AttemptLineAsync());
+        Assert.Contains("check=field-heading", await AttemptLineAsync());
     }
 
     [Fact]

@@ -1,5 +1,12 @@
 # Agent launch scope: ask-only launches by agents, with an hourly cap and an audit (#1403)
 
+**Fleet exception superseded, December 1, 2026, 21:35/21:40 PT:**
+the dispatcher/per-process-grant fleet proposal below is historical.
+[Standing role launch and fenced succession](fleet-launch-by-role.md), tracked in
+[5054](https://github.com/danswett/agent-bridge/issues/5054), is the new fleet direction.
+Ordinary non-fleet agent restrictions remain; no replacement path is available
+merely because this design changed, and existing runtime refusals must not be bypassed.
+
 **Status: design for the owner's sign-off. No code changes with this note.** Slice 2a of the
 Home Assistant retirement epic (#1396). It decides what slices 2b (#1404), 2c (#1413) and 2d
 (the fleet repository's #106) build. It narrows [agent-principals.md](agent-principals.md) §3 and §5
@@ -91,9 +98,10 @@ with stricter checks for the agent principal. That follows the one-client-protoc
 | `read+reply` | the above, `session.reply`, `agent.send` | a session a person grants it to |
 | `read+reply+launch` | the above, `session.launch` under §3's rules | a session a person grants it to, on a machine with agent launch on |
 
-The four scope names exist in `AgentPrincipals` and are stored by `AgentCredentials`.
-Today `LaunchService.StartAsync` calls credential `Prepare` with `read`;
-this proposal adds the launch-scope check.
+**Built (#4460):** the app's per-launch "May start agents" tick sends `agentScope: read+reply+launch`.
+`LaunchService.StartAsync` checks the combined machine switches immediately before `AgentCredentials.PrepareScoped`
+mints that scope at depth 0 for a person's new supported session. Without the tick it uses `Prepare` (`read`).
+This grants no lane isolation: `agents.resume.roles` stays unset/empty until trusted own-lane enforcement exists.
 
 **Who grants it.** Two keys, both needed:
 * **Machine switch:** `agents.launch.enabled` in that machine's `config.json`, **default
@@ -106,11 +114,12 @@ this proposal adds the launch-scope check.
   launch in v1**: their permission mode is unknown (agent-principals.md §5.3), so adoption gives
   at most `read+reply`.
 
-**Turning it off.** With the switch off, the next agent grant launch this machine receives is refused: the gate reads the
+**Turning it off.** With the switch off, new scoped credential issuance and the next agent grant launch this machine receives are refused: the gate reads the
 file on every check. An agent's pipe launch with no grant is refused whatever the switch says. Script fleet launches and
 Home Assistant launches, an agent's presses included, do not read this switch. Nor does a grant launch an agent here sends
 to another machine: the sender reads neither this switch nor `agents.enabled`, and the receiving machine applies its own
-(such a launch needs a `read+reply+launch` credential, which the host issues to no session today).
+(such a launch needs a `read+reply+launch` credential, which a person's new supported session can receive through the tick).
+The switch does not re-scope live credentials. `fleet.resume` does not read it, so it is not a resume revocation barrier.
 `agent-bridge-host agents revoke <session>`
 removes that session's credential altogether, not only its launch scope; it does not stop the running session.
 `agents.enabled: false` refuses, on this machine: agent grant launches it receives, script fleet launches, `scripts grant-fleet`, `grants issue`,
@@ -551,6 +560,14 @@ each append, fully once a day, and cached: a status call never re-reads the log.
 edited or removed line. It does not stop a same-user program rewriting the whole file, which is
 the accepted same-user limit (agent-principals.md §1.3).
 
+Chain-only verification memoizes both streams independently within each of at most
+64 audit folders, evicting one older folder at capacity. Reuse still hashes the
+proven byte prefix and checks the entering chain state. Warm-append chain-row
+counts exclude retention: an eligible old day held by an unsealed run can still
+make `ScanRuns` reparse both streams under the append lock on every append.
+The sampled `fleet.list slow` line diagnoses slow calls, not live p50/p99:
+calls below 250 ms and durations suppressed by its 10-second limit are absent.
+
 **Reading it:** the app's agent activity view (later) and `agent-bridge-host audit --action
 session.launch --outcome <outcome> --since <time>`. Each launch writes two lines (`reserved`, then
 its outcome), so the evidence filters by outcome: on the four machines together, `--outcome
@@ -717,8 +734,8 @@ Each has a recommended default; the summary's list is the same.
 5. Cross-machine: this machine only until #55, with a central dispatcher and a launcher on
    each machine for the fleet **(recommended)**; or extend the temporary own-account mode to
    launch now.
-6. Sessions agents start: read only, no launch, agents cannot resume **(recommended)**. A later host operation, `fleet.resume`
-   ([agent-resume.md](agent-resume.md)), is the one designed exception; no session can use it today.
+6. Sessions agents start: read only, no launch, agents cannot resume **(recommended)**. `fleet.resume`
+   ([agent-resume.md](agent-resume.md)) is the built exception, held off by unset/empty `agents.resume.roles` until trusted own-lane enforcement exists.
 7. Audit: launches in their own file, 30 days or 16 MiB per machine, no prompt text
    **(recommended)**; or keep prompts too.
 8. Ask-only in v1 means no bypass flag, no extra arguments, no Agency and no agent project

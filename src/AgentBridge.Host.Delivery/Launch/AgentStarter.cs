@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
 using AgentBridge.Host.Delivery.Windows;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host.Delivery.Launch;
 
@@ -21,6 +22,13 @@ internal static class ConsoleStartup
     public readonly record struct Shape(int Flags, short Show);
 
     public static Shape For(bool hidden) => new(UseShowWindow, hidden ? Hide : ShowNormal);
+
+    public static ConsoleGeometry Size(short largestColumns, short largestRows, short columns, short rows)
+    {
+        var width = (short)Math.Min(160, (int)largestColumns);
+        var height = (short)Math.Min(50, (int)largestRows);
+        return new(Math.Max(columns, width), Math.Max(rows, height), 0, 0, (short)(width - 1), (short)(height - 1));
+    }
 
     internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden, SessionJobCaps? Caps);
 
@@ -140,6 +148,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
                 var shape = ConsoleStartup.For(client.Hidden);
                 var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
                 ShowWindow(GetConsoleWindow(), shape.Show);
+                SizeConsole();
                 if (!SetConsoleTitleW(client.Application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
                 if (client.Caps is not null) { job = new SessionJob(client.Caps); }
                 var extended = new StartupInfoEx { Startup = info, Attributes = job?.Attributes ?? 0 };
@@ -169,6 +178,31 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
             job?.Dispose();
             Console.CancelKeyPress -= SessionConsole.KeepAlive;
         }
+    }
+
+    static void SizeConsole()
+    {
+        using var screen = CreateFileW("CONOUT$", 0xC0000000, 3, 0, 3, 0, 0);
+        if (!ConsoleSizeResult(!screen.IsInvalid, "open output")) { return; }
+        if (!ConsoleSizeResult(GetConsoleScreenBufferInfo(screen, out var before), "read buffer")) { return; }
+        var largest = GetLargestConsoleWindowSize(screen);
+        if (largest.X <= 0 || largest.Y <= 0)
+        {
+            Console.Error.WriteLine("session console sizing failed: largest window size is unavailable");
+            return;
+        }
+        var target = ConsoleStartup.Size(largest.X, largest.Y, before.Size.X, before.Size.Y);
+        // Preserve larger buffers, so only the window can shrink; buffer growth always goes first.
+        if ((target.Columns != before.Size.X || target.Rows != before.Size.Y)
+            && !ConsoleSizeResult(SetConsoleScreenBufferSize(screen, new Coord { X = target.Columns, Y = target.Rows }), "grow buffer")) { return; }
+        var window = new SmallRect { Left = target.Left, Top = target.Top, Right = target.Right, Bottom = target.Bottom };
+        ConsoleSizeResult(SetConsoleWindowInfo(screen, true, ref window), "set window");
+    }
+
+    static bool ConsoleSizeResult(bool success, string operation)
+    {
+        if (!success) { Console.Error.WriteLine($"session console sizing failed: {operation}, Win32 {Marshal.GetLastWin32Error()}"); }
+        return success;
     }
 
     sealed class ProcessWait : WaitHandle
@@ -322,6 +356,36 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateProcessW(string? application, StringBuilder commandLine, nint processAttributes, nint threadAttributes, bool inheritHandles,
         uint flags, nint environment, string? currentDirectory, ref StartupInfoEx startupInfo, out ProcessInformation processInformation);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Coord { public short X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SmallRect { public short Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ScreenBufferInfo
+    {
+        public Coord Size, Cursor;
+        public ushort Attributes;
+        public SmallRect Window;
+        public Coord MaximumWindowSize;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, nint security, uint disposition, uint flags, nint template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetConsoleScreenBufferInfo(SafeFileHandle output, out ScreenBufferInfo info);
+
+    [DllImport("kernel32.dll")]
+    static extern Coord GetLargestConsoleWindowSize(SafeFileHandle output);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetConsoleScreenBufferSize(SafeFileHandle output, Coord size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetConsoleWindowInfo(SafeFileHandle output, bool absolute, ref SmallRect rectangle);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateProcessW(string? application, StringBuilder commandLine, nint processAttributes, nint threadAttributes, bool inheritHandles,

@@ -12,9 +12,14 @@ namespace AgentBridge.Host;
 
 public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, string Name, string Workspace, string Agent,
     string? Target = null, string? Model = null, string? LaunchProfile = null, string? Effort = null, string? Context = null,
-    string? Permissions = null, bool Isolated = false, string? Prompt = null, string? DisplayRole = null);
+    string? Permissions = null, bool Isolated = false, string? Prompt = null, string? DisplayRole = null,
+    string? Claim = null, bool? EndWhenIdle = null, DateTimeOffset? QueueDeadline = null, DateTimeOffset? FollowingDeadline = null);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
-    bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null);
+    bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Target { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? PlacementReason { get; init; }
+}
 internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject Subject, string Binding,
     GrantDocument? Grant = null, LaunchRequest? Request = null, LaunchOptions? Offered = null, FleetLaunchReceipt? Replay = null,
     GrantCaps? Caps = null)
@@ -49,7 +54,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
             || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
             || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
-            || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null)
+            || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null
+            || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim }) is not null)
         { throw new FleetLaunchDenied("bad-argument"); }
         return input;
     }
@@ -86,7 +92,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         return context with { Caps = effective.Caps, Request = new LaunchRequest { Request = input.Request.ToString("D"), Agent = input.Agent,
             Workspace = input.Workspace, FleetName = input.Name, Model = effective.Model, Effort = effective.Effort,
             Context = effective.Context, Profile = input.Agent == "agency" ? effective.Profile : null,
-            Permissions = effective.Permission, Prompt = input.Prompt, DisplayRole = input.DisplayRole } };
+            Permissions = effective.Permission, Prompt = input.Prompt, DisplayRole = input.DisplayRole, Claim = input.Claim,
+            EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline, FollowingDeadline = input.FollowingDeadline } };
     }
     EffectiveLaunch Evaluate(FleetLaunchContext context, string session)
     {
