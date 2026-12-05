@@ -442,8 +442,10 @@ public class DriverTests
         Assert.Equal(UserMessageFrom.Agent, source.Get(Id)!.Activity.UserMessageFrom);
     }
 
-    [Fact]
-    public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message(bool completeReply)
     {
         using var f = new Fixture();
         var drivers = new SessionDrivers();
@@ -454,13 +456,28 @@ public class DriverTests
         await source.RefreshAsync();
         var driver = drivers.For(Id);
         var failed = driver.ArmAgent(f.Time.GetUtcNow(), Principal, "not sent", "failed");
-        driver.ArmAgent(f.Time.GetUtcNow(), Principal, "delivered", "newer");
-        driver.Restore(failed.Before, failed.Generation);
+        var newer = driver.ArmAgent(f.Time.GetUtcNow(), Principal, "delivered", "newer");
+        var pending = driver.PendingAt;
+        if (completeReply) { driver.CompleteReply(failed.Generation, null); }
+        else { driver.Restore(failed.Before, failed.Generation); }
+        Assert.Equal(newer.Generation, driver.Generation);
+        Assert.Equal(pending, driver.PendingAt);
         Fixture.Append(events, Copilot.User("not sent", 10), Copilot.User("delivered", 11));
         await source.RefreshAsync();
         var history = await source.HistoryAsync(Id, null, 20);
         Assert.Null(history.Turns![1].Prompt!.From);
         Assert.Equal((UserMessageFrom.Agent, "newer"), (history.Turns[2].Prompt!.From, history.Turns[2].Prompt!.Label));
+    }
+
+    [Fact]
+    public void Successful_reply_completion_cannot_renew_the_same_generations_arm()
+    {
+        var driver = new SessionDrivers().For(Id);
+        var generation = driver.ArmDriver(SessionDrivers.Agent, Fixture.T0, Principal, words: "queued");
+        var completed = Fixture.T0.AddSeconds(1);
+        driver.CompleteReply(generation, completed);
+        driver.CompleteReply(generation, completed.AddMinutes(11));
+        Assert.Equal(completed, driver.PendingAt);
     }
 
     // Read again from the start (the file was replaced), a Codex prompt now before the parsed window

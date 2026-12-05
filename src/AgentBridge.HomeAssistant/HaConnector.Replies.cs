@@ -678,6 +678,9 @@ public sealed partial class HaConnector
             try { outcome = await send(token); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { outcome = (new ReplyResult(AnswerOutcome.Unconfirmed, "the host stopped while the reply was being delivered"), false); }
             catch (Exception e) { outcome = (new ReplyResult(AnswerOutcome.Unconfirmed, $"delivery failed: {e.GetType().Name}"), false); }
+            // A paused or refused HA connection may not drain notifications for hours.
+            if (outcome.Result.Outcome is not (AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed))
+            { drive.CompleteReply(generation, null); }
             replies.Enqueue(new ReplyDone(number, sessionId, shown, box, text, images, drive, generation, outcome.Result, outcome.Failed, rid, sender));
         }, CancellationToken.None);
         Track(task);

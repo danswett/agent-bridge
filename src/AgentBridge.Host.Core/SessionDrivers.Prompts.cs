@@ -14,6 +14,7 @@ public sealed partial class SessionDriver
     readonly HashSet<string> seenPrompts = new(StringComparer.Ordinal);
     readonly Queue<string> seenPromptOrder = new();
     readonly Dictionary<string, (bool IsAgent, string? Label)> promptAttributions = new(StringComparer.Ordinal);
+    long completedReply;
 
     void ExpectPrompt(long nextGeneration, DateTimeOffset now, string? words, string? label)
     {
@@ -33,7 +34,11 @@ public sealed partial class SessionDriver
         lock (gate)
         {
             if (pending is null) { expectedPrompts.RemoveAll(p => p.Generation == generation); }
-            if (this.generation == generation && pendingAt is not null) { pendingAt = pending; }
+            if (this.generation == generation && pendingAt is not null && (pending is null || completedReply != generation))
+            {
+                pendingAt = pending;
+                completedReply = generation;
+            }
         }
     }
 

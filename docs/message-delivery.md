@@ -37,6 +37,9 @@ turn id, so distinct close-together replies to a busy session retain their own s
 Only one expectation matching one prompt is attributed; duplicate or overlapping word matches
 are consumed without attribution. Native non-agent origins are never overwritten. Failed-send
 rollback, including a failed pre-delivery publish, targets that send's original driver and generation.
+Definite delivery failure cancels its expectation before queuing the HA notification, even while
+HA is paused or unavailable; delivered and unconfirmed expectations remain. Successful completion
+sets the arm timestamp once per generation, so a failed notification publish cannot renew it on retry.
 Complete transcript text requires a whole-word/attachment match; display truncation cannot
 override a raw mismatch. If a refresh discards prompt evidence beyond the bounded buffer,
 pending expectations are invalidated once for that batch. Delayed box words retain their own send generation.
