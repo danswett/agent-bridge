@@ -306,7 +306,7 @@ Land inert layers first; no slice enables recovery through a partial contract.
    permission to synthesize them. No separate keeper timer or transcript scan.
 5. **Protected relay escrow service, 250-350 WHOLE.** New
    `src/AgentBridge.Relay/KeeperClearEscrow.cs` and
-   `tests/AgentBridge.Relay.Tests/KeeperClearEscrowTests.cs`; existing
+   `tests/AgentBridge.Transport.Tests/KeeperClearEscrowTests.cs`; existing
    `docs/protocol/blobs.md`. Build the account-scoped durable ciphertext/
    locator/reservation contract and person-recipient key-custody acknowledgements.
    Test commit acknowledgement before deletion, node departure, account/recipient
@@ -315,7 +315,7 @@ Land inert layers first; no slice enables recovery through a partial contract.
 6. **Whole-draft preservation, 250-350 WHOLE.** New
    `src/AgentBridge.Host/KeeperClearRecoveryStore.cs` and
    `tests/AgentBridge.Host.Tests/KeeperClearRecoveryStoreTests.cs`; existing
-   `src/AgentBridge.Transport/BlobTransfer.cs`. Define a narrow adapter to the
+   `src/AgentBridge.Transport/Blobs.cs`. Define a narrow adapter to the
    prerequisite protected durable escrow service, not a new attachment-ticket
    store. That service must retain account-scoped encrypted escrow, locators,
    reservations and person key-custody acknowledgements independently of a node;
