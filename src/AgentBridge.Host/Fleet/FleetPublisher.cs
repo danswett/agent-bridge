@@ -28,7 +28,7 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
-        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes)
+        bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsAwaitingAnswer = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -60,13 +60,16 @@ public sealed class FleetPublisher(ISessionSource source, string machine, Func<s
                     var id = node["agent_bridge_".Length..];
                     var displayName = name?.Invoke(s.Id)?.Trim();
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
+                    var form = s.Status != SessionStatus.Ending && s.Question is { Kind: QuestionKind.Form } ? s.Question : null;
                     return (id, new
                     {
                         id, node, name = displayName is not null && FleetNames.IsValidName(displayName) ? displayName : null,
                         sessionId = relaySupportsSessionId ? FleetSessionId.ForNode(s.Id, node) : null,
                         sessionRole = relaySupportsSessionRole ? SessionRoles.Known(sessionRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
                         displayRole = relaySupportsDisplayRole ? DisplayRoles.Known(displayRole?.Invoke(s.Id, source.ProcessOf(s.Id))) : null,
-                        state = s.Status, since = s.StatusSince,
+                        state = form is not null ? (relaySupportsAwaitingAnswer ? RegistrySessionStates.AwaitingAnswer : "waiting")
+                            : JsonNamingPolicy.CamelCase.ConvertName(s.Status.ToString()),
+                        since = form?.AskedAt ?? s.StatusSince,
                         startedAt = source.ProcessOf(s.Id) is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),

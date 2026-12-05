@@ -21,19 +21,17 @@ public sealed partial class FleetList
         if (data.TryGetProperty("state", out var value))
         {
             state = value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-            if (!DiscoveryState(state))
-            { throw new InvalidOperationException("refused: fleet.find displayRole state must be working, waiting, idle or ending"); }
+            if (!RegistrySessionStates.IsKnown(state))
+            { throw new InvalidOperationException("refused: fleet.find displayRole state must be working, waiting, idle, ending or awaitingAnswer"); }
         }
         var content = data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "content";
         return new(known, state, content);
     }
 
-    static bool DiscoveryState(string? state) => state is "working" or "waiting" or "idle" or "ending";
-
     object Discover(FleetRosterSnapshot snapshot, DiscoveryFilter filter)
     {
         var (sessions, machines) = Project(snapshot.Machines, filter.WithNames, (time ?? TimeProvider.System).GetUtcNow());
-        var candidates = sessions.Where(s => s.MachineOnline && s.DisplayRole == filter.DisplayRole && DiscoveryState(s.State)
+        var candidates = sessions.Where(s => s.MachineOnline && s.DisplayRole == filter.DisplayRole && RegistrySessionStates.IsKnown(s.State)
             && (filter.State is null || s.State == filter.State)
             && !(s.Evidence?.Copy().TryGetValue("stale", out var stale) == true && stale.ValueKind == JsonValueKind.True))
             .OrderBy(s => s.Node, StringComparer.Ordinal).ThenBy(s => s.Machine, StringComparer.Ordinal)

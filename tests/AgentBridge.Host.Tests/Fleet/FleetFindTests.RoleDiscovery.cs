@@ -60,16 +60,28 @@ public sealed partial class FleetFindTests
     [InlineData("working", 1)]
     [InlineData("waiting", 0)]
     [InlineData("ending", 1)]
+    [InlineData("awaitingAnswer", 1)]
     public async Task Display_role_discovery_applies_the_exact_optional_state(string state, int expected)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var row = new FleetSession(Node, "Builder", "idle", Started, DisplayRole: "builder");
         var result = await Find(Op(DiscoveryMachine("a", row,
-            row with { Node = "working", State = "working" }, row with { Node = "ending", State = "ending" })),
+            row with { Node = "working", State = "working" }, row with { Node = "ending", State = "ending" },
+            row with { Node = "question", State = "awaitingAnswer" })),
             new { displayRole = "builder", state });
         var candidates = result.GetProperty("candidates").EnumerateArray().ToArray();
         Assert.Equal(expected, candidates.Length);
         Assert.All(candidates, c => Assert.Equal(state, c.GetProperty("state").GetString()));
+        Assert.False(result.TryGetProperty("session", out _));
+    }
+
+    [Fact]
+    public async Task Display_role_discovery_without_a_state_filter_keeps_awaiting_answer_candidates()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var row = new FleetSession(Node, "Builder", "awaitingAnswer", Started, DisplayRole: "builder");
+        var result = await Find(Op(DiscoveryMachine("a", row)), new { displayRole = "builder" });
+        Assert.Equal("awaitingAnswer", Assert.Single(result.GetProperty("candidates").EnumerateArray()).GetProperty("state").GetString());
         Assert.False(result.TryGetProperty("session", out _));
     }
 
@@ -97,6 +109,7 @@ public sealed partial class FleetFindTests
     [InlineData("{\"displayRole\":null}")]
     [InlineData("{\"displayRole\":42}")]
     [InlineData("{\"displayRole\":\"builder\",\"state\":\"Idle\"}")]
+    [InlineData("{\"displayRole\":\"builder\",\"state\":\"AwaitingAnswer\"}")]
     [InlineData("{\"displayRole\":\"builder\",\"state\":null}")]
     [InlineData("{\"displayRole\":\"builder\",\"sessionId\":\"agent_bridge_1234567890abcdef\"}")]
     [InlineData("{\"displayRole\":\"builder\",\"name\":\"Builder\"}")]
