@@ -8,7 +8,7 @@ using AgentBridge.Transport;
 namespace AgentBridge.Host.Fleet;
 
 // Opt-in paging (docs/protocol/agent-operations.md): the unpaged reply is one message, so a large
-// fleet stops fitting it. One roster read is cut into whole machines and held for the connection.
+// fleet stops fitting it. One roster read is cut into bounded pages and held for the connection.
 public sealed partial class FleetList
 {
     // Under SecureChannel.MaxMessageBytes with room to spare, counted as the whole response.
@@ -66,22 +66,29 @@ public sealed partial class FleetList
         page with { Machines = page.Machines.Zip(ProjectMachines(snapshot.Machines, (time ?? TimeProvider.System).GetUtcNow()),
             (kept, current) => kept with { Health = current.Health is null ? null : kept.Health?.Fresh((time ?? TimeProvider.System).GetUtcNow()) }).ToList() };
 
-    // Whole machines in the unpaged order. A machine too big to share a page gets one to itself.
+    // Keep fitting machines whole; split only oversized machines, retaining the unpaged order.
     internal static IReadOnlyList<Page> Pack(string id, IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now)
     {
         var (sessions, machines) = Project(roster, withNames, now);
         // Sized with the widest numbers and cursor, so filling them in later cannot grow a page.
         var widest = new PageInfo(id, int.MaxValue, int.MaxValue, int.MaxValue, Cursor(id, int.MaxValue));
         var budget = PageBytes - ProtocolJson.ByteCount(new { re = long.MinValue, ok = true, result = (object)new Page([], machines, widest) });
+        if (budget < 0) { throw new InvalidOperationException("refused: fleet.list page machine summaries exceed the response budget"); }
         var cut = new List<List<FleetListSession>> { new() };
         var used = 0;
-        foreach (var machine in sessions.GroupBy(s => s.Machine, StringComparer.Ordinal))
+        void Append(List<FleetListSession> rows, int bytes)
         {
-            // JSON array contents concatenate with one comma; serialize each machine only once.
-            var bytes = ProtocolJson.ByteCount(machine.ToList()) - 2;
+            if (bytes > budget) { throw new InvalidOperationException("refused: fleet.list page session exceeds the response budget"); }
             if (cut[^1].Count > 0 && (long)used + 1 + bytes > budget) { cut.Add([]); used = 0; }
             used += bytes + (cut[^1].Count > 0 ? 1 : 0);
-            cut[^1].AddRange(machine);
+            cut[^1].AddRange(rows);
+        }
+        foreach (var machine in sessions.GroupBy(s => s.Machine, StringComparer.Ordinal))
+        {
+            var rows = machine.ToList();
+            var bytes = ProtocolJson.ByteCount(rows) - 2;
+            if (bytes <= budget) { Append(rows, bytes); }
+            else { foreach (var row in rows) { Append([row], ProtocolJson.ByteCount(row)); } }
         }
         return cut.Select((rows, i) => new Page(rows, machines, new(id, i, cut.Count, sessions.Count, i + 1 < cut.Count ? Cursor(id, i + 1) : null))).ToList();
     }

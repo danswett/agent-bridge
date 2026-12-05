@@ -74,6 +74,8 @@ public sealed class FleetFieldObservedAtTests
     [InlineData("{\"state\":\"2026-12-05T20:00:00.000Z\",\"state\":\"2026-12-05T20:00:01.000Z\"}")]
     [InlineData("{\"state\":\"2026-12-05T20:00:00.000Z\",\"prompt\":\"private\"}")]
     [InlineData("{\"state\":\"2026-12-05T20:00:00.000Z\",\"name\":\"2026-12-05T20:00:00.000Z\"}")]
+    [InlineData("null,\"fieldObservedAt\":{\"state\":\"2026-12-05T20:00:00.000Z\"}")]
+    [InlineData("{\"state\":\"2026-12-05T20:00:00.000Z\"},\"fieldObser\\u0076edAt\":{\"state\":\"2026-12-05T20:00:00.000Z\"}")]
     public async Task Malformed_or_unbound_observations_refuse_the_whole_record(string observation)
     {
         await new FleetPublisher(source, "machine", time: time).PublishAsync(Put);

@@ -54,13 +54,13 @@ One message holds at most 65,519 bytes, so a large fleet's unpaged reply is refu
 
 Each reply is `sessions`, the full `machines` list, and `"page": { "snapshot", "index", "count", "rows", "next" }`.
 
-- `page: {}` takes one roster read and cuts it into pages of whole machines, in the unpaged order. A page is at most 60,000 bytes as a response; a machine too big for that gets a page to itself.
+- `page: {}` takes one roster read and cuts it into pages in the unpaged order. A page is at most 60,000 bytes as a response; fitting machines stay whole, while oversized machines split across pages. An individually oversized session or machine-summary list is refused explicitly.
 - `index` runs from 0 to `count - 1`. `rows` is the session total across all pages. `next` is the cursor for the following page, `null` on the last. An empty fleet is one page.
 - The host holds that snapshot for the connection for 15 seconds from the first page, so later pages retain the first page's rows and `include` projection. Each cursor request uses its own `fresh` flag (omitted means false), not the first page's: `fresh: true` refuses if the held view no longer matches the latest local registry/presence snapshots; it never fetches a new page snapshot. A page may be asked for again while the snapshot is held.
 - A cursor that is unknown, malformed, expired, from another connection or credential, or replaced by a newer `page: {}` is refused with `refused: fleet.list page ...`. So is a `page` that is not an object. A later page also fails the first read's account and messaging-mode checks, which discards the snapshot.
 - Each page call is authorized, audited and counted as a call.
 - A host that predates paging ignores `page` and answers unpaged: a reply with no `page` member is the whole list.
-- A client uses the list only when it has every page of one snapshot: the same `snapshot`, `count` and `rows`, each `index` in turn, no machine on two pages and `rows` sessions in all. Anything else is a failed read, not a shorter fleet.
+- A client uses the list only when it has every page of one snapshot: the same `snapshot`, `count` and `rows`, each `index` in turn and `rows` sessions in all. A machine may span pages; concatenate its session rows. Anything else is a failed read, not a shorter fleet.
 
 ## `fleet.find`
 

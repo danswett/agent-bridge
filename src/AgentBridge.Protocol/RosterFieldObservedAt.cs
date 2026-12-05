@@ -17,6 +17,7 @@ public sealed record RosterFieldObservedAt(DateTimeOffset State,
     public static RosterFieldObservedAt? Read(JsonElement row)
     {
         if (!row.TryGetProperty("fieldObservedAt", out var fields)) { return null; }
+        if (row.EnumerateObject().Count(p => p.NameEquals("fieldObservedAt")) > 1) { throw new InvalidDataException("duplicate field observations"); }
         if (fields.ValueKind != JsonValueKind.Object) { throw new InvalidDataException("invalid field observations"); }
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var times = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
