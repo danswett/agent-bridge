@@ -2469,6 +2469,7 @@ public sealed class AgentLiteDeliveryTests
     [InlineData(true, "separator")]
     [InlineData(true, "unconfirmed")]
     [InlineData(true, "unconfirmed-newer")]
+    [InlineData(true, "unconfirmed-next")]
     public async Task Lite_attribution_uses_the_full_raw_source_prompt_even_when_refresh_consumes_the_arm(bool batched, string change)
     {
         using var home = new global::Fixture();
@@ -2477,6 +2478,7 @@ public sealed class AgentLiteDeliveryTests
         global::Fixture.Append(events, Copilot.User("before", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
         home.Processes.Run(AgentKind.Copilot, 42);
         await using var source = home.Source(drivers: drivers);
+        drivers.For(Target).ArmLaunch(home.Time.GetUtcNow(), "before", resumed: false, "previous");
         await source.RefreshAsync();
         var f = new Fixture { Drivers = drivers,
             Outcome = change == "none" ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed };
@@ -2493,8 +2495,13 @@ public sealed class AgentLiteDeliveryTests
             source.RefreshAsync().GetAwaiter().GetResult();
             Assert.True(source.Get(Target)!.Activity.UserMessage!.Length < typed.Length);
             observedAgent = drivers.For(Target).PromptIsAgents;
-            if (change == "unconfirmed-newer")
+            if (change is "unconfirmed-newer" or "unconfirmed-next")
                 drivers.For(Target).ArmDriver(SessionDrivers.Agent, f.Clock.GetUtcNow(), "newer", "next", label: "newer");
+            if (change == "unconfirmed-next")
+            {
+                global::Fixture.Append(events, Copilot.TurnEnd(7), Copilot.User("next", 8), Copilot.TurnStart(9));
+                source.RefreshAsync().GetAwaiter().GetResult();
+            }
         };
         var body = new string('x', 2600) + "\nlegacy\tcontrols";
         using var lane = Composition(f);
@@ -2507,10 +2514,16 @@ public sealed class AgentLiteDeliveryTests
             await lane.Resolve().Scheduler!.DeliverNextAsync(Target);
         }
         Assert.Equal(change == "none" || change.StartsWith("unconfirmed", StringComparison.Ordinal), observedAgent);
-        Assert.Equal(change == "none", drivers.For(Target).PromptIsAgents);
+        var currentAgent = change is "none" or "unconfirmed-next";
+        Assert.Equal(currentAgent, drivers.For(Target).PromptIsAgents);
         if (change == "unconfirmed-newer") { Assert.Equal("newer", drivers.For(Target).Save().Label); }
+        var prompts = (await source.HistoryAsync(Target, null, 20)).Turns!.Select(t => t.Prompt!).ToArray();
         await source.RefreshAsync();
-        Assert.Equal(change == "none", source.Get(Target)!.Activity.UserMessageFrom == UserMessageFrom.Agent);
+        Assert.Equal(currentAgent, source.Get(Target)!.Activity.UserMessageFrom == UserMessageFrom.Agent);
+        Assert.Equal(UserMessageFrom.Agent, prompts[0].From);
+        Assert.Equal(change == "none", prompts[1].From == UserMessageFrom.Agent);
+        Assert.Equal(change == "none" ? drivers.For(Target).PromptSender.Label : null, prompts[1].Label);
+        if (change == "unconfirmed-next") { Assert.Equal((UserMessageFrom.Agent, "newer"), (prompts[2].From, prompts[2].Label)); }
     }
 
     [Fact]

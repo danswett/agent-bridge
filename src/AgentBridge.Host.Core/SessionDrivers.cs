@@ -28,6 +28,9 @@ public sealed class SessionDrivers
     // session's id. Raised on the caller's thread, after the change; a handler that throws is
     // ignored, so it cannot undo a press.
     public event Action<string>? Changed;
+    internal event Action<string, SessionDriver, long>? PromptRejected;
+
+    internal void RejectPrompt(string id, SessionDriver driver, long generation) => PromptRejected?.Invoke(id, driver, generation);
 
     // Set by the SessionSource that observes every session for this record, from the transcript
     // as it is read. Anyone else then only arms and reads: a second observer may hold an older
@@ -164,7 +167,12 @@ public sealed partial class SessionDriver
     // Display text captured with the send arm, not identity or the current driver's principal.
     public (bool IsAgent, string? Label) PromptSender
     {
-        get { lock (gate) { return agentPrompt is not null && agentPrompt == lastMessage ? (true, agentPromptLabel) : (false, null); } }
+        get { var sender = PromptAttribution; return (sender.IsAgent, sender.Label); }
+    }
+
+    internal (bool IsAgent, string? Label, long? Generation) PromptAttribution
+    {
+        get { lock (gate) { return agentPrompt is not null && agentPrompt == lastMessage ? (true, agentPromptLabel, agentPromptGeneration) : (false, null, null); } }
     }
 
     // A reply or a press of Send: shown at once, and armed for the prompt it is. With its words,
@@ -262,6 +270,7 @@ public sealed partial class SessionDriver
             }
             changed = promptChanged || before != ShownLocked();
         }
+        if (rejectConsumedPrompt && onlyAt is { } rejected) { owner.RejectPrompt(id, this, rejected); }
         if (changed) { owner.Raise(id); }
     }
 
@@ -320,6 +329,7 @@ public sealed partial class SessionDriver
                     if (driver == SessionDrivers.Agent && Matches(opening, full.Activity.UserMessage))
                     {
                         (agentPrompt, agentPromptLabel, awaitingAgentPrompt) = (Prompt(full, prompt), armedLabel, false);
+                        agentPromptGeneration = generation;
                     }
                     pendingAt = null;
                     openingPrompt = null;
