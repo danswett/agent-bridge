@@ -188,6 +188,100 @@ test('an old hosts missing reply identity keeps the legacy single streaming slot
   assert.deepEqual(shownParts(snapshot.turns.at(-1)).map((p) => p.text), ['Complete answer']);
 });
 
+async function refPages() {
+  let page = [];
+  let pending = null;
+  const store = new HistoryStore({ current: () => ({ client: {
+    capabilities: [HISTORY.capability],
+    history: async () => { await pending; return readHistoryResult({ turns: page }); },
+  } }) });
+  await store.open('h', ID);
+  return { store, page: (replies) => {
+    page = [{ id: turn(6), at: '2026-11-21T22:00:00Z', parts: replies.map(([id, text]) => ({
+      id, kind: 'response', text, at: '2026-11-21T22:00:01Z',
+    })) }];
+  }, delay: () => {
+    let release;
+    pending = new Promise((resolve) => { release = resolve; });
+    return release;
+  } };
+}
+
+for (const known of [false, true]) {
+test(`page adoption aligns repeated text with retained replies: predecessor known ${known}`, async () => {
+  const { store, page } = await refPages();
+  if (known) { page([['a', 'Done.']]); await store.open('h', ID); }
+  store.live('h', sayRef(null, 'First', 'r1'));
+  const live = sayRef(null, 'Done.', 'r2');
+  store.live('h', live);
+  page([['a', 'Done.'], ['b', 'First'], ['c', 'Done.'], ['d', 'Deferred']]);
+  await store.open('h', ID);
+  assert.equal(currentReply(store.get('h', ID), live), 'Done.\n\nFirst\n\nDone.');
+  assert.deepEqual(store.get('h', ID).turns.at(-1).parts.map((p) => p.ref), [undefined, 'r1', 'r2', undefined]);
+});
+}
+
+test('a distinct equal-text reply received during a page request survives adoption', async () => {
+  const { store, page, delay } = await refPages();
+  store.live('h', sayRef(null, 'First', 'r1'));
+  store.live('h', sayRef(null, 'Second', 'r2'));
+  page([['a', 'First'], ['b', 'Second']]);
+  const release = delay();
+  const loading = store.open('h', ID);
+  await new Promise(setImmediate);
+  const live = sayRef(null, 'Second', 'r3');
+  store.live('h', live);
+  release();
+  await loading;
+  assert.deepEqual(replyTexts(store), ['First', 'Second', 'Second']);
+  assert.equal(currentReply(store.get('h', ID), live), 'First\n\nSecond\n\nSecond');
+});
+
+test('adopting a prefix page keeps the first reply before a later live reply', async () => {
+  const { store, page, delay } = await refPages();
+  store.live('h', sayRef(null, 'First', 'r1'));
+  page([['a', 'First']]);
+  const release = delay();
+  const loading = store.open('h', ID);
+  await new Promise(setImmediate);
+  const live = sayRef(null, 'Second', 'r2');
+  store.live('h', live);
+  release();
+  await loading;
+  assert.deepEqual(replyTexts(store), ['First', 'Second']);
+  assert.equal(currentReply(store.get('h', ID), live), 'First\n\nSecond');
+});
+
+for (const adopted of [false, true]) {
+  test(`a delayed page preserves a same-ref streaming update: already adopted ${adopted}`, async () => {
+    const { store, page, delay } = await refPages();
+    store.live('h', sayRef(null, 'First', 'r1'));
+    store.live('h', sayRef(null, 'Second', 'r2'));
+    page([['a', 'First'], ['b', 'Second']]);
+    if (adopted) { await store.open('h', ID); }
+    const release = delay();
+    const loading = store.open('h', ID);
+    await new Promise(setImmediate);
+    const live = sayRef(null, 'Second grows', 'r2');
+    store.live('h', live);
+    release();
+    await loading;
+    assert.deepEqual(replyTexts(store), ['First', 'Second grows']);
+    assert.equal(currentReply(store.get('h', ID), live), 'First\n\nSecond grows');
+  });
+}
+
+test('a truncated same-ref snapshot cannot replace a complete adopted reply', async () => {
+  const { store, page } = await refPages();
+  const live = sayRef(null, 'Complete', 'r1');
+  store.live('h', live);
+  page([['a', 'Complete']]);
+  await store.open('h', ID);
+  store.live('h', { ...live, activity: { ...live.activity, response: 'Cut', responseTruncated: true } });
+  assert.deepEqual(replyTexts(store), ['Complete']);
+  assert.equal(currentReply(store.get('h', ID), live), 'Complete');
+});
+
 test('finished history parts replace live slots by identity without duplicating equal replies', async () => {
   let page = [];
   const store = new HistoryStore({ current: () => ({ client: {

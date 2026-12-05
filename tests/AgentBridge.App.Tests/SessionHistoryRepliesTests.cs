@@ -191,6 +191,79 @@ public sealed class SessionHistoryRepliesTests
         await history.LoadNewestAsync();
         Assert.Equal(["a", "b"], history.Turns.Single(t => t.Id == "t1").Parts.Where(p => p.Kind == HistoryPartKind.Response).Select(p => p.Id));
     }
+
+    [Theory]
+    [InlineData("r2", "Second grows", "First\n\nSecond grows", false)]
+    [InlineData("r3", "Second", "First\n\nSecond\n\nSecond", false)]
+    [InlineData("r2", "Cut", "First\n\nSecond", true)]
+    public async Task Adopted_reply_refs_distinguish_streaming_growth_from_a_new_reply_with_the_same_words(string reference, string text, string expected, bool truncated)
+    {
+        await using var host = Serving(() => 0);
+        host.Start();
+        await using var connection = host.Connect();
+        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        var card = Card(connection, SaidRef(null, "First", "r1"));
+        try
+        {
+            _ = card.Stored;
+            card.Update(SaidRef(null, "Second", "r2"));
+            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
+                new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "Second", At = T0.AddSeconds(1) }] }] });
+            await card.Stored!.LoadNewestAsync();
+            var update = SaidRef(null, text, reference);
+            card.Update(update with { Activity = update.Activity with { ResponseTruncated = truncated } });
+            Assert.Equal(expected.Split("\n\n"), Replies(card.Stored));
+            Assert.Equal(expected, card.Response);
+            Assert.Equal(["a", "b"], card.Stored.Turns.Single().Parts.Take(2).Select(p => p.Id));
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_distinct_equal_text_reply_received_during_a_page_request_survives_adoption()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, "First", "r1"));
+        history.Observe(SaidRef(null, "Second", "r2"));
+        var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(HistoryProtocol.Op, async _ => {
+            captured.SetResult();
+            await release.Task;
+            return new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
+                new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "Second", At = T0 }] }] };
+        });
+        var loading = history.LoadNewestAsync();
+        try
+        {
+            await captured.Task.WaitAsync(FakeHost.Patience);
+            history.Observe(SaidRef(null, "Second", "r3"));
+            release.SetResult();
+            await loading;
+            Assert.Equal(["First", "Second", "Second"], Replies(history));
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task Page_adoption_aligns_repeated_text_even_when_the_earlier_stored_reply_was_not_held()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, "First", "r1"));
+        history.Observe(SaidRef(null, "Done.", "r2"));
+        host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
+            new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "Done.", At = T0 },
+            new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
+            new HistoryPart { Id = "c", Kind = HistoryPartKind.Response, Text = "Done.", At = T0 }] }] });
+        await history.LoadNewestAsync();
+        history.Observe(SaidRef(null, "Done. More.", "r2"));
+        Assert.Equal(["Done.", "First", "Done. More."], Replies(history));
+    }
+
     [Fact]
     public async Task The_same_id_updates_one_part()
     {

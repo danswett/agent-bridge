@@ -19,8 +19,8 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
     readonly object gate = new();
     readonly List<HistoryTurn> held = [];
     readonly Dictionary<string, Dictionary<string, long>> live = [];
-    // The host's activity.responseRef of each id-less live part (#4245), by part id: equality only, to tell a new reply from an update of one.
-    readonly Dictionary<string, string> liveRefs = [];
+    // Equality-only refs stay associated with a reply when a page gives its live slot a stored id.
+    readonly Dictionary<string, Dictionary<string, string>> liveRefs = [];
     readonly Dictionary<string, Dictionary<string, (DateTimeOffset? At, string? Text)>> revisions = [];
     readonly HashSet<string> identified = [];
     long observed;
@@ -153,17 +153,23 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                 if (!string.IsNullOrEmpty(a.ResponseId)) { identified.Add(a.ResponseTurn); }
                 var turn = Held(a.ResponseTurn);
                 var parts = turn.Parts.ToList();
+                var refs = liveRefs.GetValueOrDefault(turn.Id);
+                var byRef = string.IsNullOrEmpty(a.ResponseId) && !string.IsNullOrEmpty(a.ResponseRef)
+                    ? parts.FindIndex(p => refs?.GetValueOrDefault(p.Id) == a.ResponseRef) : -1;
                 // #3649, #4245: a reply with no id may update only an id-less (live) last part that is the same reply (the same responseRef, or none: the legacy slot), or restate the words of a part a page stored; if the last
                 // reply part has an id, it starts a new part and never rewrites that one.
                 var lastReply = parts.FindLastIndex(p => p.Kind == HistoryPartKind.Response);
                 var last = !string.IsNullOrEmpty(a.ResponseId) ? parts.FindIndex(p => p.Kind == HistoryPartKind.Response && p.Id == a.ResponseId)
-                    : lastReply >= 0 && (parts[lastReply].Id.StartsWith($"{turn.Id}:live", StringComparison.Ordinal) ? SameReply(parts[lastReply].Id, a.ResponseRef) : parts[lastReply].Text == voice.Response) ? lastReply : -1;
+                    : byRef >= 0 ? byRef
+                    : lastReply >= 0 && (parts[lastReply].Id.StartsWith($"{turn.Id}:live", StringComparison.Ordinal) ? SameReply(turn.Id, parts[lastReply].Id, a.ResponseRef)
+                        : (string.IsNullOrEmpty(a.ResponseRef) || refs?.ContainsKey(parts[lastReply].Id) != true) && parts[lastReply].Text == voice.Response) ? lastReply : -1;
                 var mutable = session.Agent == AgentKind.Codex && !string.IsNullOrEmpty(a.ResponseId);
                 var items = revisions.GetValueOrDefault(a.ResponseTurn);
                 var prior = items?.GetValueOrDefault(a.ResponseId ?? "") ?? default;
                 var current = session.UpdatedAt == default || prior.At is not { } before || session.UpdatedAt >= before;
                 var revised = current && prior.Text != voice.Response;
                 var finished = mutable && (!current || voice.ResponseTruncated && last >= 0 && parts[last].Truncated != true)
+                    || byRef >= 0 && parts[byRef].At != default && parts[byRef].Truncated != true && voice.ResponseTruncated
                     || !string.IsNullOrEmpty(a.ResponseId) && last >= 0 && parts[last].At != default && parts[last].Truncated != true && (!mutable || !revised);
                 if (!finished && (last < 0 || parts[last].Text != voice.Response || (parts[last].Truncated == true) != voice.ResponseTruncated))
                 {
@@ -181,10 +187,10 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                     Keep(turn with { Parts = parts }, before: true);
                 }
                 if (!finished && string.IsNullOrEmpty(a.ResponseId) && !string.IsNullOrEmpty(a.ResponseRef)
-                    && parts.LastOrDefault(p => p.Kind == HistoryPartKind.Response) is { } latest
-                    && latest.Id.StartsWith($"{a.ResponseTurn}:live", StringComparison.Ordinal))
+                    && (last >= 0 ? parts[last] : parts.LastOrDefault(p => p.Kind == HistoryPartKind.Response)) is { } latest)
                 {
-                    liveRefs[latest.Id] = a.ResponseRef;
+                    if (refs is null) { liveRefs[turn.Id] = refs = []; }
+                    refs[latest.Id] = a.ResponseRef;
                 }
                 if (mutable && current && (!voice.ResponseTruncated || !finished) && a.ResponseId is { } responseId)
                 {
@@ -201,12 +207,12 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
 
     // An id-less reply updates the last live part in place unless the host says, by a responseRef different from the one that part was made under, that it is
     // another reply (#4245). With no ref now, or none kept for the part (an older host), it is the one live slot, as it always was (#2667, #3649).
-    bool SameReply(string partId, string? reference) =>
-        string.IsNullOrEmpty(reference) || !liveRefs.TryGetValue(partId, out var held) || held == reference;
+    bool SameReply(string turnId, string partId, string? reference) =>
+        string.IsNullOrEmpty(reference) || !liveRefs.TryGetValue(turnId, out var refs) || !refs.TryGetValue(partId, out var held) || held == reference;
 
     void ForgetRefs(string turnId)
     {
-        foreach (var key in liveRefs.Keys.Where(k => k.StartsWith($"{turnId}:live", StringComparison.Ordinal)).ToList()) { liveRefs.Remove(key); }
+        liveRefs.Remove(turnId);
     }
 
     static string NextLiveId(string turnId, List<HistoryPart> parts)
@@ -265,6 +271,10 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
         {
             foreach (var id in versions.Keys.Where(id => !kept.Contains(id)).ToArray()) { versions.Remove(id); }
         }
+        if (liveRefs.TryGetValue(turn.Id, out var refs))
+        {
+            foreach (var id in refs.Keys.Where(id => !kept.Contains(id)).ToArray()) { refs.Remove(id); }
+        }
     }
 
     async Task RunAsync(bool newest, CancellationToken ct, bool refresh = false)
@@ -278,7 +288,8 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
             while (true)
             {
                 long started;
-                lock (gate) { started = observed; }
+                HistoryTurn[] requested;
+                lock (gate) { started = observed; requested = [.. held]; }
                 var result = await host.ReadAsync<HistoryResult>(HistoryProtocol.Op, new HistoryRequest { Id = sessionId, Before = asked }, ct: ct);
                 if (result.Missing == true) { Settle(HistoryLoad.Gone); return; }
                 if (result.Unavailable is { } why) { Settle(HistoryLoad.NoHistory, why, unavailable: true); return; }
@@ -293,7 +304,7 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                 }
                 if (result.Turns is null) { Settle(HistoryLoad.Failed); return; }
 
-                var added = Merge(result, atNewestEnd: asked is null, started);
+                var added = Merge(result, atNewestEnd: asked is null, started, requested);
                 lock (gate)
                 {
                     loadedNewest = true;
@@ -330,7 +341,7 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
     // the rest go in the page's order, next to the turns of the page already held (v1-history.md
     // Live turns and history 3 to 6); time only places a run with no neighbour held. An older page that overfills the cap lets the newest go (H6).
     // Returns how many turns were new.
-    int Merge(HistoryResult page, bool atNewestEnd, long started)
+    int Merge(HistoryResult page, bool atNewestEnd, long started, HistoryTurn[] requested)
     {
         var added = 0;
         lock (gate)
@@ -341,7 +352,8 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                 var at = held.FindIndex(t => t.Id == turn.Id);
                 if (at >= 0)
                 {
-                    var prior = held[at];
+                    var prior = AdoptRefs(held[at], turn, requested.FirstOrDefault(t => t.Id == turn.Id));
+                    var referenced = liveRefs.GetValueOrDefault(turn.Id)?.Count > 0;
                     var reply = turn.Parts.LastOrDefault(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text));
                     var retained = prior.Parts.LastOrDefault(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text));
                     var newer = live.GetValueOrDefault(turn.Id)?.Where(item => item.Value > started).Select(item => item.Key).ToHashSet();
@@ -349,9 +361,9 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                     held[at] = turn with
                     {
                         Prompt = turn.Prompt ?? prior.Prompt,
-                        Parts = identified.Contains(turn.Id) && turn.Truncated != true && prior.Truncated != true
-                            && turn.PartsMore is not > 0 && prior.PartsMore is not > 0 ? MergeReplies(prior.Parts, turn.Parts, keep, newer)
-                            : identified.Contains(turn.Id) && newer is { Count: > 0 } ? MergeReplies(prior.Parts.Where(p => newer.Contains(p.Id)).ToArray(), turn.Parts, true)
+                        Parts = (identified.Contains(turn.Id) || referenced) && turn.Truncated != true && prior.Truncated != true
+                            && turn.PartsMore is not > 0 && prior.PartsMore is not > 0 ? MergeReplies(prior.Parts, turn.Parts, keep, newer, liveRefs.GetValueOrDefault(turn.Id)?.Keys.ToHashSet())
+                            : (identified.Contains(turn.Id) || referenced) && newer is { Count: > 0 } ? MergeReplies(prior.Parts.Where(p => newer.Contains(p.Id)).ToArray(), turn.Parts, true, refs: liveRefs.GetValueOrDefault(turn.Id)?.Keys.ToHashSet())
                             : keep ? [.. turn.Parts.Where(p => p.Kind != HistoryPartKind.Response), .. prior.Parts.Where(p => p.Kind == HistoryPartKind.Response)] : turn.Parts,
                     };
                     PruneRevisions(held[at]);
@@ -401,7 +413,37 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
         return added;
     }
 
-    static IReadOnlyList<HistoryPart> MergeReplies(IReadOnlyList<HistoryPart> held, IReadOnlyList<HistoryPart> page, bool keepLive, HashSet<string>? keepItems = null)
+    HistoryTurn AdoptRefs(HistoryTurn prior, HistoryTurn page, HistoryTurn? requested)
+    {
+        if (!liveRefs.TryGetValue(prior.Id, out var refs)) { return prior; }
+        var parts = prior.Parts.ToList();
+        var previous = -1;
+        bool IsLive(HistoryPart p) => p.Id.StartsWith($"{prior.Id}:live", StringComparison.Ordinal);
+        bool Matches(HistoryPart p, HistoryPart q) => p.Text?.Trim() == q.Text?.Trim()
+            || requested?.Parts.FirstOrDefault(r => r.Id == p.Id)?.Text?.Trim() == q.Text?.Trim();
+        for (var n = 0; n < page.Parts.Count; n++)
+        {
+            var part = page.Parts[n];
+            if (part.Kind != HistoryPartKind.Response) { continue; }
+            var at = parts.FindIndex(p => p.Id == part.Id);
+            if (at < 0)
+            {
+                at = parts.FindIndex(p => parts.IndexOf(p) > previous && IsLive(p) && Matches(p, part));
+                if (at >= 0 && parts.Skip(previous + 1).Take(at - previous - 1).Any(p => IsLive(p)
+                    && page.Parts.Skip(n + 1).Any(q => q.Kind == HistoryPartKind.Response && Matches(p, q)))) { at = -1; }
+            }
+            if (at < 0) { continue; }
+            previous = at;
+            var oldId = parts[at].Id;
+            if (oldId == part.Id) { continue; }
+            parts[at] = parts[at] with { Id = part.Id };
+            if (refs.Remove(oldId, out var reference)) { refs[part.Id] = reference; }
+            if (live.TryGetValue(prior.Id, out var versions) && versions.Remove(oldId, out var version)) { versions[part.Id] = version; }
+        }
+        return prior with { Parts = parts };
+    }
+
+    static IReadOnlyList<HistoryPart> MergeReplies(IReadOnlyList<HistoryPart> held, IReadOnlyList<HistoryPart> page, bool keepLive, HashSet<string>? keepItems = null, HashSet<string>? refs = null)
     {
         var parts = held.Where(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text)).ToList();
         var previous = -1;
@@ -422,7 +464,8 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
             parts.Insert(previous, part);
         }
         // An id-less live part (#3649) has no id to be replaced by: it goes once a stored reply says the same words.
-        parts.RemoveAll(p => p.Id.Contains(":live", StringComparison.Ordinal) && page.Any(q => q.Kind == HistoryPartKind.Response && q.Text?.Trim() == p.Text?.Trim()));
+        parts.RemoveAll(p => p.Id.Contains(":live", StringComparison.Ordinal) && refs?.Contains(p.Id) != true
+            && page.Any(q => q.Kind == HistoryPartKind.Response && q.Text?.Trim() == p.Text?.Trim()));
         var replies = parts.Where(p => p.Kind == HistoryPartKind.Response).TakeLast(HistoryLimits.TextsPerTurn).ToHashSet();
         return parts.Where(p => p.Kind != HistoryPartKind.Response || replies.Contains(p)).ToArray();
     }
