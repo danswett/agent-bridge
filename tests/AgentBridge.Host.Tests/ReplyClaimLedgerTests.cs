@@ -64,13 +64,15 @@ public sealed class ReplyClaimLedgerTests : IDisposable
         var first = ledger.Acquire("s", "private-request", Text, Attachments);
         Assert.Equal(ReplyClaimState.RequestReused, Open().Acquire("s", "private-request", new('c', 64), Attachments).State);
         Assert.Equal(ReplyClaimState.RequestReused, Open().Acquire("s", "private-request", Text, new('c', 64)).State);
-        Assert.Equal(ReplyClaimState.Unconfirmed, ledger.Release("s", "private-request", first.Generation, noKeysSent: false).State);
         Assert.Equal(ReplyClaimState.Released, ledger.Release("s", "private-request", first.Generation, noKeysSent: true).State);
         var next = Open().Acquire("s", "private-request", Text, Attachments);
         Assert.NotEqual(first.Generation, next.Generation);
         Assert.Equal(ReplyClaimState.Stale, ledger.Release("s", "private-request", first.Generation, noKeysSent: true).State);
         Assert.Equal(ReplyClaimState.Stale, ledger.Complete("s", "private-request", first.Generation, delivered: true).State);
         Assert.Equal(next.Generation, Open().Acquire("s", "private-request", Text, Attachments).Generation);
+        Assert.Equal(ReplyClaimState.Unconfirmed, ledger.Release("s", "private-request", next.Generation, noKeysSent: false).State);
+        Assert.Equal(ReplyClaimState.Unconfirmed, ledger.Release("s", "private-request", next.Generation, noKeysSent: true).State);
+        Assert.Equal(ReplyClaimState.Unconfirmed, Open().Acquire("s", "private-request", Text, Attachments).State);
         Assert.DoesNotContain("private-request", System.Text.Encoding.UTF8.GetString(
             File.ReadAllBytes(Path.Combine(folder, ReplyClaimLedger.FolderName, ReplyClaimLedger.JournalName))));
     }
@@ -81,6 +83,8 @@ public sealed class ReplyClaimLedgerTests : IDisposable
         var ledger = Open(); Assert.True(ledger.Initialize());
         var claim = ledger.Acquire("s", "r", Text, Attachments);
         Assert.Equal(ReplyClaimState.Unconfirmed, ledger.Complete("s", "r", claim.Generation, delivered: false).State);
+        Assert.Equal(ReplyClaimState.Unconfirmed, ledger.Release("s", "r", claim.Generation, noKeysSent: true).State);
+        Assert.Equal(ReplyClaimState.Unconfirmed, Open().Acquire("s", "r", Text, Attachments).State);
         Assert.Equal(ReplyClaimState.Delivered, ledger.Complete("s", "r", claim.Generation, delivered: true).State);
         Assert.Equal(ReplyClaimState.Delivered, ledger.Complete("s", "r", claim.Generation, delivered: false).State);
         time.Advance(TimeSpan.FromHours(23));

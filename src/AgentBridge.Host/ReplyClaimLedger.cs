@@ -122,7 +122,8 @@ public sealed class ReplyClaimLedger
         {
             if (!state.Rows.TryGetValue((session, Hash(Encoding.UTF8.GetBytes(request))), out var old)
                 || old.Generation != generation || !Live(old)) { return new(ReplyClaimState.Stale); }
-            if (old.State == ReplyClaimState.Delivered || old.State == next) { return new(old.State, old.Generation); }
+            if (old.State == ReplyClaimState.Delivered || old.State == next
+                || (old.State == ReplyClaimState.Unconfirmed && next == ReplyClaimState.Released)) { return new(old.State, old.Generation); }
             _ = Append(state, old with { State = next }); return new(next, generation);
         }, new(noKeysSent ? ReplyClaimState.Unavailable : ReplyClaimState.Unconfirmed, generation));
     }
