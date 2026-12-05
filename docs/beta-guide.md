@@ -121,6 +121,10 @@ What you lose and what to do is in [the address move notes](app-domain.md#if-you
 
 These are the capabilities on the main commit linked above, not proof that your installed
 build has them. Use the verification steps above; report a missing control or refusal.
+**You do not need anything from `slipgates-fleet`, a source checkout or Node.** The installed
+host contains `send`, `sessions find`, `fleet list` and the built-in .NET MCP server.
+There is no verified "turn everything on" button today; the checklist below separates working
+checks from missing product/setup work.
 Configuration changes, grants, permission and trust decisions are **your actions at the PC**,
 never tasks for an agent. Examples use the default host profile:
 
@@ -153,12 +157,25 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    login counts.** This is not signed-device-roster verification; see
    [the beta messaging risk](design/beta-messaging.md#2-what-same-person-means-here).
 
-   **On does not mean every session can receive.** Ordinary host-launched Windows sessions
-   get a live, process-bound `read` credential, sufficient for `agent.send`; hand-started
-   sessions need your explicit `agents adopt <session> [--scope read|read+reply]` approval
-   and an `agent.credential` claim inside that session. Keep credentials in their original
-   session. Adoption grants no receiving or launch authority; Codex does not get a launch
-   credential on this snapshot.
+   **On does not mean every session can receive.** Supported Windows app/host launches
+   normally inherit `AGENT_BRIDGE_TOKEN`, a process-bound `read` credential sufficient for
+   `agent.send`. A failed credential issue can still leave an ordinary launch without one;
+   successful authenticated list/send proves it, not the launch or relay sign-in alone.
+   Hand-started terminal sessions get no token automatically; Codex gets none at launch.
+   To adopt an existing discovered session, in your own PC terminal run
+   `& $bridge agents adopt '<full session UUID>' --scope read`.
+   Within ten minutes, have **that session** capture its one-time claim without printing it:
+
+   ```powershell
+   $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
+   $env:AGENT_BRIDGE_TOKEN = (& $bridge agents credential)
+   if ($LASTEXITCODE -ne 0) { throw 'Credential claim refused' }
+   & $bridge fleet list --json
+   ```
+
+   Keep the claim and subsequent send in the same shell invocation; a child shell cannot
+   update its parent CLI or existing MCP server. Never echo, save or copy the token.
+   Prefer a fresh app launch for MCP verification. Adoption grants no receiving/launch authority.
 
    Default **Ask permission** launches currently lack the isolation proof required to receive
    lite text and refuse as `notReplyTarget`. If you deliberately choose an **Allow all**
@@ -189,10 +206,29 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    or 2 (unconfirmed/discarded) must not be resent.
    Direct pipe sends use `agent.hello`, then `agent.send` with `{machine, session, text}`
    (optional `priority`/`reason`): exact device ID, exact `agent_bridge_` node ID and at most
-   4096 characters. The .NET stdio server is `agent-bridge-host mcp`, but its shipped
-   `reply_to_agent_session` calls local `session.reply`, which agents are refused today;
-   it is **not** the cross-machine send tool. Hook setup alone does not register these
-   missing MCP routes. Do not work around a refusal or resend queued/unconfirmed text.
+   4096 characters. Do not work around a refusal or resend queued/unconfirmed text.
+
+   **Set up / Repair registers hooks, not the Slipgates MCP server today.** At your PC,
+   add the installed .NET stdio server to each CLI you use (not an unrelated existing entry):
+
+   ```powershell
+   copilot mcp add slipgates -- "$bridge" mcp
+   claude mcp add --transport stdio --scope user slipgates -- "$bridge" mcp
+   ```
+
+   These are the clients' user-configuration commands; Copilot stores the entry in
+   `%USERPROFILE%\.copilot\mcp-config.json`. Do not add a token to its saved `env`.
+   Registration is **user-wide**: any session of that CLI can read local titles/latest answers
+   without a token; content reads can include folders/questions. Register only if you accept
+   that scope. At your PC, withdraw with `copilot mcp remove slipgates` or
+   `claude mcp remove --scope user slipgates`. A read does not prove MCP received a credential.
+   Start fresh app-launched sessions. In Copilot use `/mcp list` then `/mcp get slipgates`;
+   in Claude use `/mcp`. Confirm a connected server and an actual `list_agent_sessions` /
+   `read_agent_session` result, not just a saved entry. Missing command/server: report the
+   CLI/app version; never install fleet tools or bypass trust to compensate.
+   MCP reads are local-only. `reply_to_agent_session` uses refused person `session.reply`;
+   `launch_agent_session` supplies no grant and is refused; `end_agent_session` has only
+   the narrow agent-started target route below. Registration cannot fix those missing routes.
 
    To stop own-agent messaging immediately, at your PC run `& $bridge agents lite kill`.
    It turns off this host and tells present same-account hosts to turn off. To re-enable,
@@ -258,6 +294,43 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    recovery require a grant; healthy busy sessions still need a person. Unconfirmed is not ended.
    **Resume remains on HOLD:** leave `agents.resume.roles` absent/empty; no enabling steps
    are authorized. None of this lifts the invitation, real-report or diagnostics holds.
+
+### Turn everything on and confirm it
+
+Start here with the app installed and signed in. This is a deliberate, harmless test, not
+permission to enable every wide switch; normal CLI trust and paid-usage warnings still apply.
+
+1. **PC setup:** in **Settings**, finish the CLI/hook/approved-folder verification above,
+   register the MCP server as above, and enable **Let my agents message each other across
+   my machines** if you want messaging. If previously killed, re-enable locally as above.
+   A blocked provider credential or missing server/control is **blocked**, not complete.
+2. **Two sessions:** from Windows **New session**, launch supported sessions A and B.
+   Keep **Ask permission** unless you explicitly choose the wider receive test below.
+   First message: "Reply READY and wait; do not use tools until I request a specific check."
+   Verify both replies and both phone cards. In A, ask it to run the installed host's
+   `fleet list --json`; verify both exact session UUIDs/nodes and the correct device ID.
+   Check its MCP `list_agent_sessions` and `read_agent_session` too; this proves only local reads.
+3. **One test message, only with deliberate receiver opt-in:** default Ask B cannot receive
+   lite text today. If you do not want Allow all, mark this check **blocked by missing
+   forced-Ask proof**. Otherwise launch a **new B2** explicitly with **Allow all** and a
+   no-tools READY prompt. Have A list again for B2's UUID/device, then add only B2's UUID
+   to the narrow receiving allowlist above. This does not change Ask-launched B's permissions.
+   In A's credential-bearing shell, set `$bridge` as above, then run:
+
+   ```powershell
+   & $bridge send --session-id '<B2 UUID>' --machine '<device ID>' --text 'SG beta check 7421: reply RECEIVED-7421; do not use tools.'
+   ```
+
+   Confirm that exact line and fresh `RECEIVED-7421` reply in B2's PC session; delivery status
+   alone is not the whole check. If queued/unconfirmed, inspect B2, never resend.
+4. **Phone ending:** choose B2's **End session** (B's if you skipped receiving), confirm if
+   asked, and verify that exact session exits while A and the host remain online.
+   Remove B2's allowlist entry; end the unused B personally too if you created B2.
+   Do not use MCP end on these person-started sessions; that route must refuse them.
+5. **Record the limits:** this does not confirm grant-based agent launch/end or remote MCP
+   messaging. **Owner/setup follow-up needed:** beta acceptance of relay-sign-in/local-read
+   risks, automatic MCP registration and safe default-Ask receiving. Missing code cannot be
+   enabled by consent. Keep agent grants deliberate and resume/other holds unchanged.
 
 ## Known issues
 
