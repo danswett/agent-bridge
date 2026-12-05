@@ -227,7 +227,9 @@ public sealed class PublicResultIdentityPolicyTests
 
     public static TheoryData<string, bool, string, string> NumberedMachineCases()
     {
-        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "AgentBridge.slnx")))
+            root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output.");
         using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(root,
             "tests", "AgentBridge.Quality.Tests", "Fixtures", "public-result-identities.json")));
         var fixture = document.RootElement;
