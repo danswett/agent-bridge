@@ -110,34 +110,64 @@ public sealed partial class RelayFleetRoster
 
     public Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct)
     {
-        var current = Volatile.Read(ref relay) ?? throw new InvalidOperationException("refused: this host isn't connected to the relay");
-        return ReadViewAsync(current, Volatile.Read(ref published), ct, id, machine);
+        return ReadMeasuredAsync(Volatile.Read(ref relay), Volatile.Read(ref published), ct, id, machine);
     }
 
-    Task<FleetRosterSnapshot> ReadViewAsync(ILocalFleetRegistry current, LocalView? view, CancellationToken ct, string? id = null, string? machine = null)
+    async Task<FleetRosterSnapshot> ReadMeasuredAsync(ILocalFleetRegistry? current, LocalView? view, CancellationToken ct, string? id = null, string? machine = null)
+    {
+        var attempt = ReadMetrics.Begin();
+        if (current is null)
+        {
+            attempt.Fail(RosterReadMiss.Disconnected);
+            throw new InvalidOperationException("refused: this host isn't connected to the relay");
+        }
+        try { return await ReadViewAsync(current, view, attempt, ct, id, machine); }
+        catch (OperationCanceledException) { attempt.Fail(RosterReadMiss.Canceled); throw; }
+        catch (TimeoutException) { attempt.Fail(RosterReadMiss.Timeout); throw; }
+        catch (Exception e) when (e is JsonException or FormatException or KeyNotFoundException or InvalidDataException)
+        { attempt.Fail(RosterReadMiss.InvalidRecord); throw; }
+        catch (Exception e) when (e is InvalidOperationException or IOException or HttpRequestException)
+        { attempt.Fail(RosterReadMiss.RelayReadFailed); throw; }
+    }
+
+    Task<FleetRosterSnapshot> ReadViewAsync(ILocalFleetRegistry current, LocalView? view, RosterReadMetrics.Attempt attempt, CancellationToken ct, string? id = null, string? machine = null)
     {
         ct.ThrowIfCancellationRequested();
+        [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+        void Refuse(RosterReadMiss cause, string message)
+        {
+            attempt.Fail(cause);
+            throw new InvalidOperationException(message);
+        }
         void Check()
         {
-            if (!ReferenceEquals(current, Volatile.Read(ref relay))) { throw new InvalidOperationException("refused: the fleet connection changed during lookup"); }
-            if (string.IsNullOrWhiteSpace(current.AccountId)) { throw new InvalidOperationException("refused: the fleet connection has no authenticated account scope"); }
-            if (currentAccount is not null && currentAccount() != current.AccountId) { throw new InvalidOperationException("refused: the host account changed during lookup"); }
+            if (!ReferenceEquals(current, Volatile.Read(ref relay))) { Refuse(RosterReadMiss.ConnectionChanged, "refused: the fleet connection changed during lookup"); }
+            if (string.IsNullOrWhiteSpace(current.AccountId)) { Refuse(RosterReadMiss.AccountChanged, "refused: the fleet connection has no authenticated account scope"); }
+            if (currentAccount is not null && currentAccount() != current.AccountId) { Refuse(RosterReadMiss.AccountChanged, "refused: the host account changed during lookup"); }
             var stream = current.RegistrySnapshot;
             if (view is null || view.InvalidationEpoch != Volatile.Read(ref invalidationEpoch)
                 || !ReferenceEquals(view.Connection, current) || stream is null || stream.Generation != view.Registry.Generation)
-            { throw new InvalidOperationException("refused: local fleet registry unavailable: " + (publicationError ?? current.RegistryStreamError ?? "not-ready")); }
+            { Refuse(publicationError is null ? RosterReadMiss.Unavailable : RosterReadMiss.InvalidRecord,
+                "refused: local fleet registry unavailable: " + (publicationError ?? current.RegistryStreamError ?? "not-ready")); }
             if (RegistryReads.FreshRequested && (!ReferenceEquals(stream, view.Registry) || !ReferenceEquals(current.Snapshot, view.Presence)))
-            { throw new InvalidOperationException("refused: local fleet registry update is still being published"); }
+            { Refuse(RosterReadMiss.PublicationPending, "refused: local fleet registry update is still being published"); }
         }
         Check();
         var members = signedRoster?.Invoke() is { } roster ? Hosts(roster) : null;
         var now = clock.GetUtcNow();
-        var selected = id is null ? view!.Machines : view!.Index.Find(id, machine);
+        var selected = id is null ? view!.Machines : view!.Index.Find(id, machine).ToImmutableArray();
         var machines = selected.Where(m => members?.Contains(m.Id) != false).Select(m =>
             view.Seen.TryGetValue(m.Id, out var seen) && clock.GetElapsedTime(seen) >= CacheAge
-                ? m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false }
+                ? m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false, ExpiredRead = m.ExpiredRead || m.Online && m.HasRegistryRecord }
                 : m.Online && m.HasRegistryRecord && (m.Order is not { } order || (order.At - now).Duration() > FleetRegistryReader.LiveWindow)
-                    ? m with { Online = false, Verified = false, HasRegistryRecord = false } : m).ToImmutableArray();
+                    ? m with { Online = false, Verified = false, HasRegistryRecord = false, ExpiredRead = true } : m).ToImmutableArray();
+        // An incomplete peer never masks a positive exact-ID match.
+        if (id is null || !machines.Any(m => m.Online && m.Sessions.Any(s => FleetSessionMatch.Matches(s, id))))
+        {
+            if (machines.Any(m => m.Online && m.Truncated)) { attempt.Fail(RosterReadMiss.Truncated); }
+            else if (machines.Any(m => m.ExpiredRead) || view!.Machines.Any(m => m.ExpiredRead && (machine is null || m.Id == machine)))
+            { attempt.Fail(RosterReadMiss.Stale); }
+        }
         return Task.FromResult(new FleetRosterSnapshot(current.AccountId, machines)
         {
             Completion = build =>
@@ -147,7 +177,7 @@ public sealed partial class RelayFleetRoster
                     Check();
                     var final = signedRoster?.Invoke() is { } verified ? Hosts(verified) : null;
                     if (members is null ? final is not null : final is null || !members.SetEquals(final))
-                    { throw new InvalidOperationException("refused: fleet membership changed during lookup"); }
+                    { Refuse(RosterReadMiss.MembershipChanged, "refused: fleet membership changed during lookup"); }
                     return build();
                 }
             },

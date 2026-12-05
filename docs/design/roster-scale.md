@@ -125,3 +125,24 @@ PASS/FAIL, freshness p99 and operation p95. Each miss has its own numbered line:
 A read is one complete list or exact lookup, not one row; incomplete/incorrect
 answers consume budget. At 100,000 reads one miss exhausts the budget.
 Small directed samples are regression evidence, not a five-nines production claim.
+
+### Relay-local read miss accounting (first slice of 5563)
+
+The relay-local `RelayFleetRoster` now counts whole-view and exact-ID reads,
+including captured messaging-connection reads, in one process-memory counter per
+reader. Each miss writes one `roster read miss read=<count> cause=<fixed-code>`
+host-log line; it contains no account, machine, session, message or exception text.
+Causes distinguish disconnection, unavailable/invalid publication, account or
+connection change, pending publication, membership change, cancellation, timeout,
+read failure, truncation and expiry. A late completion-fence refusal charges the
+original read at most once. Existing returned rows and refusal behavior stay intact;
+ordinary offline/known-only rows and absence from a complete, unexpired view are
+not read failures. An incomplete peer never charges a positive exact-ID match.
+
+`RosterSloMeasurements` uses the same counter and five-nines budget arithmetic.
+Zero observations are unknown, not a passing SLO; at 100,000 reads one miss
+exhausts the budget. These counters reset with the reader/process, not a durable
+fleet-wide production window. The remainder of
+[5563](https://github.com/danswett/agent-bridge/issues/5563) is consumer-level
+incorrect/timeout accounting outside this relay-local boundary and a production
+availability-window/export check; this slice claims neither.
