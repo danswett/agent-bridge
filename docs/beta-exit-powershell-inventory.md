@@ -297,6 +297,14 @@ Two historical workflow shell cuts are already merged: `full-red.yml`
 Their files/automation remain; their retired PowerShell invocation is the closed
 unit, not deletion of either workflow.
 
+After the pinned inventory cut, `rerun-known-flakes.yml` now builds and calls the
+native `rerun-known-flakes` command with bash, without a PowerShell wrapper.
+Its existing trigger, permissions, concurrency and workflow-token scope remain;
+build and command failures still fail the job. This is a caller-only cutover,
+not deletion of `quality/rerun-known-flakes.ps1`: the main-red helper and legacy
+fixtures still use it. The snapshot counts above and source-retirement rows
+remain open until reconciled with merged-PR evidence.
+
 ### Weekly-report caller follow-on
 
 The weekly-report workflow now uses Bash for Pacific schedule selection and
