@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
@@ -26,41 +27,35 @@ public sealed class SessionRosterRestartResumeTests : LaunchFlowFixture
         for (var run = 0; run < 2; run++)
         {
             await using var source = new SessionSource(options, f.Processes, f.Time, hostId: "host-id");
-            var startupThread = Environment.CurrentManagedThreadId;
-            // A zero-delay background pass must not mask removal of StartAsync's eager discovery.
-            f.Processes.Queried = _ =>
-            {
-                if (Environment.CurrentManagedThreadId != startupThread)
-                { throw new InvalidOperationException("Background discovery is not released yet."); }
-            };
-            try
-            {
-                await source.StartAsync().WaitAsync(Patience);
-                Assert.Equal(id, Assert.Single(source.Snapshot()).Id);
-            }
-            finally { f.Processes.Queried = null; }
+            // Prime the discovery deadline so background discovery cannot mask a missing startup pass.
+            Assert.True(source.DiscoveryDue(woke: false));
+            await source.StartAsync().WaitAsync(Patience);
+            Assert.Equal(id, Assert.Single(source.Snapshot()).Id);
             var live = Assert.IsType<SessionProcess>(source.ProcessOf(id));
             Assert.Equal(new SessionProcess(pid, Fixture.T0.AddHours(-1)), live);
             if (run == 0) { binding = live; }
             else { Assert.Equal(binding, live); }
             var publisher = new FleetPublisher(source, new string('a', 32), time: f.Time);
+            var payloads = new List<JsonElement>();
             Assert.True(await publisher.PublishAsync((payload, _) =>
             {
-                var row = Assert.Single(payload.GetProperty("sessions").EnumerateArray());
-                Assert.Equal("8888888888884888", row.GetProperty("id").GetString());
-                Assert.Equal("agent_bridge_8888888888884888", row.GetProperty("node").GetString());
-                Assert.Equal(id, row.GetProperty("sessionId").GetString());
+                payloads.Add(payload.Clone());
                 return Task.CompletedTask;
             }, relaySupportsSessionId: true));
+            var row = Assert.Single(Assert.Single(payloads).GetProperty("sessions").EnumerateArray());
+            Assert.Equal("8888888888884888", row.GetProperty("id").GetString());
+            Assert.Equal("agent_bridge_8888888888884888", row.GetProperty("node").GetString());
+            Assert.Equal(id, row.GetProperty("sessionId").GetString());
 
-            f.Processes.Exit(agent, pid);
-            f.Processes.Unreadable(agent);
-            await source.RefreshAsync();
-            Assert.Contains(agent, Assert.IsType<DiscoveryHeld>(source.Held).Agents);
-            Assert.Equal(binding, source.ProcessOf(id));
-            Assert.Equal(id, Assert.Single(source.Snapshot()).Id);
-            f.Processes.Unreadable(agent, false);
-            f.Processes.Run(agent, pid);
+            if (run == 1)
+            {
+                f.Processes.Exit(agent, pid);
+                f.Processes.Unreadable(agent);
+                await source.RefreshAsync();
+                Assert.Contains(agent, Assert.IsType<DiscoveryHeld>(source.Held).Agents);
+                Assert.Equal(binding, source.ProcessOf(id));
+                Assert.Equal(id, Assert.Single(source.Snapshot()).Id);
+            }
         }
         var remembered = Assert.Single(JsonNode.Parse(File.ReadAllText(options.StateFile!))!["sessions"]!.AsArray());
         Assert.NotNull(remembered);

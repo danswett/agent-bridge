@@ -23,7 +23,7 @@ public sealed class PackageProcessesTests
 
         Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [agent]));
         Assert.Null(PackageProcesses.Others(Root, "default", 10, null,
-            [agent with { Image = outside, CommandLine = $"\"{outside}\" --cwd \"{Root}\" --profile work" }]));
+            [agent with { Image = outside, CommandLine = $"\"{outside}\" --cwd \"{Path.Combine(Root, "work")}\" --profile work" }]));
         Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null,
             [agent, Process(701, "agent-bridge-host", "serve --profile work")]));
     }

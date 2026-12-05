@@ -2,6 +2,7 @@ using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using AgentBridge.Host.Fleet.Grants;
@@ -160,10 +161,9 @@ public sealed class LaneCompositionTests : IDisposable
         Assert.Single(Directory.GetFiles(root, "delivery.key", SearchOption.TopDirectoryOnly));
     }
 
-    [Fact]
+    [WindowsFact("restart recovery uses Windows journal custody")]
     public async Task Restart_restores_a_queued_body_but_waits_for_fresh_authority_before_handoff()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var saved = new DeliveryQueueItem(Guid.NewGuid(), "t", "t", new("user"), "survive restart",
             "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow());
         using (var original = Create(recover: true))
