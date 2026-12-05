@@ -1,9 +1,14 @@
 using AgentBridge.Host.Core;
+using AgentBridge.Host;
+using AgentBridge.Host.Lite;
+using AgentBridge.Host.Core.Launch;
 using AgentBridge.Host.Core.Restore;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
+using AgentBridge.Local;
+using System.Text.Json;
 using Xunit;
 
 public sealed class FleetAgencyMcpTests : LaunchFlowFixture
@@ -11,6 +16,7 @@ public sealed class FleetAgencyMcpTests : LaunchFlowFixture
     private protected override bool UsesRelay => false;
     const string Flags = "--profile-only --no-default-mcps --disable-builtin-mcps --no-aec";
     const string Empty = """[{"name":"fleet-base","mcps":[],"plugins":[]}]""";
+    const string Inventory = """[{"name":"fleet-base","mcps":[],"plugins":[]},{"name":"fleet-ado","mcps":["ado"],"plugins":[]},{"name":"fleet-kusto","mcps":["kusto"],"plugins":[]},{"name":"personal","mcps":["private"],"plugins":[]}]""";
     sealed class Credentials : ILaunchCredentials
     {
         public string Prepare(string session, string launchId, int depth) => "fixture-token";
@@ -41,16 +47,137 @@ public sealed class FleetAgencyMcpTests : LaunchFlowFixture
         Git(app, "add", ".");
         Git(app, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "fixture");
     }
-    LaunchService Service(ICommandRunner runner, params string[] extras) =>
-        Launcher(Config(c => c with
+    LaunchService Service(ICommandRunner runner, params string[] extras) => Service(runner, Config(), extras);
+    LaunchService Service(ICommandRunner runner, LaunchConfig config, params string[] extras) =>
+        Launcher(config with
         {
             Workspaces = [new("App", app, true)],
             Agents = new Dictionary<string, AgentConfig> { ["agency"] = new() { ExtraArgs = extras } },
-        }), agencyRunner: runner, credentials: new Credentials(), agentWorktreeCheck: (_, _, _) => null, statusFolder: Path.Combine(f.Root, "status"));
+        }, agencyRunner: runner, credentials: new Credentials(), agentWorktreeCheck: (_, _, _) => null, statusFolder: Path.Combine(f.Root, "status"));
     static LaunchRequest Request(string? role = null) => new()
     {
         Request = Guid.NewGuid().ToString("D"), Agent = "agency", Workspace = "App", Prompt = "go", Role = role,
     };
+    static LaunchRequest ProfilesRequest(string json) => Assert.IsType<LaunchRequest>(JsonSerializer.Deserialize<LaunchRequest>(
+        $$"""{"request":"{{Guid.NewGuid():D}}","agent":"agency","workspace":"App","prompt":"go","mcpProfiles":{{json}}}""", ProtocolJson.Options));
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Raw_session_launch_carries_task_profiles_through_admission_and_sanitizes_replays(bool malformed)
+    {
+        Repository();
+        var folder = Directory.CreateDirectory(Path.Combine(f.Root, "pipe")).FullName;
+        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """
+            {"agents":{"enabled":true,"launch":{"enabled":true},
+            "limits":{"launchesPerOriginPerHour":3,"launchesPerMachinePerHour":10,"liveAgentLaunched":6,"agentLaunchedIdleHours":2},
+            "inbound":{"local":{"launch":{"workspaces":["App"],"permissions":"ask","agents":["agency"]}}}},
+            "launch":{"workspaces":[{"label":"App","path":PATH,"isolate":true}]}}
+            """.Replace("PATH", JsonSerializer.Serialize(app)));
+        var credentials = new AgentCredentials(folder, "machine");
+        var channel = new AgentPipeLaunchTests.Chan();
+        var started = DateTimeOffset.UtcNow;
+        var token = credentials.Mint("parent", "person-launch", 100, started, AgentProtocol.ScopeReadReplyLaunch, 0);
+        credentials.Accept(channel, credentials.Check(token,
+            new ProcessAncestry([new PeerProcess(100, started, "agent.exe")], true)).Accepted!);
+        var service = Service(new Runner { Profiles = Inventory });
+        var audit = new AgentAuditLog(folder);
+        var sessionService = new SessionService(source, new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: service);
+        var store = LaunchRequestStore.Open(folder, TimeProvider.System);
+        var ingress = new AgentPipeLaunch(folder, credentials, sessionService, audit, store.Store, store.Problem);
+        service.RequestRegistered += ingress.Registered;
+        var handle = LocalApi.Handler(sessionService, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
+            credentials: credentials, audit: audit, agentLaunch: ingress);
+        var request = ProfilesRequest("""["fleet-kusto","fleet-ado"]""") with { Permissions = "ask" };
+        var body = malformed ? JsonSerializer.SerializeToElement(new { request = request.Request, agent = "agency",
+            workspace = "App", permissions = "ask", mcpProfiles = "fleet-ado" }) : JsonSerializer.SerializeToElement(request, ProtocolJson.Options);
+        if (malformed)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, LaunchProtocol.Launch, body));
+            Assert.Empty(starter.Specs);
+            return;
+        }
+        var result = Assert.IsType<LaunchResult>(await handle(channel, LaunchProtocol.Launch, body));
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.Null(result.Launched!.McpProfiles);
+        var replay = Assert.IsType<LaunchResult>(await handle(channel, LaunchProtocol.Launch, body));
+        Assert.Null(replay.Launched?.McpProfiles);
+        var args = Assert.Single(starter.Specs).Arguments;
+        Assert.Equal(["fleet-base", "fleet-kusto", "fleet-ado"],
+            args.Select((a, i) => (a, i)).Where(x => x.a == "--profile-only").Select(x => args[x.i + 1]));
+    }
+
+    [Theory, InlineData("[]"), InlineData("""["fleet-ado"]"""), InlineData("""["fleet-kusto","fleet-ado"]""")]
+    public async Task Task_profiles_apply_after_base_in_request_order_and_are_recorded(string json)
+    {
+        Repository();
+        var runner = new Runner { Profiles = Inventory };
+        var service = Service(runner);
+        var request = ProfilesRequest(json);
+        var result = await service.LaunchAsync(request, "agent:test/parent");
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        var expected = new[] { "fleet-base" }.Concat(Assert.IsType<string[]>(JsonSerializer.Deserialize<string[]>(json))).ToArray();
+        var args = Assert.Single(starter.Specs).Arguments;
+        Assert.Equal(expected, args.Select((a, i) => (a, i)).Where(x => x.a == "--profile-only").Select(x => args[x.i + 1]));
+        Assert.Equal("go", args.Last().Split("; ").Last());
+        Assert.Contains(string.Join(", ", expected), args.Last());
+        foreach (var record in new object[] { result.Launched!, Assert.Single(service.LaunchStatuses()) })
+        {
+            var data = JsonSerializer.SerializeToElement(record, ProtocolJson.Options);
+            Assert.True(data.TryGetProperty("mcpProfiles", out var applied));
+            Assert.Equal(expected, applied.EnumerateArray().Select(p => p.GetString()));
+        }
+        service.PublishAlias("agent:test/parent", Guid.NewGuid().ToString("D"), request, result);
+        var persisted = JsonSerializer.SerializeToElement(Assert.Single(Service(runner).LaunchStatuses()), ProtocolJson.Options);
+        Assert.Equal(expected, persisted.GetProperty("mcpProfiles").EnumerateArray().Select(p => p.GetString()));
+    }
+
+    [Theory]
+    [InlineData("""["fleet-missing"]""")]
+    [InlineData("""["personal"]""")]
+    [InlineData("""["--plugin=private"]""")]
+    [InlineData("""["fleet-ado","fleet-ado"]""")]
+    [InlineData("""["fleet-base"]""")]
+    [InlineData("""["Fleet-ado"]""")]
+    [InlineData("""[null]""")]
+    public async Task Unknown_non_fleet_or_duplicate_task_profiles_refuse_without_starting(string json)
+    {
+        Repository();
+        var result = await Service(new Runner { Profiles = Inventory }).LaunchAsync(ProfilesRequest(json), "agent:test/parent");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("mcpProfiles", result.Reason);
+        Assert.True(result.Reason!.Length < 256);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
+    public async Task Task_admission_uses_fresh_inventory_not_personal_profile_offers()
+    {
+        Repository();
+        var runner = new Runner { Profiles = Inventory };
+        var service = Service(runner, Config(c => c with { Profiles = ["personal"], DefaultProfile = "personal" }));
+        Assert.Equal(LaunchOutcome.Started, (await service.LaunchAsync(ProfilesRequest("""["fleet-ado"]"""), "agent:test/parent")).Outcome);
+        runner.Profiles = Empty;
+        Assert.Equal(LaunchOutcome.Refused, (await service.LaunchAsync(ProfilesRequest("""["fleet-ado"]"""), "agent:test/parent")).Outcome);
+        Assert.Single(starter.Specs);
+    }
+
+    [Fact]
+    public async Task A_duplicate_task_declaration_is_not_a_valid_inventory()
+    {
+        Repository();
+        var runner = new Runner { Profiles = Inventory[..^1] + """,{"name":"fleet-ado","mcps":[],"plugins":[]}]""" };
+        var result = await Service(runner).LaunchAsync(ProfilesRequest("""["fleet-ado"]"""), "agent:test/parent");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
+    public async Task A_personal_launch_cannot_silently_ignore_task_profile_selection()
+    {
+        Repository();
+        var result = await Service(new Runner { Profiles = Inventory }).LaunchAsync(ProfilesRequest("[]"), "phone");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Empty(starter.Specs);
+    }
 
     [Theory, InlineData(null, false), InlineData("review", true), InlineData("build", false)]
     public async Task Fleet_defaults_are_checked_in_the_final_tree_and_recorded_from_the_dispatched_plan(string? role, bool batch)
@@ -65,6 +192,7 @@ public sealed class FleetAgencyMcpTests : LaunchFlowFixture
         var spec = Assert.Single(starter.Specs);
         Assert.NotEqual(app, spec.WorkingDirectory);
         Assert.Equal("fleet-base", result.Launched!.Profile);
+        Assert.DoesNotContain("mcpProfiles", JsonSerializer.Serialize(result.Launched, ProtocolJson.Options));
         Assert.Equal(["copilot", "--profile-only", "fleet-base"], spec.Arguments.Take(3));
         Assert.All(Flags.Split(' '), flag => Assert.Contains(flag, spec.Arguments));
         Assert.EndsWith("go", spec.Arguments.Last());
