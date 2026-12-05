@@ -553,6 +553,15 @@ public static partial class CopilotFormScreen
         for (var r = 0; r < start; r++)
         {
             if (Indent(frame[r]) != anchor) { continue; }
+            if (r < contentTop && frame[r].TrimEnd(' ').EndsWith(" needs information.", StringComparison.Ordinal)
+                && frame[r].Trim(' ') != Heading)
+            {
+                var after = r;
+                if (!Drawn(frame, ref after, Headed(field), width, anchor) || after != contentTop)
+                {
+                    return found.Fail(FormCheck.Heading, r, NotForm);
+                }
+            }
             if (!typed && r < contentTop && form.Fields.Where((_, i) => i != index).Any(other =>
             {
                 var after = r;
@@ -566,12 +575,18 @@ public static partial class CopilotFormScreen
         }
         if (headings.Count > 1) { return found.Fail(FormCheck.FieldHeading, headings[1], NotForm); }
         // A list may itself be taller than the window. Its heading then disappears too;
-        // the tracked field index and its hints still hold its value/index keyboard walk.
+        // its hints must then distinguish it from every other list field.
         // A visible heading (including another field's) must not contradict that model.
         if (headings.Count == 0 && (typed || frame.Take(start).Any(r =>
             Indent(r) == Indent(rule) + 1 && r.TrimEnd(' ').EndsWith(':') && !r.TrimStart(' ').StartsWith('\u276F'))))
         {
             return found.Fail(FormCheck.FieldHeading, -1, NotForm);
+        }
+        if (headings.Count == 0 && Enumerable.Range(0, form.Fields.Count).Any(other => other != index
+            && form.Fields[other].Kind is not (CopilotFieldKind.Text or CopilotFieldKind.Number)
+            && Hints(frame, 0, other, form.Fields.Count, typed: false) is not null))
+        {
+            return found.Fail(FormCheck.FieldHeading, -1, "the field hints on the session's screen could name more than one field; answer it at the machine");
         }
         (found.Heading, found.Hints, found.Cancels) = (headings.SingleOrDefault(-1), start, cancels);
         return null;

@@ -325,8 +325,12 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     Only that verified form may use the clipped-screen path: a bottom rule without a
     matching visible top rule, nothing below it, and the keyboard model's field heading
     and navigation hints. A list's heading and selection pointer may themselves be offscreen;
-    its contiguous visible option rows and hints still follow the verified keyboard model.
-    A visible conflicting heading is refused. List headings are read at the form's heading
+    its contiguous visible option rows must still identify a list, and its navigation hints
+    must uniquely identify its field among the form's list fields. Two middle lists with the
+    same next/previous hints are refused without a field heading: the host's Enter count
+    cannot detect a person's local Tab or Shift+Tab.
+    A visible conflicting elicitation heading is refused even when its top rule is clipped.
+    List headings are read at the form's heading
     column immediately above the options, never from an option's label, even one ending in a colon.
     A structurally recognized permission block above the input or below its hints
     still refuses, bare or framed; numbered options inside the input are not permission prompts.
@@ -474,8 +478,8 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
     refused rather than typed into. An event-verified form may have its outer question
     heading offscreen, but its focused text/number field still needs its own heading
     immediately above a readable input box. Visible conflicting or ambiguous field
-    headings refuse; a clipped list with no heading relies on the verified keyboard field
-    and navigation hints. Missing usable hints or an unverified clipped form still stops
+    headings refuse; a clipped list with no heading needs navigation hints that uniquely
+    identify it among the form's list fields. Missing usable hints or an unverified clipped form still stops
     delivery. A windowed tab bar is supported (#1554); a bar the host cannot identify
     still refuses.
   * An optional text field left
