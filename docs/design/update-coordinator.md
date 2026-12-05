@@ -181,6 +181,9 @@ published helper through the shared verifier and never executes it.
 
 Observation cancellation does not release the updater pin, package custody or real
 process handle: the owned noncancellable exit wait retains them until actual exit.
+The adapter carry also drains late original waits and managed observation work;
+reentry stays closed until that custody and respawn finish. Its fake-only tests
+establish this contract, not native survival or activation. No caller is added.
 The future B3 entry point must drain adapter `Ownership` before exiting, including
 late native respawn completion/errors. Respawn observation uses the same deadline
 and releases the package lock on timeout/cancellation. An entered native start

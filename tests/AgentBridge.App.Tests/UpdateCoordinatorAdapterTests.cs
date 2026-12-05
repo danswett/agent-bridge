@@ -109,9 +109,10 @@ public sealed class UpdateCoordinatorAdapterTests : IAsyncLifetime
         await pending.Waiting.Task.WaitAsync(Bound);
         cancel.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run!);
+        if (waitingForOriginal) await Assert.ThrowsAsync<TimeoutException>(() => adapter!.Ownership.WaitAsync(Bound));
         Assert.False(adapter!.Ownership.IsCompleted);
         Assert.False(pending.Disposed);
-        Assert.Throws<InvalidOperationException>(() => adapter!.RunAsync());
+        Assert.Throws<InvalidOperationException>(() => { _ = adapter!.RunAsync(); });
         if (!waitingForOriginal)
         {
             Assert.False(pinReleased);
@@ -139,7 +140,7 @@ public sealed class UpdateCoordinatorAdapterTests : IAsyncLifetime
             time.Advance(TimeSpan.FromMinutes(10));
             Assert.Equal(UpdateApplyEnd.Unknown, (await Result()).End);
             Assert.False(adapter!.Ownership.IsCompleted);
-            Assert.Throws<InvalidOperationException>(() => adapter!.RunAsync());
+            Assert.Throws<InvalidOperationException>(() => { _ = adapter!.RunAsync(); });
         }
         finally { release.Set(); await Drain(); }
     }
