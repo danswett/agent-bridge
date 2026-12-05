@@ -68,6 +68,11 @@ internal sealed class SessionTracker
             _ => new CodexParser(_state, time),
         };
         if (mainTextIssuer is not null) { _parser.MainTextPublished += ObserveMainText; }
+        _parser.PromptProvenanceLost += () =>
+        {
+            _promptHash = null;
+            PromptsDiscarded = true;
+        };
         _parser.PromptRead += prompt =>
         {
             if (prompt.Record is { } record && _promptEpoch != record.ReadEpoch)

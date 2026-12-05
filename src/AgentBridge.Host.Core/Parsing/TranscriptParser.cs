@@ -16,6 +16,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     bool _completePrefix = true;
     internal event Action<MainTextPublication>? MainTextPublished;
     internal event Action<DriverPrompt>? PromptRead;
+    internal event Action? PromptProvenanceLost;
 
     public virtual void Reset()
     {
@@ -33,6 +34,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         _completePrefix = false;
         _record = null;
         S.MainText = null;
+        PromptProvenanceLost?.Invoke();
     }
 
     protected void PublishMainText(string text) => _mainText = text;
@@ -69,7 +71,8 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     protected void TurnStarts(UserMessageFrom? from = null)
     {
         S.TurnId = RecordId;
-        if (S.TurnId is { } turn && S.UserMessage is { } text) { PromptRead?.Invoke(new(turn, text, from, _record)); }
+        var record = _record is { } r ? r with { CompletePrefix = r.CompletePrefix && _completePrefix } : null;
+        if (S.TurnId is { } turn && S.UserMessage is { } text) { PromptRead?.Invoke(new(turn, text, from, record)); }
     }
 
     // What a record that may start a turn carries (Conversation.TurnMarks); null for an agent

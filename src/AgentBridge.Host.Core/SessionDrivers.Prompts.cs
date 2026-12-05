@@ -51,8 +51,13 @@ public sealed partial class SessionDriver
         lock (gate)
         {
             expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
-            // Discarded evidence may have consumed any pending send; do not guess which one.
-            if (discarded) { expectedPrompts.Clear(); }
+            // Lost evidence may have consumed a send, even without a later readable prompt.
+            if (discarded)
+            {
+                expectedPrompts.Clear();
+                lastPromptRecord = null;
+                lastPromptPrefix = null;
+            }
             var fresh = prompts.DistinctBy(p => p.Turn).Where(p => !seenPrompts.Contains(p.Turn)).ToArray();
             var attributed = new List<(string, string?)>();
             var prefixes = prompts.Where(p => p.Record is not null && p.Prefix is not null)
@@ -106,7 +111,7 @@ public sealed partial class SessionDriver
                     promptAttributions.Remove(gone);
                 }
             }
-            if (prompts.Count > 0)
+            if (prompts.Count > 0 && !discarded)
             {
                 lastPromptRecord = prompts[^1].Record;
                 lastPromptPrefix = prompts[^1].Prefix;
