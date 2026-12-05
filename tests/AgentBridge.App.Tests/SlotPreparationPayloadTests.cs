@@ -61,6 +61,27 @@ public sealed partial class SlotPreparationTests : IDisposable
     }
 
     [Theory]
+    [InlineData("lib/app/Assets")]
+    [InlineData("lib/app/aSSETS")]
+    [InlineData("lib/app/Assets/Fonts")]
+    [InlineData("lib/app/assets/fonts")]
+    public void Payload_files_cannot_also_be_ancestor_directories(string entry)
+    {
+        MakePackage(extra: entry);
+        Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.False(Directory.Exists(Root));
+    }
+
+    [Theory]
+    [InlineData("lib/app/Asset")]
+    [InlineData("lib/app/Assets/")]
+    public void Shared_name_prefixes_and_explicit_directories_remain_valid(string entry)
+    {
+        MakePackage(extra: entry);
+        ReadPayload();
+    }
+
+    [Theory]
     [InlineData(0xA1FF0000)]
     [InlineData(0x00000400)]
     public void Archive_links_are_not_extracted(uint attributes)

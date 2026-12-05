@@ -38,6 +38,10 @@ public static class SlotPreparation
             if (!entry.FullName.StartsWith(prefix, StringComparison.Ordinal) || entry.FullName.EndsWith('/')) continue;
             files.Add(entry.FullName[prefix.Length..].Replace('/', Path.DirectorySeparatorChar), entry);
         }
+        foreach (var path in files.Keys)
+            for (var parent = Path.GetDirectoryName(path); !string.IsNullOrEmpty(parent); parent = Path.GetDirectoryName(parent))
+                if (files.ContainsKey(parent))
+                    throw new InvalidDataException($"Slot payload file is also an ancestor directory: {parent}.");
         foreach (var required in Required) Require(files, required);
         var sidecars = new[] { "agent-bridge-hostw.dll", "agent-bridge-hostw.deps.json", "agent-bridge-hostw.runtimeconfig.json" };
         var separateHelper = sidecars.Any(files.ContainsKey);
