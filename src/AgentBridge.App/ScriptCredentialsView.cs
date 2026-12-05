@@ -16,6 +16,7 @@ public sealed class ScriptCredentialsView : UserControl
     readonly TextBox name = new() { PlaceholderText = "Script name, for example pump-wake", MaxLength = 64 };
     readonly Button add = new() { Content = "Add script credential" };
     readonly List<Button> actionButtons = [];
+    readonly List<TextBlock> rowTexts = [];
     SettingsViewModel? viewModel;
     string? drawnKey;
     bool working;
@@ -56,23 +57,24 @@ public sealed class ScriptCredentialsView : UserControl
         var idle = Idle;
         add.IsEnabled = idle && ScriptCredentialsModel.ValidName(name.Text.Trim());
         status.Text = model.Notice ?? (model.Rows.Count == 0 ? "No script credentials on this PC." : "");
+        var now = DateTimeOffset.Now;
         // The rows are rebuilt only when the list changed; otherwise the buttons keep their place (and keyboard focus) and only their
-        // enabled state follows the page being busy.
+        // enabled state and time-dependent warnings are refreshed in place.
         if (model.RowsKey == drawnKey)
         {
+            for (var i = 0; i < rowTexts.Count; i++) { rowTexts[i].Text = RowText(model.Rows[i], now); }
             foreach (var button in actionButtons) { button.IsEnabled = idle; }
             return;
         }
         drawnKey = model.RowsKey;
         rows.Children.Clear();
         actionButtons.Clear();
+        rowTexts.Clear();
         foreach (var row in model.Rows)
         {
             var text = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
-                Text = $"{row.Name}: {row.Scope}, {row.Live} live, expires {row.ExpiresAt.LocalDateTime:g}, "
-                    + (row.LastUse is { } used ? $"last used {used.LocalDateTime:g} (since this host started)" : "not used since this host started")
-                    + (row.FleetLaunch ? ", may launch worker sessions" : "")
-                    + (row.ExpiryNote(DateTimeOffset.Now) is { } note ? $". Warning: {note}" : "") };
+                Text = RowText(row, now) };
+            rowTexts.Add(text);
             var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             buttons.Children.Add(Button($"Rotate {row.Name}", "Rotate", idle, () => PressAsync(HostOps.ScriptAdd, row.Name)));
             buttons.Children.Add(Button($"Revoke {row.Name}", "Revoke", idle, () => PressAsync(HostOps.ScriptRevoke, row.Name)));
@@ -81,6 +83,12 @@ public sealed class ScriptCredentialsView : UserControl
             rows.Children.Add(new StackPanel { Spacing = 4, Children = { text, buttons } });
         }
     }
+
+    static string RowText(ScriptCredentialRow row, DateTimeOffset now) =>
+        $"{row.Name}: {row.Scope}, {row.Live} live, expires {row.ExpiresAt.LocalDateTime:g}, "
+        + (row.LastUse is { } used ? $"last used {used.LocalDateTime:g} (since this host started)" : "not used since this host started")
+        + (row.FleetLaunch ? ", may launch worker sessions" : "")
+        + (row.ExpiryNote(now) is { } note ? $". Warning: {note}" : "");
 
     Button Button(string automationName, string label, bool enabled, Func<Task> press)
     {
