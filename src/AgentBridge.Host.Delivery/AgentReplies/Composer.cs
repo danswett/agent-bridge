@@ -13,23 +13,16 @@ namespace AgentBridge.Host.Delivery.AgentReplies;
 public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, bool Empty, bool Labeled = false)
 {
     public IReadOnlyList<ScreenRowCheck>? Checks { get; init; }
-
     internal Composer ForHandoff(AgentKind agent, IReadOnlyList<string> rows, bool requireIdle)
     {
         var start = Rows[0].Row + (agent == AgentKind.Claude ? 1 : 0);
-        var end = agent == AgentKind.Claude ? Rows[^1].Row - 1 : start;
-        if (agent == AgentKind.Codex)
-        {
-            while (end + 1 < rows.Count && rows[end + 1].Trim().Length > 0) { end++; }
-        }
+        var end = agent == AgentKind.Claude ? Rows[^1].Row - 1 : Empty ? Rows[^1].Row - 3 : Rows[^1].Row;
         var signs = agent == AgentKind.Claude ? ClaudeComposer.Dialog : CodexComposer.Dialog;
         if (requireIdle) { signs = [.. signs, "esc to interrupt", "esc to stop", "ctrl+c to interrupt"]; }
         var checks = Enumerable.Range(Rows[0].Row, rows.Count - Rows[0].Row).Where(r => r < start || r > end)
             .Select(r => new ScreenRowCheck(r, ScreenCheck.WithNoneIgnoreCase, signs)).ToList();
-        if (agent == AgentKind.Codex && Empty)
-        { checks.Add(new(Rows.First(r => r.Text.Contains("? for shortcuts", StringComparison.Ordinal)).Row, ScreenCheck.WithAny, ["? for shortcuts"])); }
+        if (agent == AgentKind.Codex && Empty) { checks.Add(new(Rows.First(r => r.Text.Contains("? for shortcuts", StringComparison.Ordinal)).Row, ScreenCheck.WithAny, ["? for shortcuts"])); }
         checks.Add(new(rows.Count, ScreenCheck.BlankFrom, []));
-        // Codex's separator closes the proven input; its animated status/footer are checks, not exact text.
         return this with { Rows = agent == AgentKind.Claude ? Rows : ClaudeComposer.Span(rows, start, Math.Min(end + 1, rows.Count - 1)), Checks = checks };
     }
 
@@ -146,8 +139,10 @@ public static class CodexComposer
         var top = last;
         while (top >= 0 && !rows[top].StartsWith('›')) { top--; }
         if (top < 0 || last - top > (maxRowsBelow ?? MaxRowsBelow)) { return null; }
-        var end = top;
-        while (end < last && rows[end + 1].Trim().Length > 0) { end++; }
+        var end = reserved is null ? top : last - 3;
+        if (reserved is not null && (end < top || rows[end + 1].Trim().Length != 0 || !rows[last - 1].Contains(" · ", StringComparison.Ordinal)
+            || Enumerable.Range(top, end - top + 1).Any(r => rows[r].Trim().Length == 0))) { return null; }
+        while (reserved is null && end < last && rows[end + 1].Trim().Length > 0) { end++; }
         var content = string.Join(' ', Enumerable.Range(top, end - top + 1).Select(r => r == top ? rows[r][1..] : rows[r])).Trim();
         var empty = Enumerable.Range(end + 1, last - end).Any(r => rows[r].Contains("? for shortcuts", StringComparison.Ordinal));
         // An empty box is held to every row down to its footer; one with words in it, to its own.

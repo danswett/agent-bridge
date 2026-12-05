@@ -770,7 +770,6 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(1, reserved);
         Assert.Single(console.Plans.SelectMany(p => p.Plan.Sends), s => s.Submit != SubmitKey.None);
     }
-
     [Theory]
     [InlineData(ClaudeId, false)]
     [InlineData(CodexId, false)]
@@ -805,7 +804,6 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(frame, typed);
         Assert.Equal(2, console.Plans.Count);
     }
-
     [Theory]
     [InlineData(ClaudeId, false)]
     [InlineData(CodexId, false)]
@@ -818,6 +816,10 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
     [InlineData(ClaudeId, true, "wrapped-draft")]
     [InlineData(CodexId, true, "wrapped-draft")]
     [InlineData(CodexId, false, "empty-footer")]
+    [InlineData(ClaudeId, true, "paragraph-draft")]
+    [InlineData(CodexId, true, "paragraph-draft")]
+    [InlineData(ClaudeId, true, "paragraph-before")]
+    [InlineData(CodexId, true, "paragraph-before")]
     public async Task A_lane_handoff_blocks_dialogs_turns_and_input_boundary_changes_before_any_write(string id, bool afterTyping, string change = "dialog")
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
@@ -825,28 +827,30 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
         void Dialog()
         {
-            if (change == "wrapped-draft") { console.Rows[id == ClaudeId ? 6 : 5] = "unexpected wrapped draft"; }
+            if (change == "paragraph-draft") { console.Rows.InsertRange(id == ClaudeId ? 6 : 5, ["", "foreign first paragraph", "", "foreign second paragraph"]); }
+            else if (change == "paragraph-before") { console.Rows.InsertRange(id == ClaudeId ? 5 : 4, [id == ClaudeId ? "> foreign first paragraph" : "› foreign first paragraph", ""]); }
+            else if (change == "wrapped-draft") { console.Rows[id == ClaudeId ? 6 : 5] = "unexpected wrapped draft"; }
             else { console.Rows[^1] = change == "raw-turn" ? "eSc To InTeRrUpT" : change == "empty-footer" ? "spinner without empty-box evidence" : "eNtEr To CoNfIrM · eSc To CaNcEl"; }
         }
         if (!afterTyping) { console.BeforeInject = Dialog; }
         console.OnInject = plan =>
         {
             console.Rows = id == ClaudeId ? ClaudeIdle(Typed(plan)) : CodexIdle(Typed(plan));
-            console.BeforeInject = Dialog;
+            if (change is "paragraph-draft" or "paragraph-before") { Dialog(); }
+            else { console.BeforeInject = Dialog; }
         };
         var frame = id == ClaudeId ? "Please test Enter to confirm" : "Would you like to review this change?";
         var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
             RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame };
         var service = Replier();
         var result = await service.ReplyAsync(request, Peer);
-        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(afterTyping ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused, result.Outcome);
         Assert.Equal(afterTyping ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
         Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.Equal(SubmitKey.None, s.Submit));
         Assert.Equal(afterTyping ? 1 : 0, console.Plans.Count);
         Assert.Equal(result, await service.ReplyAsync(request, Peer));
         Assert.Equal(afterTyping ? 1 : 0, console.Plans.Count);
     }
-
     [Theory]
     [InlineData(ClaudeId, true)]
     [InlineData(CodexId, true)]
@@ -884,7 +888,6 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(result, await service.ReplyAsync(request, Peer));
         Assert.Equal(id == ClaudeId ? 3 : 2, console.Plans.Count);
     }
-
     [Theory]
     [InlineData(ClaudeId, "authority", true)]
     [InlineData(CodexId, "authority", true)]
@@ -943,7 +946,6 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(result, await service.ReplyAsync(request, Peer));
         Assert.Single(console.Plans);
     }
-
     [Fact]
     public async Task A_Codex_reply_is_typed_into_its_empty_input_box_and_delivered_once_its_rollout_records_the_same_words()
     {
