@@ -487,6 +487,7 @@ public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTime
     long OldestAgeSeconds, bool DraftBlocked)
 {
     public string? LaneError { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int PendingCount { get; init; }
 }
 
