@@ -32,6 +32,7 @@
     <Compile Include="..\..\src\AgentBridge.App\AppPackages.cs" Link="AppPackages.cs" />
     <!-- The app's same-PC pin offer (#3450), tried here against the host's handoff. -->
     <Compile Include="..\..\src\AgentBridge.App.Core\SamePcPin.cs" Link="SamePcPin.cs" />
+    <Compile Include="..\..\src\AgentBridge.App.Core\PackageProcesses.cs" Link="PackageProcesses.cs" />
   </ItemGroup>
 
   <ItemGroup>

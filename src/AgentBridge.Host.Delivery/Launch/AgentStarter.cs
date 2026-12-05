@@ -9,7 +9,7 @@ namespace AgentBridge.Host.Delivery.Launch;
 
 // What to start: the program, its arguments, and where; Environment is added to (or replaces
 // what) the host's own environment the agent inherits. A null value removes a variable.
-public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null);
+public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null, bool CaptureExit = false);
 
 internal static class ConsoleStartup
 {
@@ -26,6 +26,13 @@ internal static class ConsoleStartup
         var width = (short)Math.Min(160, (int)largestColumns);
         var height = (short)Math.Min(50, (int)largestRows);
         return new(Math.Max(columns, width), Math.Max(rows, height), 0, 0, (short)(width - 1), (short)(height - 1));
+    }
+
+    internal static string ExitOutput(int columns, int lastRow, Func<int, int, string?> read)
+    {
+        var output = read(0, (lastRow + 1) * columns);
+        return output is null ? "console output unavailable" : string.Join('\n', Enumerable.Range(0, output.Length / columns)
+            .Select(row => output.Substring(row * columns, columns).TrimEnd()));
     }
 
     internal sealed record Plan((string Application, string CommandLine) Console, string Application, string CommandLine, bool Hidden);
@@ -49,6 +56,8 @@ public sealed record Started(int ProcessId, DateTimeOffset StartedAt);
 // WindowsAgentStarter; tests use a fake, so no test ever starts an agent.
 public interface IAgentStarter
 {
+    Task<(int? Code, string Output)> ExitAsync(Started started) => Task.FromResult<(int?, string)>((null, ""));
+    void ReleaseDiagnostics(Started started) { }
     // Null when this host can start agents here now; otherwise why it cannot.
     string? Unavailable();
 
@@ -87,6 +96,17 @@ public interface IAgentStarter
 [SupportedOSPlatform("windows")]
 public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
 {
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Started, (System.IO.Pipes.NamedPipeServerStream Pipe, Task<(int?, string)> Exit)> captures = new();
+    public async Task<(int? Code, string Output)> ExitAsync(Started started)
+    {
+        if (!captures.TryGetValue(started, out var capture)) { return (null, "diagnostics unavailable"); }
+        try { return await capture.Exit.WaitAsync(TimeSpan.FromSeconds(1)); }
+        catch (TimeoutException) { return (null, "console diagnostics timed out"); }
+    }
+    public void ReleaseDiagnostics(Started started)
+    {
+        if (captures.TryRemove(started, out var capture)) { capture.Pipe.Dispose(); }
+    }
     public string? Unavailable()
     {
         var level = TargetGuard.IntegrityLevel(Environment.ProcessId);
@@ -106,15 +126,17 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
 
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
-        using var pipe = SessionConsole.Server(out var name);
-        var plan = ConsoleStartup.Command(spec, name, hidden, out var problem) ?? throw new InvalidOperationException(problem);
-        var line = plan.Console;
-        var shape = ConsoleStartup.For(hidden);
-        var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
-        var command = new StringBuilder(line.CommandLine, line.CommandLine.Length + 1);
-        var environment = spec.Environment is { Count: > 0 } extra ? Marshal.StringToHGlobalUni(EnvironmentBlock(extra)) : 0;
+        var pipe = SessionConsole.Server(out var name);
+        var retained = false;
+        nint environment = 0;
         try
         {
+            var plan = ConsoleStartup.Command(spec, name, hidden, out var problem) ?? throw new InvalidOperationException(problem);
+            var line = plan.Console;
+            var shape = ConsoleStartup.For(hidden);
+            var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
+            var command = new StringBuilder(line.CommandLine, line.CommandLine.Length + 1);
+            environment = spec.Environment is { Count: > 0 } extra ? Marshal.StringToHGlobalUni(EnvironmentBlock(extra)) : 0;
             if (!CreateProcessW(line.Application, command, 0, 0, false, DetachedProcess | CreateUnicodeEnvironment, environment, spec.WorkingDirectory, ref info, out var started))
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -122,11 +144,16 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
             using var exited = new CancellationTokenSource();
             using var process = new ProcessWait(started.Process);
             var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
-            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation); }
+            try
+            {
+                var client = await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation, spec.CaptureExit);
+                if (spec.CaptureExit) { captures[client] = (pipe, SessionConsole.ReadExitAsync(pipe)); retained = true; }
+                return client;
+            }
             catch { TerminateProcess(started.Process, 1); throw; }
             finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }
         }
-        finally { if (environment != 0) { Marshal.FreeHGlobal(environment); } }
+        finally { if (!retained) { pipe.Dispose(); } if (environment != 0) { Marshal.FreeHGlobal(environment); } }
     }
 
     public static int RunConsoleClient(string pipe)
@@ -150,6 +177,16 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
             {
                 if (ResumeThread(child.Thread) == uint.MaxValue) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
                 resumed = true;
+            }, diagnostics: async ct =>
+            {
+                using var process = new ProcessWait(child.Process);
+                var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => finished.TrySetResult(), null, Timeout.Infinite, true);
+                using var cancel = ct.Register(() => finished.TrySetCanceled(ct));
+                try { await finished.Task; }
+                finally { wait.Unregister(null); }
+                if (!GetExitCodeProcess(child.Process, out var code)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                return ((int?)unchecked((int)code), ReadExitOutput());
             });
         }
         finally
@@ -160,6 +197,18 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
                 CloseHandle(child.Thread); CloseHandle(child.Process);
             }
         }
+    }
+
+    static string ReadExitOutput()
+    {
+        using var screen = CreateFileW("CONOUT$", 0x80000000, 3, 0, 3, 0, 0);
+        if (screen.IsInvalid || !GetConsoleScreenBufferInfo(screen, out var info)) { return "console output unavailable"; }
+        return ConsoleStartup.ExitOutput(info.Size.X, info.Cursor.Y, (first, count) =>
+        {
+            var text = new StringBuilder(count + 1);
+            return ReadConsoleOutputCharacterW(screen, text, count, new Coord { X = 0, Y = (short)(first / info.Size.X) }, out var read)
+                ? text.ToString(0, (int)read) : null;
+        });
     }
 
     static void SizeConsole()
@@ -352,6 +401,9 @@ public sealed class WindowsAgentStarter(bool hidden = false) : IAgentStarter
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetConsoleScreenBufferInfo(SafeFileHandle output, out ScreenBufferInfo info);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool ReadConsoleOutputCharacterW(SafeFileHandle output, StringBuilder text, int length, Coord start, out uint read);
 
     [DllImport("kernel32.dll")]
     static extern Coord GetLargestConsoleWindowSize(SafeFileHandle output);
