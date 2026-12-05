@@ -6,6 +6,13 @@ Static reconciliation for [the inventory issue][i4959], part of
 This is repository evidence, not deployment, installed-copy cleanup, enablement,
 permission to run a task/probe, or beta acceptance.
 
+Post-cut source retirement in this slice:
+[`5567`](https://github.com/danswett/agent-bridge/issues/5567) removes
+`tools/agents/wake-watch.ps1`; native Quality `wake-watch` and its parity tests
+remain. No repository workflow or script calls the removed source.
+The counts, path rows and states below retain their pinned snapshot; this note
+does not claim a merged retirement receipt or installed-copy cleanup.
+
 ## Scope, counts and closure
 
 At this cut, `git ls-files` finds **100 tracked `.ps1`/`.psm1` files outside

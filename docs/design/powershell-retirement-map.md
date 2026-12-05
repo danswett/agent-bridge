@@ -149,7 +149,10 @@ Native admission gates alone do not replace the harness or its negative tests.
 
 ### `tools/agents`: messaging and wake callers (3)
 
-`reply-session.ps1`, `test-reply-session.ps1`, `wake-watch.ps1`.
+At the pinned cut: `reply-session.ps1`, `test-reply-session.ps1`, `wake-watch.ps1`.
+The wake script is removed in [5567](https://github.com/danswett/agent-bridge/issues/5567);
+native Quality `wake-watch` and its parity tests remain. The two messaging
+scripts are unchanged. The directory and total counts above retain the pinned cut.
 
 Owner: native ID messaging caller cutover [4950][i4950]; repo-event wake
 retirement [4952][i4952]. Existing surfaces are host `send --session-id`,
