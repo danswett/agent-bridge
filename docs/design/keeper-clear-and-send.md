@@ -138,6 +138,9 @@ must be specified and tested in the preservation slice. Keeper/enrollment
 revocation does not erase escrow or remove the account's independent person
 retrieval route. A revoked person device cannot retrieve it; another currently
 authorized person device in the same account can, until the recorded expiry.
+Expiry is suspended while an irreversible attempt remains unreconciled.
+Those entries still consume the store's bounded quota; a full store refuses
+new clears rather than deleting unresolved escrow.
 No revoked device is silently re-approved, and no other account gains access.
 If the store cannot guarantee
 whole-draft recovery for the admitted attempt, refuse before keys.
@@ -245,9 +248,9 @@ Land inert layers first; no slice enables recovery through a partial contract.
 2. **Person enrollment service, 250-350 WHOLE.** New
    `src/AgentBridge.Host/KeeperClearEnrollment.cs` and
    `tests/AgentBridge.Host.Tests/KeeperClearEnrollmentTests.cs`; existing
-   `src/AgentBridge.Host/LocalApi.cs` and
-   `src/AgentBridge.Protocol/Sessions.cs`. Add a person-authorized write/read/
-   revoke route, never an agent settings operation. Tests cover consent to
+   `src/AgentBridge.Host/LocalApi.cs`. Add a local person-App write/read/revoke
+   route, never an agent settings operation. This slice adds no relay wire
+   surface or change to `Sessions.cs`. Tests cover consent to
    clearing abandoned person-entered drafts, exact activation binding,
    restart/re-enrollment, revoked person device and forged role/name.
 3. **Host-observed stuck episode, 200-300 WHOLE.** New
@@ -286,8 +289,12 @@ Land inert layers first; no slice enables recovery through a partial contract.
    request/result contract and its vectors in
    `docs/protocol/vectors/sessions.json`, with
    `tests/AgentBridge.Protocol.Tests/ProtocolVectors.cs`.
+   Also expose person-authorized reconciliation/release of the activation block:
+   require retrieved escrow and host proof no injector/handoff can still act,
+   using slice 8's disposition checks; until slice 8 lands, release refuses.
    Test keeper denial, guessed attempt IDs, current person-device checks,
-   same-account recovery after keeper revocation, expiry and cross-account denial.
+   same-account recovery after keeper revocation, expiry suspension,
+   premature/unauthorized release and cross-account denial.
 7. **Inert keeper clear transaction, 250-350 WHOLE.** New
    `src/AgentBridge.Host.Delivery/KeeperClearService.cs` and
    `tests/AgentBridge.Host.Delivery.Tests/KeeperClearServiceTests.cs`; existing
