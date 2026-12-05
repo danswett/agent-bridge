@@ -41,9 +41,9 @@ internal static class SessionConsole
     }
 
     public static int Run(string name, Func<Client, Started> start, Action? registered = null, Func<string, PipeOptions, NamedPipeClientStream>? connect = null,
-        Func<CancellationToken, Task<(int? Code, string Output)>>? diagnostics = null)
+        Func<CancellationToken, Task<(int? Code, string Output)>>? diagnostics = null, TimeProvider? time = null)
     {
-        try { RunAsync(name, start, registered, connect, diagnostics).GetAwaiter().GetResult(); return 0; }
+        try { RunAsync(name, start, registered, connect, diagnostics, time).GetAwaiter().GetResult(); return 0; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or OperationCanceledException or JsonException or Win32Exception)
         {
             Console.Error.WriteLine($"session console startup failed: {e.GetType().Name}");
@@ -67,7 +67,7 @@ internal static class SessionConsole
     sealed record Exit(int? Code, string Output);
 
     static async Task RunAsync(string name, Func<Client, Started> start, Action? registered, Func<string, PipeOptions, NamedPipeClientStream>? connect,
-        Func<CancellationToken, Task<(int? Code, string Output)>>? diagnostics)
+        Func<CancellationToken, Task<(int? Code, string Output)>>? diagnostics, TimeProvider? time)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var options = PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly;
@@ -83,14 +83,14 @@ internal static class SessionConsole
         registered?.Invoke();
         if (client.CaptureExit && diagnostics is not null)
         {
-            using var stopped = new CancellationTokenSource();
+            using var stopped = new CancellationTokenSource(TimeSpan.FromSeconds(20), time ?? TimeProvider.System);
             var capture = diagnostics(stopped.Token);
             var closed = reader.ReadLineAsync(stopped.Token).AsTask();
-            if (await Task.WhenAny(capture, closed) == closed)
+            if (await Task.WhenAny(capture, closed) == closed || stopped.IsCancellationRequested)
             {
                 await stopped.CancelAsync();
                 try { await capture; } catch (OperationCanceledException) { }
-                // The host releases observation by closing the pipe; there is nothing left to flush.
+                // Expiry or host disconnect ends observation, never the already-started child.
                 try { writer.Dispose(); } catch (IOException) { }
                 return;
             }

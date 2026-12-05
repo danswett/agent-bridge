@@ -7,9 +7,9 @@ at most 20 lines / 4096 UTF-8 bytes. Unavailable capture is explicit.
 The existing same-user session-console pipe carries the combined console
 stdout/stderr snapshot. Handles remain real console handles: no stdout/stderr
 redirection, changed terminal detection, argument quoting, environment, trust
-answer, process termination or job-policy change. The bootstrap remains until
-the child exits or the launch follower releases capture; release disconnects
-the pipe and cancels observation, not the agent.
+answer, process termination or job-policy change. The bootstrap observes for at
+most 20 seconds after its start handshake, ending sooner on child exit or follower release.
+Trust prompts do not extend it; expiry/disconnect ends observation, not the agent.
 
 Argument words and known credential values (including wrapped fragments) mask
 matching output words conservatively; complete known values across row wraps, credential-shaped

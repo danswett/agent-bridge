@@ -154,7 +154,7 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
     [WindowsFact("Session-console pipes require Windows.")]
     [Trait("Category", "Network")]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    public async Task The_bootstrap_returns_fake_exit_diagnostics_and_stops_capture_on_disconnect()
+    public async Task The_bootstrap_returns_early_exit_diagnostics_and_releases_capture_on_disconnect_or_timeout()
     {
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.Command(new("fixture.exe", [], app), name, false, out _)!;
@@ -180,6 +180,18 @@ public sealed class LaunchExitDiagnosticsTests : LaunchFlowFixture
         second.Dispose();
         await cancelled.Task.WaitAsync(Patience);
         Assert.Equal(0, await bootstrap.WaitAsync(Patience));
+        using var timed = SessionConsole.Server(out name);
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(); var observing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        exchange = SessionConsole.ExchangeAsync(timed, plan, _ => { }, CancellationToken.None, captureExit: true);
+        bootstrap = Task.Run(() => SessionConsole.Run(name, _ => identity, diagnostics: async ct =>
+        {
+            observing.SetResult(); await Task.Delay(Timeout.InfiniteTimeSpan, ct); return (0, "");
+        }, time: time));
+        await exchange.WaitAsync(Patience); await observing.Task.WaitAsync(Patience);
+        string? Preflight() => AgentBridge.App.Core.PackageProcesses.Others(app, "default", 1, null, bootstrap.IsCompleted ? [] : [new(identity.ProcessId, "agent-bridge-host", Path.Combine(app, "agent-bridge-host.exe"), "agent-bridge-host.exe --session-console fixture") { StartedAt = identity.StartedAt }]);
+        Assert.NotNull(Preflight()); time.Advance(TimeSpan.FromSeconds(20));
+        Assert.Equal(0, await bootstrap.WaitAsync(Patience));
+        Assert.Null(Preflight());
     }
 
     [Theory]
