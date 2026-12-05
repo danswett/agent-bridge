@@ -58,13 +58,28 @@ public sealed class UnpushedWorkDeadlineTests
 
     static void AssertExpired(GitProcess git)
     {
-        var elapsed = TimeSpan.Zero;
         var expired = false;
-        Assert.True(UnpushedWork.Pending("fixture", null, deadlineExpired: () => expired = true,
-            startGit: _ => { elapsed = TimeSpan.FromSeconds(5); return git; }, elapsed: () => elapsed));
+        Assert.True(UnpushedWork.Pending("fixture", null, TimeSpan.FromMilliseconds(10), () => expired = true,
+            startGit: _ => git, elapsed: () => TimeSpan.Zero));
         Assert.True(expired);
         Assert.True(git.Killed);
         Assert.True(git.Disposed);
+    }
+
+    [Fact]
+    public void Completed_git_tasks_return_clean_without_reporting_a_deadline()
+    {
+        var processes = new List<GitProcess>();
+        Assert.False(UnpushedWork.Pending("fixture", null, TimeSpan.FromMilliseconds(10),
+            deadlineExpired: () => throw new Xunit.Sdk.XunitException("completed git must not expire"),
+            startGit: info =>
+            {
+                var git = new GitProcess { Output = Task.FromResult(info.ArgumentList.Contains("rev-list") ? "0" : "") };
+                processes.Add(git);
+                return git;
+            }, elapsed: () => TimeSpan.Zero));
+        Assert.Equal(4, processes.Count);
+        Assert.All(processes, git => { Assert.False(git.Killed); Assert.True(git.Disposed); });
     }
 
     [Fact]
