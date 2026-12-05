@@ -129,6 +129,7 @@ public sealed class UiHangWatchdog : IDisposable
         if (waited <= hangAfter || debuggerAttached()) { return; }
         if (hung) { return; }  // the same freeze: its dump is taken
         hung = true;
+        SayLastState(now);
         try
         {
             var path = dump.Write();
@@ -144,7 +145,6 @@ public sealed class UiHangWatchdog : IDisposable
         {
             Say($"UI hang: the UI thread has not answered for {Seconds(waited)}; the minidump was not written ({e.GetType().Name})");
         }
-        SayLastState(now);
     }
 
     // Runs ON the UI thread, as the ping: it answers, and first records what the UI looks like (names only; the reader may throw and must not stop the answer).

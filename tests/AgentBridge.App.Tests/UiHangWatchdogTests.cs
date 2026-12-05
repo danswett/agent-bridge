@@ -292,6 +292,32 @@ public sealed class UiHangWatchdogTests
     }
 
     [Fact]
+    public void Recovery_during_dump_writing_cannot_replace_the_logged_pre_hang_state()
+    {
+        var state = "focus: Button 'BeforeHang'";
+        var loggedBeforeDump = false;
+        var writer = new CallbackDump(() =>
+        {
+            loggedBeforeDump = said.Any(line => line.Contains("last UI state", StringComparison.Ordinal));
+            time.Advance(Beat);
+            state = "focus: Button 'Recovered'";
+            ui.Run();
+        });
+        var watchdog = Watchdog(writer, uiState: () => state);
+        watchdog.Tick();
+        ui.Run();
+        time.Advance(Beat);
+
+        Hang(watchdog, TimeSpan.FromSeconds(18));
+
+        Assert.True(loggedBeforeDump);
+        var snapshot = Assert.Single(said, line => line.Contains("last UI state", StringComparison.Ordinal));
+        Assert.Contains("BeforeHang", snapshot);
+        Assert.DoesNotContain("Recovered", snapshot);
+        Assert.Contains("21 s before", snapshot);
+    }
+
+    [Fact]
     public void A_ui_state_reader_that_throws_never_stops_the_ping_being_answered_and_is_said_unavailable()
     {
         var watchdog = Watchdog(uiState: () => throw new InvalidOperationException("the tree is gone"));
