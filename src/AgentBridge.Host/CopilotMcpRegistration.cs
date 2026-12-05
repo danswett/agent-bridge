@@ -1,0 +1,175 @@
+using System.Text;
+using System.Text.Json;
+using AgentBridge.Host.Migration;
+
+namespace AgentBridge.Host;
+
+internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[]? After,
+    string OwnerPath, byte[]? OwnerBefore, byte[]? OwnerAfter, byte[]? OwnerFinal = null)
+{
+    const string Name = "agent-bridge";
+    static readonly JsonDocumentOptions Options = new() { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip };
+    sealed record Owner(string Profile, JsonElement Entry, bool CreatedFile, bool CreatedMap, JsonElement? Previous = null);
+    sealed record Property(string Name, int Start, int ValueStart, int End);
+    static byte[]? Read(string path)
+    {
+        try { return File.ReadAllBytes(path); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+    static byte[] Edit(byte[] bytes, int start, int end, byte[] replacement)
+        => [.. bytes.AsSpan(0, start), .. replacement, .. bytes.AsSpan(end)];
+
+    public static CopilotMcpRegistration Plan(string home, string profile, string executable, bool install)
+    {
+        var path = System.IO.Path.Combine(home, "mcp-config.json");
+        var ownerPath = System.IO.Path.Combine(home, "agent-bridge-mcp.json");
+        var ownerBefore = Read(ownerPath);
+        if (!install && ownerBefore == null) return new(path, null, null, ownerPath, null, null);
+        var before = Read(path);
+        var bytes = before ?? "{}"u8.ToArray();
+        using var document = Parse(bytes);
+        var root = Properties(bytes, Bom(bytes));
+        var mapProperty = root.Find(p => p.Name == "mcpServers");
+        if (mapProperty != null && document.RootElement.GetProperty("mcpServers").ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException("Copilot mcpServers must be an object; no changes made.");
+        var properties = mapProperty == null ? [] : Properties(bytes, mapProperty.ValueStart);
+        var property = properties.Find(p => p.Name == Name);
+        Owner? owner = null;
+        if (ownerBefore != null)
+        {
+            try { owner = JsonSerializer.Deserialize<Owner>(ownerBefore); }
+            catch (JsonException) { throw new InvalidOperationException("Invalid Bridge MCP ownership record; no changes made."); }
+            if (owner == null || !StandaloneHooks.Same(owner.Profile, profile) || owner.Entry.ValueKind != JsonValueKind.Object)
+                throw new InvalidOperationException("Foreign Bridge MCP ownership record; no changes made.");
+        }
+        var existing = property == null ? (JsonElement?)null : document.RootElement.GetProperty("mcpServers").GetProperty(Name);
+        if (existing is { } current && (owner == null || !JsonElement.DeepEquals(current, owner.Entry)
+                && !(owner.Previous is { } previous && JsonElement.DeepEquals(current, previous))))
+            throw new InvalidOperationException("Copilot agent-bridge MCP entry is foreign or edited; no changes made.");
+        byte[]? after;
+        byte[]? ownerAfter = null;
+        byte[]? ownerFinal = null;
+        if (install)
+        {
+            var entry = JsonSerializer.SerializeToElement(new
+            {
+                type = "local", command = executable, args = new[] { "mcp" }, tools = new[] { "*" },
+                env = new Dictionary<string, string>
+                {
+                    ["AGENT_BRIDGE_ROOT"] = System.IO.Path.GetDirectoryName(profile)!,
+                    ["AGENT_BRIDGE_PROFILE"] = System.IO.Path.GetFileName(profile)
+                }
+            });
+            owner = new(profile, entry, owner?.CreatedFile ?? before == null, owner?.CreatedMap ?? mapProperty == null);
+            ownerFinal = JsonSerializer.SerializeToUtf8Bytes(owner);
+            if (existing is { } old && !JsonElement.DeepEquals(old, entry)) owner = owner with { Previous = old.Clone() };
+            ownerAfter = JsonSerializer.SerializeToUtf8Bytes(owner);
+            var value = JsonSerializer.SerializeToUtf8Bytes(entry);
+            after = property != null ? Edit(bytes, property.ValueStart, property.End, value)
+                : mapProperty != null ? Insert(bytes, mapProperty.ValueStart, Name, value)
+                : Insert(bytes, Bom(bytes), "mcpServers", Encoding.UTF8.GetBytes("{\"" + Name + "\":" + Encoding.UTF8.GetString(value) + "}"));
+        }
+        else
+        {
+            after = property == null ? bytes : Delete(bytes, properties, property);
+            using var remaining = Parse(after);
+            if (owner!.CreatedMap && remaining.RootElement.TryGetProperty("mcpServers", out var map) && map.GetRawText() == "{}")
+            {
+                var remainingRoot = Properties(after, Bom(after));
+                after = Delete(after, remainingRoot, remainingRoot.Single(p => p.Name == "mcpServers"));
+            }
+            using var final = Parse(after);
+            if (before == null || owner.CreatedFile && after.AsSpan().SequenceEqual("{}"u8)) after = null;
+        }
+        return new(path, before, after, ownerPath, ownerBefore, ownerAfter, ownerFinal);
+    }
+
+    public void Apply()
+    {
+        if (OwnerAfter != null) Save(OwnerPath, OwnerBefore, OwnerAfter);
+        Save(Path, Before, After);
+        if (OwnerFinal != null) Save(OwnerPath, OwnerAfter, OwnerFinal);
+        if (OwnerAfter == null) Save(OwnerPath, OwnerBefore, null);
+    }
+    static void Save(string path, byte[]? before, byte[]? after)
+    {
+        if (before == null && after == null || before != null && after != null && before.AsSpan().SequenceEqual(after)) return;
+        if (after == null) DurableFile.Remove(path, MigrationRecord.Hash(before!));
+        else DurableFile.Replace(path, after, before == null ? null : MigrationRecord.Hash(before));
+    }
+    static int Bom(byte[] bytes) => bytes.AsSpan().StartsWith(new byte[] { 0xef, 0xbb, 0xbf }) ? 3 : 0;
+    static JsonDocument Parse(byte[] bytes)
+    {
+        JsonDocument document;
+        try { document = JsonDocument.Parse(bytes.AsMemory(Bom(bytes)), Options); }
+        catch (JsonException) { throw new InvalidOperationException("Malformed UTF-8 Copilot MCP config; no changes made."); }
+        try
+        {
+            if (document.RootElement.ValueKind != JsonValueKind.Object) throw new InvalidOperationException("Copilot MCP config must be an object.");
+            Validate(document.RootElement);
+            return document;
+        }
+        catch (InvalidOperationException) { document.Dispose(); throw; }
+    }
+    static void Validate(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in element.EnumerateObject())
+            {
+                if (!names.Add(property.Name)) throw new InvalidOperationException("Duplicate key in Copilot MCP config; no changes made.");
+                Validate(property.Value);
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array) foreach (var item in element.EnumerateArray()) Validate(item);
+    }
+    static List<Property> Properties(byte[] bytes, int start)
+    {
+        var reader = new Utf8JsonReader(bytes.AsSpan(start), new JsonReaderOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+        reader.Read();
+        var result = new List<Property>();
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+        {
+            var name = reader.GetString()!;
+            var propertyStart = start + (int)reader.TokenStartIndex;
+            reader.Read();
+            var valueStart = start + (int)reader.TokenStartIndex;
+            reader.Skip();
+            result.Add(new(name, propertyStart, valueStart, start + (int)reader.BytesConsumed));
+        }
+        return result;
+    }
+    static byte[] Insert(byte[] bytes, int start, string name, byte[] value)
+    {
+        var properties = Properties(bytes, start);
+        var position = properties.Count == 0 ? start + 1 : properties[^1].End;
+        var addition = Encoding.UTF8.GetBytes((properties.Count == 0 ? "" : ",") + JsonSerializer.Serialize(name) + ":" + Encoding.UTF8.GetString(value));
+        return Edit(bytes, position, position, addition);
+    }
+    static byte[] Delete(byte[] bytes, List<Property> properties, Property property)
+    {
+        var index = properties.IndexOf(property);
+        var comma = index > 0 ? Comma(bytes, properties[index - 1].End, property.Start)
+            : Comma(bytes, property.End, index + 1 < properties.Count ? properties[index + 1].Start : bytes.Length);
+        // Remove punctuation separately so comments and whitespace remain byte-identical.
+        var result = Edit(bytes, property.Start, property.End, []);
+        if (comma >= 0) result = Edit(result, comma < property.Start ? comma : comma - (property.End - property.Start),
+            (comma < property.Start ? comma : comma - (property.End - property.Start)) + 1, []);
+        return result;
+    }
+    static int Comma(byte[] bytes, int start, int end)
+    {
+        for (var i = start; i < end; i++)
+        {
+            if (bytes[i] == '/' && i + 1 < end && bytes[i + 1] == '/')
+            { while (i < end && bytes[i] != '\n' && bytes[i] != '\r') i++; }
+            else if (bytes[i] == '/' && i + 1 < end && bytes[i + 1] == '*')
+            { i += 2; while (i + 1 < end && !(bytes[i] == '*' && bytes[i + 1] == '/')) i++; i++; }
+            else if (bytes[i] == ',') return i;
+            else if (bytes[i] == '}') return -1;
+        }
+        return -1;
+    }
+}
