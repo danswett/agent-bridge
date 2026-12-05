@@ -21,6 +21,21 @@ Durable caps, replay fencing and audit-rotation compatibility must land separate
 before local and same-account remote launch/end activation through the existing
 own-peer envelope and receiving-machine checks. No live machine is enabled here.
 
+### First-grant accounting rebind prerequisite
+
+The first person-confirmed grant may coexist with role accounting. Accounting
+digests use the existing anchored, nonretaining launch-history stream. During
+first-grant rotation, the device-MACed rotation seal authenticates the retired
+launch bytes; completion copies their latest accounting digest and caller
+attribution into the new chain before removing the pending journal. Recovery
+requires matching retired bytes until completion, repairs a torn rebind or
+missing head, and never changes the accounting file. After completion, reopening
+needs the current digest, not the retired file. No new trust, key or ACL is added.
+
+This prerequisite supplies no accounting store or ingress. Role permission stays
+default-off; local, CLI and same-account remote activation remain gated on this
+rebind plus durable accounting, replay fencing and the existing dispatch gates.
+
 ## Contract
 
 The person selects "Leads may launch and end builders and reviewers on fleet VMs".
