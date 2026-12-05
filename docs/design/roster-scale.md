@@ -50,6 +50,12 @@ ledger owns roster state. New snapshots replace, rather than union, old rows:
 ended/dead rows disappear on the next publication, bypassing ordinary coalescing.
 Idle rows remain visible across pages, never evicted to make space.
 
+The current v1 publication loop bypasses its ordinary 75 ms coalescing window on
+`session.remove`, including during an existing window or an in-flight put. The
+next successful snapshot replaces the old rows, so readers drop the removed row
+while retained idle rows remain listed. Discovery holds and failed-put backoff
+still apply; an `ending` state alone is not proof that a session has gone.
+
 ## Lookup index and first slice
 
 Index immutable per-machine session rows by exact node and node-bound canonical
