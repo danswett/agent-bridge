@@ -3,6 +3,7 @@
 // nor signs. The banner is plain text from the device: a screen must draw it with textContent, never as HTML. The model never signs: with a
 // proof it hands the transcript, the name and the proof to `sign`, the caller's one signing path.
 import { EnrollmentTexts } from './device-approval.js';
+import { hasHidden, stripHidden } from './hidden-text.js';
 
 export const ApproveTexts = {
   CANNOT_APPROVE: 'This device cannot approve yet.',
@@ -15,13 +16,11 @@ export const ApproveTexts = {
 };
 
 const MAX_NAME_SCALARS = 64;
-// C0 and C1 controls (the Windows app's char.IsControl) and the characters that hide or reorder text: zero-width and direction marks,
-// line and paragraph separators, direction overrides and isolates, and the byte order mark.
-const HIDDEN = '\\u0000-\\u001f\\u007f-\\u009f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2069\\ufeff';
-const HAS_HIDDEN = new RegExp(`[${HIDDEN}]`, 'u');
-const HIDDEN_ALL = new RegExp(`[${HIDDEN}]`, 'gu');
+// The shared hidden set keeps tabs and newlines; roster names must also remove all C0/C1 controls.
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/u;
+const CONTROLS_ALL = /[\u0000-\u001f\u007f-\u009f]/gu;
 // What a device calls itself, made safe to show and to sign: nothing hidden, at most 64 characters, never empty.
-const cleanName = (value) => [...(typeof value === 'string' ? value : '').replace(HIDDEN_ALL, '').trim()].slice(0, MAX_NAME_SCALARS).join('').trim() || 'unnamed device';
+const cleanName = (value) => [...stripHidden(typeof value === 'string' ? value : '').replace(CONTROLS_ALL, '').trim()].slice(0, MAX_NAME_SCALARS).join('').trim() || 'unnamed device';
 
 export class ApproveViewModel {
   // waiting-for-code-1 | code-2-shown | ready-to-approve | cannot-approve | approved | ended | locked. Only the model moves these.
@@ -58,8 +57,9 @@ export class ApproveViewModel {
 
   // One to sixty-four characters, nothing hidden. False keeps the old name.
   setName(value) {
+    if (hasHidden(value) || CONTROLS.test(value)) return false;
     const trimmed = value.trim();
-    if (trimmed === '' || [...trimmed].length > MAX_NAME_SCALARS || HAS_HIDDEN.test(trimmed)) return false;
+    if (trimmed === '' || [...trimmed].length > MAX_NAME_SCALARS) return false;
     this.#name = trimmed;
     return true;
   }

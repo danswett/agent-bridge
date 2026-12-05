@@ -158,3 +158,33 @@ test('the device\'s own name is cleaned before it is shown or signed: no control
   assert.equal(vm.setName('a​b'), false);
   assert.equal(vm.name, 'ok');
 });
+
+test('initial and edited names use the shared hidden-character set, without rejecting visible Unicode', () => {
+  const hidden = ['\u00ad', '\u061c', '\ud800', '\udfff', '\u034f', '\u115f', '\u3164', '\u{e0041}', '\ue000', '\u2800', '\u00a0'];
+  for (const c of hidden) {
+    const signed = [];
+    const vm = new ApproveViewModel(approver(), pending({ name: `Office${c} PC` }), spyProof('key'), (r) => { signed.push(r); return true; }, () => NOW);
+    assert.equal(vm.name, 'Office PC', `initial name with ${JSON.stringify(c)}`);
+    assert.match(vm.banner, /^A new device wants to join: Office PC, says/);
+    assert.equal(vm.setName(`Other${c} PC`), false, `edit with ${JSON.stringify(c)}`);
+    assert.equal(vm.name, 'Office PC');
+    vm.enterCode1('123 456');
+    vm.onJoinerOk();
+    assert.equal(vm.approve(), 'approved');
+    assert.equal(signed[0].name, 'Office PC');
+  }
+  const { vm } = approve();
+  assert.equal(vm.setName('Café e\u0301 😀'), true);
+  assert.equal(vm.name, 'Café e\u0301 😀');
+  for (const bad of ['\tOffice PC', 'Office PC\n', '\u0301Office PC', 'Office \u0301PC']) {
+    assert.equal(vm.setName(bad), false);
+    assert.equal(vm.name, 'Café e\u0301 😀');
+  }
+});
+
+test('cleaning removes hidden marks on blank bases and keeps visible combining marks and emoji', () => {
+  const mk = (name) => new ApproveViewModel(approver(), pending({ name }), spyProof('key'), () => true, () => NOW);
+  assert.equal(mk('\u061c\u0301Office \u0301PC e\u0301 😀').name, 'Office PC e\u0301 😀');
+  assert.equal(mk('Office\u00a0\u0301 PC').name, 'Office PC');
+  assert.equal(mk('\u00ad\u061c\ud800\udfff\u{e0041}').name, 'unnamed device');
+});
