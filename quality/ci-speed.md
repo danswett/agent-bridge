@@ -28,5 +28,14 @@ created/start clocks, gate queue, nearest-rank median/p90, rerun count and Pacif
 day grouping. Cancelled/skipped and unfinished runs are counted apart. Missing or
 unfinished gate measurements remain null, never zero.
 
-Native collection, CSV/summary compatibility and caller cutover remain separate
-work. This command makes no online quota, runner reservation or acceptance claim.
+`--format summary` prints the script-compatible single-line summary instead of
+JSON. Optional `--csv runs.csv` and `--days-csv days.csv` write the script's run
+and Pacific-day CSV columns, with quoted fields and UTF-8 without a BOM; empty
+populations produce empty files. CSV destinations must differ from both snapshots
+and each other. Invalid input is refused before writing CSV files. Output failures
+are errors, not a successful report.
+
+The pinned offline fixture in `CiSpeedCommandTests` compares the summary and both
+CSV files directly against the unchanged `quality/ci-speed.ps1`. JSON remains the
+default; native collection and caller cutover remain separate work. This command
+makes no online quota, runner reservation or acceptance claim.

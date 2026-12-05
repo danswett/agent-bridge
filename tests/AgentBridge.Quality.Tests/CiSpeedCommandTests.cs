@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace AgentBridge.Quality.Tests;
@@ -69,6 +71,117 @@ public sealed class CiSpeedCommandTests
         Assert.Null(row["gateFromCreated"]);
         Assert.Null(row["gateFromStarted"]);
     }
+
+    [Theory, Trait("Category", "Process")]
+    [InlineData("^(product|quality-gate)( \\(|$)", 100, false)]
+    [InlineData("^absent$", 1, false)]
+    [InlineData("^(product|quality-gate)( \\(|$)", 100, true)]
+    [InlineData("^product", 100, true)]
+    public async Task Summary_and_both_CSV_files_match_the_pinned_legacy_fixture(string pattern, int count, bool fullFixture)
+    {
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            var runs = Path.Combine(folder, "runs.json");
+            var jobs = Path.Combine(folder, "jobs.json");
+            File.WriteAllText(runs, fullFixture ? JsonSerializer.Serialize(new
+            {
+                workflow_runs = CiSpeedTests.Runs.Select(r => new
+                {
+                    id = r.Id,
+                    status = r.Status,
+                    conclusion = r.Conclusion,
+                    created_at = r.Created,
+                    run_started_at = r.Started,
+                    updated_at = r.Updated,
+                    run_attempt = r.Attempt
+                })
+            }) : Runs);
+            File.WriteAllText(jobs, fullFixture ? JsonSerializer.Serialize(CiSpeedTests.Jobs.ToDictionary(
+                p => p.Key.ToString(), p => p.Value.Select(j => new
+                {
+                    name = j.Name,
+                    created_at = j.Created,
+                    started_at = j.Started,
+                    completed_at = j.Completed
+                }))) : Jobs);
+            var script = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "ci-speed.ps1");
+            var start = new ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-File", script,
+                "-RunsFile", runs, "-JobsFile", jobs, "-GatePattern", pattern,
+                "-Runs", count.ToString(), "-Csv", Path.Combine(folder, "legacy.csv"),
+                "-DaysCsv", Path.Combine(folder, "legacy-days.csv")])
+            { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+            var legacy = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            await process.WaitForExitAsync(timeout.Token);
+            Assert.True(process.ExitCode == 0, await error);
+            using var output = new StringWriter();
+            Assert.Equal(0, Program.Run(["ci-speed", "--runs-file", runs, "--jobs-file", jobs,
+                "--format", "summary", "--gate-pattern", pattern, "--runs", count.ToString(),
+                "--csv", Path.Combine(folder, "native.csv"), "--days-csv", Path.Combine(folder, "native-days.csv")], output));
+            Assert.Equal(await legacy, output.ToString());
+            foreach (var suffix in new[] { ".csv", "-days.csv" })
+                Assert.Equal(File.ReadAllBytes(Path.Combine(folder, "legacy" + suffix)),
+                    File.ReadAllBytes(Path.Combine(folder, "native" + suffix)));
+        }
+        finally { Fixture.Delete(folder); }
+    }
+
+    [Fact]
+    public void CSV_preserves_nulls_and_quotes_without_changing_default_JSON()
+        => WithFiles(Runs, """{"1":[{"name":"product \"quoted\", name"}]}""", (r, j) =>
+        {
+            var csv = Path.Combine(Path.GetDirectoryName(r)!, "runs.csv");
+            using var output = new StringWriter();
+            Assert.Equal(0, Program.Run(["ci-speed", "--runs-file", r, "--jobs-file", j,
+                "--gate-pattern", "^product", "--csv", csv], output));
+            Assert.Equal(1, JsonNode.Parse(output.ToString())!["red"]!.GetValue<int>());
+            var lines = File.ReadAllLines(csv);
+            Assert.Equal("\"run_id\",\"created_at\",\"day\",\"conclusion\",\"attempt\",\"gate_jobs\",\"gate_names\","
+                + "\"gate_from_created_min\",\"gate_from_started_min\",\"full_min\",\"queue_min\"", lines[0]);
+            Assert.Equal("\"1\",\"2026-11-24T07:59:00Z\",\"2026-11-23\",\"failure\",\"2\",\"1\","
+                + "\"product \"\"quoted\"\", name\",\"\",\"\",\"28\",\"\"", lines[1]);
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CSV_destinations_cannot_overwrite_snapshots_or_each_other(bool sameOutput)
+        => WithFiles(Runs, Jobs, (r, j) =>
+        {
+            using var output = new StringWriter();
+            var csv = sameOutput ? Path.Combine(Path.GetDirectoryName(r)!, "runs.csv") : r;
+            Assert.Throws<ArgumentException>(() => Program.Run(["ci-speed", "--runs-file", r, "--jobs-file", j,
+                "--csv", csv, "--days-csv", csv], output));
+            Assert.Equal(Runs, File.ReadAllText(r));
+            Assert.Equal(Jobs, File.ReadAllText(j));
+            Assert.Equal("", output.ToString());
+        });
+
+    [Fact]
+    public void Invalid_evidence_leaves_requested_CSV_files_untouched()
+        => WithFiles("{", Jobs, (r, j) =>
+        {
+            var csv = Path.Combine(Path.GetDirectoryName(r)!, "runs.csv");
+            File.WriteAllText(csv, "retained");
+            using var output = new StringWriter();
+            Assert.Throws<FormatException>(() => Program.Run(["ci-speed", "--runs-file", r, "--jobs-file", j, "--csv", csv], output));
+            Assert.Equal("retained", File.ReadAllText(csv));
+            Assert.Equal("", output.ToString());
+        });
+
+    [Fact]
+    public void CSV_write_failure_does_not_emit_a_successful_report()
+        => WithFiles(Runs, Jobs, (r, j) =>
+        {
+            using var output = new StringWriter();
+            var error = Assert.Throws<IOException>(() => Program.Run(["ci-speed", "--runs-file", r, "--jobs-file", j,
+                "--format", "summary", "--csv", Path.GetDirectoryName(r)!], output));
+            Assert.StartsWith("Cannot write CI-speed CSV", error.Message);
+            Assert.Equal("", output.ToString());
+        });
 
     [Theory]
     [InlineData("{", "{}")]
@@ -166,6 +279,7 @@ public sealed class CiSpeedCommandTests
     [InlineData("--runs-file", "duplicate")]
     [InlineData("--unknown", "value")]
     [InlineData("--gate-pattern", "[")]
+    [InlineData("--format", "xml")]
     public void Invalid_or_duplicate_options_fail_even_with_valid_files(params string[] extra)
         => Assert.ThrowsAny<ArgumentException>(() => Report(extra: extra));
 
