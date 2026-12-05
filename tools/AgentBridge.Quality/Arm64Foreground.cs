@@ -6,6 +6,18 @@ namespace AgentBridge.Quality;
 
 internal static class Arm64Foreground
 {
+    [QualityCommand("arm64-foreground", """
+          arm64-foreground
+              Dismiss the hosted Windows Arm64 account popup and check foreground acquisition.
+
+        """)]
+    internal static int Command(IReadOnlyList<string> args, TextWriter output)
+    {
+        if (args.Count != 0 || !OperatingSystem.IsWindows())
+            throw new ArgumentException("arm64-foreground takes no options and requires Windows.");
+        return Run(new Desktop(), output);
+    }
+
     internal sealed record Window(nint Handle, string Class, string Title, string Process)
     {
         public bool IsAccountPopup => Process.Equals("WWAHost", StringComparison.OrdinalIgnoreCase)

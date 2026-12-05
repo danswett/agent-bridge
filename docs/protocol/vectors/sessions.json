@@ -1298,6 +1298,125 @@
     }
   },
   "records": {
+    "PendingMessage": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "pending",
+          "json": {
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "sender": "agent:node/session",
+            "queuedAt": "2026-10-28T04:22:43.182Z",
+            "ageSeconds": 3,
+            "priority": "normal",
+            "sizeBytes": 7,
+            "preview": "preview"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-request",
+          "json": {
+            "request": 42,
+            "sender": "agent:node/session",
+            "queuedAt": "2026-10-28T04:22:43.182Z",
+            "ageSeconds": 3,
+            "priority": "normal",
+            "sizeBytes": 7,
+            "preview": "preview"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "SessionQueue": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "unavailable",
+          "json": {
+            "available": false,
+            "count": 0,
+            "messages": [],
+            "truncated": false,
+            "durable": false
+          }
+        },
+        {
+          "name": "wrong-type-next",
+          "json": {
+            "available": false,
+            "count": 0,
+            "messages": [],
+            "truncated": false,
+            "durable": false,
+            "next": 42
+          },
+          "reads": {
+            "available": false,
+            "count": 0,
+            "messages": [],
+            "truncated": false,
+            "durable": false
+          }
+        }
+      ],
+      "refused": []
+    },
+    "QueueDeferral": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "draft-blocked",
+          "json": {
+            "reason": "composerNotEmpty",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+            "oldestAgeSeconds": 150,
+            "draftBlocked": true
+          }
+        },
+        {
+          "name": "busy",
+          "json": {
+            "reason": "busy",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:43.182Z",
+            "oldestAgeSeconds": 0,
+            "draftBlocked": false
+          }
+        },
+        {
+          "name": "other",
+          "json": {
+            "reason": "other",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:43.182Z",
+            "oldestAgeSeconds": 0,
+            "draftBlocked": false
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "reason": 42,
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+            "oldestAgeSeconds": 150,
+            "draftBlocked": true
+          },
+          "reads": {
+            "reason": "",
+            "since": "2026-10-28T04:22:43.182Z",
+            "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+            "oldestAgeSeconds": 150,
+            "draftBlocked": true
+          }
+        }
+      ],
+      "refused": []
+    },
     "MachineInfo": {
       "direction": "host",
       "valid": [
@@ -1350,6 +1469,59 @@
             "sessions": 3,
             "readOnly": "agent-ha-bridge is running for this user",
             "instance": "9a8b7c6d5e4f30211203f4e5d6c7b8a9"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "HealthObservation": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "host-version",
+          "json": {
+            "value": "0.1.200",
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-value",
+          "json": {
+            "value": 42,
+            "observedAt": "2026-10-28T04:22:43.182Z"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "MachineHealth": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "full",
+          "json": {
+            "hostVersion": {
+              "value": "0.1.200",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            },
+            "updateState": {
+              "value": "pending",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            }
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-hostVersion",
+          "json": {
+            "hostVersion": "wrong",
+            "updateState": {
+              "value": "pending",
+              "observedAt": "2026-10-28T04:22:43.182Z"
+            }
           },
           "refusedBy": "parse"
         }
@@ -3747,6 +3919,24 @@
             "statusSince": "2026-10-28T04:22:43.182Z",
             "updatedAt": "2026-10-28T04:22:43.182Z",
             "activity": {}
+          }
+        },
+        {
+          "name": "draft-blocked-queue",
+          "json": {
+            "id": "b7e1c2d3-0000-4000-8000-000000000001",
+            "agent": "claude",
+            "status": "idle",
+            "statusSince": "2026-10-28T04:22:43.182Z",
+            "updatedAt": "2026-10-28T04:22:43.182Z",
+            "activity": {},
+            "queueDeferral": {
+              "reason": "composerNotEmpty",
+              "since": "2026-10-28T04:22:43.182Z",
+              "oldestPendingAt": "2026-10-28T04:22:13.182Z",
+              "oldestAgeSeconds": 150,
+              "draftBlocked": true
+            }
           }
         },
         {
@@ -9946,6 +10136,84 @@
         }
       ],
       "refused": []
+    },
+    "ShowWindowRequest": {
+      "direction": "client",
+      "valid": [
+        {
+          "name": "a-session",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "not-an-object",
+          "json": [],
+          "refusedBy": "parse"
+        },
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "ShowWindowResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "shown",
+          "json": {
+            "outcome": "shown"
+          }
+        },
+        {
+          "name": "refused",
+          "json": {
+            "outcome": "refused",
+            "reason": "the session has no current console process"
+          }
+        },
+        {
+          "name": "failed",
+          "json": {
+            "outcome": "failed",
+            "reason": "the console window helper failed or stopped responding"
+          }
+        },
+        {
+          "name": "an-unknown-outcome-reads-as-failed",
+          "json": {
+            "outcome": "future",
+            "reason": "later"
+          },
+          "reads": {
+            "outcome": "failed",
+            "reason": "later"
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "outcome": "shown",
+            "reason": 42
+          },
+          "reads": {
+            "outcome": "shown"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "not-an-object",
+          "json": [],
+          "refusedBy": "parse"
+        }
+      ]
     }
   },
   "knownDifferences": [
@@ -10127,6 +10395,14 @@
     },
     {
       "vector": "ToolCall/missing-startedAt",
+      "issue": 446,
+      "differs": "pwa",
+      "step": "read",
+      "csharp": "reads it, the field its type's default",
+      "pwa": "reads it, the field absent or filled in from another"
+    },
+    {
+      "vector": "QueueDeferral/wrong-type-reason",
       "issue": 446,
       "differs": "pwa",
       "step": "read",

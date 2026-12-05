@@ -144,6 +144,18 @@ agent-bridge-host shadow summary [--days 7] [--gate] [--json]
 
 ## Running it
 
+### Staged native tooling
+
+The Quality tool's `shadow-task-xml --user USER --launcher PATH --description TEXT
+[--delay DURATION] [-- ARGUMENT...]` command prints the shadow logon task XML
+offline. Arguments after `--` are the launcher's ordered arguments; `--delay PT1M`
+adds the comparison task's one-minute logon delay. It never registers tasks,
+starts processes, reads profile configuration, or changes the live installation.
+This is only the XML-generation slice of the native port: the PowerShell installer,
+its tests and all current callers below remain in use until their separate migration.
+
+### Current installer
+
 On the machine being cut over (a dev VM first), as the user agent-ha-bridge runs for,
 from a checkout of the commit to be compared, in PowerShell 7, not elevated, and from an ordinary terminal: inside an agent session agent-bridge-host refuses to change its own config (#44), and the install stops saying so:
 
@@ -305,9 +317,9 @@ which the tunnel forwards to VM-W. Everything in the VMs goes through `az vm run
 (`rehearsal-azure-vmw.ps1 -InvokeScript`), so it runs as a scheduled task of the VM's user, not
 from an agent session, and the #67 guard does not stand in its way.
 
-Both scripts refuse unless `az` is signed in as the account the rehearsal belongs to: set the
-`AGENT_BRIDGE_REHEARSAL_AZURE_USER` user environment variable once, in Windows settings
-([parity-checklist.md](parity-checklist.md), VM-W in Azure).
+Both scripts run as the account `az` is already signed in as, and print which one. There is no
+owner step. To pin a different account, set the optional `AGENT_BRIDGE_REHEARSAL_AZURE_USER`
+environment variable ([parity-checklist.md](parity-checklist.md), VM-W in Azure).
 
 ```powershell
 ./build/rehearsal-azure-vmw.ps1 -Subscription <id> -Start; ./build/rehearsal-azure-vmw.ps1 -Subscription <id> -Role M -Start

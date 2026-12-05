@@ -2,9 +2,11 @@ using System.Text.Json;
 
 namespace AgentBridge.Host.Reaping;
 
-public sealed record SessionReaperEvidence(ReaperSnapshot Snapshot, IReadOnlyList<string>? StopIntents);
+public sealed record SessionReaperEvidence(ReaperSnapshot Snapshot, IReadOnlyList<string>? StopIntents,
+    IReadOnlyList<string>? ObservedStopIntents = null);
 public sealed record SessionReaperReceipt(int Schema, string Id, string Machine, DateTimeOffset At, string Mode,
-    IReadOnlyList<ReaperDecision> Ended, IReadOnlyList<ReaperDecision> Kept, string? Problem = null);
+    IReadOnlyList<ReaperDecision> Ended, IReadOnlyList<ReaperDecision> Kept, string? Problem = null,
+    IReadOnlyList<string>? ObservedStopIntents = null);
 
 public sealed class SessionReaperService : IAsyncDisposable
 {
@@ -19,6 +21,7 @@ public sealed class SessionReaperService : IAsyncDisposable
     Task? loop;
     int started, disposed;
     public event Action<SessionReaperReceipt>? Completed;
+    internal Func<IReadOnlyList<string>?>? ReadStopIntents { get; set; }
 
     public SessionReaperService(string folder, string machine, Func<CancellationToken, Task<SessionReaperEvidence>> read,
         Func<SessionReaperSettings> settings, Action<string> log, TimeProvider? time = null, CancellationToken stopping = default)
@@ -52,7 +55,17 @@ public sealed class SessionReaperService : IAsyncDisposable
                 {
                     var config = settings();
                     token.ThrowIfCancellationRequested();
-                    return (config, await read(token));
+                    var evidence = await read(token);
+                    token.ThrowIfCancellationRequested();
+                    if (ReadStopIntents is { } intents)
+                    {
+                        var observed = intents();
+                        // The audit cannot prove global absence: an unaudited HA action may have preceded a restart.
+                        evidence = evidence with { ObservedStopIntents = observed,
+                            StopIntents = evidence.StopIntents is { } known && observed is not null
+                                ? known.Concat(observed).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() : null };
+                    }
+                    return (config, evidence);
                 }, token);
                 // A timed-out reader may ignore cancellation; never publish its late result or leave its fault unobserved.
                 _ = pendingRead.ContinueWith(task => { _ = task.Exception; }, CancellationToken.None,
@@ -69,23 +82,32 @@ public sealed class SessionReaperService : IAsyncDisposable
                     OwnerLaptop = config.MachineId == machine ? config.OwnerLaptop : null };
                 receipt = receipt with
                 {
+                    ObservedStopIntents = evidence.ObservedStopIntents,
                     Kept = SessionReaperPolicy.Plan(snapshot, clock.GetUtcNow(), config.ProtectedIds, config.ProtectedNames, evidence.StopIntents)
                         .Select(row => row.Eligible ? row with { Eligible = false, Reason = "dry-run: eligible" } : row).ToArray(),
                 };
             }
-            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException
+            catch (OperationCanceledException) when (ct.IsCancellationRequested || stop.IsCancellationRequested) { throw; }
+            catch (Exception e) when (NonFatal(e) && e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException
                 or InvalidOperationException or OperationCanceledException or TimeoutException
                 or System.ComponentModel.Win32Exception or System.Security.SecurityException or ArgumentException)
             {
                 receipt = receipt with { Problem = $"evidence unavailable ({e.GetType().Name}); all sessions kept" };
                 log($"session reaper: {receipt.Problem}");
             }
+            ct.ThrowIfCancellationRequested();
+            stop.Token.ThrowIfCancellationRequested();
             try { WriteReceipt(receipt, retentionSettings); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
                 or NotSupportedException or System.Security.SecurityException)
             { log($"session reaper receipt unavailable ({e.GetType().Name}); no ending permitted"); throw; }
             log($"session reaper dry-run: ended=0 kept={receipt.Kept.Count}; receipt={receipt.Id}.json");
-            Completed?.Invoke(receipt);
+            foreach (Action<SessionReaperReceipt> subscriber in Completed?.GetInvocationList() ?? [])
+            {
+                try { subscriber(receipt); }
+                catch (Exception e) when (NonFatal(e))
+                { log($"session reaper subscriber unavailable ({e.GetType().Name}); receipt persisted"); }
+            }
             return receipt;
         }
         finally { gate.Release(); }
@@ -99,8 +121,8 @@ public sealed class SessionReaperService : IAsyncDisposable
             do
             {
                 try { await CycleAsync(stop.Token); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
-                    or NotSupportedException or System.Security.SecurityException)
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
+                catch (Exception e) when (NonFatal(e))
                 { log($"session reaper cycle unavailable ({e.GetType().Name}); next attempt in fifteen minutes"); }
             } while (await timer.WaitForNextTickAsync(stop.Token));
         }
@@ -109,10 +131,12 @@ public sealed class SessionReaperService : IAsyncDisposable
 
     void WriteReceipt(SessionReaperReceipt receipt, SessionReaperSettings? config)
     {
-        var directory = Path.Combine(folder, "reaper", "receipts");
+        var profile = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        var reaper = Path.Combine(profile, "reaper");
+        var directory = Path.Combine(reaper, "receipts");
+        RefuseLinkedReceiptDirectories(profile, reaper, directory);
         Directory.CreateDirectory(directory);
-        if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("receipt directory is a link");
+        RefuseLinkedReceiptDirectories(profile, reaper, directory);
         var target = Path.Combine(directory, receipt.Id + ".json");
         var temporary = Path.Combine(directory, receipt.Id + ".tmp");
         try
@@ -126,6 +150,19 @@ public sealed class SessionReaperService : IAsyncDisposable
             File.Move(temporary, target);
         }
         finally { if (File.Exists(temporary)) { File.Delete(temporary); } }
+    }
+
+    static void RefuseLinkedReceiptDirectories(params string[] directories)
+    {
+        foreach (var directory in directories)
+        {
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(directory); }
+            catch (FileNotFoundException) { continue; }
+            catch (DirectoryNotFoundException) { continue; }
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("receipt directory is a link");
+        }
     }
 
     void RetainReceipts(string directory, long incoming, DateTimeOffset now, SessionReaperSettings? config)
@@ -171,8 +208,21 @@ public sealed class SessionReaperService : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) { return; }
-        await stop.CancelAsync();
-        if (loop is not null) { await loop; }
-        stop.Dispose();
+        try
+        {
+            try { await stop.CancelAsync(); }
+            catch (Exception e) when (NonFatal(e))
+            { log($"session reaper cancellation unavailable ({e.GetType().Name}); shutdown continues"); }
+            try { if (loop is not null) { await loop; } }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception e) when (NonFatal(e))
+            { log($"session reaper loop unavailable ({e.GetType().Name}); shutdown continues"); }
+        }
+        finally { stop.Dispose(); }
     }
+
+    static bool NonFatal(Exception error) =>
+        error is not (OutOfMemoryException or StackOverflowException or AccessViolationException)
+        && (error is AggregateException aggregate ? aggregate.InnerExceptions.All(NonFatal)
+            : error.InnerException is null || NonFatal(error.InnerException));
 }

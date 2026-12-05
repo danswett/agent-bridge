@@ -1,5 +1,12 @@
 # Agent launch scope: ask-only launches by agents, with an hourly cap and an audit (#1403)
 
+**Fleet exception superseded, December 1, 2026, 21:35/21:40 PT:**
+the dispatcher/per-process-grant fleet proposal below is historical.
+[Standing role launch and fenced succession](fleet-launch-by-role.md), tracked in
+[5054](https://github.com/danswett/agent-bridge/issues/5054), is the new fleet direction.
+Ordinary non-fleet agent restrictions remain; no replacement path is available
+merely because this design changed, and existing runtime refusals must not be bypassed.
+
 **Status: design for the owner's sign-off. No code changes with this note.** Slice 2a of the
 Home Assistant retirement epic (#1396). It decides what slices 2b (#1404), 2c (#1413) and 2d
 (the fleet repository's #106) build. It narrows [agent-principals.md](agent-principals.md) §3 and §5
@@ -91,15 +98,15 @@ with stricter checks for the agent principal. That follows the one-client-protoc
 | `read+reply` | the above, `session.reply`, `agent.send` | a session a person grants it to |
 | `read+reply+launch` | the above, `session.launch` under §3's rules | a session a person grants it to, on a machine with agent launch on |
 
-The four scope names exist in `AgentPrincipals` and are stored by `AgentCredentials`.
-Today `LaunchService.StartAsync` calls credential `Prepare` with `read`;
-this proposal adds the launch-scope check.
+**Built (#4460):** the app's per-launch "May start agents" tick sends `agentScope: read+reply+launch`.
+`LaunchService.StartAsync` checks the combined machine switches immediately before `AgentCredentials.PrepareScoped`
+mints that scope at depth 0 for a person's new supported session. Without the tick it uses `Prepare` (`read`).
+This grants no lane isolation: `agents.resume.roles` stays unset/empty until trusted own-lane enforcement exists.
 
 **Who grants it.** Two keys, both needed:
 * **Machine switch:** `agents.launch.enabled` in that machine's `config.json`, **default
-  `false`**. Changed only at the machine (the app's Settings, or `agent-bridge-host config`).
-  `LocalApi.Handler`'s `host.*` gate refuses settings inside agent sessions;
-  the new key is one more setting under that rule.
+  `false`**. Changed only at the machine. **Today that means editing the file:** `agent-bridge-host config set` accepts no
+  `agents.*` key. A control in the app's Settings is proposed, not built.
 * **Per session:** a person's launch may set `agentScope` (additive field on `session.launch`, as
   agent-principals.md §3.3 planned). Only a person client (the app, the PWA, the Windows app) may
   set it. An agent connection or a connector that sends `agentScope` is refused. With the switch
@@ -107,11 +114,23 @@ this proposal adds the launch-scope check.
   launch in v1**: their permission mode is unknown (agent-principals.md §5.3), so adoption gives
   at most `read+reply`.
 
-**Turning it off.** Setting the switch off re-scopes every live `read+reply+launch` credential on
-that machine to `read+reply` at once (the stored record changes; agent-principals.md §3.4,
-"Revocation"), and the next launch is refused. Per session: "Stop this session starting agents"
-in the app, or `agent-bridge-host agents revoke <session>`. The kill switch for all agent
-acts is `agents.enabled: false`, which makes every agent connection `read`.
+**Turning it off.** With the switch off, new scoped credential issuance and the next agent grant launch this machine receives are refused: the gate reads the
+file on every check. An agent's pipe launch with no grant is refused whatever the switch says. Script fleet launches and
+Home Assistant launches, an agent's presses included, do not read this switch. Nor does a grant launch an agent here sends
+to another machine: the sender reads neither this switch nor `agents.enabled`, and the receiving machine applies its own
+(such a launch needs a `read+reply+launch` credential, which a person's new supported session can receive through the tick).
+The switch does not re-scope live credentials. `fleet.resume` does not read it, so it is not a resume revocation barrier.
+`agent-bridge-host agents revoke <session>`
+removes that session's credential altogether, not only its launch scope; it does not stop the running session.
+`agents.enabled: false` refuses, on this machine: agent grant launches it receives, script fleet launches, `scripts grant-fleet`, `grants issue`,
+`fleet.end` and `fleet.resume`. It does **not** refuse Home Assistant launches (agent presses included), the outbound grant launch above,
+`grants list`, `grants revoke` or `agent.send` (which follows `agentMessaging.*`,
+[host-config.md](../host-config.md)), and it does not make agent connections `read`.
+`agent.renew` also ignores both switches, but refuses any problem in the `agents` policy.
+
+**Proposed, not built:** turning the switch off re-scoping every live `read+reply+launch` credential on that machine to
+`read+reply` at once (agent-principals.md §3.4, "Revocation"); a "Stop this session starting agents" control in the app;
+and `agents.enabled: false` making every agent connection `read`. No code does any of these.
 
 ## 2. Enforcement point
 
@@ -355,6 +374,13 @@ running with Allow all does not widen it.
 
 **Decision.** Sliding one-hour windows, the agent ones from [agent-principals.md](agent-principals.md) §5.4:
 
+The following numbers are defaults, not hard ceilings. Person configuration permits
+up to 60/origin/hour, 60/machine/hour, 60 live, 120 attempts/origin/hour and 24 idle
+hours; defaults stay 3/10/6/20/2. Invalid values refuse, and changing policy retains
+existing hits. See [the shipped tuning contract](../host-launch.md#tuning-the-limits-2768):
+idle ending described below is not wired, and the shared gate's counts are in memory;
+individual grant usage is durable.
+
 | Limit | Default | Counted per |
 |---|---|---|
 | `limits.launchesPerOriginPerHour` | **3** | launching agent session |
@@ -534,6 +560,14 @@ each append, fully once a day, and cached: a status call never re-reads the log.
 edited or removed line. It does not stop a same-user program rewriting the whole file, which is
 the accepted same-user limit (agent-principals.md §1.3).
 
+Chain-only verification memoizes both streams independently within each of at most
+64 audit folders, evicting one older folder at capacity. Reuse still hashes the
+proven byte prefix and checks the entering chain state. Warm-append chain-row
+counts exclude retention: an eligible old day held by an unsealed run can still
+make `ScanRuns` reparse both streams under the append lock on every append.
+The sampled `fleet.list slow` line diagnoses slow calls, not live p50/p99:
+calls below 250 ms and durations suppressed by its 10-second limit are absent.
+
 **Reading it:** the app's agent activity view (later) and `agent-bridge-host audit --action
 session.launch --outcome <outcome> --since <time>`. Each launch writes two lines (`reserved`, then
 its outcome), so the evidence filters by outcome: on the four machines together, `--outcome
@@ -625,7 +659,7 @@ rejected: they need an exactly-once claim, a GitHub token on every machine and m
 | **2b #1404** scope and enforcement | `agentScope` on person launches; the `agents.launch` and `agents.limits` config keys; `agent-bridge-host agents revoke`; `AgentLaunchGate` (§2, §3) with the worktree check and per-agent configuration lists; **in-memory caps and attempt limit with the §5 defaults, and step 0 remembering every (principal, `request`) with its hash for at least the hour**, so agents are never uncapped between 2b and 2c; refuse `session.launch` from `Other`; MCP schema trimmed; agent prompt wording | L (about 450; may split the worktree check off) | refused: no scope, scope revoked mid-session, switch off, policy unreadable, `permissions` absent, `allowAll`, `transfer`, `resume`, attachments, workspace not listed, workspace not isolated, worktree with a tool-approving settings file, Agency, `auto`, extra arguments, `agentScope` from an agent, launcher at depth 1, an adopted session, a script caller, two launches racing for the last slot; worktree holding `.claude/` or `.mcp.json` refused and the worktree removed, an agent kind without a confirmed list, a slot released after `busy` and after `refused`, the 21st attempt in an hour, the same request 16 minutes later starts nothing and counts once, a `requestReused` loop stopped by the attempt limit; accepted: ask-only launch in a listed workspace; 16 KiB prompt whole, 16 KiB + 1 refused, the npm agent's command-line refusal; child credential is `read` |
 | **2c #1413** cap, result, options | caps and attempt limit made durable (typed launch-state fold at start, `interrupted` lines, 30 s rebuild retry); request ids and `requestSha256` across restart (§2); agent live limit and idle end; stored, clamped, range-checked overrides, outside-CLI changes audited; fail-closed `host.status`/cap use; principal-keyed result/options/busy; runbook lines. C1 is the prerequisite for §13, not its implementation | M-L (about 380; may split live limit/idle end) | 4th launch by one agent refused; 11th on machine refused; 7th live agent-launched session refused; idle ended after 2 h, not after person input; cap survives restart; crash between reserved/outcome still counts; future line counts; defect inside hour refuses capRebuilding, older warns; locked policy retried then policyUnreadable; override lapses; different principal never gets readback; 20-hour request starts nothing; far-future/out-of-range override clamped/refused and audited; pre-start refused/busy does not count after restart; override survives restart and refusal records effective limit; options have no path/resumable/trust or pending text for agents; action/refusal lines never refund; old schema readers fail closed on new event semantics; exhaust host refusal bucket with other actors, record a fresh principal's 20 counted pendingLimit attempts, restart, then its 21st attempt is still refused by the attempt limit |
 | **2e (new)** fleet launch grant | §11 grant on the script credential: new branch in `LocalApi.Handler` (the agent gate handles only `CallerKind.Agent`); fleet cap/live limit, idle exemption, `diskLow` check/runbook | S (about 120), after #1414/#1404 | refuse agent ancestry, unticked workspace, cap 9th, under 1 GiB free, worker above read+reply; 7th live worker refused, separate agent bucket; no fleet 2 h idle end; shared pending ceiling is §13 |
-| **2f (new)** app controls | the app's Settings ticks ("agents may launch here", "fleet workers may run here", the machine switch), the "may start agents" tick on Launch, and "Stop this session starting agents"; until then the owner uses `agent-bridge-host config` and `agents revoke` | S-M, after #1404 | each tick writes only its key; refused inside agent sessions |
+| **2f (new)** app controls | the app's Settings ticks ("agents may launch here", "fleet workers may run here", the machine switch), the "may start agents" tick on Launch, and "Stop this session starting agents"; until then the owner edits `config.json` (`agent-bridge-host config set` accepts no `agents.*` key) and uses `agents revoke` | S-M, after #1404 | each tick writes only its key; refused inside agent sessions |
 | **2d fleet #106** dispatcher | central dispatcher plus per-machine launchers (§9) through `session.launch` with the fleet grant; result/options, kill switch, one machine first; §13 origin withdrawal only after its prerequisites | S-M (about 2 days) | retry starts nothing twice; sleeping/uncertain assignment is not reassigned without no-start/verified-close proof; authenticated origin withdrawal precedes target change; ready/unrelated launch never stopped; no grant means no launch/fallback |
 
 **Quality acceptance run** (four Windows machines, after 2c): set
@@ -700,8 +734,8 @@ Each has a recommended default; the summary's list is the same.
 5. Cross-machine: this machine only until #55, with a central dispatcher and a launcher on
    each machine for the fleet **(recommended)**; or extend the temporary own-account mode to
    launch now.
-6. Sessions agents start: read only, no launch, agents cannot resume **(recommended)**. A later host operation, `fleet.resume`
-   ([agent-resume.md](agent-resume.md)), is the one designed exception; no session can use it today.
+6. Sessions agents start: read only, no launch, agents cannot resume **(recommended)**. `fleet.resume`
+   ([agent-resume.md](agent-resume.md)) is the built exception, held off by unset/empty `agents.resume.roles` until trusted own-lane enforcement exists.
 7. Audit: launches in their own file, 30 days or 16 MiB per machine, no prompt text
    **(recommended)**; or keep prompts too.
 8. Ask-only in v1 means no bypass flag, no extra arguments, no Agency and no agent project

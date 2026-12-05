@@ -480,8 +480,9 @@ public class DiscoveryTests
         Assert.Empty(source.Snapshot());
     }
 
-    [Fact(Skip = "Quarantined: main-red file-holder discovery failure; owner SG Builder Main Quarantine; expires 2026-12-02 12:26 PT; tracking https://github.com/danswett/agent-bridge/issues/4916; fix-forward https://github.com/danswett/agent-bridge/pull/4929")]
-    public void Windows_names_the_process_that_has_a_file_open_and_nobody_once_it_is_closed()
+    [Fact]
+    [Trait("Category", "Process")]
+    public async Task Windows_names_the_process_that_has_a_file_open_and_nobody_once_it_is_closed()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var f = new Fixture();
@@ -490,10 +491,12 @@ public class DiscoveryTests
 
         using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
         {
-            Assert.Contains(Environment.ProcessId, inspector.FileHolders(path));
+            Assert.Contains(Environment.ProcessId, await FileHolderWait.UntilAsync(
+                () => inspector.FileHolders(path), Environment.ProcessId, held: true));
         }
 
-        Assert.DoesNotContain(Environment.ProcessId, inspector.FileHolders(path));
+        Assert.DoesNotContain(Environment.ProcessId, await FileHolderWait.UntilAsync(
+            () => inspector.FileHolders(path), Environment.ProcessId, held: false));
     }
 
     [Fact]

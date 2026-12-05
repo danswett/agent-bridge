@@ -1,0 +1,133 @@
+using YamlDotNet.Core;
+using YamlDotNet.RepresentationModel;
+
+namespace AgentBridge.Quality;
+
+static class RunnerPoolPolicy
+{
+    const string PoolKey = "AB_CI_AUTOMATION_APP_PRIVATE_KEY";
+    const string WorkflowEnvironment = """
+        APP_VERSION: 0.1.${{ github.run_number }}
+        APP_RELEASE: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
+        APP_SIGNING: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
+        """;
+    // The App token survives until post-job revocation. Pin the entire job, not command-name fragments:
+    // another action, script, environment or dependency could otherwise execute repository code beside it.
+    const string Contract = """
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions: {}
+        outputs:
+          shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
+        steps:
+          - id: pool-credentials
+            if: vars.AB_CI_RUNNER_POOLS == 'true' && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && vars.AB_CI_PR_SHARDS == 'true' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
+            shell: pwsh
+            env:
+              HAS_POOL_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
+            run: |
+              "available=$env:HAS_POOL_KEY" >> $env:GITHUB_OUTPUT
+              if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::AB_CI_AUTOMATION_APP_PRIVATE_KEY absent; using hosted Windows runners' }
+          - id: pool-token
+            if: steps.pool-credentials.outputs.available == 'true'
+            continue-on-error: true
+            timeout-minutes: 1
+            uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+            with:
+              app-id: '6005029'
+              private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
+              permission-administration: read
+          - id: runner-pool
+            if: steps.pool-token.outcome == 'success'
+            continue-on-error: true
+            timeout-minutes: 1
+            shell: pwsh
+            env:
+              GH_TOKEN: ${{ steps.pool-token.outputs.token }}
+              REPO: ${{ github.repository }}
+              EVENT: ${{ github.event_name }}
+            run: |
+              $shards = @()
+              try {
+                $pages = gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json
+                if ($LASTEXITCODE -ne 0 -or -not $pages -or @($pages | Where-Object { $null -eq $_.runners }).Count) { throw 'unreadable runner inventory' }
+                if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { throw 'overlapping runner pools' }
+                $pool, $other = if ($env:EVENT -eq 'push') { 'ab-ci-main', 'ab-ci-pr' } else { 'ab-ci-pr', 'ab-ci-main' }
+                $idle = @($pages.runners | Where-Object {
+                  $labels = @($_.labels.name)
+                  $_.status -eq 'online' -and $_.busy -eq $false -and
+                    @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0 -and $other -notin $labels
+                })
+                $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
+                $shards = @($eligible | Select-Object -First $idle.Count)
+              } catch { '::warning title=runner pool::Runner inventory unavailable; using hosted Windows runners' }
+              "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
+              $global:LASTEXITCODE = 0
+        """;
+
+    public static IReadOnlyList<string> Violations(string yaml)
+    {
+        var stream = new YamlStream();
+        try { stream.Load(new StringReader(yaml)); }
+        catch (Exception e) when (e is YamlException or ArgumentException)
+        {
+            return ["ci.yml runner-pool: unreadable YAML"];
+        }
+        if (stream.Documents.Count != 1 || stream.Documents[0].RootNode is not YamlMappingNode root
+            || !root.Children.TryGetValue(new YamlScalarNode("jobs"), out var node) || node is not YamlMappingNode jobs
+            || !jobs.Children.TryGetValue(new YamlScalarNode("runner-pool"), out node) || node is not YamlMappingNode pool)
+            return ["ci.yml runner-pool: missing job map"];
+
+        var problems = new List<string>();
+        if (root.Children.Any(p => p.Key.ToString() != "jobs" && ReferencesKey(p.Value))
+            || jobs.Children.Any(p => p.Key.ToString() != "runner-pool" && ReferencesKey(p.Value)))
+            problems.Add("ci.yml runner-pool: the pool private key must stay in the isolated pool job");
+
+        var expected = new YamlStream();
+        expected.Load(new StringReader(WorkflowEnvironment));
+        if (!root.Children.TryGetValue(new YamlScalarNode("env"), out var environment)
+            || Difference(environment, expected.Documents[0].RootNode, "env") is not null)
+            problems.Add("ci.yml runner-pool: preserve the pinned inherited workflow env (RunnerPoolPolicy)");
+        expected.Load(new StringReader(Contract));
+        pool.Children.Remove(new YamlScalarNode("name"));
+        if (pool.Children.TryGetValue(new YamlScalarNode("steps"), out var steps) && steps is YamlSequenceNode sequence)
+            foreach (var step in sequence.Children.OfType<YamlMappingNode>()) step.Children.Remove(new YamlScalarNode("name"));
+        if (Difference(pool, expected.Documents[0].RootNode, "runner-pool") is { } path)
+            problems.Add($"ci.yml {path}: preserve the isolated hosted, read-only, shards-only fail-open contract (RunnerPoolPolicy)");
+        return problems;
+    }
+
+    static bool ReferencesKey(YamlNode node) => node switch
+    {
+        YamlScalarNode scalar => scalar.Value?.Contains(PoolKey, StringComparison.OrdinalIgnoreCase) == true,
+        YamlMappingNode map => map.Children.Any(p => ReferencesKey(p.Key) || ReferencesKey(p.Value)),
+        YamlSequenceNode sequence => sequence.Children.Any(ReferencesKey),
+        _ => false,
+    };
+
+    static string? Difference(YamlNode actual, YamlNode expected, string path)
+    {
+        if (actual is YamlScalarNode a && expected is YamlScalarNode b)
+            return a.Value?.Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd('\n')
+                == b.Value?.Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd('\n') ? null : path;
+        if (actual is YamlMappingNode am && expected is YamlMappingNode bm)
+        {
+            if (am.Children.Count != bm.Children.Count) return path;
+            foreach (var pair in bm.Children)
+            {
+                var child = $"{path}.{pair.Key}";
+                if (!am.Children.TryGetValue(pair.Key, out var value)) return child;
+                if (Difference(value, pair.Value, child) is { } difference) return difference;
+            }
+            return null;
+        }
+        if (actual is YamlSequenceNode aq && expected is YamlSequenceNode bq)
+        {
+            if (aq.Children.Count != bq.Children.Count) return path;
+            for (var i = 0; i < aq.Children.Count; i++)
+                if (Difference(aq.Children[i], bq.Children[i], $"{path}[{i}]") is { } difference) return difference;
+            return null;
+        }
+        return path;
+    }
+}

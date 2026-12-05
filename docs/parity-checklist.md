@@ -130,20 +130,24 @@ Azure and is idempotent, so a rerun picks up where a failed one stopped:
 It creates only the resource group `rg-agent-bridge-rehearsal` (westus2, tagged
 `purpose=rehearsal-39`). That group holds a Windows 11 Pro VM `REHEARSAL-W` (Standard_D4s_v5,
 which runs nested virtualization for WSL2, with Standard_D4as_v5 as the fallback), a static
-public IP and an NSG. It refuses to run if `az` is signed in as anyone other than
-the account named by the `AGENT_BRIDGE_REHEARSAL_AZURE_USER` environment variable (below), or if an
-existing group of that name lacks the tag. It needs Windows (the password file is DPAPI) and PowerShell 7.3 or later.
+public IP and an NSG. It refuses an existing group of that name if it lacks the tag.
+When the soak pins an account or an expected account is explicitly supplied (including
+the environment override below), a different `az` sign-in is refused unless
+`-AllowOtherAzureUser` is given. A direct run without an expected account or override
+accepts and prints the current sign-in for the requested subscription; it does not
+check against an independently pinned account. It needs Windows (the password file
+is DPAPI) and PowerShell 7.3 or later.
 
-**The sign-in it belongs to (one-time, in Windows settings).** The script, and `build/shadow-soak-vm.ps1`, which calls it, refuse
-unless `az` is signed in as the account the rehearsal belongs to. No address is kept in the repo and none is typed into a command:
-the account is read from a user environment variable, which you set once:
+**The sign-in it belongs to (no owner step).** The script, and `build/shadow-soak-vm.ps1`, which calls it, run as the account `az`
+is already signed in as for the requested subscription (`az account show --subscription ...`) and print which account that is. No address is kept in the repo and none is typed into a
+command. The `AGENT_BRIDGE_REHEARSAL_AZURE_USER` user environment variable is an optional override: if set, it wins. Optional setup:
 
 1. Open Start and type **environment variables**, then choose **Edit environment variables for your account**.
-2. Under **User variables**, choose **New**. Name: `AGENT_BRIDGE_REHEARSAL_AZURE_USER`. Value: the account `az` is signed in as.
+2. Under **User variables**, choose **New**. Name: `AGENT_BRIDGE_REHEARSAL_AZURE_USER`. Value: the account to use instead.
 3. Choose OK, then open a new terminal.
 
-Every command below then works as written. With the variable unset the script says so and stops before it writes anything,
-and the soak says so before it starts or stops anything (its `-Finish` would otherwise leave both VMs running and billing).
+With no `az` sign-in and no override, the soak says so before it starts or stops anything (its `-Finish` would otherwise leave
+both VMs running and billing), and the rehearsal script stops before it writes anything.
 
 Everything inside the VM is done through `az vm run-command`, not SSH. A proxied network can
 send SSH out from addresses other than its web traffic. Entra Global Secure Access does this,
@@ -741,6 +745,8 @@ and the order reversed from a fresh baseline. Exercise communication in both
 directions and keep a non-target work/session witness. Use a predeclared supported
 source-to-target version pair; record missing architecture or client coverage.
 These are acceptance assertions to prove, not claims about today's implementation.
+Apply the role reversal to failure/recovery cases too; fix request IDs and bounded
+observation deadlines in the admitted plan before either direction runs.
 
 | Cell | Action / required proof | Failure or product recovery result |
 |---|---|---|
@@ -756,6 +762,8 @@ These are acceptance assertions to prove, not claims about today's implementatio
 | UR-10 Future engine drain/resume | **Blocked until the named state/lifecycle dependencies exist.** Prove admission closes, accepted work drains or checkpoints, and restart reconciles exact work/custody/reservations/outcomes before authorized resume on either machine. Include abrupt interruption, stale lease and offline peer. | Missing/mismatched state holds the engine without launches, duplicate work or request replay. Require a shipped person-operated inspect/reconcile/resume path; do not infer it from coordinator code, session survival or a preserved directory. |
 | UR-11 Recovery requiring reversal | Establish whether the installed product actually offers a supported recovery/reversal for the observed failure and version pair. If it does, person uses it and rechecks versions, state and unchanged authority on both machines. | No generic downgrade/rollback button is claimed here. If no supported product path exists, keep recovery blocked and file the bounded gap. Manual slot edits, repair scripts, reinstall-with-guessed-state and grant resets cannot pass it. |
 | UR-12 Newer release during apply | A newer offer does not stomp an already-started update. Bind the completed operation to its original target, then evaluate the later release separately through existing controls. | Overlapping installs, dropped deferred releases or relabeling the old attempt as the newer version fail. Existing release spacing and critical-release custody remain unchanged; this plan dispatches nothing. |
+| UR-13 Healthy-peer recovery | From the healthy installed peer, the person inspects the affected machine, version/skew and original request outcome, sees a specific reason and chooses an actually shipped, authorized recovery action. Verify the action and final state on both machines. | No guessed remote capability or button. A missing product action blocks this cell. If both products are unavailable, record recovery unavailable; CLI/JSON edits, repair scripts or hidden operator intervention cannot turn it into a pass. |
+| UR-14 No recurring person maintenance | After the legitimate one-time update/recovery choice, existing authorized work continues through reconnect without periodic grant reissue, flag flips or restarts. | Recurring person maintenance fails the beta criterion. Preserve expiry/revocation checks; this assertion grants no automatic renewal or widened authority. |
 
 ### Evidence and adjudication
 
@@ -767,6 +775,8 @@ Distinguish person versus agent principal, sender versus recipient, grant/policy
 revision and expiry, acceptance versus effect versus observation, and actual
 failure/refusal/unknown from the expected assertion. Link pre/post state comparisons,
 product recovery steps and witness survival; retain failed attempts as well as retries.
+Record Pacific timestamps, the bounded deadline, authorization/prerequisite receipts
+and a named custodian for every blocked or unrun cell.
 
 Use synthetic work and per-run pseudonymous principal/request aliases in shared
 evidence. Never publish tokens, keys, device codes, invitation material, raw

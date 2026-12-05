@@ -7,7 +7,7 @@ namespace AgentBridge.Host;
 internal enum DeliveryClass { Owner, System, Agent }
 internal enum LaneResult { Waiting, HandedOff, Unconfirmed }
 // Why the lane is telling anyone: a closed set, so a consumer never reads the reason text to decide (S5).
-internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority }
+internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority, TargetEnded }
 
 internal sealed record LaneNotice(string Target, DeliveryHeader Item, string Reason, DeliveryNoticeCause Cause = DeliveryNoticeCause.Unknown) { public string From => "system"; }
 
@@ -15,10 +15,11 @@ internal sealed record LaneNotice(string Target, DeliveryHeader Item, string Rea
 internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, DeliveryGate gate,
     Func<string, (bool? Idle, bool? Empty)> screen,
     Func<string, DeliveryHeader, string, Task> send, Action<LaneNotice> notice,
-    TimeProvider time, TargetTypingRate? typingRate = null)
+    TimeProvider time, TargetTypingRate? typingRate = null, DeliveryJournal? priorityJournal = null)
 {
     internal TargetTypingRate TypingRate { get; } = typingRate ?? new(time);
-    sealed record Item(DeliveryHeader Header, string Body, DeliveryClass Sender, GrantAudience? Receiver = null);
+    readonly DeliveryJournal priorities = priorityJournal ?? journal;
+    sealed record Item(DeliveryHeader Header, string Body, DeliveryClass Sender, GrantAudience? Receiver = null, string Preview = "");
     sealed class Lanes { public readonly List<Item> Urgent = []; public readonly List<Item> Queueable = []; }
     readonly object sync = new();
     readonly Dictionary<string, Lanes> sessions = new(StringComparer.Ordinal);
@@ -27,7 +28,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
     // Propagates the journal's real uncertainty (never a mere clock refusal) to the scheduler and the shared gate.
     void LatchJournalUncertainty()
     {
-        if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
+        if (journal.Uncertain || priorities.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
     }
 
     void Record(string session, DeliveryHeader header, string body, DeliveryState state, string? reason = null)
@@ -40,7 +41,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
         Enqueue(session, header, body, sender, null);
 
     // Only Offer passes a grant, after the journal decided it; a caller-supplied agent "urgent" stays normal.
-    bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender, GrantAudience? granted)
+    bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender, GrantAudience? granted, string? preview = null)
     {
         lock (sync)
         {
@@ -48,12 +49,16 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
             if (!Enum.IsDefined(sender)) { throw new ArgumentException($"Target {session}: unknown sender class."); }
             if (journal.State(session, header.Id) is not null) { return true; }
             var urgent = sender != DeliveryClass.Agent || granted is not null && header.Priority == "urgent";
+            var offered = preview ?? body;
+            var newline = offered.IndexOfAny(['\r', '\n']);
+            preview = Limits.KeepStart(DeliveryEnvelope.NormalizeBody(newline < 0 ? offered : offered[..newline]), 160)!;
             (header, body) = DeliveryEnvelope.Prepare(header with { Seq = null, At = time.GetUtcNow(),
                 Priority = urgent ? "urgent" : header.Priority == "fyi" ? "fyi" : "normal" }, body);
             _ = DeliveryEnvelope.Format(header with { Seq = "q1" }, body);
             if (!sessions.TryGetValue(session, out var lanes)) { sessions[session] = lanes = new(); }
+            if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { NoteReadiness(session, (null, null), ready: true); }
             Record(session, header, body, DeliveryState.Enqueued);
-            (urgent ? lanes.Urgent : lanes.Queueable).Add(new(header, body, sender, sender == DeliveryClass.Agent ? granted : null));
+            (urgent ? lanes.Urgent : lanes.Queueable).Add(new(header, body, sender, sender == DeliveryClass.Agent ? granted : null, preview));
             return true;
         }
     }
@@ -65,8 +70,8 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
         if (item.Receiver is not null && fences.TryGetValue((session, item.Header.Id), out var authority))
         {
             // Best effort while the journal stays certain (a clock refusal); a real append failure latches and propagates.
-            try { journal.RecordDemotion(Guid.Parse(item.Header.Id), session, authority.Sender, reason, time.GetUtcNow()); }
-            catch (InvalidOperationException) when (!journal.Uncertain) { }
+            try { priorities.RecordDemotion(Guid.Parse(item.Header.Id), session, authority.Sender, reason, time.GetUtcNow()); }
+            catch (InvalidOperationException) when (!priorities.Uncertain) { }
             finally { LatchJournalUncertainty(); }
         }
         lanes.Urgent.Remove(item);
@@ -92,7 +97,9 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
                     var lane = lanes.Urgent.Count > 0 ? lanes.Urgent : lanes.Queueable;
                     if (lane.Count == 0) { return LaneResult.Waiting; }
                     var box = screen(session);
-                    if (box.Empty != true || box.Idle is null || lane == lanes.Queueable && box.Idle != true)
+                    var ready = box.Empty == true && box.Idle is not null && (lane != lanes.Queueable || box.Idle == true);
+                    NoteReadiness(session, box, ready);
+                    if (!ready)
                     { return LaneResult.Waiting; }
                     item = lane.OrderBy(i => lane == lanes.Urgent ? (int)i.Sender : 0).First();
                     try { item = item with { Header = journal.ReserveHandoff(session, item.Header, item.Body, lane == lanes.Urgent ? 'u' : 'q') }; }
