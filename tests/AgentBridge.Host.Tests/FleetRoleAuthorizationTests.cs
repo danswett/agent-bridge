@@ -176,4 +176,51 @@ public sealed class FleetRoleAuthorizationTests
         Assert.Equal(new FleetRoleAuthorizationAudit("unknown", "Chief", "caller-seat", "unknown", null, "unknown", null),
             Assert.Single(entries).RoleAuthorization);
     }
+
+    static FleetRoleMachine Machine() => new("owner", Receiver, new HashSet<string>([Device, Receiver]), 0, 0);
+
+    [Theory]
+    [InlineData("Engineering", "builder")]
+    [InlineData("Quality", "reviewer")]
+    public void Machine_permission_needs_no_account_policy_or_seat_but_still_requires_recorded_lead_authority(string lead, string role)
+    {
+        var caller = Caller(lead) with { Seat = "" };
+        Assert.True(FleetRoleAuthorization.CheckMachine(caller, Launch(role), Policy, Machine(), true, null, _ => true).Allowed);
+        Assert.Equal("caller-role", FleetRoleAuthorization.CheckMachine(caller with { RecordedCoordinatorRole = "builder" },
+            Launch(role), Policy, Machine(), true, null, _ => true).Reason);
+    }
+
+    [Theory]
+    [InlineData("off", "kill-switch")]
+    [InlineData("host", "kill-switch")]
+    [InlineData("missing", "authority-unavailable")]
+    [InlineData("account", "peer-not-trusted")]
+    [InlineData("device", "peer-not-trusted")]
+    [InlineData("lead-target", "scope")]
+    [InlineData("live", "cap")]
+    [InlineData("hour", "cap")]
+    public void Machine_mode_preserves_default_off_membership_worker_scope_and_caps(string change, string reason)
+    {
+        FleetRoleMachine? machine = change == "missing" ? null : Machine();
+        if (change == "account") { machine = machine! with { Account = "other" }; }
+        if (change == "device") { machine = machine! with { Devices = new HashSet<string>([Receiver]) }; }
+        if (change == "live") { machine = machine! with { LiveReservations = 6 }; }
+        if (change == "hour") { machine = machine! with { CallerLaunchesLastHour = 3 }; }
+        Assert.Equal(reason, FleetRoleAuthorization.CheckMachine(Caller(), Launch(change == "lead-target" ? "Quality" : "builder"),
+            change == "off" ? FleetRoleLaunchPolicy.Off : Policy, machine, change != "host", null, _ => true).Reason);
+    }
+
+    [Fact]
+    public void Machine_end_ignores_launch_caps_but_requires_a_recorded_worker_and_a_writable_attributed_audit()
+    {
+        var entries = new List<AgentAuditEntry>();
+        var request = new FleetRoleRequest(Guid.NewGuid(), FleetStopCommands.Op, "reviewer", Predecessor);
+        FleetRoleDecision Run(FleetRoleTarget? target, bool writable) => FleetRoleAuthorization.CheckMachine(Caller(), request,
+            Policy, Machine() with { LiveReservations = 6, CallerLaunchesLastHour = 3 }, true, target,
+            entry => { entries.Add(entry); return writable; });
+        Assert.True(Run(new(Predecessor, "reviewer"), true).Allowed);
+        Assert.Equal("scope", Run(new(Predecessor, "Quality"), true).Reason);
+        Assert.Equal("audit-unavailable", Run(new(Predecessor, "reviewer"), false).Reason);
+        Assert.All(entries, entry => { Assert.Equal(AgentProtocol.Principal(Device, Session), entry.Principal); Assert.Equal(["parent"], entry.Chain); });
+    }
 }

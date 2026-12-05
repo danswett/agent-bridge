@@ -7,6 +7,20 @@ the 21:40 amendment permits bounded lead succession, and the
 scopes it to stable seats within a role class. This document enables nothing.
 Runtime and UI wiring must land before the feature is described as available.
 
+## Machine-policy admission foundation (December 4 amendment)
+
+For the config-first cut, the receiving machine's default-off
+`agents.fleetRoleLaunch` supplies permission, lead classes and caps; account policy
+and seats are not prerequisites. `CheckMachine` uses authenticated recorded lead
+provenance and verified same-account fleet membership, permits builders/reviewers
+only, and audits the caller principal before admission. The existing account/seat
+decision is unchanged; successor launch is not enabled.
+
+This admission foundation activates no ingress and supplies no accounting store.
+Durable caps, replay fencing and audit-rotation compatibility must land separately
+before local and same-account remote launch/end activation through the existing
+own-peer envelope and receiving-machine checks. No live machine is enabled here.
+
 ## Contract
 
 The person selects "Leads may launch and end builders and reviewers on fleet VMs".
