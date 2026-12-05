@@ -74,6 +74,7 @@ jobs:
       contents: read
       pull-requests: read # a run by hand checks its commit is no open pull request's head
       actions: read # main's last passed CI run, the base its plan diffs from
+      checks: read # the plan-base annotations of main's passed runs
     outputs:
       # 'true' when gated jobs and steps run whatever the selector says, except app and installer:
       # a ready pull request or main's change touches what decides selection, main's base is

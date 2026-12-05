@@ -84,7 +84,13 @@ providing this URL does not itself establish that an HA agent credential is avai
 
 ## Terminal process isolation
 
+For incident triage, see [Distinguishing a terminal-wide incident from a host incident](runbooks/session-terminal-crash.md).
+
 Windows launches, restore and `fleet.resume` use `conhost.exe -ForceNoHandoff`, never shared Terminal.
+Fake-process launch-flow coverage pins all three routes' pre-start production command planner
+to the dedicated conhost command. Separate planner tests pin visibility and exact native and
+npm/batch client commands for both visibility settings. Neither test runs the Windows process
+creation path or qualifies live process isolation.
 The bootstrap authenticates both pipe ends, preserves commands/cwd/environment/titles, and suspends the client until its startup record is published.
 Pipe connection waits never lock discovery; only client creation through startup-record publication delays a scan, without locking existing session state. Console exit cancels startup, with no fallback. The bootstrap exits immediately after registration and resuming its client; it never waits for a launcher or owns a session job, so launcher handoffs survive and the bootstrap does not pin the app package for the session's lifetime.
 Machine setting: `launch.hiddenConsole` (default true; a person at the machine can run `agent-bridge-host config set launch.hiddenConsole false` and restart the host for visible consoles). CLI sign-in stays visible.
@@ -158,15 +164,16 @@ no `resumablePending` and starts no scan. It is not always immediate: where Agen
 profile lookup shares the scan's turn, so it waits behind a scan a resume is waiting for, and asks
 Agency for the profiles itself when the copy it keeps is old. The scan runs in the background when
 the host starts and when a session registers or ends (data events, never a timer, owner rule #1511),
-and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one at
-a time, and an event during a scan asks for one more after it. A scan that times out or fails keeps
-the last good list. A resume, a restore and handing a session to another machine wait for a scan
-(its cap is 20 s), unless one was waited for within the last minute, and are validated against the
-list held then, the one `launch.options` answers with (#4104). That is the result of the working
-scan that finished last, not the one that started last: a slower, earlier scan can replace a newer
-result until another scan. With `launch.resumeCount` 0 there is no resume list: only a resume the
-host runs itself (a restore, `fleet.resume`, the deaf-session resume), which looks its session up by
-id, waits for a scan, and a resume from Launch or a hand-over is refused as not listed. While no
+and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one
+background scan at a time, and an event during one asks for one more after it. A scan that times
+out or fails keeps the last good list. A resume, a restore and handing a session to another machine
+wait for a scan (its cap is 20 s), unless one was waited for within the last minute, and are
+validated against the list held then, the one `launch.options` answers with (#4104).
+Background scans can overlap scans that resumes wait for. The held list is from the successful
+scan that started last, not the one that finished last: a slower, earlier scan cannot replace a
+newer successful result. With `launch.resumeCount` 0 there is no resume list: only a resume the host
+runs itself (a restore, `fleet.resume`, the deaf-session resume), which looks its session up by id,
+waits for a scan, and a resume from Launch or a hand-over is refused as not listed. While no
 scan has worked for this Agency executable, Agency adds nothing: the next resume that waits for a
 scan scans again, and so does the next `launch.options` when `launch.resumeCount` is above 0; a
 resume the host runs itself waits for one such scan, not two (with resume lists on, its second,

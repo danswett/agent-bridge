@@ -23,6 +23,7 @@ public sealed record AgentAuditEntry(string Direction, string Request, string Pr
     string Target, string Outcome, string Reason = "", GateAuditMetadata? Gate = null)
 {
     public string? Grant { get; init; }
+    public FleetRoleAuthorizationAudit? RoleAuthorization { get; init; }
 }
 
 internal sealed record AuditLockTiming(Func<long> TickCount, Action Wait);
@@ -37,7 +38,7 @@ internal sealed record AuditLockTiming(Func<long> TickCount, Action Wait);
 //
 // An unwritable log refuses the action (the #1401 row in design/agent-launch-scope.md): Append
 // returns false and never throws, and the caller must then refuse the action it was auditing
-// and release any slot. A failure (read-only folder, disk full) is said once in the host log and
+// and release any slot. IO failures include diagnostics; other failures are said once in the host log and
 // the next success says it recovered. agent.send appends before dispatch (#1985).
 public sealed partial class AgentAuditLog
 {
@@ -55,7 +56,8 @@ public sealed partial class AgentAuditLog
         string Target, string Outcome, string Reason, string? DataSha256, int? TextLength, int V = 1, string PreviousSha256 = "",
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GateAuditMetadata? Gate = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool PreviousTailIncomplete = false,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Grant = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Grant = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FleetRoleAuthorizationAudit? RoleAuthorization = null);
 
     static readonly string Genesis = new('0', 64);
     readonly object gate = new();
@@ -71,6 +73,7 @@ public sealed partial class AgentAuditLog
     readonly Action<string> log;
     readonly long maxBytes;
     internal AuditLockTiming? LockTiming { get; init; }
+    internal Func<string, FileStreamOptions, FileStream> OpenAppendStream { get; init; } = (file, options) => new(file, options);
     bool failing;
     bool retentionFailing;
 
@@ -124,7 +127,8 @@ public sealed partial class AgentAuditLog
             var chain = (entry.Chain ?? []).Take(MaxChain).Select(c => Cap(c, MaxField)).ToArray();
             var line = new Line(now, Cap(entry.Direction, MaxField), Cap(entry.Request, MaxField), Cap(entry.Principal, MaxField), chain,
                 Cap(entry.Action, MaxField), Cap(entry.Target, MaxField), Cap(entry.Outcome, MaxField), Cap(entry.Reason, MaxReason),
-                bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), bytes?.Length, Grant: entry.Grant);
+                bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), bytes?.Length,
+                Grant: entry.Grant, RoleAuthorization: entry.RoleAuthorization);
             lock (gate)
             {
                 var folder = PrivateFolder.Ensure(Path.Combine(profile, FolderName), "the agent audit folder", "agent actions are not recorded");
@@ -172,7 +176,7 @@ public sealed partial class AgentAuditLog
                 if (used > limit - data.Length - (torn ? 1 : 0)) { throw new IOException("the agent audit quota is full"); }
                 var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.Read };
                 if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
-                using (var stream = new FileStream(file, options))
+                using (var stream = OpenForAppend(file, options))
                 {
                     // A crash mid-write can leave a partial line: start on a fresh one so it can't swallow this event.
                     if (torn) { stream.Write("\n"u8); }
@@ -197,9 +201,30 @@ public sealed partial class AgentAuditLog
         {
             lock (gate)
             {
-                if (!failing) { failing = true; log($"agent audit log could not write, so agent actions are not recorded until it can: {e.GetType().Name}"); }
+                if (!failing || e is IOException)
+                {
+                    log($"agent audit log could not write, so agent actions are not recorded until it can: {e.GetType().Name}"
+                        + (e is IOException ? $": HResult=0x{e.HResult:X8}: {e.Message}" : ""));
+                }
+                failing = true;
             }
             return false;
+        }
+    }
+
+    FileStream OpenForAppend(string file, FileStreamOptions options)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try { return OpenAppendStream(file, options); }
+            catch (IOException e)
+            {
+                log($"agent audit append open attempt {attempt}/3 failed: IOException HResult=0x{e.HResult:X8}: {e.Message}");
+                if (attempt >= 3 || !(e.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021)
+                    || !OperatingSystem.IsWindows() && e.HResult is 11 or 35)) { throw; }
+                // Retry only before any bytes can be written; replaying Write/Flush could duplicate an audit row.
+                Thread.Sleep(25);
+            }
         }
     }
 

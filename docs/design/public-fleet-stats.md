@@ -83,6 +83,21 @@ array. Completeness (S3) remains an open owner item; the first working-only buil
 in section 6 precedes it and must not claim complete fleet coverage. At minimum,
 a truncated input or no fresh records makes working unavailable, not zero.
 
+The working-only reducer also returns unavailable when any fresh working session
+has no `displayRole`: it could belong to any of the three public roles, so even
+otherwise known subtotals are not publishable. All role cells and working times
+are null in that case. An explicitly labeled `helper` remains excluded, and a
+nonworking session with no role does not affect working counts. This check does
+not establish the broader S3 completeness guarantees.
+
+Launchers must explicitly supply `displayRole` (`builder`, `reviewer`, `lead`
+or `helper`) on new launches, or `--display-role` with native `fleet launch`.
+The publisher sends that recorded claim only after negotiating
+`rosterDisplayRole`; missing claims stay unknown. Neither a session name nor
+`sessionRole` is a fallback: `one-shot` cannot distinguish builders from reviewers,
+and the separate `lead` lifecycle hint is not a display-role claim. Existing
+unlabeled sessions are not relabeled by this reducer.
+
 For cost, require compatible native unit, non-overlapping measured events,
 role binding effective at the event, dedupe/reset handling and matched merge
 scope/day/watermark. Unknown or mixed units, missing roots, role reassignment with

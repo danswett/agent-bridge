@@ -7,14 +7,45 @@ With the flag on, an authorized busy Copilot send with a verified process bindin
 The host waits for a positively idle session or the guarded Copilot
 [background-only wait](protocol/agent-lite.md#copilot-background-only-wait), with a positively empty safe main input box,
 then makes one fenced, journaled batch handoff. The exception requires no question, positive background counts and
-the box's anchored waiting-for-background plus stop-agents footer, never an interrupt/edit hint.
+the box's anchored waiting-for-background plus stop-agents footer. An already-idle session
+with positive background counts also accepts a stop-agents-only footer without that wait label.
+`SubmitGuard` owns this distinction for owner, queued, legacy, retry and final-send checks;
+its matching per-key checks never admit interrupt/edit/enqueue hints as idle-background evidence.
+Unsafe or unreadable composers are unknown, not drafts. Queue screen deferrals log the coarse
+reason, tri-state idle/empty readings and only a recognized footer category, at most once per
+session per minute; no footer, draft or message text is logged. No live footer qualification is claimed.
 Generating turns, unknown/unreadable screens, drafts and questions keep the item waiting.
+After two continuous minutes of positively observed draft blocking, the session card
+says "Queue blocked by a draft in the input box". Session list/get and subscriptions
+carry `queueDeferral` with reason, since, oldest pending time and its age at the last
+diagnostic update (at least once/minute while retrying). This read-only projection uses
+the shared guard's verdict; unsafe/unreadable boxes never become drafts, and recovery
+or a new queue episode resets the continuous draft timer. An observation gap over ten seconds
+expires the snapshot and restarts that timer. No draft is cleared or overwritten.
 This changes host handoff readiness only, not native queue capability, retry or replay authorization.
 The [urgent CLI and capability path](protocol/agent-lite.md#urgent-cli-and-priority-authority) can steer a working Copilot at its next tool boundary, with the same empty-composer and protected-prompt fences.
 This is node-bound durable acceptance, not native Ctrl+Q submission: all native queue capabilities remain Unknown.
 A restart recovers authenticated never-handed-off payloads after rechecking account, process and current launch/grant authority.
 A possibly handed-off item stays `unconfirmed` unless verified delivered,
 with no blind key replay. The failed-stop limitation below still applies.
+
+## Native expected-reply foundation (S12a; https://github.com/danswett/agent-bridge/issues/5292)
+`ReplyExpectations` is an unwired durable engine, not completed S12 or an idle-reaper
+permission. It records a fresh correlation, account, full local sender session,
+AP1 PID/start incarnation and addressee device/full session before returning.
+The private profile snapshot is flushed and atomically replaced; one live store
+owns it. Damaged state fails closed; failed writes retain the previous live state.
+Queued, held and unknown evidence never clear a marker, including across restart.
+Clearance requires verified delivery and a later Working observation attributed
+to that exact request and incarnation, or a separately authorized person stop.
+No expiry, eviction, routing, grants or session termination are introduced.
+S12b owns CLI/wire, verified attribution, queue recovery and production wiring.
+`HasOutstanding(account, sender, incarnation)` is the read-only roster seam for
+https://github.com/danswett/agent-bridge/issues/5316; inject the shared store's query.
+An incomplete process binding returns unknown (`null`), not a false clear signal.
+R8n's protocol-surface ruling: `--reply-to` will be authenticated-channel metadata
+like priority, checked against verified sender and persisted local AP1 PID/start;
+it is not signed data. S12a does not change the signed envelope or ship the flags.
 
 ## Native pending-queue read (part of https://github.com/danswett/agent-bridge/issues/4891)
 A person's `session.get { id, include: "queue" }` can observe a bounded snapshot of
@@ -231,7 +262,15 @@ The older design below does not authorize an idle-Enter fallback or capability t
 The host-only grant kernel accepts one approval id once, bound to exact SHA,
 disposable VM/run/host identities, the complete `QueueTarget` snapshot and the
 exact `QueueQualification` challenge nonce, for at most 60 minutes. Only trusted
-owner approval or SRE may issue; only SRE CLI on that disposable run may consume by CAS.
+owner approval or SRE may issue for a disposable run. A trusted non-personal Fleet
+host additionally requires person approval (`OwnerApproval`) to issue; SRE CLI alone
+cannot issue a Fleet grant. The existing nonempty host device GUID names exactly
+one host, and the complete target snapshot names exactly one scratch session.
+Unknown, personal and unrecognized host kinds refuse. The journal retains the
+approved host kind with the binding; changing either cannot reuse that approval.
+The host-owned trust adapter captures access, host kind and binding as one coherent
+immutable snapshot; issuance authorizes and journals that same snapshot, never a later kind read.
+Only SRE CLI on the approved disposable or Fleet run may consume by CAS.
 Every target field and binding id must be present and well formed, or issue refuses. A nonce is
 issued once: any journaled grant holding it, in any state and after restart, refuses a new approval id.
 Consume and current-grant checks require that same target and nonce; a second consume or any
@@ -343,7 +382,13 @@ The source-only [relay P2 follow-up](https://github.com/danswett/agent-bridge/is
 adds an optional explicit `Revoked` predicate: `Current=false` alone never drops.
 Only positive incarnation (PID/start stamp), account change or explicit revocation
 evidence permits a flushed `dropped: revoked authority` and notice before progress
-past the stale item. Missing evidence stays pending. Authenticated node-history
+past the stale item. A false authority fence alone stays pending. Independently,
+an absent live session or positively ended bound process whose PID matches the committed session
+settles never-handed-off items as `dropped` with the named outcome `targetEnded`.
+Missing or mismatched process bindings remain pending even after a completed, stable discovery pass;
+a failed tracker update can leave the committed session and process binding inconsistent.
+Discovery-held or changing evidence, an in-progress `Ending` status, and an unknown
+or unreadable live screen are not proof of an ended target. Authenticated node-history
 queries retain the UUID's recorded full target without new routing or admission.
 State stays node-bound injector evidence; protected cross-node recoverable payloads remain held.
 The dispatcher must not hold ReplyService's shared claim/typing slot across its callback.
@@ -353,7 +398,10 @@ It refreshes the bounded-age screen before dispatch and retains the existing sha
 An Unconfirmed result latches that session until host restart only; removal, re-offer, flag toggles
 and pump recreation never clear the latch. Journal/dispatch uncertainty (notice.JournalUncertain or any
 pump exception) stops the whole pump. A second pump on one ISessionSource throws: the host owns one.
-Removing a session cancels its timers and drops its pending state.
+Removing a session wakes a final dispatch pass to flush `targetEnded` before removing
+pending items. Their authenticated status and same-UUID sender result retain the cause;
+no pending items means no retry timer. Known deferral diagnostics name `noBinding`,
+`targetEnded` or `screenUnreadable`, never infer end-of-session from screen text.
 BeginStop cancels retries and new wakes, never an admitted injector; S6 owns its shutdown wiring.
 The composition checks its owning pump before new admission: a stopped/faulted
 pump refuses a new UUID without an enqueue or journal write, even if its journal
@@ -395,7 +443,34 @@ drop record survives a restart.
 The production scheduler is wired, but native queue qualification/submission remains unwired. All table entries remain
 Unknown: queueable generating sessions wait in the host; a positively idle session or the guarded
 Copilot background-only wait may use host Enter with a positively empty safe main input box.
-Worker protocol v2 refuses older key-plan headers; an older worker refuses v2 before any keys.
+Worker protocol v3 adds real Tab key records; mismatched worker headers refuse before any keys.
+
+### Shared native-input map (UNVERIFIED; not activated)
+`QueueSubmitPolicy.Inputs` owns the documented enqueue/steer/stop map. Qualification is
+separate per adapter and terminal: every Copilot/Codex entry is Unknown, and Claude's
+strict after-turn enqueue is Unsupported. No capability is made Verified by these mappings.
+
+| Adapter | Strict after-turn enqueue while working | Urgent action | Documented stop (never injected) |
+|---|---|---|---|
+| Copilot | Ctrl+Q; Kitty's Ctrl+Enter needs separate qualification/support | Enter, steer | Esc Esc, preserves queued work |
+| Codex | Tab (VK 0x09, not a pasted tab character) | Enter, steer | Unknown |
+| Claude | None: hold in the host until idle | Enter, tool-boundary input | Esc, preserves queued work |
+
+Sources checked Dec 3, 2026: Copilot CLI 1.0.120 built-in input guide ("Sending while
+the agent works"); [Codex source](https://github.com/openai/codex/blob/main/codex-rs/tui/src/bottom_pane/chat_composer.rs)
+(`submit_keys=Enter`, `queue_keys=Tab`, `handle_submission` queues the latter while running);
+[Claude interactive docs](https://code.claude.com/docs/en/interactive-mode#when-claude-code-sends-what-you-queued)
+(plain queued messages can be consumed within the same turn, so they are not strict after-turn).
+Ctrl+C is never an input action: it drops Copilot's queue and can terminate Codex.
+The stop column is descriptive, not an executable plan. Enqueue never appends Enter.
+
+The current lane remains Copilot-only and uses L1's shared composer/idle verdict at
+admission and final fences. Unknown capability holds normal working sessions in the host,
+then sends Enter only when safely ready; urgent stays guarded Enter steer, not interrupt.
+Codex Lite admission stays refused pending approved Azure qualification and its fenced
+delivery/queued-confirmation integration. Claude's separate opt-in legacy `claudeBusyQueue`
+retains its documented tool-boundary semantics; it is not this strict native-queue path.
+No live qualification, flag-default change, or native capability advertisement is included.
 - **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one prefix
   submission at a time via `DeliveryGate`, under the burst budget above. The prefix preserves class
   precedence (owner, system, agent), then arrival within each class; every selected member's current

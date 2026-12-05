@@ -45,6 +45,7 @@ internal static class ShardWeights
     public static string Generate(Dictionary<string, Dictionary<string, double>> weights, int shards, double wholeUnderSeconds)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(shards, 2);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(shards, ShardPlanner.MostShards);
         var big = weights.Where(p => p.Value.Values.Sum() >= wholeUnderSeconds).OrderBy(p => p.Key, StringComparer.Ordinal).ToList();
         var load = new double[shards];
         var byClass = new List<(string Project, string[][] Bins)>();
