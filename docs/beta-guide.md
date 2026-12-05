@@ -162,8 +162,11 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    `agent.send`. A failed credential issue can still leave an ordinary launch without one;
    successful authenticated list/send proves it, not the launch or relay sign-in alone.
    Hand-started terminal sessions get no token automatically; Codex gets none at launch.
-   To adopt an existing discovered session, in your own PC terminal run
+   To adopt an eligible hand-started discovered session that this host did not launch,
+   in your own PC terminal run
    `& $bridge agents adopt '<full session UUID>' --scope read`.
+   Host-launched sessions cannot be adopted, even after a failed credential issue or
+   revocation; host-launched Codex cannot gain a token this way.
    Within ten minutes, have **that session** capture its one-time claim without printing it:
 
    ```powershell
@@ -238,7 +241,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
 3. **Launch a session yourself.** New launches are enabled (`launch.enabled: true`) but
    no project folders are approved by default (`launch.workspaces: []`).
    Approve a folder as above. In the Windows **New session** form or phone **Launch** page,
-   choose **Machine**, **Agent**, **Workspace**, **Permissions** and optionally **First message**,
+   choose **Machine**, **Agent**, **Workspace**, **Permissions** and **First message**
+   (required for a new Codex session, otherwise optional),
    then **Launch**. **Ask permission** is the default; **Allow all** is an explicit wider choice,
    not permission to answer trust questions. The phone submits on Launch; it has no extra
    generic launch-confirmation dialog. CLI sign-in and relay sign-in are separate. Copilot
@@ -263,8 +267,13 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
 
    These switches are **not sufficient**. The receiving host needs an
    `agents.inbound.local.launch` grant for approved **isolated** workspaces
-   (`workspace add <folder> --label Project --isolate`), approved agent IDs and
+   (`workspace add <new Git folder> --label IsolatedProject --isolate`), approved agent IDs and
    `permissions: ask`. Keep `allowAllLaunch` false: agent launches here are Ask-only.
+   The folder picker above approves without isolation; adding that same path with
+   `--isolate` refuses as `already-approved`, not an upgrade. Choose a distinct,
+   not-yet-approved Git workspace and an unused label for the `--isolate` approval;
+   use that label in the grant. Then restart the receiving host when safe and reload
+   launch choices; preserve unrelated settings.
    On a fresh supported Windows launch, tick **May start agents (the session can start more
    sessions)** when offered; it is not a phone control, and is hidden for Codex/resume/transfer.
    That person-started session gets depth-zero `read+reply+launch`; adopted sessions and
@@ -304,17 +313,24 @@ permission to enable every wide switch; normal CLI trust and paid-usage warnings
    register the MCP server as above, and enable **Let my agents message each other across
    my machines** if you want messaging. If previously killed, re-enable locally as above.
    A blocked provider credential or missing server/control is **blocked**, not complete.
-2. **Two sessions:** from Windows **New session**, launch supported sessions A and B.
+2. **Two sessions:** from Windows **New session**, launch fresh Copilot/Agency-Copilot
+   or Claude Code sessions A and B, not Codex.
    Keep **Ask permission** unless you explicitly choose the wider receive test below.
    First message: "Reply READY and wait; do not use tools until I request a specific check."
    Verify both replies and both phone cards. In A, ask it to run the installed host's
-   `fleet list --json`; verify both exact session UUIDs/nodes and the correct device ID.
-   Check its MCP `list_agent_sessions` and `read_agent_session` too; this proves only local reads.
+   `fleet list --json`; verify both exact session nodes and the correct device ID.
+   Obtain each session's full UUID from `id` in the receiving PC's local MCP
+   `list_agent_sessions`, then check `read_agent_session`. `fleet list` supplies node/device
+   metadata, not full UUIDs; never reconstruct a UUID from a node. These MCP checks prove
+   only local reads.
 3. **One test message, only with deliberate receiver opt-in:** default Ask B cannot receive
    lite text today. If you do not want Allow all, mark this check **blocked by missing
    forced-Ask proof**. Otherwise launch a **new B2** explicitly with **Allow all** and a
-   no-tools READY prompt. Have A list again for B2's UUID/device, then add only B2's UUID
-   to the narrow receiving allowlist above. This does not change Ask-launched B's permissions.
+   no-tools READY prompt, using Copilot/Agency-Copilot or Claude Code, not Codex.
+   Obtain B2's full UUID from `id` in the receiving PC's local MCP `list_agent_sessions`;
+   use A's `fleet list --json` only to verify B2's node and device ID. At the receiving PC,
+   add only B2's actual full UUID to the narrow receiving allowlist above. This does not
+   change Ask-launched B's permissions.
    In A's credential-bearing shell, set `$bridge` as above, then run:
 
    ```powershell
