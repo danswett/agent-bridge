@@ -122,7 +122,8 @@ public static class RosterFields
 // from its next snapshot, so the relay's restart or a machine's leaving leaves no session behind.
 public sealed class SessionRegistry(TimeProvider time)
 {
-    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string Json, bool Truncated, bool Announced = false);
+    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string Json, bool Truncated, bool Announced = false, bool Erased = false);
+    static string ExpiredJson(Held h) => h.Truncated ? """{"truncated":true}""" : """{"truncated":false}""";
     readonly ConcurrentDictionary<(string Account, string Machine), Held> held = new();
 
     // Null when kept, else why not: too-large, bad-record, or stale (not newer than what is held).
@@ -163,7 +164,7 @@ public sealed class SessionRegistry(TimeProvider time)
     {
         var key = (account, machine);
         return held.TryGetValue(key, out var h) && !h.Announced && time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow
-            && held.TryUpdate(key, h with { Announced = true }, h);
+            && held.TryUpdate(key, h with { Announced = true, Erased = true, Json = ExpiredJson(h) }, h);
     }
     // The account's held machines. Fresh is false once a host has gone a minute without a new
     // snapshot: its sessions are then withheld and it reads as offline, whatever its socket says.
@@ -173,10 +174,10 @@ public sealed class SessionRegistry(TimeProvider time)
         return [.. held.Where(h => h.Key.Account == account)
             .Select(h =>
             {
-                var fresh = now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow;
+                var fresh = !h.Value.Erased && now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow;
                 // Keep only completeness and ordering metadata after expiry, never session payloads.
-                var json = fresh ? h.Value.Json : h.Value.Truncated ? """{"truncated":true}""" : """{"truncated":false}""";
-                if (!fresh && h.Value.Json != json) { held.TryUpdate(h.Key, h.Value with { Json = json }, h.Value); }
+                var json = fresh ? h.Value.Json : ExpiredJson(h.Value);
+                if (!fresh && !h.Value.Erased) { held.TryUpdate(h.Key, h.Value with { Json = json, Erased = true }, h.Value); }
                 return (h.Key.Machine, json, h.Value.ReceivedAt, fresh);
             })];
     }

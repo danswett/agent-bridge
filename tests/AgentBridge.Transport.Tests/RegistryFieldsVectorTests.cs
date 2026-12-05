@@ -10,8 +10,21 @@ namespace AgentBridge.Transport.Tests;
 
 public sealed class RegistryFieldsVectorTests
 {
+    sealed class OffsetClock(TimeProvider inner) : TimeProvider
+    {
+        public TimeSpan Offset { get; set; }
+        public override DateTimeOffset GetUtcNow() => inner.GetUtcNow() + Offset;
+    }
+
     static JsonObject Vectors() => JsonNode.Parse(File.ReadAllText(
         Path.Combine(AppContext.BaseDirectory, "testdata", "registry-fields.json")))!.AsObject();
+
+    static object? RetainedJson(SessionRegistry registry)
+    {
+        var held = (IDictionary)typeof(SessionRegistry).GetField("held", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!;
+        var retained = Assert.Single(held.Values.Cast<object>());
+        return retained.GetType().GetProperty("Json")!.GetValue(retained);
+    }
 
     static JsonObject Record(JsonObject vectors, JsonObject? changes = null)
     {
@@ -63,8 +76,10 @@ public sealed class RegistryFieldsVectorTests
         }
     }
 
-    [Fact]
-    public void Shared_expiry_erases_session_payloads_but_keeps_last_seen_and_replay_watermarks()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Shared_expiry_erases_session_payloads_but_keeps_last_seen_and_replay_watermarks(bool sweepFirst)
     {
         var vectors = Vectors();
         var start = DateTimeOffset.Parse(vectors["now"]!.GetValue<string>());
@@ -72,23 +87,29 @@ public sealed class RegistryFieldsVectorTests
         {
             var test = item!.AsObject();
             var clock = new FakeTimeProvider(start);
-            var registry = new SessionRegistry(clock);
+            var time = new OffsetClock(clock);
+            var registry = new SessionRegistry(time);
             var machine = vectors["machine"]!.GetValue<string>();
             var record = Record(vectors, test);
             Assert.Null(registry.Put("fixture-account", machine, JsonSerializer.SerializeToElement(record)));
             clock.Advance(TimeSpan.FromSeconds(60));
             Assert.True(Assert.Single(registry.Read("fixture-account")).Fresh);
             clock.Advance(TimeSpan.FromSeconds(test["seconds"]!.GetValue<int>() - 60));
+            if (sweepFirst)
+            {
+                Assert.True(registry.MarkExpired("fixture-account", machine));
+                Assert.Equal(test["reads"]!.ToJsonString(), RetainedJson(registry));
+            }
             var row = Assert.Single(registry.Read("fixture-account"));
             Assert.Equal(start, row.LastSeen);
             Assert.False(row.Fresh);
             Assert.Equal(test["reads"]!.ToJsonString(), row.Json);
-            var held = (IDictionary)typeof(SessionRegistry).GetField("held", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!;
-            var retained = Assert.Single(held.Values.Cast<object>());
-            Assert.Equal(row.Json, retained.GetType().GetProperty("Json")!.GetValue(retained));
+            Assert.Equal(row.Json, RetainedJson(registry));
             Assert.Equal(row, Assert.Single(registry.Read("fixture-account")));
             Assert.Equal("stale", registry.Put("fixture-account", machine, JsonSerializer.SerializeToElement(record)));
-            Assert.True(registry.MarkExpired("fixture-account", machine));
+            Assert.Equal(!sweepFirst, registry.MarkExpired("fixture-account", machine));
+            time.Offset = -TimeSpan.FromSeconds(test["seconds"]!.GetValue<int>());
+            Assert.False(Assert.Single(registry.Read("fixture-account")).Fresh);
             record["seq"] = 2;
             Assert.Null(registry.Put("fixture-account", machine, JsonSerializer.SerializeToElement(record)));
             Assert.True(Assert.Single(registry.Read("fixture-account")).Fresh);
