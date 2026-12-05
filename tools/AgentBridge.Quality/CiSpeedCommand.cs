@@ -32,13 +32,16 @@ static class CiSpeedCommand
             throw new ArgumentException("--runs must be a positive integer.");
         try
         {
-            using var runDocument = JsonDocument.Parse(File.ReadAllText(runsFile));
-            using var jobDocument = JsonDocument.Parse(File.ReadAllText(jobsFile));
+            using var runDocument = JsonDocument.Parse(ReadSnapshot(runsFile));
+            using var jobDocument = JsonDocument.Parse(ReadSnapshot(jobsFile));
             var root = runDocument.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("workflow_runs", out var array)
                 || array.ValueKind != JsonValueKind.Array || jobDocument.RootElement.ValueKind != JsonValueKind.Object)
                 throw new FormatException("Expected workflow_runs array and a jobs object keyed by run ID.");
             var runs = array.EnumerateArray().Select(ReadRun).ToArray();
+            var ids = new HashSet<long>();
+            foreach (var run in runs)
+                if (!ids.Add(run.Id)) throw new FormatException($"Duplicate run id: {run.Id}.");
             var jobs = new Dictionary<long, IReadOnlyList<CiSpeed.Job>>();
             foreach (var run in runs.OrderByDescending(r => r.Created).Take(count))
             {
@@ -60,6 +63,15 @@ static class CiSpeedCommand
         }
         catch (JsonException e) { throw new FormatException("Invalid CI-speed snapshot JSON.", e); }
         catch (RegexMatchTimeoutException e) { throw new ArgumentException("--gate-pattern exceeded its match timeout.", e); }
+    }
+
+    static string ReadSnapshot(string path)
+    {
+        try { return File.ReadAllText(path); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"Cannot read CI-speed snapshot '{path}': {e.Message}", e);
+        }
     }
 
     static CiSpeed.Run ReadRun(JsonElement run)

@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 
 namespace AgentBridge.Quality.Tests;
 
+[Collection("CI speed console")]
 public sealed class CiSpeedCommandTests
 {
     const string Runs = """
@@ -148,6 +149,73 @@ public sealed class CiSpeedCommandTests
         });
     }
 
+    [Theory]
+    [InlineData(false, 100)]
+    [InlineData(true, 100)]
+    [InlineData(false, 1)]
+    public void Duplicate_run_ids_are_refused_before_windowing(bool differentAttempt, int count)
+    {
+        var runs = JsonNode.Parse(Runs)!;
+        var array = runs["workflow_runs"]!.AsArray();
+        array[0]!["conclusion"] = "success";
+        var duplicate = array[0]!.DeepClone();
+        if (differentAttempt) duplicate["run_attempt"] = 3;
+        array.Add(duplicate);
+        WithFiles(runs.ToJsonString(), Jobs, (r, j) =>
+        {
+            using var output = new StringWriter();
+            var error = Assert.Throws<FormatException>(() => Program.Run(
+                ["ci-speed", "--runs-file", r, "--jobs-file", j, "--runs", count.ToString()], output));
+            Assert.Equal("Duplicate run id: 1.", error.Message);
+            Assert.Equal("", output.ToString());
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Directory_snapshot_paths_return_a_diagnostic_and_exit_two(bool runsPath)
+        => WithFiles(Runs, Jobs, (r, j) =>
+        {
+            var directory = Path.GetDirectoryName(r)!;
+            AssertReadFailure(runsPath ? directory : r, runsPath ? j : directory);
+        });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Unreadable_snapshot_files_return_a_diagnostic_and_exit_two(bool runsPath)
+        => WithFiles(Runs, Jobs, (r, j) =>
+        {
+            using var locked = File.Open(runsPath ? r : j, FileMode.Open, FileAccess.Read, FileShare.None);
+            AssertReadFailure(r, j);
+        });
+
+    static void AssertReadFailure(string runs, string jobs)
+    {
+        string[] args = ["ci-speed", "--runs-file", runs, "--jobs-file", jobs];
+        using var output = new StringWriter();
+        var failure = Assert.Throws<IOException>(() => Program.Run(args, output));
+        Assert.Contains("Cannot read CI-speed snapshot", failure.Message);
+        Assert.Equal("", output.ToString());
+        using var error = new StringWriter();
+        var savedError = Console.Error;
+        var savedOutput = Console.Out;
+        try
+        {
+            Console.SetError(error);
+            Console.SetOut(output);
+            Assert.Equal(2, Program.Main(args));
+            Assert.StartsWith("agent-bridge-quality: Cannot read CI-speed snapshot", error.ToString());
+            Assert.Equal("", output.ToString());
+        }
+        finally
+        {
+            Console.SetError(savedError);
+            Console.SetOut(savedOutput);
+        }
+    }
+
     static JsonObject Report(string runs = Runs, string jobs = Jobs, string[]? extra = null)
     {
         JsonObject? result = null;
@@ -173,4 +241,7 @@ public sealed class CiSpeedCommandTests
         }
         finally { Fixture.Delete(folder); }
     }
+
+    [CollectionDefinition("CI speed console", DisableParallelization = true)]
+    public sealed class ConsoleCollection;
 }
