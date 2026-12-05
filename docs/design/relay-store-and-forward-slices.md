@@ -1,0 +1,167 @@
+# Relay store-and-forward: remaining slices
+
+Companion to the [canonical custody design](relay-store-and-forward.md), originally
+landed in [5065](https://github.com/danswett/agent-bridge/pull/5065), for
+[the owner requirement](https://github.com/danswett/agent-bridge/issues/5062).
+This is a gap and sequencing plan, not another wire/crypto specification, ownership
+transfer, activation approval or claim that the parent issue is complete.
+
+Evidence snapshot: December 5, 2026, 00:32 PT; inspected main
+[73e08f0b](https://github.com/danswett/agent-bridge/commit/73e08f0b10b58547a6dc96eaf06921fe1f88bcc4).
+The named PR states, not their historical body instructions, determine what landed.
+[4880](https://github.com/danswett/agent-bridge/pull/4880),
+[4882](https://github.com/danswett/agent-bridge/pull/4882) and
+[4885](https://github.com/danswett/agent-bridge/pull/4885) are **DONE**.
+Do not rebuild their protected payload, restart/FIFO recovery or batch-drain chain.
+That does not prove relay-to-host wiring or release remaining runtime/policy holds.
+
+## Done-when reconciliation
+
+| Issue requirement | What the canonical design already specifies | Remaining implementation/proof |
+|---|---|---|
+| 1. Durable ordered store, request-ID dedup, immediate accept receipt | Custody and placement; Deduplication, ordering and concurrency; commit before `queued`, per-session heads and immutable mailbox/request binding | Authenticated production admission/evidence and sender retention; connect the existing CAS queue, rather than add another queue |
+| 2. Forward until the host's durable lane ACK, across disconnect/restart/update | Wire and host lane acknowledgement; subscribed replica reconciles shared storage, host writes payload AND journal before ACK, duplicate reoffers do not type twice | Socket/task lifetime binding, decrypt/admit-to-lane adapter, durable ACK and outcome replay; two-replica/host-reopen integration |
+| 3. Request-ID status and roster depth/oldest age | Bounds and visible states; original-sender lookup at account/target-host/request, four delivery states, relay custody separate from host backlog | Durable session outcome transitions, production lookup/sender operation and roster projection; extend [3889](https://github.com/danswett/agent-bridge/pull/3889), not its 150-second memory journal |
+| 4. Busy always queued; ended session resolves successor or fails visibly | Custody; wire ACK boundary; Bounds and visible states; busy/offline retain custody, exact-session end is visible, no silent retarget | Eliminate eligibility/screen refusals from normal admission, retain turn-boundary/no-answering fences, authenticated exact-session failure; seat semantics remain OPEN |
+| 5. Bound queue/TTL with visible failure, never silent drop | Bounds and visible states; explicit quotas/TTL/receipt retention, failure committed before reporting, late ACK is not proof of no host write | Approved settings wired through production, all fixed failure outcomes, migration/capacity disposition and expired-retention lookup; finite permanent tombstones are not a never-full solution |
+
+## Shipped foundations and gaps
+
+[5066](https://github.com/danswett/agent-bridge/pull/5066) supplies `RelayMessageQueue`;
+[5099](https://github.com/danswett/agent-bridge/pull/5099) independent capsules;
+[5111](https://github.com/danswett/agent-bridge/pull/5111) defaults-off TTL;
+[5116](https://github.com/danswett/agent-bridge/pull/5116) signed key records; and
+[5127](https://github.com/danswett/agent-bridge/pull/5127) inert quotas/fairness.
+Current main also has the pure `DurableMessageAdmission`, `RelayMessageComposer`,
+account-wide v2 CAS/quotas and terminal-retention tombstones. Reuse them.
+`RelayMessageIngress` is registered, defaults off and **put-only**: it validates
+capsule framing and approved hosts, not encrypted sender evidence. Subscribe/ACK
+remain unsupported; `RelayMessageHandlers` reconciliation has no production caller.
+No production `agentStoreForwardV1` advertisement exists. `RelayClient.Unhandled`
+is internal/test-only and its raw JSON sender is private: a typed production control
+API is missing, not an already-usable host seam.
+
+The pure admission profile currently requires a grant and launch-shaped principal
+evidence. It cannot simply be wired as ordinary messaging eligibility: the
+[owner's permission-independent messaging decision](https://github.com/danswett/agent-bridge/issues/5062#issuecomment-7434482119)
+requires account/trust plus a live agent session, regardless of permission mode or
+lost launch records. Signature/device/account/incarnation/kill checks remain real
+gates; priority and prompt approval are separate authorities, never supplied by a queue.
+Busy screen/question fences defer **typing**, not durable normal-message acceptance.
+Native memory-only `pending` or an exit-code label cannot authorize relay retirement.
+
+The [owner's eight observed traps](https://github.com/danswett/agent-bridge/issues/5062#issuecomment-7433889969)
+also require stable request IDs on pre-send/error paths, explicit oversize outcomes,
+restored-session eligibility and no incidental GitHub dependency in messaging.
+PATH/host setup and detached-caller repairs are separate existing work, not permission
+to change this host or widen this relay slice. Replay/missing-body log growth is a
+separate recovery follow-up, not a reason to discard accepted custody.
+
+## Ownership fence
+
+One paginated open-PR file snapshot covered 238 PRs; do not poll it from this plan.
+The snapshot is not a future claim or launch admission. **No slice below edits the
+canonical document or the receipt-handler files owned by 5110.**
+
+| Open owner | Reserved files / integration surface | Disposition |
+|---|---|---|
+| [5110](https://github.com/danswett/agent-bridge/pull/5110) | `docs/design/relay-store-and-forward.md`, `src/AgentBridge.Relay/RelayMessageReceiptHandler.cs`, `tests/AgentBridge.Transport.Tests/RelayMessageReceiptHandlerTests.cs` | Keep canonical doc untouched; S10 consumes the handler only after its landing; no duplicate lookup implementation |
+| [5128](https://github.com/danswett/agent-bridge/pull/5128) | Canonical doc, `docs/message-delivery.md`, protocol/host docs and other paths | Manifest is **100 of 474 files**, not complete. All code-slice custody remains HOLD until the lead supplies the complete scoped disposition; absence from this snapshot is not proof of freedom |
+| [4892](https://github.com/danswett/agent-bridge/pull/4892), [5238](https://github.com/danswett/agent-bridge/pull/5238) | `RelayHub.cs`, `RosterFields.cs`, host fleet-roster publication | Owners land/hand off hooks; companion slices do not patch these files concurrently |
+| [3891](https://github.com/danswett/agent-bridge/pull/3891), [5264](https://github.com/danswett/agent-bridge/pull/5264), [5325](https://github.com/danswett/agent-bridge/pull/5325), [5326](https://github.com/danswett/agent-bridge/pull/5326) | `Lite/AgentLiteSender.cs`; 5264 also `RelayClient.cs` | Consume sender/receipt identity work, do not fork it or touch its files while owned |
+| [3062](https://github.com/danswett/agent-bridge/pull/3062), [5241](https://github.com/danswett/agent-bridge/pull/5241) | `RelayClient.cs` | No public generic control seam exists; X0 needs an explicit owner handoff after landing, not access to test-only/raw controls |
+| Host entry-point owners, including [4892](https://github.com/danswett/agent-bridge/pull/4892), [5191](https://github.com/danswett/agent-bridge/pull/5191), [5406](https://github.com/danswett/agent-bridge/pull/5406) | `Program.cs` has 29 observed open owners | X2 remains HOLD for a complete lead custody disposition, not merely these three PRs landing |
+| [5016](https://github.com/danswett/agent-bridge/pull/5016), [5301](https://github.com/danswett/agent-bridge/pull/5301), [5406](https://github.com/danswett/agent-bridge/pull/5406) | Scheduler dispatch/batch/recovery, `LiteDeliver.cs`, `LiteReplyGate.cs`, shared lane tests | Reuse landed lane; defer busy/multi-adapter integration until owners land; new adapter tests must not alter their test files |
+| [4888](https://github.com/danswett/agent-bridge/pull/4888), [4900](https://github.com/danswett/agent-bridge/pull/4900), [4902](https://github.com/danswett/agent-bridge/pull/4902), [4904](https://github.com/danswett/agent-bridge/pull/4904), [5191](https://github.com/danswett/agent-bridge/pull/5191) | Lane backlog/digest/payload/recovery/actions and shared scheduler files | No replacement lane, retirement policy, recovery fix or person-only queue action in the relay adapters |
+
+## Ordered buildable cuts
+
+Paths below are exact relative paths using these prefixes: `P` =
+`src/AgentBridge.Protocol/`; `R` = `src/AgentBridge.Relay/`; `T` =
+`src/AgentBridge.Transport/`; `E` = `src/AgentBridge.AgentEnvelope/`; `H` =
+`src/AgentBridge.Host/`. `TP`, `TT`, `TH` mean respectively
+`tests/AgentBridge.Protocol.Tests/`, `tests/AgentBridge.Transport.Tests/`,
+`tests/AgentBridge.Host.Tests/`. Proposed filenames are new unless marked existing.
+Every cut also updates **this companion file only** for its implementation status;
+that documentation and all tests count in the estimate. Canonical/policy docs are
+not rewritten. Estimates are total additions **plus deletions**, not production LOC.
+Land this plan first; land cuts in dependency order as plain PRs. If a coherent cut
+exceeds its upper estimate, split again before opening it; no size exception assumed.
+Tests are written first and run RED against the missing behavior, then GREEN.
+Already-shipped behavior gets integration proof, not a fabricated RED claim.
+All proofs use fake time/storage, temporary protected files and in-process endpoints;
+no live relay, installed host, load test, approval answer or capability qualification.
+
+| Cut / WHOLE estimate | Exact files (plus this companion) | Tests first / acceptance proof | Dependencies and ownership |
+|---|---|---|---|
+| S1 message contract, 220-320 | `P/RelayMessages.cs`; `TP/RelayMessagesTests.cs` | Account/host/request/session correlation; reject duplicate type/bad ID/oversize; queued/host/session/failed and retention/storage distinctions; unknown stays unknown | Custody clearance; OPEN O1/O3 for unsettled schema; reuse canonical contract |
+| S2 normal-message eligibility, 250-380 | `E/DurableMessageAdmission.cs` (existing); `E/DurableMessageEligibility.cs`; `TT/DurableMessageEligibilityTests.cs` | Every permission mode and authenticated restored session succeeds without transient launch/grant records; wrong account/device/incarnation and kill fail; normal eligibility cannot mint priority or answer authority | S1; OPEN O1; separate ordinary-message proof from legacy grant-shaped profile, never weaken its existing callers |
+| S3 authenticated key wire seam, 230-350 | `R/RelayMessageKeys.cs`; `TT/RelayMessageKeysTests.cs` | Publish/resolve from trusted current roster; offline target; unavailable/changed key; no payload-supplied authority or silent rotation | S1/S2; existing key store/composer; socket hooks await X1 |
+| S4 durable sender outbox, 240-360 | `H/RelayMessageOutbox.cs`; `TH/RelayMessageOutboxTests.cs` | Restart before/after put and lost acceptance receipt retains the same binding/ID/ciphertext; failed local write is explicit; conflicting retry never reseals | S1/S3; OPEN O1 proof packaging; reuse protected-file primitives, not ephemeral Noise |
+| S5 production admission evidence, 270-390 | `R/RelayMessageIngress.cs` (existing); `R/RelayMessageQueue.cs` (existing); `R/RelayMessageAdmission.cs`; `TT/RelayMessageAdmissionTests.cs` | Authenticated outer binding/evidence retained atomically with capsule; commit failure/CAS race has no accept; same ID conflicts; offline/busy is not rejection | S1-S4; OPEN O1 evidence format/migration; framing-only ingress is insufficient; custody clearance before existing-file edits |
+| S6 subscribed relay peer lifetime, 230-350 | `R/RelayMessageSocket.cs`; `TT/RelayMessageSocketTests.cs` | Attach before subscribe, immediate reconciliation; put on A reaches host on B without reconnect; missing ACK retries same head; disconnect cancels and awaits worker | S5; reuse `RelayMessageHandlers`, not a second reconciler; X1 supplies real socket hook |
+| S7 capsule-to-lane adapter, 260-380 | `H/RelayMessageLane.cs`; `TH/RelayMessageLaneTests.cs` | Open/authenticate current evidence, pass exact sender/process/body to existing `Offer`; ACK only durable `Queued` after payload AND journal; failed writes/memory-only pending/socket receipt never ACK | S2/S5/S6; landed lane chain; busy integration waits for 5016/5301/5406 owners; X2 supplies real host hook |
+| S8 host reoffer/reopen proof, 180-280 | `TH/RelayMessageLaneRecoveryTests.cs` | Crash before/after payload, journal and ACK; matching durable request re-ACKs without new lane entry/typing; conflicting principal/body fails; historical potential handoff never replays | S7; use existing journal/store, no owned recovery-file edits; this is integration proof, not another recovery engine |
+| S9 durable session outcomes, 270-390 | `H/RelayMessageOutcomeOutbox.cs`; `R/RelayMessageQueue.cs` (existing); `R/RelayMessageOutcomes.cs`; `TH/RelayMessageOutcomeOutboxTests.cs`; `TT/RelayMessageOutcomesTests.cs` | Confirmed per-ID journal outcome survives restart/lost report; only target host advances its bound request; wrong session/account and late state regression fail; ambiguous keys never become delivered | S7/S8; OPEN O3 terminal/uncertain representation; keep host-ACK binding/digest after ciphertext retirement |
+| S10 durable lookup integration, 210-330 | `R/RelayMessageLookup.cs`; `H/RelayMessageReceiptClient.cs`; `TT/RelayMessageLookupTests.cs`; `TH/RelayMessageReceiptClientTests.cs` | Original sender only; equal UUIDs in two hosts isolated; queued/host/session/failed, unknown/expired-retention/unavailable distinct; pre-send errors keep correlated ID without claiming queued | S1/S4/S9; 5110 and sender owners must land first; consume their handlers/identity records, do not edit or duplicate them |
+| S11 production bounds/TTL settings, 220-340 | `R/RelayMessagePolicy.cs`; `R/RelayMessageIngress.cs` (existing); `TT/RelayMessagePolicyTests.cs` | Wire approved options into the shared queue; count/byte/account/sender-share races, lookup-triggered offline expiry, failed expiry commit, late ACK and near-full retirement remain truthful | S5/S9/S10; OPEN O2 settings; reuse existing bounds/expiry/retention; no eviction or inferred delivery absence |
+| S12 relay backlog projection, 230-350 | `R/RelayMessageQueue.Backlog.cs`; `R/RelayMessageBacklog.cs`; `TT/RelayMessageBacklogTests.cs` | Depth/oldest include queued relay custody only; host ACK removes relay contribution; host lane is separate; account/session isolation and stale/unavailable fields not zero success | S9/S11; existing partial queue seam; roster publication awaits X3/4892/5238 and [5040](https://github.com/danswett/agent-bridge/issues/5040) scope |
+| S13 exact-session ending, 220-340 | `H/RelayMessageTargetResolver.cs`; `R/RelayMessageOutcomes.cs` (from S9); `TH/RelayMessageTargetResolverTests.cs`; `TT/RelayMessageTargetEndedTests.cs` | Positive ended/incarnation evidence commits visible `target-ended`; offline/unknown/busy never masquerades as ended; lost failure report repeats safely; accepted exact target is never rewritten | S9/S10; OPEN O4 for seat successors; visible failure is the safe supported path until that decision |
+
+The following integration cuts are **owner handoffs after landing**, not permission
+to edit currently reserved files. They are essential: inert seams alone do not meet
+any end-to-end Done-when claim. Full scoped custody must be supplied before execution.
+
+| Cut / WHOLE estimate | Exact files (plus this companion) | Tests first / acceptance proof | Dependencies |
+|---|---|---|---|
+| X0 typed client controls, 220-350 | `T/RelayClient.cs` (existing); `T/RelayMessageConnection.cs`; `TT/RelayMessageConnectionTests.cs` | Capability-bound typed put/subscribe/ACK/outcome/lookup dispatch, per-host/request correlation, bounded frames, reconnect clears capability; no production access to raw/test-only controls | S1/S3/S6/S9/S10; 3062/5241/5264 and all client owners resolve custody; no advertisement yet |
+| X1 relay socket binding, 180-280 | `R/RelayHub.cs` (existing); `R/RelayApp.cs` (existing); `TT/RelayMessageLifecycleTests.cs` | Authenticated peer, bounded controls, shared queue instance, attach/start/await worker; revocation and disconnect cancel offers; startup store failure stays fatal | S3/S5/S6/S11; 4892/5238 and complete 5128 disposition; no capability advertisement yet |
+| X2 host/sender binding, 210-330 | `H/Program.cs` (existing); `H/Lite/RelayMessageComposition.cs`; `TH/RelayMessageCompositionTests.cs` | Bind each new typed relay connection to outbox/lane/outcomes; reconnect resumes IDs; busy/open question queues; restored target works; no GitHub call on send path | S4/S7-S10/S13/X0/X1; sender/busy owners land and lead accepts complete Program.cs custody |
+| X3 roster binding, 250-390 | `R/RelayHub.cs` (existing); `R/RosterFields.cs` (existing); `H/Fleet/RelayFleetRoster.Local.cs` (existing); `H/Fleet/RelayMessageBacklogProjection.cs`; `TT/RelayMessageBacklogRosterTests.cs`; `TH/RelayMessageBacklogProjectionTests.cs` | Add accepted relay-custody fields at the registry read/projection boundary, separate from host-published backlog; strict parser/read projection round-trip; unavailable relay remains explicit, no double counting | S12/X0/X2; 4892/5238 owners supply accepted 5040 field contract and complete custody; split again if its field contract needs additional files |
+| X4 capability/mixed-version proof, 240-380 | `R/RelayHub.cs` (existing); `H/Lite/RelayMessageComposition.cs` (from X2); `TT/RelayMessageEndToEndTests.cs` | Fake replicas + host reopen: queued -> host -> session; all Done-when edges; old peer unsupported, no accepted durable downgrade; disabling new admission still drains/retains old custody | S1-S13/X0-X3; OPEN O2/O5 and all owner hooks resolved; advertisement only when required pieces exist; no deployment/activation claim |
+
+## OPEN decisions and completion gates
+
+**O1 - Proof and eligibility:** lead must bind durable authenticated ordinary-message
+evidence to stable live-agent identity after restart, without permission-mode/launch
+records or an ordinary-send grant prerequisite. Decide the serialized claim/proof
+package, what the relay can verify without decryption, and its persisted schema.
+Existing signatures, AAD, device proofs and host verification must not be bypassed;
+relay-visible principal metadata alone is not authority. Required behavior is decided;
+the compatible production representation/migration is OPEN.
+
+**O2 - Bounds:** production TTL, byte/count/share/account limits, receipt retention,
+additional fixed failure codes and expiry maintenance cadence need lead disposition.
+Defaults-off primitives and hard 192 KiB account documents are not policy approval.
+Storage failure is explicit, never a success-shaped memory fallback. TTL can mean
+missing committed host ACK, not proof of no host write; never resend with a new ID.
+
+**O3 - Outcomes:** settle how `delivered-to-host` persists while session handoff is
+uncertain and how terminal retention interacts with later authenticated outcomes.
+Never label socket/paste/queued evidence `delivered-to-session`, erase uncertainty,
+regress a terminal failure or retry potentially typed keys to obtain a receipt.
+
+**O4 - Seats:** decide authenticated successor resolution and immutable logical-seat
+versus exact-session binding/custody transfer. No accepted request is silently
+resealed, retargeted or assigned a new retry ID. S13 exposes a visible failure first;
+successor routing requires a separate lead-approved, sub-400-WHOLE plan.
+
+**O5 - Lifetime capacity/migration:** v2 keeps permanent tombstones, so configured
+receipt expiry does not free document/entry space. Decide scalable custody/dedup
+storage or an explicit visible lifetime-capacity disposition before the full claim.
+If new storage is chosen, scope three separately tested cuts: storage/CAS contract
+(`R/RelayMessageStorage.cs`, `TT/RelayMessageStorageTests.cs`, 240-360); queue bridge
+(`R/RelayMessageQueue.cs`, `R/RelayMessageStorageAdapter.cs`,
+`TT/RelayMessageStorageAdapterTests.cs`, 260-390); whole-account migration/reopen
+(`R/RelayMessageMigration.cs`, `TT/RelayMessageMigrationTests.cs`, 240-380).
+All include this companion, depend sequentially after the chosen storage contract,
+and preserve atomic account quota/order/dedup plus accepted custody on interruption.
+Provider/schema/compaction and execution ownership remain OPEN, not assumed approved.
+No v1/v2 mixing, forgetting IDs, partial migration or rollback dropping custody.
+
+Completion requires the integrated fake-endpoint proofs, resolved decisions and
+actual landed owner hooks, then separately authorized production verification.
+Finite foundations, local GREEN and this design do not close the issue.
+This design and earlier implementation slices use
+`Part of https://github.com/danswett/agent-bridge/issues/5062`; only the actual last
+slice, when all five Done-when requirements are proved, uses `Fixes` with that full URL.
