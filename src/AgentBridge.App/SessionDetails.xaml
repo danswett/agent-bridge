@@ -79,6 +79,7 @@
             <TextBlock Text="{x:Bind Card.FleetName.StatusText, Mode=OneWay}" TextWrapping="Wrap"
                        Foreground="{x:Bind local:Ui.ToneBrush(Card.FleetName.StatusTone), Mode=OneWay}"
                        Style="{StaticResource AbTypeMeta}" AutomationProperties.AutomationId="FleetNameStatus"
+                       local:ReceiptMarkView.Announcement="{x:Bind Card.FleetName.StatusText, Mode=OneWay}"
                        AutomationProperties.LiveSetting="Polite" />
         </StackPanel>
 
