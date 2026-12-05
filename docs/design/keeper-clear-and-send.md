@@ -116,8 +116,9 @@ when the adapter cannot distinguish wrapping from original line breaks, refuse.
 The initial single-row limit is intentionally unchanged. Do not lift the
 500-escaped-character bound merely to make an eight-line draft pass.
 
-Before deletion, retain the complete escaped draft and its host escape marks
-in a bounded host-owned recovery result reserved for person-authorized access.
+Before deletion, commit the complete escaped draft and its host escape marks
+as a bounded encrypted recovery result in protected relay-backed storage,
+with a durable acknowledgement independent of the receiving host.
 This is not the keeper journal. The keeper sees counts and outcome metadata
 only; raw draft text never enters agent replies, roster, messages or logs.
 When a person-facing result view is present, it shows the literal full
@@ -127,12 +128,22 @@ including when clearing or subsequent sending failed.
 It never renders the draft as Markdown or automatically re-sends it.
 
 The retrieval principal is a currently authorized person in the enrolling
-person's account, using a currently pinned approved person device. A keeper
+person's account, using a currently pinned approved person device with an
+enrolled recovery-recipient key or an authorized person-device key rotation.
+A keeper
 credential, role holder or enrolling device alone is not retrieval authority.
 The result must remain retrievable through that channel even without a
 connected view at deletion time. This retention and
 retrieval seam is missing today and must ship before enabling keeper clearing.
-Use bounded protected host storage, not a shared TEMP file, plaintext audit or
+The receiving host's disk must not be the only copy of the draft, its locator
+or its decryption material. Before keys, durably commit ciphertext and the
+person-only retrieval metadata, and obtain durable person-device acknowledgement
+of the recovery key through the existing authenticated person channel.
+Use existing approved person-device key custody, not a new offline recovery key.
+No connected view is required, but unavailable durable key custody refuses.
+The keeper and relay never receive plaintext or an unwrapped recovery key.
+A newly approved device gains no old escrow access without authorized key rotation.
+Use bounded protected storage, not a shared TEMP file, plaintext audit or
 general message queue. Its admission, quota, expiry and crash-safe publication
 must be specified and tested in the preservation slice. Keeper/enrollment
 revocation does not erase escrow or remove the account's independent person
@@ -143,7 +154,27 @@ Those entries still consume the store's bounded quota; a full store refuses
 new clears rather than deleting unresolved escrow.
 No revoked device is silently re-approved, and no other account gains access.
 If the store cannot guarantee
-whole-draft recovery for the admitted attempt, refuse before keys.
+whole-draft recovery after permanent receiving-node loss, refuse before keys.
+
+## Where recovery runs and what survives node departure
+
+Follow [the machine-independent design rule](../contributor-workflow.md#design-notes-nothing-tied-to-a-machine).
+The observer and injector run only in the target's owning host; node departure
+stops observation and invalidates execution-bound enrollment. No successor
+inherits clearing authority, a stuck episode or permission to replay keys.
+Durable enrollment revisions, attempt reservations, count-only dispositions,
+escrow locators and ciphertext live in protected account-scoped relay storage;
+local copies are caches, never the sole authoritative state.
+Person-held decryption material remains available independently of that host.
+Current authorized recovery recipients can retrieve, authenticate and decrypt
+the full result without the departed node. Node loss after reservation leaves
+the original attempt unconfirmed, not untouched, even if its final journal
+write is missing. Only explicit reconciliation can settle it; retrieving a
+draft or moving its storage never transfers execution authority.
+Current [blob storage](../protocol/blobs.md) is not sufficient escrow: its
+recipient-bound tickets expire and its lifecycle deletes blobs regardless of
+unreconciled attempts. Durable escrow retention, key custody and retrieval are
+missing prerequisites, not a claim that attachment tickets already provide them.
 
 ## One fenced attempt
 
@@ -225,7 +256,7 @@ historical claim of no production person-confirmation producer.
 Source presence is not live qualification or activation proof.
 
 Keeper enrollment/admission, process-bound stuck episodes, a keeper action
-that preserves agent intent, crash-safe person-only draft retrieval and
+that preserves agent intent, node-loss-safe person-only draft retrieval and
 count-only keeper recovery audit are not supplied by that person path.
 The roster contract also identifies missing composer/progress producers.
 Multiline/soft-wrap reconstruction and other adapters remain separate work.
@@ -273,14 +304,27 @@ Land inert layers first; no slice enables recovery through a partial contract.
    interrupted observation and shutdown. Missing trustworthy source fields
    remain unknown and are a prerequisite under the roster contract, not
    permission to synthesize them. No separate keeper timer or transcript scan.
-5. **Whole-draft preservation, 250-350 WHOLE.** New
+5. **Protected relay escrow service, 250-350 WHOLE.** New
+   `src/AgentBridge.Relay/KeeperClearEscrow.cs` and
+   `tests/AgentBridge.Relay.Tests/KeeperClearEscrowTests.cs`; existing
+   `docs/protocol/blobs.md`. Build the account-scoped durable ciphertext/
+   locator/reservation contract and person-recipient key-custody acknowledgements.
+   Test commit acknowledgement before deletion, node departure, account/recipient
+   isolation, quota refusal and unresolved retention without attachment expiry.
+   This is the prerequisite service, not a new grant or clearing executor.
+6. **Whole-draft preservation, 250-350 WHOLE.** New
    `src/AgentBridge.Host/KeeperClearRecoveryStore.cs` and
-   `tests/AgentBridge.Host.Tests/KeeperClearRecoveryStoreTests.cs`.
-   Define bounded person-only protected
-   retention/retrieval and expiry before integration. Test quota/write failure
+   `tests/AgentBridge.Host.Tests/KeeperClearRecoveryStoreTests.cs`; existing
+   `src/AgentBridge.Transport/BlobTransfer.cs`. Define a narrow adapter to the
+   prerequisite protected durable escrow service, not a new attachment-ticket
+   store. That service must retain account-scoped encrypted escrow, locators,
+   reservations and person key-custody acknowledgements independently of a node;
+   if absent, this slice remains inert and recovery cannot enable.
+   Commit escrow and durable person key custody before keys. Test quota/write failure
    before keys, complete escaped recovery, no agent disclosure, revocation,
-   restart recovery and unsupported wrapping/overlength refusal.
-6. **Person retrieval route, 200-300 WHOLE.** New
+   restart and permanent node-loss recovery, missing key acknowledgement,
+   interrupted commit and unsupported wrapping/overlength refusal.
+7. **Person retrieval route, 200-300 WHOLE.** New
    `src/AgentBridge.Host/KeeperClearRecoveryApi.cs` and
    `tests/AgentBridge.Host.Tests/KeeperClearRecoveryApiTests.cs`; existing
    `src/AgentBridge.Host/SessionService.cs`,
@@ -291,11 +335,12 @@ Land inert layers first; no slice enables recovery through a partial contract.
    `tests/AgentBridge.Protocol.Tests/ProtocolVectors.cs`.
    Also expose person-authorized reconciliation/release of the activation block:
    require retrieved escrow and host proof no injector/handoff can still act,
-   using slice 8's disposition checks; until slice 8 lands, release refuses.
+   using slice 9's disposition checks; until slice 9 lands, release refuses.
    Test keeper denial, guessed attempt IDs, current person-device checks,
-   same-account recovery after keeper revocation, expiry suspension,
+   same-account recovery after keeper revocation or permanent receiving-node loss,
+   missing/departed recovery recipient, authorized key rotation, expiry suspension,
    premature/unauthorized release and cross-account denial.
-7. **Inert keeper clear transaction, 250-350 WHOLE.** New
+8. **Inert keeper clear transaction, 250-350 WHOLE.** New
    `src/AgentBridge.Host.Delivery/KeeperClearService.cs` and
    `tests/AgentBridge.Host.Delivery.Tests/KeeperClearServiceTests.cs`; existing
    `src/AgentBridge.Host.Delivery/ReplyService.Clear.cs` and
@@ -303,29 +348,30 @@ Land inert layers first; no slice enables recovery through a partial contract.
    primitive without loosening the person verifier. Fake-injector tests prove
    late prompts/identity changes stop keys, slow redraw waits for two reads,
    timeout stops sending and partial/uncertain deletion preserves the result.
-8. **Durable attempt and count-only audit, 250-350 WHOLE.** New
+9. **Durable attempt and count-only audit, 250-350 WHOLE.** New
    `src/AgentBridge.Host/KeeperClearJournal.cs` and
    `tests/AgentBridge.Host.Tests/KeeperClearJournalTests.cs`.
-   Reserve the irreversible attempt before keys, link its person-only escrow,
+   Reserve the irreversible attempt durably in the protected relay service
+   before keys, link its committed person-only escrow,
    and record count-only outcomes. Test audit unavailable before/after keys,
-   crash reconciliation, target-activation block scope, person-reconciled
+   crash/node-loss reconciliation without replay, target-activation block scope, person-reconciled
    release, replacement execution, conflicting request reuse and fresh-ID
    replay prevention. No action is exposed yet.
-9. **Authenticated keeper action, 250-350 WHOLE.** New
+10. **Authenticated keeper action, 250-350 WHOLE.** New
    `src/AgentBridge.Host/KeeperClearAction.cs` and
    `tests/AgentBridge.Host.Tests/KeeperClearActionTests.cs`; existing
    `src/AgentBridge.Host/LocalApi.cs`,
    `src/AgentBridge.Host.Delivery/ReplyService.cs` and
    `src/AgentBridge.Protocol/Sessions.cs` for host-only request/result seams.
-   Wire only the verified keeper route after slices 1-8 and existing reply
+   Wire only the verified keeper route after slices 1-9 and existing reply
    guards; no broad clear on ordinary send.
    Test forged host-only evidence, kill switch, exact message before submit,
    no draft in keeper results, duplicate/different requests and unknown prior
    keys blocking a fresh episode request. Do not set person Steer intent.
-10. **Person recovery view and qualification, 250-350 WHOLE.** Existing
+11. **Person recovery view and qualification, 250-350 WHOLE.** Existing
    `src/AgentBridge.App.Core/ReplyViewModel.cs`; new
    `tests/AgentBridge.App.Tests/KeeperClearRecoveryViewTests.cs`; this document.
-   Connect slice 6's authorized retrieval seam in the Windows app, showing the
+   Connect slice 7's authorized retrieval seam in the Windows app, showing the
    complete literal cleared note and separate deletion/delivery states without
    sending the draft. PWA/Apple parity follows in separate UI slices; do not
    claim those views shipped or make them a second keeper-authority path.
