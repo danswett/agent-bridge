@@ -35,8 +35,12 @@ public sealed class O158ProbeTests
                 Assert.NotEqual(root.ToUpperInvariant(), shortRoot.ToUpperInvariant());
                 alias = shortRoot + @"\handoff";
             }
-            Assert.Throws<InvalidDataException>(() => new CoordinatorHandoff(alias, HostwBundleTests.Target,
-                _ => "fixture host launcher [coordinator-v1]").Prepare(request, helper));
+            var error = Assert.Throws<InvalidDataException>(() =>
+            {
+                using var copy = new CoordinatorHandoff(alias, HostwBundleTests.Target,
+                    _ => throw new InvalidOperationException("metadata must not run")).Prepare(request, helper);
+            });
+            Assert.StartsWith("handoff-path-refused", error.Message, StringComparison.Ordinal);
             Assert.False(Directory.Exists(Path.Combine(root, "handoff")));
         }
         finally { if (Directory.Exists(home)) Directory.Delete(home, recursive: true); }
@@ -52,4 +56,23 @@ public sealed class O158ProbeTests
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern uint GetShortPathNameW(string path, [Out] char[] shortPath, uint length);
+}
+
+public sealed class ShortAliasFactAttribute : FactAttribute
+{
+    public ShortAliasFactAttribute()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Skip = "The genuine 8.3 alias regression requires Windows.";
+            return;
+        }
+        var probe = Directory.CreateTempSubdirectory("ab-o158-short-alias-").FullName;
+        try
+        {
+            if (O158ProbeTests.ShortPath(probe).Equals(probe, StringComparison.OrdinalIgnoreCase))
+                Skip = "The temporary filesystem does not provide a distinct 8.3 alias.";
+        }
+        finally { Directory.Delete(probe); }
+    }
 }
