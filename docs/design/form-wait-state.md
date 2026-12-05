@@ -19,7 +19,7 @@ The source anchors below name immutable main commit
 | [Reply checks][reply] | Known questions refuse as `Asking`. A held delivery gate may correctly return Busy first. The Copilot `RequireIdle` check precedes the incremental transcript check, so a transcript-only or delegate ask can instead appear busy. The final effect fence still forbids typing into an ask. |
 | [Lite delivery][lite] | A known question refuses new sends with wire code `busy` and internal cause `Question`, including before lane admission. These are already different internal causes, but not an actionable form-specific sender result. Prior authenticated UUID outcomes are checked before new admission. |
 | [Submit guard][submit] and [lane screens][screens] | Readiness excludes questions and requires verified safe input. The bounded screen projection is only idle/empty; its coarse non-idle deferral reason is `busy`. An already admitted item may wait through a later question without losing its queue identity. |
-| [Form answering][answer] | The person answer path checks exact call, main-agent ownership, schema, current prompt set, process and focused screen before and between writes. Offscreen or ambiguous input is a refusal, not permission to guess focus. |
+| [Form answering][answer] | The person answer path checks exact call, main-agent ownership, schema, current prompt set, process and focused screen before and between writes. Unverified or ambiguous focus is a refusal, not permission to guess focus. |
 | [Stop][stop] and [stop prompt check][stop-check] | Current source already supports person-confirmed Stop of an asking session. It rechecks the held process/prompt and does not type `/exit` or Enter into the ask. The confirmation hint is generic; this is not evidence that remote Stop is wholly absent. |
 | [Reaper policy][reaper-policy] and [native evidence][reaper-evidence] | The native producer leaves proof-bearing stop intents and role/custody unproved. With readable preservation settings, native rows KEEP for `recorded stop intents unreadable`; complete stop-intent evidence instead exposes `protected or unknown role`, before the state test. With synthetic/proven role/host evidence, Waiting fails freshly-idle; question then precedes custody checks. Preservation/stop-intent overrides retain their existing precedence. |
 | [Reaper service][reaper-service] and [host wiring][reaper-host] | The present service emits dry-run receipts and keeps every session. Native wiring has no input-observer dependency. Its 15-minute loop and bounded evidence read are not an automatic form recovery service. |
@@ -137,8 +137,10 @@ busy, without moving or weakening the final key fence.
 
 The authorized person sees Waiting plus the fixed reason and the existing
 question/Stop affordances. Answer goes through the existing exact-question
-route; clipped/ambiguous, delegate, resumed or unsupported forms still direct
-the person to the machine. Show the actual refusal, not a successful recovery.
+route, including [event-verified clipped forms](../host-answers.md) that pass its
+screen/focus checks. Unverified or ambiguous forms, and delegate, resumed or
+unsupported forms, still direct the person to the machine. Show the actual
+refusal, not a successful recovery.
 
 Confirmed Stop is the existing remote escape when answering is unsafe. Require
 the normal person-only confirmation, held process identity and audited Stop
