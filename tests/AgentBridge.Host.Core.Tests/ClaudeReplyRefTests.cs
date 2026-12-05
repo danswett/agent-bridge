@@ -152,4 +152,75 @@ public class ClaudeReplyRefTests
         Assert.Equal("Two", third.Get(Id)!.Activity.Response);
         Assert.Equal(before, third.Get(Id)!.Activity.ResponseRef);
     }
+
+    [Theory]
+    [InlineData(false, 0L)]
+    [InlineData(true, 0L)]
+    [InlineData(false, 536870912L)]
+    [InlineData(true, 536870912L)]
+    public async Task A_bounded_restart_inside_a_composite_reply_keeps_its_ref(bool thinking, long maxSkim)
+    {
+        using var f = new Fixture();
+        var transcript = f.ClaudeTranscript(Id);
+        f.ClaudeRegistration(Id, 900, transcript);
+        f.Processes.Run(AgentKind.Claude, 900);
+        var last = Claude.AssistantMessage("m1", 5, "end_turn", Claude.Text("Two"));
+        Fixture.Append(transcript, Claude.User("go", 1), Claude.AssistantMessage("m1", 2, null, Claude.Text("One")),
+            Claude.AssistantMessage("m1", 3, null, thinking ? Claude.Thinking("considering") :
+                Claude.ToolUse("b1", "Bash", new JsonObject { ["command"] = "echo" })), Claude.ToolResult("b1", 4), last);
+        string? before;
+        await using (var full = f.Source())
+        {
+            await full.RefreshAsync();
+            var reply = full.Get(Id)!.Activity;
+            Assert.Equal("One\n\nTwo", reply.Response);
+            before = reply.ResponseRef;
+        }
+        Assert.False(string.IsNullOrEmpty(before));
+        await using var tail = f.Source(tailBytes: System.Text.Encoding.UTF8.GetByteCount(last) + 1, maxSkim: maxSkim);
+        await tail.RefreshAsync();
+        var reread = tail.Get(Id)!.Activity;
+        Assert.Equal("Two", reread.Response);
+        Assert.Null(reread.ResponseId);
+        Assert.Equal(before, reread.ResponseRef);
+        Fixture.Append(transcript, Claude.AssistantMessage("m1", 6, "end_turn", Claude.Text("Three")));
+        await tail.RefreshAsync();
+        Assert.Equal(before, tail.Get(Id)!.Activity.ResponseRef);
+        Fixture.Append(transcript, Claude.AssistantMessage("m2", 7, "end_turn", Claude.Text("Three")));
+        await tail.RefreshAsync();
+        Assert.NotEqual(before, tail.Get(Id)!.Activity.ResponseRef);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("m2", false)]
+    [InlineData(null, true)]
+    [InlineData("m2", true)]
+    public async Task A_repeated_call_before_text_cannot_change_the_reply_ref_on_a_bounded_restart(string? messageId, bool question)
+    {
+        using var f = new Fixture();
+        var transcript = f.ClaudeTranscript(Id);
+        f.ClaudeRegistration(Id, 900, transcript);
+        f.Processes.Run(AgentKind.Claude, 900);
+        JsonObject Call() => Claude.ToolUse("b1", question ? "AskUserQuestion" : "Bash",
+            question ? Claude.Ask(("Proceed?", false, ["Yes", "No"])) : new JsonObject { ["command"] = "echo" });
+        var last = Claude.AssistantMessage(messageId, 4, null, Call(), Claude.Text("Done"));
+        Fixture.Append(transcript, Claude.User("go", 1), Claude.AssistantMessage("m1", 2, null, Call()),
+            Claude.ToolResult("b1", 3), last);
+        string? before;
+        await using (var full = f.Source())
+        {
+            await full.RefreshAsync();
+            before = full.Get(Id)!.Activity.ResponseRef;
+        }
+        Assert.False(string.IsNullOrEmpty(before));
+        await using var tail = f.Source(tailBytes: System.Text.Encoding.UTF8.GetByteCount(last) + 1);
+        await tail.RefreshAsync();
+        Assert.Equal("Done", tail.Get(Id)!.Activity.Response);
+        Assert.Null(tail.Get(Id)!.Activity.ResponseId);
+        Assert.Equal(before, tail.Get(Id)!.Activity.ResponseRef);
+        Fixture.Append(transcript, Claude.AssistantMessage(null, 5, "end_turn", Claude.Text("Done")));
+        await tail.RefreshAsync();
+        Assert.NotEqual(before, tail.Get(Id)!.Activity.ResponseRef);
+    }
 }

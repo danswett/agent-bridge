@@ -4100,7 +4100,7 @@
                 "response": "Started both delegates and the background command; I will summarise when they finish.",
                 "responseTurn": "vVPp6iICyk4Dsv2Y",
                 "responseId": "jBlKJOpyPU7GlGWb.0",
-                "responseRef": "jBlKJOpyPU7GlGWb.0"
+                "responseRef": "N2d7R1jF62W5hfok"
               },
               "class": "done"
             }
@@ -4124,7 +4124,7 @@
               "turn": "vVPp6iICyk4Dsv2Y",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "jBlKJOpyPU7GlGWb.0",
-              "responseRef": "jBlKJOpyPU7GlGWb.0",
+              "responseRef": "N2d7R1jF62W5hfok",
               "turnCount": 1,
               "compactions": 0,
               "background": {
@@ -4213,7 +4213,7 @@
               "turn": "vVPp6iICyk4Dsv2Y",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "jBlKJOpyPU7GlGWb.0",
-              "responseRef": "jBlKJOpyPU7GlGWb.0",
+              "responseRef": "N2d7R1jF62W5hfok",
               "turnCount": 1,
               "compactions": 0,
               "background": {
@@ -4310,7 +4310,7 @@
               "turn": "vVPp6iICyk4Dsv2Y",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "jBlKJOpyPU7GlGWb.0",
-              "responseRef": "jBlKJOpyPU7GlGWb.0",
+              "responseRef": "N2d7R1jF62W5hfok",
               "turnCount": 1,
               "compactions": 0,
               "background": {
@@ -4368,7 +4368,7 @@
               "activity": {
                 "response": "The first delegate listed two files.",
                 "responseId": "8FIP-LAV9q1bmU3g.0",
-                "responseRef": "8FIP-LAV9q1bmU3g.0"
+                "responseRef": "vY1Wf-pozMaaP-mQ"
               }
             }
           },
@@ -4391,7 +4391,7 @@
               "turn": "vVPp6iICyk4Dsv2Y",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "8FIP-LAV9q1bmU3g.0",
-              "responseRef": "8FIP-LAV9q1bmU3g.0",
+              "responseRef": "vY1Wf-pozMaaP-mQ",
               "turnCount": 1,
               "compactions": 0,
               "background": {
@@ -4484,7 +4484,7 @@
               "turn": "vVPp6iICyk4Dsv2Y",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "8FIP-LAV9q1bmU3g.0",
-              "responseRef": "8FIP-LAV9q1bmU3g.0",
+              "responseRef": "vY1Wf-pozMaaP-mQ",
               "turnCount": 1,
               "compactions": 0,
               "background": {
@@ -4567,7 +4567,7 @@
               "turn": "vVPp6iICyk4Dsv2Y",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "8FIP-LAV9q1bmU3g.0",
-              "responseRef": "8FIP-LAV9q1bmU3g.0",
+              "responseRef": "vY1Wf-pozMaaP-mQ",
               "turnCount": 1,
               "compactions": 0,
               "background": {
@@ -4627,7 +4627,7 @@
               "activity": {
                 "response": "The nested delegate reported the latest commit.",
                 "responseId": "OAlfw3XyYSpSIBhY.0",
-                "responseRef": "OAlfw3XyYSpSIBhY.0"
+                "responseRef": "VfTZNtMWwRzvKJE7"
               }
             }
           },
@@ -4650,7 +4650,7 @@
               "turn": "vVPp6iICyk4Dsv2Y",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "OAlfw3XyYSpSIBhY.0",
-              "responseRef": "OAlfw3XyYSpSIBhY.0",
+              "responseRef": "VfTZNtMWwRzvKJE7",
               "turnCount": 1,
               "compactions": 0,
               "background": {
@@ -4733,7 +4733,7 @@
               "turn": "vVPp6iICyk4Dsv2Y",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "OAlfw3XyYSpSIBhY.0",
-              "responseRef": "OAlfw3XyYSpSIBhY.0",
+              "responseRef": "VfTZNtMWwRzvKJE7",
               "turnCount": 1,
               "compactions": 0
             },
@@ -4790,7 +4790,7 @@
               "activity": {
                 "response": "Both delegates finished: two files, and one commit.\nThe background command finished too.",
                 "responseId": "dqGYhzcIYcQgBlat.0",
-                "responseRef": "dqGYhzcIYcQgBlat.0"
+                "responseRef": "ohcENOdzkjSHcubG"
               },
               "class": "done"
             }
@@ -4813,7 +4813,7 @@
               "turn": "vVPp6iICyk4Dsv2Y",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "dqGYhzcIYcQgBlat.0",
-              "responseRef": "dqGYhzcIYcQgBlat.0",
+              "responseRef": "ohcENOdzkjSHcubG",
               "turnCount": 1,
               "compactions": 0
             },
@@ -4892,7 +4892,7 @@
               "turn": "R89XN4O1WwEWPHOW",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "dqGYhzcIYcQgBlat.0",
-              "responseRef": "dqGYhzcIYcQgBlat.0",
+              "responseRef": "ohcENOdzkjSHcubG",
               "turnCount": 1,
               "compactions": 0
             },
@@ -4994,7 +4994,7 @@
               "turn": "R89XN4O1WwEWPHOW",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "dqGYhzcIYcQgBlat.0",
-              "responseRef": "dqGYhzcIYcQgBlat.0",
+              "responseRef": "ohcENOdzkjSHcubG",
               "turnCount": 1,
               "compactions": 0
             },
@@ -5097,7 +5097,7 @@
               "turn": "R89XN4O1WwEWPHOW",
               "responseTurn": "vVPp6iICyk4Dsv2Y",
               "responseId": "dqGYhzcIYcQgBlat.0",
-              "responseRef": "dqGYhzcIYcQgBlat.0",
+              "responseRef": "ohcENOdzkjSHcubG",
               "turnCount": 1,
               "compactions": 0
             },
@@ -5155,7 +5155,7 @@
                 "response": "You picked beta.",
                 "responseTurn": "R89XN4O1WwEWPHOW",
                 "responseId": "bd9LyYxKUDpZCJnG.0",
-                "responseRef": "bd9LyYxKUDpZCJnG.0",
+                "responseRef": "bm9CwIAaFwdiCTpL",
                 "turnCount": 2
               },
               "class": "done"
@@ -5179,7 +5179,7 @@
               "turn": "R89XN4O1WwEWPHOW",
               "responseTurn": "R89XN4O1WwEWPHOW",
               "responseId": "bd9LyYxKUDpZCJnG.0",
-              "responseRef": "bd9LyYxKUDpZCJnG.0",
+              "responseRef": "bm9CwIAaFwdiCTpL",
               "turnCount": 2,
               "compactions": 0
             },
