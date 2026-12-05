@@ -249,7 +249,7 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         Assert.Equal(3, commits);
     }
 
-    sealed class Clock : TimeProvider
+    internal sealed class Clock : TimeProvider
     {
         public readonly FakeTimeProvider Time = new(new DateTimeOffset(2026, 12, 1, 1, 0, 0, TimeSpan.Zero));
         sealed record Expectation(TimeSpan Due, TaskCompletionSource Ready);

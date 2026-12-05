@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Host.Lite;
+using AgentBridge.Host.Mcp;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -109,7 +110,8 @@ public static class SendCommands
         { error.WriteLine("usage: " + Usage); return Finish(new("refused", "invalidArgument", ""), byId ? 1 : 2); }
         catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException or ArgumentException)
         {
-            error.WriteLine($"send: {(sent ? "unconfirmed; do not resend" : "not sent")}; {e.GetType().Name}");
+            var reason = e is HostErrorException ? McpHost.Scrub(e.Message, token) : e.GetType().Name;
+            error.WriteLine($"send: {(sent ? "unconfirmed; do not resend" : "not sent")}; {reason}");
             return Finish(new(sent ? "unconfirmed" : "refused", sent ? "unconfirmed" : "notSent", ""), sent ? 2 : 1);
         }
 
