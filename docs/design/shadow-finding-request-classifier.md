@@ -88,8 +88,12 @@ requests, such as one per required reader family. It contains no launch result.
 | Already settled episode | Return duplicate/terminal history disposition and no new request. |
 
 Review eligibility must itself be caller-supplied and validated: open, unheld,
-non-draft, not-red, with no qualifying verdict or reviewer claim under the
+non-draft, not actual CI red, with no qualifying verdict or reviewer claim under the
 [watcher-launched-reader rule][readers]. A fresh head alone is insufficient.
+A merge-rule failure attributable solely to missing required review receipts
+does not make a head CI-red for reader planning. Failed review verdicts and all
+other eligibility checks still apply; missing or ambiguous failure attribution
+is unavailable evidence, not an exemption.
 Required families come from the applicable policy; no model name is hard-coded
 as a universal default.
 
@@ -203,6 +207,8 @@ No slice grants activation or permission to write an overlapping owner's files.
    Tests: Fleet non-sensitive snapshot still requires both families; ordinary
    configured single-family policy; unknown sensitivity; held/red/draft/claimed
    heads; a changed head invalidates the prior evidence.
+   Missing-receipt-only merge-rule failure remains eligible; actual CI red,
+   failed review verdicts or unattributed failures do not.
    This is planning, not reader commissioning; preserve the watcher owner's custody.
 
 4. **Episode deduplication and reconciliation plan, about 240 WHOLE.**
