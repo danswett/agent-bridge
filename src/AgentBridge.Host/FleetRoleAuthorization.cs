@@ -15,11 +15,43 @@ internal sealed record FleetRoleSnapshot(string Account, string Receiver, string
 internal sealed record FleetRoleRequest(Guid Request, string Action, string Role,
     string? Session = null, string? Seat = null, string? Predecessor = null);
 internal sealed record FleetRoleDecision(bool Allowed, string Reason);
+internal sealed record FleetRoleMachine(string Account, string Receiver, IReadOnlySet<string> Devices,
+    int LiveReservations, int CallerLaunchesLastHour);
 
 internal static class FleetRoleAuthorization
 {
+    internal static FleetRoleDecision CheckMachine(FleetRoleCaller caller, FleetRoleRequest request,
+        FleetRoleLaunchPolicy local, FleetRoleMachine? machine, bool hostAllowed,
+        FleetRoleTarget? endTarget, Func<AgentAuditEntry, bool> append, bool replay = false)
+    {
+        string? EvaluateMachine()
+        {
+            if (request.Request == Guid.Empty || request.Action is not (LaunchProtocol.Launch or FleetStopCommands.Op)
+                || !LaunchProtocol.IsRole(request.Role)) { return "bad-argument"; }
+            if (machine is null) { return "authority-unavailable"; }
+            if (!local.Enabled || !hostAllowed) { return "kill-switch"; }
+            if (!Valid(local) || machine.LiveReservations < 0 || machine.CallerLaunchesLastHour < 0) { return "policy"; }
+            var subject = caller.Subject;
+            if (!FleetSessionId.IsCanonical(subject.Session) || string.IsNullOrWhiteSpace(subject.Credential)
+                || subject.ProcessInstance.Pid <= 0 || subject.ProcessInstance.StartedAt == default) { return "caller"; }
+            if (string.IsNullOrWhiteSpace(machine.Account) || subject.Account != machine.Account
+                || !machine.Devices.Contains(subject.SourceHost) || !machine.Devices.Contains(machine.Receiver)) { return "peer-not-trusted"; }
+            if (!local.LeadRoles.Contains(caller.RecordedCoordinatorRole, StringComparer.Ordinal)) { return "caller-role"; }
+            if (!Worker(request.Role) || request.Seat is not null || request.Predecessor is not null) { return "scope"; }
+            if (request.Action == FleetStopCommands.Op)
+            {
+                return request.Session is { } session && FleetSessionId.IsCanonical(session)
+                    && endTarget is not null && endTarget.Session == session && endTarget.Role == request.Role ? null : "scope";
+            }
+            if (request.Session is not null) { return "bad-argument"; }
+            return !replay && (machine.LiveReservations >= local.LivePerMachine
+                || machine.CallerLaunchesLastHour >= local.LaunchesPerCallerPerHour) ? "cap" : null;
+        }
+        return Record(caller, request, EvaluateMachine(), append);
+    }
+
     internal static FleetRoleCaller CaptureLocal(AgentCredentials credentials, AgentCredential caller,
-        LaunchService launcher, string account, string device, string seat)
+        LaunchService launcher, string account, string device, string seat = "")
     {
         if (!credentials.IsLive(caller) || caller.Kind != "session" || caller.Scope != AgentProtocol.ScopeReadReplyLaunch
             || caller.LaunchId == AgentCredentials.AdoptedLaunch)
@@ -36,6 +68,19 @@ internal static class FleetRoleAuthorization
         FleetRoleTarget? endTarget, Func<AgentAuditEntry, bool> append)
     {
         var reason = Evaluate(caller, request, local, account, hostAllowed, endTarget);
+        var entry = new AgentAuditEntry("local", request.Request.ToString("D"),
+            AgentProtocol.Principal(caller.Subject.SourceHost, caller.Subject.Session), caller.Chain,
+            "fleet.role.authorize", request.Request.ToString("D"), reason is null ? "allowed" : "refused",
+            reason ?? "none")
+        { RoleAuthorization = new(request.Action is LaunchProtocol.Launch or FleetStopCommands.Op ? request.Action : "unknown",
+            Word(caller.RecordedCoordinatorRole), Word(caller.Seat), Word(request.Role),
+            Session(request.Session), request.Seat is null ? null : Word(request.Seat), Session(request.Predecessor)) };
+        return append(entry) ? new(reason is null, reason ?? "none") : new(false, "audit-unavailable");
+    }
+
+    internal static FleetRoleDecision Record(FleetRoleCaller caller, FleetRoleRequest request, string? reason,
+        Func<AgentAuditEntry, bool> append)
+    {
         var entry = new AgentAuditEntry("local", request.Request.ToString("D"),
             AgentProtocol.Principal(caller.Subject.SourceHost, caller.Subject.Session), caller.Chain,
             "fleet.role.authorize", request.Request.ToString("D"), reason is null ? "allowed" : "refused",
