@@ -93,12 +93,13 @@ static partial class SelfTest
             if (bar is null || bar.Visibility != Visibility.Visible) { return; }
             bar.Focus(FocusState.Programmatic);
             ((IInvokeProvider)new ButtonAutomationPeer(bar).GetPattern(PatternInterface.Invoke)).Invoke();
+            check(!view.FollowsConversationEnd, "latest: Question waiting releases the explicit Jump pin before scrolling");
             await Still(scroll);
             below.Height += 10;
             await Task.Delay(500);
             await Still(scroll);
             var top = target.TransformToVisual(scroll).TransformPoint(default).Y;
-            check(top < scroll.ViewportHeight && top + target.ActualHeight > 0,
+            check(!view.FollowsConversationEnd && top < scroll.ViewportHeight && top + target.ActualHeight > 0,
                 "latest: Jump then Question waiting keeps the question in view through subsequent layout");
         }
         finally { footer.Children.Remove(below); }

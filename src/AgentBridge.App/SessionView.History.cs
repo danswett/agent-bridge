@@ -37,7 +37,7 @@ public sealed partial class SessionView
         history = Card?.Stored;
         var key = Card?.Row?.Key ?? Card?.Id;
         var opening = shownHistory != key;
-        if (opening) { shownHistory = key; SetEndPin(true); RecoverReading(); navigationPending = null; seen = null; openPrompts.Clear(); historyVisible = 1; }
+        if (opening) { shownHistory = key; latestJumpUsed = false; SetEndPin(true); RecoverReading(); navigationPending = null; seen = null; openPrompts.Clear(); historyVisible = 1; }
         if (history is not null) { history.Changed += OnHistoryChanged; }
         ShowHistory(opening);
         if (history is not null) { _ = history.LoadNewestAsync(); }
@@ -227,6 +227,9 @@ public sealed partial class SessionView
         void Restore()
         {
             if (!Current() || ConversationScroll is not { } scroll) { return; }
+            // A released Jump keeps its numeric place without letting the old response anchor undo it.
+            var numericJump = latestJumpUsed && !atEnd && !pinEnd && reading is null;
+            if (numericJump) { anchor = null; }
             UpdateConversationLayout(HistoryColumn);
             if (!Current()) { return; }
             if (!atEnd && !pinEnd && reading is null && anchors != responseAnchors) { return; }
@@ -243,8 +246,9 @@ public sealed partial class SessionView
                     target = Math.Clamp(from + Top(row, scroll) - kept.Top, 0, scroll.ScrollableHeight);
                 }
             }
-            var off = reading is not null || atEnd || pinEnd ? Math.Abs(scroll.VerticalOffset - target) > 0.5 : scroll.VerticalOffset < target - 0.5;
+            var off = reading is not null || atEnd || pinEnd || numericJump ? Math.Abs(scroll.VerticalOffset - target) > 0.5 : scroll.VerticalOffset < target - 0.5;
             if (off && anchoring != target) { Anchoring(scroll, target); }
+            if (numericJump) { TakeAnchor(); }
         }
         // Compensate a prepend before input can land between insertion and correction.
         if (earlierExtent is not null) { Restore(); }

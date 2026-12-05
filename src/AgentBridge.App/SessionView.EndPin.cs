@@ -14,11 +14,13 @@ public sealed partial class SessionView
     Func<bool>? navigationPending;
     bool programmaticScroll;
     int conversationLayoutDepth;
+    bool latestJumpUsed;
     internal bool FollowsConversationEnd => pinEnd;
 
     internal void JumpToLatest()
     {
         ReleasePin();
+        latestJumpUsed = true;
         anchor = null;
         keyTarget = null;
         SetEndPin(true);

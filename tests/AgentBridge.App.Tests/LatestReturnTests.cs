@@ -26,70 +26,139 @@ public sealed class LatestReturnTests
     }
 
     [Fact]
-    public void History_restore_recaptures_the_anchor_after_correcting_the_viewport()
+    public void Jump_rearms_the_current_end_pin_and_follows_later_growth()
     {
-        var source = ViewSource("SessionView.History.cs");
-        var start = source.IndexOf("void Restore()", StringComparison.Ordinal);
-        Assert.True(start >= 0);
-        var restore = source[start..source.IndexOf("\n        }", start, StringComparison.Ordinal)];
-        var correction = restore.IndexOf("Anchoring(scroll, target);", StringComparison.Ordinal);
-        var capture = restore.IndexOf("TakeAnchor();", StringComparison.Ordinal);
-        Assert.True(correction >= 0 && capture > correction, "Restore must capture the corrected position, including when no correction was needed.");
-        Assert.Equal("}", restore[(correction + "Anchoring(scroll, target);".Length)..capture].Trim());
+        var view = new AgentBridge.App.SessionView();
+        view.ReleasePin();
+        view.Scroller.VerticalOffset = 50;
+        view.JumpToLatest();
+        Assert.True(view.Pinned);
+        Assert.Equal(view.Scroller.ScrollableHeight, view.Scroller.Targets[^1]);
+        view.Moved(view.Scroller.ScrollableHeight);
+        view.Scroller.ScrollableHeight += 100;
+        view.Follow();
+        Assert.Equal(view.Scroller.ScrollableHeight, view.Scroller.Targets[^1]);
     }
 
     [Fact]
-    public void Jump_pins_until_released_and_can_be_explicitly_rearmed()
+    public void Question_navigation_after_jump_keeps_its_destination_through_later_layout()
     {
-        var hatch = new LatestHatch();
-        hatch.Jump();
-        Assert.True(hatch.AtEnd(false));
-        hatch.Release();
-        Assert.False(hatch.Pinned);
-        Assert.False(hatch.AtEnd(false));
-        hatch.Jump();
-        Assert.True(hatch.AtEnd(false));
+        var view = new AgentBridge.App.SessionView();
+        view.JumpToLatest();
+        view.Moved(view.Scroller.ScrollableHeight);
+        view.Scroller.Bring(new Microsoft.UI.Xaml.FrameworkElement { Top = -100 });
+        Assert.False(view.Pinned);
+        view.Moved(100);
+        view.StopScrolling();
+        view.Scroller.Targets.Clear();
+        view.Scroller.ScrollableHeight += 10;
+        view.Follow();
+        Assert.False(view.Pinned);
+        Assert.Equal(100, view.Scroller.VerticalOffset);
+        Assert.Empty(view.Scroller.Targets);
     }
 
     [Fact]
-    public void Released_hatch_still_follows_when_back_at_bottom()
+    public void Jump_invalidates_an_older_queued_numeric_restore()
     {
-        var h = new LatestHatch();
-        h.Jump();
-        h.Release();
-        Assert.True(h.AtEnd(true));
+        var view = new AgentBridge.App.SessionView();
+        view.PrepareHistoryForProbe();
+        view.ReleasePin();
+        view.Scroller.VerticalOffset = 50;
+        view.KeepPlaceForProbe();
+        view.JumpToLatest();
+        view.Moved(view.Scroller.ScrollableHeight);
+        view.Scroller.Targets.Clear();
+        view.DrainForProbe();
+        Assert.True(view.Pinned);
+        Assert.Equal(view.Scroller.ScrollableHeight, view.Scroller.VerticalOffset);
+        Assert.Empty(view.Scroller.Targets);
     }
 
     [Fact]
-    public void Released_hatch_compensates_prepend()
+    public void A_released_jump_keeps_the_response_block_anchor_through_layout()
     {
-        var h = new LatestHatch();
-        h.Jump();
-        h.Release();
-        Assert.Equal(700, h.RestoreOffset(600, 900, 800));
+        var view = new AgentBridge.App.SessionView();
+        view.JumpToLatest();
+        view.Moved(view.Scroller.ScrollableHeight);
+        view.ReleasePin();
+        view.Moved(100);
+        view.TakeAnchorForProbe(40);
+        view.BlockTopForProbe = 90;
+        view.LaidOutForProbe();
+        Assert.False(view.Pinned);
+        Assert.Equal(150, view.Scroller.Targets[^1]);
+    }
+
+    [Fact]
+    public void Jump_discards_an_active_navigation_destination_and_old_block_anchor()
+    {
+        var view = new AgentBridge.App.SessionView();
+        view.ReleasePin();
+        view.Moved(100);
+        view.TakeAnchorForProbe(40);
+        view.Scroller.Bring(new Microsoft.UI.Xaml.FrameworkElement { Top = -50 });
+        view.JumpToLatest();
+        Assert.True(view.Pinned);
+        Assert.False(view.HasAnchor);
+        Assert.Equal(view.Scroller.ScrollableHeight, view.Scroller.Targets[^1]);
     }
 
     [Theory]
-    [InlineData(600d, 1200d, 900d, 900d)]
-    [InlineData(600d, 800d, null, 600d)]
-    [InlineData(600d, 400d, null, 400d)]
-    public void A_released_hatch_keeps_its_offset_or_compensates_a_prepend_without_a_visible_row(
-        double offset, double extent, double? previousExtent, double expected)
+    [InlineData(80)]
+    [InlineData(120)]
+    public void A_released_jump_restores_its_numeric_offset_and_recaptures_the_response_anchor(double movedTo)
     {
-        var hatch = new LatestHatch();
-        hatch.Jump();
-        hatch.Release();
-        Assert.Equal(expected, hatch.RestoreOffset(offset, extent, previousExtent));
+        var view = new AgentBridge.App.SessionView();
+        view.Scroller.ApplyChangeSynchronously = true;
+        view.PrepareHistoryForProbe();
+        view.JumpToLatest();
+        view.Moved(view.Scroller.ScrollableHeight);
+        view.ReleasePin();
+        view.Moved(100);
+        view.TakeAnchorForProbe(40);
+        view.BlockTopForProbe = 70;
+        view.KeepPlaceForProbe();
+        view.Scroller.VerticalOffset = movedTo;
+        view.DrainForProbe();
+        Assert.Equal(100, view.Scroller.VerticalOffset);
+        Assert.Equal(100, view.AnchorAt);
+        view.Moved(100);
+        view.Scroller.Targets.Clear();
+        view.LaidOutForProbe();
+        Assert.Empty(view.Scroller.Targets);
     }
 
     [Fact]
-    public void Before_jump_the_existing_automatic_follow_and_prepend_compensation_are_unchanged()
+    public void A_released_jump_still_compensates_a_prepend_with_no_visible_stored_row()
     {
-        var hatch = new LatestHatch();
-        hatch.Release();
-        Assert.True(hatch.AtEnd(true));
-        Assert.False(hatch.AtEnd(false));
-        Assert.Equal(900, hatch.RestoreOffset(600, 900, 600));
+        var view = new AgentBridge.App.SessionView();
+        view.Scroller.ApplyChangeSynchronously = true;
+        view.PrepareHistoryForProbe(olderTurns: 2);
+        view.JumpToLatest();
+        view.Moved(view.Scroller.ScrollableHeight);
+        view.ReleasePin();
+        view.Moved(100);
+        view.DrawEarlierForProbe();
+        Assert.Equal(300, view.Scroller.VerticalOffset);
+        Assert.False(view.Pinned);
+    }
+
+    [Fact]
+    public void Opening_another_session_forgets_the_previous_sessions_jump()
+    {
+        var view = new AgentBridge.App.SessionView();
+        view.PrepareHistoryForProbe();
+        view.JumpToLatest();
+        view.Moved(view.Scroller.ScrollableHeight);
+        view.SwitchForProbe();
+        view.DrainForProbe();
+        view.ReleasePin();
+        view.Moved(100);
+        view.KeepPlaceForProbe();
+        view.Scroller.VerticalOffset = 120;
+        view.DrainForProbe();
+        Assert.Equal(120, view.Scroller.VerticalOffset);
     }
 
     [Fact]

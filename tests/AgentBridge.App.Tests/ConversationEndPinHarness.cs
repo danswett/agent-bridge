@@ -122,6 +122,7 @@ namespace Microsoft.UI.Xaml.Controls
         public double ViewportHeight { get; set; } = 100;
         public List<double> Targets { get; } = [];
         public bool AcceptChange { get; set; } = true;
+        public bool ApplyChangeSynchronously { get; set; }
 
         public void AddHandler(object routedEvent, object handler, bool handledEventsToo) =>
             handlers.Add((routedEvent, (Input.PointerEventHandler)handler, handledEventsToo));
@@ -143,6 +144,7 @@ namespace Microsoft.UI.Xaml.Controls
         public bool ChangeView(double? horizontalOffset, double? verticalOffset, float? zoomFactor, bool disableAnimation)
         {
             if (verticalOffset is { } to) { Targets.Add(to); }
+            if (AcceptChange && ApplyChangeSynchronously && verticalOffset is { } applied) { VerticalOffset = applied; }
             return AcceptChange;
         }
     }
@@ -231,6 +233,7 @@ namespace AgentBridge.App
         public void ProgrammaticBringForProbe(Microsoft.UI.Xaml.UIElement target, double alignment) => ScrollProgrammatically(() => Scroller.Bring(target, alignment));
         public void AnchorForProbe(double to) => Anchoring(Scroller, to);
         public void TakeAnchorForProbe(double top) { anchor = new(0, top); anchorAt = Scroller.VerticalOffset; anchorHeld = false; }
+        void TakeAnchor() => TakeAnchorForProbe(ConversationList.BlockTop);
         public void LaidOutForProbe() => KeepAnchoredBlock();
         public double BlockTopForProbe { set => ConversationList.BlockTop = value; }
         public void DrainForProbe() => DispatcherQueue.Drain();
