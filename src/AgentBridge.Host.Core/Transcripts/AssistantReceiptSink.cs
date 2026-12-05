@@ -15,10 +15,7 @@ internal sealed class AssistantReceiptSink(string session, AssistantMessageJourn
     public void Reset()
     {
         _observed.Clear();
-        _turnIndex = -1;
-        _record = null;
-        _complete = true;
-        _indexKnown = true;
+        (_turnIndex, _record, _complete, _indexKnown) = (-1, null, true, true);
         parser.Reset();
     }
 
@@ -38,15 +35,19 @@ internal sealed class AssistantReceiptSink(string session, AssistantMessageJourn
 
     void Observe(ReadOnlyMemory<byte> line)
     {
-        if (_failed || line.Span.IndexOf("\"assistant.turn_start\""u8) < 0 && line.Span.IndexOf("\"assistant.message\""u8) < 0 && line.Span.IndexOf("\\u"u8) < 0) { return; }
+        if (_failed) { return; }
+        var boundaryKnown = false;
         try
         {
-            using var document = JsonDocument.Parse(line);
+            using var document = JsonDocument.Parse(line, new JsonDocumentOptions { MaxDepth = 256 });
             var e = document.RootElement;
-            if (e.ValueKind != JsonValueKind.Object || e.TryGetProperty("agentId", out var agent) && agent.ValueKind == JsonValueKind.String && agent.GetString() is { Length: > 0 }) { return; }
+            if (e.ValueKind != JsonValueKind.Object) { Gap(); return; }
+            if (e.TryGetProperty("agentId", out var agent) && agent.ValueKind == JsonValueKind.String && agent.GetString() is { Length: > 0 }) { return; }
             if (!e.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String) { Gap(); return; }
-            if (type.GetString() == "assistant.turn_start") { _turnIndex++; return; }
-            if (type.GetString() != "assistant.message") { return; }
+            var kind = type.GetString();
+            if (kind == "assistant.turn_start") { _turnIndex++; return; }
+            boundaryKnown = true;
+            if (kind != "assistant.message") { return; }
             if (!e.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object
                 || !data.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.String) { return; }
             if (!_indexKnown || _record is not { Start: >= 0 } record || _turnIndex < 0 || !e.TryGetProperty("timestamp", out var timestamp) || timestamp.ValueKind != JsonValueKind.String
@@ -55,20 +56,18 @@ internal sealed class AssistantReceiptSink(string session, AssistantMessageJourn
             _observed.Add(record.Start);
         }
         catch (JsonException) { Gap(); }
-        catch (InvalidOperationException) { Gap(indexLost: false); }
+        catch (InvalidOperationException) { Gap(indexLost: !boundaryKnown); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { _failed = true; Gap(indexLost: false); }
     }
 
     public void Finish(TailOutcome outcome)
     {
-        if (!_failed && outcome is TailOutcome.Restarted or TailOutcome.Appended)
+        if (_failed || outcome is not (TailOutcome.Restarted or TailOutcome.Appended)) { return; }
+        try
         {
-            try
-            {
-                if (_complete && outcome == TailOutcome.Restarted) { journal.VerifyReplay(session, _observed); }
-                journal.Flush();
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { _failed = true; Gap(indexLost: false); }
+            if (_complete && outcome == TailOutcome.Restarted) { journal.VerifyReplay(session, _observed); }
+            journal.Flush();
         }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { _failed = true; Gap(indexLost: false); }
     }
 }

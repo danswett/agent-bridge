@@ -30,16 +30,15 @@ public class AssistantMessageJournalTests
         Assert.Equal([1L, 2L, 3L, 4L], receipts.Select(r => r.Sequence));
         Assert.Equal(Hash(answer), receipts[0].TextHash);
         Assert.Equal(Fixture.T0.AddSeconds(3), receipts[0].At);
-        Assert.Empty(logs);
         var bytes = Bytes(file);
-        Assert.DoesNotContain(answer, Encoding.UTF8.GetString(bytes));
-        Assert.DoesNotContain("Scheduled answer", Encoding.UTF8.GetString(bytes));
+        Assert.All([answer, "Scheduled answer"], text => Assert.DoesNotContain(text, Encoding.UTF8.GetString(bytes)));
         journal.Dispose();
+        File.AppendAllText(file, "{}");
         using var restarted = new AssistantMessageJournal(file, logs.Add);
         Read(transcript, f.Options(), restarted, logs);
         Assert.Equal(receipts, restarted.Read("session"));
         Assert.Equal(bytes, Bytes(file));
-        Assert.Empty(logs);
+        Assert.Equal(["assistant receipt journal: torn-tail-recovered"], logs);
     }
 
     [Fact]
@@ -47,7 +46,9 @@ public class AssistantMessageJournalTests
     {
         using var f = new Fixture();
         var path = Path.Combine(f.Root, "events.jsonl");
-        Fixture.Append(path, Copilot.TurnStart(1), Copilot.Assistant("Same", 2));
+        var nested = new string('[', 80) + "0" + new string(']', 80);
+        Fixture.Append(path, Copilot.TurnStart(1),
+            Copilot.Assistant("Same", 2).Replace("\"content\":", "\"arguments\":" + nested + ",\"content\":"));
         using var journal = new AssistantMessageJournal(Path.Combine(f.Root, "receipts.jsonl"), _ => { });
         var sink = new AssistantReceiptSink("session", journal, new CopilotParser(new(), f.Time), _ => { });
         var tail = new TranscriptTail(path, f.Options());
@@ -57,7 +58,6 @@ public class AssistantMessageJournalTests
         Assert.Single(journal.Read("session"));
         File.AppendAllText(path, "\n");
         sink.Finish(tail.Read(sink));
-        Assert.Equal(2, journal.Read("session").Count);
         Assert.Equal([0, 0], journal.Read("session").Select(r => r.TurnIndex));
         Assert.Equal(2, journal.Read("session").Select(r => r.Offset).Distinct().Count());
     }
@@ -98,38 +98,55 @@ public class AssistantMessageJournalTests
         Assert.Equal(["assistant receipt journal: write-failed"], logs);
     }
 
-    [Fact]
-    public void A_sequence_gap_or_corrupt_record_is_not_accepted_as_restarted_evidence()
+    [Theory]
+    [InlineData("sequence")]
+    [InlineData("json")]
+    [InlineData("utf8")]
+    [InlineData("Session")]
+    [InlineData("Sequence")]
+    [InlineData("TurnIndex")]
+    [InlineData("Offset")]
+    [InlineData("TextHash")]
+    [InlineData("At")]
+    public void A_sequence_gap_or_corrupt_record_is_not_accepted_as_restarted_evidence(string corruption)
     {
         using var f = new Fixture();
         var path = Path.Combine(f.Root, "receipts.jsonl");
         var logs = new List<string>();
-        using (var journal = new AssistantMessageJournal(path, logs.Add))
-        {
-            journal.Record("session", 0, 10, "First", Fixture.T0);
-            journal.Record("session", 1, 20, "Second", Fixture.T0);
-        }
-        var lines = File.ReadAllLines(path);
-        File.WriteAllText(path, lines[1] + "\n");
-        Assert.Throws<InvalidDataException>(() => new AssistantMessageJournal(path, logs.Add));
-        Assert.Contains("assistant receipt journal: invalid-record", logs);
-        File.WriteAllText(path, "{\"private\":\"broken\"\n");
-        Assert.Throws<JsonException>(() => new AssistantMessageJournal(path, logs.Add));
+        var record = JsonSerializer.SerializeToNode(new AssistantMessageReceipt("session", corruption == "sequence" ? 2 : 1, 0, 0, Hash("First"), Fixture.T0))!.AsObject();
+        record.Remove(corruption);
+        var text = corruption == "json" ? "{\"private\":\"broken\"" : record.ToJsonString();
+        var bytes = Encoding.UTF8.GetBytes(text + "\n");
+        if (corruption == "utf8") { bytes[text.IndexOf("session", StringComparison.Ordinal)] = 0xff; }
+        File.WriteAllBytes(path, bytes);
+        var expected = corruption == "sequence" ? typeof(InvalidDataException) : corruption == "utf8" ? typeof(DecoderFallbackException) : typeof(JsonException);
+        Assert.Throws(expected, () => new AssistantMessageJournal(path, logs.Add));
+        Assert.Throws(expected, () => new SessionSource(
+            new() { CopilotHome = f.CopilotHome, ClaudeHome = f.ClaudeHome, CodexHome = f.CodexHome,
+                AssistantMessageJournalFile = path, Log = logs.Add },
+            f.Processes, f.Time));
         Assert.Contains("assistant receipt journal: load-failed", logs);
     }
 
-    [Fact]
-    public void Skipped_transcript_bytes_are_a_loud_gap_not_a_complete_replay()
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("{\"type\":\"assistant.turn_start}", false)]
+    [InlineData("{\"type\":\"assistant.turn_start}", true)]
+    [InlineData("{\"type\":\"assistant.turn_start\",\"agentId\":\"\\uD800\"}", false)]
+    [InlineData("{\"type\":\"assistant.turn_start\",\"agentId\":\"\\uD800\"}", true)]
+    [InlineData("{\"type\":\"assistant\\uD800\"}", false)]
+    [InlineData("{\"type\":\"assistant\\uD800\"}", true)]
+    public void Skipped_bytes_or_an_unreadable_boundary_never_assign_later_receipts_an_invented_index(string? boundary, bool skim)
     {
         using var f = new Fixture();
         var path = Path.Combine(f.Root, "events.jsonl");
         var logs = new List<string>();
-        Fixture.Append(path, Copilot.TurnStart(1), Copilot.Assistant(new string('x', 2000), 2),
-            Copilot.TurnStart(3), Copilot.Assistant("Latest", 4));
+        Fixture.Append(path, Copilot.TurnStart(1), boundary ?? Copilot.Assistant(new string('x', 2000), 2),
+            Copilot.TurnStart(3), Copilot.Assistant("Later", 4));
         using var journal = new AssistantMessageJournal(Path.Combine(f.Root, "receipts.jsonl"), logs.Add);
-        Read(path, f.Options(tailBytes: 300, maxSkim: 0), journal, logs);
-        Assert.Contains("assistant receipt journal: transcript-gap", logs);
+        Read(path, f.Options(tailBytes: boundary is null ? 300 : skim ? 1 : 4096, maxSkim: boundary is null ? 0 : 512L * 1024 * 1024), journal, logs);
         Assert.Empty(journal.Read("session"));
+        Assert.Contains("assistant receipt journal: transcript-gap", logs);
     }
 
     [Theory]
@@ -169,24 +186,17 @@ public class AssistantMessageJournalTests
     }
 
     [Fact]
-    public void A_missing_turn_boundary_or_timestamp_and_a_torn_journal_are_not_proof()
+    public void A_missing_turn_boundary_or_timestamp_is_not_proof()
     {
         using var f = new Fixture();
         var path = Path.Combine(f.Root, "events.jsonl");
-        var file = Path.Combine(f.Root, "receipts.jsonl");
         var logs = new List<string>();
         Fixture.Append(path, Copilot.Assistant("Unowned answer", 1), Copilot.TurnStart(2),
             "{\"type\":\"assistant.message\",\"data\":{\"content\":\"Undated answer\"}}");
-        using (var journal = new AssistantMessageJournal(file, logs.Add))
-        {
-            Read(path, f.Options(), journal, logs);
-            Assert.Empty(journal.Read("session"));
-        }
+        using var journal = new AssistantMessageJournal(Path.Combine(f.Root, "receipts.jsonl"), logs.Add);
+        Read(path, f.Options(), journal, logs);
+        Assert.Empty(journal.Read("session"));
         Assert.Contains("assistant receipt journal: transcript-gap", logs);
-        File.WriteAllText(file, JsonSerializer.Serialize(new AssistantMessageReceipt("session", 1, 0, 0, Hash("Prior"), Fixture.T0)) + "\n{}");
-        using var recovered = new AssistantMessageJournal(file, logs.Add);
-        Assert.Equal(Hash("Prior"), recovered.Read("session").Single().TextHash);
-        Assert.Contains("assistant receipt journal: torn-tail-recovered", logs);
     }
 
     static byte[] Bytes(string path)

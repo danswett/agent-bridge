@@ -8,6 +8,7 @@ internal sealed record AssistantMessageReceipt(string Session, long Sequence, in
 
 internal sealed class AssistantMessageJournal : IDisposable
 {
+    static readonly JsonSerializerOptions ReceiptJson = new() { RespectRequiredConstructorParameters = true };
     sealed class Ledger
     {
         public readonly List<AssistantMessageReceipt> Receipts = [];
@@ -28,34 +29,30 @@ internal sealed class AssistantMessageJournal : IDisposable
         {
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
             _file = new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
-            if (_file.Length > 0)
+            _file.Position = Math.Max(0, _file.Length - 1);
+            if (_file.Length > 0 && _file.ReadByte() != '\n')
             {
-                _file.Position = _file.Length - 1;
-                if (_file.ReadByte() != '\n')
+                // An unterminated append was never acknowledged; replay rebuilds it.
+                while (_file.Position > 0)
                 {
-                    // An unterminated append was never acknowledged; replay rebuilds it.
-                    while (_file.Position > 0)
-                    {
-                        _file.Position = Math.Max(0, _file.Position - 2);
-                        if (_file.ReadByte() == '\n') { break; }
-                        if (_file.Position == 1) { _file.Position = 0; break; }
-                    }
-                    _file.SetLength(_file.Position);
-                    _file.Flush(flushToDisk: true);
-                    log("assistant receipt journal: torn-tail-recovered");
+                    _file.Position = Math.Max(0, _file.Position - 2);
+                    if (_file.ReadByte() == '\n') { break; }
+                    if (_file.Position == 1) { _file.Position = 0; break; }
                 }
-                _file.Position = 0;
+                _file.SetLength(_file.Position);
+                _file.Flush(flushToDisk: true);
+                log("assistant receipt journal: torn-tail-recovered");
             }
-            using var reader = new StreamReader(_file, Encoding.UTF8, leaveOpen: true);
+            _file.Position = 0;
+            using var reader = new StreamReader(_file, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false, leaveOpen: true);
             while (reader.ReadLine() is { } line)
             {
-                if (JsonSerializer.Deserialize<AssistantMessageReceipt>(line) is not { } receipt) { throw Failure("invalid-record"); }
-                Add(receipt);
+                Add(JsonSerializer.Deserialize<AssistantMessageReceipt>(line, ReceiptJson) ?? throw Failure("invalid-record"));
             }
             _file.Position = _file.Length;
             _append = bytes => _file.Write(bytes);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or DecoderFallbackException)
         {
             _file?.Dispose();
             log("assistant receipt journal: load-failed");
@@ -84,37 +81,34 @@ internal sealed class AssistantMessageJournal : IDisposable
         }
         var receipt = new AssistantMessageReceipt(session, (ledger?.Receipts.Count ?? 0) + 1L, turnIndex, offset, hash, at);
         Validate(receipt, ledger);
-        try { _append(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(receipt) + "\n")); }
+        Write(() => _append(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(receipt) + "\n")));
+        Add(receipt, durable: false);
+        if (!deferFlush) { Flush(); }
+    }
+
+    void Write(Action write)
+    {
+        try { write(); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             _failed = true;
             _log("assistant receipt journal: write-failed");
             throw;
         }
-        Add(receipt, durable: false);
-        if (!deferFlush) { Flush(); }
     }
 
     public void Flush()
     {
         if (_failed) { throw Failure("write-failed"); }
         if (_sessions.Values.All(l => l.Durable == l.Receipts.Count)) { return; }
-        try { _file?.Flush(flushToDisk: true); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            _failed = true;
-            _log("assistant receipt journal: write-failed");
-            throw;
-        }
+        Write(() => _file?.Flush(flushToDisk: true));
         foreach (var ledger in _sessions.Values) { ledger.Durable = ledger.Receipts.Count; }
     }
 
     public void VerifyReplay(string session, ISet<long> observed)
     {
-        if (_sessions.TryGetValue(session, out var ledger) && ledger.Receipts.Any(r => !observed.Contains(r.Offset)))
-        {
-            throw Failure("missing-message");
-        }
+        if (!_sessions.TryGetValue(session, out var ledger) || ledger.Receipts.All(r => observed.Contains(r.Offset))) { return; }
+        throw Failure("missing-message");
     }
 
     void Add(AssistantMessageReceipt receipt, bool durable = true)

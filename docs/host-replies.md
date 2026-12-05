@@ -9,14 +9,11 @@ one session at once.
 
 ## Assistant receipt journal (first slice of [#5590](https://github.com/danswett/agent-bridge/issues/5590))
 
-`serve` keeps `assistant-receipts.jsonl` in its profile folder. Copilot main-agent
-`assistant.message` string content, including skim/schedule/notification replies,
-is flushed once per tail read before publication: session, one-based sequence,
-zero-based `assistant.turn_start` index, offset, UTF-8 SHA-256 and timestamp; no text.
-Replay deduplicates by offset and checks hash/turn/time; full replay detects missing
-messages. Unread windows/boundaries/time log `transcript-gap`; corrupt journals and
-write/order/hash failures are loud, not successful receipts, without blocking display.
-Torn appends are truncated/logged and rebuilt. One writer; no eviction; serve-only.
+`serve`'s single, non-evicting `assistant-receipts.jsonl` writer stores Copilot main-agent `assistant.message` receipts,
+including skim/schedule/notification replies, in its profile. Each tail read flushes before publication: session,
+one-based sequence, zero-based `assistant.turn_start` index, offset, UTF-8 SHA-256 and timestamp, never text.
+Replay deduplicates offsets, checks hash/turn/time and detects missing messages on full replay. Unread windows/boundaries/time log `transcript-gap`.
+Corrupt journals refuse startup. Runtime write/order/hash failures are loud, not receipts, without blocking display; torn appends are truncated/logged and rebuilt.
 
 Remaining: Claude/Codex, count/last-turn metadata and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
 
