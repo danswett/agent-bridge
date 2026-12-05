@@ -46,6 +46,43 @@ public sealed class AuditRotationTests : IDisposable
         "fleet.role.accounting", digest, "pending")
     { RoleAuthorization = new("session.launch", "Engineering", "unknown", "builder", null, null, null) };
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Two_BOM_bearing_launch_days_rotate_byte_for_byte_and_allow_later_audit_writes(bool accounting)
+    {
+        Legacy();
+        clock.Advance(TimeSpan.FromDays(1));
+        Legacy();
+        var days = Directory.GetFiles(AuditFolder, "launches-*.jsonl").Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(2, days.Length);
+        foreach (var day in days) { File.WriteAllBytes(day, [0xef, 0xbb, 0xbf, .. File.ReadAllBytes(day)]); }
+        Assert.True(Log().Verify(launch: true).Intact);
+        Assert.True(Log().Bootstrap());
+        var binding = Accounting(new('b', 64));
+        if (accounting) { Assert.True(Log().Append(binding)); }
+        var sealedBytes = days.SelectMany(File.ReadAllBytes).ToArray();
+        var grant = Grant();
+
+        Assert.True(Store().Issue(grant).Usable);
+        Assert.False(File.Exists(Journal));
+        Assert.Equal(sealedBytes, File.ReadAllBytes(Directory.GetFiles(Retired, "launches-*").Single()));
+        Assert.True(Log().Append(Ordinary));
+        Assert.True(Log().Append(Ordinary with { Action = "session.launch" }));
+        Assert.True(Log().Verify().Intact && Log().Verify(launch: true).Intact);
+        var (rows, complete) = GateAuditProjection.Load(Folder);
+        Assert.True(complete);
+        if (accounting)
+        {
+            var rebound = Assert.Single(rows, r => r.Action == binding.Action);
+            Assert.Equal(binding.Target, rebound.Target);
+            Assert.Equal(binding.Principal, rebound.Principal);
+            Assert.Equal(binding.Chain, rebound.Chain);
+        }
+        else { Assert.DoesNotContain(rows, r => r.Action == binding.Action); }
+        Assert.True(Store().TryGetUsable(grant.Id, 1).Usable);
+    }
+
     [Fact]
     public void An_invalid_role_accounting_digest_refuses_rotation_before_any_journal_or_retired_state_is_written()
     {

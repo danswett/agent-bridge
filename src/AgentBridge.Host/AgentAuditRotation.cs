@@ -100,7 +100,7 @@ public sealed partial class AgentAuditLog
                 // Rebind only the latest accounting digest from bytes the existing device-MACed seal authenticates.
                 foreach (var raw in File.ReadLines(retired))
                 {
-                    using var doc = JsonDocument.Parse(raw);
+                    using var doc = JsonDocument.Parse(raw.TrimStart('\uFEFF'));
                     if (doc.RootElement.TryGetProperty("action", out var action) && action.GetString() == "fleet.role.accounting")
                     { binding = doc.RootElement.Deserialize<Line>(Json) ?? throw new IOException("missing role accounting binding"); }
                 }
