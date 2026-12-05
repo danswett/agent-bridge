@@ -2,6 +2,7 @@ using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // #800: a session whose agent needs sign-in, whose turn ended on an error, or that has stopped
@@ -210,6 +211,30 @@ public sealed class SignInTests
     static IReadOnlyList<SignInBanners.Banner> Banners(IReadOnlyList<Session> sessions, bool canSignIn = true, Dictionary<string, SignInBanners.Flow>? flows = null, Dictionary<string, SignInBanners.Resolved>? resolved = null) =>
         SignInBanners.For([new SignInBanners.Source("m1", "node-a", sessions, canSignIn)], flows ?? [], resolved ?? [], DateTimeOffset.Parse("2026-11-05T00:45:00Z"));
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_expired_or_unshowable_code_fills_Cancel_not_Try_again_and_a_new_request_restores_the_code_rule(bool refused)
+    {
+        var code = AuthState.ReadCode(Json(Code()))!;
+        var key = SignInBanners.KeyOf("m1", AgentKind.Copilot, "octocat");
+        var banner = Banners([Needing("a")], flows: new() { [key] = new("pending", Code: code) }).Single();
+        var sheet = new SignInSheetViewModel(banner);
+        Assert.False(sheet.CancelIsDefault);
+        sheet.Update(banner with { Code = refused ? AuthState.ReadCode(Json(Code(uri: "https://evil.example/device"))) : null, Expired = !refused });
+        Assert.True(sheet.CancelIsDefault);
+        Assert.True(sheet.CanRetry);
+        Assert.False(sheet.HasCode);
+        sheet.Update(sheet.Banner with { CanSignIn = false });
+        Assert.True(sheet.CancelIsDefault);
+        Assert.False(sheet.CanRetry);
+        sheet.Update(banner with { Code = null });
+        Assert.False(sheet.CancelIsDefault);
+        sheet.Update(banner);
+        Assert.True(sheet.HasCode);
+        Assert.False(sheet.CancelIsDefault);
+    }
+
     [Fact]
     public void One_banner_per_machine_agent_and_account_lists_its_sessions()
     {
@@ -321,19 +346,81 @@ public sealed class SignInTests
         Assert.Equal(("needed", "1 session affected: Session b", "Sign in"), (again.State, SignInBanners.Words(again).Line, SignInBanners.Verb(again)));
     }
 
+    [Fact]
+    public void Signed_in_before_the_host_says_pending_holds_Sign_in_and_says_waiting_never_Show_code_or_Waiting_for_sign_in()
+    {
+        var key = SignInBanners.KeyOf("m1", AgentKind.Copilot, "octocat");
+        var held = new Dictionary<string, SignInBanners.Flow> { [key] = new("done", Outcome: "signedIn") };
+        // The host still says another sign-in is under way (signingIn): a signin.done alone must not flip the verb.
+        var b = Banners([Needing("a", recovery: "signingIn"), Needing("b", recovery: "signingIn")], flows: held).Single();
+        Assert.Equal(("Copilot on node-a · @octocat", "Signed in · waiting for 2 sessions to confirm", "Sign in", false), (SignInBanners.Words(b).Head, SignInBanners.Words(b).Line, SignInBanners.Verb(b), SignInBanners.ListsSessions(b)));
+        // Said once as confirming, so the host's pending says nothing more.
+        Assert.Equal(("confirming", "Copilot on node-a: Signed in · waiting for 2 sessions to confirm"), SignInBanners.Said(b));
+        var pending = Banners([Needing("a", recovery: "pending"), Needing("b", recovery: "pending")], flows: held).Single();
+        Assert.Equal(("confirming", "confirming", (string?)null), (pending.State, SignInBanners.Said(pending).State, SignInBanners.Verb(pending)));
+        // With no marker, or once the hold has lapsed with no pending, the banner follows the host again.
+        Assert.Equal("Show code", SignInBanners.Verb(Banners([Needing("a", recovery: "signingIn")]).Single()));
+        SignInBanners.Flow Stamped(string at) => new("done", Outcome: "signedIn", SignedInAt: DateTimeOffset.Parse(at));
+        var within = Banners([Needing("a", recovery: "signingIn")], flows: new() { [key] = Stamped("2026-11-05T00:44:56Z") }).Single();
+        Assert.Equal(("Signed in · waiting for 1 session to confirm", "Sign in"), (SignInBanners.Words(within).Line, SignInBanners.Verb(within)));
+        var lapsed = Banners([Needing("a", recovery: "signingIn")], flows: new() { [key] = Stamped("2026-11-05T00:44:54Z") }).Single();
+        Assert.Equal(("Waiting for sign-in", "Show code"), (SignInBanners.Words(lapsed).Line, SignInBanners.Verb(lapsed)));
+    }
+
+    sealed class HeldPause : IDisposable
+    {
+        static long next;
+        readonly TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Entered => entered.Task.WaitAsync(FakeHost.Patience);
+
+        public HeldPause(DemoHost host, Action<TimeSpan> setDelay)
+        {
+            // Identify one scripted pause without depending on elapsed time or the other pauses.
+            var marker = TimeSpan.FromTicks(Interlocked.Increment(ref next));
+            var before = host.Pause;
+            host.Pause = delay =>
+            {
+                if (delay != marker) { return before(delay); }
+                entered.TrySetResult();
+                return released.Task.WaitAsync(FakeHost.Patience);
+            };
+            setDelay(marker);
+        }
+
+        public void Release() => released.TrySetResult();
+        public void Dispose() => Release();
+    }
+
+    static HeldPause HoldStart(DemoHost host) => new(host, delay => host.NextStartDelay = delay);
+    static HeldPause HoldCode(DemoHost host) => new(host, delay => host.NextCodeDelay = delay);
+    static HeldPause HoldCancel(DemoHost host) => new(host, delay => host.NextCancelDelay = delay);
+
+    static async Task ReleaseCodeAsync(HeldPause code, HostConnection connection)
+    {
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Seen(string op, JsonElement _) { if (op == AuthState.CodeEvent) { received.TrySetResult(); } }
+        connection.AgentSignIn += Seen;
+        try { code.Release(); await received.Task.WaitAsync(FakeHost.Patience); }
+        finally { connection.AgentSignIn -= Seen; }
+    }
+
     // The demo's other machine, as the app reaches it, running #800's scenario.
     sealed class Demo : IAsyncDisposable
     {
         public DemoHost Host { get; } = DemoHost.Start(remote: true);
         public HostConnection Connection { get; }
         public MainViewModel Main { get; }
+        public FakeTimeProvider Clock { get; } = new(DateTimeOffset.UtcNow);
         public List<string> Said { get; } = [];
 
         public Demo()
         {
+            Host.Time = Clock;
+            Host.Pause = _ => Task.CompletedTask;
             Connection = new HostConnection(ct => LocalClient.ConnectAsync(Host.Endpoint, TimeSpan.FromSeconds(1), ct), new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) };
             var deliveries = new Deliveries(Connection, new LockedDispatcher());
-            Main = new MainViewModel(Connection, new CardContext { Deliveries = deliveries, Folds = new FoldStore(null), Capabilities = () => Connection.Capabilities, Host = Connection }, new UsageViewModel());
+            Main = new MainViewModel(Connection, new CardContext { Deliveries = deliveries, Folds = new FoldStore(null), Capabilities = () => Connection.Capabilities, Host = Connection }, new UsageViewModel()) { Time = Clock };
             Main.Announce += Said.Add;
             Connection.Start();
         }
@@ -400,6 +487,25 @@ public sealed class SignInTests
         Assert.Equal("Sign in", TestUi.Read(() => demo.Banner!.Verb));
     }
 
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_code_received_after_its_start_result_is_applied_to_the_pending_flow()
+    {
+        await using var demo = new Demo();
+        await demo.Host.NeedSignInAsync();
+        await Wait.UntilAsync(() => demo.Banner is { HasVerb: true }, "the sign-in banner");
+        using var code = HoldCode(demo.Host);
+        await TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!)).WaitAsync(FakeHost.Patience);
+        await code.Entered;
+        Assert.True(TestUi.Read(() => demo.Main.SignInSheet is { HasCode: false }));
+        Assert.Equal(0, TestUi.Read(() => demo.Main.SignInCodesHeld));
+
+        await ReleaseCodeAsync(code, demo.Connection);
+
+        Assert.True(TestUi.Read(() => demo.Main.SignInSheet is { HasCode: true }));
+        Assert.Equal(1, TestUi.Read(() => demo.Main.SignInCodesHeld));
+    }
+
     // A press that joined another device's sign-in (busy): Cancel only closes this sheet. Sending
     // signin.cancel would end the other device's sign-in (Engineering, 6655456962).
     [Fact]
@@ -430,8 +536,9 @@ public sealed class SignInTests
         await demo.Host.NeedSignInAsync();
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true }, "the sign-in banner");
         // The code comes before the start's result: held for it, then cancelled with it.
-        demo.Host.NextStartDelay = TimeSpan.FromMilliseconds(1500);
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
+        using var first = HoldStart(demo.Host);
+        var abandoned = TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!));
+        await first.Entered;
         await Wait.UntilAsync(() => demo.Main.SignInCodesHeld == 1, "the code held for the start");
         TestUi.Read(() => { demo.Main.CancelSignIn(); return 0; });
         Assert.Equal(0, TestUi.Read(() => demo.Main.SignInCodesHeld));
@@ -439,7 +546,9 @@ public sealed class SignInTests
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true }, "Sign in again");
         TestUi.Read(() => { demo.Banner!.Press(); return 0; });
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true }, "the code", why: () => $"sheet {demo.Main.SignInSheet?.Shape ?? "none"}; log {string.Join(",", demo.Host.SignInLog)}; banners {string.Join(" | ", demo.Main.SignIns.Select(b => $"{b.Line} {b.HasVerb}"))}");
-        await Task.Delay(1800);
+        first.Release();
+        await abandoned.WaitAsync(FakeHost.Patience);
+        await demo.Connection.HostHasAllAsync();
         Assert.True(TestUi.Read(() => demo.Main.SignInSheet is { HasCode: true }));
         Assert.Equal([AuthState.Start, AuthState.Start], demo.Host.SignInLog);
     }
@@ -451,16 +560,23 @@ public sealed class SignInTests
         await using var demo = new Demo();
         await demo.Host.NeedSignInAsync();
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true }, "the sign-in banner");
-        // The first start answers at 0.8 s; the second, which joins the same flow, 0.8 s after it is
-        // asked, so after the first's.
-        demo.Host.NextStartDelay = TimeSpan.FromMilliseconds(800);
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
-        await Wait.UntilAsync(() => demo.Main.SignInSheet is not null, "the sheet");
+        using var first = HoldStart(demo.Host);
+        var abandoned = TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!));
+        await first.Entered;
         TestUi.Read(() => { demo.Main.CancelSignIn(); return 0; });
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true, Busy: false }, "Sign in again");
-        demo.Host.NextStartDelay = TimeSpan.FromMilliseconds(800);
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
+        using var second = HoldStart(demo.Host);
+        var current = TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!));
+        await second.Entered;
+        first.Release();
+        await abandoned.WaitAsync(FakeHost.Patience);
+        await demo.Connection.HostHasAllAsync();
+        Assert.False(current.IsCompleted);
+        Assert.Equal([AuthState.Start, AuthState.Start], demo.Host.SignInLog);
+        second.Release();
+        await current.WaitAsync(FakeHost.Patience);
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true }, "the code", why: () => $"sheet {demo.Main.SignInSheet?.Shape ?? "none"}; log {string.Join(",", demo.Host.SignInLog)}");
+        await demo.Connection.HostHasAllAsync();
         Assert.Equal([AuthState.Start, AuthState.Start], demo.Host.SignInLog);
     }
 
@@ -506,14 +622,17 @@ public sealed class SignInTests
         await using var demo = new Demo();
         await demo.Host.NeedSignInAsync();
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true }, "the sign-in banner");
-        // The code comes at once; the start's result 11 s later, within its timeout.
-        demo.Host.NextStartDelay = TimeSpan.FromSeconds(11);
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
+        using var start = HoldStart(demo.Host);
+        var pending = TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!));
+        await start.Entered;
         await Wait.UntilAsync(() => demo.Main.SignInCodesHeld == 1, "the code held for the start");
-        await Task.Delay(TimeSpan.FromSeconds(10.3));
+        demo.Clock.Advance(TimeSpan.FromSeconds(10.3));
         // Past the ten seconds, the banners are drawn again (and what is held pruned): the code stays.
         TestUi.Read(() => { for (var i = 0; i < 5; i++) { demo.Main.Tick(); } return 0; });
         Assert.Equal(1, TestUi.Read(() => demo.Main.SignInCodesHeld));
+        Assert.False(pending.IsCompleted);
+        start.Release();
+        await pending.WaitAsync(FakeHost.Patience);
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true }, "the code", patience: TimeSpan.FromSeconds(5));
     }
 
@@ -525,12 +644,15 @@ public sealed class SignInTests
         await demo.Host.NeedSignInAsync();
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true }, "the sign-in banner");
         demo.Host.NextCodeLife = TimeSpan.FromSeconds(1.5);
-        demo.Host.NextStartDelay = TimeSpan.FromSeconds(4);
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
+        using var start = HoldStart(demo.Host);
+        var pending = TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!));
+        await start.Entered;
         await Wait.UntilAsync(() => demo.Main.SignInCodesHeld == 1, "the code held for the start");
-        await Task.Delay(TimeSpan.FromSeconds(2));
+        demo.Clock.Advance(TimeSpan.FromSeconds(2));
         TestUi.Read(() => { for (var i = 0; i < 5; i++) { demo.Main.Tick(); } return 0; });
         Assert.Equal(0, TestUi.Read(() => demo.Main.SignInCodesHeld));
+        start.Release();
+        await pending.WaitAsync(FakeHost.Patience);
         // Once the start's result comes, the sheet says the code ran out and offers Try again.
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { Expired: true, HasCode: false, CanRetry: true }, "the expired sheet", patience: TimeSpan.FromSeconds(6),
             why: () => $"sheet {demo.Main.SignInSheet?.Shape ?? "none"}");
@@ -602,18 +724,21 @@ public sealed class SignInTests
         await demo.Host.NeedSignInAsync();
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true }, "the sign-in banner");
         // Press A: its code comes late, after the person has cancelled.
-        demo.Host.NextCodeDelay = TimeSpan.FromSeconds(1.5);
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
-        await Wait.UntilAsync(() => demo.Host.SignInLog.Count == 1 && demo.Main.SignInSheet is not null, "the first sheet");
-        await Task.Delay(300);
+        using var code = HoldCode(demo.Host);
+        await TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!)).WaitAsync(FakeHost.Patience);
+        await code.Entered;
         Assert.Equal(0, TestUi.Read(() => demo.Main.SignInCodesHeld));
         TestUi.Read(() => { demo.Main.CancelSignIn(); return 0; });
         // Press B: slow, and refused with no flow. A's late code comes while it starts, and is held for it.
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true, Busy: false }, "Sign in again");
         demo.Host.NextStartRefusal = "this credential store is busy";
-        demo.Host.NextStartDelay = TimeSpan.FromSeconds(4);
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
+        using var start = HoldStart(demo.Host);
+        var pending = TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!));
+        await start.Entered;
+        code.Release();
         await Wait.UntilAsync(() => demo.Main.SignInCodesHeld == 1, "A's late code held while B starts");
+        start.Release();
+        await pending.WaitAsync(FakeHost.Patience);
         // The host's reason in the app's words, never its own (ui.md §6.13).
         await Wait.UntilAsync(() => demo.Main.SignInSheet is null && demo.Banner is { Line: "Sign-in refused \u00b7 another sign-in is under way" }, "B refused, the sheet closed", patience: TimeSpan.FromSeconds(8),
             why: () => $"sheet {demo.Main.SignInSheet?.Shape ?? "none"}; banner {demo.Banner?.Line}");
@@ -629,16 +754,19 @@ public sealed class SignInTests
         await demo.Host.NeedSignInAsync();
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true }, "the sign-in banner");
         // Press A: its code comes late, after the person has cancelled.
-        demo.Host.NextCodeDelay = TimeSpan.FromSeconds(1.5);
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
-        await Wait.UntilAsync(() => demo.Host.SignInLog.Count == 1 && demo.Main.SignInSheet is not null, "the first sheet");
-        await Task.Delay(300);
+        using var code = HoldCode(demo.Host);
+        await TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!)).WaitAsync(FakeHost.Patience);
+        await code.Entered;
         TestUi.Read(() => { demo.Main.CancelSignIn(); return 0; });
         // Press B: slow, and started in a flow of its own. Its code and A's late one are both held for it.
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true, Busy: false }, "Sign in again");
-        demo.Host.NextStartDelay = TimeSpan.FromSeconds(3);
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
+        using var start = HoldStart(demo.Host);
+        var pending = TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!));
+        await start.Entered;
+        code.Release();
         await Wait.UntilAsync(() => demo.Main.SignInCodesHeld == 2, "B's code and A's late one held while B starts");
+        start.Release();
+        await pending.WaitAsync(FakeHost.Patience);
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true }, "B's own code", patience: TimeSpan.FromSeconds(8));
         // B's code is its flow's; A's, which nothing can claim now, is gone at once.
         Assert.Equal(1, TestUi.Read(() => demo.Main.SignInCodesHeld));
@@ -704,15 +832,20 @@ public sealed class SignInTests
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true }, "the sign-in banner");
         TestUi.Read(() => { demo.Banner!.Press(); return 0; });
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true }, "the code");
-        demo.Host.NextCancelDelay = TimeSpan.FromSeconds(1);
+        using var cancel = HoldCancel(demo.Host);
         TestUi.Read(() => { demo.Main.CancelSignIn(); return 0; });
+        await cancel.Entered;
         // Pressed again at once: the cancel is still stopping the old flow.
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true, Busy: false }, "Sign in again");
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
+        var pending = TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!));
+        await demo.Connection.HostHasAllAsync();
+        Assert.False(pending.IsCompleted);
+        Assert.Equal([AuthState.Start, AuthState.Cancel], demo.Host.SignInLog);
+        cancel.Release();
+        await pending.WaitAsync(FakeHost.Patience);
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true } && demo.Host.SignInLog.Count == 4, "the new code", patience: TimeSpan.FromSeconds(8), why: () => string.Join(",", demo.Host.SignInLog));
         // The new start only once the old flow's cancel has finished: never joining the flow being stopped.
         Assert.Equal([AuthState.Start, AuthState.Cancel, "cancelled", AuthState.Start], demo.Host.SignInLog);
-        await Task.Delay(300);
         Assert.True(TestUi.Read(() => demo.Main.SignInSheet is { HasCode: true }));
     }
 
@@ -725,16 +858,23 @@ public sealed class SignInTests
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true }, "the sign-in banner");
         TestUi.Read(() => { demo.Banner!.Press(); return 0; });
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true }, "the code");
-        demo.Host.NextCancelDelay = TimeSpan.FromSeconds(2);
+        using var cancel = HoldCancel(demo.Host);
         TestUi.Read(() => { demo.Main.CancelSignIn(); return 0; });
+        await cancel.Entered;
         // Pressed again, and cancelled while it waits for the slow cancel.
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true, Busy: false }, "Sign in again");
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
-        await Task.Delay(200);
+        var abandoned = TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!));
+        await demo.Connection.HostHasAllAsync();
+        Assert.False(abandoned.IsCompleted);
         TestUi.Read(() => { demo.Main.CancelSignIn(); return 0; });
         // Pressed a third time: the old cancel still hasn't finished, and this press waits for it too.
         await Wait.UntilAsync(() => demo.Banner is { HasVerb: true, Busy: false }, "Sign in a third time");
-        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
+        var current = TestUi.Read(() => demo.Main.StartSignInAsync(demo.Banner!));
+        await demo.Connection.HostHasAllAsync();
+        Assert.False(current.IsCompleted);
+        Assert.Equal([AuthState.Start, AuthState.Cancel], demo.Host.SignInLog);
+        cancel.Release();
+        await Task.WhenAll(abandoned, current).WaitAsync(FakeHost.Patience);
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true } && demo.Host.SignInLog.Count == 4, "the new code", patience: TimeSpan.FromSeconds(8), why: () => string.Join(",", demo.Host.SignInLog));
         Assert.Equal([AuthState.Start, AuthState.Cancel, "cancelled", AuthState.Start], demo.Host.SignInLog);
     }
@@ -749,14 +889,17 @@ public sealed class SignInTests
         demo.Host.NextVerificationUri = "https://github.com.evil.example/login/device";
         TestUi.Read(() => { demo.Banner!.Press(); return 0; });
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { Refused: true, CanRetry: true }, "the refused sheet");
-        demo.Host.NextCancelDelay = TimeSpan.FromSeconds(1.5);
-        TestUi.Read(() => { demo.Main.RetrySignIn(); return 0; });
-        await Task.Delay(200);
+        using var cancel = HoldCancel(demo.Host);
+        var retry = TestUi.Read(() => demo.Main.RetrySignInAsync());
+        await cancel.Entered;
         // The host stops offering this device sign-in while the cancel finishes.
         await demo.Host.SignInWayAsync(null);
+        await Wait.UntilAsync(() => demo.Banner is { Banner.CanSignIn: false }, "the host no longer offering sign-in");
+        cancel.Release();
+        await retry.WaitAsync(FakeHost.Patience);
         await Wait.UntilAsync(() => demo.Main.SignInSheet is null, "the sheet closed, not left on Starting", patience: TimeSpan.FromSeconds(5),
             why: () => $"sheet {demo.Main.SignInSheet?.Shape ?? "none"}; log {string.Join(",", demo.Host.SignInLog)}");
-        await Task.Delay(300);
+        await demo.Connection.HostHasAllAsync();
         Assert.Equal([AuthState.Start, AuthState.Cancel, "cancelled"], demo.Host.SignInLog);
     }
 
@@ -818,8 +961,14 @@ public sealed class SignInTests
         TestUi.Read(() => { demo.Banner!.Press(); return 0; });
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { Refused: true, CanRetry: true }, "the refused sheet");
         demo.Host.NextVerificationUri = "https://github.com/login/device";
-        demo.Host.NextCancelDelay = TimeSpan.FromSeconds(1);
-        TestUi.Read(() => { demo.Main.RetrySignIn(); return 0; });
+        using var cancel = HoldCancel(demo.Host);
+        var retry = TestUi.Read(() => demo.Main.RetrySignInAsync());
+        await cancel.Entered;
+        await demo.Connection.HostHasAllAsync();
+        Assert.False(retry.IsCompleted);
+        Assert.Equal([AuthState.Start, AuthState.Cancel], demo.Host.SignInLog);
+        cancel.Release();
+        await retry.WaitAsync(FakeHost.Patience);
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true }, "the new code", patience: TimeSpan.FromSeconds(8), why: () => string.Join(",", demo.Host.SignInLog));
         // The new start only once the old flow's cancel has finished: never joining the flow being stopped.
         Assert.Equal([AuthState.Start, AuthState.Cancel, "cancelled", AuthState.Start], demo.Host.SignInLog);
@@ -855,7 +1004,7 @@ public sealed class SignInTests
         demo.Host.NextCodeLife = TimeSpan.FromSeconds(2);
         TestUi.Read(() => { demo.Banner!.Press(); return 0; });
         await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true }, "the code");
-        await Task.Delay(2200);
+        demo.Clock.Advance(TimeSpan.FromSeconds(2.2));
         TestUi.Read(() => { for (var i = 0; i < 5; i++) { demo.Main.Tick(); } return 0; });
         Assert.True(TestUi.Read(() => demo.Main.SignInSheet is { Expired: true, HasCode: false, CanRetry: true }));
         Assert.Equal(0, TestUi.Read(() => demo.Main.SignInCodesHeld));
@@ -876,7 +1025,7 @@ public sealed class SignInTests
         fleet.Leave();
         await Wait.UntilAsync(() => fleet.Main.SignInSheet is null, "the sheet closed");
         Assert.Equal(0, TestUi.Read(() => fleet.Main.SignInCodesHeld));
-        await Task.Delay(300);
+        TestUi.Read(() => { for (var i = 0; i < 5; i++) { fleet.Main.Tick(); } return 0; });
         Assert.DoesNotContain(fleet.Said, s => s.Contains("recovered", StringComparison.Ordinal));
 
         fleet.Join();
@@ -894,18 +1043,20 @@ public sealed class SignInTests
         fleet.Join();
         await Wait.UntilAsync(() => fleet.BannerOn(DemoHost.RemoteId) is { HasVerb: true } && fleet.BannerOn(Fleeted.OtherId) is { HasVerb: true }, "both banners");
         // Build server: its code comes late, after the person has cancelled.
-        fleet.Host.NextCodeDelay = TimeSpan.FromSeconds(1.5);
-        TestUi.Read(() => { fleet.BannerOn(DemoHost.RemoteId)!.Press(); return 0; });
-        await Wait.UntilAsync(() => fleet.Host.SignInLog.Count == 1 && fleet.Main.SignInSheet is not null, "the first sheet");
-        await Task.Delay(300);
+        using var code = HoldCode(fleet.Host);
+        await TestUi.Read(() => fleet.Main.StartSignInAsync(fleet.BannerOn(DemoHost.RemoteId)!)).WaitAsync(FakeHost.Patience);
+        await code.Entered;
         TestUi.Read(() => { fleet.Main.CancelSignIn(); return 0; });
         // Build server 2 starts, its result slow: its own code is held for it, and nothing else.
-        fleet.Other.NextStartDelay = TimeSpan.FromSeconds(4);
+        using var start = HoldStart(fleet.Other);
         await Wait.UntilAsync(() => fleet.BannerOn(Fleeted.OtherId) is { HasVerb: true, Busy: false }, "Sign in on the other");
-        TestUi.Read(() => { fleet.BannerOn(Fleeted.OtherId)!.Press(); return 0; });
+        var pending = TestUi.Read(() => fleet.Main.StartSignInAsync(fleet.BannerOn(Fleeted.OtherId)!));
+        await start.Entered;
         await Wait.UntilAsync(() => fleet.Main.SignInCodesHeld == 1, "the other's own code held");
-        await Task.Delay(TimeSpan.FromSeconds(1.8));
+        await ReleaseCodeAsync(code, fleet.ConnectionOn(DemoHost.RemoteId));
         Assert.Equal(1, TestUi.Read(() => fleet.Main.SignInCodesHeld));
+        start.Release();
+        await pending.WaitAsync(FakeHost.Patience);
         await Wait.UntilAsync(() => fleet.Main.SignInSheet is { HasCode: true }, "the other's code", patience: TimeSpan.FromSeconds(6));
     }
 
@@ -917,6 +1068,7 @@ public sealed class SignInTests
         readonly FleetTests.FakeFleetLink link = new();
         readonly HostConnection local;
         readonly Fleet fleet;
+        readonly Dictionary<string, HostConnection> connections = [];
         public DemoHost Host { get; } = DemoHost.Start(remote: true);
         // A second machine of the account, as the relay lists it: "Build server 2".
         public DemoHost? Other { get; }
@@ -926,9 +1078,10 @@ public sealed class SignInTests
 
         public Fleeted(bool two = false)
         {
+            Host.Pause = _ => Task.CompletedTask;
             localHost.Start();
             link.Endpoints[DemoHost.RemoteId] = Host.Endpoint;
-            if (two) { Other = DemoHost.Start(remote: true); link.Endpoints[OtherId] = Other.Endpoint; }
+            if (two) { Other = DemoHost.Start(remote: true); Other.Pause = _ => Task.CompletedTask; link.Endpoints[OtherId] = Other.Endpoint; }
             local = localHost.Connect(ui);
             Main = new MainViewModel(Build(Machine.LocalKey, local), new UsageViewModel());
             Main.Announce += s => { lock (Said) { Said.Add(s); } };
@@ -937,11 +1090,13 @@ public sealed class SignInTests
 
         Machine Build(string key, HostConnection host)
         {
+            connections[key] = host;
             Machine? m = null;
             return m = new Machine(key, host, new CardContext { Deliveries = new Deliveries(host, ui), Folds = new FoldStore(null), Capabilities = () => host.Capabilities, MachineName = () => m?.Name, Host = host });
         }
 
         public void Join() => link.Set(FleetState.Connected, Other is null ? [(DemoHost.RemoteId, "Build server")] : [(DemoHost.RemoteId, "Build server"), (OtherId, "Build server 2")]);
+        public HostConnection ConnectionOn(string key) => connections[key];
         public SignInBannerViewModel? BannerOn(string machine) => Main.SignIns.FirstOrDefault(b => b.Needed && b.Key.StartsWith(machine + "\n", StringComparison.Ordinal));
         public void Leave() => link.Set(FleetState.Connected);
         public void SignOut() => link.Set(FleetState.SignedOut);
@@ -980,6 +1135,47 @@ public sealed class SignInTests
         await Wait.UntilAsync(() => demo.Main.SignIns.Any(b => b.Line == "Signed in · 3 sessions recovered"), "recovered", why: () => string.Join(" | ", demo.Main.SignIns.Select(b => b.Line)));
         Assert.Contains("Copilot on Build server: Signed in · 3 sessions recovered", demo.Said);
         Assert.True(TestUi.Read(() => DemoHost.SignInSessions.All(id => demo.Main.Sessions.Single(c => c.Id == id).Line.FirstFact == "Idle")));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Signed_in_before_the_host_says_pending_never_flashes_Show_code_and_nothing_is_said_twice()
+    {
+        await using var demo = new Demo();
+        await demo.Host.NeedSignInAsync();
+        await Wait.UntilAsync(() => demo.Banner is { Sessions.Count: 3 }, "the sign-in banner");
+        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
+        await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true }, "the code");
+        // Another sign-in is under way at the host (signingIn), and this one's done comes before its pending.
+        await demo.Host.SignInUnderWayAsync(true);
+        await demo.Host.FinishSignInAsync("signedIn", pendingFirst: false);
+        await Wait.UntilAsync(() => demo.Main.SignInSheet is null, "the sheet to close");
+        var lines = TestUi.Read(() => demo.Main.SignIns.Select(b => (b.Line, b.VerbText)).ToList());
+        Assert.Equal([("Signed in · waiting for 3 sessions to confirm", "Sign in")], lines);
+
+        await demo.Host.SignedInPendingAsync();
+        await Wait.UntilAsync(() => demo.Main.SignIns.Any(b => !b.Needed), "confirming");
+        Assert.DoesNotContain(TestUi.Read(() => demo.Main.SignIns.Select(b => b.VerbText).ToList()), v => v == "Show code");
+        Assert.Single(demo.Said, "Copilot on Build server: Signed in · waiting for 3 sessions to confirm");
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_signed_in_hold_with_no_pending_ends_on_its_second_and_the_banner_follows_the_host_again()
+    {
+        await using var demo = new Demo();
+        await demo.Host.NeedSignInAsync();
+        await Wait.UntilAsync(() => demo.Banner is { Sessions.Count: 3 }, "the sign-in banner");
+        TestUi.Read(() => { demo.Banner!.Press(); return 0; });
+        await Wait.UntilAsync(() => demo.Main.SignInSheet is { HasCode: true }, "the code");
+        await demo.Host.SignInUnderWayAsync(true);
+        await demo.Host.FinishSignInAsync("signedIn", pendingFirst: false);
+        await Wait.UntilAsync(() => demo.Main.SignInSheet is null, "the sheet to close");
+        Assert.Equal("Sign in", TestUi.Read(() => demo.Main.SignIns.Single().VerbText));
+        demo.Clock.Advance(AuthState.SignedInHold + TimeSpan.FromMilliseconds(200));
+        // The first tick: not the five-second sweep, so only the hold's own deadline can end it.
+        TestUi.Read(() => { demo.Main.Tick(); return 0; });
+        Assert.Equal(("Waiting for sign-in", "Show code"), TestUi.Read(() => (demo.Main.SignIns.Single().Line, demo.Main.SignIns.Single().VerbText)));
     }
 
     [Fact]

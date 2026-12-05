@@ -26,6 +26,9 @@ static class ReportCommand
     // The jobs that run dotnet test, whose logs name the tests that failed (ci.yml).
     static readonly string[] TestJobs = ["product", "ha-integration"];
 
+    [QualityCommand("report", Usage, 8)]
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, GhCli.Instance);
+
     public static int Run(IReadOnlyList<string> args, TextWriter output, IGitHub github, DateTimeOffset? now = null)
     {
         var options = ParseOptions(args);

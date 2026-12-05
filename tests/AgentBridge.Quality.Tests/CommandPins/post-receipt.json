@@ -1,0 +1,6 @@
+{"Order":12,"Args":[],"Code":2,"Text":"post-receipt: Missing --head.","Usage":[
+  "  post-receipt --pr N --head SHA --comment-url URL --receipt context=model[,context=model]",
+  "               [--key-path FILE] [--app-id ID] [--repo owner/name] [--summary TEXT] [--dry-run]",
+  "      Explicit key pin or AGENT_BRIDGE_RECEIPTS_KEY_PATH required. Dry run signs offline.",
+  "      Records approved reviews only; never judges, arms or merges. No effect is retried."
+]}

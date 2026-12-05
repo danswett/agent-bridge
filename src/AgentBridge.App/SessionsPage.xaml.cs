@@ -31,14 +31,25 @@ public sealed partial class SessionsPage : UserControl
         // reads where they are first (LanePointerLets).
         laneAnswers = new AnswerWatch(LaneItems, null, GuardLane);
         LaneItems.AddHandler(PointerPressedEvent, new PointerEventHandler(OnLanePressed), true);
-        Loaded += (_, _) => { Measure(); SyncList(); Ready(); laneAnswers.Start(); if (!LaneItems.IsHitTestVisible) { GuardLane(); } };
+        WatchListHolds();
+        Loaded += (_, _) =>
+        {
+            Measure();
+            SyncList();
+            SettleSelection();
+            pillSelection.Change(List.SelectedItem as SessionCardViewModel, viewModel?.Selected);
+            Ready();
+            laneAnswers.Start();
+            if (!LaneItems.IsHitTestVisible) { GuardLane(); }
+        };
         // A lane held as the page went keeps no timer running; it is held afresh as the page comes back.
-        Unloaded += (_, _) => { laneTimer?.Stop(); laneAnswers.Stop(); };
+        Unloaded += (_, _) => { laneTimer?.Stop(); laneAnswers.Stop(); SettleSelection(); ReleaseListHolds(); };
         // The list shown for the first time (one column, after a session opened at start).
         List.SizeChanged += (_, _) => Ready();
         List.Loaded += (_, _) => WatchListScroll();
         List.GettingFocus += (_, e) => (focusItem, focusRow) = e.NewFocusedElement is ListViewItem item && (item.Content ?? List.ItemFromContainer(item)) is SessionCardViewModel card ? (item, card) : (null, null);
         List.LayoutUpdated += KeepFocusWithSession;
+        List.LayoutUpdated += (_, _) => SyncQueueRows();
     }
 
     // The list item given keyboard focus last, and the session it drew then. Taken as focus moves
@@ -87,10 +98,12 @@ public sealed partial class SessionsPage : UserControl
             viewModel = value;
             Layout = new PaneLayoutViewModel(value);
             Session.Layout = Layout;
+            Session.Recovery = value.Recovery;
             InspectorDelegate.Layout = Layout;
             Layout.Moved += OnMoved;
             Layout.PropertyChanged += OnLaneShown;
             value.PropertyChanged += OnMain;
+            value.AfterEvents = then => DispatcherQueue.TryEnqueue(() => then());
             value.Machines.CollectionChanged += (_, _) => BuildMachineTabs();
             value.Sessions.CollectionChanged += OnSessionsChanged;
             value.NeedsYou.CollectionChanged += OnLaneChanged;
@@ -133,7 +146,7 @@ public sealed partial class SessionsPage : UserControl
     {
         if (viewModel is null) { return; }
         var want = viewModel.Selected;
-        if (List.SelectedItem == want) { return; }
+        if (List.SelectedItem == want) { MoveSelection(); return; }
         syncing = true;
         try { List.SelectedItem = want; }
         finally { syncing = false; }
@@ -190,6 +203,8 @@ public sealed partial class SessionsPage : UserControl
         // entry appearing, the entries moving, or those after a removed one shifting up into its
         // place. The lane takes no click for a moment (AnswerGuard).
         GuardLane();
+        // A focused entry that goes may raise nothing here: focus is read again once the lane has changed.
+        DispatcherQueue.TryEnqueue(HoldListFocus);
         if (!ready || viewModel is null || Layout?.ShowList != true || e.Action != NotifyCollectionChangedAction.Add) { return; }
         foreach (NeedsYouEntry entry in e.NewItems ?? Array.Empty<object>())
         {
@@ -199,6 +214,44 @@ public sealed partial class SessionsPage : UserControl
                 if (Glyph(item) is { } mark) { Motion.Enter(mark, "ListItem"); }
             });
         }
+    }
+
+    // Most recent holds still while the pointer is over the list, or focus is anywhere in it (#1858):
+    // the list as a whole, so passing from row to row, or from Needs you to a row, ends nothing.
+    void WatchListHolds()
+    {
+        List.GotFocus += (_, _) => HoldListFocus();
+        List.LostFocus += (_, _) => HoldListFocus();
+        var over = new PointerEventHandler((_, e) => HoldPointer(e, true));
+        var gone = new PointerEventHandler((_, e) => HoldPointer(e, false));
+        // Handled or not: a row's controls and the list's scroller mark some of these handled.
+        List.AddHandler(PointerEnteredEvent, over, true);
+        List.AddHandler(PointerMovedEvent, over, true);
+        List.AddHandler(PointerExitedEvent, gone, true);
+        List.AddHandler(PointerCanceledEvent, gone, true);
+        // A list hidden from under the pointer may hear no exit.
+        ListPane.RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => { if (ListPane.Visibility != Visibility.Visible) { ReleaseListHolds(); } });
+    }
+
+    void HoldPointer(PointerRoutedEventArgs e, bool on)
+    {
+        if (e.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Touch) { viewModel?.Hold(ListHold.Pointer, on); }
+    }
+
+    // Read from where focus is now, not from which event said so.
+    void HoldListFocus()
+    {
+        var focused = XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as DependencyObject : null;
+        var inside = focused is not null && Motion.Within(focused, List);
+        var up = focused;
+        while (inside && up is not null and not ListViewItem) { up = VisualTreeHelper.GetParent(up); }
+        viewModel?.Hold(ListHold.Focus, inside, up is ListViewItem item ? List.ItemFromContainer(item) as SessionCardViewModel : null);
+    }
+
+    void ReleaseListHolds()
+    {
+        viewModel?.Hold(ListHold.Pointer, false);
+        viewModel?.Hold(ListHold.Focus, false);
     }
 
     static StatusGlyphView? Glyph(DependencyObject node)
@@ -214,6 +267,7 @@ public sealed partial class SessionsPage : UserControl
 
     void OnRowChosen(object sender, SelectionChangedEventArgs e)
     {
+        MoveSelection();
         if (syncing || viewModel is null) { return; }
         if (List.SelectedItem is SessionCardViewModel card) { viewModel.Selected = card; return; }
         // The list lets go of its selection as rows move (a reorder is a remove and an insert), and
@@ -221,14 +275,62 @@ public sealed partial class SessionsPage : UserControl
         // (MainViewModel.Selected).
         if (viewModel.Selected is not null) { DispatcherQueue.TryEnqueue(SyncList); }
     }
+
+    readonly SelectionTracker<SessionCardViewModel> pillSelection = new();
+    int pillGeneration;
+
+    static FrameworkElement? SelectionBar(FrameworkElement container) =>
+        VisualTreeHelper.GetChildrenCount(container) > 0
+            ? (VisualTreeHelper.GetChild(container, 0) as FrameworkElement)?.FindName("SelectionBar") as FrameworkElement
+            : null;
+
+    LookBox? SelectionBox(object? item)
+    {
+        if (item is null || List.ContainerFromItem(item) is not FrameworkElement container) { return null; }
+        var at = container.TransformToVisual(List).TransformPoint(default);
+        return new(at.X, at.Y, container.ActualWidth, container.ActualHeight);
+    }
+
+    void SettleSelection()
+    {
+        pillGeneration++;
+        SettleSelectionBar(pillSelection.Current);
+        pillSelection.Reset();
+    }
+
+    void SettleSelectionBar(SessionCardViewModel? selected)
+    {
+        if (selected is not null && List.ContainerFromItem(selected) is FrameworkElement container
+            && SelectionBar(container) is { } bar) { Motion.Settle(bar); }
+    }
+
+    void MoveSelection()
+    {
+        var next = List.SelectedItem as SessionCardViewModel;
+        var previous = pillSelection.Current;
+        if (!pillSelection.Change(next, viewModel?.Selected)) { return; }
+        pillGeneration++;
+        SettleSelectionBar(previous);
+        if (next is null) { return; }
+        var generation = pillGeneration;
+        Motion.AfterLayout(List, next, container =>
+        {
+            if (generation != pillGeneration || !ReferenceEquals(List.SelectedItem, next)
+                || !ReferenceEquals(List.ContainerFromItem(next), container) || SelectionBar(container) is not { } bar) { return; }
+            Motion.Select(bar, SelectionBox(previous), SelectionBox(next),
+                new LookBox(0, 0, List.ActualWidth, List.ActualHeight), ready && IsLoaded && Layout?.ShowList == true);
+        });
+    }
     // A row put aside for reuse stays loaded in the list's recycle queue, still holding its old
     // session, and is loaded again there: it lets go of that session, rather than listening to one
     // no longer listed, and listens again only once it is given one to show.
     void OnRowRecycled(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
         if (args.ItemContainer?.ContentTemplateRoot is not SessionRow row) { return; }
+        row.ListVisible = !args.InRecycleQueue && Layout is { ShowList: true, OnScreen: true } && IsCurrentRow(row);
         // A row put aside or given to another session shows that one as it is.
         Motion.Settle(args.ItemContainer);
+        if (SelectionBar(args.ItemContainer) is { } bar) { Motion.Settle(bar); }
         if (args.InRecycleQueue) { row.Park(); }
         else { row.Unpark(); }
     }
@@ -270,6 +372,15 @@ public sealed partial class SessionsPage : UserControl
             foreach (var inner in RowsUnder(child)) { yield return inner; }
         }
     }
+
+    bool IsCurrentRow(SessionRow row) => row.Card is { } card
+        && List.ContainerFromItem(card) is ListViewItem item && ReferenceEquals(item.ContentTemplateRoot, row);
+
+    void SyncQueueRows()
+    {
+        foreach (var row in RowsUnder(List)) { row.ListVisible = Layout is { ShowList: true, OnScreen: true } && IsCurrentRow(row); }
+    }
+
     // Alt+Up and Alt+Down on a row move it within its group (#164).
     void OnListKey(object sender, KeyRoutedEventArgs e)
     {
@@ -588,7 +699,12 @@ public sealed partial class SessionsPage : UserControl
         for (var i = 0; i < MainViewModel.SortChoices.Count; i++)
         {
             var index = i;
-            var item = new RadioMenuFlyoutItem { Text = MainViewModel.SortChoices[i], GroupName = "Sort", IsChecked = viewModel.SortIndex == i };
+            var item = new RadioMenuFlyoutItem
+            {
+                Text = MainViewModel.SortChoices[i], GroupName = "Sort",
+                IsChecked = viewModel.SortIndex == i, IsEnabled = viewModel.CanSort(i),
+            };
+            if (i == (int)SessionSort.Yours) { ToolTipService.SetToolTip(item, viewModel.Order.FailureMessage); }
             item.Click += (_, _) => viewModel.SortIndex = index;
             SortMenu.Items.Add(item);
         }
@@ -664,6 +780,7 @@ public sealed partial class SessionsPage : UserControl
     void OnLaneShown(object? sender, PropertyChangedEventArgs e)
     {
         if (Layout is null || e.PropertyName is not (nameof(PaneLayoutViewModel.ShowList) or nameof(PaneLayoutViewModel.OnScreen) or "" or null)) { return; }
+        SyncQueueRows();
         if (laneGuard.Shown(Layout.ShowList && Layout.OnScreen, DateTimeOffset.UtcNow)) { GuardLane(); }
     }
 

@@ -17,11 +17,20 @@ public sealed record LiteAck(
     [property: JsonPropertyName("killEpoch")] long KillEpoch);
 
 // What the receiver needs to know about the channel a request came in on (read from the SecureChannel and the relay).
-public sealed record LiteChannel(string PeerId, string PeerKind, byte[]? PeerStatic, string Self, string Account, bool InPresence);
+public sealed record LiteChannel(string PeerId, string PeerKind, byte[]? PeerStatic, string Self, string Account, bool InPresence)
+{
+    public static LiteChannel Of(SecureChannel c) => new(c.PeerId, c.PeerKind, c.PeerStatic, c.Relay.DeviceId, c.Relay.AccountId,
+        c.Relay.Presence.Any(p => p.Id == c.PeerId && p.Kind == "host"));
+
+    // The one trust rule for lite sends and kills (owner, Nov 19): a host the relay lists as present on this signed-in account,
+    // whose channel static key hashes to its device id. No pin. Null when trusted, else the refusal code.
+    public string? Untrusted => PeerKind != "host" || !InPresence || string.IsNullOrEmpty(Account) ? LiteReceiver.NotSameAccount
+        : PeerStatic is not { } s || Wire.DeviceId(s) != PeerId ? LiteReceiver.NotPeer : null;
+}
 
 // AP5-lite L4 (#728): serves agent.lite.send. Refuses in a fixed order, each with its own code, and answers
 // delivered only when the delivery interface says it typed the text. Types nothing itself.
-public sealed class LiteReceiver(ILiteMode mode, ILitePeers peers, ILiteDeliver deliver, TimeProvider? time = null)
+public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvider? time = null, Action<string>? log = null)
 {
     public const string Op = "agent.lite.send";
     public const int MaxText = 4096;
@@ -31,52 +40,105 @@ public sealed class LiteReceiver(ILiteMode mode, ILitePeers peers, ILiteDeliver 
     readonly TimeProvider time = time ?? TimeProvider.System;
     public ReplayStore Replays { get; } = new(time ?? TimeProvider.System);
     public RateCap Rates { get; } = new(time ?? TimeProvider.System);
+    readonly RateCap receiptRates = new(time ?? TimeProvider.System);
 
     public async Task<object?> ServeAsync(SecureChannel channel, JsonElement data, CancellationToken ct)
     {
-        var seen = new LiteChannel(channel.PeerId, channel.PeerKind, channel.PeerStatic, channel.Relay.DeviceId, channel.Relay.AccountId,
-            channel.Relay.Presence.Any(p => p.Id == channel.PeerId && p.Kind == "host"));
+        var seen = LiteChannel.Of(channel);
         return await ReceiveAsync(seen, data, ct);
     }
 
     public async Task<LiteAck> ReceiveAsync(LiteChannel channel, JsonElement data, CancellationToken ct)
     {
-        if (!mode.On) { return new LiteAck("refused", Off, "", mode.KillEpoch); }
-        if (channel.PeerKind != "host" || !channel.InPresence) { return Refuse(NotSameAccount); }
-        if (!peers.TryFind(channel.PeerId, out var peer) || channel.PeerStatic is not { } staticKey
-            || Wire.DeviceId(staticKey) != channel.PeerId) { return Refuse(NotPeer); }
+        string? target = null;
+        if (!mode.On) { return Refuse(Off); }
+        if (channel.Untrusted is { } untrusted) { return Refuse(untrusted); }
+        var staticKey = channel.PeerStatic!;
+        // L6: the sender's kill epoch rides unsigned, believed only from this authenticated present host, and only turns off.
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("killEpoch", out var k) && k.ValueKind == JsonValueKind.Number
+            && k.TryGetInt64(out var killEpoch) && killEpoch > mode.KillEpoch)
+        {
+            mode.RaiseEpoch(killEpoch);
+            if (!mode.On) { return Refuse(Off); }
+        }
 
+        // signPoint is the sender's agent signing key. It is believed only because it arrived on this channel, which the
+        // sender's device static key authenticates, and the envelope it verifies must still name that device and key.
         string? text; UnverifiedEnvelope envelope;
         if (data.ValueKind != JsonValueKind.Object
             || !data.TryGetProperty("envelope", out var e) || e.ValueKind != JsonValueKind.String
             || !data.TryGetProperty("text", out var t) || t.ValueKind != JsonValueKind.String
+            || !data.TryGetProperty("signPoint", out var p) || p.ValueKind != JsonValueKind.String
             || (text = t.GetString()) is null || text.Length > MaxText
-            || !Codec.TryBase64Url(e.GetString()!, out var bytes)) { return Refuse(Malformed); }
+            || !Codec.TryBase64Url(e.GetString()!, out var bytes) || !Codec.TryBase64Url(p.GetString()!, out var signPoint)) { return Refuse(Malformed); }
         try { envelope = Envelope.Parse(bytes); }
-        catch (EnvelopeException x) { return Refuse(x.Code); }
+        catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
 
-        VerifiedEnvelope verified; try { verified = LiteProfile.Check(envelope, peer.SignPoint, channel.Account, Encoding.UTF8.GetBytes(text), time.GetUtcNow().ToUnixTimeSeconds()); }
-        catch (EnvelopeException x) { return Refuse(x.Code); }
+        var probe = envelope.Body.Action == LiteProfile.ReceiptAction;
+        if (probe && text.Length != 0) { return Refuse(Malformed, envelope.Body.Request); }
+        VerifiedEnvelope verified; try { verified = probe ? LiteProfile.CheckReceipt(envelope, signPoint, channel.Account, time.GetUtcNow().ToUnixTimeSeconds()) : LiteProfile.Check(envelope, signPoint, channel.Account, Encoding.UTF8.GetBytes(text), time.GetUtcNow().ToUnixTimeSeconds()); }
+        catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
+        // When the sender first asked to send (#4435): additive, optional and unsigned, so it only orders and prints, never authorizes, expires or
+        // dedupes. Believed within two minutes after and a day before the envelope's own issuedAt, else ignored and said so.
+        if (data.TryGetProperty("sentAt", out var sa) && sa.ValueKind != JsonValueKind.Null)
+        {
+            var issued = verified.Body.IssuedAt;
+            verified = sa.ValueKind == JsonValueKind.Number && sa.TryGetInt64(out var sentAt) && sentAt <= issued + LiteAgentSend.SentAtSkew && sentAt >= issued - LiteAgentSend.MaxSentAge
+                ? verified with { SentAt = Math.Min(sentAt, issued) } : verified with { SentAtIgnored = true };
+        }
 
         var body = verified.Body; // trusted now: must name this channel's peer and this machine
+        target = body.Target.Session;
         if (body.Principal.Machine != channel.PeerId) { return Refuse(Sender, body.Request); }
         if (body.Principal.Add != Codec.Base64Url(SHA256.HashData(staticKey))) { return Refuse(AddMismatch, body.Request); }
         if (body.Target.Machine != channel.Self) { return Refuse(Target, body.Request); }
-        switch (Replays.Add(channel.PeerId + "/" + body.Request))
+        var key = channel.PeerId + "/" + body.Request;
+        // A receipt lookup (#3875): what the first attempt of this id became, for the peer that made it. Never delivery, never added.
+        if (probe)
         {
-            case ReplayStore.Result.Seen: return Refuse(Replay, body.Request);
-            case ReplayStore.Result.Full: return Refuse(Busy, body.Request);
+            if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Refuse(Rate, body.Request); }
+            return Replays.Peek(key, body.Principal.SenderId) is { } o ? new LiteAck("receipt", o.State == "refused" ? o.State + ":" + o.Code : o.State, body.Request, mode.KillEpoch)
+                : new LiteAck("unknown", null, body.Request, mode.KillEpoch);
         }
-        if (!Rates.Allow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session)) { return Refuse(Rate, body.Request); }
-        LiteDelivery result; try { result = await deliver.DeliverAsync(verified, text, ct); }
-        catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { return Refuse(DeliveryFailed, body.Request); }
-        return result.Typed
+        DeliveryPriorityRequest priority;
+        try { priority = DeliveryPriorityRequest.Read(data); }
+        catch (ArgumentException) { return Refuse(Malformed, body.Request); }
+        verified = verified with { RequestedPriority = priority.Priority, PriorityReason = priority.Reason };
+        var query = deliver as ILiteReplayQuery;
+        var replay = false;
+        switch (Replays.Add(key, out var generation, body.Principal.SenderId))
+        {
+            case ReplayStore.Result.Seen:
+                if (query is null) { return Refuse(Replay, body.Request); }
+                replay = true; break;
+            case ReplayStore.Result.Full: return Refuse(Busy, body.Request, LiteRefusalCause.ReplayFull);
+        }
+        long rateToken = 0;
+        if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { return Done(key, generation, Refuse(Rate, body.Request)); }
+        LiteDelivery result; try { result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct); }
+        // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
+        catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Refuse(DeliveryFailed, body.Request); }
+        // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
+        // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
+        if (!replay && !result.Typed && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
+        if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
+        { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch)); }
+        var ack = result.Typed && result.Outcome is null or LiteKind.Delivered
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch)
-            : Refuse(result.Code ?? DeliveryFailed, body.Request);
+            : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery);
+        // A refused reoffer says nothing about the first attempt; only a lane outcome can advance its receipt.
+        return replay && ack.Status == "refused" ? ack : Done(key, generation, ack);
+
+        LiteAck Refuse(string code, string request = "", LiteRefusalCause? cause = null)
+        {
+            LiteRefusals.Log(log, target, request, cause ?? LiteRefusals.Cause(code));
+            return new("refused", code, request, mode.KillEpoch);
+        }
     }
 
-    LiteAck Refuse(string code, string request = "") => new("refused", code, request, mode.KillEpoch);
-
+    // What this id's first attempt became, for a later receipt lookup.
+    LiteAck Done(string key, long generation, LiteAck ack) { Replays.Record(key, generation, ack.Status, ack.Code); return ack; }
 }
 
 // Verified request ids, in memory (a restart forgets them; the 120 s envelope lifetime bounds that; durable store is R6).
@@ -87,36 +149,62 @@ public sealed class ReplayStore(TimeProvider time)
     public const int Max = 4096;
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(150);
 
-    readonly Dictionary<string, DateTimeOffset> ids = new(StringComparer.Ordinal);
+    // What the first attempt became (docs/protocol/agent-lite.md "Receipt lookup", #3875): a state and nothing else, never the text.
+    public readonly record struct Outcome(string State, string? Code);
+    // The signed principal of the original request (a session, or a script's identity) keeps one sender from reading another's outcome on the same host.
+    readonly record struct Entry(DateTimeOffset Until, Outcome Outcome, string Principal, long Generation);
+    readonly Dictionary<string, Entry> ids = new(StringComparer.Ordinal);
     readonly object gate = new();
+    long nextGeneration;
     public int Count { get { lock (gate) { return ids.Count; } } }
-    public Result Add(string key)
+    public Result Add(string key, out long generation, string principal = "")
     {
+        generation = 0;
         lock (gate)
         {
             var now = time.GetUtcNow();
-            if (ids.TryGetValue(key, out var until) && until > now) { return Result.Seen; }
+            if (ids.TryGetValue(key, out var seen) && seen.Until > now) { generation = seen.Generation; return Result.Seen; }
             if (ids.Count >= Max)
             {
-                foreach (var k in ids.Where(p => p.Value <= now).Select(p => p.Key).ToList()) { ids.Remove(k); }
+                foreach (var k in ids.Where(p => p.Value.Until <= now).Select(p => p.Key).ToList()) { ids.Remove(k); }
                 if (ids.Count >= Max) { return Result.Full; }
             }
-            ids[key] = now + Lifetime;
+            generation = ++nextGeneration;
+            ids[key] = new(now + Lifetime, new Outcome("in-flight", null), principal, generation);
             return Result.Added;
         }
+    }
+
+    // Fence expired attempts from a replacement entry; delivered stays terminal within its own generation.
+    public void Record(string key, long generation, string state, string? code)
+    {
+        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Generation == generation && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = new(state, code) }; } }
+    }
+
+    // Looks an id up without adding it: null when it is unknown, expired, or was made by another principal.
+    public Outcome? Peek(string key, string principal = "")
+    {
+        lock (gate) { return ids.TryGetValue(key, out var e) && e.Until > time.GetUtcNow() && string.Equals(e.Principal, principal, StringComparison.Ordinal) ? e.Outcome : null; }
     }
 }
 
 // Per sending session to receiving session: 6 a minute, 60 an hour, in memory. An active pair keeps its window; only idle
 // pairs are dropped. One peer holds at most MaxPerPeer pairs, so it cannot starve the rest.
+// Every accepted hit has its own token, so a delivery that typed nothing gives back exactly the hit its own request took. Giving back
+// "the newest hit" instead would take a later, typed send's and free the budget too early (an overlapping send admits a seventh).
 public sealed class RateCap(TimeProvider time)
 {
     public const int PerMinute = 6, PerHour = 60, MaxPairs = 1024, MaxPerPeer = 64;
-    readonly Dictionary<(string Peer, string Pair), Queue<DateTimeOffset>> hits = new();
+    readonly Dictionary<(string Peer, string Pair), List<(long Id, DateTimeOffset At)>> hits = new();
     readonly object gate = new();
+    long next;
 
-    public bool Allow(string peer, string pair)
+    public bool Allow(string peer, string pair) => TryAllow(peer, pair, out _);
+
+    // token is this request's own hit, for Refund; 0 when refused.
+    public bool TryAllow(string peer, string pair, out long token)
     {
+        token = 0;
         lock (gate)
         {
             var now = time.GetUtcNow();
@@ -125,15 +213,25 @@ public sealed class RateCap(TimeProvider time)
             {
                 if (hits.Count >= MaxPairs || hits.Count(p => p.Key.Peer == peer) >= MaxPerPeer)
                 {
-                    foreach (var k in hits.Where(p => p.Value.Count == 0 || now - p.Value.Last() >= TimeSpan.FromHours(1)).Select(p => p.Key).ToList()) { hits.Remove(k); }
+                    foreach (var k in hits.Where(p => p.Value.Count == 0 || now - p.Value[^1].At >= TimeSpan.FromHours(1)).Select(p => p.Key).ToList()) { hits.Remove(k); }
                     if (hits.Count >= MaxPairs || hits.Count(p => p.Key.Peer == peer) >= MaxPerPeer) { return false; }
                 }
                 hits[key] = q = new();
             }
-            while (q.Count > 0 && now - q.Peek() >= TimeSpan.FromHours(1)) { q.Dequeue(); }
-            if (q.Count >= PerHour || q.Count(t => now - t < TimeSpan.FromMinutes(1)) >= PerMinute) { return false; }
-            q.Enqueue(now);
+            q.RemoveAll(h => now - h.At >= TimeSpan.FromHours(1));
+            if (q.Count >= PerHour || q.Count(h => now - h.At < TimeSpan.FromMinutes(1)) >= PerMinute) { return false; }
+            token = ++next;
+            q.Add((token, now));
             return true;
+        }
+    }
+
+    // Gives back exactly the hit issued as token. A hit already pruned, a second refund, an unknown pair or token 0 (a replay) finds nothing and does nothing.
+    public void Refund(string peer, string pair, long token)
+    {
+        lock (gate)
+        {
+            if (token > 0 && hits.TryGetValue((peer, pair), out var q)) { q.RemoveAll(h => h.Id == token); }
         }
     }
 }

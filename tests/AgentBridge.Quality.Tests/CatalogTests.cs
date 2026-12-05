@@ -1,3 +1,6 @@
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
+
 namespace AgentBridge.Quality.Tests;
 
 public class CatalogTests
@@ -45,11 +48,21 @@ public class CatalogTests
     [InlineData("docs/protocol/vectors/signed-command.json", "host")]
     [InlineData(".github/actions/install-trivy/action.yml", "container-scan")]
     [InlineData(".github/actions/playwright-system-packages/download.sh", "playwright-apt")]
+    [InlineData("tools/AgentBridge.Quality/ReleaseManifestCommand.cs", "beta-release-manifest")]
+    [InlineData("tests/AgentBridge.Quality.Tests/ReleaseManifestCommandTests.cs", "beta-release-manifest")]
+    [InlineData("build/app-channels.ps1", "beta-release-manifest")]
+    [InlineData("tools/AgentBridge.Quality/StalePwaCommand.cs", "stale-pwa")]
+    [InlineData("tests/AgentBridge.Quality.Tests/StalePwaCommandTests.cs", "stale-pwa")]
+    [InlineData("tests/AgentBridge.Quality.Tests/StalePwaWorkflowTests.cs", "stale-pwa")]
+    [InlineData(".github/workflows/stale-pwa.yml", "stale-pwa")]
     [InlineData("spikes/s2-noise-interop/dotnet/Noise.cs", "pwa-e2e")]
     [InlineData("spikes/s2-noise-interop/web/noise-p256.js", "pwa-e2e")]
     [InlineData("spikes/s6-tpm-keys/src/DeviceKeys.cs", "pwa-e2e")]
     // Embedded in App.Core for the demo the app job's self-test runs (#487).
     [InlineData("docs/protocol/examples/sessions-list.json", "app-package")]
+    // The native rollback fence belongs to quality-tool; the shared Pages script tests select it through quality/**'s global trigger.
+    [InlineData("tools/AgentBridge.Quality/PagesRollbackCommand.cs", "quality-tool")]
+    [InlineData("quality/test-pages-gate.ps1", "quality-tool")]
     public void A_file_a_job_checks_from_outside_its_folders_selects_that_suite_in_the_repository_catalog(string file, string suite)
     {
         var root = AppContext.BaseDirectory;
@@ -84,11 +97,62 @@ public class CatalogTests
     }
 
     [Fact]
+    public void Every_linked_selector_source_is_inside_the_independent_selection_boundary()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var project = Path.Combine(root, "tools", "AgentBridge.Quality");
+        var roots = Assert.Single(File.ReadLines(Path.Combine(root, ".github", "workflows", "ci.yml")),
+            line => line.TrimStart().StartsWith("$roots = '", StringComparison.Ordinal)).Split('\'')[1];
+        var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
+        var owners = File.ReadAllLines(Path.Combine(root, ".github", "CODEOWNERS"));
+        foreach (var include in XDocument.Load(Path.Combine(project, "AgentBridge.Quality.csproj")).Descendants("Compile").Attributes("Include"))
+        {
+            var file = Path.GetRelativePath(root, Path.GetFullPath(include.Value.Replace('\\', '/'), project)).Replace('\\', '/');
+            if (file.StartsWith("tools/AgentBridge.Quality/", StringComparison.Ordinal)) continue;
+            Assert.Matches(new Regex(roots, RegexOptions.IgnoreCase), file);
+            Assert.Contains(file, catalog.GlobalTriggers);
+            Assert.Contains(owners, line => Regex.IsMatch(line, $"^/{Regex.Escape(file)}\\s+@danswett\\s*$"));
+        }
+    }
+
+    [Fact]
     public void A_catalog_with_no_suites_is_refused_since_nothing_could_ever_be_selected()
     {
         var problem = Assert.Single(Catalog.Parse("sutes:\n  - id: a\n").Validate(_ => 1));
 
         Assert.Equal("the catalog lists no suites", problem.Message);
+    }
+
+    [Fact]
+    public void Only_exact_tier_jobs_in_a_post_merge_suites_where_are_post_merge_and_an_unknown_tier_stays_blocking()
+    {
+        static string Suite(string id, string where, string tier) => $"""
+              - id: {id}
+                validation_plan: native
+                kind: ui
+                ring: 1
+                select: always
+                platforms: [browser]
+                runner: hosted
+                command: see ci.yml
+                where: ci.yml {where}
+                status: exists
+            {tier}
+            """ + "\n";
+        var catalog = Catalog.Parse("suites:\n" + string.Concat(
+            Suite("ui", "pwa-ui", "    tier: post-merge\n    tier_jobs: [pwa-ui (webkit 1/3), app (win-arm64)]"),
+            Suite("e2e", "pwa-e2e, light", "    tier: post-merge\n    tier_jobs: [pwa-e2e]"),
+            Suite("typo", "spikes", "    tier: post_merge\n    tier_jobs: [spikes]"),
+            Suite("bare", "product", "    tier: post-merge"),
+            Suite("plain", "app", "    tier: blocking")));
+
+        Assert.Equal(["pwa-e2e", "pwa-ui (webkit 1/3)"], catalog.PostMergeJobs().Order(StringComparer.Ordinal));
+        Assert.Equal([
+            "tier: suite ui names tier job 'app (win-arm64)', which isn't a ci.yml job in its where",
+            "tier: suite typo has tier 'post_merge', not one of blocking, post-merge, so it counts as blocking",
+            "tier: suite typo names tier_jobs but isn't tier post-merge",
+            "tier: suite bare is tier post-merge but names no tier_jobs",
+        ], catalog.Validate(_ => 1).Select(p => $"{p.Kind}: {p.Message}"));
     }
 
     [Fact]
