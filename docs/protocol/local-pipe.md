@@ -528,12 +528,13 @@ across all credentials, and restart forgets them all. Anything else is refused l
 
 | `outcome` | Meaning |
 |---|---|
-| `delivered`, `pending`, `queued`, `unconfirmed`, `in-flight` | the target's recorded outcome of the first attempt; `code` carries any recorded suffix (for example `deliveryFailed`), otherwise null |
+| `delivered`, `pending`, `queued`, `unconfirmed`, `in-flight` | the target's recorded outcome of the first attempt; the current receiver sends only the outcome for these receipts, so `code` is null even when the journal holds a detail code such as `deliveryFailed` |
 | `refused` | the first attempt was refused, with `code` set to its refusal code; **only an answered receipt can say this**, and only then was nothing typed |
 | `unknown` | the target has no record (`code` is null), or the lookup itself failed (`code` starts `lookup:`, e.g. `lookup: timeout`, `lookup: offline`, `lookup: refused:rate`); the send stays uncertain and must not be resent |
 
 A confirmed refusal requires a `status: "receipt"` acknowledgement with `code: "refused:<nonempty code>"`. Bare `refused` or `refused:`
 is unreadable and returns `unknown` with `lookup: unreadable acknowledgement`, never a definitive refusal.
+The sender also rejects any suffix on a non-refused receipt outcome as an unreadable acknowledgement.
 Neither `unknown` nor a lookup failure permits a resend, reoffer or Home Assistant fallback.
 See [receipt semantics and outstanding sender requirements](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3).
 
