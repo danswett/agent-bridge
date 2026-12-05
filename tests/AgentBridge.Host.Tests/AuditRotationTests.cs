@@ -42,6 +42,101 @@ public sealed class AuditRotationTests : IDisposable
         Assert.True(Log().Append(intent) && Log().Append(intent with { Outcome = "ended", Gate = gate with { Phase = "terminal" } }));
     }
 
+    AgentAuditEntry Accounting(string digest) => new("local", Guid.NewGuid().ToString(), "agent:fixture/lead", ["parent"],
+        "fleet.role.accounting", digest, "pending")
+    { RoleAuthorization = new("session.launch", "Engineering", "unknown", "builder", null, null, null) };
+
+    [Fact]
+    public void The_first_person_grant_preserves_the_latest_role_accounting_binding_without_requiring_retired_history_afterwards()
+    {
+        Legacy();
+        Assert.True(Log().Bootstrap());
+        var old = Accounting(new('a', 64));
+        var latest = Accounting(new('b', 64));
+        Assert.True(Log().Append(old) && Log().Append(latest));
+        var state = Path.Combine(Folder, "fleet-role-accounting.bin");
+        File.WriteAllBytes(state, [1, 2, 3]);
+        var before = File.ReadAllBytes(state);
+        var grant = Grant();
+
+        Assert.True(Store().Issue(grant).Usable);
+        var (rows, complete) = GateAuditProjection.Load(Folder);
+        Assert.True(complete);
+        var rebound = Assert.Single(rows, r => r.Action == latest.Action);
+        Assert.Equal(latest.Target, rebound.Target);
+        Assert.Equal(latest.Request, rebound.Request);
+        Assert.Equal(latest.Principal, rebound.Principal);
+        Assert.Equal(latest.Chain, rebound.Chain);
+        Assert.Equal(latest.Outcome, rebound.Outcome);
+        Assert.Equal(before, File.ReadAllBytes(state));
+        var launchHistory = File.ReadAllText(Directory.GetFiles(AuditFolder, "launches-*.jsonl").Single());
+        Assert.Contains(latest.Target, launchHistory);
+        Assert.DoesNotContain(old.Target, launchHistory);
+        var authorization = JsonNode.Parse(launchHistory.Split('\n').Single(l => l.Contains("\"fleet.role.accounting\"", StringComparison.Ordinal)))!["roleAuthorization"]!;
+        Assert.Equal("Engineering", (string)authorization["callerRole"]!);
+        Assert.Equal("builder", (string)authorization["targetRole"]!);
+        Assert.True(Store().TryGetUsable(grant.Id, 1).Usable);
+        var retired = Directory.GetFiles(Retired, "launches-*").Single();
+        Assert.Contains(old.Target, File.ReadAllText(retired));
+        File.Delete(retired);
+        clock.Advance(TimeSpan.FromDays(31));
+        Assert.True(Log().Append(Ordinary));
+        var reopened = GateAuditProjection.Load(Folder);
+        Assert.True(reopened.Complete);
+        Assert.Equal(latest.Target, Assert.Single(reopened.Rows, r => r.Action == latest.Action).Target);
+        Assert.Equal(before, File.ReadAllBytes(state));
+    }
+
+    [Theory]
+    [InlineData(0, "none")]
+    [InlineData(4, "none")]
+    [InlineData(5, "torn")]
+    [InlineData(6, "none")]
+    [InlineData(7, "missing-head")]
+    [InlineData(6, "retired-edited")]
+    [InlineData(6, "retired-missing")]
+    public void A_pending_first_grant_rebind_recovers_once_only_from_the_device_sealed_launch_history(int step, string fault)
+    {
+        Legacy();
+        Assert.True(Log().Bootstrap());
+        var binding = Accounting(new('c', 64));
+        Assert.True(Log().Append(binding));
+        var grant = Grant();
+        Assert.Equal(GrantStoreProblem.RotationRequired, Store(Crash(step)).Issue(grant).Problem);
+        Assert.True(File.Exists(Journal));
+        if (fault == "torn")
+        {
+            var retired = JsonNode.Parse(File.ReadAllText(Journal))!;
+            var seal = retired["seal"]!["launches"]!;
+            var genesis = new JsonObject { ["v"] = 1, ["previousSha256"] = seal["tail"]!.DeepClone(),
+                ["rotation"] = new JsonObject { ["retired"] = $"retired/launches-{retired["request"]}.jsonl",
+                    ["length"] = seal["length"]!.DeepClone(), ["sha256"] = seal["sha256"]!.DeepClone(), ["record"] = retired } };
+            File.WriteAllText(Path.Combine(AuditFolder, $"launches-{clock.GetUtcNow():yyyy-MM-dd}.jsonl"),
+                genesis.ToJsonString() + "\n{\"action\":\"fleet.role.accounting\"");
+        }
+        if (fault == "missing-head") { File.Delete(Path.Combine(AuditFolder, "launches.head")); }
+        if (fault == "retired-edited") { File.AppendAllText(Directory.GetFiles(Retired, "launches-*").Single(), "\n"); }
+        if (fault == "retired-missing") { File.Delete(Directory.GetFiles(Retired, "launches-*").Single()); }
+        var before = Snapshot();
+        var issued = Store().Issue(grant);
+        if (fault is "retired-edited" or "retired-missing")
+        {
+            Assert.Equal(fault == "retired-missing" ? GrantStoreProblem.WriteFailed : GrantStoreProblem.RotationRequired, issued.Problem);
+            Assert.True(File.Exists(Journal));
+            Assert.Equal(before, Snapshot());
+            return;
+        }
+        Assert.True(issued.Usable);
+        Assert.False(File.Exists(Journal));
+        var (rows, complete) = GateAuditProjection.Load(Folder);
+        Assert.True(complete);
+        Assert.Equal(binding.Target, Assert.Single(rows, r => r.Action == binding.Action).Target);
+        Assert.True(Log().Verify(launch: true).Intact);
+        before = Snapshot();
+        Assert.Equal("this profile's audit was already rotated", Rotate(Log(), device));
+        Assert.Equal(before, Snapshot());
+    }
+
     [Fact]
     public void The_first_issue_rotates_a_legacy_profile_once_and_native_gates_work_throughout()
     {
