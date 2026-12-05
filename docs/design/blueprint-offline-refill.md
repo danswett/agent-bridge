@@ -243,12 +243,15 @@ check before claim. Neither this forecast nor self-review is a receipt.
    Depends on 4. Isolated temp-root tests cover traversal, ancestor/reparse escape,
    concurrent same/different writers, commit-time root substitution, interrupted
    writes, write refusal and exact-owned-temp cleanup. No live queue opt-in.
-6. **Offline native command, 240 WHOLE.** New
-   `tools/AgentBridge.Quality/RefillPreviewCommand.cs` and
-   `tests/AgentBridge.Quality.Tests/RefillPreviewCommandTests.cs`; update only this
+6. **Offline native command, 280 WHOLE including its per-verb JSON pin.** New
+   `tools/AgentBridge.Quality/RefillPreviewCommand.cs`,
+   `tests/AgentBridge.Quality.Tests/RefillPreviewCommandTests.cs` and
+   `tests/AgentBridge.Quality.Tests/CommandPins/<verb>.json`; update only this
    design's offline-preview availability statement. Depends on 1-5.
    Self-register without a shared dispatcher edit. Test invalid arguments, fail-closed outputs, exit
    propagation and successful preview with host/provider access absent.
+   Run existing `CommandPinTests` and `CommandRegistryTests` for pin inventory,
+   help and dispatch compatibility.
 7. **Pack preview caller, 180 WHOLE.** New
    `.github/workflows/refill-preview.yml`, new
    `blueprints/refill-preview.config.json` and new
