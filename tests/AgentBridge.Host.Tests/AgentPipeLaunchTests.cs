@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Security.Cryptography;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
@@ -156,6 +157,112 @@ public sealed class AgentPipeLaunchTests : IDisposable
 
     static async Task<AgentLaunchStatus> Status(Pipe pipe, JsonElement body) =>
         Assert.IsType<AgentLaunchStatus>(await pipe.Handle(pipe.Channel, AgentPipeLaunch.StatusOp, body));
+
+    [Fact]
+    public async Task A_watch_waits_forty_seconds_for_the_terminal_record_without_polling()
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var store = LaunchRequestStore.Open(folder, clock);
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        launcher.LateRegistration = true;
+        var pipe = Open(store: store, auditTime: clock);
+        await Launch(pipe, Body());
+        var watch = pipe.Handle(pipe.Channel, "launch.watch", JsonSerializer.SerializeToElement(
+            new { request, deadline = clock.GetUtcNow().AddMinutes(1) }));
+        clock.Advance(TimeSpan.FromSeconds(40));
+        Assert.False(watch.IsCompleted);
+        launcher.RegisterPending!();
+        var terminal = Assert.IsType<AgentLaunchStatus>(await watch.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("launched", terminal.State);
+        Assert.Equal(launcher.RegisteredSession, terminal.Session);
+    }
+
+    [Fact]
+    public async Task A_watch_deadline_returns_pending_and_another_principals_watch_is_refused()
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var store = LaunchRequestStore.Open(folder, clock);
+        launcher.LateRegistration = true;
+        var pipe = Open(store: store, auditTime: clock);
+        await Launch(pipe, Body());
+        var body = JsonSerializer.SerializeToElement(new { request, deadline = clock.GetUtcNow().AddSeconds(40) });
+        var other = Open("other", credentials: pipe.Credentials, store: store);
+        Assert.Contains("no launch request", await Refusal(other, "launch.watch", body));
+        var watch = pipe.Handle(pipe.Channel, "launch.watch", body);
+        clock.Advance(TimeSpan.FromSeconds(40));
+        Assert.Equal("launching", Assert.IsType<AgentLaunchStatus>(await watch.WaitAsync(TimeSpan.FromSeconds(5))).State);
+        var unknown = JsonNode.Parse(body.GetRawText())!.AsObject();
+        unknown["surprise"] = true;
+        await Assert.ThrowsAsync<ArgumentException>(() => pipe.Handle(pipe.Channel, "launch.watch",
+            JsonSerializer.SerializeToElement(unknown)));
+    }
+
+    [Fact]
+    public async Task New_launch_metadata_is_stored_without_changing_the_launch_and_unknown_fields_refuse()
+    {
+        var pipe = Open();
+        var body = JsonNode.Parse(Body().GetRawText())!.AsObject();
+        body["claim"] = "agent-bridge#2743|builder";
+        body["endWhenIdle"] = true;
+        body["displayRole"] = "builder";
+        body["queueDeadline"] = DateTimeOffset.UtcNow.AddMinutes(10);
+        body["followingDeadline"] = DateTimeOffset.UtcNow.AddMinutes(30);
+        Assert.Equal(LaunchOutcome.Started, (await Launch(pipe, JsonSerializer.SerializeToElement(body))).Outcome);
+        var reopened = LaunchRequestStore.Open(folder, TimeProvider.System).Store!;
+        var saved = JsonSerializer.SerializeToElement(Assert.Single(reopened.All()), ProtocolJson.Options);
+        var accepted = JsonSerializer.SerializeToElement(body.Deserialize<LaunchRequest>(ProtocolJson.Options), ProtocolJson.Options);
+        foreach (var field in new[] { "claim", "endWhenIdle", "displayRole", "queueDeadline", "followingDeadline" })
+        { Assert.Equal(accepted.GetProperty(field).GetRawText(), saved.GetProperty(field).GetRawText()); }
+        Assert.DoesNotContain("hello", File.ReadAllText(Path.Combine(folder, LaunchRequestStore.FileName)));
+        body["claim"] = "different";
+        Assert.Contains("requestReused", await Refusal(pipe, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(body)));
+        body["surprise"] = true;
+        Assert.Contains("unsupported", await Refusal(pipe, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(body)));
+        Assert.Equal(1, launcher.Launches);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Production_grant_watches_recheck_liveness_and_cancel_when_the_channel_closes(bool close)
+    {
+        var pipe = Open(grantOnly: true);
+        var caller = pipe.Credentials.Of(pipe.Channel)!;
+        var key = AgentPipeLaunch.Key(pipe.Credentials.PrincipalOf(caller), request);
+        pipe.Launch.Requests!.Enqueue(key, "fixture");
+        var body = JsonSerializer.SerializeToElement(new { request, deadline = DateTimeOffset.UtcNow.AddMinutes(1) });
+        var watch = pipe.Handle(pipe.Channel, "launch.watch", body);
+        Assert.False(watch.IsCompleted);
+        if (close)
+        {
+            pipe.Channel.Gone.SetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => watch.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        else
+        {
+            pipe.Credentials.Revoke("parent", "test");
+            pipe.Launch.Requests.Refuse(key, "fixture");
+            Assert.Contains("no longer live", (await Assert.ThrowsAsync<InvalidOperationException>(() => watch.WaitAsync(TimeSpan.FromSeconds(5)))).Message);
+        }
+    }
+
+    [Fact]
+    public async Task Native_grant_metadata_survives_translation_and_its_terminal_record_is_watchable()
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key, grantOnly: true);
+        var input = GrantBody(grant).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with
+        { Claim = "agent-bridge#2743|builder", EndWhenIdle = true, QueueDeadline = DateTimeOffset.UtcNow.AddMinutes(10) };
+        await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        var record = Assert.Single(pipe.Launch.Requests!.All());
+        Assert.Equal(input.Claim, record.Claim);
+        Assert.True(record.EndWhenIdle);
+        Assert.NotNull(record.QueueDeadline);
+        pipe.Launch.Requests.Fail(record.Id, "fixture");
+        var terminal = Assert.IsType<AgentLaunchStatus>(await pipe.Handle(pipe.Channel, "launch.watch",
+            JsonSerializer.SerializeToElement(new { request, deadline = DateTimeOffset.UtcNow.AddMinutes(1) })));
+        Assert.Equal("failed", terminal.State);
+    }
 
     [Fact]
     public async Task Launch_status_reads_a_started_launch_and_keeps_it_for_the_retention_window()
@@ -362,18 +469,20 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Grant_scope_and_excluded_launch_names_are_checked_on_the_receiver(bool excluded)
+    [InlineData("workspace", "scope")]
+    [InlineData("caller", "scope")]
+    [InlineData("name", "policy")]
+    public async Task Grant_scope_and_excluded_sessions_are_checked_on_the_receiver(string why, string reason)
     {
         using var key = P256KeyPair.Generate();
         var (pipe, grant, _) = Granted(key);
-        if (excluded)
+        if (why != "workspace")
         {
             var path = Path.Combine(folder, HostSettings.FileName);
-            File.WriteAllText(path, File.ReadAllText(path).Replace("\"inbound\":{", "\"inbound\":{\"exclude\":{\"sessions\":[\"SG Builder 266\"]},"));
+            var entry = why == "caller" ? grant.Subjects[0].Session : "SG Builder 266";
+            File.WriteAllText(path, File.ReadAllText(path).Replace("\"inbound\":{", "\"inbound\":{\"exclude\":{\"sessions\":[\"" + entry + "\"]},"));
         }
-        Assert.Equal("scope", (await GrantedLaunch(pipe, GrantBody(grant, excluded ? "App" : "Private"))).Reason);
+        Assert.Equal(reason, (await GrantedLaunch(pipe, GrantBody(grant, why == "workspace" ? "Private" : "App"))).Reason);
         Assert.Equal(0, launcher.Launches);
     }
 
@@ -735,9 +844,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
     {
         using var key = P256KeyPair.Generate();
         var (launch, grant, subject) = RemoteGrant(key);
-        var context = await launch.PrepareRemoteAsync(subject, RemoteInput(grant));
+        var context = await launch.PrepareRemoteAsync(subject, RemoteInput(grant) with { DisplayRole = "builder" });
         Assert.Equal(subject, context.Subject);
         Assert.NotNull(context.Request);
+        Assert.Equal("builder", context.Request.DisplayRole);
         Assert.Equal(new GrantCaps(3, 3, 2), context.Caps);
         launch.Admit(context);
         Assert.True(context.Admitted);
@@ -983,7 +1093,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Empty(System.Text.RegularExpressions.Regex.Matches(program, @"new FleetRemoteLaunch\(")); // only Wire constructs it
     }
 
-    static string RepositoryRoot()
+    internal static string RepositoryRoot()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
@@ -1135,6 +1245,81 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(LaunchOutcome.Unconfirmed, receipt.Result.Outcome);
         Assert.Equal(1, s.Link.Calls);
         Assert.Equal(0, launcher.Launches);
+    }
+
+    [Theory]
+    [InlineData("valid", 0)]
+    [InlineData("mixed-case", 0)]
+    [InlineData("zero-usage", 0)]
+    [InlineData("refused", 5)]
+    [InlineData("outcome", 7)]
+    [InlineData("usage", 7)]
+    [InlineData("empty-usage", 7)]
+    [InlineData("hourly", 7)]
+    [InlineData("daily", 7)]
+    [InlineData("live", 7)]
+    [InlineData("duplicate-outcome", 7)]
+    [InlineData("duplicate-usage", 7)]
+    [InlineData("duplicate-root", 7)]
+    public async Task Remote_receipts_reach_the_cli_without_invented_confirmation_or_capacity(string shape, int expected)
+    {
+        using var key = P256KeyPair.Generate();
+        var s = OpenSender(key, serve: data =>
+        {
+            var sent = data.GetProperty("launch").Deserialize<FleetLaunchInput>(ProtocolJson.Options)!;
+            var peer = new FleetLaunchReceipt(sent.Request, sent.Grant, 1,
+                new(LaunchOutcome.Started) { Session = sent.Request.ToString("D") }, "ask", true,
+                shape == "zero-usage" ? new(0, 0, 0) : new(1, 2, 1), new(3, 10, 6));
+            if (shape == "refused") { peer = peer with { Result = new(LaunchOutcome.Refused), Registered = false,
+                Permissions = null, Usage = null, Caps = null, Reason = "scope" }; }
+            var raw = JsonNode.Parse(JsonSerializer.Serialize(peer, ProtocolJson.Options))!.AsObject();
+            if (shape == "outcome") { raw["result"]!.AsObject().Remove("outcome"); }
+            else if (shape == "usage") { raw.Remove("usage"); }
+            else if (shape == "empty-usage") { raw["usage"] = new JsonObject(); }
+            else if (shape is "hourly" or "daily" or "live") { raw["usage"]!.AsObject().Remove(shape); }
+            else if (shape == "duplicate-outcome")
+            {
+                raw["result"]!["outcome"] = "refused";
+                raw["result"]!["Outcome"] = "started";
+            }
+            else if (shape == "duplicate-usage") { raw["usage"]!["Hourly"] = 0; }
+            else if (shape == "duplicate-root") { raw["Registered"] = true; }
+            else if (shape == "mixed-case")
+            {
+                foreach (var fields in new[] { raw["result"]!.AsObject(), raw["usage"]!.AsObject(), raw })
+                {
+                    foreach (var field in fields.ToArray())
+                    {
+                        fields.Remove(field.Key);
+                        fields.Add(field.Key.ToUpperInvariant(), field.Value);
+                    }
+                }
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(raw));
+        });
+        var input = SenderInput(s.Grant);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var submissions = 0;
+        var exit = await FleetLaunchCommands.RunAsync(["fleet", "launch", "--json", "-"], folder, output, error,
+            "fixture", async (op, data) =>
+            {
+                if (op != LaunchProtocol.Launch) { return JsonSerializer.SerializeToElement(new { }); }
+                submissions++;
+                return JsonSerializer.SerializeToElement(await s.Sender.SendAsync(s.Caller,
+                    Assert.IsType<FleetLaunchInput>(data), CancellationToken.None), ProtocolJson.Options);
+            }, new StringReader(JsonSerializer.Serialize(input, ProtocolJson.Options)));
+        using var parsed = JsonDocument.Parse(output.ToString());
+        var result = parsed.RootElement;
+        Assert.Equal(expected, exit);
+        Assert.Equal(expected == 0 ? "started" : expected == 7 ? "unconfirmed" : "refused", result.GetProperty("outcome").GetString());
+        Assert.Equal(expected == 7, result.GetProperty("uncertain").GetBoolean());
+        Assert.Equal(expected == 0, result.GetProperty("registered").GetBoolean());
+        Assert.Equal(1, submissions);
+        Assert.Equal(1, s.Link.Calls);
+        Assert.Equal(0, launcher.Launches);
+        if (expected == 0) { Assert.Equal(shape == "zero-usage" ? 3 : 2, result.GetProperty("remaining").GetProperty("hour").GetInt32()); }
+        else { Assert.False(result.TryGetProperty("remaining", out _)); }
     }
 
     [Fact]
@@ -1407,7 +1592,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public string PeerName => "fixture";
         public string PeerKind => "fixture";
         public bool IsOpen => true;
-        public Task Closed => Task.Delay(Timeout.Infinite);
+        public readonly TaskCompletionSource Gone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Closed => Gone.Task;
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
     }
 }

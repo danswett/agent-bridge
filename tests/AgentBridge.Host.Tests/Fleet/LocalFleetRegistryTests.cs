@@ -1,0 +1,240 @@
+using System.Text.Json;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+public sealed class LocalFleetRegistryTests
+{
+    static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-11-30T00:00:00Z");
+    static JsonElement Frame(long seq = 1) => JsonSerializer.SerializeToElement(new
+    {
+        machine = "M", online = true, record = new { epoch = "0123456789abcdef", seq, at = Now,
+            sessions = new[] { new { node = "agent_bridge_aaaaaaaaaaaaaaaa", name = "session", state = "idle", since = Now } } },
+    });
+    internal sealed class Connection : ILocalFleetRegistry
+    {
+        public string AccountId { get; init; } = "account";
+        public RelayRegistrySnapshot? RegistrySnapshot { get; set; } = new("0123456789abcdef", 1, [Frame()]);
+        public PresenceSnapshot Snapshot { get; set; } = new([new("M", "machine", "host", Now)], []);
+        public string? RegistryStreamError => "not-ready";
+        public event Action? RegistryChanged;
+        public event Action<IReadOnlyList<PresenceEntry>>? PresenceChanged;
+        public void Registry() => RegistryChanged?.Invoke();
+        public void Presence() => PresenceChanged?.Invoke(Snapshot.Presence);
+        public void Presence(PresenceSnapshot snapshot) { Snapshot = snapshot; Presence(); }
+    }
+
+    [Fact]
+    public async Task Repeated_reads_use_local_publication_and_delta_presence_and_forget_update_the_next_result()
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        var first = await reader.ReadAsync(default);
+        Assert.Equal("machine", Assert.Single(first).Name);
+        using (RegistryReads.Scope(true)) { Assert.Equal(first, await reader.ReadAsync(default)); }
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame(2)]);
+        using (RegistryReads.Scope(true)) { await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default)); }
+        connection.Registry();
+        Assert.Equal(2, Assert.Single(await reader.ReadAsync(default)).Order!.Value.Seq);
+        connection.Presence(new([], [new("M", "renamed", "host", Now)]));
+        var offline = Assert.Single(await reader.ReadAsync(default));
+        Assert.False(offline.Online);
+        Assert.Equal("renamed", offline.Name);
+        Assert.Single(offline.Sessions);
+        connection.RegistrySnapshot = new("0123456789abcdef", 3, []);
+        connection.Registry();
+        Assert.Empty(await reader.ReadAsync(default));
+        connection.Presence(new([], []));
+        connection.Presence(new([], [new("M", "new-known", "host", Now)]));
+        Assert.Empty(Assert.Single(await reader.ReadAsync(default)).Sessions);
+    }
+
+    [Fact]
+    public async Task Known_only_hosts_join_rename_and_leave_without_a_registry_delta()
+    {
+        var connection = new Connection { RegistrySnapshot = new("0123456789abcdef", 0, []) };
+        var reader = new RelayFleetRoster();
+        reader.AttachRegistry(connection);
+        Assert.True(Assert.Single(await reader.ReadAsync(default)).Online);
+        connection.Presence(new([], [new("M", "offline-name", "host", Now)]));
+        Assert.Equal("offline-name", Assert.Single(await reader.ReadAsync(default)).Name);
+        connection.Presence(new([], []));
+        Assert.Empty(await reader.ReadAsync(default));
+    }
+
+    [Fact]
+    public async Task Gap_disconnect_and_account_switch_fence_snapshots_and_late_old_callbacks()
+    {
+        var connection = new Connection();
+        var account = "account";
+        AgentBridge.Roster.RosterVerifier? membership = null;
+        var reader = new RelayFleetRoster(() => membership, time: new FakeTimeProvider(Now), currentAccount: () => account);
+        reader.AttachRegistry(connection);
+        var captured = await reader.ReadScopedAsync(default);
+        var world = new World();
+        world.Genesis("P");
+        membership = new(world.AccountId, world.GenerationId, () => world.Now);
+        world.Feed(membership, "G");
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        membership = null;
+        account = "other";
+        await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        account = "account";
+        connection.RegistrySnapshot = null;
+        connection.Registry();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        reader.AttachRegistry(new Connection { AccountId = account, RegistrySnapshot = new("fedcba9876543210", 0, []), Snapshot = new([], []) });
+        connection.RegistrySnapshot = new("0123456789abcdef", 5, [Frame()]);
+        connection.Registry();
+        Assert.Empty((await reader.ReadScopedAsync(default)).Machines);
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        reader.Attach(null);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
+    }
+
+    [Fact]
+    public async Task Captured_nonfresh_view_stays_fenced_after_same_generation_gap_rebaseline()
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        using var ordinary = RegistryReads.Scope(false);
+        var captured = await reader.ReadScopedAsync(default);
+        connection.RegistrySnapshot = null;
+        connection.Registry();
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame(2)]);
+        connection.Registry();
+
+        var completed = false;
+        var refusal = Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => completed = true));
+        Assert.StartsWith("refused:", refusal.Message);
+        Assert.False(completed);
+        var recovered = await reader.ReadScopedAsync(default);
+        Assert.Same(recovered.Machines, recovered.CompleteRead(() => recovered.Machines));
+        Assert.Equal(2, Assert.Single(recovered.Machines).Order!.Value.Seq);
+        Assert.Equal(1, Assert.Single(captured.Machines).Order!.Value.Seq);
+    }
+
+    [Fact]
+    public async Task Publication_refusal_does_not_allow_an_old_capture_to_complete_after_repair()
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        using var ordinary = RegistryReads.Scope(false);
+        var captured = await reader.ReadScopedAsync(default);
+        connection.RegistrySnapshot = new("0123456789abcdef", 2,
+            [JsonSerializer.SerializeToElement(new { machine = "M", online = "malformed", record = new { sessions = Array.Empty<object>() } })]);
+        connection.Registry();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadScopedAsync(default));
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        connection.RegistrySnapshot = new("0123456789abcdef", 3, [Frame(3)]);
+        connection.Registry();
+
+        var completed = false;
+        var refusal = Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => completed = true));
+        Assert.StartsWith("refused:", refusal.Message);
+        Assert.False(completed);
+        var recovered = await reader.ReadScopedAsync(default);
+        Assert.Same(recovered.Machines, recovered.CompleteRead(() => recovered.Machines));
+        Assert.Equal(3, Assert.Single(recovered.Machines).Order!.Value.Seq);
+    }
+
+    [Fact]
+    public async Task Malformed_peer_start_invalidates_the_view_without_faulting_the_registry_callback()
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        var captured = await reader.ReadScopedAsync(default);
+        var malformed = JsonSerializer.Deserialize<JsonElement>(Frame(2).GetRawText()
+            .Replace("\"state\":\"idle\"", "\"state\":\"idle\",\"startedAt\":42", StringComparison.Ordinal));
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [malformed]);
+
+        connection.Registry();
+
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
+        Assert.Contains("invalid session evidence", refusal.Message);
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        connection.RegistrySnapshot = new("0123456789abcdef", 3, [Frame(3)]);
+        connection.Registry();
+        Assert.Single((await reader.ReadAsync(default)).Single().Sessions);
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+    }
+
+    [Fact]
+    public async Task Uninterrupted_nonfresh_capture_survives_normal_delta_and_presence_changes()
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        using var ordinary = RegistryReads.Scope(false);
+        var captured = await reader.ReadScopedAsync(default);
+        connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame(2)]);
+        connection.Registry();
+        connection.Presence(new([], [new("M", "offline-name", "host", Now)]));
+
+        Assert.Same(captured.Machines, captured.CompleteRead(() => captured.Machines));
+        var old = Assert.Single(captured.Machines);
+        Assert.True(old.Online);
+        Assert.Equal("machine", old.Name);
+        Assert.Equal(1, old.Order!.Value.Seq);
+        var latest = await reader.ReadScopedAsync(default);
+        Assert.False(Assert.Single(latest.Machines).Online);
+        Assert.Equal("offline-name", Assert.Single(latest.Machines).Name);
+        Assert.Equal(2, Assert.Single(latest.Machines).Order!.Value.Seq);
+        using (RegistryReads.Scope(true))
+        {
+            Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        }
+    }
+
+    [Fact]
+    public async Task Local_projection_expires_liveness_and_history_without_queries_rebuilding_the_cache()
+    {
+        var time = new FakeTimeProvider(Now);
+        var reader = new RelayFleetRoster(time: time);
+        reader.AttachRegistry(new Connection());
+        time.Advance(TimeSpan.FromSeconds(61));
+        var stale = Assert.Single(await reader.ReadAsync(default));
+        Assert.False(stale.Online);
+        Assert.Single(stale.Sessions);
+        var late = new RelayFleetRoster(time: time);
+        late.AttachRegistry(new Connection());
+        Assert.Empty(Assert.Single(await late.ReadAsync(default)).Sessions);
+        time.Advance(TimeSpan.FromHours(24));
+        Assert.Empty(Assert.Single(await reader.ReadAsync(default)).Sessions);
+    }
+
+    [Fact]
+    public async Task Readers_do_not_wait_on_a_writer_holding_the_registry_parse_cache_lock()
+    {
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var block = 0;
+        var reader = new RelayFleetRoster(() =>
+        {
+            if (Interlocked.Exchange(ref block, 0) == 1) { entered.SetResult(); release.Wait(); }
+            return null;
+        }, new FakeTimeProvider(Now));
+        var connection = new Connection();
+        reader.AttachRegistry(connection);
+        block = 1;
+        // A blocked writer must not consume the pool worker needed to resume the reader.
+        var writer = Task.Factory.StartNew(reader.Refresh, CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var reading = Task.Factory.StartNew(() => reader.ReadAsync(default), CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+            Assert.Single(await reading.WaitAsync(TimeSpan.FromSeconds(1)));
+        }
+        finally { release.Set(); await writer; }
+    }
+}
