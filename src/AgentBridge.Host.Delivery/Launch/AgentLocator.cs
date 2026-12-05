@@ -12,7 +12,7 @@ public interface IAgentLocator
 // the configured path if it exists, else the command on PATH, else where its installer puts
 // it. PATH is read afresh from the registry as well as from this process, at most once a
 // minute, so an agent installed after the host started is found without a restart.
-public sealed class AgentLocator(TimeProvider? time = null) : IAgentLocator
+public sealed class AgentLocator(TimeProvider? time = null, string? copilotFallbackPath = null) : IAgentLocator
 {
     readonly TimeProvider time = time ?? TimeProvider.System;
     readonly Lock gate = new();
@@ -52,7 +52,7 @@ public sealed class AgentLocator(TimeProvider? time = null) : IAgentLocator
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string? fallback = launcher.Id switch
         {
-            "copilot" => Path.Combine(localAppData, "Microsoft", "WinGet", "Packages", "GitHub.Copilot_Microsoft.Winget.Source_8wekyb3d8bbwe", "copilot.exe"),
+            "copilot" => copilotFallbackPath ?? Path.Combine(localAppData, "Microsoft", "WinGet", "Packages", "GitHub.Copilot_Microsoft.Winget.Source_8wekyb3d8bbwe", "copilot.exe"),
             "agency" => Path.Combine(appData, "agency", "CurrentVersion", "agency.exe"),
             "claude" => Path.Combine(home, ".local", "bin", "claude.exe"),
             "codex" => Path.Combine(appData, "npm", "codex.cmd"),

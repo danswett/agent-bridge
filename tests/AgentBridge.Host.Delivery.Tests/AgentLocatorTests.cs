@@ -108,6 +108,42 @@ public sealed class AgentLocatorTests : IDisposable
         Assert.Equal(expected, new AgentLocator(time).Find(Agent with { Id = "copilot" }, AgentConfig.Default));
     }
 
+    [Theory]
+    [InlineData(".cmd")]
+    [InlineData(".bat")]
+    public void Copilot_prefers_the_WinGet_executable_over_PATH_batch_shims(string extension)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var first = Dir("first-npm");
+        var second = Dir("second-npm");
+        Touch(first, Agent.Command + extension);
+        Touch(second, Agent.Command + ".cmd");
+        var expected = Touch(Dir("winget"), "copilot.exe");
+        SetPath(first, second);
+
+        var locator = new AgentLocator(time, copilotFallbackPath: expected);
+
+        Assert.Equal(expected, locator.Find(Agent with { Id = "copilot" }, AgentConfig.Default));
+    }
+
+    [Theory]
+    [InlineData(".cmd")]
+    [InlineData(".bat")]
+    public void Copilot_uses_the_first_PATH_batch_shim_when_no_native_executable_exists(string extension)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var first = Dir("first-npm");
+        var second = Dir("second-npm");
+        var expected = Touch(first, Agent.Command + extension);
+        Touch(second, Agent.Command + ".cmd");
+        var missingFallback = Path.Combine(Dir("winget"), "copilot.exe");
+        SetPath(first, second);
+
+        var locator = new AgentLocator(time, copilotFallbackPath: missingFallback);
+
+        Assert.Equal(expected, locator.Find(Agent with { Id = "copilot" }, AgentConfig.Default));
+    }
+
     [Fact]
     public void An_explicit_Copilot_batch_path_is_not_replaced_by_an_executable_on_PATH()
     {
