@@ -91,6 +91,10 @@ No new outer VM compute is proposed, but this is not zero-cost capacity:
 managed disks, image maintenance, cleanup, nested scheduling and displaced Windows
 throughput have costs. Measure net completed work and queue latency, including
 guest startup/replacement, before increasing concurrency. No savings are claimed.
+If Hyper-V must be newly enabled, its host/root-partition scheduling cost can
+remain even with no guest running. Compare before enablement, enabled with the
+guest absent, and guest active; the guest's allocation does not bound that cost.
+This qualification and any required reboot need an approved maintenance window.
 
 ## Isolation and runner lifecycle
 
@@ -133,6 +137,10 @@ Only the job's least-privilege, short-lived read token is available where requir
 checkout disables persisted credentials. Registration is controller-only through
 a separately approved short-lived mechanism, never a token in command arguments.
 Do not reuse the administration-read inventory identity as registration authority.
+An approved external registration service retains minting authority; the local
+controller receives only job-scoped JIT configuration through an authenticated
+channel in memory. No durable admin/registration credential is stored on an
+admitted Windows host. Mechanism, custody and service availability remain open.
 
 Shared writable caches are disabled initially. Use reviewed immutable image
 content and fresh job-local caches; never Windows/fleet homes or PR-written caches
@@ -194,12 +202,16 @@ Rollback: authorized owner/SRE disables the Linux switch for **new** runs and
 removes `ab-ci-linux` from affected runners, stopping new pool admission.
 Drain an active job under the CI owner's direction; quarantine failed guests,
 then delete only controller-owned disposable disks after required sanitized logs
-are retained. Do not stop/restart the Windows host or unrelated agent sessions.
+are retained. The routing rollback does not stop/restart Windows or agent sessions.
 Already queued jobs need CI-owner disposition; a switch flip does not reroute them.
-Restore only specifically approved provisioning changes in a maintenance window.
+If a newly enabled Hyper-V role itself caused regression, undoing it needs a
+separate person/SRE-approved maintenance-window role removal and reboot.
+Never disable a pre-existing role or other guests as part of this rollback.
+Restore only this rollout's specifically approved provisioning changes.
 
 Owner decisions still open: deployment option and acceptable isolation residual;
 eligible hosts/security type; guest/disk budget and who maintains images/controller;
+external registration mechanism, credential custody and availability;
 trusted FULL routing mechanism; initial workload and measurement acceptance;
 whether later PR work is ever admitted. No decision is inferred from this PR.
 
