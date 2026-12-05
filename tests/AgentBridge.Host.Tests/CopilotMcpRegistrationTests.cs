@@ -136,17 +136,61 @@ public sealed class CopilotMcpRegistrationTests : IDisposable
     }
 
     [Theory]
-    [InlineData(true, "/*later*/")]
-    [InlineData(false, "/*later*/")]
-    [InlineData(true, "//later\r\n")]
-    [InlineData(false, "//later\r\n")]
-    public async Task Later_comments_before_a_setup_created_map_are_preserved(bool createdFile, string comment)
+    [InlineData(true, "/*later*/", "mcpServers")]
+    [InlineData(false, "/*later*/", "mcpServers")]
+    [InlineData(true, "//later\r\n", "mcpServers")]
+    [InlineData(false, "//later\r\n", "mcpServers")]
+    [InlineData(true, "/*later*/", "agent-bridge")]
+    [InlineData(false, "/*later*/", "agent-bridge")]
+    [InlineData(true, "//later\r\n", "agent-bridge")]
+    [InlineData(false, "//later\r\n", "agent-bridge")]
+    public async Task Later_comments_between_property_names_and_values_are_preserved(bool createdFile, string comment, string key)
     {
         if (!createdFile) Write("{}");
         await Install();
-        Write(File.ReadAllText(Config).Replace("\"mcpServers\":{", "\"mcpServers\":" + comment + "{", StringComparison.Ordinal));
+        Write(File.ReadAllText(Config).Replace("\"" + key + "\":", "\"" + key + "\":" + comment, StringComparison.Ordinal));
         await Remove();
-        Assert.Equal("{\"mcpServers\":" + comment + "{}}", File.ReadAllText(Config));
+        Assert.Equal(key == "mcpServers" ? "{\"mcpServers\":" + comment + "{}}" : "{\"mcpServers\":{" + comment + "}}", File.ReadAllText(Config));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task No_op_cleanup_refuses_a_concurrent_restore_and_retains_ownership(bool existingFile)
+    {
+        if (existingFile) Write("{\"unknown\":1}");
+        await Install();
+        var registered = File.ReadAllBytes(Config);
+        if (existingFile) Write("{\"unknown\":1}"); else File.Delete(Config);
+        var plan = CopilotMcpRegistration.Plan(Path.GetDirectoryName(Config)!, Profile, Source, false);
+        File.WriteAllBytes(Config, registered);
+        Assert.Throws<DurableFile.ChangedMeanwhileException>(plan.Apply);
+        Assert.Equal(registered, File.ReadAllBytes(Config));
+        Assert.True(File.Exists(Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-mcp.json")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Unresolved_config_links_are_refused_and_later_resolved_links_are_preserved(bool dangling)
+    {
+        var target = Path.Combine(root, "dotfiles.json");
+        if (dangling) Directory.CreateDirectory(Path.GetDirectoryName(Config)!);
+        else { await Install(); File.Move(Config, target); }
+        File.CreateSymbolicLink(Config, target);
+        if (dangling)
+        {
+            var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("copilot", "install"));
+            Assert.False(result.Completed);
+            Assert.False(File.Exists(target));
+            Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-owner.json")));
+        }
+        else
+        {
+            await Remove();
+            Assert.Equal("{}", File.ReadAllText(target));
+        }
+        Assert.Equal(target, new FileInfo(Config).LinkTarget);
     }
 
     [Fact]

@@ -10,7 +10,7 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
     const string Name = "agent-bridge";
     static readonly JsonDocumentOptions Options = new() { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip };
     sealed record Owner(string Profile, JsonElement Entry, bool CreatedFile, bool CreatedMap, JsonElement? Previous = null);
-    sealed record Property(string Name, int Start, int ValueStart, int End);
+    sealed record Property(string Name, int Start, int PrefixStart, int ValueStart, int End);
     static byte[]? Read(string path)
     {
         try { return File.ReadAllBytes(path); }
@@ -27,6 +27,8 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         var ownerBefore = Read(ownerPath);
         if (!install && ownerBefore == null) return new(path, null, null, ownerPath, null, null);
         var before = Read(path);
+        if (before == null && new FileInfo(path).LinkTarget is not null)
+            throw new InvalidOperationException("Copilot MCP config has an unresolved file link; no changes made.");
         var bytes = before ?? "{}"u8.ToArray();
         using var document = Parse(bytes);
         var root = Properties(bytes, Bom(bytes), out _);
@@ -82,7 +84,7 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
                     after = Delete(after, remainingRoot, remainingMap);
             }
             using var final = Parse(after);
-            if (before == null || owner.CreatedFile && after.AsSpan().SequenceEqual("{}"u8)) after = null;
+            if (before == null || owner.CreatedFile && after.AsSpan().SequenceEqual("{}"u8) && new FileInfo(path).LinkTarget is null) after = null;
         }
         return new(path, before, after, ownerPath, ownerBefore, ownerAfter, ownerFinal);
     }
@@ -90,13 +92,18 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
     public void Apply()
     {
         if (OwnerAfter != null) Save(OwnerPath, OwnerBefore, OwnerAfter);
-        Save(Path, Before, After);
+        if (OwnerBefore != null || OwnerAfter != null) Save(Path, Before, After);
         if (OwnerFinal != null) Save(OwnerPath, OwnerAfter, OwnerFinal);
         if (OwnerAfter == null) Save(OwnerPath, OwnerBefore, null);
     }
     static void Save(string path, byte[]? before, byte[]? after)
     {
-        if (before == null && after == null || before != null && after != null && before.AsSpan().SequenceEqual(after)) return;
+        if (before == null && after == null || before != null && after != null && before.AsSpan().SequenceEqual(after))
+        {
+            if (MigrationRecord.Hash(path) != (before == null ? null : MigrationRecord.Hash(before)))
+                throw new DurableFile.ChangedMeanwhileException(path);
+            return;
+        }
         if (after == null) DurableFile.Remove(path, MigrationRecord.Hash(before!));
         else DurableFile.Replace(path, after, before == null ? null : MigrationRecord.Hash(before));
     }
@@ -137,10 +144,11 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         {
             var name = reader.GetString()!;
             var propertyStart = start + (int)reader.TokenStartIndex;
+            var prefixStart = start + (int)reader.BytesConsumed;
             reader.Read();
             var valueStart = start + (int)reader.TokenStartIndex;
             reader.Skip();
-            result.Add(new(name, propertyStart, valueStart, start + (int)reader.BytesConsumed));
+            result.Add(new(name, propertyStart, prefixStart, valueStart, start + (int)reader.BytesConsumed));
         }
         return result;
     }
@@ -157,9 +165,11 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         var comma = index > 0 ? Comma(bytes, properties[index - 1].End, property.Start)
             : Comma(bytes, property.End, index + 1 < properties.Count ? properties[index + 1].Start : bytes.Length);
         // Remove punctuation separately so comments and whitespace remain byte-identical.
-        var result = Edit(bytes, property.Start, property.End, []);
-        if (comma >= 0) result = Edit(result, comma < property.Start ? comma : comma - (property.End - property.Start),
-            (comma < property.Start ? comma : comma - (property.End - property.Start)) + 1, []);
+        var prefix = bytes.AsSpan(property.PrefixStart, property.ValueStart - property.PrefixStart).ToArray();
+        var result = Edit(bytes, property.Start, property.End, prefix);
+        var removed = property.End - property.Start - prefix.Length;
+        if (comma >= 0) result = Edit(result, comma < property.Start ? comma : comma - removed,
+            (comma < property.Start ? comma : comma - removed) + 1, []);
         return result;
     }
     static int Comma(byte[] bytes, int start, int end)
