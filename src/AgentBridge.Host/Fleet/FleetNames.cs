@@ -13,6 +13,9 @@ public sealed class FleetNames
     readonly string path;
     readonly object gate = new();
     Dictionary<string, string> names;
+    readonly HashSet<string> edited = new(StringComparer.Ordinal);
+    // Signal-only handlers: commits notify under the store gate.
+    public event Action? Committed;
 
     public FleetNames(string folder)
     {
@@ -26,7 +29,7 @@ public sealed class FleetNames
     {
         lock (gate)
         {
-            if (names.ContainsKey(id)) { return false; }
+            if (names.ContainsKey(id) || edited.Contains(id)) { return false; }
             Rename(source, JsonSerializer.SerializeToElement(new { id, name }));
             return true;
         }
@@ -43,6 +46,9 @@ public sealed class FleetNames
             // Publish the in-memory change only after the durable replacement succeeds.
             DurableFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(next, ProtocolJson.Options));
             names = next;
+            // A clear must also fence any initial label still waiting on registration.
+            edited.Add(id);
+            Committed?.Invoke();
         }
         return new { id, name = value };
     }

@@ -111,6 +111,21 @@ $x = Run-Scenario @{ gate = $true; log = '  Failed New.Real.Failure [1 s]' }
 Assert (-not $x.Result.Rerun -and $x.Reran -eq 0) 'with the gate skipped, an unfiled failure still stays red'
 $x = Run-Scenario @{ gate = $true; jobConclusion = 'success' }
 Assert (-not $x.Result.Rerun -and $x.Reran -eq 0) 'a red gate with no other failed job is left alone'
+$complete = @{ id = 8; name = 'product-complete'; labels = @('ubuntu-latest'); conclusion = 'failure' }
+foreach ($conclusion in 'failure', 'timed_out') {
+    $x = Run-Scenario @{ gate = $true; jobName = 'product (windows-latest, 2/4)'; jobConclusion = $conclusion; extraJobs = @($complete) }
+    Assert ($x.Result.Rerun -and $x.Reran -eq 1 -and $x.Summary -notmatch 'name=product-complete') "$conclusion product shard retries despite its failed completeness aggregate"
+}
+foreach ($over in @(
+    @{ jobConclusion = 'success' },
+    @{ jobName = 'light' },
+    @{ log = '  Failed New.Real.Failure [1 s]' },
+    @{ log = 'error CS1002: ; expected' }
+)) {
+    $over.extraJobs = @($complete)
+    $x = Run-Scenario $over
+    Assert (-not $x.Result.Rerun -and $x.Reran -eq 0) 'completeness alone, an unrelated flake, or an uncovered product failure stays red'
+}
 $x = Run-Scenario @{ attempt = 2 }
 Assert (-not $x.Result.Rerun -and $x.Reran -eq 0) 'a second attempt is never re-run'
 $x = Run-Scenario @{ conclusion = 'cancelled' }
