@@ -5542,24 +5542,25 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         updater.DownloadFails = new IOException("the connection was reset");
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         await auto.TickAsync();
-        Task<string?>? otherCheck = null;
+        updater.CheckGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var otherCheck = shared.CheckAsync();
+        Assert.False(otherCheck.IsCompleted);
         Task? otherDownload = null;
         var changed = false;
         shared.Changed += () =>
         {
             if (changed || shared.Phase != UpdatePhase.Downloading) { return; }
             changed = true;
-            // Settings finds another release after Install selected the failed one.
+            // Settings' already-running check finishes after Install selected the failed release.
             updater.Found = "0.3.0";
-            otherCheck = shared.CheckAsync();
             if (anotherFailure) { otherDownload = shared.DownloadAsync(_ => { }); }
             else { updater.DownloadFails = null; }
+            updater.CheckGate.SetResult();
         };
         time.Advance(TimeSpan.FromMinutes(2));
 
         await auto.Ask(UpdateAskKind.Install, Press);
 
-        Assert.NotNull(otherCheck);
         Assert.Equal("0.3.0", await otherCheck);
         if (anotherFailure)
         {
