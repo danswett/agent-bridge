@@ -823,7 +823,7 @@ public sealed partial class ReplyService : ISessionReplier
                 if (Fence() is { } changed) { return Done(Stale(changed)); }
                 text = InjectableText.Collapse(handoff());
                 plan = (agent == AgentKind.Claude ? AgentReply.Claude(text, staged) : AgentReply.Codex(text, staged))!;
-                box = box with { Rows = ClaudeComposer.Span(rows, 0, rows.Count - 1) };
+                box = box.ForHandoff(agent, rows, requireIdle);
                 var fenced = new List<AgentSend>();
                 var prefix = "";
                 foreach (var part in plan.Sends)
@@ -840,7 +840,7 @@ public sealed partial class ReplyService : ISessionReplier
                 var send = sends[next];
                 if (send.After is { } after)
                 {
-                    try { box = await AwaitBoxAsync(agent, pid, after, handoff is not null); }
+                    try { box = await AwaitBoxAsync(agent, pid, after, handoff is not null, requireIdle); }
                     catch (Exception e)
                     {
                         // Keys have gone: the staged files must stay for the agent.
@@ -854,7 +854,7 @@ public sealed partial class ReplyService : ISessionReplier
                     }
                 }
                 var key = AgentReply.Key(send, box.Rows, submit);
-                if (handoff is not null) { key = key with { EnterDelayMs = 0, Checks = [new(box.Rows[^1].Row + 1, ScreenCheck.BlankFrom, [])] }; }
+                if (handoff is not null) { key = key with { EnterDelayMs = 0, Checks = box.Checks }; }
                 var group = new List<KeySend> { key };
                 for (next++; handoff is null && next < sends.Count && sends[next].After is null; next++) { group.Add(AgentReply.Key(sends[next], null, submit)); }
                 var keys = new KeyPlan(group) { Proceed = stillCurrent is not null ? Fence : null };
@@ -898,20 +898,20 @@ public sealed partial class ReplyService : ISessionReplier
 
     // The input box once it shows exactly what the sends so far put in it, or null if it does
     // not within ImageWait.
-    async Task<Composer?> AwaitBoxAsync(AgentKind agent, int pid, string shows, bool wholeScreen = false)
+    async Task<Composer?> AwaitBoxAsync(AgentKind agent, int pid, string shows, bool handoff = false, bool requireIdle = false)
     {
         var started = options.Time.GetTimestamp();
         while (true)
         {
             var screen = await injector.ReadScreenAsync(pid);
-            if (screen.Rows is { } rows && Find(agent, rows, wholeScreen ? rows.Count : null) is { } box && box.Holds(shows))
-            { return wholeScreen ? box with { Rows = ClaudeComposer.Span(rows, 0, rows.Count - 1) } : box; }
+            if (screen.Rows is { } rows && Find(agent, rows, handoff ? rows.Count : null, handoff ? shows : null) is { } box && box.Holds(shows))
+            { return handoff ? box.ForHandoff(agent, rows, requireIdle) : box; }
             if (options.Time.GetElapsedTime(started) >= options.ImageWait) { return null; }
             await Task.Delay(options.PollInterval, options.Time);
         }
     }
 
-    static Composer? Find(AgentKind agent, IReadOnlyList<string> rows, int? maxRows = null) => agent == AgentKind.Claude ? ClaudeComposer.Find(rows, maxRows) : CodexComposer.Find(rows, maxRows);
+    static Composer? Find(AgentKind agent, IReadOnlyList<string> rows, int? maxRows = null, string? reserved = null) => agent == AgentKind.Claude ? ClaudeComposer.Find(rows, maxRows, reserved) : CodexComposer.Find(rows, maxRows, reserved);
 
     // Presses Enter again while the reply is still sitting in the input box unrecorded. A box
     // still empty, or showing only the start of the reply, may not have taken all of it in yet

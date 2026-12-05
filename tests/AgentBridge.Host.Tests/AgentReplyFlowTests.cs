@@ -745,6 +745,109 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
     // ---- Codex ----
 
     [Theory]
+    [InlineData(ClaudeId, "Please test Enter to confirm")]
+    [InlineData(CodexId, "Would you like to review this change?")]
+    public async Task A_lane_handoff_accepts_dialog_phrases_only_inside_its_reserved_input(string id, string phrase)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        console.Rows[2] = "Previous output: " + phrase;
+        var frame = phrase + new string('x', 110);
+        var typed = ""; var reserved = 0;
+        console.OnInject = plan =>
+        {
+            typed += Typed(plan);
+            console.Rows = id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
+            if (plan.Sends.Any(s => s.Submit != SubmitKey.None))
+            { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(frame) : CodexPrompt(frame)); }
+        };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(),
+            Text = "not reserved", RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true,
+            HandoffText = () => { reserved++; return frame; } }, Peer);
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(frame, typed);
+        Assert.Equal(1, reserved);
+        Assert.Single(console.Plans.SelectMany(p => p.Plan.Sends), s => s.Submit != SubmitKey.None);
+    }
+
+    [Theory]
+    [InlineData(ClaudeId, false)]
+    [InlineData(CodexId, false)]
+    [InlineData(ClaudeId, true)]
+    [InlineData(CodexId, true)]
+    public async Task An_urgent_lane_handoff_ignores_output_and_spinner_redraws_outside_the_unchanged_composer(string id, bool afterTyping)
+    {
+        Fixture.Append(rollout, Codex.Event(new { type = "task_started" }, second++));
+        await source.RefreshAsync();
+        Assert.Equal(SessionStatus.Working, source.Get(id)!.Status);
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        void Redraw()
+        {
+            console.Rows[2] = "Unrelated output quotes: Enter to confirm / Would you like to review";
+            console.Rows[^1] += " · spinner changed";
+        }
+        if (!afterTyping) { console.BeforeInject = Redraw; }
+        var frame = "reserved urgent message"; var typed = ""; var reserved = 0;
+        console.OnInject = plan =>
+        {
+            typed += Typed(plan);
+            console.Rows = id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
+            if (plan.Sends.Any(s => s.Submit != SubmitKey.None))
+            { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(frame) : CodexPrompt(frame)); }
+            else if (afterTyping) { console.BeforeInject = Redraw; }
+        };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(),
+            Text = frame, RequireEmptyBox = true, StillCurrent = () => true,
+            HandoffText = () => { reserved++; return frame; } }, Peer);
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(1, reserved);
+        Assert.Equal(frame, typed);
+        Assert.Equal(2, console.Plans.Count);
+    }
+
+    [Theory]
+    [InlineData(ClaudeId, false)]
+    [InlineData(CodexId, false)]
+    [InlineData(ClaudeId, true)]
+    [InlineData(CodexId, true)]
+    [InlineData(ClaudeId, false, "raw-turn")]
+    [InlineData(CodexId, false, "raw-turn")]
+    [InlineData(ClaudeId, true, "raw-turn")]
+    [InlineData(CodexId, true, "raw-turn")]
+    [InlineData(ClaudeId, true, "wrapped-draft")]
+    [InlineData(CodexId, true, "wrapped-draft")]
+    [InlineData(CodexId, false, "empty-footer")]
+    public async Task A_lane_handoff_blocks_dialogs_turns_and_input_boundary_changes_before_any_write(string id, bool afterTyping, string change = "dialog")
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        void Dialog()
+        {
+            if (change == "wrapped-draft") { console.Rows[id == ClaudeId ? 6 : 5] = "unexpected wrapped draft"; }
+            else { console.Rows[^1] = change == "raw-turn" ? "eSc To InTeRrUpT" : change == "empty-footer" ? "spinner without empty-box evidence" : "eNtEr To CoNfIrM · eSc To CaNcEl"; }
+        }
+        if (!afterTyping) { console.BeforeInject = Dialog; }
+        console.OnInject = plan =>
+        {
+            console.Rows = id == ClaudeId ? ClaudeIdle(Typed(plan)) : CodexIdle(Typed(plan));
+            console.BeforeInject = Dialog;
+        };
+        var frame = id == ClaudeId ? "Please test Enter to confirm" : "Would you like to review this change?";
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame };
+        var service = Replier();
+        var result = await service.ReplyAsync(request, Peer);
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(afterTyping ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.Equal(SubmitKey.None, s.Submit));
+        Assert.Equal(afterTyping ? 1 : 0, console.Plans.Count);
+        Assert.Equal(result, await service.ReplyAsync(request, Peer));
+        Assert.Equal(afterTyping ? 1 : 0, console.Plans.Count);
+    }
+
+    [Theory]
     [InlineData(ClaudeId, true)]
     [InlineData(CodexId, true)]
     [InlineData(ClaudeId, false)]
@@ -785,6 +888,8 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
     [Theory]
     [InlineData(ClaudeId, "authority", true)]
     [InlineData(CodexId, "authority", true)]
+    [InlineData(ClaudeId, "generation", true)]
+    [InlineData(CodexId, "generation", true)]
     [InlineData(ClaudeId, "dialog", true)]
     [InlineData(CodexId, "dialog", true)]
     [InlineData(ClaudeId, "turn", true)]

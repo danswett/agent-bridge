@@ -317,6 +317,14 @@ that space trimmed away, every Claude reply read as a box that had changed and w
   of several placeholders). An approval's first option also starts `›`, but has no such
   footer and ends "Press enter to confirm or esc to cancel".
 
+Journaled lane handoffs hold only the composer and its closing separator exactly.
+Rows from the composer down get case-insensitive dialog checks and, when idle is required,
+interrupt/stop checks, so unrelated output and spinner redraws do not reject a reserved
+handoff. Only input matching the exact reserved prefix (apart from wrapping whitespace)
+is excluded from dialog scanning; borders, labels and surrounding rows remain guarded
+before every write and final submit. Authority, account, process incarnation and turn
+fences remain, and an uncertain handoff never retries Enter or replays text.
+
 Otherwise the reply is `refused` ("input box is not on its screen", for Codex "already
 typed in Codex's input box", or a box holding a command), and nothing is typed.
 
