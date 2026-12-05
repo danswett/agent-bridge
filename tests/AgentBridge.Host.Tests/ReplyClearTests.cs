@@ -189,7 +189,7 @@ public sealed class ReplyClearTests
         var result = await h.Replier.ReplyAsync(request);
         Assert.Equal(beforeSubmit ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused, result.Outcome);
         Assert.Equal(result, await h.Replier.ReplyAsync(request));
-        Assert.Equal(0, h.Replies); Assert.Equal(1, h.Attempts);
+        Assert.Equal(0, h.Replies); Assert.Equal(beforeSubmit ? 2 : 1, h.Attempts);
     }
 
     [Theory]
@@ -216,7 +216,7 @@ public sealed class ReplyClearTests
         Assert.Equal(expected == AnswerOutcome.Delivered ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed,
             lane.Offer(id, Id, sender, "one handoff", () => true).State);
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Id));
-        Assert.Equal(1, h.Attempts);
+        Assert.Equal(2, h.Attempts);
         Assert.DoesNotContain("allowBackgroundWait", JsonSerializer.Serialize(BackgroundRequest(h), ProtocolJson.Options));
     }
 
@@ -273,7 +273,7 @@ public sealed class ReplyClearTests
         var result = await h.Replier.ReplyAsync(request);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Equal(result, await h.Replier.ReplyAsync(request));
-        Assert.Equal(1, h.Attempts);
+        Assert.Equal(2, h.Attempts);
         Assert.Equal(0, h.Replies);
         Assert.Equal("one background-wait handoff", Assert.Single(h.EmittedText));
     }
@@ -832,7 +832,7 @@ public sealed class ReplyClearTests
                     || (send.Checks ?? []).Any(c => !c.Passes(rows)))
                     return wrote ? new(InjectionStatus.Interrupted, WorkerInjector.ScreenChangedPartway)
                         : new(InjectionStatus.NothingTyped, "screen-changed");
-                if (!plan.Sends.Any(s => s.Enter))
+                if (send.Text == "\u001b[1;5F\u0015")
                 {
                     Assert.Equal("\u001b[1;5F\u0015", Assert.Single(plan.Sends).Text);
                     Clears++;
@@ -841,12 +841,16 @@ public sealed class ReplyClearTests
                 }
                 else
                 {
-                    Assert.Equal("", Draft);
-                    if (send.Text.Length > 0) EmittedText.Add(send.Text);
+                    if (send.Text.Length > 0)
+                    {
+                        Assert.Equal("", Draft);
+                        Draft += send.Text; EmittedText.Add(send.Text);
+                    }
                     if (send.Enter)
                     {
                         Replies++;
-                        if (RecordPrompt) Fixture.Append(events, Copilot.User(plan.Sends[0].Text, 10, agentId: HelperPrompt ? "helper" : null));
+                        if (RecordPrompt) Fixture.Append(events, Copilot.User(Draft, 10, agentId: HelperPrompt ? "helper" : null));
+                        Draft = "";
                     }
                 }
                 wrote = true;
