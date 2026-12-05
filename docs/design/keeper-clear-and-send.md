@@ -132,9 +132,9 @@ person's account, using a currently pinned approved person device with an
 enrolled recovery-recipient key or an authorized person-device key rotation.
 A keeper
 credential, role holder or enrolling device alone is not retrieval authority.
-The result must remain retrievable through that channel even without a
-connected view at deletion time. This retention and
-retrieval seam is missing today and must ship before enabling keeper clearing.
+The person device retrieves directly from the relay, never through a host.
+No connected view is required at deletion. This retention/retrieval seam is
+missing today and must ship before enabling keeper clearing.
 The receiving host's disk must not be the only copy of the draft, its locator
 or its decryption material. At enrollment, obtain a durable person-device
 acknowledgement of recovery-recipient key custody through the authenticated
@@ -336,19 +336,19 @@ Land inert layers first; no slice enables recovery through a partial contract.
    restart and permanent node-loss recovery, missing key acknowledgement,
    interrupted commit and unsupported wrapping/overlength refusal.
 7. **Person retrieval route, 200-300 WHOLE.** New
-   `src/AgentBridge.Host/KeeperClearRecoveryApi.cs` and
-   `tests/AgentBridge.Host.Tests/KeeperClearRecoveryApiTests.cs`; existing
-   `src/AgentBridge.Host/SessionService.cs`,
-   `src/AgentBridge.Protocol/Sessions.cs` and
-   `docs/protocol/v1-sessions.md`. Add the authenticated person-only relay
-   request/result contract and its vectors in
+   `src/AgentBridge.Relay/KeeperClearRecoveryApi.cs`,
+   `src/AgentBridge.Transport/KeeperClearRecoveryClient.cs` and
+   `tests/AgentBridge.Transport.Tests/KeeperClearRecoveryTests.cs`; existing
+   `src/AgentBridge.Protocol/Sessions.cs`, `docs/protocol/v1-sessions.md`,
    `docs/protocol/vectors/sessions.json`, with
    `tests/AgentBridge.Protocol.Tests/ProtocolVectors.cs`.
-   Also expose person-authorized reconciliation/release of the activation block:
-   require retrieved escrow and host proof no injector/handoff can still act,
-   using slice 9's disposition checks; until slice 9 lands, release refuses.
-   Separately authorize retired-node escrow release with person retirement,
-   enrollment revocation and relay fencing; never lift the old activation block.
+   Own person-device-to-relay retrieve/rotate/release messages and handlers.
+   An existing authorized recipient unwraps/re-wraps the escrow key on its device.
+   Commit re-wrapped keys only after the new recipient's custody acknowledgement.
+   Activation-block release requires retrieved escrow and host proof no
+   injector/handoff can act; until slice 9's disposition checks land, refuse.
+   Retired-node escrow release requires person retirement, enrollment revocation
+   and relay fencing; never lift the old activation block or authorize replay.
    Test keeper denial, guessed attempt IDs, current person-device checks,
    same-account recovery after keeper revocation or permanent receiving-node loss,
    missing/departed recovery recipient, authorized key rotation, expiry suspension,
