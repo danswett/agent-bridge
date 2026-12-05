@@ -12,7 +12,10 @@ public sealed class NativeSource : IBootstrapSource
     {
         try
         {
-            return Process.Start(new ProcessStartInfo("gh", ["api", path])
+            var gh = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+                .Select(p => p.Trim('"')).Where(Path.IsPathFullyQualified).Select(p => Path.Combine(p, "gh.exe"))
+                .FirstOrDefault(File.Exists) ?? throw new BootstrapRefusal("transport");
+            return Process.Start(new ProcessStartInfo(gh, ["api", path])
             { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false })
                 ?? throw new BootstrapRefusal("transport");
         }

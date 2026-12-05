@@ -29,6 +29,7 @@ public class QualityBootstrapTests
         public void Download(string path, string destination)
         {
             Downloads++;
+            if (scenario == "corrupt") { File.WriteAllBytes(destination, [0, 1, 2]); return; }
             using var archive = ZipFile.Open(destination, ZipArchiveMode.Create);
             byte[] bytes = [1, 2, 3];
             using (var writer = new StreamWriter(archive.CreateEntry("SHA256").Open()))
@@ -59,6 +60,7 @@ public class QualityBootstrapTests
     [InlineData("public-trust", "publisher")]
     [InlineData("commit", "commit")]
     [InlineData("extra", "contents")]
+    [InlineData("corrupt", "contents")]
     public void Downloads_are_exposed_only_after_every_trust_check(string scenario, string? cause)
     {
         var root = Fixture.ScratchFolder();
@@ -81,7 +83,7 @@ public class QualityBootstrapTests
     public void Invalid_publisher_input_is_rejected_before_provider_access()
     {
         var source = new Fake("valid");
-        Assert.Equal("input", Assert.Throws<BootstrapRefusal>(() =>
+        Assert.Equal("publisher", Assert.Throws<BootstrapRefusal>(() =>
             Bootstrap.Get(source, "owner/repo", Commit, Bootstrap.PublicTrust, Path.GetTempPath())).Cause);
         Assert.Equal(0, source.Downloads);
     }
@@ -92,6 +94,9 @@ public class QualityBootstrapTests
     [InlineData("hash", "false", 1, false)]
     [InlineData("missing", "true", 0, false)]
     [InlineData("hash", "true", 0, false)]
+    [InlineData("corrupt", "false", 1, false)]
+    [InlineData("corrupt", "true", 0, false)]
+    [InlineData("pin", "true", 0, false)]
     [InlineData("valid", "invalid", 1, false)]
     public void Caller_outputs_and_exit_preserve_strict_and_exact_source_fallback_policy(string scenario, string allowBuild, int code, bool exposed)
     {
@@ -104,7 +109,7 @@ public class QualityBootstrapTests
                 ["RUNNER_ARCH"] = "X64",
                 ["GITHUB_REPOSITORY"] = "owner/repo",
                 ["QUALITY_COMMIT"] = Commit,
-                ["QUALITY_EKU"] = Pin,
+                ["QUALITY_EKU"] = scenario == "pin" ? "" : Pin,
                 ["RUNNER_TEMP"] = root,
                 ["QUALITY_ALLOW_BUILD"] = allowBuild,
                 ["GITHUB_OUTPUT"] = Path.Combine(root, "output"),
@@ -114,7 +119,7 @@ public class QualityBootstrapTests
             Assert.Equal(code, BootstrapProgram.Run(new Fake(scenario), name => inputs.GetValueOrDefault(name), error, true));
             Assert.Equal(exposed, File.Exists(inputs["GITHUB_OUTPUT"]));
             Assert.Equal(exposed, File.Exists(inputs["GITHUB_PATH"]));
-            if (scenario != "valid") Assert.Contains("cause=" + scenario, error.ToString(), StringComparison.Ordinal);
+            if (scenario != "valid") Assert.Contains("cause=" + (scenario == "corrupt" ? "contents" : scenario == "pin" ? "publisher" : scenario), error.ToString(), StringComparison.Ordinal);
         }
         finally { Directory.Delete(root, recursive: true); }
     }

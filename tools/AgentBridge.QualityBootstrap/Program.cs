@@ -14,7 +14,8 @@ internal static class BootstrapProgram
         {
             if (!windowsX64 || Env("RUNNER_OS") != "Windows" || Env("RUNNER_ARCH") != "X64")
                 throw new BootstrapRefusal("platform");
-            if (allowBuild is not ("true" or "false")) throw new BootstrapRefusal("input");
+            if (allowBuild is not ("true" or "false") || !Path.IsPathFullyQualified(Env("GITHUB_OUTPUT")) ||
+                !Path.IsPathFullyQualified(Env("GITHUB_PATH"))) throw new BootstrapRefusal("input");
             string payload;
             try
             {

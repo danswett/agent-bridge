@@ -25,7 +25,6 @@ public static class Bootstrap
         if (!Regex.IsMatch(repository, @"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z") ||
             repository.Split('/').Any(p => p is "." or "..") ||
             !Regex.IsMatch(commit, @"\A[0-9a-f]{40}\z") ||
-            !Regex.IsMatch(pin, @"\A1\.3\.6\.1\.4\.1\.311\.97(\.[0-9]+){4}\z") ||
             !Path.IsPathFullyQualified(temp) || temp.IndexOfAny(['\r', '\n']) >= 0)
             throw new BootstrapRefusal("input");
         var directory = Path.Combine(temp, "quality-" + Guid.NewGuid());
@@ -33,6 +32,8 @@ public static class Bootstrap
         Directory.CreateDirectory(directory);
         try
         {
+            if (!Regex.IsMatch(pin, @"\A1\.3\.6\.1\.4\.1\.311\.97(\.[0-9]+){4}\z"))
+                throw new BootstrapRefusal("publisher");
             var name = "quality-win-x64-" + commit;
             using var artifacts = source.Read($"repos/{repository}/actions/artifacts?name={name}&per_page=100");
             var matches = artifacts.RootElement.GetProperty("artifacts").EnumerateArray()
@@ -78,6 +79,7 @@ public static class Bootstrap
             accepted = true;
             return payload;
         }
+        catch (InvalidDataException) { throw new BootstrapRefusal("contents"); }
         catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or OverflowException)
         { throw new BootstrapRefusal("metadata"); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
