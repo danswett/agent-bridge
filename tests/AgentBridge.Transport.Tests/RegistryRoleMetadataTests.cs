@@ -85,6 +85,6 @@ public sealed class RegistryRoleMetadataTests
     {
         Assert.Equal("bad-record", RosterFields.Check(Record(Metadata.Insert(1, new string(' ', 1024))), "machine", out _, out _, out _));
         var registry = new SessionRegistry(TimeProvider.System);
-        Assert.Equal("too-large", registry.Put("account-a", "machine", Record(Metadata.Insert(1, new string(' ', 16 * 1024)))));
+        Assert.Equal("too-large", registry.Put("account-a", "machine", Record(Metadata.Insert(1, new string(' ', RosterFields.MaxRecordBytes)))));
     }
 }
