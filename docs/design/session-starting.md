@@ -113,8 +113,17 @@ are protocol errors and produce Unknown, never effects or a replacement launch.
 | `dismissed`, `withdrawn`, with never-ready proof | Closed, with the actual person/origin action named |
 | `closedUnconfirmed`, unreadable readback or unavailable fields | Unknown, even with closed=true; unknown readiness history is not failure or retry proof |
 | Native `started`, `waiting-on-person` | Ready only with matching positive ready evidence; otherwise Starting, or Needs you for the retained question |
-| Native `pending`, `failed restarted` or `failed abort-unverified` | Starting only for a fresh verified starting record; otherwise Unknown, preserving claims |
+| Native live `queued`, `starting`, `following` | Starting; queued is a request-keyed card, not yet a reply target. Matching positive readiness or question evidence advances the bound execution to Ready or Needs you |
+| Native `pending` response | Use its named live state only with fresh coherent facts; a lost answer or missing state gives Unknown, never permission to relaunch |
+| Native `failed restarted` or `failed abort-unverified` receipt | Unknown until exact startup reconciliation; fresh matched execution facts then restore Starting, Ready or Needs you without rewriting the failed receipt |
 | Native `refused`, `failed queue-timeout`, or verified never-ready tree exit/abort | Not started only with positive no-start or closure/history proof; otherwise Unknown |
+
+Native live state and immutable command receipts are distinct under
+[native-launcher sections 4.1-4.3](native-launcher.md#41-durable-host-launch-queue-2743).
+Recovery requires its S4/S5 exact process-tree reconciliation and S6 lifecycle
+binding, not a matching title or reused PID. A recovered ready execution may
+leave Unknown even while its original failed receipt remains failed. A current
+question wins over readiness; missing evidence preserves claims and reservations.
 
 The native launcher's approved startup abort is its separate host-owned safety
 path, not an action caused by these display thresholds. Its question/turn checks,
@@ -207,15 +216,42 @@ performs every normal gate again, immediately before typing. The host's own fres
 checks win a race with a newly drawn trust question, occupied composer or kill
 switch. A refusal does not bypass a gate or clear someone else's draft.
 
+**Prerequisite B, proposed activation-bound reply command:** today's
+[ReplyRequest](../../src/AgentBridge.Protocol/Sessions.cs) carries a session ID,
+not the sender's expected activation.
+[ReplyService](../../src/AgentBridge.Host.Delivery/ReplyService.cs) resolves that
+ID's current process; its existing gates cannot prevent an old draft reaching a
+replacement between the client's Ready check and receipt at the host.
+Both drains require a negotiated command binding the canonical session ID,
+expected activation identity, stable request UUID and exact content. Local pipe
+and authenticated person-relay ingress must preserve that binding. The receiver
+validates the expected activation before any typing claim or outcome-cache
+lookup and revalidates the same execution immediately before any key can go.
+Missing, stale or mismatched identity refuses before keys; never substitute the
+current activation or disclose a replacement's cached outcome. A change after
+possible key handoff remains uncertain, never proven no-send. An older host or
+unnegotiated command pauses automatic dispatch, with no legacy-command fallback;
+existing manually initiated reply behavior stays under its existing gates.
+
 Allocate one stable request UUID before the first handoff, with exact content and
 target; preserve it across transports and safe retries. After a proven no-key
 release, the receiver alone may reacquire that same key with a new generation
 and generation-scoped outcome cache. Never mint a UUID to escape a stored outcome.
 Editing after a settled no-key attempt requires an explicit new draft identity,
 not reuse with different bytes. Reconnect never creates another attempt.
-The [deduplication contract](reply-deduplication.md) cuts 1a, 1b, 2, 3 and applicable
-4 must be implemented and tested before this drain ships. They are not a shipped
-claim/receipt capability merely because their design is accepted.
+**Prerequisite D:** implement and test the
+[deduplication contract](reply-deduplication.md) cuts 1a, 1b, 2, 3 and applicable 4,
+plus local and person-relay `session.reply` integration with that same claim
+authority. The cited cuts cover Lite and HA, not the clients'
+[SessionService reply ingress](../../src/AgentBridge.Host/SessionService.cs).
+Its UUID outcome cache can return an earlier Starting refusal instead of rechecking readiness.
+Both client routes must acquire, complete and release matching shared generations,
+scope outcome memory to canonical session and claim generation, and retain the
+activation/content binding on duplicate comparison. Only proven NoKeysSent may
+release; reacquiring the same UUID gets a new generation and reruns fresh gates,
+never the previous generation's refusal. Cross-route races must yield one claim,
+and stale completion/release must not affect its successor. Both drains wait for
+B and all of D; accepted designs alone are not shipped claim/receipt capabilities.
 The new starting-refusal path must prove and preserve NoKeysSent through every
 conversion before it can release a claim. A fixed reason code alone is not proof.
 
@@ -290,6 +326,11 @@ load test or owner-machine experiment is needed. Required acceptance includes
 all launch paths, activity without current safe input, open subagent questions,
 late readiness, stale/reordered observations, activation changes, older hosts,
 reconnect and two-tab races, store failure, uncertain handoff, and reduced motion.
+For both local and person-relay `session.reply`, test replacement after Ready,
+before claim/cache lookup and during an in-flight delivery before typing: no
+old draft reaches the replacement. Test Starting/NoKeysSent release followed by
+same-UUID Ready reacquisition, generation-scoped cache results, cross-route races
+and stale releases; possible keys never permit release or replay.
 
 The following are proposed commissioning units, not ready labels or new grants.
 Estimates are WHOLE additions plus deletions including tests and dependent docs;
@@ -298,7 +339,11 @@ that reservation. Accept the held-draft mechanism, retention/privacy treatment,
 cap and timing choices before commissioning automatic delivery.
 Every cut includes its own transition/failure vectors, not just the final test cut.
 Prerequisite P means the complete pending-launch gate and separately commissioned
-13.6 helpers above; prerequisite D means the implemented dedup cuts above.
+13.6 helpers above. B comprises a negotiated binding contract (200 WHOLE) and
+receiver validation/final-key fencing (300), each with replacement/legacy vectors.
+D includes the dedup cuts above plus separate local `session.reply` integration
+(250) and person-relay integration (250), each with generation/no-key/cache vectors;
+both ingress cuts depend on B and the shared migrated claim ledger.
 Use confirmed delivery, not an unnamed receiver-ordering capability, to advance
 the initial drain. No parallel dispatch from multiple sender devices is promised;
 ordering is the originating device's sequence, not a global order of human input.
@@ -339,10 +384,10 @@ ordering is the originating device's sequence, not a global order of human input
     and per-account OS-lock ownership; test multiple windows/processes.
 19. **PWA attempt journal, 250; D, 16:** persist UUID/content/intent before handoff;
     test crash boundaries, same-ID generation release and uncertain recovery.
-20. **PWA gated drain, 300; 1, 10, 19, accepted automatic delivery:** sequential
+20. **PWA gated drain, 300; B, D, 1, 10, 19, accepted automatic delivery:** sequential
     fresh-gated delivery; test final refusals, trust races and lost acknowledgements.
 21. **Windows attempt journal, 250; D, 18:** same intent/generation/crash vectors.
-22. **Windows gated drain, 300; 1, 12, 21, accepted automatic delivery:** same
+22. **Windows gated drain, 300; B, D, 1, 12, 21, accepted automatic delivery:** same
     sequential gate/refusal/receipt vectors and no new receiver queue.
 23. **Optional receipt resolution, 250; 19, 21, implemented 3926/3875:** read-only
     result lookup; test unknown after restart and no resend on missing results.
