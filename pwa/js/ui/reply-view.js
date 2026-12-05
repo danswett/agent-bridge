@@ -411,7 +411,9 @@ export class ReplyBox {
     const text = e.input.value;
     const n = utf8Bytes(text);
     const over = n > ReplyLimits.text;
-    e.bytes.textContent = n > ReplyLimits.text * 0.75 ? `${over ? 'Too long: ' : ''}${kib(n)} of ${ReplyLimits.text / 1024} KiB` : '';
+    const bytes = n > ReplyLimits.text * 0.75 ? `${over ? 'Too long: ' : ''}${kib(n)} of ${ReplyLimits.text / 1024} KiB` : '';
+    // Replacing an identical notice invalidates layout before the phone measures its editor.
+    if (e.bytes.textContent !== bytes) { e.bytes.textContent = bytes; }
     e.bytes.classList.toggle('over', over);
     if (over) { e.input.setAttribute('aria-invalid', 'true'); } else { e.input.removeAttribute('aria-invalid'); }
     e.hint.hidden = !/[\r\n\u2028\u2029]/.test(text);

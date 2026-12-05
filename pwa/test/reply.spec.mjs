@@ -153,6 +153,36 @@ test.describe('on a phone', () => {
     expect(await log(page)).toEqual([]);
   });
 
+  test('typing and streaming keep an unchanged byte notice without relaying out its text', async ({ page }) => {
+    await openDemo(page);
+    const reply = box(page, IDLE);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('x'.repeat(13000));
+    const bytes = reply.locator('.bytes');
+    await expect(bytes).toHaveText('12.7 KiB of 16 KiB');
+    await bytes.evaluate((el) => {
+      window.byteNoticeChanges = 0;
+      new MutationObserver((records) => { window.byteNoticeChanges += records.length; })
+        .observe(el, { childList: true, characterData: true, subtree: true });
+    });
+    await input.evaluate((el) => el.setSelectionRange(el.value.length, el.value.length));
+    await input.pressSequentially('a');
+    await page.evaluate(({ id, t }) => {
+      const d = window.agentBridgeDemo;
+      d.upsert({ ...d.host.get(id), updatedAt: t, activity: { response: 'A streaming update' } });
+    }, { id: IDLE, t: later() });
+    expect(await page.evaluate(() => window.byteNoticeChanges)).toBe(0);
+    await expect(input).toHaveValue(`${'x'.repeat(13000)}a`);
+    await input.fill('x'.repeat(13100));
+    await expect(bytes).toHaveText('12.8 KiB of 16 KiB');
+    await input.fill('x'.repeat(16400));
+    await expect(bytes).toHaveText('Too long: 16.0 KiB of 16 KiB');
+    await expect(input).toHaveAttribute('aria-invalid', 'true');
+    await input.fill('short');
+    await expect(bytes).toHaveText('');
+    await expect(input).not.toHaveAttribute('aria-invalid', 'true');
+  });
+
   for (const event of ['visibilitychange', 'pagehide']) {
     test(`${event} blurs the composer without losing its draft or refocusing on return`, async ({ page }) => {
       await openDemo(page);

@@ -660,6 +660,22 @@ span in a sentence this way, and NEL and the separators in prose.
 
 ## Tests
 
+`test/typing-perf.spec.mjs` measures 16 real compose keystrokes with a 500-turn fake
+session (104 turns rendered), 24 other sessions, a 60,000-character draft and 120 ms
+stream updates. Windows, iPad and phone viewport profiles run in Chromium and WebKit.
+Each keydown is timed through its input handler and a task queued by the next animation
+frame (after a rendering opportunity, not proof of when pixels reach a physical display).
+Idle frame intervals and a two-frame upper bound are also reported: waiting an extra
+frame would charge a slow host's frame interval twice even when typing does no work.
+The JSON attachment reports p50/p95/max, input-handler maximum, and compose layout-read
+and encoding costs; p95, max and input maximum must each stay below 100 ms.
+Run a focused check with `npx playwright test typing-perf.spec.mjs --workers=1`.
+This fake-browser check is not real-device or all-platform qualification for
+[#2736](https://github.com/danswett/agent-bridge/issues/2736).
+The first measured fix keeps an identical byte notice's text node instead of replacing
+it before every phone-editor measurement; byte thresholds, validation and the three-to-six
+line sizing in [ui.md §6.5](../docs/design/ui.md#65-reply-box) are unchanged.
+
 Groups overlays (#2074) use `openSheet` in `js/ui/sheet.js`: `title`, DOM `content`
 and optional pinned `footer`, `kind` (`sheet`, `menu`, `form`, `alert`) and `anchor`.
 It returns `{ dialog, close }`; Cancel and Escape also close it and restore focus.
