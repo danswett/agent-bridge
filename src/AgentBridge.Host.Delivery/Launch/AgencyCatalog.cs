@@ -13,9 +13,10 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     readonly TimeProvider time = time ?? TimeProvider.System;
     readonly SemaphoreSlim gate = new(1, 1);
     readonly Action<string> log = log ?? (_ => { });
-    // The last scan that worked, and whether a background scan is running or must run again.
+    // The newest-started scan that worked, and whether a background scan must run again.
     readonly object scanLock = new();
     (string Exe, IReadOnlyList<ResumeEntry> Entries)? scanned;
+    long nextScan, publishedScan;
     bool scanning, again;
     (string Exe, DateTimeOffset At, IReadOnlyList<string>? Names)? profiles;
     // When a scan was last waited for with a list to answer with after it.
@@ -52,7 +53,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         try
         {
             if (asked is { } a && a.Exe == agency && time.GetUtcNow() - a.At < TimeSpan.FromMinutes(1) && Held(agency) is { } kept) { return kept; }
-            if (await ScanAsync(agency, ct) is { } found) { lock (scanLock) { scanned = (agency, found); } }
+            await ScanAsync(agency, ct);
             if (Held(agency) is not { } entries) { return []; }
             asked = (agency, time.GetUtcNow());
             return entries;
@@ -95,10 +96,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             {
                 try
                 {
-                    if (await ScanAsync(agency, CancellationToken.None) is { } found)
-                    {
-                        lock (scanLock) { scanned = (agency, found); }
-                    }
+                    await ScanAsync(agency, CancellationToken.None);
                 }
                 catch (Exception e) { log($"launch.options: sessions scan failed: {e.GetType().Name}"); }
                 lock (scanLock)
@@ -111,17 +109,28 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         });
     }
 
-    // One `hub list-local-sessions` run, or null when it timed out or failed, so that a good list
-    // already held is kept. Counts and milliseconds only in the log.
-    async Task<IReadOnlyList<ResumeEntry>?> ScanAsync(string agency, CancellationToken ct)
+    // Both scan paths publish here: a slower earlier scan must not resurrect dropped sessions.
+    // Failed scans keep the last good list. Counts and milliseconds only in the log.
+    async Task ScanAsync(string agency, CancellationToken ct)
     {
+        var scan = Interlocked.Increment(ref nextScan);
         var started = time.GetTimestamp();
         var r = await runner.RunAsync(agency, ["hub", "list-local-sessions", "--json"], TimeSpan.FromSeconds(20), ct);
         var ms = (long)time.GetElapsedTime(started).TotalMilliseconds;
         var ok = r.Ran && !r.TimedOut && r.ExitCode == 0;
         var entries = ok ? ParseSessions(r.Output) : null;
         log($"launch.options: sessions scan {(ok ? $"found {entries!.Count}" : r.TimedOut ? "timed out" : "failed")} in {ms} ms (limit 20000 ms)");
-        return entries;
+        if (entries is not null)
+        {
+            lock (scanLock)
+            {
+                if (scan > publishedScan)
+                {
+                    scanned = (agency, entries);
+                    publishedScan = scan;
+                }
+            }
+        }
     }
 
     // A "Profiles:" heading, then one indented name a line; anything with a colon is not a name
