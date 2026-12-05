@@ -246,6 +246,9 @@ A host also tells the relay its sessions so one read gives an agent the whole ac
 * **Same account only; memory only.** Records are never logged, never in the roster blob, and
   are dropped when the host's socket closes. `online` is false, and `record` null, when the host
   is gone or has sent nothing for 60 seconds.
+  On an expired read, relay memory erases the session JSON but retains ordering, last-seen
+  and completeness metadata; an internal `truncated`-only projection preserves conservative
+  public counts. This projection is never a live record or a wire payload.
 
 * **`registry-subscribe`** (any device, no reply): from then until the socket closes, the relay sends that
   socket one `registry-changed` frame per change, for its own account only. A client that wants the

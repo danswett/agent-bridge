@@ -122,7 +122,7 @@ public static class RosterFields
 // from its next snapshot, so the relay's restart or a machine's leaving leaves no session behind.
 public sealed class SessionRegistry(TimeProvider time)
 {
-    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string Json, bool Announced = false);
+    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string Json, bool Truncated, bool Announced = false);
     readonly ConcurrentDictionary<(string Account, string Machine), Held> held = new();
 
     // Null when kept, else why not: too-large, bad-record, or stale (not newer than what is held).
@@ -134,7 +134,7 @@ public sealed class SessionRegistry(TimeProvider time)
         var key = (account, machine);
         while (true)
         {
-            var next = new Held(epoch, seq, at, time.GetUtcNow(), json);
+            var next = new Held(epoch, seq, at, time.GetUtcNow(), json, record.GetProperty("truncated").GetBoolean());
             if (!held.TryGetValue(key, out var old))
             {
                 if (held.TryAdd(key, next)) { return null; }
@@ -171,6 +171,13 @@ public sealed class SessionRegistry(TimeProvider time)
     {
         var now = time.GetUtcNow();
         return [.. held.Where(h => h.Key.Account == account)
-            .Select(h => (h.Key.Machine, h.Value.Json, h.Value.ReceivedAt, now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow))];
+            .Select(h =>
+            {
+                var fresh = now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow;
+                // Keep only completeness and ordering metadata after expiry, never session payloads.
+                var json = fresh ? h.Value.Json : h.Value.Truncated ? """{"truncated":true}""" : """{"truncated":false}""";
+                if (!fresh && h.Value.Json != json) { held.TryUpdate(h.Key, h.Value with { Json = json }, h.Value); }
+                return (h.Key.Machine, json, h.Value.ReceivedAt, fresh);
+            })];
     }
 }
