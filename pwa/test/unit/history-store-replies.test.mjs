@@ -59,60 +59,6 @@ test('id-less streaming updates stay in one part', async (t) => {
   assert.equal(currentReply(store.get('h', ID), last), 'Partial answer');
 });
 
-// #4245 (#2667, #3649): the host sends no id for a reply it cannot identify, so two such replies in a row were one live slot and the second rewrote the
-// first. responseRef is the host saying, not the text, whether a reply is a new one; used only when present, so an older host behaves as before.
-const sayRef = (responseId, response, responseRef) => readSession({
-  id: ID, agent: 'claude', activity: { turn: turn(6), responseTurn: turn(6), ...(responseId ? { responseId } : {}), ...(responseRef ? { responseRef } : {}), response, userMessage: 'Question' },
-});
-
-test('with a response ref two id-less replies are two parts, and the second still grows in place', async (t) => {
-  const { store } = await setup(t);
-  await store.open('h', ID);
-  store.live('h', sayRef(null, 'First reply.', 'r1'));
-  store.live('h', sayRef(null, 'Second reply, after the tools.', 'r2'));
-  assert.deepEqual(replyTexts(store), ['First reply.', 'Second reply, after the tools.']);
-  store.live('h', sayRef(null, 'Second reply, after the tools. And a little more.', 'r2'));
-  assert.deepEqual(replyTexts(store), ['First reply.', 'Second reply, after the tools. And a little more.']);
-  assert.equal(new Set(shownParts(store.get('h', ID).turns.at(-1)).filter((p) => p.kind === 'response').map((p) => p.id)).size, 2);
-});
-
-// #4333 review P1: the same words with a different ref are two replies on both clients (the Windows client used to restate a live part by its words).
-test('two id-less replies with the same words and different refs are two parts, and the same ref is one', async (t) => {
-  const { store } = await setup(t);
-  await store.open('h', ID);
-  store.live('h', sayRef(null, 'Done.', 'r1'));
-  store.live('h', sayRef(null, 'Done.', 'r2'));
-  assert.deepEqual(replyTexts(store), ['Done.', 'Done.']);
-  store.live('h', sayRef(null, 'Done.', 'r2'));
-  assert.deepEqual(replyTexts(store), ['Done.', 'Done.']);
-});
-test('without a response ref an id-less reply is the legacy single slot, as before', async (t) => {
-  const { store } = await setup(t);
-  await store.open('h', ID);
-  store.live('h', sayRef(null, 'Partial'));
-  store.live('h', sayRef(null, 'Complete answer'));
-  assert.deepEqual(replyTexts(store), ['Complete answer']);
-});
-
-test('a response ref changes nothing for a reply that has an id', async (t) => {
-  const { store } = await setup(t);
-  await store.open('h', ID);
-  store.live('h', sayRef('a', 'one', 'r1'));
-  store.live('h', sayRef('a', 'one two', 'r2'));
-  assert.deepEqual(replyTexts(store), ['one two']);
-  store.live('h', sayRef('b', 'Another', 'r2'));
-  assert.deepEqual(replyTexts(store), ['one two', 'Another']);
-});
-
-test('a live part seen without a ref is updated by the first reply that has one, and then a new ref is a new part', async (t) => {
-  const { store } = await setup(t);
-  await store.open('h', ID);
-  store.live('h', sayRef(null, 'First reply, as an older host said it.'));
-  store.live('h', sayRef(null, 'First reply, as an older host said it. More.', 'r1'));
-  assert.deepEqual(replyTexts(store), ['First reply, as an older host said it. More.']);
-  store.live('h', sayRef(null, 'A different reply.', 'r2'));
-  assert.deepEqual(replyTexts(store), ['First reply, as an older host said it. More.', 'A different reply.']);
-});
 test('the same id updates one part', async (t) => {
   const { store } = await setup(t);
   await store.open('h', ID);
@@ -151,22 +97,20 @@ test('a stored part that follows an id-less live reply stays deferred in the liv
   await store.open('h', ID);
   assert.equal(currentReply(store.get('h', ID), live), 'Live words.');
 });
-test('a stored page adopts ref-only replies without losing the live cutoff or duplicating replayed updates', async () => {
-  const { store, page } = await refPages();
-  store.live('h', sayRef(null, 'Same reply.', 'r1'));
-  const live = sayRef(null, 'Same reply.', 'r2');
-  store.live('h', live);
-  page([['a', 'Same reply.'], ['b', 'Same reply.'], ['c', 'Deferred reply.']]);
+test('a stored page replaces the id-less live parts without duplicating them', async () => {
+  let page = [];
+  const store = new HistoryStore({ current: () => ({ client: {
+    capabilities: [HISTORY.capability],
+    history: async () => readHistoryResult({ turns: page }),
+  } }) });
   await store.open('h', ID);
-  assert.deepEqual(replyTexts(store), ['Same reply.', 'Same reply.', 'Deferred reply.']);
-  assert.equal(currentReply(store.get('h', ID), live), 'Same reply.\n\nSame reply.');
+  store.live('h', saySession('a', 'First reply.'));
+  store.live('h', saySession(null, 'Second reply.'));
+  page = [{ id: turn(6), at: '2026-11-21T22:00:00Z', parts: [['a', 'First reply.'], ['b', 'Second reply.']].map(([id, text]) => ({
+    id, kind: 'response', text, at: '2026-11-21T22:00:01Z',
+  })) }];
   await store.open('h', ID);
-  store.live('h', live);
-  const grown = sayRef(null, 'Same reply. More.', 'r2');
-  store.live('h', grown);
-  assert.equal(currentReply(store.get('h', ID), grown), 'Same reply.\n\nSame reply. More.');
-  for (const ref of ['r3', 'r4']) { store.live('h', sayRef(null, 'Deferred reply.', ref)); }
-  assert.deepEqual(replyTexts(store), ['Same reply.', 'Same reply. More.', 'Deferred reply.', 'Deferred reply.']);
+  assert.deepEqual(replyTexts(store), ['First reply.', 'Second reply.']);
 });
 test('an old hosts missing reply identity keeps the legacy single streaming slot', async (t) => {
   const { store } = await setup(t);
@@ -180,96 +124,6 @@ test('an old hosts missing reply identity keeps the legacy single streaming slot
   assert.equal(currentReply(snapshot, session), 'Complete answer');
   assert.deepEqual(shownParts(snapshot.turns.at(-1)).map((p) => p.text), ['Complete answer']);
 });
-
-async function refPages() {
-  let page = [];
-  let pending = null;
-  const store = new HistoryStore({ current: () => ({ client: {
-    capabilities: [HISTORY.capability],
-    history: async () => { await pending; return readHistoryResult({ turns: page }); },
-  } }) });
-  await store.open('h', ID);
-  return { store, page: (replies) => {
-    page = [{ id: turn(6), at: '2026-11-21T22:00:00Z', parts: replies.map(([id, text]) => ({
-      id, kind: 'response', text, at: '2026-11-21T22:00:01Z',
-    })) }];
-  }, delay: () => {
-    let release;
-    pending = new Promise((resolve) => { release = resolve; });
-    return release;
-  } };
-}
-
-for (const [known, ambiguous] of [[false, false], [true, false], [false, true]]) {
-test(`page adoption aligns only unambiguous replies: predecessor known ${known}, ambiguous ${ambiguous}`, async () => {
-  const { store, page } = await refPages();
-  if (known) { page([['a', 'Done.']]); await store.open('h', ID); }
-  store.live('h', sayRef(null, ambiguous ? 'Done.' : 'First', 'r1'));
-  const live = sayRef(null, 'Done.', 'r2');
-  store.live('h', live);
-  page([['a', 'Done.'], ['b', ambiguous ? 'Done.' : 'First'], ['c', 'Done.'], ['d', 'Deferred']]);
-  await store.open('h', ID);
-  if (ambiguous) {
-    const parts = () => store.get('h', ID).turns.at(-1).parts;
-    assert.ok(parts().filter((p) => ['a', 'b', 'c'].includes(p.id)).every((p) => !p.ref));
-    assert.equal(currentReply(store.get('h', ID), live), 'Done.\n\nDone.\n\nDone.\n\nDeferred\n\nDone.\n\nDone.');
-    store.live('h', sayRef(null, 'Done. More.', 'r2'));
-    assert.equal(parts().find((p) => p.id === 'c').text, 'Done.');
-    assert.equal(parts().find((p) => p.ref === 'r2').text, 'Done. More.');
-    return;
-  }
-  assert.equal(currentReply(store.get('h', ID), live), 'Done.\n\nFirst\n\nDone.');
-  assert.deepEqual(store.get('h', ID).turns.at(-1).parts.map((p) => p.ref), [undefined, 'r1', 'r2', undefined]);
-});
-}
-
-for (const [mode, adopted] of [['new', false], ['new', true], ['prefix', false], ['grow', false], ['grow', true], ['textless', false]]) {
-  test(`a delayed page preserves reply identity, words and order: ${mode}, already adopted ${adopted}`, async () => {
-    const { store, page, delay } = await refPages();
-    if (mode !== 'textless') { store.live('h', sayRef(null, 'First', 'r1')); }
-    if (mode === 'new' || mode === 'grow') { store.live('h', sayRef(null, 'Second', 'r2')); }
-    const replies = mode === 'textless' ? [['empty', null]] : mode === 'prefix' ? [['b', 'First']] : [['b', 'First'], ['c', 'Second']];
-    page(replies);
-    if (adopted) { await store.open('h', ID); }
-    const unseenOlder = mode === 'new' && adopted;
-    if (unseenOlder) { page([['a', 'Done.'], ...replies]); }
-    const release = delay();
-    const loading = store.open('h', ID);
-    await new Promise(setImmediate);
-    const text = mode === 'textless' ? 'First' : mode === 'grow' ? 'Second grows' : unseenOlder ? 'Done.' : 'Second';
-    const reference = mode === 'textless' ? 'r1' : mode === 'new' ? 'r3' : 'r2';
-    const live = sayRef(null, text, reference);
-    store.live('h', live);
-    release();
-    await loading;
-    if (mode === 'textless') { page([['b', 'First']]); await store.open('h', ID); }
-    const expected = mode === 'textless' ? ['First'] : mode === 'prefix' ? ['First', 'Second']
-      : mode === 'grow' ? ['First', 'Second grows'] : unseenOlder ? ['Done.', 'First', 'Second', 'Done.'] : ['First', 'Second', 'Second'];
-    assert.deepEqual(replyTexts(store), expected);
-    assert.equal(currentReply(store.get('h', ID), live), expected.join('\n\n'));
-    if (mode === 'grow') {
-      store.live('h', { ...live, activity: { ...live.activity, response: 'Cut', responseTruncated: true } });
-      assert.deepEqual(replyTexts(store), expected);
-    }
-    if (unseenOlder) {
-      store.live('h', sayRef(null, 'Done. More.', 'r3'));
-      assert.equal(store.get('h', ID).turns.at(-1).parts.find((p) => p.id === 'a').text, 'Done.');
-    }
-    if (mode === 'textless') { assert.equal(store.get('h', ID).turns.at(-1).parts.find((p) => p.id === 'empty')?.ref, undefined); }
-  });
-}
-
-test('a truncated same-ref snapshot cannot replace a complete adopted reply', async () => {
-  const { store, page } = await refPages();
-  const live = sayRef(null, 'Complete', 'r1');
-  store.live('h', live);
-  page([['a', 'Complete']]);
-  await store.open('h', ID);
-  store.live('h', { ...live, activity: { ...live.activity, response: 'Cut', responseTruncated: true } });
-  assert.deepEqual(replyTexts(store), ['Complete']);
-  assert.equal(currentReply(store.get('h', ID), live), 'Complete');
-});
-
 
 test('finished history parts replace live slots by identity without duplicating equal replies', async () => {
   let page = [];

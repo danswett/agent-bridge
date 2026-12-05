@@ -38,7 +38,7 @@ import { HISTORY, alignHistoryTurns } from './history.js';
 const MAX_WALK = 100;
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-function mergeParts(held, incoming, newer = false, beforeLive = false) {
+function mergeParts(held, incoming, newer = false) {
   const parts = held.slice();
   let previous = -1;
   for (const [n, p] of incoming.entries()) {
@@ -48,7 +48,7 @@ function mergeParts(held, incoming, newer = false, beforeLive = false) {
       previous = i;
     } else {
       const next = incoming.slice(n + 1).find((q) => parts.some((r) => r.id === q.id));
-      const later = next ? parts.findIndex((q) => q.id === next.id) : parts.findIndex((q) => (beforeLive && q.live && q.ref) || Date.parse(q.at) > Date.parse(p.at));
+      const later = next ? parts.findIndex((q) => q.id === next.id) : parts.findIndex((q) => Date.parse(q.at) > Date.parse(p.at));
       previous = previous >= 0 ? previous + 1 : later < 0 ? parts.length : later;
       parts.splice(previous, 0, p);
     }
@@ -59,44 +59,14 @@ function keepReplies(parts) {
   const kept = new Set(parts.filter((p) => p.kind === 'response').slice(-50));
   return parts.filter((p) => p.kind !== 'response' || kept.has(p));
 }
-function adopt(page, held, requested) {
-  const retained = held.parts.slice();
-  const slots = requested?.parts.filter((p) => p.kind === 'response') ?? [];
-  const matches = (q, p) => p.kind === 'response' && (q.id === p.id || q.live && !!p.text?.trim()
-    && q.text?.trim() === p.text.trim() && !held.parts.some((r) => r.id === p.id));
-  const align = (reverse) => {
-    const found = new Map();
-    let previous = reverse ? page.parts.length : -1;
-    for (const q of reverse ? slots.slice().reverse() : slots) {
-      const at = reverse ? page.parts.findLastIndex((p, i) => i < previous && matches(q, p))
-        : page.parts.findIndex((p, i) => i > previous && matches(q, p));
-      if (at >= 0) { found.set(q.id, at); previous = at; }
-    }
-    return found;
-  };
-  const first = align(false), last = align(true);
-  const parts = page.parts.map((p, n) => {
-    if (p.kind !== 'response') { return p; }
-    let at = held.parts.findIndex((q) => q.id === p.id);
-    // Equal words alone are not identity: both ordered alignments must agree.
-    if (at < 0) { at = held.parts.findIndex((q) => first.get(q.id) === n && last.get(q.id) === n); }
-    if (at < 0) { return p; }
-    const ref = held.parts[at].ref;
-    retained[at] = { ...held.parts[at], id: p.id, live: undefined };
-    return ref ? { ...p, ref } : p;
-  });
-  return { ...page, ...(held.live ? { live: held.live } : {}),
-    parts: page.truncated || held.truncated || page.partsMore || held.partsMore ? parts
-      : mergeParts(retained.filter((p) => p.kind === 'response' && p.text), parts, false, true),
-    ...(held.carried ? { carried: true, prompt: page.prompt ?? held.prompt, kind: page.kind ?? held.kind } : {}),
-  };
-}
+const adopt = (page, held) => ({
+  ...page, ...(held.live ? { live: held.live } : {}),
+  // An id-less live part (#3649) has no id to be replaced by: it goes once a stored reply says the same words.
+  parts: page.truncated || held.truncated || page.partsMore || held.partsMore ? page.parts
+    : mergeParts(held.parts.filter((p) => p.kind === 'response' && p.text && !(p.live && page.parts.some((q) => q.kind === 'response' && q.text?.trim() === p.text.trim()))), page.parts),
+  ...(held.carried ? { carried: true, prompt: page.prompt ?? held.prompt, kind: page.kind ?? held.kind } : {}),
+});
 
-function nextLiveId(turnId, parts) {
-  let id = `${turnId}:live`;
-  for (let n = parts.length; parts.some((p) => p.id === id); n++) { id = `${turnId}:live${n}`; }
-  return id;
-}
 export class HistoryStore {
   #entries = new Map();
   #listeners = new Map();
@@ -264,7 +234,7 @@ export class HistoryStore {
     if (!e.seen && e.phase !== 'unavailable' && e.phase !== 'missing') { e.phase = 'loading'; }
     this.#emit(e, 'state');
     let result;
-    const started = { version: e.revision, turns: e.turns };
+    const started = e.revision;
     try { result = await this.#ask(client, e, null); } catch (err) {
       if (gen === e.generation) { this.#fail(e, 'newest', err.reason ?? err.message, err.fromHost === true); }
       return;
@@ -283,7 +253,7 @@ export class HistoryStore {
     e.error = null;
     this.#emit(e, 'state');
     let cursor = e.before;
-    const started = { version: e.revision, turns: e.turns };
+    const started = e.revision;
     // Pages walked back from the newest after a stale cursor, newest first, until one shares a turn
     // with what is held (or the host serves nothing older): held turns are never dropped for a page
     // that is not known to follow them.
@@ -342,7 +312,7 @@ export class HistoryStore {
   }
 
   // A result that is not a page, or a page.
-  #land(e, result, kind, started = { version: Infinity, turns: [] }) {
+  #land(e, result, kind, started = Infinity) {
     const before = e.turns;
     if (result.missing) {
       Object.assign(e, { loading: null, phase: 'missing' });
@@ -361,7 +331,7 @@ export class HistoryStore {
   // where it belongs by the turns it shares with what is held; one that shares none is not known
   // to follow it, and takes its place (but for turns only activity has said, which are the newest).
   // Returns whether the page's own cursor (or its start) is the held turns' now.
-  #page(e, page, kind, keepLatest = false, started = { version: Infinity, turns: [] }) {
+  #page(e, page, kind, keepLatest = false, started = Infinity) {
     const aligned = alignHistoryTurns(e.turns, page.turns, kind === 'newest', e.latest);
     e.turns = aligned.held;
     const P = aligned.turns;
@@ -372,14 +342,14 @@ export class HistoryStore {
       const fresh = [];
       for (const t of P) {
         const at = turns.findIndex((h) => h.id === t.id);
-        if (at < 0) { fresh.push(t); } else { turns[at] = adopt(t, turns[at], started.turns.find((h) => h.id === t.id)); }
+        if (at < 0) { fresh.push(t); } else { turns[at] = adopt(t, turns[at]); }
       }
       // If the oldest page turn cannot fit, keep the prior cursor: a later replay deduplicates
       // the admitted suffix, then advances the cursor only once the whole page fits.
       if (keepLatest) { fresh.splice(0, Math.max(0, turns.length + fresh.length - this.keep)); }
       turns = [...fresh, ...turns];
     } else {
-      turns = this.#newestMerge(e, P, started);
+      turns = this.#newestMerge(e, P);
       e.atLatest = true;
     }
     turns = this.#keepNotices(e, this.#keepRevisions(e, turns, started));
@@ -427,7 +397,7 @@ export class HistoryStore {
     const firstHeld = reached ? e.turns.findIndex((h) => ids.has(h.id) && !h.provisional) : -1;
     const older = firstHeld > 0 ? e.turns.slice(0, firstHeld) : [];
     e.turns = this.#keepNotices(e, this.#keepRevisions(e,
-      [...older, ...all.map((t) => (held.has(t.id) ? adopt(t, held.get(t.id), started.turns.find((h) => h.id === t.id)) : t)), ...this.#tail(e, ids)], started));
+      [...older, ...all.map((t) => (held.has(t.id) ? adopt(t, held.get(t.id)) : t)), ...this.#tail(e, ids)], started));
     e.atLatest = true;
     const oldest = older.length === 0;
     if (oldest) {
@@ -438,7 +408,7 @@ export class HistoryStore {
     return oldest;
   }
 
-  #newestMerge(e, P, started) {
+  #newestMerge(e, P) {
     const held = e.turns;
     if (!held.length) { return P.slice(); }
     const out = held.slice();
@@ -451,12 +421,12 @@ export class HistoryStore {
       // those are the page's older neighbours, and stay below it (#1628).
       const pos = P[0] ? held.findIndex((x) => x.id === P[0].id) : -1;
       const older = pos > 0 && !held[pos - 1].provisional ? held.slice(0, pos) : [];
-      return [...older, ...P.map((t) => { const h = held.find((x) => x.id === t.id); return h ? adopt(t, h, started.turns.find((r) => r.id === t.id)) : t; }), ...this.#tail(e, ids)];
+      return [...older, ...P.map((t) => { const h = held.find((x) => x.id === t.id); return h ? adopt(t, h) : t; }), ...this.#tail(e, ids)];
     }
     let last = -1;
     P.forEach((t, i) => {
       const pos = at(t.id);
-      if (pos >= 0) { out[pos] = adopt(t, out[pos], started.turns.find((h) => h.id === t.id)); last = pos; return; }
+      if (pos >= 0) { out[pos] = adopt(t, out[pos]); last = pos; return; }
       if (last < 0) { last = at(P.slice(i + 1).find((x) => at(x.id) >= 0).id); out.splice(last, 0, t); return; }
       out.splice(last + 1, 0, t);
       last += 1;
@@ -469,16 +439,10 @@ export class HistoryStore {
     for (const id of e.revisions.keys()) { if (!held.has(id)) { e.revisions.delete(id); } }
     return turns.map((turn) => {
       const items = e.revisions.get(turn.id);
-      for (const [id, reply] of [...(items ?? [])]) {
-        const adopted = reply.ref && turn.parts.find((p) => p.ref === reply.ref);
-        if (adopted && adopted.id !== id) { items.delete(id); items.set(adopted.id, reply); }
-      }
-      const replies = [...(items ?? [])].filter(([, reply]) => reply.version > started.version)
+      const replies = [...(items ?? [])].filter(([, reply]) => reply.version > started)
         .map(([id, reply]) => ({ id, kind: 'response', text: reply.text, truncated: reply.truncated }));
       const updated = new Map(replies.map((reply) => [reply.id, reply]));
       const overlay = (e.turns.find((t) => t.id === turn.id)?.parts ?? []).filter((p) => p.kind === 'response').map((held) => {
-        const adopted = held.ref && turn.parts.find((p) => p.ref === held.ref);
-        if (adopted) { held = { ...held, id: adopted.id }; }
         const page = turn.parts.find((p) => p.id === held.id);
         return updated.has(held.id) ? { ...(page ?? held), ...updated.get(held.id) } : page;
       }).filter(Boolean);
@@ -608,25 +572,12 @@ export class HistoryStore {
     // The same words as the last stored reply are that reply restated (after a page adopted it), not a new one.
     if (!a.responseId && voice.response && target >= 0) {
       const held = turns[target].parts;
-      const byRef = a.responseRef ? held.findLastIndex((p) => p.ref === a.responseRef) : -1;
-      const at = byRef >= 0 ? byRef : held.findLastIndex((p) => p.kind === 'response');
+      const at = held.findLastIndex((p) => p.kind === 'response');
       const text = { text: voice.response, truncated: voice.responseTruncated };
-      // A reply with a responseRef different from the one this live part was made under is another reply (#4245); with no ref, or none kept, it is the one slot as before.
-      const ref = a.responseRef ? { ref: a.responseRef } : {};
-      const parts = at >= 0 && !held[at].live && (!a.responseRef || !held[at].ref) && held[at].text === voice.response ? held.map((p, k) => (k === at ? { ...p, ...ref } : p))
-        : byRef >= 0 && !held[at].live && !held[at].truncated && voice.responseTruncated ? held
-        : at >= 0 && (byRef >= 0 || held[at].live && (!a.responseRef || held[at].ref === undefined || held[at].ref === a.responseRef)) ? held.map((p, k) => (k === at ? { ...p, ...text, ...ref } : p))
-        : [...held, { id: nextLiveId(turns[target].id, held), kind: 'response', live: true, ...text, ...ref }];
+      const parts = at >= 0 && !held[at].live && held[at].text === voice.response ? held
+        : at >= 0 && held[at].live ? held.map((p, k) => (k === at ? { ...p, ...text } : p))
+        : [...held, { id: `${turns[target].id}:live${held.filter((p) => p.live).length || ''}`, kind: 'response', live: true, ...text }];
       if (!same(parts, held)) { turns[target] = { ...turns[target], parts: keepReplies(parts) }; changed = true; }
-      if (a.responseRef) {
-        const part = turns[target].parts.find((p) => p.ref === a.responseRef);
-        if (!items) { items = new Map(); e.revisions.set(a.responseTurn, items); }
-        if (part) {
-          const prior = items.get(part.id);
-          items.set(part.id, { ref: part.ref, text: part.text, truncated: part.truncated,
-            version: !prior || prior.text !== part.text || !!prior.truncated !== !!part.truncated ? e.revision + 1 : prior.version });
-        }
-      }
     }
     const finished = blocked || target >= 0 && (!mutable || !revised) && turns[target].parts.find((p) => p.id === a.responseId && p.at && !p.truncated);
     if (target >= 0 && a.responseId && voice.response && !finished) {
@@ -636,7 +587,7 @@ export class HistoryStore {
       const bounded = keepReplies(parts);
       if (!same(bounded, turns[target].parts)) { turns[target] = { ...turns[target], parts: bounded }; changed = true; }
     }
-    if ((mutable || a.responseRef) && items && target >= 0) {
+    if (mutable && items) {
       const kept = new Set(turns[target].parts.filter((p) => p.kind === 'response').map((p) => p.id));
       for (const id of items.keys()) { if (!kept.has(id)) { items.delete(id); } }
     }
