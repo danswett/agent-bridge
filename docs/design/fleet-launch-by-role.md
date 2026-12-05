@@ -182,3 +182,31 @@ Unknown/unavailable records fail closed. No process credential is inherited.
 Use focused unit tests and fake clocks, launchers, process observations and channels.
 No live launches, test agent sessions, load tests, host configuration, deployment,
 credential repair or kill-switch changes are part of this assignment.
+
+## Receiving-host batch-end foundation
+
+[5583](https://github.com/danswett/agent-bridge/issues/5583) stages
+`FleetStopCommands.HandleBatchAsync`: 1-200 distinct session IDs, ordered results,
+and one existing single-end admission/dispatch gate per target. Busy, person/lead
+protected, unknown or unproved targets cannot authorize another target. A refusal
+does not abort the remaining sessions. Existing grant/launch-record authority,
+idle/process/provenance, exclusion, kill-switch and audit checks remain unchanged;
+this is not activation of the role-end admission described above.
+
+An anchored, attributed audit intent binds the request ID to the ordered payload
+and exact live caller credential before dispatch. Restart/retry returns recorded
+results, including refusals. A changed payload/principal refuses; an interrupted
+batch's missing results remain `unproved` and never dispatch on retry. Result-write
+failure also leaves following targets unproved without stopping them. Batch
+bindings never age out or move to the archive; at 4096 recorded batches or an
+unwritable audit the receiver refuses new work rather than discarding replay
+evidence. This pins the audit prefix, an intentional storage tradeoff.
+First-grant rotation refuses a profile containing batch bindings until a separate
+authenticated batch-history rebind lands; it must not reset those request IDs.
+
+The records are internal, not wire DTOs. The unmerged
+[5582 contract](https://github.com/danswett/agent-bridge/issues/5582),
+[5584 CLI](https://github.com/danswett/agent-bridge/issues/5584) and
+[5585 remote routing](https://github.com/danswett/agent-bridge/issues/5585)
+remain separate integration prerequisites. No pipe operation, CLI flag, remote
+admission, role permission or live machine is enabled by this foundation.
