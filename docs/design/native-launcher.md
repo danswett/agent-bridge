@@ -89,7 +89,9 @@ All verbs live on `agent-bridge-host`. An agent session calls them with its AP1 
 
 The CLI reads `--prompt-file` itself, in the caller's process with the caller's own file access, and sends the text. The host never opens a caller-named path, which avoids a confused deputy and works the same remotely. The limit stays 16 KiB of UTF-8; anything larger refuses `bad-argument`.
 
-`--wait` replaces the single 15 s call. The CLI sends the launch, gets an admission receipt (`queued` with position) within the normal timeout, then calls a new pipe op `launch.watch {request, deadline}`. That op holds one request open until the record is terminal or the deadline passes. There is no client-side polling loop. The pipe timeout is set from the deadline plus a margin. The proposed default deadline is 10 minutes, and 30 minutes when a trust question appears, matching today's following window.
+`--wait` replaces the single 15 s call. The CLI sends the launch, gets an admission receipt (`queued` with position) within the normal timeout, then calls a new pipe op `launch.watch {request, deadline}`. That op holds one request open until the record is terminal or the deadline passes. There is no client-side polling loop. The pipe timeout is set from the deadline plus a margin. The proposed default CLI watch deadline is 10 minutes.
+
+When `waiting-on-person` is recorded, `launch.watch` returns that terminal record immediately and the CLI exits 8; a trust question never extends the CLI watch deadline. The host's separate trust/follow window may remain open for up to 30 minutes ([host-launch.md](../host-launch.md), "In order, for every launch"). It keeps following the existing process under its pending-question gates, without prolonging a completed CLI watch or authorizing a new launch.
 
 **Remote continuation (new protocol).** Today a remote launch is one relay request with a 30 s answer window, after which the channel closes ([AgentLiteSender.cs:190-196](../../src/AgentBridge.Host/Lite/AgentLiteSender.cs)). An admission receipt therefore cannot later become a terminal one. The design adds:
 - On the source host, a durable binding `request id -> target device, grant, subject`, written before the envelope is sent.
@@ -220,7 +222,22 @@ and no HA. The parts below already have issues; this note fixes how they fit the
   Both enter the same queue, recheck and claim rules; neither gains authority from them. Disk-low refusal
   and the idle-end exemption for fleet workers are done ([#2771](https://github.com/danswett/agent-bridge/issues/2771)).
   The fleet cap of 8 an hour and 6 live workers as owner-run settings ([#2770](https://github.com/danswett/agent-bridge/issues/2770))
-  is still open. It becomes slice S14 (section 7), charged at admission like the agent caps above.
+  becomes slice S14 (section 7), charged at admission **only for script-authorized workers**.
+  [LocalApi.cs](../../src/AgentBridge.Host/LocalApi.cs) selects `LaunchFleetAsync` for the script route;
+  [SessionService.cs](../../src/AgentBridge.Host/SessionService.cs) passes `fleet: true`, and
+  [LaunchProvenance.ReserveFleet](../../src/AgentBridge.Host.Delivery/Launch/LaunchProvenance.cs) counts only
+  fleet-tagged origins. Agent-started sessions and coordinators are excluded, as required by
+  [host-launch.md](../host-launch.md) and the coordinator-exemption regression in
+  [FleetAdmissionTests.cs](../../tests/AgentBridge.Host.Delivery.Tests/FleetAdmissionTests.cs).
+  Person-issued-grant launches instead retain their existing per-grant hourly/daily/live counters
+  ([GrantCounters.cs](../../src/AgentBridge.Host/Fleet/Grants/GrantCounters.cs)), intersected with host policy
+  by [FleetGrantLaunch.cs](../../src/AgentBridge.Host/FleetGrantLaunch.cs), and the agent per-origin,
+  per-machine hourly and live limits applied by [AgentPipeLaunch.cs](../../src/AgentBridge.Host/AgentPipeLaunch.cs)
+  and [AgentLimits.cs](../../src/AgentBridge.Host/AgentLimits.cs). Sharing the queue never merges these budgets.
+  Durable charges and live reservations retain the original route and quota scope at restore and slot
+  recheck: each applicable scope counts the request once, without recharging or moving it to another scope.
+  A full script-worker budget cannot block a coordinator or an otherwise authorized agent/grant launch;
+  exhausted grant/agent budgets cannot consume or block an otherwise authorized script-worker slot.
 
 After this build, HA has no role in launch, lookup or send. The HA connector is removed later with HA
 retirement ([#1396](https://github.com/danswett/agent-bridge/issues/1396)), not here.
@@ -255,7 +272,7 @@ contract, not an implemented migration or permission to run it.
 - Guard #67 is unchanged: host management verbs from agent ancestry exit 4.
 - The CLI reads prompt files with the caller's own access. The host opens no caller-named path.
 - Lookup across hosts accepts only peers on the signed device roster; an unsigned or unverified match is never promoted, and a name resolves to ids, never to a route ([#2643](https://github.com/danswett/agent-bridge/issues/2643), [#2644](https://github.com/danswett/agent-bridge/issues/2644), [#3607](https://github.com/danswett/agent-bridge/issues/3607)).
-- The fleet launch cap and live-worker cap ([#2770](https://github.com/danswett/agent-bridge/issues/2770)) are set only by a person at the machine. The queue charges caps at admission and rechecks them at the slot, so waiting never lets a launch past a cap.
+- The script fleet launch cap and live-worker cap ([#2770](https://github.com/danswett/agent-bridge/issues/2770)) are set only by a person at the machine. Admission, durable restore and slot recheck preserve the route-specific quota scopes in 4.7; waiting never lets a launch past its applicable caps or charges it to another route's budget.
 - Claim keys, display roles and correlation ids are labels. They may refuse or delay; they never grant, route or end anything by themselves.
 - Nothing here logs prompts, tokens or credentials. Receipts carry ids, states and fixed codes only.
 
@@ -295,7 +312,7 @@ that already have an issue keep it. The order is the dependency order.
 | S7 | Remote continuation: source binding, target `fleet.launch.status` peer op, verified answers, reconnect. Split at the peer-op boundary if it exceeds 400 | Sensitive: Protocol, Transport | #2743 | S4, S6 | A remote launch returns the target's node and state after 90 s. A source or target restart still reaches the same outcome. Another device or subject gets nothing. A forged or mismatched answer is rejected |
 | S8 | Relay claim reservation: compare-and-set, renew, release; legacy-holder blocking reservations for 4.8; capability advert | Sensitive: Relay | — | [#5238](https://github.com/danswett/agent-bridge/pull/5238) density | Two simultaneous reservations from different devices for one key: exactly one wins. A legacy blocking reservation also refuses a native duplicate; unknown legacy holders cannot expire free. A non-holder's renewal is refused. An expired holder stays unknown and is not released |
 | S9 | Host claim admission via S8; durable 4.8 handover gate, default-closed until F3 handover; legacy-blocker import; S4 startup reconciliation wired to claim bind/release; `claim-held` with holder; `claim` on roster | Sensitive: `Host.Delivery`, `LocalApi.cs` | — | S4, S6, S8 | Missing/incomplete handover evidence and restart keep admission closed; only complete fence/reconciliation evidence opens it. Import verified and unknown legacy holders as blocking before opening. With a completed-handover fixture, a second claimed launch refuses with holder ids. After restart, late exact-identity registration binds the held claim without changing its failed receipt. Proven no-process start failure and verified natural/aborted tree exit release it. Unknown ownership/descendants, `restarted` or `abort-unverified` without exit proof keep it. Old relay refuses `unavailable` |
-| S14 | Fleet cap of 8 an hour and 6 live workers as owner-run settings, charged at admission and rechecked at the slot | Sensitive: `HostSettings.cs`, `HostConfigFile.cs` | [#2770](https://github.com/danswett/agent-bridge/issues/2770) (closes #1448) | S3 | A ninth fleet launch in an hour refuses with a retry hint. A seventh live worker refuses `live-limit`. Only a person at the machine changes the values. Both admission routes in 4.7 are counted |
+| S14 | Script-worker cap of 8 an hour and 6 live workers as owner-run settings; preserve route-specific charges/reservations at admission, restore and slot recheck (4.7) | Sensitive: `HostSettings.cs`, `HostConfigFile.cs` | [#2770](https://github.com/danswett/agent-bridge/issues/2770) (closes #1448) | S3, S4 | A ninth script-worker launch in an hour refuses with a retry hint; a seventh live script worker refuses `live-limit`. With either script budget full, a coordinator and an otherwise authorized agent/person-issued-grant launch still pass their own caps. Conversely, exhausted grant/agent budgets do not block an authorized script worker within its caps. Repeat both directions after durable restore and at slot recheck; scopes stay unchanged, each request counts once per applicable scope, no recharge. Only a person at the machine changes the values |
 
 **agent-bridge: lookup and send without HA**
 
