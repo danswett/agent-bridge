@@ -67,7 +67,7 @@ public sealed class SessionQueueReadTests
         using var journal = new DeliveryJournal(new byte[32], _ => writes++, Assert.Fail, latestRecords: records);
         var other = new DeliveryHeader("agent:other", Guid.NewGuid().ToString("D"), null, f.Time.GetUtcNow(), "normal", 0);
         journal.Write("other", other, "", DeliveryState.Enqueued);
-        journal.Write("history", other, "", DeliveryState.Dropped);
+        journal.Write("history", other with { Id = Guid.NewGuid().ToString("D") }, "", DeliveryState.Dropped);
         var lane = new DeliveryLaneScheduler(journal, new DeliveryGate(f.Time), _ => (false, true),
             (_, _, _) => throw new InvalidOperationException("read dispatched"), _ => Assert.Fail("read notified"), f.Time);
         var ids = Enumerable.Range(0, 27).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
@@ -129,7 +129,7 @@ public sealed class SessionQueueReadTests
         using var journal = new DeliveryJournal(new byte[32], _ => { }, Assert.Fail, latestRecords: records);
         var header = new DeliveryHeader("agent:other", Guid.NewGuid().ToString("D"), null, f.Time.GetUtcNow(), "normal", 0);
         journal.Write("other", header, "", DeliveryState.Enqueued);
-        journal.Write("history", header, "", DeliveryState.Dropped);
+        journal.Write("history", header with { Id = Guid.NewGuid().ToString("D") }, "", DeliveryState.Dropped);
         var lane = new DeliveryLaneScheduler(journal, new DeliveryGate(f.Time), _ => (false, true),
             (_, _, _) => throw new InvalidOperationException("read dispatched"), _ => Assert.Fail("read notified"), f.Time);
 
