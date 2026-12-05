@@ -17,6 +17,25 @@ public sealed partial class FleetPublisherTests
     readonly Source source = new();
     readonly List<JsonElement> sent = [];
     [Theory]
+    [InlineData(0, 16384)]
+    [InlineData(65536, 65536)]
+    [InlineData(98304, 98304)]
+    [InlineData(int.MaxValue, 98304)]
+    public async Task Publication_uses_this_connections_budget_and_downgrades_on_reconnect(int advertised, int budget)
+    {
+        source.Sessions = Enumerable.Range(1, 64).Select(i => NewSession(i) with
+        { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+        var publication = new FleetPublication(source, "machine", share: true, name: _ => new string('n', 64), time: time);
+        Assert.True(await publication.PollAsync(Put, relayRecordMaxBytes: advertised));
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, budget);
+        Assert.Equal(budget >= 65536, Published(sent[^1]).Length == 64);
+        Assert.Equal(budget == 16384, sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.True(await publication.PollAsync(Put, force: true));
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, 16384);
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+    }
+
+    [Theory]
     [InlineData("{}", true, false)]
     [InlineData("{\"fleet\":{\"share\":false}}", false, false)]
     [InlineData("{\"fleet\":{\"share\":true}}", true, false)]
