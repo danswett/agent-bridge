@@ -373,6 +373,185 @@ public class MergeRuleTests
         Assert.Throws<FormatException>(() => MergeRuleConfig.Parse((ConfigYaml + SizeYaml).Replace(before, after, StringComparison.Ordinal)));
 
     [Theory]
+    [InlineData("head: " + Head + ", reason: ruling")]
+    [InlineData("pr: 42, reason: ruling")]
+    [InlineData("pr: 42, head: " + Head)]
+    [InlineData("pr: 42, head: " + Head + ", reason: ' '")]
+    public void Size_exception_rows_require_PR_full_head_and_reason(string row) =>
+        Assert.Throws<FormatException>(() => MergeRuleConfig.Parse((ConfigYaml + SizeYaml).Replace(
+            "exceptions: []", $"exceptions: [{{ {row} }}]", StringComparison.Ordinal)));
+
+    [Theory]
+    [InlineData("rows", true)]
+    [InlineData("remove-rows", true)]
+    [InlineData("empty", false)]
+    [InlineData("caps", false)]
+    [InlineData("holds", false)]
+    [InlineData("posters", false)]
+    [InlineData("sensitive-paths", false)]
+    [InlineData("unknown-key", false)]
+    [InlineData("missing-reason", false)]
+    [InlineData("invalid-pr", false)]
+    [InlineData("invalid-head", false)]
+    [InlineData("extra-sensitive", false)]
+    [InlineData("renamed-sensitive", false)]
+    [InlineData("incomplete-files", false)]
+    [InlineData("missing-proof", false)]
+    [InlineData("binary", false)]
+    [InlineData("truncated", false)]
+    [InlineData("read-failure", false)]
+    [InlineData("anchors", true)]
+    [InlineData("aliases", true)]
+    [InlineData("oversized", false)]
+    public void Only_proven_exact_head_exception_row_changes_get_the_light_path(string change, bool light)
+    {
+        var path = WriteConfig();
+        var main = File.ReadAllText(path).Replace("sensitive_paths: [docs/old.md]",
+            "sensitive_paths: [quality/**, .github/**]", StringComparison.Ordinal) + SizeYaml;
+        var rows = $"exceptions: [{{ pr: 99, head: {Older}, reason: Chief written ruling }}]";
+        if (change == "remove-rows")
+            main = main.Replace("exceptions: []", rows, StringComparison.Ordinal);
+        var candidate = main.Replace("exceptions: []", rows, StringComparison.Ordinal);
+        candidate = change switch
+        {
+            "remove-rows" => main.Replace(rows, "exceptions: []", StringComparison.Ordinal),
+            "empty" => main,
+            "caps" => candidate.Replace("hard: 460", "hard: 461", StringComparison.Ordinal),
+            "holds" => candidate.Replace("hold_labels: [hold]", "hold_labels: []", StringComparison.Ordinal),
+            "posters" => candidate.Replace("posters: [danswett]", "posters: [other]", StringComparison.Ordinal),
+            "sensitive-paths" => candidate.Replace("quality/**", "docs/**", StringComparison.Ordinal),
+            "unknown-key" => candidate + "\nmisspelled_rule: true",
+            "missing-reason" => candidate.Replace("reason: Chief written ruling", "reason: ''", StringComparison.Ordinal),
+            "invalid-pr" => candidate.Replace("pr: 99", "pr: 0", StringComparison.Ordinal),
+            "invalid-head" => candidate.Replace(Older, "short", StringComparison.Ordinal),
+            "anchors" => candidate.Replace("reason: Chief written ruling", "reason: &r Chief written ruling", StringComparison.Ordinal),
+            "aliases" => candidate.Replace(rows,
+                $"exceptions: [{{ pr: 99, head: {Older}, reason: &r Chief written ruling }}, {{ pr: 100, head: {Head}, reason: *r }}]", StringComparison.Ordinal),
+            "oversized" => candidate + "\n# " + new string('x', 65536),
+            _ => candidate,
+        };
+        var file = new Dictionary<string, object> { ["filename"] = "quality/merge-rule.yml", ["additions"] = 500, ["deletions"] = 0 };
+        if (change == "renamed-sensitive") file["previous_filename"] = ".github/old.yml";
+        var files = new List<Dictionary<string, object>> { file };
+        if (change == "extra-sensitive") files.Add(new() { ["filename"] = ".github/other.yml", ["additions"] = 0, ["deletions"] = 0 });
+        if (change == "incomplete-files") files = Enumerable.Repeat(file, 300).ToList();
+        var github = new FakeGitHub(GraphQLPullRequest(Head, reviewBody: BillingError), files: JsonSerializer.Serialize(new { files }))
+        {
+            HeadRuleObject = change == "missing-proof" ? "null" : JsonSerializer.Serialize(new
+            { text = candidate, isBinary = change == "binary", isTruncated = change == "truncated" }),
+            FailHeadRules = change == "read-failure",
+        };
+        File.WriteAllText(path, main);
+        try
+        {
+            var output = new StringWriter();
+            Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", path, "--post"], output, github, OnMain));
+            Assert.Contains($" {(light ? "success" : "failure")} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Equal(!light, output.ToString().Contains("sensitive: quality/merge-rule.yml", StringComparison.Ordinal));
+            if (light) Assert.Contains("size-exception-only", output.ToString(), StringComparison.Ordinal);
+            Assert.All(github.HeadRuleExpressions, expression => Assert.Equal($"{Head}:quality/merge-rule.yml", expression));
+            Assert.InRange(github.HeadRuleExpressions.Count, light ? 1 : 0, 1);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Theory]
+    [InlineData("valid", "success", false)]
+    [InlineData("wrong-proof-head", "failure", true)]
+    [InlineData("marked", "failure", false)]
+    [InlineData("held", "failure", false)]
+    [InlineData("main-red", "failure", false)]
+    [InlineData("CI-red", "failure", false)]
+    public void Light_exception_config_keeps_head_binding_and_other_gates(string change, string state, bool sensitive)
+    {
+        var main = (ConfigYaml + SizeYaml).Replace("- .github/**", "- quality/**\n  - .github/**", StringComparison.Ordinal);
+        var candidate = main.Replace("exceptions: []",
+            $"exceptions: [{{ pr: 99, head: {Older}, reason: Chief ruling }}]", StringComparison.Ordinal);
+        var pr = Pr(files: ["quality/merge-rule.yml", "docs/ruling.md"], reviews: [], statuses: [First()],
+            labels: change == "marked" ? ["security"] : change == "held" ? ["hold"] : []) with
+        {
+            Whole = 500,
+            HeadRules = new(change == "wrong-proof-head" ? Older : Head, candidate),
+            Checks = change == "CI-red" ? [new("test", "failure", "red")] : [],
+        };
+        var verdict = MergeRule.Evaluate(MergeRuleConfig.Parse(main),
+            change == "main-red" ? new("failure", "main is red") : MainGreen, pr)!;
+        Assert.Equal(state, verdict.State);
+        Assert.Equal(sensitive, verdict.SensitiveFiles.Count > 0);
+        if (change == "wrong-proof-head")
+            Assert.Contains(verdict.Reasons, reason => reason.Contains("light path refused", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Exception_config_proof_is_read_once_for_PRs_sharing_an_exact_head()
+    {
+        var path = WriteConfig();
+        var main = File.ReadAllText(path).Replace("docs/old.md", "quality/**", StringComparison.Ordinal) + SizeYaml;
+        var candidate = main.Replace("exceptions: []",
+            $"exceptions: [{{ pr: 99, head: {Older}, reason: Chief ruling }}]", StringComparison.Ordinal);
+        var first = GraphQLPullRequest(Head, reviewBody: BillingError);
+        var other = GraphQLPullRequest(Head, number: 43, reviewBody: BillingError);
+        var github = new FakeGitHub(first, listed: [first, other], byNumber: new Dictionary<int, string> { [43] = other },
+            files: """{"files":[{"filename":"quality/merge-rule.yml","additions":500,"deletions":0}]}""")
+        { HeadRuleObject = JsonSerializer.Serialize(new { text = candidate, isBinary = false, isTruncated = false }) };
+        File.WriteAllText(path, main);
+        try
+        {
+            Assert.Equal(0, MergeRuleCommand.Run(["--sha", Head, "--config", path, "--post"], new StringWriter(), github, OnMain));
+            Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Equal($"{Head}:quality/merge-rule.yml", Assert.Single(github.HeadRuleExpressions));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void Committed_rules_allow_exception_rows_with_bounded_shared_infra_steps()
+    {
+        var main = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
+        var candidate = main.Replace("exceptions: []",
+            $"exceptions: [{{ pr: 99, head: {Older}, reason: Chief ruling }}]", StringComparison.Ordinal);
+        Assert.True(MergeRuleConfig.Parse(main).HasOnlySizeExceptionChanges(candidate));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Head_proof_refuses_deep_or_amplified_YAML_before_typed_validation(bool aliases)
+    {
+        var main = ConfigYaml + SizeYaml;
+        var candidate = aliases ? main.Replace("jobs: [quality-gate]",
+            $"jobs: [&job {new string('x', 1024)}, {string.Join(", ", Enumerable.Repeat("*job", 64))}]", StringComparison.Ordinal)
+            : main + "\ndeep: " + new string('[', 33) + "0" + new string(']', 33);
+        var error = Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(main).HasOnlySizeExceptionChanges(candidate));
+        Assert.Contains("complexity", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("hold_labels: [*later]\n", "pr: 99, head: " + Older + ", reason: &later hold")]
+    [InlineData("hold_labels: &cycle [*cycle]\n", "pr: 99, head: " + Older + ", reason: ruling")]
+    [InlineData("hold_labels: [&same hold, &same hold]\n", "pr: 99, head: " + Older + ", reason: ruling")]
+    public void Head_proof_refuses_uncompleted_or_duplicate_anchors_before_loading_aliases(string holds, string row)
+    {
+        var main = ConfigYaml + SizeYaml;
+        var candidate = main.Replace("hold_labels: [hold, do-not-merge]", holds.TrimEnd(), StringComparison.Ordinal)
+            .Replace("exceptions: []", $"exceptions: [{{ {row} }}]", StringComparison.Ordinal);
+        var error = Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(main).HasOnlySizeExceptionChanges(candidate));
+        Assert.Contains("anchors", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("? [*key, *key]\n: value")]
+    [InlineData("? *key\n: value")]
+    [InlineData("? { nested: value }\n: value")]
+    public void Head_proof_refuses_complex_keys_before_representation_loading(string key)
+    {
+        var main = ConfigYaml + SizeYaml;
+        var error = Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(main)
+            .HasOnlySizeExceptionChanges(main + "\nprobe: &key [x]\n" + key));
+        Assert.Contains("scalar", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData(200, 201, false, false, "success", "over soft by 1")]
     [InlineData(200, 261, false, false, "failure", "WHOLE=461")]
     [InlineData(200, 201, true, false, "failure", "WHOLE=unknown")]
@@ -5132,6 +5311,9 @@ public class MergeRuleTests
         public string? CurrentRuns { get; set; }
         public string[]? CurrentListed { get; set; }
         public string CheckpointPoster { get; set; } = "github-actions[bot]";
+        public string HeadRuleObject { get; init; } = "null";
+        public bool FailHeadRules { get; init; }
+        public List<string> HeadRuleExpressions { get; } = [];
 
         // Main's runs as they are now: after the first lookup of changeAfterLookup's sha, the runs it names (a run that was going has finished).
         bool changed;
@@ -5184,6 +5366,7 @@ public class MergeRuleTests
             lock (this)
             {
                 var result = GraphQLCore(query, variables);
+                if (query.Contains("sizeExceptionConfig", StringComparison.Ordinal)) return result;
                 if (!RespectLightQueries || query.Contains("checkSuites", StringComparison.Ordinal))
                     return result;
                 using (result)
@@ -5202,6 +5385,12 @@ public class MergeRuleTests
         JsonDocument GraphQLCore(string query, IReadOnlyDictionary<string, object> variables)
         {
             queries.Add(query);
+            if (query.Contains("sizeExceptionConfig", StringComparison.Ordinal))
+            {
+                HeadRuleExpressions.Add((string)variables["expression"]);
+                if (FailHeadRules) throw new InvalidOperationException("gh: HTTP 502");
+                return JsonDocument.Parse("""{"data":{"repository":{"sizeExceptionConfig":""" + HeadRuleObject + "}}}");
+            }
             if (failChecks && query.Contains("checkSuites", StringComparison.Ordinal))
                 throw new InvalidOperationException("gh: HTTP 502");
             if (variables.TryGetValue("number", out var number))

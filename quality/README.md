@@ -746,6 +746,22 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      status description, so mixed gates never hide overage notes or other blockers.
      Written Chief exceptions live in `size_cap.exceptions` as `pr`, full `head` and
      `reason`; they lift only that PR/head's hard cap, never other gates or unknown counts.
+     **Exception-row light path:** land the Chief-ruled row through a PR changing only
+     `size_cap.exceptions` (ordinary non-sensitive docs may accompany it). Main's evaluator
+     reads `quality/merge-rule.yml` as a complete, non-binary Git blob at the PR's exact
+     head and compares every parsed rule with main, excluding only validated exception rows.
+     A real row addition/removal/change, with every other rule unchanged and no other sensitive
+     file (including a rename's old path), uses the non-sensitive size band and one independent
+     review. Quality verifies the Chief ruling, PR/full-head/reason and receipt before arming;
+     a push to the excepted PR voids its row. Missing, invalid, truncated or failed proof,
+     unchanged rows or any other sensitive change stays sensitive. Untrusted proof is limited
+     to 65,536 source characters, one document, depth 32 and an expanded-node/scalar-character
+     budget of 65,536 and scalar mapping keys. Aliases must refer to completed unique anchors; bounded aliases
+     in main's infra-step lists remain supported.
+     This is not a blanket exemption for this file. The log/summary names admission or refusal at the full head;
+     the excepted PR's size note records its written reason. Marks, holds, CI, poster
+     authorization, configured cap values and Quality-only arm/merge remain unchanged;
+     security marks still require both families even for an exception-only config delta.
      Quality's Dec 8 band decision changes config values only, not evaluator code.
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and

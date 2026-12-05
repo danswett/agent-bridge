@@ -275,6 +275,7 @@ static class MergeRuleCommand
         public int? GraphQLRemaining { get; private set; }
         public int RestCalls { get; private set; }
         public System.Collections.Concurrent.ConcurrentDictionary<string, (List<string> Files, bool Complete, long? Whole)> FilesBySha { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<(HeadRuleConfig? Rules, string? Error)>> HeadRulesBySha { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// Main's job lists of COMPLETED runs, one read per run for the whole evaluation (#4604): each reliance hop walks main's history again from
@@ -1471,8 +1472,40 @@ static class MergeRuleCommand
     {
         var facts = FetchOne(session, number, checks: true, history: true);
         var (files, complete, whole) = FilesOf(session, facts.HeadSha);
-        return facts with { Files = files, FilesComplete = complete, Whole = whole };
+        facts = facts with { Files = files, FilesComplete = complete, Whole = whole };
+        if (!MergeRule.IsSizeExceptionCandidate(session.Config, facts)) return facts;
+        var (rules, error) = HeadRulesOf(session, facts.HeadSha);
+        return facts with { HeadRules = rules, HeadRulesError = error };
     }
+
+    static (HeadRuleConfig? Rules, string? Error) HeadRulesOf(Session session, string sha) =>
+        session.HeadRulesBySha.GetOrAdd(sha, _ => new(() =>
+        {
+            try
+            {
+                var (owner, name) = Split(session.Slug);
+                using var doc = session.GraphQL("""
+                    query($owner: String!, $name: String!, $expression: String!) {
+                      rateLimit { cost remaining }
+                      repository(owner: $owner, name: $name) {
+                        sizeExceptionConfig: object(expression: $expression) {
+                          ... on Blob { text isBinary isTruncated }
+                        }
+                      }
+                    }
+                    """, new() { ["owner"] = owner, ["name"] = name, ["expression"] = $"{sha}:{MergeRule.RulePath}" });
+                var blob = doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("sizeExceptionConfig");
+                if (blob.ValueKind != JsonValueKind.Object || blob.GetProperty("isBinary").ValueKind != JsonValueKind.False
+                    || blob.GetProperty("isTruncated").ValueKind != JsonValueKind.False
+                    || blob.GetProperty("text").ValueKind != JsonValueKind.String)
+                    return (null, "missing, binary or truncated exact-head config");
+                return (new HeadRuleConfig(sha, blob.GetProperty("text").GetString()!), null);
+            }
+            catch (Exception e) when (IsReadFailure(e))
+            {
+                return (null, e.Message);
+            }
+        })).Value;
 
     /// <summary>
     /// What a commit changes since it left the base: compare base...sha, three dots, as a pull

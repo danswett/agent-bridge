@@ -1,5 +1,8 @@
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
+using YamlDotNet.Core.Events;
+using YamlDotNet.RepresentationModel;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
 
@@ -87,6 +90,79 @@ sealed class MergeRuleConfig
     }
 
     public static MergeRuleConfig Load(string path) => Parse(File.ReadAllText(path));
+
+    public bool HasOnlySizeExceptionChanges(string yaml)
+    {
+        if (yaml.Length > 65536)
+            throw new FormatException("head config exceeds 65536 characters");
+        // Bound both source nesting and expanded aliases before typed validation/serialization.
+        var parser = new YamlDotNet.Core.Parser(new StringReader(yaml));
+        var depth = 0;
+        var declared = new HashSet<YamlDotNet.Core.AnchorName>();
+        var completed = new HashSet<YamlDotNet.Core.AnchorName>();
+        var open = new Stack<(YamlDotNet.Core.AnchorName Anchor, bool Mapping, bool Key)>();
+        while (parser.MoveNext())
+        {
+            var current = parser.Current;
+            if ((current is NodeEvent or AnchorAlias) && open.TryPeek(out var parent) && parent.Mapping)
+            {
+                if (parent.Key && current is not Scalar)
+                    throw new FormatException("head config needs scalar YAML mapping keys");
+                open.Pop();
+                open.Push((parent.Anchor, true, !parent.Key));
+            }
+            if (current is NodeEvent { Anchor.IsEmpty: false } anchored && !declared.Add(anchored.Anchor))
+                throw new FormatException("head config has duplicate YAML anchors");
+            // Completed unique anchors make a DAG before the representation model loads aliases.
+            if (current is AnchorAlias alias && !completed.Contains(alias.Value))
+                throw new FormatException("head config aliases need completed anchors");
+            if (current is SequenceStart or MappingStart)
+            {
+                if (++depth > 32) throw new FormatException("head config exceeds YAML proof complexity");
+                open.Push((((NodeEvent)current).Anchor, current is MappingStart, true));
+            }
+            else if (current is SequenceEnd or MappingEnd)
+            {
+                var container = open.Pop();
+                if (!container.Anchor.IsEmpty) completed.Add(container.Anchor);
+                depth--;
+            }
+            else if (current is Scalar { Anchor.IsEmpty: false } scalar)
+                completed.Add(scalar.Anchor);
+        }
+        var stream = new YamlStream();
+        stream.Load(new StringReader(yaml));
+        if (stream.Documents.Count != 1)
+            throw new FormatException("head config needs one YAML document");
+        var pending = new Stack<YamlNode>();
+        pending.Push(stream.Documents[0].RootNode);
+        var budget = 65536;
+        while (pending.TryPop(out var node))
+        {
+            budget -= 1 + (node is YamlScalarNode scalar ? scalar.Value?.Length ?? 0 : 0);
+            if (budget < pending.Count)
+                throw new FormatException("head config exceeds YAML proof complexity");
+            IEnumerable<YamlNode> children = node switch
+            {
+                YamlSequenceNode sequence => sequence.Children,
+                YamlMappingNode mapping => mapping.Children.SelectMany(pair => new[] { pair.Key, pair.Value }),
+                _ => [],
+            };
+            foreach (var child in children)
+            {
+                if (pending.Count >= budget)
+                    throw new FormatException("head config exceeds YAML proof complexity");
+                pending.Push(child);
+            }
+        }
+        var candidate = Parse(yaml);
+        if (SizeCap is null || candidate.SizeCap is null
+            || JsonSerializer.Serialize(SizeCap.Exceptions) == JsonSerializer.Serialize(candidate.SizeCap.Exceptions))
+            return false;
+        // Compare every parsed rule, including future fields, replacing only the validated rows.
+        candidate.SizeCap.Exceptions = SizeCap.Exceptions;
+        return JsonSerializer.Serialize(this) == JsonSerializer.Serialize(candidate);
+    }
 }
 
 sealed class IndependentReviewConfig
@@ -191,6 +267,8 @@ sealed record RunFact(string Status, string? Conclusion);
 /// </summary>
 sealed record CheckFact(string Name, string State, string? Detail, long? WaivedRunId = null, bool PostMerge = false);
 
+sealed record HeadRuleConfig(string HeadSha, string Yaml);
+
 sealed record PullRequestFacts(
     int Number,
     string State,
@@ -207,6 +285,8 @@ sealed record PullRequestFacts(
 {
     public string Title { get; init; } = "";
     public long? Whole { get; init; }
+    public HeadRuleConfig? HeadRules { get; init; }
+    public string? HeadRulesError { get; init; }
 
     /// <summary>Every other check run and status on the head (MergeRuleCommand.ReadChecks says which count).</summary>
     public IReadOnlyList<CheckFact> Checks { get; init; } = [];
@@ -230,6 +310,7 @@ sealed record MergeVerdict(string State, string Description, IReadOnlyList<strin
 static class MergeRule
 {
     public const string StatusContext = "merge-rule";
+    public const string RulePath = "quality/merge-rule.yml";
     // GitHub truncates nothing: it refuses a longer description.
     const int MaxDescription = 140;
 
@@ -305,6 +386,25 @@ static class MergeRule
         var receipt = LatestReceipt(config, pr, config.IndependentReview.Context);
 
         var sensitive = pr.FullyRead ? SensitiveFiles(config, pr.Files) : [];
+        string? exceptionPathNote = null;
+        if (IsSizeExceptionCandidate(config, pr))
+        {
+            try
+            {
+                if (pr.HeadRules is { } rules && string.Equals(rules.HeadSha, pr.HeadSha, StringComparison.OrdinalIgnoreCase)
+                    && config.HasOnlySizeExceptionChanges(rules.Yaml))
+                {
+                    sensitive.Clear();
+                    exceptionPathNote = $"size-exception-only config on {pr.HeadSha}: non-sensitive config delta; other gates unchanged";
+                }
+                else
+                    exceptionPathNote = $"size-exception light path refused on {pr.HeadSha}: {pr.HeadRulesError ?? "missing exact-head proof, other rules changed, or no exception delta"}";
+            }
+            catch (Exception e) when (e is FormatException or YamlDotNet.Core.YamlException)
+            {
+                exceptionPathNote = $"size-exception light path refused on {pr.HeadSha}: {e.Message}";
+            }
+        }
         var size = pr.FullyRead && config.SizeCap is { } cap
             ? cap.Evaluate(pr, sensitive.Count > 0) : default;
         if (size.Failure is not null)
@@ -418,6 +518,7 @@ static class MergeRule
         if (main.Alerts.Count > 0)
             description += $"; {main.Alerts[0]}{More(main.Alerts.Count)}";
         reasons.AddRange(main.Alerts);
+        if (exceptionPathNote is not null) reasons.Add(exceptionPathNote);
         var later = pr.Checks.Where(c => c.PostMerge).Select(c => $"post-merge, not counted: {c.Name} {c.Detail ?? "pending"}").ToList();
         if (later.Count > 0)
             description += $"; {later[0]}{More(later.Count)}";
@@ -436,6 +537,10 @@ static class MergeRule
         return files.Where(f => f.Any(c => char.IsControl(c) || c == '\uFFFD') || globs.Any(g => g.IsMatch(f)))
             .Distinct(StringComparer.Ordinal).ToList();
     }
+
+    public static bool IsSizeExceptionCandidate(MergeRuleConfig config, PullRequestFacts pr) =>
+        pr.FullyRead && pr.FilesComplete && config.SizeCap is not null && pr.Files.Contains(RulePath, StringComparer.Ordinal)
+        && SensitiveFiles(config, pr.Files) is [RulePath];
 
     static bool MarkedSecurity(MergeRuleConfig config, PullRequestFacts pr) =>
         (config.SecurityMarks.TitlePrefix.Length > 0 && pr.Title.TrimStart().StartsWith(config.SecurityMarks.TitlePrefix, StringComparison.OrdinalIgnoreCase))
