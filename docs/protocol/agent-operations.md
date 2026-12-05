@@ -1,11 +1,11 @@
 # Agent operations
 
-Operations an agent calls on the local pipe after `agent.hello`, on its own credential. Each is refused with a readable `refused: ...` reason when the connection has no agent credential or the credential's scope is too low.
+Operations an agent calls on the local pipe after `agent.hello`, on its own credential. Each is refused with a readable `refused: ...` reason when the connection has no agent credential, or, for operations that check scope, the credential's scope is too low (`agent.receipt` checks none).
 
 | Operation | Scope | What it does |
 | --- | --- | --- |
 | `agent.send` | read+reply | Sends text to one session; see [local-pipe.md](local-pipe.md#agentsend-ap5-lite). |
-| `agent.receipt` | agent.send caller rules; no scripts | Pipe foundation only; sender B is not yet built. Prospective own-unconfirmed-send lookup without text; see [local-pipe.md](local-pipe.md#agentreceipt-ap5-lite). |
+| `agent.receipt` | any agent credential (no scope check; it needs a prior own unconfirmed `agent.send`) | Asks what the first attempt of one of the agent's own unconfirmed `agent.send` calls became on the target; see [local-pipe.md](local-pipe.md#agentreceipt-receipt-lookup). Scripts are refused, so a script's unconfirmed send gets no lookup. |
 | `fleet.list` | read | Lists the sessions and online/offline machines of the agent's own account, with optional machine display names. |
 | `fleet.find` | read | Looks up an exact session ID under the trust rules below, or discovers display-role candidates without routing; own-account scope only. |
 
