@@ -13,11 +13,16 @@ public static class LiteCodes
 {
     public const string NotReplyTarget = "notReplyTarget";
     public const string Busy = "busy";
+    public const string LaneStopped = "laneStopped";
     public const string ComposerNotEmpty = "composerNotEmpty";
     public const string NoSuchSession = "noSuchSession";
     // A node id could not be resolved because session discovery is held (docs/design/reply-deduplication.md): the
     // session may be live but not listed yet. Nothing was typed; a retry may deliver.
     public const string SessionResolutionIncomplete = "sessionResolutionIncomplete";
+    // Busy-Claude queue (docs/message-delivery.md): a relay message to this session is still held, or the status store is full. Nothing was typed.
+    // Neither is busy: busy triggers the one HA fallback, which would bypass the depth cap.
+    public const string QueueHeld = "queueHeld";
+    public const string StatusFull = "statusFull";
 }
 
 public sealed record GateDecision(bool Allowed, string? Code, string? Reason)
@@ -38,30 +43,70 @@ public interface IReplyTargetGate
 public interface ILiteLaunches
 {
     string? PermissionsOf(string session);
+    // Permission text is not proof: only a live, verified isolation implementation may opt in.
+    bool HasForcedAskProof(string session) => false;
 }
 
 // Registers the delivery routine's forced-ask and allowlisted allow-all gates;
 // the routine never names a gate itself.
 public static class LiteComposition
 {
-    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null)
+    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null)
     {
-        var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log);
+        var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
         source.Changed += (_, _) => launches.Prune();
         IReplyTargetGate[] gates = [new ForcedAskGate(launches), new AllowlistedAllTargetsGate(launches, currentSettings)];
-        return new LiteDeliver(gates, source, replier, injector, log, targetFence: TargetFence(launches, currentSettings, modeOn), account: account) { Drivers = drivers };
+        // The lane (S4) exists only when the host supplies its delivery gate. It stays off until laneDelivery is on; the one pump
+        // wakes on the composition's Offered event, and S6 owns stopping it.
+        LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
+        Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
+        var targetFence = TargetFence(launches, fenceSettings, modeOn);
+        if (gate is not null)
+        {
+            lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
+                recovery: RecoveryFence(source, targetFence, account)) { ReceivingAccount = account };
+            pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
+            notices = new LaneNoticeSink(lane);
+        }
+        var busyStore = new BusyQueueStore(TimeProvider.System);
+        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Notices = notices };
     }
+
+    internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
+        ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account) => saved =>
+    {
+        bool Revoked() => account() is { Length: > 0 } signedIn && signedIn != saved.Account ||
+            source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process != saved.Process;
+        bool Current() => account() == saved.Account && targetFence(saved.Target)() &&
+            source.ProcessOf(saved.Target) == saved.Process &&
+            source.Get(saved.Target) is { Agent: AgentKind.Copilot, Question: null } live &&
+            live.ProcessId == saved.Process.Id && live.Status is SessionStatus.Idle or SessionStatus.Working &&
+            (saved.Address == saved.Target || LiteDeliver.FromNodeId(source, saved.Address, out _) == saved.Target);
+        return (Current, Revoked);
+    };
 
     internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn)
     {
+        var ask = new ForcedAskGate(launches);
         var all = new AllowlistedAllTargetsGate(launches, settings);
         return id =>
         {
             var admitted = launches.Capture(id);
             return () => modeOn() && settings().RemoteEnabled && admitted is not null && launches.Capture(id) == admitted
-                && (admitted.Permissions == LaunchProtocol.Ask || all.Allows(id));
+                && (ask.Allows(id) || all.Allows(id));
         };
+    }
+
+    internal static bool ProcessEnded(SessionProcess bound)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(bound.Id);
+            return process.HasExited || new DateTimeOffset(process.StartTime.ToUniversalTime()) != bound.StartedAt;
+        }
+        catch (ArgumentException) { return true; }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }
     }
 
     static SessionProcess? LiveProcess(ISessionSource source, string id)
@@ -76,14 +121,14 @@ public static class LiteComposition
     }
 }
 
-// The default gate: only a session this host launched in forced-ask mode.
+// The launch log alone cannot prove isolation, including after a restart.
 public sealed class ForcedAskGate(ILiteLaunches launches) : IReplyTargetGate
 {
-    public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession) => Task.FromResult(launches.PermissionsOf(targetSession) switch
-    {
-        LaunchProtocol.Ask => GateDecision.Allow(),
-        _ => GateDecision.Refuse("the session was not launched here in forced-ask mode"),
-    });
+    public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession) =>
+        Task.FromResult(Allows(targetSession) ? GateDecision.Allow() : GateDecision.Refuse("forcedAskUnproven"));
+
+    internal bool Allows(string targetSession) =>
+        launches.PermissionsOf(targetSession) == LaunchProtocol.Ask && launches.HasForcedAskProof(targetSession);
 }
 
 // Either the all-launched switch or the existing master-plus-list grant, for live launches here.

@@ -5,11 +5,11 @@
     <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel Spacing="12" Padding="24" MaxWidth="760" HorizontalAlignment="Left">
             <TextBlock Text="Fleet &gt; Grants &gt; New grant" FontSize="24" />
-            <TextBlock Text="Choose explicit subjects, actions, scope, all three caps and expiry. No authority is granted until the receiver verifies issuance."
+            <TextBlock Text="Choose subjects, actions, scope and all three caps. For lifetime, set expiresAt to any future date, or untilRevoked: true with expiresAt: null for no expiry. Otherwise the one-off default is 8 hours. No authority is granted until the receiver verifies issuance."
                        TextWrapping="Wrap" />
             <TextBox x:Name="SourceDocument" Header="Grant document"
                      AutomationProperties.AutomationId="GrantDocument"
-                     PlaceholderText="Explicit receiving machine, live subject/process bindings, scope, caps and expiry"
+                     PlaceholderText="Explicit receiving machine, live subject/process bindings, scope, caps and lifetime"
                      AcceptsReturn="True" TextWrapping="Wrap" MinHeight="180" MaxLength="65536" />
             <Button Content="Review grant" Click="OnPrepare"
                     AutomationProperties.AutomationId="GrantPrepare" />
@@ -28,7 +28,7 @@
             <TextBlock Text="{x:Bind ViewModel.Digest, Mode=OneWay}"
                        TextWrapping="Wrap" IsTextSelectionEnabled="True"
                        AutomationProperties.AutomationId="GrantDigest" />
-            <TextBlock Text="Confirm only if every subject, scope, cap and expiry above is intended. First issuance may include person-signed audit rotation."
+            <TextBlock Text="Confirm only if every subject, scope, cap and lifetime above is intended. Until revoked has no automatic expiry: revoke it on each receiver when no longer needed. First issuance may include person-signed audit rotation."
                        TextWrapping="Wrap" />
             <TextBox x:Name="PersonDigest" Header="Type the exact digest to confirm"
                      MaxLength="64" IsEnabled="{x:Bind ViewModel.CanConfirm, Mode=OneWay}"

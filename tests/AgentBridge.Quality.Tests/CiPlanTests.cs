@@ -60,12 +60,12 @@ public class CiPlanTests
 
     static IEnumerable<string> Check(string yaml) => CiPlan.Check(Fixture.Catalog(), yaml).Select(p => p.Message);
 
-    // Only main's first-attempt push runs share ci-main, never cancelled once running: a re-run
-    // there could take a waiting push run's place and leave its commit untested (#938's review).
+    // Main replaces pending pushes, never a running run or a rerun.
     [Theory]
     [InlineData(" && github.run_attempt == '1'", "", false)]
     [InlineData("github.run_attempt == '1'", "github.run_attempt != ''", false)]
-    [InlineData("'ci-main' ||", "'ci-main-' ||", false)]
+    [InlineData("'ci-main' ||", "format('ci-main-{0}', github.sha) ||", false)]
+    [InlineData("'ci-main' ||", "format('ci-main-{0}', github.run_id) ||", false)]
     [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: true", false)]
     [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: false", false)]
     [InlineData("concurrency:", "x-concurrency:", false)]
@@ -352,14 +352,14 @@ public class CiPlanTests
 
     // By default the next publish to arrive replaces the one waiting, so a re-run of an old run
     // could leave a newer run's app unpublished (#938's review): publish keeps every waiting one.
-    // Elsewhere the newest is meant to replace the one waiting, as main's push runs do in ci-main.
+    // Elsewhere the newest is meant to replace the one waiting, as a pull request's run does.
     [Theory]
     [InlineData("queue: max", "queue: single", QueueProblem)]
     [InlineData("queue: max", "x-queue: max", QueueProblem)]
     [InlineData("cancel-in-progress: false", "cancel-in-progress: true", QueueProblem)]
     [InlineData("cancel-in-progress: false", "x-cancel-in-progress: false", QueueProblem)]
     [InlineData("group: publish-prerelease", "group: publish-prerelease-queued", QueueProblem)]
-    [InlineData(RootCancel, RootCancel + "\n  queue: max", "ci.yml's concurrency sets queue, but only publish's may: in ci-main the newest push run replaces the one waiting")]
+    [InlineData(RootCancel, RootCancel + "\n  queue: max", "ci.yml's concurrency sets queue, but only publish's may: a queue keeps every waiting run")]
     [InlineData(HaIf, HaIf + "\n    concurrency: { group: ha, queue: max }", "ci.yml job ha-integration's concurrency sets queue, but only publish's may")]
     [InlineData("group: publish-prerelease", "group: 'publish-prerelease'", null)]
     public void Only_publish_queues_and_it_keeps_every_waiting_publish(string from, string to, string? problem)
@@ -464,8 +464,8 @@ public class CiPlanTests
         var steps = (YamlDotNet.RepresentationModel.YamlSequenceNode)gate["steps"];
         // The waiver's steps come first; the check is the one that reads the needs.
         var check = steps.Children.Cast<YamlDotNet.RepresentationModel.YamlMappingNode>()
-            .Single(step => step.Children.ContainsKey("run") && step["run"].ToString().Contains(".key == \"plan\" or ($all", StringComparison.Ordinal));
-        Assert.Contains(".key == \"plan\" or ($all and .key != \"app\" and .key != \"app-installer\") or $plan[.key] == \"true\"",
+            .Single(step => step.Children.ContainsKey("run") && step["run"].ToString().Contains(".key == \"plan\" or .key == \"runner-pool\" or .key == \"product-complete\"", StringComparison.Ordinal));
+        Assert.Contains(".key == \"plan\" or .key == \"runner-pool\" or .key == \"product-complete\" or ($all and .key != \"app\" and .key != \"app-installer\") or $plan[.key] == \"true\"",
             check["run"].ToString(), StringComparison.Ordinal);
         // A pull request skips post-merge jobs, so its gate doesn't count them as selected (#3209).
         foreach (var part in new[] { "jq -r --arg off \"$PR_OFF\" '", "($off | split(\" \")) as $off", "| select(.key | IN($off[]) | not)" })
@@ -511,7 +511,8 @@ public class CiPlanTests
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
         var jobs = (YamlDotNet.RepresentationModel.YamlMappingNode)((YamlDotNet.RepresentationModel.YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
         var steps = (YamlDotNet.RepresentationModel.YamlSequenceNode)((YamlDotNet.RepresentationModel.YamlMappingNode)jobs[job])["steps"];
-        var prep = (YamlDotNet.RepresentationModel.YamlMappingNode)steps.Children[1];
+        // app holds the per-job state step (a reused ab-ci machine, CachePolicy) between checkout and the foreground step (#4104).
+        var prep = (YamlDotNet.RepresentationModel.YamlMappingNode)steps.Children[job == "app" ? 2 : 1];
         Assert.Equal("./.github/actions/arm64-foreground", prep["uses"].ToString());
         Assert.Equal("matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'", prep["if"].ToString());
         Assert.False(prep.Children.ContainsKey("continue-on-error"));
@@ -560,8 +561,8 @@ public class CiPlanTests
         var jobs = (YamlDotNet.RepresentationModel.YamlMappingNode)workflow["jobs"];
         var gate = (YamlDotNet.RepresentationModel.YamlMappingNode)jobs["quality-gate"];
         var needs = (YamlDotNet.RepresentationModel.YamlSequenceNode)gate["needs"];
-        Assert.Equal(new[] { "plan", "product", "ha-integration", "spikes", "spikes-linux", "app",
-            "app-installer", "light", "pwa-ui", "pwa-e2e" }.Order(), needs.Children.Select(n => n.ToString()).Order());
+        Assert.Equal(new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "app",
+            "app-installer", "light" }.Order(), needs.Children.Select(n => n.ToString()).Order());
         var installer = (YamlDotNet.RepresentationModel.YamlMappingNode)jobs["app-installer"];
         var installerNeeds = Assert.IsType<YamlDotNet.RepresentationModel.YamlSequenceNode>(installer["needs"]);
         Assert.Equal(new[] { "plan", "app" },

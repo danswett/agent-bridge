@@ -36,7 +36,11 @@ Rules:
 1. Before sync is on, group 1 shows only **Your order**, labelled and named "on this device". This
    is all slice S1 ships. "This device's order" appears when sync is switched on.
 2. This device's order starts as a copy of Your order at that moment, pins included, then
-   changes only on this device. It is never sent anywhere.
+   changes only on this device. It is never sent anywhere. The one exception is not the order: a
+   device that has notification filters on sends the **set** of its pinned session ids (no order,
+   no groups, no unpinned rows) to its own account's hosts inside `push.subscribe`, so a host can
+   filter pushes by pin (owner decision, recorded in
+   [v1-sessions.md](../protocol/v1-sessions.md#pushsubscribe)).
 3. Pins belong to an order. Pinning in one order does not pin in the other.
 4. A session an order has never placed goes to the top of Sessions once, newest first when
    several arrive together. It then stays.
@@ -55,6 +59,7 @@ Rules:
 |---|---|---|
 | Your order: row positions, pins | yes | order record |
 | Group names and membership (#767; at most 32 groups) | yes | order record |
+| Session titles (owner decision Dec 2, 2026, 13:59 PT) | yes, sealed | encrypted account record; never plaintext registry fields |
 | Stable keys, follow/adoption/forget registers (CHANGE C1-C4) | with their containing order only | versioned order record; local-only orders never roam |
 | Sort choice | no, per device | local |
 | This device's order and the active order | no | local |
@@ -64,11 +69,16 @@ Rules:
 | Read markers for a host's own sessions | held by that host via `sessions.read {session, turn}` from a paired client only | host |
 
 Hosts never hold the account key. The #1190 send-time rule reads the host's local marker.
+The historical `sessions.read` marker spelling and numeric `max(turn)` below are superseded
+for the future host boundary by §16; they are not an activated write operation.
 
 ## 4. Records and limits
 
-Two sealed records in the roster storage container, ciphertext only to the relay: the order
-record (written rarely) and the marker record (batched). Limits: 64 KiB per sealed object, 1 MiB
+The relay holds one sealed, revisioned account record per order (positions, pins, group names
+and membership), with titles also sealed in the account record under the Dec 2 decision;
+markers are separate and batched. Clients keep an offline cache and pending-edit
+queue, use version compare-and-swap writes, and on conflict re-read and rebase with §5's existing
+merge function, not per-device relay full copies. Collapse stays per device. Limits: 64 KiB per sealed object, 1 MiB
 and 30 writes a minute per account, coalesced. Each synced order (§9) is its own sealed object,
 so Your order never shares its 64 KiB with another order; 8 orders of at most 64 KiB each stay
 inside the 1 MiB account limit.
@@ -79,9 +89,14 @@ to 40 characters, about 6 KiB at worst; the remaining 8 KiB is for tombstones. A
 machine id plus a session id in today's schema; CHANGE C1's versioned stable key and metadata
 are specified in §§11-14, not fields already shipped. The marker record is separate and sized by Engineering (about 60 KiB
 at 1,500 sessions).
+The Dec 2, 2026, 13:59 PT decision also seals titles in the account record; its schema
+and actual sealed-byte budget must be reconciled before sync. The older row estimate
+does not reserve title space or permit plaintext title publication.
 
 If an order would exceed 64 KiB: tombstones older than 30 days go first, then rows of ended
-sessions, oldest first. If it still does not fit, keep the newest change on this device, show "Not
+sessions, oldest first, but automatic shared pin/position pruning requires a verified signed
+end from the owning machine, never local Ended eviction or omission. There is no relay Ended
+catalogue. If it still does not fit, keep the newest change on this device, show "Not
 fully synced" (§6), and drop nothing else silently. Rows past 500 live only on this device and sort
 below the synced rows in their group.
 
@@ -119,9 +134,15 @@ The groups redesign's G1 (#2073) adds `groups.js` helpers over that same `Sessio
 non-mutating name validation, shared with create/rename, and counts of current unpinned live
 rows. It adds no storage key or membership record; edits still use the existing order API.
 
+Windows G4 (#1617) keeps the same registers locally in `SessionOrder`, with group operations in `SessionGroups`; nothing syncs yet.
+Registers are stored under `groupRecords` in the PWA's shape. Membership changes prepend unpinned rows; deleting a group lifts its unpinned members, in their order, to the top of Sessions, as the PWA does. Retention (G4b, 30 days unlisted) uses exact last listings from all known-live machines, independent of the picker, with pending timestamps persisted by `Flush`.
+
 G2 (#1615) draws those groups between Pinned and Sessions. Collapse is kept only in the device's
 local order, outside the group registers. Collapsed groups retain visible needs-you rows; search
 and Needs you temporarily expand matching groups without changing the saved collapse.
+
+Windows G5a (#1618) keeps the collapse in the local order file (`collapsedGroups`, outside `groupRecords`) and draws the headers;
+the Windows app has no list filter, so a collapsed group lists its rows that need you and the session that is open.
 
 G3a (#1859) wires Move to group, New group and Remove from group into the PWA row menu,
 using the same local records. The chooser checks current membership and uses a sheet on phones;
@@ -144,6 +165,13 @@ Sync is one Settings item, "Sync order and read state across your devices".
   release.
 
 ## 7. Remote changes in the list
+
+The pure, unwired `pwa/js/order-sync.js` C1 seam injects transport, sealer, a synchronous
+canonical-record store and a monotonic clock. `push`/`pull` reconcile; `onChanged(version)`
+pulls newer revisions; only `releaseBatch()` calls the store's visual batch callback.
+Call `pull()` on reconnect or after the write-budget window to drain coalesced edits.
+Wire/union overflow and conflicting tombstone-day metadata fail closed without dropping
+local edits. This adds no adapter, title schema, trust decision or sync activation.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
@@ -184,6 +212,19 @@ signed roster is enforced; its date is unset.
 Owner defaults, unless told otherwise: shared-member trust is accepted for preferences; no
 recovery in the first release; sync is off until switched on. The account-purge procedure is not
 decided (same unknown as #744).
+Owner-approved Dec 2, 2026, 09:21 PT: the relay account record is the arrangement authority;
+clients cache and rebase pending edits on CAS conflicts (§4), not merge-everywhere replicas.
+Key creation/wrapping/removal follows [account-key.md](../protocol/account-key.md); sync remains
+dark until its authenticated epoch-cutover prerequisites and roster enforcement are met.
+
+### D1. Session-set authority
+
+The Dec 2 account-registry direction, current coverage gaps, client cutover and ordered
+follow-up slices are in [Session set from the relay account registry](session-set.md).
+Its Dec 2, 2026, 13:59 PT owner decisions govern live sessions plus device-local Ended,
+paged enumeration, signed-end-only automatic shared pruning, nonblocking incomplete
+visibility and sealed titles. They supersede conflicting CHANGE wording below, not
+approve the remaining CHANGE C1-C6 or enable sync.
 
 ## 11. Stable presentation identity (CHANGE C1)
 
@@ -266,7 +307,9 @@ adoption again, not background migration. Cross-generation/account adoption is n
 
 Stable preferences do not expire after 30 days without a listed execution. Keep vacant,
 unavailable and retired slots until the person forgets them; a retired ROLE ID is never reusable.
-The existing 30-day rule remains for legacy session memberships. Role-authority retirement
+The existing 30-day rule remains for local legacy memberships; shared membership aging needs
+proven complete observation and cannot prune shared pins/positions without a signed owning-machine
+end. Role-authority retirement
 tombstones are permanent security records, separate from disposable preference tombstones.
 Use the existing 500-row/32-group/64-KiB/1-MiB limits. Stable rows and migration/detach metadata
 count toward them; do not silently evict saved continuity choices. If the object does not fit,
@@ -305,8 +348,10 @@ cutover; a removed writer cannot write again. Missing acknowledgements show the 
 devices in Manage continuity and retain Not fully synced if needed; only a person may remove
 a device through existing device management. No silent eviction or fabricated acknowledgement.
 
-Account switching clears projections immediately. Sealed sync contains IDs, registers and
-person-entered group names only, never titles, paths, prompts, history or host credentials.
+Account switching clears projections immediately. Under the Dec 2, 2026, 13:59 PT decision,
+sealed sync contains titles as well as IDs, registers and person-entered group names,
+never paths, prompts, history or host credentials. IDs and state remain plaintext in
+the registry; titles do not. This overrides only C4's former exclusion of sealed titles.
 Agents/hosts cannot write these records or promote themselves into someone's saved pins.
 
 ## 15. Projection and bounded follow-on slices (CHANGE C5-C6)
@@ -317,8 +362,9 @@ to the new occupant. Most recent/Machine remain derived views, not exact-rank pr
 Slot states are active, awaiting successor (vacant/quiescing), unavailable (stale/incomplete),
 identity conflict, retired and detached (follow=false); "paused" adds no authority state.
 Every retained slot consumes one of 500 logical rows, including dormant ones, not one per
-successor. Ended remains execution history: an adopted old activation is available in slot
-details, not a duplicate Ended/pinned/group row. Legacy unadopted Ended/30-day behavior stays.
+successor. Ended remains device-local execution history, with no cross-device Ended catalogue:
+an adopted old activation is available in slot details only while retained on this device,
+not a duplicate Ended/pinned/group row. Legacy unadopted local Ended/30-day behavior stays.
 
 CHANGE C6 also reconciles the stale group-move sentence in §2 and "sort roams" wording in
 ui.md with the already-decided roaming rules; it does not newly enable roaming sort choice.
@@ -338,6 +384,100 @@ Role-ID numbers below reference that canonical doc's existing ordered slices.
 | PC4 PWA local projection/management | 240 | PC2b,PC3; role-ID 9,12; PWA groups | yes | Pinned/unpinned/manual resume, hidden membership, conflict/retired/reload, detach/rejoin/move/forget, no changed answer target |
 | PC5a Windows verified continuity reader | 220 | PC1; role-ID 4,6,9 | yes | Full proof/epoch/account validation; incomplete, stale, split-brain and legacy publication refuse |
 | PC5b Windows projection/management | 240 | PC2b,PC3,PC5a; existing Windows group model/UI | yes | Shared vectors and interaction cases; failed save fallback; actual-host filter; safe manual-resume approval |
-| PC6 sealed-record sync integration | 240 | PC4,PC5b; signed roster and existing roaming S2-S4 | yes | Missed recycle/concurrent edits/detach converge; offline/mixed clients; forget cutover acknowledgement; no host-readable preferences |
+| PC6 sealed-record sync integration | 240 | PC4,PC5b; signed roster and existing roaming S2-S4 | yes | Missed recycle/concurrent edits/detach converge; offline/mixed clients; forget cutover acknowledgement; sealed titles and byte limits; no host-readable preferences |
 | PC7 Fleet launch-lead adapter | 220 | PC2b; role-ID 9-10,14 | yes | Structured predecessor/request, not prompt; lost result cannot inherit/relaunch; no inherited grants |
 | PC8 other-client parity, one client per PR | 220 | PC2b,PC3; that client's groups and verified reader | yes | General groups/pin/rank/management/conflict/target cases; no live test-agent sessions |
+
+## 16. Main-text read boundary (approved staged successor)
+
+This supersedes only the future host-marker spelling/value in §§3,5,10, under the
+[held successor ruling](https://github.com/danswett/agent-bridge/pull/5222).
+Stage 1 is internal producer provenance, not a deployed marker or migration.
+Existing `sessions.read` and its three read operations, `connector-read-v1`,
+`ResponseId`, `ResponseTurn`, history and display turn counts stay unchanged.
+
+The future person-only capability is `sessions.markRead`; the operation is
+`session.markRead` with params
+`{"session":"session-id","turn":{"version":2,"generation":"0123456789abcdef0123456789abcdef","sequence":1}}`.
+No agent, connector or read-only authority gains permission. Stage 3 implements
+strict executable validation, admission and the consumer; Stage 1 does not.
+
+`version` is the integral JSON number 2. `generation` is exactly 32 lowercase ASCII
+hex digits encoding 16 cryptographically random bytes, with no separators or
+normalization. It is an opaque equality fence, never ordered. A durable issuer
+creates a fresh namespace, never deliberately reused on reset, prune, account
+change or corrupt/missing state, and commits it before publication. A read epoch
+from the parser is NOT this generation. `sequence` is an integral JSON number in
+1..9007199254740991 (inclusive, interoperable with JavaScript, C# and Swift).
+Writers emit decimal integers; readers accept any JSON number with that exact
+integral value, not strings, booleans, fractions or rounded out-of-range values.
+Sequences order only inside one generation. At exhaustion, durably rotate to a
+fresh generation before issuing 1; never wrap or reuse an earlier namespace.
+Never cast, hash or order opaque response IDs into sequences or reinterpret a
+legacy numeric `turn`. Refused requests/state leave memory and disk unchanged.
+
+Future acceptance vectors (schema acceptance is not authorization or issuance):
+
+| Input relative to the example | Required result |
+|---|---|
+| Exactly the example; sequence 1.0; sequence 9007199254740991 | Value accepted |
+| Numeric turn 1; version absent, 1 or `"2"` | Refuse |
+| Generation absent, uppercase, padded, non-hex or not 32 characters | Refuse |
+| Sequence absent, null, true, `"1"`, 0, -1, 1.5 or 9007199254740992 | Refuse |
+| Issued generation A/sequence 7, acknowledged A/7, unchanged proved replay | Preserve acknowledgement; consume no sequence |
+| Issued A/7, new main publication (even equal text or same native item) | Durably issue A/8 before exposing that exact text |
+| Acknowledged A/7, different generation B/1 | Incomparable; normal notification |
+| Missing boundary, failed write, unknown lineage or out-of-issued-range request | No suppression; explicit sanitized diagnostic/refusal |
+
+The internal producer reports the exact accepted main-text snapshot once per
+complete text-bearing record, before wire trimming/coalescing. Claude's several
+blocks in one record produce its final composite; growth of that composite is a
+new occurrence. Copilot main replies and Codex explicit assistant-message records
+are occurrences, including equal-text records and A/B/A item republication.
+Codex's two explicit text representations remain separately positioned records;
+native-ID/text equality cannot prove that either is a replay. A task-complete
+last-message echo is status only. Delegates, reasoning, questions, approvals,
+notices/reminders, tools and status-only records do not publish main text.
+Claude's notice delivery is not main text; the model's own answer after it is.
+No new Protocol/Activity field or actual `activity.readBoundary` is issued.
+
+Each positioned publication carries a process-local read epoch, complete-record
+byte interval (including newline), cold/reset reconstruction versus append, and
+whether its entire prefix was parsed. Reconstruction is NOT proof an occurrence
+was previously issued: a later issuer must reconcile its durable checkpoint.
+Skims, gaps, dropped/malformed records and I/O loss invalidate prefix evidence.
+No extra scan or unbounded per-reply dictionary is introduced.
+
+Cold-reopen witness qualification is deliberately explicit for each provider:
+Copilot event IDs/parent IDs, Claude UUID/message IDs, and Codex turn/item IDs do
+not attest append-only file lineage. None currently supplies a qualified bounded
+cold witness. All therefore expose cold/reset replay with UNKNOWN lineage, even
+when bytes/text/IDs/positions match; the 64-byte tail anchor is not a cold witness.
+`MainTextTests` exercises all three cold reopens and resets, complete versus
+partial records, same-count publications and lost-prefix cases. Later issuer
+acceptance must prove an unchanged bounded checkpoint in the same append-only
+lineage preserves its acknowledgement, or conservatively rotate durably and allow
+normal notifications. Global restart invalidation is not a substitute for that
+proof when a qualified witness becomes available. Durable issuance, acknowledgement
+storage, notification consumption and the separate capacity fix remain later slices.
+
+S2a adds an internal `MainTextReadIssuer` store: account-bound, at most
+1500 entries and 1 MiB total serialized UTF-8 bytes, including ack/checkpoint.
+It reserves through private staging, disk flush and same-directory replacement
+before returning exact text; refusal preserves committed memory/disk and logs a
+sanitized reason. Qualified unchanged replay preserves ack without a write.
+S2bA optionally connects Tracker publications to that issuer, with an internal
+current envelope only after a successful complete-prefix read. Live appends reserve
+each occurrence; cold/reset reconstruction reserves only its final snapshot with
+UNKNOWN evidence. Each live epoch gets a fresh cryptorandom 32-byte checkpoint
+lineage, distinct from the parser epoch and the issuer's 16-byte generation.
+Lost provenance/read failure or final issuance refusal removes the envelope;
+unchanged observations do not retry issuance. This dormant seam is not an
+account-qualified Source capture; Source/serve stay unconfigured.
+Later B must pair immutable Session/account captures, invalidate Source catch/remove/
+replacement paths, handle cached/equal JSON and capture/save races, and bound
+repeat diagnostics before composition. Each live
+occurrence serializes and fsyncs the capped ledger; live tail appends are unbounded.
+No throughput or bounded-latency claim follows from the synthetic reservation tests.
+All native cold witnesses remain UNKNOWN.
+No wire boundary, mark operation, notification consumer, pruning or sync is enabled.

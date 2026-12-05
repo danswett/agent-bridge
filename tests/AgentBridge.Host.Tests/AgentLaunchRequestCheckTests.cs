@@ -17,6 +17,21 @@ public sealed class AgentLaunchRequestCheckTests
     public void A_plain_ask_only_request_is_allowed() =>
         Assert.Null(AgentLaunchRequestCheck.Check(Request(), []));
 
+    [Fact]
+    public void An_agent_launch_may_name_its_new_sessions_role() =>
+        Assert.Null(AgentLaunchRequestCheck.Check(Request("\"sessionRole\":\"one-shot\""), []));
+
+    [Theory]
+    [InlineData("\"claim\":42")]
+    [InlineData("\"claim\":\"\"")]
+    [InlineData("\"claim\":\"a\\nb\"")]
+    [InlineData("\"endWhenIdle\":\"true\"")]
+    [InlineData("\"queueDeadline\":\"tomorrow\"")]
+    [InlineData("\"followingDeadline\":42")]
+    [InlineData("\"surprise\":true")]
+    public void Invalid_or_unknown_launch_metadata_refuses(string fields) =>
+        Assert.NotNull(AgentLaunchRequestCheck.Check(Request(fields), []));
+
     [Theory]
     [InlineData("\"permissions\":\"allowAll\"")]
     [InlineData("\"permissions\":\"ask-only\"")]

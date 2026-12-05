@@ -1,0 +1,5 @@
+{"Order":12,"Args":[],"Code":null,"Text":"--output-path is required.","Usage":[
+  "  efficiency-baseline --output-path FILE [--duration-seconds 30] [--sample-interval-seconds 2]",
+  "                      [--host-process-id N] [--desktop-process-id N]",
+  "      Read-only process baseline; writes only FILE. See quality/efficiency-baseline.md."
+]}
