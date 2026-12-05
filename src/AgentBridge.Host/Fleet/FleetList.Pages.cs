@@ -38,7 +38,7 @@ public sealed partial class FleetList
             var first = snapshot.CompleteRead(() =>
             {
                 taken = new(id, caller.Id, clock.GetTimestamp(), snapshot, pages);
-                return Complete(caller, taken.Pages[0]);
+                return Complete(caller, Recheck(taken.Pages[0], snapshot));
             });
             laps.Lap("complete");
             held.AddOrUpdate(channel, taken!);
@@ -53,7 +53,7 @@ public sealed partial class FleetList
         // The same fence as the first read (own-account mode and account unchanged); a refusal ends the snapshot.
         try
         {
-            var next = kept!.Snapshot.CompleteRead(() => Complete(caller, kept.Pages[index]));
+            var next = kept!.Snapshot.CompleteRead(() => Complete(caller, Recheck(kept.Pages[index], kept.Snapshot)));
             laps.Lap("complete");
             return next;
         }
@@ -61,6 +61,10 @@ public sealed partial class FleetList
     }
 
     static string Cursor(string id, int index) => $"{id}.{index}";
+
+    Page Recheck(Page page, FleetRosterSnapshot snapshot) =>
+        page with { Machines = page.Machines.Zip(ProjectMachines(snapshot.Machines, (time ?? TimeProvider.System).GetUtcNow()),
+            (kept, current) => kept with { Health = current.Health is null ? null : kept.Health?.Fresh((time ?? TimeProvider.System).GetUtcNow()) }).ToList() };
 
     // Whole machines in the unpaged order. A machine too big to share a page gets one to itself.
     internal static IReadOnlyList<Page> Pack(string id, IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now)
