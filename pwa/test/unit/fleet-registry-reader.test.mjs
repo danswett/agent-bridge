@@ -77,6 +77,18 @@ test('tampering, missing signatures, wrong keys and malformed signed schemas are
   assert.equal((await s.read(s.make())).length, 1);
 });
 
+test('signed machine health preserves sessions without exposing health and stays signature bound', async () => {
+  const s = await setup();
+  const offered = s.make({ health: { hostVersion: { value: '0.1.123', observedAt: oracle.record.at } } });
+  const tampered = structuredClone(offered);
+  tampered.record.health.hostVersion.value = '9.9.9';
+  assert.deepEqual(await s.read(tampered), []);
+  const accepted = await s.read(offered);
+  assert.deepEqual(accepted[0].sessions, offered.record.sessions);
+  assert.equal(accepted[0].verified, true);
+  assert.equal(Object.hasOwn(accepted[0], 'health'), false);
+});
+
 test('authority changing during WebCrypto verification discards the in-flight record', async () => {
   const s = await setup();
   let calls = 0;

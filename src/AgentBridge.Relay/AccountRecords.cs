@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text.Json;
 using Azure;
 using Azure.Identity;
 
@@ -14,7 +15,6 @@ public sealed class DenyRecordAdmission : IRecordAdmission
     public Task<bool> AdmitAsync(string accountId, string deviceId, CancellationToken ct) => Task.FromResult(false);
 }
 
-// No socket or HTTP route calls this until record admission and the wire slice land.
 public sealed class AccountRecordService(IRosterStore? store, IRecordAdmission admission,
     ILogger<AccountRecordService> log, TimeProvider? time = null)
 {
@@ -24,6 +24,29 @@ public sealed class AccountRecordService(IRosterStore? store, IRecordAdmission a
 
     public sealed record Snapshot(long Version, int Size, DateTimeOffset Time, byte[] Body);
     public sealed record Result(string? Error, long Version = 0, Snapshot? Record = null);
+
+    public async Task<object> HandleAsync(string accountId, string deviceId, bool person, JsonElement message, CancellationToken ct)
+    {
+        var put = message.GetProperty("t").GetString() == "records.put";
+        var type = put ? "records.put-result" : "records.get-result";
+        var request = message.TryGetProperty("request", out var r) && r.ValueKind == JsonValueKind.Number && r.TryGetInt64(out var n) ? n : 0;
+        object Reply(Result result) => new
+        {
+            t = type, request, error = result.Error, version = result.Version,
+            size = result.Record?.Size, time = result.Record?.Time, body = result.Record?.Body,
+        };
+        if (!person) { return Reply(new("needs-device-approval")); }
+        if (!message.TryGetProperty("kind", out var k) || k.ValueKind != JsonValueKind.String
+            || !message.TryGetProperty("id", out var i) || i.ValueKind != JsonValueKind.String) { return Reply(new("bad-request")); }
+        var kind = k.GetString()!;
+        var id = i.GetString()!;
+        if (!put) { return Reply(await GetAsync(accountId, deviceId, kind, id, ct)); }
+        if (!message.TryGetProperty("expectedVersion", out var v) || v.ValueKind != JsonValueKind.Number || !v.TryGetInt64(out var version)
+            || !message.TryGetProperty("body", out var b) || b.ValueKind != JsonValueKind.String) { return Reply(new("bad-request")); }
+        if (b.GetString()!.Length > 4 * ((MaxBodyBytes + 2) / 3)) { return Reply(new("too-large")); }
+        if (!b.TryGetBytesFromBase64(out var body)) { return Reply(new("bad-request")); }
+        return Reply(await PutAsync(accountId, deviceId, kind, id, version, body, ct));
+    }
 
     public Task<Result> GetAsync(string accountId, string deviceId, string kind, string id, CancellationToken ct = default) =>
         RunAsync(accountId, deviceId, kind, id, 0, async (storage, name, token) =>

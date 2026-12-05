@@ -65,6 +65,20 @@ public class HaValidationCoverageTests
     }
 
     [Theory]
+    [InlineData("src/AgentBridge.Host/SessionService.cs")]
+    [InlineData("src/AgentBridge.Host/RemoteAuthorization.cs")]
+    [InlineData("src/AgentBridge.Host.Delivery/AgentBridge.Host.Delivery.csproj")]
+    [InlineData("src/AgentBridge.Host.Core/AgentBridge.Host.Core.csproj")]
+    [InlineData("src/AgentBridge.Protocol/AgentBridge.Protocol.csproj")]
+    public void Answer_path_changes_run_the_Home_Assistant_independence_checks(string file)
+    {
+        var selection = new Selector(Catalog, ProjectGraph.Load(Root)).Select([file], ring: 0);
+        var guard = Assert.Single(selection.Suites, s => s.Suite.Id == "ha-callsite-guard").Suite;
+
+        Assert.Contains("FullyQualifiedName~HomeAssistantIndependenceTests", RingCommand.For(guard.Command, 0));
+    }
+
+    [Theory]
     [InlineData("src/AgentBridge.HomeAssistant/HaConnector.cs", "ha-integration", "ci.yml", "ha-integration")]
     [InlineData("tools/ha-ci/onboard.py", "ha-integration", "ci.yml", "ha-integration")]
     [InlineData("tools/ha-contract/Test-HaContractDrift.ps1", "ha-contract-fixtures", "ha-contract-drift.yml", "*")]
@@ -87,7 +101,7 @@ public class HaValidationCoverageTests
         var jobs = CiJobs();
 
         Assert.Equal(
-            new[] { "plan", "product", "product-complete", "ha-integration", "app",
+            new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "app",
                 "app-installer", "light" },
             Needs(jobs, "quality-gate"));
         Assert.Equal(new[] { "quality-gate" }, Needs(jobs, "publish-gate"));

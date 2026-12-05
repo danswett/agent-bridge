@@ -176,7 +176,7 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
                 S.Activity(at);
                 break;
             case "task_complete":
-                if (Text.NonBlank(Json.Str(p, "last_agent_message")) is { } last) { Replied(last); }
+                if (Text.NonBlank(Json.Str(p, "last_agent_message")) is { } last) { Replied(last, publish: false); }
                 S.Pending.Clear();
                 S.SetStatus(SessionStatus.Idle);
                 S.Activity(at);
@@ -525,8 +525,9 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
     }
 
     // The main agent's reply, and the turn it is of (activity.responseTurn).
-    void Replied(string text, CodexReplyKey reply = default)
+    void Replied(string text, CodexReplyKey reply = default, bool publish = true)
     {
+        if (publish) { PublishMainText(text); }
         S.Response = text;
         S.ResponseTurn = S.TurnId;
         S.ResponseId = S.TurnId is not null && RecordId is { } record ? _replyIds.Match(reply, record, 0) : null;
