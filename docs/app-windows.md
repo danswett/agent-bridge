@@ -1213,6 +1213,15 @@ connector's Install button on a machine the dashboard drives.
   Manifest v1 and site links must use the actual uploaded branded installers together (#1177),
   with complete dual-architecture metadata and required SHA-256; otherwise keep the release-page
   fallback rather than a partial or old-name manifest. Portable files do not expand schema v1.
+  The additive `agent-bridge-quality app-asset-name` query resolves `channel --runtime win-x64`
+  (or `--channel win`), `name --channel win --type Full --version 0.1.600`, and
+  `full-version --channel win --file-name AgentBridgeApp-0.1.600-full.nupkg` offline.
+  Installer/Portable naming takes `--product-name Slipgates` explicitly; project-property
+  and branding resolution are not ported. Full/Delta retain the pack ID, not that product name.
+  Full-version queries return `no-match` (exit 1) for another channel/type and safe errors
+  (exit 2) for invalid input. The command self-registers before global catalog option parsing;
+  no app project, assembly, catalog, PowerShell, rename or network is needed. Existing
+  PowerShell callers and packaging/publishing behavior remain unchanged.
 * **Release notes:** `build/release-notes.ps1` lists the commits since the latest release, newest
   first (GitHub's compare API; the commit alone when that cannot be read), and `pack-app.ps1
   -ReleaseNotes` packs them (`vpk pack --releaseNotes`), so they are in the feed's
