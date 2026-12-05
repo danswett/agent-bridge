@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality.Tests;
 
-public class MergeRuleTests
+public partial class MergeRuleTests
 {
     const string Head = "abcdef0123456789abcdef0123456789abcdef01";
     const string Older = "0000000123456789abcdef0123456789abcdef01";
