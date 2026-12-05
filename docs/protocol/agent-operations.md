@@ -5,8 +5,9 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 | Operation | Scope | What it does |
 | --- | --- | --- |
 | `agent.send` | read+reply | Sends text to one session; see [local-pipe.md](local-pipe.md#agentsend-ap5-lite). |
+| `agent.receipt` | agent.send caller rules; no scripts | Pipe foundation only; sender B is not yet built. Prospective own-unconfirmed-send lookup without text; see [local-pipe.md](local-pipe.md#agentreceipt-ap5-lite). |
 | `fleet.list` | read | Lists the sessions and online/offline machines of the agent's own account, with optional machine display names. |
-| `fleet.find` | read | Finds one session of the agent's own account by exact name, with optional machine display names; answers `unverified` until records are signed. |
+| `fleet.find` | read | Looks up an exact session ID under the trust rules below, or discovers display-role candidates without routing; own-account scope only. |
 
 ## `fleet.list`
 
@@ -14,16 +15,17 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 { "id": 3, "op": "fleet.list", "data": { "include": "content" } }
 ```
 
-`include` is optional. Reply:
+`include` is optional, as is `page` ([Paging](#paging)). Reply:
 
 ```text
 {
-  "sessions": [ { "machine", "machineName"?, "node", "state", "since", "secondsInState", "machineOnline", "name"? } ],
-  "machines": [ { "machine", "state", "machineName"?, "lastSeen"?, "complete" } ]
+  "sessions": [ { "machine", "machineName"?, "node", "state", "since", "secondsInState", "machineOnline", "name"?, "displayRole"?, "sessionRole"?, "sessionRoleTrust"? } ],
+  "machines": [ { "machine", "state", "machineName"?, "lastSeen"?, "complete", "health"? } ]
 }
 ```
 
 - Only the caller's own account is listed; the relay sends no other account's machines, and the request carries no account or principal.
+- `displayRole` is the explicit host-recorded launcher claim (`lead`, `builder`, `reviewer`, `helper`), only on live rows. It is untrusted display metadata, independent of `sessionRole`, never inferred from names/titles or used as authority. Missing means unknown. Content-inclusive reads (including `Get-FleetList`) also retain native friendly names; neither field is scraped from agent workspaces.
 - Only those fields come back: no prompt or question text, paths or tokens. `name` is a person's text, so it is returned only with `include: "content"`. The additive `machines` field does not change the existing `sessions` projection; older clients may ignore it.
 - Sessions also carry optional observed evidence, following [the canonical contract](https://github.com/danswett/agent-bridge/issues/2688): `stale` (host-threshold boolean), `attention: {kind}`, `openAsks` (count), `unsentLength` (count), `unsentHash`, `observedAt`, `lastReplyAt`, `provenance`, and `senderVerified`.
 - Attention kinds are `none`, `question`, `approval`, `trust`, `permission`, `unknown`. A future kind reads as `unknown`; consumers must refuse action on unknown attention. Ingress rejects unknown kinds as `bad-record`.
@@ -31,48 +33,96 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 - Provenance is a bounded object with required `source` (`host-observed` or `relay-supplied`) and optional observed `sendMarker` (boolean) and `unsentHash`. Hashes are exactly 64 lowercase hex characters, produced only by per-host keyed HMAC-SHA256, never plain SHA256 or composer text. Supplied provenance/composer hashes must match.
 - `senderVerified` is `true`, `false` or `"unknown"` only when verified or explicitly observed as unknown; provenance is emitted only when observed. Neither is inferred from `DriverPrincipal`. Malformed, duplicate, oversize or unlisted evidence is `bad-record` at ingress (the existing whole-record size cap still returns `too-large`). No producer capture is added by this projection change; legacy rows remain unchanged.
 - `owner`, `pr` and `finished` carry the host roster's outcome evidence across hosts ([v1-sessions.md](v1-sessions.md), #2643): `{"state":"unknown"}`, `{"state":"known"}` with exactly `principal` (1 to 128 printable ASCII), `number` (a positive integer) or `value` (boolean) respectively, and for `pr` only `{"state":"none"}`. Hosts publish only known or none values; absent means unknown, never none or false. The relay must accept these members before any host publishes a known value, because older relays refuse unknown members.
+- Optional `startedAt` preserves the publishing host's bound process start across peer reads and cached stale rows, including pages. It is exactly UTC whole seconds (`yyyy-MM-ddTHH:mm:ssZ`), unlike the fractional observation timestamps above. Missing stays absent: neither `since` nor a transcript start substitutes. Malformed values refuse the read and invalidate the local publication, without faulting the registry callback. This is display evidence, not signed-start authority or a change to lookup/completeness rules.
 - `machineName` is the relay's existing machine display name, independent of `include`: at most 64 raw UTF-16 code units, then trimmed. Control, format, unpaired surrogate and line/paragraph separator characters (Cc, Cf, Cs, Zl, Zp) are rejected before trimming; ordinary Unicode and valid emoji pairs stay. Missing, non-string, empty, overlong or invalid values are omitted, never guessed. It is display text, not an identity; `machine` remains the ID.
 - `machines` includes the caller's account-scoped registry and `known` machines, ordered by machine ID. Its `state` is `online` or `offline`. An expired registry record stays offline; a known-only machine uses the relay's supplied socket `online` flag, so a connected host without a record remains online, without invented sessions. A missing flag from an older relay is treated as offline. Registry liveness and supplied metadata win regardless of frame order; `known` fills only missing last-seen metadata and missing display names on machines with no sessions. A registry machine with sessions keeps its original display name, including omission, so session and lookup replies stay unchanged. `known` never overrides a registry machine's liveness.
 - `complete` is true only when the machine is online and an untruncated registry snapshot has been received, including an explicitly empty snapshot. Offline, truncated and online-known-only machines report false. A reader may treat a name as absent only when every machine reports `complete: true`.
+- Machine `health` optionally contains `hostVersion` and `updateState`, each `{value, observedAt}`. Update values are `current`, `pending` or `failed`; absent means unknown. Only a pinned serving host's signed, matching, live record supplies health; observations and records outside the 60-second freshness window are omitted. See [the machine-health wire contract](roster.md#session-registry-each-machines-sessions). It is informational only and never grants authority.
 - `lastSeen` is the existing relay metadata timestamp, serialized like session `since`. Missing or null metadata omits the field; no current-time or other default is invented. Invalid timestamps fail the read explicitly. No new relay disclosure or persistence is added.
 - A machine that is offline or has not reported lately has no fresh record. Its last accepted rows are kept in memory and listed with `machineOnline: false` and `stale: true` (#2643), for at most 24 hours. A refused out-of-order record also leaves them stale. They drop at once when the machine leaves the relay's `registry` and `known` lists, the signed device roster, or this host's relay connection. Once the host holds a pinned, verified device roster, only its serving hosts are read; without a pin, rows pass unverified as before. A pin that is unreadable, another account's or not yet verified refuses the read instead (#3262). `fleet.find` verification, matching and result precedence are unchanged; stale rows are never live, and a known-only machine has no session to match.
 - Each accepted call invokes the `AuditFleetList` hook with the agent's principal. It records nothing until the audit log (#1401) is assigned to it.
-- Reads the relay registry including its terminal `known` metadata (see [roster.md](roster.md)); needs a relay connection. The transport's default registry read remains records-only; the fleet reader explicitly includes `known`.
+- Reads the connection-local registry/presence view, including known-only machines, without query-triggered network I/O; see [host-local fleet reads](../design/local-fleet-registry.md) for `fresh: true` and relay-first deployment requirements. A relay without `registryStreamV1` refuses `unsupported`, not a per-query fetch fallback.
+
+### Paging
+
+One message holds at most 65,519 bytes, so a large fleet's unpaged reply is refused as `response too large`. A client that expects that asks for pages; a call without `page` is answered exactly as above.
+
+```json
+{ "id": 4, "op": "fleet.list", "data": { "include": "content", "page": {} } }
+{ "id": 5, "op": "fleet.list", "data": { "page": { "cursor": "<page.next>" } } }
+```
+
+Each reply is `sessions`, the full `machines` list, and `"page": { "snapshot", "index", "count", "rows", "next" }`.
+
+- `page: {}` takes one roster read and cuts it into pages of whole machines, in the unpaged order. A page is at most 60,000 bytes as a response; a machine too big for that gets a page to itself.
+- `index` runs from 0 to `count - 1`. `rows` is the session total across all pages. `next` is the cursor for the following page, `null` on the last. An empty fleet is one page.
+- The host holds that snapshot for the connection for 15 seconds from the first page, so later pages retain the first page's rows and `include` projection. Each cursor request uses its own `fresh` flag (omitted means false), not the first page's: `fresh: true` refuses if the held view no longer matches the latest local registry/presence snapshots; it never fetches a new page snapshot. A page may be asked for again while the snapshot is held.
+- A cursor that is unknown, malformed, expired, from another connection or credential, or replaced by a newer `page: {}` is refused with `refused: fleet.list page ...`. So is a `page` that is not an object. A later page also fails the first read's account and messaging-mode checks, which discards the snapshot.
+- Each page call is authorized, audited and counted as a call.
+- A host that predates paging ignores `page` and answers unpaged: a reply with no `page` member is the whole list.
+- A client uses the list only when it has every page of one snapshot: the same `snapshot`, `count` and `rows`, each `index` in turn, no machine on two pages and `rows` sessions in all. Anything else is a failed read, not a shorter fleet.
 
 ## `fleet.find`
 
-The table lists implemented selector branches; production matches stay `unverified`
-(or `incomplete`). Engineering approved the
+The table lists the exact-ID selector's results. The [own-account lite exception](agent-lite.md) allows fresh present-host ID matches to route messaging with `trust: "own-account"`, without roster verification; off or kill refuses this routing. Other unsigned ID matches stay `unverified` (or `incomplete`). Engineering approved the
 [#2360 replacement contract](../design/fleet-session-registry.md#approved-replacement-contract-2360-not-implemented)
-as a future change; this documentation PR does not implement it or enable routing.
+as a future change; signed replacement selection remains unimplemented.
 
 ```json
-{ "id": 4, "op": "fleet.find", "data": { "name": "SG Quality" } }
+{ "id": 4, "op": "fleet.find", "data": { "sessionId": "agent_bridge_1234567890abcdef" } }
 ```
 
-Optional `"machine"` (1 to 64 of letters, digits, `.`, `_`, `-`) limits the match to that machine. Replies, per [the design](../design/fleet-session-registry.md) ("Names and lookup"), the first rule that applies:
+The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits, or a full canonical UUID published by the roster and bound to that node. No UUID truncation, name or substring matching. Supplying `name` or `machineName` refuses, even beside a valid ID. Optional `machine` is an exact device ID (32 hex digits; publishers use canonical lowercase and comparisons are exact), never a display name. Replies retain the following trust/completeness precedence:
 
 | `result` | Meaning | Body |
 | --- | --- | --- |
-| `incomplete` | A live machine in scope published a truncated list, so a duplicate could be hidden | `machines`: ids |
-| `unverified` | A live unverified match exists, even beside a verified match; #1776 verification is not integrated today | `machines`: `{ machine, online }`, no node |
-| `ambiguous` | Two or more verified live matches, including on one machine | `candidates`: `{ id, node, machine, state, since, online, model? }` |
-| `offline` | Matches only on offline machines | `machines`: `{ machine }` |
-| `found` | One verified live match, with or without a `machine` filter | `session`: `{ id, node, machine, state, since, online, model? }` |
-| `notFound` | Otherwise | none |
+| `incomplete` | No live ID match was observed and a live machine in scope published a truncated list, so absence is unknown | `machines`: ids |
+| `unverified` | A live unverified match without own-account messaging trust exists, even beside a verified match | `machines`: `{ machine, online }`, no node |
+| `ambiguous` | Two or more verified or own-account messaging live matches, including on one machine | `candidates`: `{ id, node, machine, state, since, online, model?, trust?, sessionRole?, sessionRoleTrust? }` |
+| refusal | Unknown, stale or offline ID; nothing routable | Readable `refused:` reason naming the requested ID |
+| `found` | One verified live match or one own-account messaging live match, with or without a `machine` filter | `session`: `{ id, node, machine, state, since, online, model?, sessionId?, trust?, sessionRole?, sessionRoleTrust? }` |
 
 - Every machine object, session and candidate above also carries optional `machineName` under the same rules as `fleet.list`; `incomplete` remains an array of IDs. A display name is never a machine pin.
+- Truncation does not suppress observed matches: `unverified` and `ambiguous` still refuse routing, while one trusted exact-ID match returns `found`. This establishes positive membership, not uniqueness against omitted rows; the send still checks the target machine/channel. V1 publication remains bounded; [roster scale](../design/roster-scale.md) specifies the follow-on page scheme.
+- Sessions, `found.session` and candidates may carry `sessionRole` (`one-shot` or `lead`) with `sessionRoleTrust` (`verified` or `untrusted`; none is verified until #1776, so today it reads `untrusted`), both only from a live row whose host published a known word ([roster.md](roster.md)). Absent means unknown, never a default, and a reader must refuse unknown. A reader must use the role only to refuse: it grants nothing, and own-account trust still never authorizes a stop.
 - Every result carries `fleetScope`, the authenticated relay account ID captured with the roster. Request `account`/`fleetScope` fields are ignored; missing authenticated scope refuses explicitly. Reconnect during the read refuses rather than mixing scopes.
-- Name-only lookup is canonical (#2151); offline matches do not create a live duplicate. `model` is carried only when the authenticated roster supplies a string, never inferred from caller data or names. Missing model is omitted, so model-dependent callers fail closed. No publisher or relay allow-list change supplies model today.
-- Until #1776's signing and trusted reader integration lands no record is verified, so today a live match answers `unverified` and `found` is not returned: a name alone, or an impostor machine of the same account beside an offline original, never yields a routable node. Protected key custody (#1782) alone is insufficient. **Deviation from issue #1399**, which asked for a plain found/ambiguous/not-found; the design governs.
-- The name is trimmed, then matched exactly and case-sensitively; it is refused if empty or over 64 characters (before any audit entry). It is never echoed back, so the call does not taint the caller with session text.
+- ID-only lookup supersedes #2151/#2574's name lookup ([#3607](https://github.com/danswett/agent-bridge/issues/3607)); offline matches do not create a live duplicate. `model` is carried only when the authenticated roster supplies a string, never inferred from caller data or names. Missing model is omitted, so model-dependent callers fail closed.
+- `found.session.sessionId`, when present, is the full lowercase hyphenated UUID (`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`). The publisher carries the source session ID, only to a relay whose `ready` advertises the `rosterSessionId` capability ([roster.md](roster.md)), and the finding host verifies `node == "agent_bridge_" + sessionId.Replace("-", "")[..16]` before exposing it. Missing, noncanonical or mismatched values are omitted; consumers must refuse an unverified ID, never truncate or prefix-match a caller UUID. Existing 16-hex `id` and `node` are unchanged; no role ID or name-derived value is used.
+- Until #1776's signing and trusted reader integration lands no record is roster-verified. The temporary own-account exception returns `session.trust: "own-account"` (also `trust` on fresh `fleet.list` session rows) for messaging only; it never grants launches, stop or remote manage. Registry account and presence come from one connection snapshot and must still agree with the host's current identity account when the read completes; a switch refuses `notSameAccount`. Actual sends still check the same account and channel key matching the device id. Other unsigned matches remain `unverified`, without a routable node.
+- IDs are exact and untrimmed. A rename or successor reusing a name cannot retarget a lookup; names remain display text. Invalid selectors refuse before auditing or reading the roster. The historical role-ID pause is superseded for display-role metadata, canonical successor-stable role-ID/presentation binding and role-addressed routing by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026). Binding and routing remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
 - Same account, scope and refusal rules as `fleet.list`. Each accepted call invokes the same `AuditFleetList` hook.
 
-### Approved future name enrollment and replacement behavior (#2360)
+### Display-role discovery (never routing)
+
+```json
+{ "id": 6, "op": "fleet.find", "data": { "displayRole": "builder", "state": "idle", "include": "content" } }
+```
+
+`displayRole` is an exclusive, exact normalized string: `lead`, `builder`, `reviewer` or
+`helper`, never trimmed, case-folded or inferred. Optional `state` is exactly `working`,
+`waiting`, `idle` or `ending`. Combining this selector with `sessionId`, `machine`,
+`name` or `machineName` refuses before the roster read. `include: "content"` exposes
+candidate names under the same gate as `fleet.list`; otherwise `name` is omitted.
+
+The reply is `{ result: "candidates", fleetScope, candidates, machines }`.
+Each candidate is `{ node, state, displayRole, name? }`, ordered ordinally by node,
+machine ID, state and name. Only online, nonstale rows in the supported states qualify.
+No matches yields `candidates: []`, including an empty authenticated roster.
+`machines` is the usual `fleet.list` completeness projection: an offline machine,
+one without a registry record, or a truncated machine has `complete: false` and
+never suppresses another machine's candidates. An empty list does not prove absence
+on incomplete machines. Scope, fresh-read, audit and completion fences still apply.
+
+This is a linear filter over the roster projection, not a holder, class, seat or
+assignment resolver. Even one candidate is never `found`, verified or routing
+authority. A send still requires an explicit node ID and its normal checks.
+The Fleet `Get-FleetList` adapter and discovery index are separate follow-ups.
+
+### Historical name enrollment and replacement proposal (#2360)
 
 The [canonical #2360 design](../design/fleet-session-registry.md) owns the complete
 enrollment, disclosure, warning, ordering, dependency and failing-first test contracts.
 Only explicit host-owned names publish; no inferred fallback or agent rename.
 After incomplete/unverified checks, same-host live duplicates stay ambiguous; cross-host proof is specified there.
-This is not implemented. #1776 and the design's unowned reader/clock prerequisites
-still gate verification and routing: no interim key and no unsigned `found`.
+Name-based routing is superseded by ID-only lookup; this proposal grants no routing or role-claim authority. #1776 and the design's unowned reader/clock prerequisites
+still gate roster verification and replacement selection: no interim key and no unsigned `found` beyond the messaging-only own-account exception above.

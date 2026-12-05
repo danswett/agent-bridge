@@ -10,7 +10,8 @@ Outside contributors (pull requests only, no fleet access) may use
 [outside-contributors.md](outside-contributors.md) for background. Where it
 conflicts, that guide is historical/superseded, not a source of permission:
 current AGENTS and the Fleet register control; published heads never rebase or
-force-push, and Quality controls PR/body custody, receipt posting and arming.
+force-push, and Quality controls PR/body custody and arming; reviewer readers post their own
+receipts and statuses, which Quality spot-checks.
 
 ## Operational sources of truth
 
@@ -79,8 +80,12 @@ obligations until an explicit handoff or stand-down.
 The [Fleet register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md)
 is the single standing pipeline register; its dated owner-decisions companion
 retains quotes/provenance. Do not copy its exception/decision register into Bridge.
-Operationally: 400 WHOLE changed lines in either repo includes docs, tests and
-carried changes; larger cuts need written exact-head Chief authority.
+Operationally: during the
+[size-cap trial](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md#L108)
+to Dec 8 (decision then), non-sensitive PRs read by `gpt-6.1-sol` may be 800 WHOLE
+changed lines in either repo, including docs, tests and carried changes; sensitive
+PRs as classified by `quality/merge-rule.yml` stay at 400 WHOLE, with review fixes
+up to 460; larger cuts need written exact-head Chief authority.
 Quality opens PRs/edits bodies, alone gates/arms; GitHub merges on required checks.
 General per-push admission is lifted, not specific held-head/sensitive-cut orders.
 Builders/reviewers never poll: at most one conditional own-PR failure-evidence read
@@ -163,8 +168,8 @@ needs a migration plan, not a silent exception.
 
 GitHub's ruleset needs 0 unresolved threads, so threads left only by the Copilot or
 Codex reviewer bots would block a merge. Once the PR has its receipts on the head,
-`pwsh quality/resolve-bot-threads.ps1 -Pr <n>` lists the threads whose every comment
-came from those bots (a dry run); add `-Apply` to resolve them with GraphQL
+`dotnet run --project tools/AgentBridge.Quality -c Release -- resolve-bot-threads --pr <n>` lists the threads whose every comment
+came from those bots (a dry run); add `--apply` to resolve them with GraphQL
 `resolveReviewThread`. It refuses without the receipts, and never touches a thread a
 person commented in.
 

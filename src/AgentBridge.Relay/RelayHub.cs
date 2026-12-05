@@ -10,19 +10,35 @@ namespace AgentBridge.Relay;
 
 // Routes opaque frames between the devices of one account. It sees routing ids, sizes and
 // timing, and nothing a session says: payloads are Noise ciphertext end to end.
-public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log)
+public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log, AccountRecordService records, RelayMessageIngress messages)
 {
     static readonly HashSet<string> Kinds = ["host", "app", "pwa", "phone", "test"];
+    // WebSocket 1013, try again later: a registry subscriber that stopped reading.
+    const int SlowSubscriber = 1013;
     // The kinds a person uses. Only these may forget a machine: never a host, which is where an
     // agent acts, nor a test device, nor any kind added later until it is put here.
     static readonly HashSet<string> PersonKinds = ["app", "pwa", "phone"];
     static readonly JsonSerializerOptions RegistryJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     readonly ConcurrentDictionary<string, ConcurrentDictionary<string, Connection>> accounts = new();
     readonly SessionRegistry registry = new(options.Roster.Time);
+    readonly ConcurrentDictionary<string, TokenBucket> registryReads = new();
     readonly LogSampler socketLog = new(log, options.LogLinesPerMinute, options.LogTime);
     long presenceVersion;
 
     public int Online => accounts.Values.Sum(a => a.Count);
+    public (PublicWorkingMetric Working, DateTimeOffset Generated) ReadPublicWorking(string account)
+    {
+        if (Draining || !accounts.TryGetValue(account, out var devices)) { return (PublicFleetStats.Missing(), options.Roster.Time.GetUtcNow()); }
+        lock (devices)
+        {
+            return Stream(account).Capture((_, _) =>
+            {
+                var records = registry.Read(account);
+                var now = options.Roster.Time.GetUtcNow();
+                return (PublicFleetStats.Reduce(records, now), now);
+            });
+        }
+    }
     // Sockets by device kind, for the live-sockets gauge. Kinds only, never an account or device.
     // Every configured hostname (and other) x every kind is listed, zero included, so a hostname
     // that has emptied reads 0 rather than vanishing like a relay that is down.
@@ -50,6 +66,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     public Task DrainAsync()
     {
         Draining = true;
+        lock (sweeperGate) { registrySweeper?.Dispose(); registrySweeper = null; }
         return TimedCloseAllAsync();
     }
 
@@ -73,10 +90,12 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // Container Apps) while new devices land on the new one, and neither half sees the other.
     public Task CloseAllAsync() => Task.WhenAll(accounts.Values.SelectMany(a => a.Values).Select(c => c.CloseAsync(CloseCodes.Restarting, "restarting")));
 
-    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false)
+    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false, int registryFrameMax = Wire.MaxFrame)
     {
         public string? Start => start;
         public bool ReleaseHint => releaseHint;
+        // The largest registry frame this device said it takes in hello (RosterFields.ReaderFrameMax).
+        public int RegistryFrameMax => registryFrameMax;
         // Correlates one socket's log lines. Random and meaningless outside this process, so
         // logs carry no account, device or name (design §5.10).
         public string Tag { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
@@ -92,7 +111,42 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         public long WindowStart = Environment.TickCount64;
         public int WindowFrames;
         public int RosterInFlight;
-        public long RegistryGetAt = -2000;
+        // Enforce only: the key is not in the roster. No control messages, no presence; it answers only a device that sent to it first.
+        public volatile bool Pending;
+        public readonly ConcurrentDictionary<string, byte> HeardFrom = new();
+        public TokenBucket? RegistryReads;
+        public volatile bool RegistrySubscribed;
+        public bool RegistryOffered;
+        RegistryOutbox? registryOutbox;
+
+        // Queued, in order, off the sender's receive loop; bounded, and closed with 1013 past the bound.
+        public void EnqueueRegistry(byte[] data) =>
+            LazyInitializer.EnsureInitialized(ref registryOutbox, () => new RegistryOutbox(
+                d => SendAsync(d, WebSocketMessageType.Text), () => { RegistrySubscribed = false; _ = CloseRegistryAsync(SlowSubscriber, "slow-subscriber"); })).Enqueue(data);
+
+        // Once overflowed, a later registry-subscribe on this socket is ignored.
+        public bool RegistryClosed => registryOutbox?.Closed == true || RegistryRefused;
+        // A deployed reader ignores new refusal messages; closing invalidates its cached snapshot.
+        public volatile bool RegistryRefused;
+
+        public void RefuseRegistry()
+        {
+            RegistrySubscribed = false;
+            RegistryRefused = true;
+            _ = CloseRegistryAsync(CloseCodes.Restarting, RegistryStreamProtocol.UpdateNeeded);
+        }
+
+        // Abort after 2 s if the peer never answers: it must not keep its slot.
+        async Task CloseRegistryAsync(int code, string reason)
+        {
+            try
+            {
+                await CloseAsync(code, reason);
+                await Task.Delay(TimeSpan.FromSeconds(2));
+                ws.Abort();
+            }
+            catch (Exception) { }
+        }
 
         public async Task SendAsync(byte[] data, WebSocketMessageType type)
         {
@@ -164,6 +218,21 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             return;
         }
         if (conn is null) { return; }
+        var admission = await deviceRoster.AdmissionAsync(conn.Account.Id, conn.DeviceId);
+        if (admission == DeviceRoster.Admission.Removed)
+        {
+            metrics.Refused(CloseCodes.Removed);
+            await conn.CloseAsync(CloseCodes.Removed, "removed");
+            return;
+        }
+        // A latched account's store could not answer: turned away to try again, never served as if it were not in enforce.
+        if (admission == DeviceRoster.Admission.Unavailable)
+        {
+            metrics.Refused(CloseCodes.Restarting);
+            await conn.CloseAsync(CloseCodes.Restarting, "try-later");
+            return;
+        }
+        conn.Pending = admission == DeviceRoster.Admission.Pending;
 
         var devices = accounts.GetOrAdd(conn.Account.Id, _ => new());
         // Check and register under one lock: two admissions racing near the cap must not
@@ -173,6 +242,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         lock (devices)
         {
             full = !devices.TryGetValue(conn.DeviceId, out replaced) && devices.Count >= options.MaxDevicesPerAccount;
+            // Enforce: at most MaxPending unapproved devices at once per account (design §4.4); the next is told too-many-devices.
+            full |= conn.Pending && devices.Values.Count(d => d.Pending && d.DeviceId != conn.DeviceId) >= MaxPending;
             if (!full) { devices[conn.DeviceId] = conn; }
         }
         if (full)
@@ -190,7 +261,12 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // Announce before "ready", so peers learn of a device before it can send them anything.
         await RosterChangedAsync(conn.Account.Id);
         // blobs: present only with a blob store, so a device knows whether files over 256 KiB can go.
-        await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised });
+        // registry: the negotiated caps (docs/protocol/roster.md, "Negotiated registry caps").
+        conn.RegistryOffered = RegistryFitsReader(conn);
+        await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
+            capabilities = new[] { FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, MachineHealth.RelayCapability,
+                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability }
+                .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
 
         string end = "closed";
@@ -208,7 +284,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             lock (devices)
             {
                 roster.Disconnected(conn.Account.Id, conn.DeviceId, conn.Kind);
-                if (conn.Kind == "host" && devices.TryGetValue(conn.DeviceId, out var held) && ReferenceEquals(held, conn)) { registry.Drop(conn.Account.Id, conn.DeviceId); }
+                if (conn.Kind == "host" && devices.TryGetValue(conn.DeviceId, out var held) && ReferenceEquals(held, conn)) { lock (RegistryGate(conn.Account.Id)) { if (registry.Drop(conn.Account.Id, conn.DeviceId)) { NotifyRegistry(conn.Account.Id, new { t = "registry-changed", machine = conn.DeviceId, online = false, record = (object?)null }); } } }
                 ((ICollection<KeyValuePair<string, Connection>>)devices).Remove(new(conn.DeviceId, conn));
             }
             // Read before our own close below: this is what the device sent, not our answer.
@@ -255,7 +331,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             await RefuseAsync(ws, CloseCodes.ProofFailed, "proof-failed");
             return null;
         }
-        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello));
+        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello));
     }
 
     async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, CancellationToken aborted)
@@ -264,7 +340,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         while (ws.State == WebSocketState.Open)
         {
             (WebSocketMessageType Type, byte[] Data)? frame;
-            try { frame = await Wire.ReceiveAsync(ws, Wire.MaxFrame, aborted); }
+            try { frame = await Wire.ReceiveAsync(ws, RosterFields.MaxFrameBytes, RosterFields.MaxFrameBytes, aborted, false, "records.put"); }
             catch (FrameTooLargeException)
             {
                 await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
@@ -272,6 +348,13 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             }
             if (frame is null) { return "closed"; }
             var (type, data) = frame.Value;
+            // Only sealed-record puts and a host's registry-put have larger, separate text bounds.
+            if (data.Length > Wire.MaxFrame && !(type == WebSocketMessageType.Text
+                && (data.AsSpan().StartsWith("{\"t\":\"records.put\""u8) || conn.Kind == "host" && data.AsSpan().StartsWith("{\"t\":\"registry-put\""u8))))
+            {
+                await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
+                return "frame too large";
+            }
             if (type == WebSocketMessageType.Text)
             {
                 // The control messages a device sends after admission: forward a push, or ask the
@@ -284,6 +367,38 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 }
                 JsonElement m;
                 try { m = JsonDocument.Parse(data).RootElement; } catch (JsonException) { continue; }
+                // Dispatch reads the last duplicate t, so the prefix alone is not enough.
+                var limit = m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var largeType) && largeType.ValueKind == JsonValueKind.String
+                    ? largeType.GetString() switch { "records.put" => Wire.MaxRecordFrame, "registry-put" when conn.Kind == "host" => RosterFields.MaxFrameBytes, _ => Wire.MaxFrame }
+                    : Wire.MaxFrame;
+                if (data.Length > limit)
+                {
+                    await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
+                    return "frame too large";
+                }
+                if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var recordType)
+                    && recordType.ValueKind == JsonValueKind.String && recordType.GetString() is "records.get" or "records.put")
+                {
+                    await conn.SendJsonAsync(await records.HandleAsync(conn.Account.Id, conn.DeviceId, PersonKinds.Contains(conn.Kind), m, aborted));
+                    continue;
+                }
+                if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var messageType)
+                    && messageType.ValueKind == JsonValueKind.String && messageType.GetString() is "message-put" or "message-subscribe" or "message-ack")
+                {
+                    await conn.SendJsonAsync(await messages.HandleAsync(conn.Account.Id, conn.DeviceId, conn.Kind == "host" && !conn.Pending, m, aborted));
+                    continue;
+                }
+                // A pending device (enforce) gets no push, blobs, feedback, roster, forget or registry.
+                if (conn.Pending) { continue; }
+                if (m.TryGetProperty("t", out var et) && et.GetString() == "roster-enforce")
+                {
+                    var eid = m.TryGetProperty("id", out var eip) && eip.TryGetInt64(out var en) ? en : 0;
+                    var done = PersonKinds.Contains(conn.Kind) && await deviceRoster.EnforceAsync(conn.Account.Id, conn.DeviceId);
+                    await conn.SendJsonAsync(done ? new { t = "roster-enforce-result", id = eid, mode = (string?)DeviceRoster.Enforce, error = (string?)null }
+                        : new { t = "roster-enforce-result", id = eid, mode = (string?)null, error = (string?)"not-approved" });
+                    if (done) { await ReclassifyAsync(conn.Account.Id); }
+                    continue;
+                }
                 if (m.TryGetProperty("t", out var t) && t.GetString() == "push" && m.TryGetProperty("id", out var pid) && pid.TryGetInt64(out var id))
                 {
                     var c = conn;
@@ -340,6 +455,15 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 {
                     await RegistryAsync(conn, devices, m, gt.GetString() == "registry-put");
                 }
+                else if (m.TryGetProperty("t", out var st) && st.GetString() == "registry-subscribe")
+                {
+                    lock (RegistryGate(conn.Account.Id))
+                    {
+                        if (!conn.RegistryClosed && RegistryFitsReader(conn)) { conn.RegistrySubscribed = true; }
+                        else if (!conn.RegistryClosed && conn.RegistryOffered) { conn.RefuseRegistry(); }
+                    }
+                    EnsureRegistrySweeper();
+                }
                 continue;
             }
             if (type != WebSocketMessageType.Binary) { continue; }
@@ -365,6 +489,13 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 await conn.SendJsonAsync(new { t = "undeliverable", to });
                 continue;
             }
+            // Enforce: a pending device answers only a device that has sent to it; only a person's approved device may start.
+            if (conn.Pending && !conn.HeardFrom.ContainsKey(to)) { continue; }
+            if (target.Pending)
+            {
+                if (conn.Pending || !PersonKinds.Contains(conn.Kind)) { continue; }
+                target.HeardFrom[from] = 0;
+            }
             var outFrame = new byte[data.Length];
             outFrame[0] = Wire.DataFrame;
             Wire.Unhex(from).CopyTo(outFrame, 1);
@@ -386,32 +517,116 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         var account = conn.Account.Id;
         if (put)
         {
-            string? error = conn.Kind != "host" ? "not-allowed"
-                : m.TryGetProperty("record", out var rec) ? registry.Put(account, conn.DeviceId, rec) : "bad-record";
+            string? error;
+            // Put and announce together, per account, so frames leave in the order the registry changed.
+            lock (RegistryGate(account))
+            {
+                if (conn.Kind != "host") { error = "not-allowed"; }
+                else if (!m.TryGetProperty("record", out var rec)) { error = "bad-record"; }
+                else
+                {
+                    error = registry.Put(account, conn.DeviceId, rec);
+                    if (error is null) { NotifyRegistry(account, new { t = "registry-changed", machine = conn.DeviceId, online = true, record = rec }); }
+                }
+            }
             // Only the outcome is logged, never the record.
             log.LogInformation("registry-put {Conn}: {Outcome}", conn.Tag, error ?? "ok");
             await conn.SendJsonAsync(new { t = "registry-result", id, error });
             return;
         }
-        var now = Environment.TickCount64;
-        if (now - conn.RegistryGetAt < 2000) { await conn.SendJsonAsync(new { t = "registry", id, error = "slow-down" }); return; }
-        conn.RegistryGetAt = now;
+        // Socket burst first, then the account's shared ceiling (RegistryReadLimit, #1396).
+        var time = options.Roster.Time;
+        conn.RegistryReads ??= new TokenBucket(RegistryReadLimit.SocketBurst, RegistryReadLimit.SocketRefillPerSecond, time);
+        var accountReads = registryReads.GetOrAdd(account, _ => new TokenBucket(RegistryReadLimit.AccountBurst, RegistryReadLimit.AccountRefillPerSecond, time));
+        if (!conn.RegistryReads.TryTake() || !accountReads.TryTake()) { await conn.SendJsonAsync(new { t = "registry", id, error = "slow-down" }); return; }
         var parts = new List<Dictionary<string, object?>>();
-        foreach (var (machine, json, lastSeen, fresh) in registry.Read(account))
+        object[] known = [];
+        (string Generation, long Revision) watermark;
+        // Disconnect and forget take devices before the registry gate. Capture metadata in
+        // that same order, but never hold either gate while writing to a socket.
+        lock (devices)
         {
-            var host = devices.TryGetValue(machine, out var d) && d.Kind == "host" ? d : null;
-            var online = host is not null && fresh;
-            parts.Add(new() { ["t"] = "registry", ["id"] = id, ["machine"] = machine, ["name"] = host?.Name, ["online"] = online, ["lastSeen"] = lastSeen, ["record"] = online ? JsonDocument.Parse(json).RootElement : null });
+            watermark = Stream(account).Capture((generation, revision) =>
+            {
+                foreach (var (machine, json, lastSeen, fresh) in registry.Read(account))
+                {
+                    var host = devices.TryGetValue(machine, out var d) && d.Kind == "host" ? d : null;
+                    var online = host is not null && fresh;
+                    parts.Add(new() { ["t"] = "registry", ["id"] = id, ["machine"] = machine, ["name"] = host?.Name, ["online"] = online, ["lastSeen"] = lastSeen, ["record"] = online ? JsonDocument.Parse(json).RootElement : null });
+                }
+                known = (roster.Known(account, _ => false) ?? [])
+                    .Select(k => (object)new { machine = k.Id, name = k.Name, lastSeen = k.LastSeen, online = devices.ContainsKey(k.Id) }).ToArray();
+                return (generation, revision);
+            });
         }
-        var known = (roster.Known(account, _ => false) ?? [])
-            .Select(k => new { machine = k.Id, name = k.Name, lastSeen = k.LastSeen, online = devices.ContainsKey(k.Id) });
+        var frames = new List<byte[]>(parts.Count);
         for (var p = 0; p < parts.Count; p++)
         {
             parts[p]["part"] = p + 1;
             parts[p]["of"] = parts.Count;
-            await conn.SendJsonAsync(parts[p], RegistryJson);
+            parts[p]["generation"] = watermark.Generation;
+            parts[p]["revision"] = watermark.Revision;
+            frames.Add(JsonSerializer.SerializeToUtf8Bytes(parts[p], RegistryJson));
         }
-        await conn.SendJsonAsync(new { t = "registry", id, known }, RegistryJson);
+        // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
+        if (frames.Any(f => f.Length > conn.RegistryFrameMax))
+        {
+            await conn.SendJsonAsync(new { t = "registry", id, error = RegistryStreamProtocol.UpdateNeeded });
+            return;
+        }
+        foreach (var f in frames) { await conn.SendAsync(f, WebSocketMessageType.Text); }
+        await conn.SendJsonAsync(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
+    }
+
+    // registry-changed to the account's subscribed sockets. Callers hold the account's RegistryGate, so the
+    // order frames are queued is the order the registry changed; nothing here waits on a socket.
+    void NotifyRegistry(string account, object frame)
+    {
+        var bytes = Stream(account).Changed(frame, RegistryJson);
+        if (!accounts.TryGetValue(account, out var devices)) { return; }
+        foreach (var c in devices.Values)
+        {
+            if (!c.RegistrySubscribed || c.RegistryRefused) { continue; }
+            if (bytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(bytes); }
+            else { c.RefuseRegistry(); }
+        }
+    }
+
+    // An older reader treats a refused baseline read as a failure and reconnects, so a reader is not
+    // offered the stream while any held record could need a frame past what it takes.
+    bool RegistryFitsReader(Connection conn) => conn.RegistryFrameMax >= RosterFields.MaxFrameBytes
+        || registry.Read(conn.Account.Id).All(r => JsonSerializer.SerializeToUtf8Bytes(JsonSerializer.Deserialize<JsonElement>(r.Json), RegistryJson).Length <= conn.RegistryFrameMax - RosterFields.FrameReserve);
+
+    // One gate per account, so one account's puts never wait on another's.
+    readonly ConcurrentDictionary<string, RegistryStream> registryStreams = new();
+    RegistryStream Stream(string account) => registryStreams.GetOrAdd(account, _ => new RegistryStream());
+    object RegistryGate(string account) => Stream(account).Gate;
+    readonly object sweeperGate = new();
+    ITimer? registrySweeper;
+
+    // Started by the first subscriber, once: nothing runs for a relay that nobody watches. Disposed on drain.
+    void EnsureRegistrySweeper()
+    {
+        lock (sweeperGate)
+        {
+            if (registrySweeper is null && !Draining) { registrySweeper = options.Roster.Time.CreateTimer(_ => SweepRegistry(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1)); }
+        }
+    }
+
+    void SweepRegistry()
+    {
+        try
+        {
+            // Marked and announced under the account's gate, where a fresher put wins.
+            foreach (var (account, machine) in registry.Expired())
+            {
+                lock (RegistryGate(account))
+                {
+                    if (registry.MarkExpired(account, machine)) { NotifyRegistry(account, new { t = "registry-changed", machine, online = false, record = (object?)null }); }
+                }
+            }
+        }
+        catch (Exception e) { log.LogWarning(e, "registry sweep failed"); }
     }
 
     // A person's device forgetting one of the account's machines that is gone (docs/protocol/roster.md).
@@ -427,7 +642,13 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
         else
         {
-            lock (devices) { error = roster.Forget(conn.Account.Id, machine, devices.ContainsKey); }
+            // Announced inside the same lock as the forget: a machine that reconnects right after cannot
+            // be followed by a stale removed.
+            lock (devices)
+            {
+                error = roster.Forget(conn.Account.Id, machine, devices.ContainsKey);
+                if (error is null) { lock (RegistryGate(conn.Account.Id)) { NotifyRegistry(conn.Account.Id, new { t = "registry-changed", machine = machine!.ToLowerInvariant(), removed = true }); } }
+            }
         }
         log.LogInformation("forget {Conn} {Kind}: {Outcome}", conn.Tag, conn.Kind, error ?? "ok");
         await conn.SendJsonAsync(new { t = "forget-result", id, machine = Wire.IsDeviceId(machine) ? machine!.ToLowerInvariant() : null, error });
@@ -454,13 +675,32 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             return new { t = "roster-append-result", id, error = "bad-request" };
         }
         var results = await deviceRoster.AppendAsync(c.Account.Id, [.. arr.EnumerateArray().Select(e => e.GetString()!)]);
+        // An approval or a removal changes who is pending or removed (a no-op while the account is in observe).
+        if (results is not null && results.Any(r => r.Verdict is "accepted" or "quarantined")) { await ReclassifyAsync(c.Account.Id); }
         return results is null
             ? new { t = "roster-append-result", id, error = "unavailable" }
             : DeviceRoster.AppendReply(id, results);
     }
 
+    // Re-tags the account's connected devices after a roster change: an approved one stops being pending, a removed one is closed.
+    async Task ReclassifyAsync(string accountId)
+    {
+        if (!accounts.TryGetValue(accountId, out var devices)) { return; }
+        foreach (var c in devices.Values.ToArray())
+        {
+            var admission = await deviceRoster.AdmissionAsync(accountId, c.DeviceId);
+            // A failed read keeps every current tag.
+            if (admission == DeviceRoster.Admission.Unavailable) { continue; }
+            c.Pending = admission == DeviceRoster.Admission.Pending;
+            if (admission == DeviceRoster.Admission.Removed) { await c.CloseAsync(CloseCodes.Removed, "removed"); }
+        }
+        await BroadcastPresenceAsync(accountId);
+    }
+
     // Roster requests one connection may have running at once; more get "unavailable" at once.
     const int MaxRosterInFlight = 2;
+    // Pending devices an account in enforce may have connected at once.
+    public const int MaxPending = 8;
 
     bool WithinRate(Connection c)
     {
@@ -510,7 +750,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 : new { t = "presence", devices = list };
             message = JsonSerializer.SerializeToUtf8Bytes(snapshot);
         }
-        await Task.WhenAll(to.Select(c => c.SendPresenceAsync(message, version, hasRoster)));
+        // A pending device (enforce) is told nothing of the account but that it is pending.
+        var pending = JsonSerializer.SerializeToUtf8Bytes(new { t = "presence", devices = Array.Empty<object>(), pending = true });
+        await Task.WhenAll(to.Select(c => c.SendPresenceAsync(c.Pending ? pending : message, version, hasRoster && !c.Pending)));
     }
 
     static string Clean(string? name)

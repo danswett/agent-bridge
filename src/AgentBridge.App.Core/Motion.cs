@@ -100,6 +100,63 @@ public sealed class MotionCatalogue
     public static bool Loops(bool animations) => animations;
 }
 
+public enum ExceptionLineMotion { None, Enter, Leave }
+public readonly record struct ExceptionLineChange(ExceptionLineMotion Motion, string Text, Tone Tone);
+
+// Only changed exception words move; a cleared line leaves a drawn-only copy of its last words.
+public sealed class ExceptionLineFade
+{
+    string text = "";
+    Tone tone;
+
+    public ExceptionLineChange Read(string next, Tone nextTone, bool reset = false)
+    {
+        var old = new ExceptionLineChange(ExceptionLineMotion.Leave, text, tone);
+        var changed = text != next;
+        (text, tone) = (next, nextTone);
+        if (reset || !changed) { return new(ExceptionLineMotion.None, next, nextTone); }
+        return next.Length > 0 ? new(ExceptionLineMotion.Enter, next, nextTone) : old;
+    }
+}
+
+public enum SelectionMotionKind { None, Slide, Fade }
+public readonly record struct SelectionMove(SelectionMotionKind Kind, double X = 0, double Y = 0);
+
+public sealed class SelectionTracker<T> where T : class
+{
+    public T? Current { get; private set; }
+
+    public bool Change(T? next, T? chosen)
+    {
+        // ListView may clear selection while moving a container, or on Ctrl+click; the chosen
+        // session stays open and SyncList restores it. That is not another selection.
+        if (ReferenceEquals(Current, next) || next is null && Current is not null && ReferenceEquals(Current, chosen)) { return false; }
+        Current = next;
+        return true;
+    }
+
+    public void Reset() => Current = null;
+}
+
+public static class SelectionMotion
+{
+    public static SelectionMove Between(LookBox? previous, LookBox? next, LookBox viewport, bool animations)
+    {
+        if (!animations || next is not { } to || !Visible(to, viewport)) { return default; }
+        return previous is { } from && Visible(from, viewport)
+            ? new(SelectionMotionKind.Slide, from.X - to.X, from.Y - to.Y)
+            : new(SelectionMotionKind.Fade);
+    }
+
+    static bool Visible(LookBox box, LookBox viewport) =>
+        Usable(box) && Usable(viewport) && box.X < viewport.X + viewport.Width && box.X + box.Width > viewport.X
+        && box.Y < viewport.Y + viewport.Height && box.Y + box.Height > viewport.Y;
+
+    static bool Usable(LookBox box) =>
+        double.IsFinite(box.X) && double.IsFinite(box.Y) && double.IsFinite(box.Width) && double.IsFinite(box.Height)
+        && box.Width > 0 && box.Height > 0;
+}
+
 // Scroll to a question (ui.md §5.3): the conversation follows a question that arrives only while
 // the person is at its end, and never while they have scrolled back through it, are touching it, or
 // have the pointer over it (#261's guard: a pointer over the conversation counts as a finger on it).
@@ -107,8 +164,9 @@ public sealed class MotionCatalogue
 // streaming in, a question laid out) does not make them someone who scrolled back.
 public sealed class ConversationFollow
 {
-    // A pixel or so short of the end still reads as the end: offsets are fractional at scale.
+    // Movement filtering is narrower than returning to the end after layout settles.
     public const double Slack = 1;
+    public const double EndFollowSlack = 8;
 
     readonly HashSet<uint> contacts = [];
     readonly HashSet<uint> over = [];
@@ -118,10 +176,14 @@ public sealed class ConversationFollow
 
     public bool AtEnd { get; private set; } = true;
     // A finger on the conversation, a pan under way, or a mouse or pen over it or pressed in it.
-    public bool Held => contacts.Count > 0 || manipulating || over.Count > 0 || pressed.Count > 0;
+    public bool Held => Gripped || over.Count > 0;
+    // A finger, a pan or a press: what holds the view still at the end. A pointer merely over the transcript does not, so a
+    // pinned end keeps following a reply as it streams in under the mouse (ui.md §6.4, #4243); it still holds back a question.
+    public bool Gripped => contacts.Count > 0 || manipulating || pressed.Count > 0;
+    // The grip let go (or the pointer left with none): the end, if pinned, is followed again.
     public event Action? HoldEnded;
 
-    void EndedHold(bool held) { if (held && !Held) { HoldEnded?.Invoke(); } }
+    void EndedHold(bool held) { if (held && !Gripped) { HoldEnded?.Invoke(); } }
 
     // The view moved. Only a move of the view counts: the conversation growing or shrinking under
     // a still view (a response streaming in, a question laid out above) leaves the person where
@@ -130,7 +192,7 @@ public sealed class ConversationFollow
     {
         if (this.offset is { } was && Math.Abs(was - offset) < Slack) { return; }
         this.offset = offset;
-        AtEnd = offset >= scrollable - Slack;
+        AtEnd = offset >= scrollable - EndFollowSlack;
     }
 
     // Another session shown, from its top: where the last one was left says nothing about it.
@@ -147,7 +209,7 @@ public sealed class ConversationFollow
     // down, and the manipulation carries on. Only a cancel with no pan under way ends the touch.
     public void TouchCanceled(uint pointer) { if (!manipulating) { TouchUp(pointer); } }
     public void PanStarted() => manipulating = true;
-    public void PanEnded() { var held = Held; manipulating = false; contacts.Clear(); EndedHold(held); }
+    public void PanEnded() { var held = Gripped; manipulating = false; contacts.Clear(); EndedHold(held); }
 
     // A mouse or pen over the conversation, by pointer id, until it leaves (or is lost).
     public void PointerOver(uint pointer) => over.Add(pointer);

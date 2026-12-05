@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using AgentBridge.Host.Core.Processes;
+using AgentBridge.Host.Delivery.Copilot;
 
 namespace AgentBridge.Host.Delivery.Windows;
 
@@ -59,7 +60,13 @@ public sealed class WorkerInjector : IConsoleInjector
     // agent-bridge-injector <pid> --widen <columns> <created>: one attach that types nothing and
     // makes the console's screen buffer at least that wide, only while <pid> is the process
     // created then; "width <n>" as read back, then "ok".
-    public async Task<ConsoleWidth> WidenAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default)
+    public Task<ConsoleWidth> WidenAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
+        SizeAsync(processId, createdAt, columns, "--widen", cancellationToken);
+
+    public Task<ConsoleWidth> SizeForLaunchAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
+        SizeAsync(processId, createdAt, columns, "--launch-size", cancellationToken);
+
+    async Task<ConsoleWidth> SizeAsync(int processId, DateTimeOffset createdAt, int columns, string mode, CancellationToken cancellationToken)
     {
         if (!File.Exists(path)) { return new ConsoleWidth(null, $"the injector is missing beside the host ({FileName})", false); }
         await One.WaitAsync(cancellationToken);
@@ -75,7 +82,7 @@ public sealed class WorkerInjector : IConsoleInjector
                 StandardOutputEncoding = Encoding.UTF8,
             };
             start.ArgumentList.Add(processId.ToString(CultureInfo.InvariantCulture));
-            start.ArgumentList.Add("--widen");
+            start.ArgumentList.Add(mode);
             start.ArgumentList.Add(columns.ToString(CultureInfo.InvariantCulture));
             start.ArgumentList.Add(createdAt.ToFileTime().ToString(CultureInfo.InvariantCulture));
             Process? process;
@@ -116,6 +123,55 @@ public sealed class WorkerInjector : IConsoleInjector
                     return new ConsoleWidth(null, $"the console could not be widened ({stage} error {code})", stage == "attach" && code is 6 or 31 or 87);
                 }
                 return new ConsoleWidth(null, $"the injector stopped before widening the console (exit 0x{process.ExitCode:X8})", false);
+            }
+        }
+        finally { One.Release(); }
+    }
+
+    internal async Task<string?> CaptureIdentityAsync(int processId, DateTimeOffset createdAt, CancellationToken cancellationToken = default)
+    {
+        await One.WaitAsync(cancellationToken);
+        try
+        {
+            var start = new ProcessStartInfo(path)
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+            };
+            start.ArgumentList.Add(processId.ToString(CultureInfo.InvariantCulture));
+            start.ArgumentList.Add("--identity");
+            start.ArgumentList.Add(createdAt.ToFileTime().ToString(CultureInfo.InvariantCulture));
+            Process? process;
+            try { process = ProcessLaunch.Start(start); }
+            catch (Exception e) { CouldNotStart(processId, e); return null; }
+            if (process is null) { log(NotStarted); return null; }
+            using (process)
+            {
+                process.StandardInput.Close();
+                var errors = process.StandardError.ReadToEndAsync();
+                using var patience = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                patience.CancelAfter(TimeSpan.FromSeconds(10));
+                try
+                {
+                    var output = await process.StandardOutput.ReadToEndAsync(patience.Token);
+                    await process.WaitForExitAsync(patience.Token);
+                    await errors;
+                    var rows = output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+                    if (process.ExitCode == 0 && rows is [var identity, "ok"]
+                        && QueueTarget.Decode(identity) is { } target && target.ProcessId == processId
+                        && target.StartedAt == createdAt.ToFileTime() && target.InjectorPath == Path.GetFullPath(path)) { return identity; }
+                    log("the injector could not capture the bound target identity");
+                    return null;
+                }
+                catch (OperationCanceledException)
+                {
+                    try { process.Kill(); } catch (InvalidOperationException) { }
+                    await process.WaitForExitAsync();
+                    await errors;
+                    log("the injector identity capture was cancelled or timed out");
+                    return null;
+                }
             }
         }
         finally { One.Release(); }
@@ -200,6 +256,7 @@ public sealed class WorkerInjector : IConsoleInjector
         try
         {
             var wrote = false;
+            var evidence = new ReplyWriteEvidence(plan);
             string? final = null;
             var errors = process.StandardError.ReadToEndAsync(patience.Token);
             _ = errors.ContinueWith(t => log($"injector stderr read failed: {t.Exception!.GetBaseException().Message}"),
@@ -214,6 +271,7 @@ public sealed class WorkerInjector : IConsoleInjector
 
             void Read(string line)
             {
+                evidence.Read(line);
                 if (line.StartsWith("writing", StringComparison.Ordinal)) { wrote = true; }
                 else if (line == "ok" || line.StartsWith("fail ", StringComparison.Ordinal)) { final = line; }
             }
@@ -231,7 +289,7 @@ public sealed class WorkerInjector : IConsoleInjector
             }
             await errors;
 
-            if (final == "ok") { return new InjectionResult(InjectionStatus.Typed, "ok"); }
+            if (final == "ok") { return evidence.Apply(new InjectionResult(InjectionStatus.Typed, "ok")); }
             if (final is not null)
             {
                 var parts = final.Split(' ');
@@ -239,8 +297,8 @@ public sealed class WorkerInjector : IConsoleInjector
                 var code = parts.Length > 2 && int.TryParse(parts[2], CultureInfo.InvariantCulture, out var c) ? c : 0;
                 // A later send held to the screen, refused after an earlier one went: what went
                 // stays, and nothing after it does.
-                if (wrote && (stage, code) == ("screen", 0)) { return Interrupted(ScreenChangedPartway); }
-                return wrote ? Interrupted($"the injector failed while typing ({stage} error {code})") : Nothing(Explain(stage, code));
+                if (wrote && (stage, code) == ("screen", 0)) { return evidence.Apply(Interrupted(ScreenChangedPartway)); }
+                return evidence.Apply(wrote ? Interrupted($"the injector failed while typing ({stage} error {code})") : Nothing(Explain(stage, code)));
             }
             var exit = process.ExitCode;
             // STATUS_CONTROL_C_EXIT: what Windows ends an attached process with when the
@@ -248,7 +306,7 @@ public sealed class WorkerInjector : IConsoleInjector
             var closed = unchecked((uint)exit) == 0xC000013A;
             if (wrote)
             {
-                return Interrupted(closed ? "the session's console closed while the answer was being typed" : $"the injector stopped unexpectedly while typing (exit 0x{exit:X8})");
+                return evidence.Apply(Interrupted(closed ? "the session's console closed while the answer was being typed" : $"the injector stopped unexpectedly while typing (exit 0x{exit:X8})"));
             }
             return Nothing(closed ? "the session's console closed before anything was typed" : $"the injector stopped before typing (exit 0x{exit:X8})");
         }
@@ -263,6 +321,38 @@ public sealed class WorkerInjector : IConsoleInjector
         {
             if (!ended) { process.Dispose(); }
         }
+    }
+
+    internal sealed class ReplyWriteEvidence(KeyPlan plan)
+    {
+        readonly bool supported = plan.Sends is [{ Submit: SubmitKey.None }, { Text.Length: 0, Submit: SubmitKey.Enter or SubmitKey.Queue or SubmitKey.Tab }];
+        int? text;
+        bool? enter = false;
+        bool writingText, writingEnter;
+
+        public void Read(string line)
+        {
+            if (!supported) return;
+            if (line == "writing 0") { writingText = true; text = null; }
+            else if (line == "wrote 0") { writingText = false; text = plan.Sends[0].Text.Length; }
+            else if (line == $"writing 1 {plan.Sends[1].Submit.ToString().ToLowerInvariant()}") { writingEnter = true; enter = null; }
+            else if (line == "wrote 1" && writingEnter) { writingEnter = false; enter = true; }
+            else if (line.StartsWith("fail partial ", StringComparison.Ordinal)
+                && int.TryParse(line.AsSpan(13), CultureInfo.InvariantCulture, out var records) && records >= 0)
+            {
+                // Each UTF-16 character is a key-down/up pair; the down is the effect.
+                if (writingText && records <= 2L * plan.Sends[0].Text.Length) text = records / 2 + records % 2;
+                else if (writingEnter && records <= 2) enter = records > 0;
+            }
+        }
+
+        public InjectionResult Apply(InjectionResult result) => !supported ? result : result with
+        {
+            TextWritten = text,
+            EnterWritten = plan.Sends[1].Submit == SubmitKey.Enter ? enter : null,
+            SubmitWritten = enter,
+            TextFingerprint = text is { } count ? InjectionResult.Fingerprint(plan.Sends[0].Text[..count]) : null,
+        };
     }
 
     internal static InjectionResult Cancelled(Exception error, Task exited)
