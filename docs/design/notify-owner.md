@@ -212,6 +212,7 @@ seats, 16 KiB request metadata, 4 KiB per consent record, and 8 KiB per
 recipient envelope. Retire spent seat counters only after their windows expire;
 unknown/full seat coverage refuses. Keep envelopes separate from metadata and
 remove them at expiry; no more than five queued requests per account.
+These whole-record bounds do not waive Azure Table's per-property limits.
 
 ## App, PWA and audit
 
@@ -274,7 +275,7 @@ or the approval above are missing. Reuse existing issues, helpers and tests.
    Fake-store tests pin atomic intent/budget/audit, CAS and corrupt/full reads.
 4. **Durable store adapter** (3). New `src\AgentBridge.Relay\OwnerPageStore.cs`;
    update `src\AgentBridge.Relay\AgentBridge.Relay.csproj`; extend store tests.
-   Use supported Azure Table transactions; integration evidence is CI-only,
+   Pin transactions and per-property limits; integration evidence is CI-only,
    with two workers racing/restarting against the same disposable store.
 5. **Store infrastructure** (4). New `infra\modules\owner-page-store.bicep`;
    update `infra\main.bicep` and the repo's infrastructure validation.
