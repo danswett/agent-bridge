@@ -17,6 +17,25 @@ public sealed partial class FleetPublisherTests
     readonly Source source = new();
     readonly List<JsonElement> sent = [];
     [Theory]
+    [InlineData(0, 16384)]
+    [InlineData(65536, 65536)]
+    [InlineData(98304, 98304)]
+    [InlineData(int.MaxValue, 98304)]
+    public async Task Publication_uses_this_connections_budget_and_downgrades_on_reconnect(int advertised, int budget)
+    {
+        source.Sessions = Enumerable.Range(1, 64).Select(i => NewSession(i) with
+        { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+        var publication = new FleetPublication(source, "machine", share: true, name: _ => new string('n', 64), time: time);
+        Assert.True(await publication.PollAsync(Put, relayRecordMaxBytes: advertised));
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, budget);
+        Assert.Equal(budget >= 65536, Published(sent[^1]).Length == 64);
+        Assert.Equal(budget == 16384, sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.True(await publication.PollAsync(Put, force: true));
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, 16384);
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+    }
+
+    [Theory]
     [InlineData("{}", true, false)]
     [InlineData("{\"fleet\":{\"share\":false}}", false, false)]
     [InlineData("{\"fleet\":{\"share\":true}}", true, false)]
@@ -213,14 +232,12 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task Changes_are_coalesced_heartbeats_refresh_and_reconnect_republishes_without_resetting_sequence()
+    public async Task Changes_publish_without_a_second_floor_heartbeats_refresh_and_reconnect_preserves_sequence()
     {
         var publisher = new FleetPublisher(source, "machine", time: time);
         Assert.True(await publisher.PublishAsync(Put));
         source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
-        time.Advance(TimeSpan.FromSeconds(1));
-        Assert.False(await publisher.PublishAsync(Put));
-        time.Advance(TimeSpan.FromSeconds(1));
+        time.Advance(TimeSpan.FromMilliseconds(75));
         Assert.True(await publisher.PublishAsync(Put));
         Assert.Single(sent[^1].GetProperty("sessions").EnumerateArray(), s => s.GetProperty("state").GetString() == "working");
         time.Advance(TimeSpan.FromSeconds(19));
@@ -323,9 +340,8 @@ public sealed partial class FleetPublisherTests
         await Assert.ThrowsAsync<IOException>(() => publisher.PublishAsync((_, _) => throw new IOException("put failed")));
         Assert.True(await publisher.PublishAsync(Put));
         Assert.Equal(source.Sessions.Count, sent[^1].GetProperty("sessions").GetArrayLength());
-        // Only an ending skips the two seconds; any other change still waits.
         source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
-        Assert.False(await publisher.PublishAsync(Put));
+        Assert.True(await publisher.PublishAsync(Put));
     }
 
     [Fact]
@@ -438,12 +454,25 @@ public sealed partial class FleetPublisherTests
         public Func<string, SessionProcess?> Binding = _ => null;
         public SessionProcess? ProcessOf(string id) => Binding(id);
         public DiscoveryHeld? Held { get; set; }
+        public readonly HashSet<SessionSubscription> Subscriptions = [];
+        public int Snapshots;
+        public Action? BeforeSnapshot;
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
-        public IReadOnlyList<Session> Snapshot() => Sessions;
+        public IReadOnlyList<Session> Snapshot() { BeforeSnapshot?.Invoke(); Snapshots++; return Sessions.ToArray(); }
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
         public Session? Get(string id) => Sessions.Find(s => s.Id == id);
-        public SessionSubscription Subscribe() => throw new NotSupportedException();
+        public SessionSubscription Subscribe()
+        {
+            var subscription = new SessionSubscription(new SubscribeResult(0, Sessions.Count), s => Subscriptions.Remove(s));
+            Subscriptions.Add(subscription);
+            subscription.Channel.Writer.TryWrite(new(Events.SessionsSynced, new SessionsSynced(0, Held)));
+            return subscription;
+        }
+        public void Notify(string name = Events.SessionUpsert)
+        {
+            foreach (var subscription in Subscriptions) { subscription.Channel.Writer.TryWrite(new(name, new object())); }
+        }
         public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

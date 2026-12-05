@@ -38,9 +38,8 @@ public sealed class FleetResumeTests : IDisposable
             agents = new { enabled, resume = new { roles = roles ?? ["quality-lead"] }, inbound = new { exclude = new { sessions = sessions ?? [], workspaces = excludedWorkspaces ?? [] } } },
             launch = new { enabled = true, workspaces = approved ? new[] { new { label = "App", path = folder } } : [] },
         }));
-    string? name;
     FleetResumeCommands Open() => new(folder, credentials, session => session == target ? null : callerRole, s => s == target ? lane : null, _ => fleetLaunched, _ => running, _ => recorded,
-        (ask, _) => { resumed.Add(ask); return Task.FromResult(outcome with { Session = ask.Id }); }, s => s == target ? name : null);
+        (ask, _) => { resumed.Add(ask); return Task.FromResult(outcome with { Session = ask.Id }); });
     Task<FleetResumeReceipt> Resume(string? session = null, Guid? request = null, AgentCredential? who = null) => Open().HandleAsync(who ?? caller,
         JsonSerializer.SerializeToElement(new { version = 1, request = request ?? Guid.NewGuid(), session = session ?? target }));
     [Fact]
@@ -65,20 +64,34 @@ public sealed class FleetResumeTests : IDisposable
         Assert.Equal(("refused", "policy"), (receipt.Outcome, receipt.Reason));
         Assert.Empty(resumed);
     }
-    // The person's "no agent may reach" lists bind resume as they bind fleet.end: the caller, the target's fleet name, the recorded workspace.
+    // The person's "no agent may reach" lists bind resume as they bind fleet.end: the caller and the target by session id, the
+    // recorded workspace by label. A name in the sessions list is a settings problem, which refuses.
     [Theory]
-    [InlineData("caller")]
-    [InlineData("name")]
-    [InlineData("workspace")]
-    [InlineData("unapproved")]
-    public async Task Excluded_callers_names_and_workspaces_and_unapproved_workspaces_are_refused_like_fleet_end(string why)
+    [InlineData("caller", "scope")]
+    [InlineData("target", "scope")]
+    [InlineData("name", "policy")]
+    [InlineData("workspace", "scope")]
+    [InlineData("unapproved", "scope")]
+    public async Task Excluded_sessions_and_workspaces_and_unapproved_workspaces_are_refused_like_fleet_end(string why, string reason)
     {
-        name = "worker-7";
         if (why == "caller") { Settings(sessions: [caller.Session]); }
-        else if (why == "name") { Settings(sessions: [name]); }
+        else if (why == "target") { Settings(sessions: [target]); }
+        else if (why == "name") { Settings(sessions: ["worker-7"]); }
         else if (why == "workspace") { Settings(excludedWorkspaces: ["App"]); }
         else { Settings(approved: false); }
         var receipt = await Resume();
+        Assert.Equal(("refused", reason), (receipt.Outcome, receipt.Reason));
+        Assert.Empty(resumed);
+    }
+    [Fact]
+    public async Task An_excluded_session_id_matches_whatever_case_the_session_reports()
+    {
+        var session = "ABCDEF01-2222-3333-4444-555555555555";
+        var shouting = credentials.Check(credentials.Mint(session, "person-launch", 100, started, AgentProtocol.ScopeReadReplyLaunch, depth: 0),
+            new([new PeerProcess(100, started, "agent.exe")], true)).Accepted!;
+        Assert.Equal(session, shouting.Session);
+        Settings(sessions: [session.ToLowerInvariant()]);
+        var receipt = await Resume(who: shouting);
         Assert.Equal(("refused", "scope"), (receipt.Outcome, receipt.Reason));
         Assert.Empty(resumed);
     }

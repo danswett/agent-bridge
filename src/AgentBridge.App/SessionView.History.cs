@@ -223,7 +223,7 @@ public sealed partial class SessionView
         var (session, releases, anchors) = (shownHistory, pinReleases, responseAnchors);
         bool Current() => session == shownHistory && releases == pinReleases && restoreReading is null
             && scrollbarPointers.Count == 0 && !panning && (!ReaderScrolling || anchoring is not null)
-            && keyTarget is null && (opening || !follow.Held || !atEnd && !pinEnd);
+            && keyTarget is null && (opening || !follow.Gripped || !atEnd && !pinEnd);
         void Restore()
         {
             if (!Current() || ConversationScroll is not { } scroll) { return; }

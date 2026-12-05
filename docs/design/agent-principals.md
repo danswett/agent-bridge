@@ -88,8 +88,9 @@ the third-party connector API that Home Assistant is the first client of.
   explicitly `ask` (§5.2, §5.3). The owner's opt-ins (§5.7) add a per-message approval, a
   same-account setting the owner enables knowingly, a time-limited coordination group the owner
   approves with presence, and read-only cross-account access.
-* **G4. Owner control per machine.** Each machine's policy is set at that machine (the app's
-  Settings, or `agent-bridge-host config`, refused inside agent sessions, local-pipe.md:85-141).
+* **G4. Owner control per machine.** Each machine's policy is set at that machine, today by editing its
+  `config.json` (`agent-bridge-host config set` accepts no `agents.*` key; a control in the app's
+  Settings is proposed, not built).
 * **G5. Bounded automation.** Hop limits, conversation budgets and rate limits stop agent loops
   (A → B → A → …) and fan-out (an agent launching agents launching agents).
 * **G6. Federation-ready.** The envelope, policy and display carry an account from day one, so
@@ -383,6 +384,11 @@ out of the session is useless once the process ends, and unusable from another s
   adoption dialog.
 * **Why not adopt automatically.** A manually started session may be one the person is using for
   something private. Decision 3 is explicit that those get nothing.
+* **App retries.** The host keeps an existing pending window or live adopted credential when
+  the app repeats the same process and scope; a retry never renews it or invalidates its open
+  connections. Explicit CLI re-adoption still replaces it. Credentialed pipe connections cannot
+  authorize adoption or revocation as a person, even after their credential ends. The session-card
+  confirmation UI remains the next [AP3c slice](https://github.com/danswett/agent-bridge/issues/1299).
 
 ### 3.6 How #45's MCP server fits
 
@@ -793,7 +799,7 @@ every agent command, inbound and outbound; never treat an intended off as on.
 | `inbound.*.coordinationGroups` | `false`, or `{ maxHours: 4..24, perMemberPerDay, perGroupPerMinute }` | Whether this machine's sessions may be members of an owner-approved **standing coordination group** (§5.7 C), and the ceilings on any group's length and budgets here. Set only at this machine. Honoured only in roster `enforce` mode; `inbound.remote` waits for #55 and AP5. Never for another account, a connector, a federated or `homeassistant:` principal. **Default: `false`** in both. When enabled, the app proposes `{ maxHours: 24, perMemberPerDay: 200, perGroupPerMinute: 10 }` |
 | `inbound.*.launch` | `false`, or `{ workspaces: "approved" \| [labels], permissions: "ask", agents: [ids], profiles: [names] }` | Where an agent may launch. The request must state `permissions` **explicitly** (§5.2). An **unattended** launch is `ask` only. `allowAll` is possible only as a **new gated launch** (§5.7 G): the person approves the exact manifest, prompt, base commit and fresh worktree with presence, so it stays a person's decision, as design.md §5.6 requires even from a phone. `agents` and `profiles` are **allowlists**, empty by default except the machine's default agent and profile, each checked not to grant allow-all (§5.2) |
 | `inbound.remote.fromMachines` | `any` \| `[add hash]` | Which of the account's machines may send. `any` means any active, non-probationary rostered host. A list names **add entries**, which the app picks by machine name, never bare device ids. A machine that is re-enrolled or displaced has a new add hash, so it drops out until the owner re-selects it (§8.10, V3, V4) |
-| `inbound.exclude` | session ids and workspace labels | Never reachable by any agent, local or remote. A person can mark a private session or workspace this way |
+| `inbound.exclude` | session ids and workspace labels ([host-config.md](../host-config.md) says what consults it today) | Never reachable by any agent, local or remote. A person can mark a private session or workspace this way |
 | `limits.*` | integers | §5.4, §5.5 |
 | `label` | `prefix` \| `none` | Whether delivered text carries the provenance prefix (§6.4). `prefix` is forced for cross-account |
 | `links` | `[]` | Federation (§7). Must be empty in v1 |
@@ -979,7 +985,9 @@ connector `act` profile, Q26):
 supersedes the idle-only/`notIdle`/no-queue rule below, §5.3's working-only exclusion,
 and AP1's idle-only exit criterion for authorized agent senders on that path (Q35).
 The other guards still apply to the chosen submit key, Enter or Ctrl+Q.
-Hosts without the capability, and the separate AP5-lite profile, retain the old rule.
+Hosts without the capability retain the old rule. The separate AP5-lite profile
+retains it except for the guarded Copilot background-only wait
+([agent-lite.md](../protocol/agent-lite.md#copilot-background-only-wait)).
 
 1. **Base v1: idle only.** It is delivered only while the target is `idle` with no turn running
    (`status: idle`, no `activity.background`, no question). That is re-checked immediately before
@@ -1091,6 +1099,14 @@ listing them (Q47):
   see) receives an agent's message **only** if the target's owner approves that exact message
   with presence (§5.7 G), or enabled own-account allow-all targets (§5.7 O). Otherwise it is
   refused. Forced-ask becomes an optimisation (no prompt needed), not the only safety boundary.
+
+**Current AP1 refusal slice:** an `ask` launch flag, even in an authenticated live-process
+record, does not prove (A). The lite target gate and its dispatch/recovery fence default to
+no forced-ask proof and refuse that route as `notReplyTarget` (gate reason
+`forcedAskUnproven`). No production isolation provider is implemented yet. Existing
+person-enabled allow-all target grants are unchanged; no grant is inferred or enabled.
+The narrower v1 [launch contract](agent-launch-scope.md#3-what-an-agent-launch-may-contain)
+still permits personal settings and is not an unattended-reply isolation attestation.
 
 **What isolation has to neutralise.** The table is the inventory that (A) is checked against, not
 a list the host reads one by one:
@@ -4148,7 +4164,8 @@ Decisions the reviews of `f3559996` asked to make explicit:
     "nothing queued; working-session reply refused `notIdle`" no longer governs that
     path. The [mode-specific contract](../protocol/v1-sessions.md#sessionreply) applies,
     with every other §5.2 guard retained. Gate holds keep their §5.7 G approval,
-    next-idle delivery and expiry rules. Older hosts and AP5-lite remain idle-only;
+    next-idle delivery and expiry rules.     Older hosts remain idle-only. AP5-lite remains idle-only
+        except for the guarded Copilot [background-only wait](../protocol/agent-lite.md#copilot-background-only-wait);
     this is not a grant to bypass authorization or to answer an approval.
 36. **Q36. Agent launches with `permissions` or `profile` absent.** **Recommended:** refuse.
     `permissions` must be explicit, never filled from the machine's defaults: `ask` for an

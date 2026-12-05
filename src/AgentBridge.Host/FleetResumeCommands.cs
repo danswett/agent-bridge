@@ -15,7 +15,7 @@ public sealed record FleetResumeReceipt(Guid Request, string Outcome, string? Re
 // Everything else refuses before anything starts, with a closed reason.
 public sealed class FleetResumeCommands(string folder, AgentCredentials credentials, Func<string, string?> launchRole, Func<string, string?> launchLane,
     Func<string, bool> wasFleetLaunched, Func<string, bool> running, Func<string, RestoreLaunch?> recorded,
-    Func<ResumeAsk, CancellationToken, Task<LaunchResult>> resume, Func<string, string?>? fleetName = null)
+    Func<ResumeAsk, CancellationToken, Task<LaunchResult>> resume)
 {
     public const string Op = "fleet.resume";
     const int Remembered = 256;
@@ -67,8 +67,7 @@ public sealed class FleetResumeCommands(string folder, AgentCredentials credenti
                 if (role is null || !settings.Agents.ResumeRoles.Contains(role, StringComparer.Ordinal)) { return Refused("policy"); }
                 var session = input.Session;
                 if (string.Equals(session, caller.Session, StringComparison.OrdinalIgnoreCase)
-                    || settings.Agents.ExcludedSessions.Contains(session) || settings.Agents.ExcludedSessions.Contains(caller.Session)
-                    || settings.Agents.ExcludedSessions.Contains(fleetName?.Invoke(session) ?? "")) { return Refused("scope", session); }   // the person's "no agent may reach" lists, as fleet.end
+                    || settings.Agents.Excludes(session) || settings.Agents.Excludes(caller.Session)) { return Refused("scope", session); }   // the person's "no agent may reach" lists, as fleet.end
                 bool fleet;
                 try { fleet = wasFleetLaunched(session); } catch (InvalidOperationException) { fleet = false; }
                 if (!fleet) { return Refused("scope", session); }

@@ -16,16 +16,23 @@ namespace AgentBridge.Relay;
 // a host that sends a prompt, question, path or token is broken and should hear about it.
 public static class RosterFields
 {
-    public const int MaxRecordBytes = 16 * 1024;
-    public const int MaxFrameBytes = 24 * 1024;
+    public const int MaxRecordBytes = RegistryStreamProtocol.MaxRecordBytes;
+    public const int MaxFrameBytes = RegistryStreamProtocol.MaxFrameBytes;
+    public static object Advertised => new { maxRecordBytes = MaxRecordBytes, maxFrameBytes = MaxFrameBytes };
+    // The largest registry frame this reader takes; one that does not say keeps the legacy frame bound.
+    public static int ReaderFrameMax(JsonElement hello) =>
+        RegistryStreamProtocol.ReadCap(hello, "maxFrameBytes", AgentBridge.Transport.Wire.MaxFrame, MaxFrameBytes);
+    // Envelope room around a record in a registry or registry-changed frame: ids, a 64-character
+    // device name and the watermark.
+    public const int FrameReserve = 1024;
     public const int MaxSessions = 64;
     public const int MaxNameLength = 64;
     // A host that has not published for this long is shown offline, whatever its socket says:
     // a half-open socket is the case this covers.
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
-    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch"];
-    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "startedAt", "sessionId", "sessionRole", .. SessionEvidence.Members];
+    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health"];
+    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", .. SessionEvidence.Members];
     static readonly HashSet<string> States = ["working", "waiting", "idle", "ending"];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
@@ -49,6 +56,7 @@ public static class RosterFields
         if (!Is(record.GetProperty("seq"), JsonValueKind.Number) || !record.GetProperty("seq").TryGetInt64(out seq) || seq < 1) { return "bad-record"; }
         if (!TryTime(record.GetProperty("at"), out at)) { return "bad-record"; }
         if (seen.Contains("launch") && !FleetLaunchOffers.Valid(record.GetProperty("launch"))) { return "bad-record"; }
+        if (seen.Contains("health") && MachineHealth.Read(record.GetProperty("health")) is null) { return "bad-record"; }
         var truncated = record.GetProperty("truncated");
         if (truncated.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) { return "bad-record"; }
         if (seen.Contains("sig") && (!Is(record.GetProperty("sig"), JsonValueKind.String) || record.GetProperty("sig").GetString() is not { Length: > 0 and <= 256 } sig || !sig.All(IsBase64Url))) { return "bad-record"; }
@@ -78,12 +86,10 @@ public static class RosterFields
             || !FleetSessionId.IsCanonical(s.GetProperty("sessionId").GetString()))) { return false; }
         if (seen.Contains("sessionRole") && (s.GetProperty("sessionRole").ValueKind != JsonValueKind.String
             || SessionRoles.Known(s.GetProperty("sessionRole").GetString()) is null)) { return false; }
+        if (seen.Contains("displayRole") && (s.GetProperty("displayRole").ValueKind != JsonValueKind.String
+            || DisplayRoles.Known(s.GetProperty("displayRole").GetString()) is null)) { return false; }
         if (!Is(s.GetProperty("state"), JsonValueKind.String) || !States.Contains(s.GetProperty("state").GetString()!)) { return false; }
         if (!TryTime(s.GetProperty("since"), out _)) { return false; }
-        if (seen.Contains("startedAt") && (s.GetProperty("startedAt").ValueKind != JsonValueKind.String
-            || s.GetProperty("startedAt").GetString() is not { Length: 20 } started
-            || !DateTimeOffset.TryParseExact(started, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out _))) { return false; }
         try { _ = SessionEvidence.Read(s); }
         catch (InvalidDataException) { return false; }
         catch (InvalidOperationException) { return false; }

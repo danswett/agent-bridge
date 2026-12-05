@@ -239,9 +239,16 @@ static partial class CiPlan
                 if (!jobs.TryGetValue("product-complete", out var complete) || !Needs(complete).SetEquals([Plan, "product"])
                     || Expression(Scalar(complete, "if") ?? "") != "always()")
                     Add("ci.yml product-complete must always check plan and product");
-                else if (!Steps(complete).Any(s => Scalar(s, "shell") == "pwsh" && Child(s, "if") is null && Child(s, "continue-on-error") is null
-                    && Normalize(Scalar(s, "run") ?? "") == "./quality/product-shard-gate.ps1 -Results \"$env:RUNNER_TEMP/product-results\""))
-                    Add("ci.yml product-complete must run the blocking planned shard evidence check");
+                else
+                {
+                    var proofSteps = Steps(complete).ToList();
+                    var build = proofSteps.FindIndex(s => Child(s, "if") is null && Child(s, "continue-on-error") is null &&
+                        Normalize(Scalar(s, "run") ?? "") == "dotnet build tools/AgentBridge.Quality -c Release");
+                    var check = proofSteps.FindIndex(s => Scalar(s, "shell") == "bash" && Child(s, "if") is null && Child(s, "continue-on-error") is null &&
+                        Normalize(Scalar(s, "run") ?? "") == "dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-shard-gate --results \"$RUNNER_TEMP/product-results\"");
+                    if (build < 0 || check <= build)
+                        Add("ci.yml product-complete must build and run the blocking planned shard evidence check");
+                }
                 if (complete is not null)
                     foreach (var (key, binding) in new[] {
                         ("PLAN_RESULT", "${{ needs.plan.result }}"), ("PRODUCT_RESULT", "${{ needs.product.result }}"),
@@ -462,6 +469,9 @@ static partial class CiPlan
         if (runsOn is null)
             return null;
         var label = Normalize(runsOn);
+        // The pinned hybrid adds only Windows pools; its fallback retains the matrix's OSes.
+        if (label == Normalize(RunnerRouting.ProductHybrid))
+            label = "${{ matrix.os }}";
         var labels = new List<string>();
         var fromMatrix = MatrixValue().Match(label);
         if (!fromMatrix.Success)

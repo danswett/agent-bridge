@@ -113,14 +113,15 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
 
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
-        string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null)
+        string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
-        return new(discovery ?? source, gate ?? probe, screens, starter,         locator, new AgencyCatalog(agency, log: logged.Enqueue), new LaunchServiceOptions
+        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency, log: logged.Enqueue), new LaunchServiceOptions
         {
             MachineName = machineName,
             CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
+            AgentLaunchOn = agentLaunchCheck ?? (agentLaunchOn is null ? null : () => agentLaunchOn.Value),
             Time = time ?? clock,
             CopilotHome = homes?.Copilot ?? f.CopilotHome,
             ClaudeHome = homes?.Claude ?? f.ClaudeHome,
@@ -189,6 +190,26 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
 [Trait("Category", "Network")]
 public sealed partial class LaunchFlowTests : LaunchFlowFixture
 {
+    [Fact]
+    public async Task A_stalled_console_handshake_does_not_hold_discovery_or_existing_session_state()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
+        starter.BeforeStart = () =>
+        {
+            Assert.True(Task.Run(() =>
+            {
+                Assert.Empty(launcher.LaunchedProcesses());
+                Assert.Empty(launcher.PendingCopilotLaunches());
+                Assert.Empty(launcher.PendingCodexLaunches());
+                Assert.Null(launcher.HeldForReply("existing"));
+            }).Wait(Patience));
+        };
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
+        Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
+        Assert.Single(starter.Specs);
+    }
+
     [Theory]
     [InlineData("copilot")]
     [InlineData("agency")]
@@ -1777,6 +1798,7 @@ public abstract partial class LaunchFlowFixture
         // Starting the agent fails with this.
         public Exception? Throws;
         public Action? BeforeStart;
+        public Action<StartSpec>? Connecting;
         public Action<Started>? AfterStart;
         // The launcher hands its session to a process of its own (its pid + 3000) and exits.
         public bool HandsOn;
@@ -1788,7 +1810,15 @@ public abstract partial class LaunchFlowFixture
 
         public string? Unavailable() => Unavailable_;
 
-        public string? CommandLine(StartSpec spec, out string? problem) => WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem)?.CommandLine;
+        public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "fixture-pipe", false, out problem)?.Console.CommandLine;
+
+        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+        {
+            Connecting?.Invoke(spec);
+            creation?.Wait();
+            try { var started = Start(spec); register(started); return Task.FromResult(started); }
+            finally { creation?.Release(); }
+        }
 
         public Started Start(StartSpec spec)
         {
@@ -1849,7 +1879,7 @@ public abstract partial class LaunchFlowFixture
             f.Processes.Run(AgentKind.Codex, pid, "codex", DateTimeOffset.UtcNow);
         }
 
-        void Register(StartSpec spec, int pid)
+        public void Register(StartSpec spec, int pid)
         {
             if (spec.Executable.EndsWith("codex.cmd", StringComparison.Ordinal))
             {

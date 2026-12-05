@@ -1,0 +1,4 @@
+{"Order":100,"Args":[],"Code":null,"Text":"--runs-file and --jobs-file are required.","Usage":[
+  "  ci-speed --runs-file FILE --jobs-file FILE [--runs N] [--gate-pattern REGEX]",
+  "      Offline JSON CI timing report; missing jobs remain unread. No GitHub reads or writes."
+]}

@@ -60,11 +60,21 @@ public static partial class LaunchProtocol
         if (launch.Role is not null && !RoleName().IsMatch(launch.Role)) { return $"'{Cut(launch.Role)}' is not a role name; use letters, digits and hyphens, at most {MaxRole}"; }
         if (launch.CoordinatorRole is not null && !RoleName().IsMatch(launch.CoordinatorRole)) { return $"'{Cut(launch.CoordinatorRole)}' is not a coordinator role name; use letters, digits and hyphens, at most {MaxRole}"; }
         if (launch.CoordinatorRole is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "a coordinator role is for a new session"; }
+        if (launch.AgentScope is not null && launch.AgentScope != AgentProtocol.ScopeReadReplyLaunch)
+        { return $"'{Cut(launch.AgentScope)}' is not an agent scope a launch can ask for; the only one is \"{AgentProtocol.ScopeReadReplyLaunch}\""; }
+        if (launch.AgentScope is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "an agent scope is for a new session"; }
         if (launch.SessionRole is not null)
         {
             if (launch.SessionRole != SessionRoles.OneShot) { return "unknown sessionRole; a launch may say only one-shot (a coordinator is given coordinatorRole)"; }
             if (launch.Resume is not null || launch.Transfer is not null) { return "sessionRole is only for a new session"; }
         }
+        if (launch.DisplayRole is not null)
+        {
+            if (DisplayRoles.Known(launch.DisplayRole) is null) { return "unknown displayRole"; }
+            if (launch.Resume is not null || launch.Transfer is not null) { return "displayRole is only for a new session"; }
+        }
+        if (launch.Claim is { } claim && (claim.Length is 0 or > 200 || claim.Any(char.IsControl)))
+        { return "claim must be 1 to 200 characters without control characters"; }
         if (launch.Resume is not null && launch.Workspace is not null)
         {
             return "a resumed session reopens in its own folder; name a workspace or a session to resume, not both";
@@ -88,6 +98,9 @@ public static partial class LaunchProtocol
 
         var prompt = launch.Prompt ?? "";
         if (Encoding.UTF8.GetByteCount(prompt) > MaxPrompt) { return $"the prompt is longer than {MaxPrompt / 1024} KiB; send the rest as an attachment or a reply once it has started"; }
+        if (launch.OneShot == true && launch.FleetName is not null) { return "oneShot does not support fleetName"; }
+        if (launch.OneShot == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || Flatten(prompt).Length == 0))
+        { return "oneShot requires an explicit new copilot session with a prompt"; }
         // The agent takes the prompt as its first input, so the rules for a reply hold: one
         // beginning with / or ! would run as a command on the machine, however many invisible
         // characters come first (Invisible).
@@ -131,6 +144,7 @@ public static partial class LaunchProtocol
 public sealed record LaunchRequest
 {
     public required string Request { get; init; }
+    public bool? OneShot { get; init; }
     public string? Agent { get; init; }
     public string? Workspace { get; init; }
     public string? Resume { get; init; }
@@ -148,19 +162,31 @@ public sealed record LaunchRequest
     // it narrows no MCP servers. The host records it in the launch record, and only a person's launch can (an agent's or a script's is refused);
     // a later fleet.resume judges the caller by it (docs/design/agent-resume.md).
     public string? CoordinatorRole { get; init; }
+    // The app's "May start agents" tick (#2777), a PERSON's launch only: the launched session gets the agent launch scope, read+reply+launch (the
+    // only value), instead of read. The host refuses it unless its agent launch switch is on, and refuses an agent's or a script's launch carrying it.
+    public string? AgentScope { get; init; }
     // What a new session is for, for the fleet roster (SessionRoles). Separate from Role: it narrows nothing and grants nothing.
     public string? SessionRole { get; init; }
+    public string? DisplayRole { get; init; }
     public string? Prompt { get; init; }
     public IReadOnlyList<AttachmentRef>? Attachments { get; init; }
     // With sessions.transfer: a session from another machine, resumed here as one of its own
     // (docs/protocol/v1-transfer.md). Not with resume; needs workspace.
     public LaunchTransfer? Transfer { get; init; }
+    public string? Claim { get; init; }
+    public bool? EndWhenIdle { get; init; }
+    [JsonConverter(typeof(LaunchDeadlineConverter))]
+    public DateTimeOffset? QueueDeadline { get; init; }
+    [JsonConverter(typeof(LaunchDeadlineConverter))]
+    public DateTimeOffset? FollowingDeadline { get; init; }
 }
 
 // Session: the session's id, once known (always with started). Launched: what it was started
 // with, after the machine's defaults filled what the request left out.
 public sealed record LaunchResult(LaunchOutcome Outcome, string? Reason = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Code { get; init; }
     public string? Session { get; init; }
     public LaunchedWith? Launched { get; init; }
     // With unconfirmed or busy because a launched agent is asking whether to trust its folder:
@@ -175,6 +201,7 @@ public enum LaunchOutcome { Started, Unconfirmed, Busy, Refused, Failed }
 public sealed record LaunchedWith
 {
     public required string Agent { get; init; }
+    public bool? OneShot { get; init; }
     public string? Workspace { get; init; }
     public string? Resume { get; init; }
     public string? Cwd { get; init; }
@@ -214,6 +241,8 @@ public sealed record LaunchOptions
     // Set only when resumable sessions were left out of this answer (#1292), so a client can tell a
     // partial list from a full one. A count and a reason, never a title, folder or path.
     public ResumableIncomplete? ResumableIncomplete { get; init; }
+    // Set when the host's agent launch switch is on (agents.enabled and agents.launch.enabled): a client may then offer the "May start agents" tick.
+    public bool? AgentLaunch { get; init; }
 }
 
 // Resumable sessions the host did not check in time. Reason is "deadline", the only value v1
@@ -261,6 +290,7 @@ sealed class ResumableIncompleteConverter : JsonConverter<ResumableIncomplete>
 // agent's own default, which a client offers as well and sends as "".
 public sealed record LaunchAgent
 {
+    public bool? OneShot { get; init; }
     [Strict(Strictness.Identity)]
     public required string Id { get; init; }
     public required string Label { get; init; }
@@ -328,4 +358,11 @@ public static class SessionRoles
     // In the relay's ready when its roster allow-list takes sessionRole; an older relay refuses a whole record that carries it.
     public const string RelayCapability = "rosterSessionRole";
     public static string? Known(string? role) => role is OneShot or Lead ? role : null;
+}
+
+// Display-only launcher claims; never coordinator identity, lifecycle eligibility or permission.
+public static class DisplayRoles
+{
+    public const string RelayCapability = "rosterDisplayRole";
+    public static string? Known(string? role) => role is "lead" or "builder" or "reviewer" or "helper" ? role : null;
 }

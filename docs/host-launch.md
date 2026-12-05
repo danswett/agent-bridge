@@ -1,5 +1,16 @@
 # How the host launches sessions
 
+## Showing a session window
+
+`sessions.window.show` advertises `session.window.show { id }`. The local app or a
+remote device with a current person pin may show that session's console on the host
+machine; agents, scripts, host/service peers and unpinned relay devices cannot.
+Discovery supplies both PID and creation time, checked again by a disposable console
+helper. The serving host never attaches to the agent console; WorkerInjector is unchanged.
+Missing or changed processes are refused; failures are explicit. `shown` may include a
+reason when Windows refused foreground activation: select the visible window in the
+host machine's taskbar. No terminal output is streamed.
+
 ## Host CLI: read launch status
 
 `agent-bridge-host launches status --request <guid> [--json] [--profile <name>]` reads
@@ -18,6 +29,41 @@ Corruption reads empty with a log warning. Deduplication, provenance and authori
 are unchanged; unknown never authorizes a relaunch.
 The launch ledger retains used request IDs for 30 days (4096 entries); at capacity it refuses new IDs rather than evicting unexpired ones.
 
+## Opt-in one-shot Copilot launches
+
+`session.launch` accepts `oneShot: true` for a new direct Copilot session with a
+prompt, only when `launch.options.agents[].oneShot` advertises support. It selects
+Copilot's non-interactive `-p` mode and `--no-ask-user`; ordinary launches remain
+interactive. Agency, Claude, Codex, resumes, transfers, `fleetName` and configured
+`extraArgs` are not supported in this mode; `fleetName` is refused before a process
+starts because a completed turn may never be listed for naming. Local-agent options
+do not advertise this mode while their launch route is held. This is not a host stop-on-idle timer: the CLI
+exits itself when the turn ends.
+
+The launch follower uses fresh unblocked transcript activity instead of an
+interactive-ready screen, including after process exit. Discovery still retires
+exited sessions normally, without a synthetic live registry entry or a stop.
+The retained launch outcome stays `started`; a status read can correctly show
+`registered: false` once the session has exited. This does not certify the work
+or verdict delivery, nor does it suppress actual agent errors.
+Provenance retains the known launched process even without discovery; a running
+launch is still followed for discovery's process binding. An undiscovered exit
+leaves no unfinished record to block an ordinary resume.
+Once proved, launch stays `started` even if later transcript reads fail or show a
+question. Transcript proof is not registry registration: a running undiscovered
+process keeps its pending-launch discovery exemption until it registers or
+following ends.
+
+Reviewer activation and role defaults remain **held**, pending a separate
+delivery/completion gate and an authorized canary. Neither the fleet wrapper nor
+`-BriefRole reviewer` selects this mode yet. The follow-on gate must require a
+verdict send to Quality returning 0 (delivered) or 6 (accepted in Quality's durable
+queue), and a verdict handoff file before exit; any other result or no send must
+keep the reader alive and flag the failure. A prompt instruction alone is not
+that gate. Builders and standing leads remain interactive by default.
+
+## Remote launch route
+
 `session.launch` and `launch.options` ([contract](protocol/v1-launch.md)) start or resume an
 agent session from another device, the way agent-ha-bridge's launch card does. A session from
 another machine is a launch too: [host-transfer.md](host-transfer.md). So is a press of Launch on
@@ -35,6 +81,20 @@ when settings validation disabled the connector. Credential-issuance and process
 errors log only the exception type, never its potentially credential-bearing message.
 Non-HA launches and all credential handling stay unchanged;
 providing this URL does not itself establish that an HA agent credential is available.
+
+## Terminal process isolation
+
+For incident triage, see [Distinguishing a terminal-wide incident from a host incident](runbooks/session-terminal-crash.md).
+
+Windows launches, restore and `fleet.resume` use `conhost.exe -ForceNoHandoff`, never shared Terminal.
+Fake-process launch-flow coverage pins all three routes' pre-start production command planner
+to the dedicated conhost command. Separate planner tests pin visibility and exact native and
+npm/batch client commands for both visibility settings. Neither test runs the Windows process
+creation path or qualifies live process isolation.
+The bootstrap authenticates both pipe ends, preserves commands/cwd/environment/titles, and suspends the client until its startup record is published.
+Pipe connection waits never lock discovery; only client creation through startup-record publication delays a scan, without locking existing session state. Console exit cancels startup, with no fallback. The bootstrap exits immediately after registration and resuming its client; it never waits for a launcher or owns a session job, so launcher handoffs survive and the bootstrap does not pin the app package for the session's lifetime.
+Machine setting: `launch.hiddenConsole` (default true; a person at the machine can run `agent-bridge-host config set launch.hiddenConsole false` and restart the host for visible consoles). CLI sign-in stays visible.
+Session jobs/resource caps, show-window controls and hidden-console injection qualification remain [separate work](https://github.com/danswett/agent-bridge/issues/5047).
 
 ## Fleet launch provenance
 
@@ -79,10 +139,20 @@ at another repository), is pointed at the session's folder with `-C`, and its ma
 Resume (#4318, [agent-resume.md](design/agent-resume.md)): `fleet.resume {version:1, request, session}` on the agent's pipe
 resumes a fleet worker in place for a coordinator, the same pipe guard as `fleet.end`. The caller's own recorded launch role
 must be listed in `agents.resume.roles` (the person sets it; empty = off); the session must be one the launch record shows
-a fleet launch, ended, and not the caller's own; it restarts with the settings the host recorded for it, never wider and
-never the machine's defaults (none recorded refuses). The launch record keeps one fleet record per session: the resume's
+a fleet launch, ended, and not the caller's own; it restarts with the settings the host recorded for it (none recorded
+refuses; a setting the machine no longer offers falls back to its default). It can still be wider than the original: the
+recorded settings hold no launch `role`, so a direct Copilot worker's `launch.workerMcp` narrowing is not applied again; the
+machine's current `extraArgs` are passed (an `--add-dir` gets through, which a fleet-route launch does not allow); and the
+agent worktree check is not repeated. The host holds the recorded settings while the session lives, for 60 seconds
+after it ends, and while a restore is owed. After a host restart, settings reloaded from the last restore file can stay
+until the next restart or the bound of 256 launches not yet seen, if the new run never sees the session running again;
+once it is seen running and then gone, the usual 60-second drop applies. The launch record keeps one fleet record per session: the resume's
 replaces the old when its process is bound. Refusals use `scope`, `policy`, `kill-switch`, `bad-argument`, `running`,
-`busy`; every request is audited. Sessions launched before this shipped have no recorded role, so they cannot resume.
+`busy`; the handler writes an audit row for each request it evaluates (none for a remembered repeat; if the row cannot be written a
+refusal is still answered, and one made before the launcher is then recorded nowhere). Only the caller needs a recorded role. The other conditions on the session resumed are in
+[agent-resume.md](design/agent-resume.md). A person's ticked new supported launch can now receive the required
+`read+reply+launch` scope at depth 0, but default-empty `agents.resume.roles` keeps resume off and on HOLD until trusted
+own-lane enforcement exists. No enabling step is supplied.
 
 ## Answering `launch.options` without a sessions scan of its own (#1527)
 
@@ -94,15 +164,16 @@ no `resumablePending` and starts no scan. It is not always immediate: where Agen
 profile lookup shares the scan's turn, so it waits behind a scan a resume is waiting for, and asks
 Agency for the profiles itself when the copy it keeps is old. The scan runs in the background when
 the host starts and when a session registers or ends (data events, never a timer, owner rule #1511),
-and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one at
-a time, and an event during a scan asks for one more after it. A scan that times out or fails keeps
-the last good list. A resume, a restore and handing a session to another machine wait for a scan
-(its cap is 20 s), unless one was waited for within the last minute, and are validated against the
-list held then, the one `launch.options` answers with (#4104). That is the result of the working
-scan that finished last, not the one that started last: a slower, earlier scan can replace a newer
-result until another scan. With `launch.resumeCount` 0 there is no resume list: only a resume the
-host runs itself (a restore, `fleet.resume`, the deaf-session resume), which looks its session up by
-id, waits for a scan, and a resume from Launch or a hand-over is refused as not listed. While no
+and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one
+background scan at a time, and an event during one asks for one more after it. A scan that times
+out or fails keeps the last good list. A resume, a restore and handing a session to another machine
+wait for a scan (its cap is 20 s), unless one was waited for within the last minute, and are
+validated against the list held then, the one `launch.options` answers with (#4104).
+Background scans can overlap scans that resumes wait for. The held list is from the successful
+scan that started last, not the one that finished last: a slower, earlier scan cannot replace a
+newer successful result. With `launch.resumeCount` 0 there is no resume list: only a resume the host
+runs itself (a restore, `fleet.resume`, the deaf-session resume), which looks its session up by id,
+waits for a scan, and a resume from Launch or a hand-over is refused as not listed. While no
 scan has worked for this Agency executable, Agency adds nothing: the next resume that waits for a
 scan scans again, and so does the next `launch.options` when `launch.resumeCount` is above 0; a
 resume the host runs itself waits for one such scan, not two (with resume lists on, its second,
@@ -232,7 +303,7 @@ From `hooks/daemon-launch.ps1` (`Use-DaemonLaunchRequest`, `Resolve-DaemonReques
   daemon runs unelevated in the user's logon session (a logon task, hidden through a `.vbs`),
   so the agent's console is a normal window on the person's desktop. No window title is set
   on Windows.
-* **Width.** The host's launches (Windows) open the agent's console in a normal window, shown
+* **Width (historical, before dedicated conhost above).** The host's launches (Windows) opened the agent's console in a normal window, shown
   as any program started from the desktop is. When Windows Terminal is the
   default terminal it takes the console over (tabs, scrollbars, a live title), and the person
   can type into it at the machine; otherwise the console host shows it. The width is whatever
@@ -341,7 +412,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    workspace gets its worktree (below), a resume in one of this host's worktrees reuses it;
    either is locked until the session registers. Attachments are staged. The command line is
    built and checked for length (`refused`). The agent is started (`failed` if Windows will
-   not): a new console in a normal window (Width, above), the workspace as working directory, the host's environment.
+   not): a dedicated conhost with visibility from `launch.hiddenConsole` (hidden by default;
+   see [Terminal process isolation](#terminal-process-isolation)), the workspace as working directory, the host's environment.
 7. The launch is followed: every 500 ms, a discovery pass (during the first 60 s) and a look
    for its session; its window read every second for a startup question; its process checked.
    Registered: `started`, except for Copilot, which registers (its `inuse.<pid>.lock`) before
