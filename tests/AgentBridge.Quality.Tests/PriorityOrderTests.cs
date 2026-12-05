@@ -38,6 +38,8 @@ public class PriorityOrderTests
         var issues = Issues();
         var order = Parse(Table("#8") + "\n<!-- roadmap-order -->\n1. #2 see #7\n| 1 | #3 see #6 |\n<!-- /roadmap-order -->", issues, Today);
         Assert.Equal("block", order.Source); Assert.Equal(new[] { 2, 3 }, order.Positions.Select(p => p.Number));
+        order = Parse(Table("danswett/agent-bridge#2", "[epic #3](https://github.com/danswett/agent-bridge/issues/3)"), issues, Today);
+        Assert.Equal(new[] { 2, 3 }, order.Positions.Select(p => p.Number));
         order = Parse(Table("#1 see #7", "https://github.com/danswett/agent-bridge/issues/2") +
             "\nend\n| 3 | #8 |\n## Earlier orders\n" + Table("#7"), issues, Today);
         Assert.Equal(new[] { 1, 2 }, order.Positions.Select(p => p.Number));
@@ -55,6 +57,28 @@ public class PriorityOrderTests
         Assert.Equal(new[] { 4, 5 }, order.Positions.Select(p => p.Number));
         Assert.Equal(new[] { 1, 2 }, order.Positions.Select(p => p.Rank));
         Assert.Equal(new[] { "closed", "not epic", "other repository", "other repository", "duplicate" }, order.Ignored.Select(i => i.Reason));
+    }
+
+    [Theory]
+    [InlineData("[fleet #395](https://github.com/danswett/slipgates-fleet/issues/395)", true)]
+    [InlineData("[fleet #395](https://github.com/danswett/slipgates-fleet/issues/395)", false)]
+    [InlineData("danswett/slipgates-fleet#395", true)]
+    [InlineData("danswett/slipgates-fleet#395", false)]
+    public void Foreign_references_never_rank_or_label_a_colliding_local_epic(string reference, bool collision)
+    {
+        var issues = Issues(); if (collision) issues[395] = Epic;
+        var order = Parse(Table(reference, "#1"), issues, Today);
+        Assert.Equal(1, Assert.Single(order.Positions).Number);
+        Assert.Equal(new Ignored(395, "other repository"), Assert.Single(order.Ignored));
+        Assert.Equal(1, Assert.Single(Labels(order, issues).Writes).Number);
+    }
+
+    [Fact]
+    public void Historical_markers_do_not_override_the_current_table()
+    {
+        var order = Parse(Table("#1") + "\n## Earlier orders\n<!-- roadmap-order -->\n1. #2\n<!-- /roadmap-order -->", Issues(), Today);
+        Assert.Equal("table", order.Source);
+        Assert.Equal(1, Assert.Single(order.Positions).Number);
     }
 
     [Theory]

@@ -15,7 +15,7 @@ internal static class PriorityOrder
     internal sealed record Plan(IReadOnlyList<Write> Writes, int Remaining);
     static readonly (int LastPosition, string Label)[] PriorityBands =
         [(2, "priority:P0"), (4, "priority:P1"), (6, "priority:P2"), (int.MaxValue, "priority:P3")];
-    static readonly Regex Reference = new(@"(?:\[#\d+\]\()?https://github\.com/(?<repo>[\w.-]+/[\w.-]+)/issues/(?<number>[1-9]\d*)|#(?<number>[1-9]\d*)");
+    static readonly Regex Reference = new(@"(?:\[[^\]\r\n]*\]\()?https://github\.com/(?<repo>[\w.-]+/[\w.-]+)/issues/(?<number>[1-9]\d*)|(?<repo>[\w.-]+/[\w.-]+)#(?<number>[1-9]\d*)|#(?<number>[1-9]\d*)");
     static bool Eq(string a, string b) => StringComparer.OrdinalIgnoreCase.Equals(a, b);
     static Issue Required(IReadOnlyDictionary<int, Issue> issues, int number) => issues.TryGetValue(number, out var issue)
         ? issue : throw new ArgumentException($"Missing issue evidence for #{number}.");
@@ -23,10 +23,11 @@ internal static class PriorityOrder
     internal static Order Parse(string body, IReadOnlyDictionary<int, Issue> issues, DateOnly todayPacific)
     {
         var lines = body.Replace("\r", "").Split('\n');
-        var block = Regex.Match(body, @"<!-- roadmap-order -->([\s\S]*?)<!-- /roadmap-order -->");
+        var current = lines.TakeWhile(l => !Regex.IsMatch(l, @"^## Earlier orders\b", RegexOptions.IgnoreCase)).ToArray();
+        var block = Regex.Match(string.Join('\n', current), @"<!-- roadmap-order -->([\s\S]*?)<!-- /roadmap-order -->");
         var entries = block.Success
             ? block.Groups[1].Value.Split('\n').Where(l => Regex.IsMatch(l, @"^\s*(\d+\.\s+|\|)")).ToArray()
-            : Table(lines);
+            : Table(current);
         var positions = new List<Position>();
         var ignored = new List<Ignored>();
         var seen = new HashSet<int>();
@@ -66,9 +67,7 @@ internal static class PriorityOrder
     static string[] Cells(string line) => line.Trim().Trim('|').Split('|').Select(c => c.Trim()).ToArray();
     static string[] Table(string[] lines)
     {
-        var history = Array.FindIndex(lines, l => Regex.IsMatch(l, @"^## Earlier orders\b", RegexOptions.IgnoreCase));
-        var heading = Array.FindIndex(lines, 0, history < 0 ? lines.Length : history,
-            l => Regex.IsMatch(l, @"^## Current order\b", RegexOptions.IgnoreCase));
+        var heading = Array.FindIndex(lines, l => Regex.IsMatch(l, @"^## Current order\b", RegexOptions.IgnoreCase));
         if (heading < 0) throw new ArgumentException("Missing Current order section.");
         for (var i = heading + 1; i < lines.Length && !Regex.IsMatch(lines[i], @"^#{1,6}\s"); i++)
         {
