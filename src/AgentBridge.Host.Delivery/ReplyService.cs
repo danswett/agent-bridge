@@ -826,10 +826,12 @@ public sealed partial class ReplyService : ISessionReplier
             IReadOnlyList<AgentSend> sends = plan.Sends;
             if (handoff is not null)
             {
+                box = box.ForHandoff(agent, rows, requireIdle);
+                if (box.Checks!.Any(check => !check.Passes(rows)))
+                { return Done(Refused($"{name}'s screen is no longer safe for the agent message, so nothing was typed") with { Refusal = ReplyRefusal.Busy }); }
                 if (Fence() is { } changed) { return Done(Stale(changed)); }
                 text = InjectableText.Collapse(handoff());
                 plan = (agent == AgentKind.Claude ? AgentReply.Claude(text, staged) : AgentReply.Codex(text, staged))!;
-                box = box.ForHandoff(agent, rows, requireIdle);
                 var fenced = new List<AgentSend>();
                 var prefix = "";
                 foreach (var part in plan.Sends)
