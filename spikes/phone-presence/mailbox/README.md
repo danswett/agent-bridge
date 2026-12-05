@@ -40,7 +40,9 @@ app/relay/profile/key/roster is used. No third-party dependency or workflow file
 **NO DEPLOY WITHOUT RATE LIMITING.** The helper MUST apply a Cloudflare
 rate-limiting rule on `proof-mailbox.slipgates.com`: match POST, limit
 **2 POST requests per 10 seconds per IP**, block excess with 429 for **10 seconds**
-(12 requests/minute ceiling). The zone is on Free, which only allows 10-second
+(nominally 12 requests/minute, not a strict ceiling). Cloudflare documents
+[counter-update delays](https://developers.cloudflare.com/waf/rate-limiting-rules/)
+that can allow excess requests through. The zone is on Free, which only allows 10-second
 rate-limit periods. Pro allows the 1-minute form; it is not this Free-plan gate.
 The helper verifies that rule before deployment; it is not optional or implemented
 by this code. Signed ids are not required for this temporary spike.

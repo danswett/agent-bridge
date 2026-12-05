@@ -1,0 +1,95 @@
+using System.Collections.Concurrent;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Copilot;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host.Lite;
+
+// What the lane knows of a session's screen: a bounded-age snapshot, because the scheduler asks for it under
+// its own lock and must not read a console there. RefreshAsync reads the screen (a pump calls it before it asks
+// the scheduler to deliver); Get answers from the last read, or "unknown" (null, null) when there is none, the
+// read failed, or it is older than MaxAge. Age is measured on the monotonic TimeProvider clock, so a wall-clock
+// step cannot make an old snapshot fresh. Unknown never admits a delivery.
+internal sealed class LaneScreens
+{
+    public static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(3);
+
+    readonly Func<string, CancellationToken, Task<(bool? Idle, bool? Empty)>> read;
+    readonly TimeProvider time;
+    readonly TimeSpan maxAge;
+    readonly ConcurrentDictionary<string, Snapshot> snapshots = new(StringComparer.Ordinal);
+
+    sealed record Snapshot(bool? Idle, bool? Empty, long At);
+
+    public Func<string, string?> TargetFailure { get; init; } = _ => null;
+
+    public LaneScreens(Func<string, CancellationToken, Task<(bool? Idle, bool? Empty)>> read, TimeProvider time, TimeSpan? maxAge = null)
+    {
+        this.read = read;
+        this.time = time;
+        this.maxAge = maxAge ?? MaxAge;
+    }
+
+    public static LaneScreens Create(ISessionSource source, IConsoleInjector injector, TimeProvider time, Action<string>? log = null,
+        Func<SessionProcess, bool>? processEnded = null)
+    {
+        var diagnostics = new SubmitDeferralLog(time, log ?? (_ => { }));
+        string? Failure(string session)
+        {
+            if (source.Held is not null || source.StopSafetyGeneration is not { } generation) { return null; }
+            var revision = source.Revision;
+            var found = source.GetForDelivery(session);
+            var process = source.ProcessOf(session);
+            // A failed tracker update can leave the committed PID and binding inconsistent even after a stable pass.
+            var cause = found is null ? "targetEnded" :
+                process is not { Id: > 0 } || found.ProcessId != process.Id ? null :
+                process.StartedAt is not null && processEnded?.Invoke(process) == true ? "targetEnded" : null;
+            // GuardForm can lag Tracker.Discovered even without a Revision change; only a completed stable pass is evidence.
+            return source.Held is null && source.Revision == revision && source.StopSafetyGeneration == generation ? cause : null;
+        }
+        return new(async (session, cancellation) =>
+        {
+            var value = Failure(session) is { } cause ? (Idle: (bool?)null, Empty: (bool?)null, Footer: cause) :
+                await ReadAsync(source, injector, session, cancellation);
+            diagnostics.Note(session, value.Idle, value.Empty, value.Footer);
+            return (value.Idle, value.Empty);
+        }, time) { TargetFailure = Failure };
+    }
+
+    // The snapshot is dated when its read began, so it is never younger than what it saw. A read that fails
+    // leaves "unknown"; a cancelled one leaves the earlier snapshot to age out.
+    public async Task RefreshAsync(string session, CancellationToken cancellationToken = default)
+    {
+        var at = time.GetTimestamp();
+        (bool? Idle, bool? Empty) value;
+        try { value = await read(session, cancellationToken); }
+        catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { value = (null, null); }
+        snapshots.AddOrUpdate(session, new Snapshot(value.Idle, value.Empty, at), (_, old) => old.At > at ? old : new Snapshot(value.Idle, value.Empty, at));
+    }
+
+    public (bool? Idle, bool? Empty) Get(string session)
+    {
+        if (!snapshots.TryGetValue(session, out var snapshot)) { return (null, null); }
+        var age = time.GetElapsedTime(snapshot.At);
+        return age >= TimeSpan.Zero && age <= maxAge ? (snapshot.Idle, snapshot.Empty) : (null, null);
+    }
+
+    static async Task<(bool? Idle, bool? Empty, string Footer)> ReadAsync(ISessionSource source, IConsoleInjector injector, string session, CancellationToken cancellationToken)
+    {
+        if (source.GetForDelivery(session) is not { } found || source.ProcessOf(session) is not { } process) { return (null, null, "unknown"); }
+        ConsoleScreen screen;
+        try { screen = await injector.ReadScreenAsync(process.Id, cancellationToken); }
+        catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { return (null, null, "unreadable"); }
+        if (screen.Rows is not { } rows) { return (null, null, "unreadable"); }
+        var read = SubmitGuard.ReadCopilot(rows);
+        var readings = read.Readings(found);
+        return (readings.Idle, readings.Empty, read.Footer);
+    }
+
+    // Unsafe/unreadable is unknown, never evidence of a person's draft.
+    internal static (bool? Idle, bool? Empty) Map(Session session, IReadOnlyList<string> rows)
+    {
+        return SubmitGuard.ReadCopilot(rows).Readings(session);
+    }
+}

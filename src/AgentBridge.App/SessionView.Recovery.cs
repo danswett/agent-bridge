@@ -12,7 +12,7 @@ public sealed partial class SessionView
     void RecoverReading()
     {
         restoreReading = Recovery?.Current is { } saved && saved.Key == Card?.Row?.Key ? saved.Position : null;
-        pinEnd = restoreReading?.AtEnd ?? true;
+        SetEndPin(restoreReading?.AtEnd ?? true);
     }
 
     void SaveReading()
@@ -33,7 +33,7 @@ public sealed partial class SessionView
         // A live block needs the same live, untruncated reply: cutting its prefix renumbers the blocks.
         if (!saved.AtEnd && saved.Turn is null && (string.IsNullOrEmpty(saved.ResponseTurn) || saved.ResponseTurn != Card?.Session.Activity.ResponseTurn
             || saved.ResponseTurn != Card?.LiveTurn || Card?.ResponseTruncated == true))
-        { restoreReading = null; anchor = null; pinEnd = true; return false; }
+        { restoreReading = null; anchor = null; SetEndPin(true); return false; }
         if (history is { State: HistoryLoad.Loading } or { State: HistoryLoad.Idle, HasOlder: false, Start: null }) { return true; }
         applyingReading = true;
         try
@@ -54,13 +54,15 @@ public sealed partial class SessionView
             else if (!saved.AtEnd && saved.Block is { Index: >= 0 } block)
             {
                 if (block.Index >= blocks.Count) { return true; }
+                // This retry scrolls and lays out before any Anchoring: count it, or the guard cannot see it (#3857).
+                layoutStorm.Run();
                 ScrollProgrammatically(() => ConversationList.ScrollIntoView(blocks[block.Index]));
                 ConversationList.UpdateLayout();
                 if (ConversationList.ContainerFromIndex(block.Index) is not FrameworkElement container) { return true; }
                 target = block.OffsetFor(scroll.VerticalOffset, Top(container, scroll), scroll.ScrollableHeight);
             }
             restoreReading = null;
-            pinEnd = saved.AtEnd;
+            SetEndPin(saved.AtEnd);
             anchor = saved.Block;
             Anchoring(scroll, target);
         }

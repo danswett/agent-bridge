@@ -23,10 +23,12 @@ slot three remains available. TypeError/redirect/HTTP/cancel never retry.
 Record "owner console confirmation": same-PC code able to write to that console
 could fake it. Signature/flags are spike facts, not phone provenance or root policy.
 Five-minute wall/monotonic deadline; Ctrl+C closes; existing results never overwrite.
-Tests use injected fetch plus real-network ban, serial/BelowNormal/one CPU on VM7.
+Tests use injected fetch plus real-network ban, serial/BelowNormal/one CPU on a disposable VM.
 Helper must verify the mailbox README's mandatory Free-plan rate rule before deploy.
 Only helper deployment proves binding/domain/CORS; only the attended owner run
 reports actual credential facts/self-reported OS/browser/path. No run is claimed.
 Static publication after exact-head Quality approval must include the browser
 modules (`index`, `bootstrap`, `client`, `lifetime`, `return`, `phone`, `page`,
 `screen`, `sas`, `qr`) and existing `pwa/js/roster` framing/codec/strict-json/p256/refusal.
+
+The PC console prompt is blind: the expected code is never printed; the owner types the phone code and the console prints only match / no match. The same-PC limit above still applies (a program on the PC can read or fake the console).

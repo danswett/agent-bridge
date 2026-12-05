@@ -5,6 +5,31 @@ using Xunit;
 public sealed class ReplyWriteEvidenceTests
 {
     [Theory]
+    [InlineData(SubmitKey.Queue, "writing 0|wrote 0|writing 1 queue", null)]
+    [InlineData(SubmitKey.Queue, "writing 0|wrote 0|writing 1 queue|fail partial 0", false)]
+    [InlineData(SubmitKey.Queue, "writing 0|wrote 0|writing 1 queue|fail partial 1", true)]
+    [InlineData(SubmitKey.Tab, "writing 0|wrote 0|writing 1 tab", null)]
+    [InlineData(SubmitKey.Tab, "writing 0|wrote 0|writing 1 tab|fail partial 0", false)]
+    [InlineData(SubmitKey.Tab, "writing 0|wrote 0|writing 1 tab|fail partial 1", true)]
+    public void Native_enqueue_evidence_never_claims_unknown_submission_is_absent(SubmitKey key, string protocol, bool? submitted)
+    {
+        var evidence = new WorkerInjector.ReplyWriteEvidence(new KeyPlan([new("report", SubmitKey.None, 0, 0), new("", key, 0, 0)]));
+        foreach (var line in protocol.Split('|')) evidence.Read(line);
+        var result = evidence.Apply(new(InjectionStatus.Interrupted, "stopped"));
+        Assert.Equal(6, result.TextWritten);
+        Assert.Equal(submitted, result.SubmitWritten);
+        Assert.Null(result.EnterWritten);
+    }
+
+    [Fact]
+    public void A_first_Queue_send_is_never_classified_as_unsubmitted_text()
+    {
+        var evidence = new WorkerInjector.ReplyWriteEvidence(new KeyPlan([new("report", SubmitKey.Queue, 0, 0), new("", true, 0, 0)]));
+        evidence.Read("writing 0"); evidence.Read("wrote 0");
+        Assert.Null(evidence.Apply(new(InjectionStatus.Interrupted, "stopped")).TextWritten);
+    }
+
+    [Theory]
     [InlineData("writing 0|fail partial 8", 4, false)]
     [InlineData("writing 0|fail partial 9", 5, false)]
     [InlineData("writing 0", null, false)]
@@ -21,6 +46,7 @@ public sealed class ReplyWriteEvidenceTests
         var result = evidence.Apply(new(InjectionStatus.Interrupted, "worker stopped"));
         Assert.Equal(count, result.TextWritten);
         Assert.Equal(entered, result.EnterWritten);
+        Assert.Equal(entered, result.SubmitWritten);
         Assert.Equal(count is { } length ? InjectionResult.Fingerprint(words[..length]) : null, result.TextFingerprint);
     }
 }

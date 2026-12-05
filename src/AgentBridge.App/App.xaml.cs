@@ -13,6 +13,9 @@ public partial class App : Application
     public static int ExitCode { get; private set; }
 
     readonly AppOptions options;
+    // The UI thread's watchdog (#2869, a hang takes one minidump): the real app only, never the self-test or the demo.
+    UiHangWatchdog? hangWatchdog;
+    ResumeNotifier? resumeNotifier;
     readonly SingleInstance single;
     readonly bool installed;
     MainWindow? window;
@@ -30,6 +33,7 @@ public partial class App : Application
     ToastResponder? responder;
     RegisteredWaitHandle? showWait;
     bool quitting;
+    readonly UiExceptionGuard uiGuard = new(TimeProvider.System);
 
     internal App(AppOptions options, SingleInstance single, bool installed)
     {
@@ -40,6 +44,12 @@ public partial class App : Application
         {
             CrashLog.Write(e.Exception);
             if (options.SelfTest is not null) { ExitCode = 2; }
+            else if (uiGuard.Allow())
+            {
+                // Last chance: a few UI-thread exceptions are written down and survived; a storm ends the app as before.
+                e.Handled = true;
+                AppLog.Write($"UI exception survived: {e.Exception?.GetType().FullName} 0x{(uint)(e.Exception?.HResult ?? 0):X8}");
+            }
         };
         InitializeComponent();
     }
@@ -54,6 +64,12 @@ public partial class App : Application
     {
         var queue = DispatcherQueue.GetForCurrentThread();
         var ui = new QueueDispatcher(queue);
+        if (options.SelfTest is null && !options.Demo)
+        {
+            hangWatchdog = new UiHangWatchdog(ui, new WindowsMiniDump(Path.Combine(Paths.DataRoot, "dumps"), TimeProvider.System), TimeProvider.System, AppLog.Write);
+            hangWatchdog.Start();
+            resumeNotifier = new ResumeNotifier(hangWatchdog.NoteResume);  // a sleep is not a hang
+        }
         // As the host reports its own: the package version, without the SDK's "+<commit>".
         var version = (typeof(App).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false).FirstOrDefault() as System.Reflection.AssemblyInformationalVersionAttribute)?.InformationalVersion.Split('+')[0] ?? "0.0.0";
 
@@ -185,15 +201,27 @@ public partial class App : Application
         {
             window.Activate();
             Action<int> finished = code => { ExitCode = code; Quit(); };
+            if (options.BadSelfTestShard is { } bad)
+            {
+                AppLog.Write($"self-test: refused: --self-test-shard {bad} is not i/n with 1 <= i <= n <= 3");
+                finished(2);
+                return;
+            }
             _ = options.LiveListReplay
                 ? SelfTest.RunLiveListAsync(window, main, demo!, options.SelfTest, finished)
+                : options.WheelNotch
+                ? SelfTest.RunWheelNotchAsync(window, main, demo!, options.SelfTest, finished)
+                : options.HistoryScrollPreserve
+                ? SelfTest.RunHistoryScrollPreserveAsync(window, main, demo!, options.SelfTest, finished)
                 : options.HistoryScrollBudget
                 ? SelfTest.RunHistoryScrollBudgetAsync(window, main, demo!, options.SelfTest, finished)
-                : SelfTest.RunAsync(window, main, launch, options.SelfTest, demo!, remoteDemo!, finished);
+                : SelfTest.RunAsync(window, main, launch, options.SelfTest, demo!, remoteDemo!, finished, options.SelfTestShard);
             return;
         }
 
-        tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit);
+        tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit,
+            () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
+            async session => tray?.ShowInfo(await session.PressAsync()));
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += (_, _) =>
         {

@@ -164,8 +164,9 @@ public static class SelectionMotion
 // streaming in, a question laid out) does not make them someone who scrolled back.
 public sealed class ConversationFollow
 {
-    // A pixel or so short of the end still reads as the end: offsets are fractional at scale.
+    // Movement filtering is narrower than returning to the end after layout settles.
     public const double Slack = 1;
+    public const double EndFollowSlack = 8;
 
     readonly HashSet<uint> contacts = [];
     readonly HashSet<uint> over = [];
@@ -175,10 +176,14 @@ public sealed class ConversationFollow
 
     public bool AtEnd { get; private set; } = true;
     // A finger on the conversation, a pan under way, or a mouse or pen over it or pressed in it.
-    public bool Held => contacts.Count > 0 || manipulating || over.Count > 0 || pressed.Count > 0;
+    public bool Held => Gripped || over.Count > 0;
+    // A finger, a pan or a press: what holds the view still at the end. A pointer merely over the transcript does not, so a
+    // pinned end keeps following a reply as it streams in under the mouse (ui.md §6.4, #4243); it still holds back a question.
+    public bool Gripped => contacts.Count > 0 || manipulating || pressed.Count > 0;
+    // The grip let go (or the pointer left with none): the end, if pinned, is followed again.
     public event Action? HoldEnded;
 
-    void EndedHold(bool held) { if (held && !Held) { HoldEnded?.Invoke(); } }
+    void EndedHold(bool held) { if (held && !Gripped) { HoldEnded?.Invoke(); } }
 
     // The view moved. Only a move of the view counts: the conversation growing or shrinking under
     // a still view (a response streaming in, a question laid out above) leaves the person where
@@ -187,7 +192,7 @@ public sealed class ConversationFollow
     {
         if (this.offset is { } was && Math.Abs(was - offset) < Slack) { return; }
         this.offset = offset;
-        AtEnd = offset >= scrollable - Slack;
+        AtEnd = offset >= scrollable - EndFollowSlack;
     }
 
     // Another session shown, from its top: where the last one was left says nothing about it.
@@ -204,7 +209,7 @@ public sealed class ConversationFollow
     // down, and the manipulation carries on. Only a cancel with no pan under way ends the touch.
     public void TouchCanceled(uint pointer) { if (!manipulating) { TouchUp(pointer); } }
     public void PanStarted() => manipulating = true;
-    public void PanEnded() { var held = Held; manipulating = false; contacts.Clear(); EndedHold(held); }
+    public void PanEnded() { var held = Gripped; manipulating = false; contacts.Clear(); EndedHold(held); }
 
     // A mouse or pen over the conversation, by pointer id, until it leaves (or is lost).
     public void PointerOver(uint pointer) => over.Add(pointer);

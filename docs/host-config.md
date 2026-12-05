@@ -4,12 +4,162 @@ What a host may do on its machine is set by the person who runs it, in `config.j
 profile's folder, beside the device key: `%LOCALAPPDATA%\AgentBridge\<profile>\config.json`
 on Windows, `~/.agent-bridge/<profile>/config.json` elsewhere (`default` unless
 `--profile` says otherwise). `agent-bridge-host serve` reads it when it starts; a change
-takes a restart unless noted below. `fleetNames.launchRule` is read fresh for each launch.
+takes a restart unless noted below ([what is read again](#what-is-read-at-start-and-what-is-read-again)).
 Nothing another device sends can change it.
 
-Until the app has a settings screen, it is edited with the host's own commands, at the
-machine (below), or by hand. The app will edit the same file; this page is the schema both
-follow.
+Meant for tests and diagnostics: `AGENT_BRIDGE_PROFILE_ROOT` (an absolute folder) replaces
+the folder the profiles live in, for a host, app or launcher process that has it in its
+environment. Do not use `LOCALAPPDATA` for this: Windows' own folder lookup ignores it. A
+relative value is never read as the default: the host and the launcher say one fixed line
+and exit 2, with no profile read or written. The app does not make that check (#4520).
+
+Local Windows Settings controls and the host's commands edit this file at the machine;
+remaining settings are hand-edited by the person. This page is their shared schema.
+The operational agent-launch policy keys remain hand-edit only; `config set` accepts
+`agents.fleetRoleLaunch` as a foundation-only exception, not launch admission.
+The proposed remote app flow below is not available.
+
+## Person-confirmed remote agent policy (proposed, not enabled)
+
+The canonical [AP6 person app-policy contract](design/agent-principals.md#511-person-confirmed-remote-app-policy-contract-proposed)
+specifies field classes, person proof, target/profile and baseline/generation binding,
+old/new/who audit, explicit confirmation (Cancel by default), verified completion,
+Undo and refusal scenarios. It is a design-only beta-exit cut for
+[issue 4915](https://github.com/danswett/agent-bridge/issues/4915), not a command,
+capability, endpoint, app feature or config change. The schema below remains the
+source for what is actually enforced today; parsed-but-unenforced fields must not
+be presented as working controls.
+
+No agent may invoke that person path, and no `agents.*` key is added to the Phase A
+No-RDP laneDelivery-only allowlist. LifecycleGuard and existing local/remote
+refusals remain unchanged. Live editing needs separately accepted receiver/person
+authorization, verified reads and atomic baseline/audit/undo integration.
+Policy editing does not issue grants, accept workspace/hook trust, manage credentials
+or repair kill switches. G7b production verified-reader/adapter integration is still
+open: this proposal neither enables **New grant** nor supplies an unverified reader
+in its place ([grant contract](design/fleet-grants.md)).
+
+## Remote-change journal foundation (not enabled)
+
+`HostConfigJournal` is a dormant laneDelivery-only storage seam, not a remote
+config endpoint or authorization service. In the profile's `host-config-changes`
+folder it keeps private, device-MACed `journal.bin` and `head.bin` files, with
+atomic flushed writes, bounded history, request/payload/person binding, explicit
+prepared/applied/failed/unconfirmed phases and protected before-state for undo.
+An unresolved intent, unverifiable file, partial write or mismatched journal/head
+refuses further changes; evidence is never silently truncated to make room.
+The pair detects corruption, missing sides and rollback of either side alone;
+it cannot alone detect restoration or deletion of the entire matching pair.
+The production constructor therefore requires a separate private, device-MACed
+`host-config-audit\witness.bin` ledger. Each snapshot is reserved there before its
+files change and recorded there afterward; preparation succeeds only after all
+three files are durable. Missing, stale, corrupt or unresolved witness evidence
+refuses further operations, and unwitnessed snapshots are never adopted.
+This catches loss or rollback of the complete snapshot pair, or of the witness
+alone; it does not prove against restoration or deletion of all matching profile
+evidence together. Receiver integration still requires authenticated person
+commands, durable request replay checks and actual-config revision/undo conflict
+checks. No receiver uses this seam yet, and no existing config-write or
+agent-session guard changes.
+
+Cooperating config writers take a profile-local exclusive `config.json.lock`
+file lease before reading and keep it through replacement: CLI set/unset and
+workspace changes, local-app patches, and migration/rollback config commits.
+Workspace admission retains its existing named mutex as well. The file lease
+also covers processes in different Windows sessions; contention refuses rather
+than reading an old file and later overwriting another person's choices.
+The future audited laneDelivery writer must hold this same lease across its
+snapshot, journal intent, config commit and terminal fact. This lease supplies
+serialization, not person authority, and does not change any caller guard.
+
+The dormant laneDelivery resource seam reads only plain UTF-8 config files
+(optional BOM), at most 1 MiB, and refuses duplicate properties, invalid sections
+and future schemas. Each open-file read captures and bounds one length before
+allocating; a trailing-byte check refuses growth beyond that snapshot.
+Revisions hash exact bytes; absence has a distinct revision.
+Only the boolean leaf changes. Restoring an absent parent/file removes it only
+when empty, never discarding unrelated choices saved later. Unchanged leaf state
+does not reformat the file. Checked replace/remove uses a plain-file-only policy on
+migration's flushed, displaced-file-verified commit primitive, with bounded comparisons
+including restoration. Reads open without following a leaf link and validate the
+opened handle before reading. Comparison I/O or access failures count as conflicts,
+taking the existing displaced-save restoration and second-save retention paths
+instead of cleanup. Retained save locations are reported; direct read/plan
+failures still propagate. Links and oversized
+racing saves refuse without following the link or discarding the save.
+No config contents are exposed through resource
+snapshot/plan serialization.
+This is not yet a receiver or a complete audited apply/undo transaction.
+
+The dormant transaction coordinator holds the shared lease through live
+authorization, host-captured before-state, witnessed durable intent, another
+current-authorization check, checked config commit and witnessed terminal fact.
+An exact request replay returns its recorded outcome, never reapplies; changed
+device/payload/revision/value/action refuses. Previously prepared or unconfirmed
+requests stay unconfirmed without retry. A commit without durable terminal proof
+never reports success. Undo targets only the latest applied, not-yet-undone
+ordinary change, checks the current leaf still matches it, and requires the
+person's fresh current revision. Later unrelated config is kept.
+The adapter must still verify the existing signed-person proof and current
+receiver policy. No relay handler, agent route or capability is registered.
+
+## What is read at start, and what is read again
+
+A setting is read **once, when `serve` starts**, unless it is listed below. Editing it, breaking `config.json` or deleting
+the file changes nothing for that setting until the host restarts. In particular the launcher keeps the `launch` settings it
+started with: after `launch.enabled` is turned off, a workspace is removed, or the file stops being readable, a running host
+still launches for a person's devices and for Home Assistant as before. A launch that asks for a fleet name reads only
+`fleetNames.launchRule` again: it is refused if the file is there but cannot be read or parsed, or `fleetNames` is bad or its
+rule `off`; not for `launch.enabled` off, a removed workspace or a deleted file. **Restart the host to apply such a change.**
+The same holds for `permissions.*`, `push`, `delivery.readOnly`, `sessions`, `fleet.share`, `load`, `homeAssistant.*`,
+`usage`, `security.roster` and `replies.clearAndSend`.
+
+Read again while the host runs:
+
+- `agentMessaging.*`, for each message.
+- `agents.*`, by the checks the `agents.enabled` row lists, by `agent.renew` and for a person's launch
+  that names a `coordinatorRole`. Several of these read the whole file, `launch` included, and refuse
+  on what it says now. A launch they allow is still started by the launcher with its start-time
+  `launch` settings.
+- `fleetNames.launchRule`, for each named launch.
+- Hook setup, CLI installation, CLI sign-in and agent verification started on the running host
+  check the file's `launch` settings again.
+- What the Windows app's Settings changes and applies at once: `launch.remoteFolderTrust`,
+  `launch.remoteFolderTrustDevices` and `devBox.keepAwake`. Set by `config set` or by hand, they
+  wait for a restart.
+- Commands run at the machine, such as `config show`, read the file as it is.
+
+## Finding a live session
+
+`agent-bridge-host sessions find --session-id <ID> [--machine <device-ID>] [--json]`
+uses this machine's local host pipe and the session's `AGENT_BRIDGE_TOKEN`, with
+the same own-account lite identity, off and kill gates as `fleet.find`; no HA fallback.
+IDs are exact live `agent_bridge_` nodes, bare 16 lowercase hex digits, or full canonical
+UUIDs explicitly published and bound to the node by the roster. ID selectors still refuse
+names, fragments and normalization, and are never retried or retargeted.
+Only idle, working, waiting, agents and shell sessions on online machines qualify.
+`--machine` pins an exact device ID (32 hex digits), never a displayed machine name.
+The CLI validates every returned candidate against the requested ID and pin.
+Each match has `node`, `machine` (display label when available), `state`; JSON has `result` and `matches`.
+Unknown, stale or offline IDs are loud refusals naming the ID, including legacy notFound replies.
+Exits: 0 one live match; 2 invalid selector/usage; 4 ambiguous (all candidate machines shown);
+5 refused with reason; 6 unreachable/invalid host response with stage and reason.
+Fleet scripts will call this command in S5; this change does not update those scripts.
+
+`agent-bridge-host fleet list [--json] [--profile <name>]` reads the existing
+paged `fleet.list` snapshot, including native fleet names, offline machines and
+machines without sessions. JSONL has one `{machine, sessions}` object per machine;
+plain output lists each machine followed by its sessions. Nothing is changed.
+
+`sessions find --name <exact> [--machine <device-ID>] [--json] [--profile <name>]`
+discovers exact, case-sensitive native roster names, not session titles or HA names.
+It reads every page before producing output and refuses incomplete online registries.
+Only live, non-stale matches qualify. JSONL has one roster session per candidate,
+including the exact machine ID. Exit 3 means no match; exit 4 refuses ambiguity and
+lists every candidate. A device-ID pin can disambiguate. This is discovery only:
+names do not route actions. Only `fleet.find`'s exact-ID branch can route; its
+[display-role branch](protocol/agent-operations.md#display-role-discovery-never-routing)
+returns discovery candidates, with names only under `include: "content"`.
 
 ## Host enrollment descriptor (dormant)
 
@@ -33,20 +183,80 @@ never create the key.
 
 ## Schema, version 1
 
+### Local roster projection
+
+`fleet.rosterSnapshot` is an opt-in boolean, default false, read before each cycle
+and publication. A person edits it in the profile config; `config set` does not
+accept this key yet. Invalid/unreadable config refuses the projection.
+The [native projection lifecycle](design/fleet-session-registry.md#native-local-roster-projection)
+writes `<profile-folder>\roster-snapshot.json`. This adds no live configuration,
+scheduled-task retirement, public publisher identity or rollout permission.
+
 ### Session reaper
 
 The host's compiled reaper uses Fleet's lifecycle policy, with one idle reviewer
 kept on each machine. `reaper.live` defaults to false. `reaper.machineId` must
 match this host, with explicit `isVm: true` and `ownerLaptop: false`; unknown
-classification never permits ending. Keep the actual IDs and `protectedIds` /
-`protectedNames` lists in this private profile config, never in the repository.
+classification never permits ending. Keep the actual IDs and the `protectedIds`
+list in this private profile config, never in the repository.
+The policy decides by ID only ([#4745](https://github.com/danswett/agent-bridge/issues/4745)):
+a session's name never protects it, ends it or gives it a role. A row needs a whole
+session id (8-4-4-4-12 hex, either case) and a recorded builder or reviewer role,
+which the adapter still to be built must take from the host's launch record for that
+id. To keep a session, list its id in `protectedIds`. Every session is kept when the
+protected ids, `protectedNames` or the recorded stop intents were not read, when an
+entry of `protectedIds` or of the stop intents is not a whole session id, or when
+`protectedNames` has any entry: move those to `protectedIds`.
 `approvedReceipt` and `approvedSha256` bind SRE approval to a first dry-run receipt.
 Missing tool, custody, completion or PR evidence means KEEP, not a safe default.
+The dry-run adapter reads the host's untrimmed stop-safety session form for
+questions, errors, current tools and background work, including unaged shells.
+Missing process bindings or failed or incomplete transcript reads leave tool/question
+evidence unknown, even when cached idle state remains. A skimmed prefix can retain shell
+starts but omits pending questions; skipped bytes or oversized lines also leave gaps.
+Completeness stays unknown through unchanged and appended reads until a restart parses
+the entire transcript. Sessions, transcript-read outcomes, completeness and
+process bindings are acquired together; a generation fences the entire discovery
+and tailing pass, including process-only changes that do not move presentation
+revisions. In-progress updates, held discovery, changed generations or revisions
+invalidate the read; its timestamp starts before refresh so a slow read cannot
+renew stale evidence.
+These observations grant no stop authority. Roles, custody, completion, git/PR
+state, verdicts and durable stop intents remain unproved; every native session is kept.
 Builders require clean, unstashed, non-operation git state and HEAD contained in
 the fresh same-name origin branch; no tracking upstream is required. Reviewers
 need explicit CLEAN, or NOT CLEAN at least 60 minutes old, and 60 idle minutes.
-The host lifetime/receipts and existing `session.stop` adapter are subsequent
-stack cuts; this policy cut installs no timer, task or live action.
+The host runs one dry-run cycle when serving, then every 15 minutes; shutdown
+cancels it. This prototype cadence does not meet the
+[session supervisor](https://github.com/danswett/agent-bridge/issues/4887)'s
+within-minutes target. The 30-minute builder/60-minute reviewer idle thresholds
+and one-local-reviewer reserve are unchanged.
+It ships with the host, without a separate task or machine-specific
+deployment. Config and snapshot acquisition share a two-minute deadline on a
+background worker. A stalled read prevents another read until it finishes;
+late results are discarded, and shutdown never awaits that reader.
+Each completed cycle atomically writes `<profile>/reaper/receipts/<run-id>.json`
+with schema 1, run ID, machine, UTC time, mode, `ended`, and `kept` with reasons.
+Unavailable evidence writes a sanitized `problem`, not an empty success.
+Filesystem receipt failures are logged, do not report a successful cycle, and
+do not fault later timer ticks or host shutdown.
+GUID-named receipts are retained for seven days, capped at 256 files and 16 MiB,
+including the next receipt. Oldest unpinned receipts go first; unrelated files
+and links are not pruned. `approvedReceipt` pins its receipt by run ID, filename
+or path, even beyond the age limit. If evidence acquisition cannot establish
+the approval setting, nothing is pruned. A full budget (including pinned bytes)
+refuses new receipts with a logged failure rather than deleting approval
+evidence or growing without limit; later timer ticks still run.
+Receipts live in that host's private profile; no central scheduler or durable
+fleet ownership is introduced. If the host leaves, its cycles stop.
+This slice has no stop adapter: even `live: true` remains dry-run, and `ended`
+is always empty. Native launch roles, custody/completion/git/verdict evidence and
+recorded stop intents remain unproved by the host adapter, so it keeps every
+session. Live approval validation and canary activation are later slices; nothing
+here enables them. Stuck Agent-error and idle-reader stops
+([#2910](https://github.com/danswett/agent-bridge/issues/2910)) still require the
+same native evidence and verified host-enforced stop path in a later slice;
+display state alone never authorizes ending.
 
 
 ```jsonc
@@ -123,6 +333,7 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `version` | `1` | The schema. A file with a higher version, written by a newer Slipgates host, is not guessed at: remote approval and launching are both off until the host is updated |
 | `permissions.remoteApproval` | `true` | Copilot permission prompts may be approved or denied from another device ([host-answers.md](host-answers.md)) |
 | `permissions.escapedApproval` | `confirm` | How Approve is given for an approval holding characters the host shows as escapes (bidi controls, hidden characters, right-to-left letters; #803). `confirm`: a two-step confirmation from a person's phone, browser or Windows app this machine approved ([v1-sessions.md](protocol/v1-sessions.md#escaped-approvals)). `machine`: only at the machine. Deny goes from anywhere either way. A value that is neither is read as `machine` and said in the log. Applies when the host restarts |
+| `replies.clearAndSend` | `off` | Whether a person's device may clear what is typed in a session's input box and send its reply ("Clear and send", #804). Only the exact word `confirm` turns it on; anything else, or no setting, is `off`. It uses the same approved devices as `permissions.escapedApprovalDevices`. It decides whether `sessions.replyClear` is offered and whether a signed `clear` is acted on. |
 | `permissions.escapedApprovalDevices` | absent | The devices, by device id, that may confirm one. Absent or `null`: the devices approved for folder trust (`launch.remoteFolderTrustDevices`, as the Windows app's Settings changes them), and only while `launch.remoteFolderTrust` is on, so a device approved there needs no second visit and turning folder trust off (for a lost phone, say) takes Approve from them too. A list, even an empty one, replaces that. Invalid ids are ignored with a problem; a value that is not a list approves none. At most 64. Applies when the host restarts |
 | `permissions.remoteManage` | `true` | A person's other device (a phone or browser, or the app on another machine; never this machine's app, an agent or Home Assistant) may restart this host and repair the hooks of an agent this installation set up, through the relay, each press signed by that device (#801). Restarts are capped at 2 in 6 hours and wait for the host to be quiet; a read-only host never offers it. Read when the host starts |
 | `permissions.trustedPeers` | `false` | Transitional full-key remote authorization floor (#402), for disposable-host evaluation only. Restart-only; requires explicitly seeded pins. See [trusted peers](#trusted-peers-disposable-host-foundation) |
@@ -131,8 +342,9 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `sessions.restoreOnStart` | `true` | After a reboot or a crash of the host, the sessions that died with it are restored, idle, through the resume path, one at a time, and what cannot be is offered to resume ([host-launch.md](host-launch.md#restoring-after-a-reboot-or-a-crash)). Nothing is ever typed into them. `false` restores nothing, only says what went, in `hello` and one notification, and keeps nothing waiting. A value that is not `true` or `false`, or a file that cannot be read, turns it off, but keeps what died offered (the person may have meant it on). Per machine
 | `push.enabled` | `true` | Notifications (Web Push) to the account's phones. `false` sends none and takes no subscription: `hello` leaves `push` out, and `push.subscribe` fails saying the machine doesn't send notifications. For a machine that should be seen but not heard from, as the shadow host beside agent-ha-bridge ([host-shadow.md](host-shadow.md#on-the-phone--relay)) |
 | `fleet.share` | `true` | Share this host's allow-listed session registry with its own account through the relay. `false` publishes an empty list: online with no sessions. Invalid or unreadable configuration disables sharing and reports a configuration problem. Restart-only; change through the existing `config set fleet.share false` command. Names come only from the host-owned fleet-name setting, never titles, prompts or folders |
-| `fleetNames.launchRule` | `"on"` | `"on"` allows the owner-approved fixed fleet-name rule for new sessions (#1829); `"off"` refuses named launches. Absent means on; any other value or an unreadable file fails closed. In the Windows app, Settings > **Allow fleet names for new sessions** saves this same key through the person-only local settings path. Agent sessions cannot change it. Applies to the next launch without restart; existing names, self-rename refusals and trust are unchanged |
+| `fleetNames.launchRule` | `"on"` | `"on"` allows explicit fleet names for new sessions: 1-64 ASCII `A-Za-z0-9 _.+()-` with no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check; [roster-anchor R3a](design/roster-anchor.md#6-implementation-slices-dependency-order)); `"off"` refuses named launches. Absent means on; any other value or an unreadable file fails closed. In the Windows app, Settings > **Allow fleet names for new sessions** saves this same key through the person-only local settings path. Agent sessions cannot change it. Applies to the next launch without restart; existing names, self-rename refusals and trust are unchanged |
 | `launch.enabled` | `true` | Launching from other devices at all. `false` leaves `sessions.launch` out of `hello` |
+| `launch.hiddenConsole` | `true` | Hide host-launched Windows consoles; a person at the machine can select visible consoles with `agent-bridge-host config set launch.hiddenConsole false`. Restart the host to apply; CLI sign-in stays visible |
 | `launch.workspaces` | `[]` | **The approved folders.** A new session starts only in one of these, and a session is resumed only if it ran in one of these folders itself (or in a worktree this host or agent-ha-bridge made for an isolated one), as agent-ha-bridge has it: not in a folder below one. Each is a path, or `{ "path", "label", "isolate" }`. `path` is absolute (`~` is the home folder); `label` defaults to the folder's name, and is what a client names; `isolate: true` starts each new session in a git worktree of its own ([host-launch.md](host-launch.md#isolation)). A folder that does not exist, or a system folder (Windows, Program Files, ProgramData, temp, a drive root), is not offered. At most 64 |
 | `launch.defaultWorkspace` | first | The label a launch gets when it names none |
 | `launch.defaultAgent` | `auto` | `auto` (the first installed of Agency, Copilot, Claude, Codex) or one of `agency`, `copilot`, `claude`, `codex` |
@@ -148,7 +360,7 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `launch.agents.<id>.models`, `efforts`, `contexts` | built in | The values to offer, replacing the built-in lists (and, for models, those the machine's sessions are using). At most 64 each |
 | `launch.agents.<id>.extraArgs` | `[]` | Arguments added to every launch of that agent, as written |
 | `launch.transfer.serve` | `true` | Hand this machine's ended sessions to the account's other machines, each on a command a person's device signed for it ([host-transfer.md](host-transfer.md)). `false` leaves `sessions.transfer.serve` out |
-| `load.enabled` | `true` | Share machine totals and per-session load numbers through the relay to the owner's devices ([owner clearance, #1150](https://github.com/danswett/agent-bridge/issues/1150#issuecomment-6787433188); [default-on amendment, #1871](https://github.com/danswett/agent-bridge/issues/1871#issuecomment-6790914065)). No names, paths, command lines, PIDs, titles or prompts. `false` leaves `load` out of `hello`; `load.get` and `load.subscribe` are unsupported. Never offered on the local pipe. Config-only, no environment fallback; read at startup. `config show` and the startup log say whether relay load sharing is on or off. A person can opt out with `agent-bridge-host config set load.enabled false`; agents cannot change it. The data handlers are delivered separately in #1870 |
+| `load.enabled` | `true` | Share machine totals and per-session load numbers through the relay to the owner's devices ([owner clearance, #1150](https://github.com/danswett/agent-bridge/issues/1150#issuecomment-6787433188); [default-on amendment, #1871](https://github.com/danswett/agent-bridge/issues/1871#issuecomment-6790914065)). Also permits `load.get` on the OS-authenticated local pipe, which answers only `state`, `ageMs`, `runQueueAvg` and `staleAfterMs` for launch admission ([#2982](https://github.com/danswett/agent-bridge/issues/2982)): no per-session or per-machine totals, and not widening the owner's relay clearance. Subscriptions and the `load` capability remain relay-only. No names, paths, command lines, PIDs, titles or prompts. `false` leaves `load` out of `hello` and disables all load requests on both channels. Config-only, no environment fallback; read at startup. `config show` and the startup log say whether load sharing is on or off. A person can opt out with `agent-bridge-host config set load.enabled false`; agents cannot change it. |
 | `launch.transfer.receive` | `true` | Bring sessions here from the account's other machines (`sessions.transfer`) |
 | `launch.transfer.maxBytes` | `26214400` (25 MiB) | The largest session bundle, compressed, this machine sends or takes: 1 MiB to 200 MiB. A transfer needs it on both machines |
 | `launch.transfer.maxSourceBytes` | 10 × `maxBytes` | The most read from disk to pack one, and unpacked to install one: from `maxBytes` to 20 GiB |
@@ -156,7 +368,7 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `launch.workerMcp` | `{}` | For each `role` a coordinator may pass on a launch, the MCP servers (by name, as in the owner's `<Copilot home>/mcp-config.json`) a worker started for that role keeps, e.g. `{"default":[],"review":[],"github":["github-mcp-server"],"workiq":["workiq"]}`. A role not listed keeps none. The coordinator MCP tool supplies `default` for an omitted role; configure `launch.workerMcp.default` to list what it keeps. Coordinators needing more must pass an explicit listed role. Null or blank roles are rejected by the tool. Applies only to a direct `copilot` launch that carries a role, never to a person-started launch without one, Claude or Codex; Agency still uses `--profile-only` when a profile is set. This is a cost/context control, not a security boundary or grant to launch. The host reads the server names from the owner's file at every launch (never cached) and passes `--disable-mcp-server <name>` for each one not listed, and `--disable-builtin-mcps` unless `github-mcp-server` or `githubiq` is listed. The log says counts only, never a name. A file that cannot be read refuses the launch. A server added between the host's read and Copilot's own read of the file (milliseconds) would load. Role names are letters, digits and hyphens, matched exactly |
 | `launch.copilotAccount` | absent | The GitHub login a Copilot or Agency launch must run as. Every such launch (new, resume, restore) gets `COPILOT_GITHUB_TOKEN`, read from the user-level environment when the launch starts, and the host checks it first with its own two calls (`/user`, then `/copilot_internal/user`) before any worktree or process exists. Absent: any valid token with premium quota passes; set: the token's login must match (case-insensitive). Refused with a plain reason when the token is unset or invalid, the login differs, premium interactions are zero, or the check cannot complete ("could not check the account"). Quota not reported is accepted and logged. A stored login (`danswett`) is never used instead. `GH_TOKEN` and `GITHUB_TOKEN` in the session are left alone |
 | `launch.remoteFolderTrustDevices` | `[]` | The devices, by device id (32 hex), a person approved here to answer folder-trust questions from. The relay's kind for a device is self-declared, so this list is what lets one answer: with `launch.remoteFolderTrust` on and none approved, nobody can answer from a device. Approve a device in the Windows app's Settings (applies at once), or with `agent-bridge-host config set launch.remoteFolderTrustDevices '["<id>"]'`; a device that may not answer is told its short id. At most 64; invalid ids are ignored with a problem |
-| `homeAssistant.enabled` | `false` | The Home Assistant connector ([ha-connector.md](ha-connector.md)): this machine's sessions on the existing agent-ha-bridge dashboard. Runs only while agent-ha-bridge does not, and only with a token (`agent-bridge-host ha token set`, kept protected beside the device key, never in this file) |
+| `homeAssistant.enabled` | `false` | The Home Assistant connector ([ha-connector.md](ha-connector.md)): this machine's sessions on the existing agent-ha-bridge dashboard. Runs only while agent-ha-bridge does not, and only with a token (`agent-bridge-host ha token set`, kept protected beside the device key, never in this file). For the audited, person-only rehearsal control use `agent-bridge-host ha off` or `agent-bridge-host ha on`, then restart the host once; neither command uninstalls anything or removes credentials |
 | `homeAssistant.baseUrl` | none | The Home Assistant, `http` or `https`, with no credentials in it. Required when enabled |
 | `homeAssistant.dashboardUrlPath` | `agent-decisions` | The dashboard agent-ha-bridge's writer generates. Only read, to know when an ended session's card has gone |
 | `homeAssistant.detailedActivity` | `true` | What cards carry when this machine has no Detailed activity switch in Home Assistant: the connector creates one when it is missing, so only while it cannot (docs/ha-connector.md, stage 7) |
@@ -173,36 +385,58 @@ and `fleetNames` or `fleetNames.launchRule` set to `null` disables named launche
 | `homeAssistant.answerButtons.icon`, `iconColor`, `color`, `interruptionLevel` | `mdi:chat-question`, `#FFFFFF`, `#FF9F0A`, `time-sensitive` | The notification's styling; an empty `icon` or `interruptionLevel` leaves it out |
 | `homeAssistant.updates.checkForUpdates` | `true` | Whether the machine's update entity looks for this host's own releases and serves its Install and Check buttons (stage 6), as agent-ha-bridge's `updates.checkForUpdates`. Only on a copy its updater installed |
 | `homeAssistant.updates.checkHours` | `0.5` | How often, in hours (0.1 to 168), as agent-ha-bridge's `updates.checkHours`; a press of Check looks at once |
-| `security.roster` | `"off"` | What this host does with the account's signed device roster ([protocol/devices.md](protocol/devices.md)). `"off"`: the host reads the roster from the relay once per connection, verifies it, explicitly reports `unpinned`, and enforces nothing; it never feeds the pin reader. `"observe"`: the host also feeds the relay's roster to its read-only pin reader on connect and about every five minutes while connected, so a host with a `roster-pin.json` can supply the fleet gate its verified roster ([observe mode](protocol/devices.md#observe-mode)); it never creates, writes or advances the pin and enforces nothing else. Any other value is reported in the log and read as `"off"` |
+| `security.roster` | `"off"` | What this host does with the account's signed device roster ([protocol/devices.md](protocol/devices.md)). `"off"`: the host reads the roster from the relay once per connection, verifies it, explicitly reports `unpinned`, and enforces nothing; it never feeds the pin reader. `"observe"`: the host also feeds the relay's roster to its read-only pin reader on connect and about every five minutes while connected, so a host with a `roster-pin.json` can supply roster-gated operations its verified roster ([observe mode](protocol/devices.md#observe-mode)); it never creates, writes or advances the pin and enforces nothing else. Neither mode nor a missing/unreadable pin gates own-account lite messaging or its local fleet routing, whose fresh present host rows carry messaging-only `trust: "own-account"` while `agentMessaging.remote` is on; off or kill refuses that routing as `off`. Separately, the signed-in same-PC app may supply its verified genesis through `host.roster.pin` ([bootstrap](design/roster-v2-transition.md)); the single pin writer's capSign gate still applies and existing pins refuse. In observe mode, success feeds the serving reader immediately without a restart; in off mode, it writes the pin without feeding the reader or activating roster-based fleet membership. `"enforce"` (#1359, R3b): everything `"observe"` does, and every request a device makes over a relay channel (an IK first message's early request included) is first checked against the pinned, verified roster ([enforce mode](protocol/devices.md#enforce-mode-the-channel-gate)); a device it does not approve is told `approve this machine` and nothing runs. With no pin or no verified roster every relay device is refused. Never the default and never set by an upgrade: only `config set security.roster enforce` run at this machine by a person, which an agent session cannot do (#67). Any other value is reported in the log and read as `"off"` |
 | `usage.publish` | `true` | Reading the agents' allowances at all ([v1-usage.md](protocol/v1-usage.md)). `false` asks no vendor anything: `hello` leaves `usage` out, the host neither asks the account's other hosts for their readings nor keeps them (#172), and the Home Assistant connector withdraws this machine's usage sensors rather than leave their last readings with nothing to refresh them (agent-ha-bridge leaves them) |
 | `usage.intervalSeconds` | `120` | How often an agent's allowance is read while a session of that agent is open here, from 30 to 86400. While agent-ha-bridge runs for this user the host reads only at `idleIntervalSeconds`, since that bridge is already asking |
 | `usage.idleIntervalSeconds` | `900` | How often it is read while none is, from 30 to 86400, and never more often than `intervalSeconds` |
 | `usage.copilotAccounts` | `[]` | Further GitHub logins whose Copilot allowance this machine reports beside the account Copilot is signed in as, as agent-ha-bridge's own setting: up to three, each its own row on the phone and the app, under its login, and on the Home Assistant connector's `usage_copilot_2`, `_3` or `_4` by its place in the list. Each is read with the token `gh` holds for exactly that login (`gh auth token --user <login>`) and nothing else, at the idle pace, one at a time; a reading that answers for another login is refused. So `gh auth login` as that account is all the setup there is. Logins only, never tokens |
 | `devBox.keepAwake` | `false` | On a Microsoft Dev Box, keep the machine from hibernating on disconnect while the host runs ([below](#dev-box-keep-awake)), as agent-ha-bridge's own setting. Set it in the Windows app's Settings (shown on a Dev Box only; applies at once) or here (applies when the host restarts). `migrate` carries agent-ha-bridge's. Nothing happens on a machine that is not a Dev Box |
 | `devBox.intervalMinutes` | `15` | How often a pass runs, from 1 to 30. More than 30 is read as 30 and said, and `config set` refuses it: a pass less often than the pool's grace period (never under 60 minutes) can miss the pending stop entirely |
-| `agentMessaging.remote` | `"own-account"` | The temporary AP5-lite mode (#728): `"own-account"` or `"off"`, for the owner's own agents on the owner's own account, ahead of the signed roster (#55), which still gates everything beyond it. The runbook is [protocol/agent-lite.md](protocol/agent-lite.md). On by default (owner decision, Nov 19, 2026, 22:07 PT), but it acts only for a host signed in to the account, with a present same-account peer whose channel key matches its device id ([trust rule](https://github.com/danswett/agent-bridge/pull/3384)); a host with no signed-in account sends and receives nothing. An explicit `"off"`, which `agents lite kill` writes, always stays off, and after a kill recorded in `lite-kill-epoch.json` only an explicit `"own-account"` turns it on again. Read afresh for each message, so changing it needs no restart and switching it to `"off"` holds from the next message; a message not sent this way goes over Home Assistant. An install or upgrade never writes it |
-| `agentMessaging.allowAllTargets` | `false` | Counts only while `agentMessaging.remote` is set to `"own-account"` in this file; the default never opens allow-all. `false`: own agents may not type into allow-all sessions. `true` is only a master switch; a target also needs its exact session id in `agentMessaging.allowAllTargetSessions` |
-| `agentMessaging.allowAllTargetSessions` | `[]` | Exact session ids allowed to receive own-agent text while `allowAllTargets` is true, only if this host launched the session in allow-all mode since its last restart (the launch record is in memory). Even listed sessions started by hand or before a host restart are refused as `notReplyTarget`. Missing or empty denies all allow-all sessions; names and wildcards never grant access. Read afresh for each message |
-| `agents.enabled` | `false` | The agents policy (#720, [design](design/agent-principals.md), "The per-machine policy"): master switch for agent-to-agent commands on this machine, both directions. **Changed only at the machine**, in this file or with `agent-bridge-host config` (refused inside agent sessions); no request from another device or an agent reads or changes it. Absent section: agents are off, every grant below is off, and the limits are the defaults. This slice only parses and validates it; nothing consumes it yet |
-| `agents.credentialDays` | `7` | How long an agent's credential lives, from 1 to 7 |
-| `agents.issue.launched`, `agents.issue.adopted` | `none` | The scope a credential gets at issue: `none`, `read`, `read+reply` or `read+reply+launch` |
-| `agents.launch.enabled` | `false` | Default-off agent launch policy switch, read afresh with `agents.enabled` on every gate check. B2 (#2172) adds in-process hourly caps and request memory; the pipe still refuses agent launches until the later enforcement slices land |
-| `agents.outbound.remote` | `false` | Whether this machine's agents may reach other machines |
-| `agents.outbound.allowAgentLaunchedToLaunch` | `false` | Whether a session an agent launched may itself launch |
-| `agents.inbound.local.*`, `agents.inbound.remote.*` | all off | Agents on this machine, and on the account's other machines. `read`: `any`, `agent-launched` or `none` (`none`). `reply`: `forced-ask`, `agent-launched` or `none` (`none`). `gate`: `off`, `quiet` or `push` (`off`). `allowAllTargets`: `false` or `{ "workspaces": "same" or "any" }` (`false`). `coordinationGroups`: `false` or `{ "maxHours": 4 to 24, "perMemberPerDay", "perGroupPerMinute" }` (`false`). `launch`: `false` or `{ "workspaces": "approved" or [labels], "permissions": "ask", "agents": [ids], "profiles": [names] }`, with `permissions` stated (`false`). `inbound.remote.fromMachines`: `"any"` or a list; none by default |
-| `agents.inbound.exclude` | `{ "sessions": [], "workspaces": [] }` | Session ids and workspace labels no agent may reach |
-| `agents.limits.*` | `maxDepth` 3, `conversationMessages` 20, `conversationMinutes` 60, `perPairPerMinute` 6, `perTargetPerMinute` 12 | Each can only be lowered: the default is also the ceiling, and zero, a negative, or a larger number is read as the default and said |
-| `agents.limits.launchesPerOriginPerHour`, `launchesPerMachinePerHour`, `liveAgentLaunched`, `agentLaunchedIdleHours` | `3`, `10`, `6`, `2` | Whole numbers from 1 to their respective default ceilings. All four must be stated when `agents.launch.enabled` is true. Invalid, null or missing required values are reported at load and refuse launch; never unlimited. Changes apply on the next gate check without restarting the agent or clearing existing hits. B2 enforces the hourly launch caps in memory, with `rate-limited` and retry seconds; refusals spend no launch slot. Live/idle enforcement, durable caps and time-boxed overrides are later slices |
-| `agents.limits.launchAttemptsPerOriginPerHour` | `20` | Optional: absent means 20, never unlimited. Whole numbers from 1 to 20; malformed, null, non-integer or out-of-range values fail closed at load. Read afresh each gate check. Distinct requests and mismatched hashes for a remembered request spend this separate hourly attempt budget; mismatches return `requestReused` and never spend launch caps. For one hour, the same principal, request id and hash returns `Duplicate` without launch permission or either counter hit. Request memory and counters are in process only and reset on restart |
-| `agents.label` | `prefix` | `prefix` or `none` |
+| `agentMessaging.remote` | `"own-account"` | The temporary AP5-lite mode (#728): `"own-account"` or `"off"`, for the owner's own agents on the owner's own account, ahead of the signed roster (#55), which still gates everything beyond it. The runbook is [protocol/agent-lite.md](protocol/agent-lite.md). On by default (owner decision, Nov 19, 2026, 22:07 PT), but it acts only for a host signed in to the account, with a present same-account peer whose channel key matches its device id ([trust rule](https://github.com/danswett/agent-bridge/pull/3384)), or this host's own exact device id for local delivery; a host with no signed-in account sends and receives nothing. An explicit `"off"`, which `agents lite kill` writes, always stays off, and after a kill recorded in `lite-kill-epoch.json` only an explicit `"own-account"` turns it on again. Read afresh for each message, so changing it needs no restart and switching it to `"off"` holds from the next message. The legacy connector has its own Home Assistant fallback; `agent.send` never falls back to it. An install or upgrade never writes it. `agentMessaging.scope` below is the same switch under the name a person sees: `"off"` in either key wins, and after a recorded kill only this key set to `"own-account"` turns messaging back on |
+| `agentMessaging.scope` | `"same-person"` | [beta-messaging.md](design/beta-messaging.md): whom agents may message, `"same-person"` (the same signed-in account, on any of its machines) or `"off"`; replaces `remote` as what a person sees. Read afresh for each message; `"off"` here or in `remote` wins, an unknown value is off and reported, and an explicit `"same-person"` counts as the explicit on that `allowAll*` and `laneDelivery` need. Set by a person in local Windows Settings with **Let my agents message each other across my machines**, or with `config set`, never from an agent session. The Settings change applies immediately. After a recorded kill only a person setting `agentMessaging.remote` to `own-account` turns messaging back on; the Settings toggle is disabled, and `scope`, an absent key and `config unset agentMessaging.remote` never do |
+| `agentMessaging.allowAllTargets` | `false` | Counts only while messaging is explicitly on in this file (`agentMessaging.remote` is `"own-account"` or `agentMessaging.scope` is `"same-person"`); the default never opens allow-all. Master switch for the existing exact-list path: a target also needs its exact session id in `agentMessaging.allowAllTargetSessions`. Independent of the all-launched switch below |
+| `agentMessaging.allowAllTargetSessions` | `[]` | Exact session ids allowed to receive own-agent text while `allowAllTargets` is true, only if this host launched the session in allow-all mode and its recorded pid and process start time still match. Launch records survive host restarts in the host-owned, device-key-authenticated `lite-launches.bin` beside this file; dead or changed processes are pruned, and an unreadable or tampered record loads empty. Even listed sessions started by hand are refused as `notReplyTarget`; names and wildcards never grant access. Read afresh for each message |
+| `agentMessaging.laneDelivery` | `false` | Owner-gated switch for the production Copilot host queue ([message-delivery.md](message-delivery.md#phase-1-path-owner-decisions-nov-22-2026-1413-and-1414-pt)); Phase 1 S1-S6 are merged. `LaneComposition` reads it with an explicit on (`remote: "own-account"` or `scope: "same-person"`) and `liteKill.On`; invalid/non-boolean values or an unreadable file are false. Read afresh, no restart; enabling is a separate owner act, never implied by an install or upgrade. Authorized busy sends with a verified process binding become node-bound durable `queued` after protected-payload and journal flush (sender exit 6, never resend or HA fallback); otherwise only memory-only `pending`. Delivery waits for a positively idle session (or, for Copilot only, a working session in the guarded [background-only wait](protocol/agent-lite.md#copilot-background-only-wait)) and an empty input box. Startup recovers never-handed-off queued payloads through current account/process/grant fences; any prior handoff is never replayed. Native Ctrl+Q remains disabled. The failed-stop pump limitation remains documented in message-delivery.md. Fleet flag registry: [#651](https://github.com/danswett/slipgates-fleet/issues/651) |
+| `agentMessaging.claudeBusyQueue` | `false` | Lets a busy (working) Claude session be typed once so Claude Code queues the message, instead of refusing `busy` ([message-delivery.md](message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending), #3828). Counts only with an explicit on (`remote: "own-account"` or `scope: "same-person"`) and is ANDed with `liteKill.On`. Copilot is unchanged. Invalid or non-boolean values are false and an unreadable file is false. Read afresh, no restart. Do not enable it before all of these have landed: the composer slice C (#3865; owner decision a: today's Claude composer check refuses only `/` and `!` commands, not a real draft), D2a (#3869, an unconfirmed reply is no longer acked delivered), D2b (#3876, #3926, #3952, #3968 and #3973: the status store, the watcher, the derived slot and the arm keeper, which give the queued, unconfirmed and held states, the depth cap and the `queueHeld` and `statusFull` refusals), slice E with its exit-6 caller fixes (slipgates-fleet #1148, so senders do not resend an accepted message), and the option-2 slice (#3901). With `agentMessaging.laneDelivery` on, a Claude keeps this busy-queue typing path (owner option 2, #3901); the lane serves Copilot and does not replace it. Arming is a separate owner act. |
+| `agentMessaging.allowAllLaunchedTargets` | `false` | Owner-set, per-machine boolean messaging switch: only with an explicit on (`remote: "own-account"` or `scope: "same-person"`), every live allow-all session recorded as launched by this host can receive without a per-id list or the existing list-path master switch. The existing `allowAllTargets` plus exact-list path is unchanged. Hand-started sessions never qualify; off and kill still refuse everything. Invalid/non-boolean values are false. The launch file is atomic and same-user-only. No remote launch authority or new trust level. Read afresh for each message |
+| `agents.enabled` | `false` | The agents policy (#720, [design](design/agent-principals.md), "The per-machine policy"). While it is off these are refused: agent grant launches (a `session.launch` with a `grant` on the local pipe; checked by the host that receives it, one sent from another machine included); script fleet launches and `scripts grant-fleet`; `agent-bridge-host grants issue` (`grants list` and `grants revoke` still work); `fleet.end` and `fleet.resume`. An agent's `launch.options` offers nothing to launch while it is off. A broken `agents` section turns the policy off, so the same things are refused (`launch.options` too), while `agent.send` and Home Assistant launches carry on (see below the table). With the other fleet launch settings already in place, turning it on admits script fleet launches. An agent's pipe launch with no grant is refused whatever this setting or its credential says; grant launches also need a `read+reply+launch` credential, now issued by a person's supported ticked launch (#4460; next rows). **Home Assistant launches do not read it, including those an agent presses** (`driver: agent`), for example with agent-ha-bridge's MCP server's `launch_agent_session` (this repository's MCP server instead sends `session.launch` on the local pipe, which is refused as above): with it off and the [connector](ha-connector.md) on, they still launch if the other launch checks pass. A host that sends a grant launch to another machine does not read it either. **It is not a switch for agent messaging:** `agent.send` does not read it; it follows `agentMessaging.remote` and `agentMessaging.scope` above, on by default. Turning it off changes no credential's scope. **Several `agents.*` keys below are parsed but not read yet; their rows say so. An invalid value in one of them is still a section problem, which refuses what this row lists.** **Changed only at the machine, by editing this file:** `agent-bridge-host config set` refuses `agents.enabled` and these operational launch-policy keys (`agents.fleetRoleLaunch` below is a foundation-only exception); no request from another device or an agent changes this switch. Those checks read it afresh, no restart. Absent section: agents are off, every grant below is off, and the limits are the defaults |
+| `agents.credentialDays` | `7` | From 1 to 7: how far `agent.renew` may extend a session credential. **Issue does not read it:** a session's credential is issued for 7 days whatever valid value this has, and a lower value never shortens one. Any problem reported for the `agents` section refuses every renewal; `agents.enabled` and `agents.issue.*` do not stop one |
+| `agents.issue.launched`, `agents.issue.adopted` | `none` | The scope a credential gets at issue: `none`, `read`, `read+reply` or `read+reply+launch`. **Not read yet:** on Windows a launched session is issued `read` and a fleet worker `read+reply`, with the default `none` too. **Built (#4460):** a person's new supported launch with the app's "May start agents" tick sends `agentScope: read+reply+launch`; after the combined `agents.enabled` / `agents.launch.enabled` check, `AgentCredentials.PrepareScoped` mints it at depth 0. A new Codex session gets no credential because its id is not known yet (agent/fleet Codex launches refuse); its tick is hidden. An adoption gets `read` or `read+reply`, as the person chose. macOS and Linux hosts issue none |
+| `agents.launch.enabled` | `false` | Default-off agent launch policy switch, read afresh with `agents.enabled` by agent grant launches, `grants issue` and the launch gate; also checked for a person's scoped launch and the `launch.options.agentLaunch` offer. Agent grant launches are wired; an agent's pipe launch with no grant is refused whatever this says. Script fleet launches, `fleet.end`, `fleet.resume` and Home Assistant launches do not read it. B2 (#2172) added in-process hourly caps and request memory, which apply to agent grant launches only |
+| `agents.outbound.remote` | `false` | Whether this machine's agents may reach other machines. **Not read yet:** `false` does not stop `agent.send` reaching the account's other machines; `agentMessaging.*` above governs that |
+| `agents.outbound.allowAgentLaunchedToLaunch` | `false` | Whether a session an agent launched may itself launch. **Not read yet:** no valid value changes anything; a value that is not true or false is a section problem |
+| `agents.inbound.local.*`, `agents.inbound.remote.*` | all off | Agents on this machine, and on the account's other machines. `read`: `any`, `agent-launched` or `none` (`none`). `reply`: `forced-ask`, `agent-launched` or `none` (`none`). `gate`: `off`, `quiet` or `push` (`off`). `allowAllTargets`: `false` or `{ "workspaces": "same" or "any" }` (`false`). `coordinationGroups`: `false` or `{ "maxHours": 4 to 24, "perMemberPerDay", "perGroupPerMinute" }` (`false`). `launch`: `false` or `{ "workspaces": "approved" or [labels], "permissions": "ask", "agents": [ids], "profiles": [names], "allowAllLaunch": true or false }`, with `permissions` stated (`false`); `allowAllLaunch` (`false`) lets a grant permit `allowAll`. `inbound.remote.fromMachines`: `"any"` or a list; none by default. **Only `inbound.local.launch` is read** (by agent grant launches, `grants issue` and an agent's `launch.options`). No other key here is read yet, so `none`, `false` or an empty `fromMachines` does not stop `agent.send` |
+| `agents.resume.roles` | `[]` | **Leave unset/empty: resume is on HOLD until trusted own-lane enforcement exists** ([agent-resume.md](design/agent-resume.md)). Role names (letters, digits and hyphens, up to 64) whose recorded launch role may call `fleet.resume`; empty means off. A person's ticked launch can now mint the required depth-0 `read+reply+launch` credential, but the tick grants no lane isolation and the owner's own-lane limit is not enforced. No enabling instructions are authorized. A non-empty list also refuses a person's launch that names a `coordinatorRole` not on it |
+| `agents.inbound.exclude` | `{ "sessions": [], "workspaces": [] }` | What agent grant launches, `grants issue`, `fleet.end` and `fleet.resume` refuse to act on or for: a session, selected by its id, as caller or target, and a workspace, by its label. **Read only by** those four. `agent.send`, an agent's `launch.options`, script launches and Home Assistant launches do not read it, so an excluded session can still be sent messages. Every entry is kept, however long the list. `sessions` takes session ids only (lowercase UUIDs, 8-4-4-4-12; a title, fleet name or node id is not one): any other entry, or a value that is not a list, turns the policy off and is said, and what the `agents.enabled` row lists is then refused |
+| `agents.limits.*` | `maxDepth` 3, `conversationMessages` 20, `conversationMinutes` 60, `perPairPerMinute` 6, `perTargetPerMinute` 12 | Each can only be lowered: the default is also the ceiling, and zero, a negative, or a larger number is read as the default and said. **Not read yet:** no valid value changes anything, but zero, a negative or a larger number is a section problem, which refuses what the `agents.enabled` row lists |
+| `agents.limits.launchesPerOriginPerHour`, `launchesPerMachinePerHour`, `liveAgentLaunched`, `agentLaunchedIdleHours` | `3`, `10`, `6`, `2` | Person-set whole numbers from 1 to respective hard ceilings `60`, `60`, `60`, `24`; defaults unchanged. All four must be stated when `agents.launch.enabled` is true. Invalid, null or missing required values are reported at load and refuse what the `agents.enabled` row lists; they are never read as unlimited. Changes apply on the next gate check without restarting the agent or clearing existing hits. **The hourly caps and `liveAgentLaunched` apply to agent grant launches only,** local or received. Home Assistant launches, agent presses included, and script fleet launches are neither counted against them nor refused by them. The launch gate counts in memory. It refuses before the grant reserves a slot, so a launch the gate refuses takes no hourly or live slot and nothing from the grant's counts below, but a live-limit or hourly refusal spends one launch attempt (`launchAttemptsPerOriginPerHour`, 20 an hour by default). A launch refused or failed after the grant's reservation still counts against the grant's hourly and daily limits. The caller of a launch the gate refuses is told `policy` (or `audit-unavailable`), not the gate's reason: `rate-limited` with its retry seconds, and `live-limit`, appear on the gate's audit row. The gate's counts reset on restart. Each grant also keeps its own counts on disk, capped at no more than these values (hourly: the lower of the two hourly caps; live: `liveAgentLaunched`) and refused as `grant-exhausted`; they count per grant, not across the machine. Raising host policy never widens existing grants. `agentLaunchedIdleHours` is not read by anything that runs: nothing ends an idle agent-launched session (an invalid value is still a section problem). Time-boxed overrides of these four are a later slice |
+| `agents.fleet.workspaces` | `[]` | Workspace labels script fleet launches may use. Each must also be in `launch.workspaces` with `isolate: true`. Read by script fleet launches, afresh for each |
+| `agents.fleetLaunch.enabled` | `false` | The fleet route (a script credential with the `launch:fleet` grant, the F7 dispatcher's way to start workers). Off until the owner sets it here; never read from a wire request, and no operation an agent can call writes it. See [host-launch.md](host-launch.md), "Fleet launch caps". |
+| `agents.fleetRoleLaunch` | off | **Foundation only, not an enabled launch path.** Receiver-local ceiling for [standing role launch](design/fleet-launch-by-role.md). When present, requires all four fields: `enabled` (boolean), `livePerMachine` and `launchesPerCallerPerHour` (integers 1..60), and `leadRoles` (1..16 unique coordinator-role names). Invalid, missing, duplicate or unknown fields report a policy problem and leave it off. Unlike operational agent-launch keys, this whole object is accepted by person-only local `config set`. This setting alone grants no session authority; account-policy/kill, caller authentication and dispatch wiring remain prerequisites. |
+| `agents.limits.fleetPerHour`, `liveFleetWorkers` | `8`, `6` | Fleet launches an hour and fleet workers running at once on this machine. The owner can raise them; a number above the hard ceiling of 60 is read as 60 (one too large for a 32-bit integer is read as the default), and zero, a negative or a non-number is read as the default, never unlimited. Read afresh for each launch. |
+| `agents.limits.launchAttemptsPerOriginPerHour` | `20` | Applies to agent grant launches only. Optional: absent means 20, never read as unlimited. Person-set whole numbers from 1 to 120; malformed, null, non-integer or out-of-range values fail closed at load. Raise explicitly when more than 20 launches per origin per hour are intended. Read afresh each gate check. Distinct requests that reach the launch gate spend this separate hourly attempt budget, live-limit and hourly refusals included. A grant launch that reuses a request id with different content does not reach the gate: it answers `duplicate-id` (once the grant holds a reservation for that id) or `policy`, and spends no attempt and no launch cap. For one hour, the same principal, request id and hash returns `Duplicate` without launch permission or either counter hit. Request memory and counters are in process only and reset on restart |
+| `agents.label` | `prefix` | `prefix` or `none`. **Not read yet** |
 | `agents.links` | `[]` | Must be empty in this version |
 
-Reading `agents` fails closed. A section that is not an object, or a nested object (`issue`, `outbound`,
-`inbound`, `inbound.local`, `inbound.remote`, `inbound.exclude`, `limits`) that is not one, denies everything
-(the policy is off) and is said. A value of the wrong type or out of range takes that key's narrowest
-default, never a wider grant, and is said; an unknown key is ignored and said. A `config.json` that cannot
-be read or parsed leaves agents off. Each problem is listed with the other section problems in the log, `config show` and
-`config set`'s check. Other sections still load.
+Reading `agents` fails closed for most of what reads it; the exceptions are below. A section that is not an
+object, or a nested object (`issue`, `outbound`, `inbound`, `inbound.local`, `inbound.remote`,
+`inbound.exclude`, `limits`, `fleet`, `fleetLaunch`, `launch`, `resume`) that is not one, turns the policy off,
+as does an `inbound.exclude.sessions` that is not a list of session ids,
+and is said: what the `agents.enabled` row lists is then refused. It does **not** stop `agent.send` or Home
+Assistant launches, which carry on. Any problem reported for the section, an ignored unknown key included, also
+refuses what that row lists until it is fixed. A value of the wrong type or out of range takes that key's
+default and is said, except `fleetPerHour`, `liveFleetWorkers` and the `raise` values, which fall back with
+nothing said. An explicit `null` in a boolean, choice or whole-number key (the launch limits aside) is taken as
+its default with nothing said, except that `allowAllLaunch: null` turns the whole `inbound.local.launch` grant
+off, also with nothing said. An unknown key is ignored and said (one inside an `allowAllTargets` object is not
+said). The lists that grant keep their first 64 distinct
+entries and drop the rest with nothing said: a name past that grants nothing. The `inbound.exclude` lists keep
+every entry. The check of a person launch's `coordinatorRole`
+does not apply when the section is broken, a `resume.roles` entry is invalid, or a running host cannot read,
+parse or accept the version of `config.json`; a follow-up is tracked (`fleet.resume` is refused while the
+problem stands). A `config.json` that cannot be read or parsed leaves agents off, and agent messaging with it.
+Each problem is listed with the other section problems in the log, `config show` and `config set`'s check. Other
+sections still load.
 
 How a file that is wrong is read: one that cannot be read or parsed turns remote approval,
 launching, notifications and agent usage off and makes the host read-only ("this host's config.json has a
@@ -219,12 +453,26 @@ that is not `true` or `false`) is left out and said in the log, and any other va
 wrong turns launching off. In `homeAssistant`, any value that is wrong turns the connector off
 and is said in the log. In `devBox`, a `keepAwake` that is not `true` or `false`, or a `devBox` that
 is not an object, leaves keep-awake off; an interval that is not a whole number from 1 is 15. In
-`agentMessaging`, a `remote` that is not exactly `"off"` or `"own-account"`, an `agentMessaging`
-that is not an object, or a section without `remote` that has any problem, is off (never the default
+`agentMessaging`, a `remote` that is not exactly `"off"` or `"own-account"`, a `scope` that is not exactly `"off"` or `"same-person"` (read as off, and reported), an `agentMessaging`
+that is not an object, or a section without `remote` or `scope` that has any problem, is off (never the default
 on), and an `allowAllTargets` that is not `true` or `false` is `false`.
 An `allowAllTargetSessions` that is not a list enables no allow-all sessions; invalid entries are
-ignored and said. `config set` refuses to write any of these values. A setting
-someone may have meant as off is never read as on.
+ignored and said. `config set` refuses to write any of these values. By these rules a setting someone may have meant
+as off is not read as on; a misspelt or misplaced name is caught only as far as the next paragraphs say.
+
+A misspelt key or section turns messaging off, and every `agentMessaging` flag with it, whatever
+else the file says, and is reported:
+
+- a key in `agentMessaging` other than the seven `agentMessaging.*` keys in the table above
+  (names are case-sensitive: `enabled` and `Remote` are unknown);
+- any other top-level name that, ignoring case, spaces and punctuation, contains `messag` or is at
+  most two single-character edits from `agentMessaging`, even beside a correct section.
+
+A top-level name further from it than that is ignored without a report, and one nested in another section leaves messaging on
+(`agents.agentMessaging` is only reported as an unknown `agents` key). A newer host's new key reads as off on an older one. While
+such a name is in the file, `config set` and `unset`, `workspace add` and `remove` and `ha on` and `off` write nothing; grant
+and script fleet launches, `grants issue`, `fleet.end` and `fleet.resume` are refused (`scripts grant-fleet` is not); a lite
+kill is [held](protocol/agent-lite.md#turn-it-off); and the app's off writes nothing, as the scope already reads off. Fix by hand, then set off if meant.
 
 An unreadable, invalid or newer-schema file also turns relay load sharing off. A `load` that
 is not an object, or `load.enabled` that is neither boolean nor null, reports a configuration
@@ -506,9 +754,21 @@ The command does not create profiles or load identity, configuration or session 
 It is a metadata read, **not a chain-integrity verdict**. A malformed complete record,
 unsupported major version or read failure returns nonzero with a content-free error;
 earlier output may be partial. An incomplete final JSON prefix is ignored with a warning.
+
+`agent-bridge-host sends list [--since <ISO timestamp with explicit offset or Z>]
+[--json] [--profile <name>]` reports retained `agent.send` records and per-outcome
+counts through the same read-only audit reader. The start time is inclusive.
+Counts are audit records, not unique messages: an attempt and its terminal outcome
+can share a request ID. Records expose only Pacific time, direction, request,
+principal, target and outcome, never message text, reasons or unknown fields.
+Text output shows counts followed by JSON metadata lines; `--json` returns one
+object with `complete`, `counts` and `records`. Missing profiles give empty results
+without creating anything. Malformed files fail without a report; incomplete-log
+warnings mark the report incomplete and return exit 1. This is not a
+chain-integrity verdict or proof of delivery beyond the recorded outcomes.
 Archive, durable chain heads and pruning changes remain separate #1401 A6 slices.
 Optional `gate` metadata is versioned and allow-listed by the same reader. Its host-only
-ids, sequence, route, actor kind and bounded reason code contain no action text or hashes.
+ids, sequence, route, actor kind and bounded reason code contain no action text or hashes. A person's `session.launch` rows may also carry `coordinatorRole`, the plain role name the person gave the session (agent-resume.md); no other row can.
 The internal per-run projection reports observed totals and incomplete evidence, never
 a qualifying run or retirement verdict; it creates no profile, writer or lock.
 An unterminated final record also warns on stderr. A malformed record stops the read:
@@ -544,9 +804,13 @@ returns false and the audited action is refused until the next day. A future-dat
 stepped back) does not count toward the size. Age pruning never trusts a clock that has jumped ahead of the newest earlier
 file, and size pruning stops at a file it cannot delete. A line torn by a crash is not joined to
 the next event. An unwritable log (a read-only folder, a full disk) refuses the action being
-audited, as the #1401 row in design/agent-launch-scope.md requires: the log says so once in the
-host log and again when writing resumes, and the caller must refuse and release any slot when the
-write returns false.
+audited, as the #1401 row in design/agent-launch-scope.md requires. The host log records
+the exception message and HResult for each failed IO append-open attempt and final IO refusal;
+other failures are reported once until writing resumes. Opening the daily append stream retries
+only sharing/lock contention, at most three attempts with two 25 ms waits (50 ms total).
+Writes, flushes and head updates are never retried: an IO failure may follow durable bytes.
+The host log reports recovery, and the caller must refuse and release any slot when the write
+returns false. No message text, prompt text or credential is included in these diagnostics.
 
 At the machine, a person can run `agent-bridge-host audit archive [--profile <name>]`.
 It holds the audit folder's exclusive lock, verifies both streams and their durable heads,
@@ -599,9 +863,12 @@ agent-bridge-host workspace remove Bridge
 ```
 
 `add` refuses a folder that does not exist, a system folder, one already approved, a label in
-use, and `--isolate` outside a git repository. Every command takes `--profile <name>`.
+use, a 65th folder, a folder not on one of this machine's fixed drives (Windows: a network
+share, a removable or optical drive; folders approved before this are not removed), and `--isolate` outside a git repository. The check is one function
+(`WorkspaceApproval`) with one closed code per refusal, so a later in-app Add folder can ask the
+same check. Every command takes `--profile <name>`.
 
-`workspace add` and `remove`, `config set` and `unset`, `ha token set` and `clear`,
+`workspace add` and `remove`, `config set` and `unset`, `ha off` and `ha on`, `ha token set` and `clear`,
 `sign-in`, `scripts add|revoke` and `host-sign init` are for a person. They refuse to run
 (exit code 4) inside an agent session: when
 anything they run inside is an agent CLI (`copilot`, `claude`, `codex`, `agency`, or Node or Bun
