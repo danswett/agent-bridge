@@ -1030,6 +1030,19 @@ suites:
     where: ci.yml light
     status: exists
 
+  - id: playwright-browser-cache
+    validation_plan: native
+    kind: packaging
+    ring: 2
+    select: affected
+    platforms: [linux-x64]
+    runner: hosted
+    triggers: [.github/workflows/playwright-browser-cache.yml, pwa/package-lock.json, spikes/s2-noise-interop/package-lock.json, spikes/s4-relay/package-lock.json]
+    # Main-only cache priming, not a required check; FULL's misses still install normally.
+    command: see playwright-browser-cache.yml (main push only; exact-key browser bundle for FULL)
+    where: playwright-browser-cache.yml browsers
+    status: exists
+
   - id: pwa-pages
     validation_plan: native
     kind: packaging
