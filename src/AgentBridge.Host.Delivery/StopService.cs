@@ -198,7 +198,12 @@ public sealed class StopService : ISessionStopper
             // Another press is ending it already.
             if (session.Status == SessionStatus.Ending) { return Busy(); }
 
-            if (fleetRecovery && !Recoverable(session)) { return new(StopOutcome.Confirm, "person-required"); }
+            if (fleetRecovery)
+            {
+                if (source.GetForStop(session.Id) is not { } recovery || !Recoverable(recovery))
+                { return new(StopOutcome.Confirm, "person-required"); }
+                session = recovery;
+            }
             if (ConfirmationHint(session, unaged: !personConfirmation, recovery: fleetRecovery) is { } doing)
             {
                 if (!personConfirmation) { return new(StopOutcome.Confirm, "person-required"); }
@@ -306,7 +311,8 @@ public sealed class StopService : ISessionStopper
             {
                 if (probe.Active() is { } active) { return Refused(active); }
                 // Read before the session is shown as ending, which would hide its own status.
-                if (source.GetForDelivery(session.Id) is not { } now) { return Stale("the session has ended"); }
+                if ((fleetRecovery ? source.GetForStop(session.Id) : source.GetForDelivery(session.Id)) is not { } now)
+                { return Stale("the session has ended"); }
                 // Typed words would answer a question, and Enter accept it: a session that is
                 // asking anything, or whose launch here has not seen its window ready, is
                 // terminated without them.
@@ -435,8 +441,9 @@ public sealed class StopService : ISessionStopper
         return session.Question is not null || notReady is not null || CopilotAsking(session);
     }
 
-    internal static bool Recoverable(Session session) => session.Status is SessionStatus.Idle or SessionStatus.Working
-        && session.Attention?.Kind is AttentionKind.Error or AttentionKind.NotResponding;
+    internal static bool Recoverable(Session session) => session.Status is SessionStatus.Idle or SessionStatus.Working or SessionStatus.Errored
+        && (session.Attention?.Kind is AttentionKind.Error or AttentionKind.NotResponding
+            || session.Attention is null && session.Question is null && session.QueueDeferral?.LaneError is not null);
 
     string? ConfirmationHint(Session session, bool? asking = null, bool unaged = false, bool recovery = false) =>
         Doing(session, unaged, recovery && Recoverable(session)) ?? ((asking ?? MayBeAsking(session, out _)) ? "this session may be asking a question" : null);

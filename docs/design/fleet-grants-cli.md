@@ -71,6 +71,12 @@ the holds, even if a final fence suppresses all typing. Holds may then persist
 without a process action; they are not rolled back because an earlier uncertain
 recovery may already depend on them.
 
+Errored sessions with error/not-responding attention and locally lane-parked idle
+or working sessions use this same recovery gate. Stop reads include the live local
+lane error without replacing discovered questions or changing delivery eligibility;
+clearing that error fences further recovery immediately. Roster `errored` and
+`parked` states remain discoverable, but roster state alone never authorizes an end.
+
 ## Request ids
 
 - `--request` is a UUID the **caller generates fresh for each new operation**.
