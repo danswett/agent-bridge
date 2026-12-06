@@ -67,22 +67,19 @@ public sealed class RosterSideReadCensusTests
     }
 
     [Theory]
-    [InlineData("RandomAccess.Read(handle, buffer, 0);", "RandomAccess.Read")]
-    [InlineData("RandomAccess.ReadAsync(handle, buffer, 0);", "RandomAccess.ReadAsync")]
-    [InlineData("RandomAccess.GetLength(handle);", "RandomAccess.GetLength")]
-    [InlineData("File.ResolveLinkTarget(\"session\", true);", "File.ResolveLinkTarget")]
-    [InlineData("Directory.ResolveLinkTarget(\"session\", true);", "Directory.ResolveLinkTarget")]
-    [InlineData("info.ResolveLinkTarget(true);", "FileSystemInfo.ResolveLinkTarget")]
-    [InlineData("request(\"session.get\", null);", "wire:session.get")]
-    [InlineData("request.Invoke(\"session.get\", null);", "wire:session.get")]
-    [InlineData("request?.Invoke(\"session.get\", null);", "wire:session.get")]
-    [InlineData("endpointRequest(1, \"session.get\", null);", "wire:session.get")]
-    [InlineData("channel.CallAsync(\"session.get\", null);", "wire:session.get")]
+    [InlineData("RandomAccess.Read(handle, buffer, 0);", "RandomAccess.Read"), InlineData("RandomAccess.ReadAsync(handle, buffer, 0);", "RandomAccess.ReadAsync"), InlineData("RandomAccess.GetLength(handle);", "RandomAccess.GetLength")]
+    [InlineData("File.ResolveLinkTarget(\"session\", true);", "File.ResolveLinkTarget"), InlineData("Directory.ResolveLinkTarget(\"session\", true);", "Directory.ResolveLinkTarget"), InlineData("info.ResolveLinkTarget(true);", "FileSystemInfo.ResolveLinkTarget")]
+    [InlineData("request(\"session.get\", null);", "wire:session.get"), InlineData("request.Invoke(\"session.get\", null);", "wire:session.get"), InlineData("request?.Invoke(\"session.get\", null);", "wire:session.get")]
+    [InlineData("endpointRequest(1, \"session.get\", null);", "wire:session.get"), InlineData("channel.CallAsync(\"session.get\", null);", "wire:session.get")]
     [InlineData("Func<string, object, Task<System.Text.Json.JsonElement>> read = channel.RequestAsync;", "wire:<indirect>")]
+    [InlineData("ReadSession();", "unresolved:ReadSession"), InlineData("Action read = ReadSession;", "unresolved:ReadSession"), InlineData("Task.Run(ReadSession);", "unresolved:ReadSession"), InlineData("object o = ReadSession;", "unresolved:ReadSession")]
+    [InlineData("System.Text.Json.JsonDocument.ParseAsync(stream);", "JsonDocument.ParseAsync"), InlineData("System.Text.Json.JsonSerializer.Deserialize<object>(stream);", "JsonSerializer.Deserialize")]
+    [InlineData("watcher.Changed += (_, _) => { };", "FileSystemWatcher.Changed"), InlineData("_ = change.FullPath;", "FileSystemEventArgs.FullPath"), InlineData("watcher.WaitForChanged(WatcherChangeTypes.All);", "FileSystemWatcher.WaitForChanged")]
+    [InlineData("reader.Peek();", "StreamReader.Peek"), InlineData("stream.BeginRead(buffer, 0, 1, null, null);", "Stream.BeginRead"), InlineData("stream.EndRead(null!);", "Stream.EndRead"), InlineData("new BinaryReader(stream).PeekChar();", "BinaryReader.PeekChar")]
     public void Supplied_handles_link_metadata_and_request_delegates_cannot_hide_an_added_read(string body, string api)
     {
         string[] Read(string calls) => Census([("src/Probe.cs",
-            "using System; using System.IO; using System.Threading.Tasks; class Probe { void Decide(Microsoft.Win32.SafeHandles.SafeFileHandle handle, byte[] buffer, FileInfo info, Func<string, object, Task<System.Text.Json.JsonElement>> request, Func<int, string, object, Task<System.Text.Json.JsonElement>> endpointRequest, Channel channel) { " + calls +
+            "using System; using System.IO; using System.Threading.Tasks; class Probe : Sdk.Client { void Decide(Microsoft.Win32.SafeHandles.SafeFileHandle handle, byte[] buffer, FileInfo info, Func<string, object, Task<System.Text.Json.JsonElement>> request, Func<int, string, object, Task<System.Text.Json.JsonElement>> endpointRequest, Channel channel, Stream stream, StreamReader reader, FileSystemWatcher watcher, FileSystemEventArgs change) { " + calls +
             " } } class Channel { public Task<System.Text.Json.JsonElement> RequestAsync(string op, object data) => null!; } static class Extensions { public static Task<System.Text.Json.JsonElement> CallAsync(this Channel channel, string op, object data) => null!; }")]);
         Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x1"], Read(body));
         Assert.Equal(["src/Probe.cs::Probe.Decide::" + api + " x2"], Read("{ " + body + " } { " + body + " }"));
@@ -109,6 +106,7 @@ public sealed class RosterSideReadCensusTests
                     _ = new System.Net.Http.HttpClient().GetStringAsync("https://example.invalid");
                     _ = System.Net.Http.Json.HttpClientJsonExtensions.GetFromJsonAsync<object>(new System.Net.Http.HttpClient(), "https://example.invalid");
                     System.Console.WriteLine("load");
+                    System.Text.Json.JsonDocument.Parse("{}"); System.Text.Json.JsonSerializer.Serialize(new System.IO.MemoryStream(), 1); // Non-stream parses and writes are not reads.
                     Observe(null!);
             #if AGENT_BRIDGE_HOSTW
                     IO.ReadAllText("hostw.json");
@@ -123,21 +121,15 @@ public sealed class RosterSideReadCensusTests
                 void Observe(AgentBridge.HomeAssistant.IHomeAssistant ha) { ha.WatchAsync(); ha.PublishAsync(); }
             }
             namespace AgentBridge.HomeAssistant { interface IHomeAssistant { void WatchAsync(); void PublishAsync(); } }
+            class Reader : System.IO.StreamReader { public Reader(string path) : base(path) { } }
+            class Primary(string path) : System.IO.StreamReader(path);
             """)]);
         Assert.Equal([
-            "src/Probe.cs::Probe.Decide::File.ReadAllText x3",
-            "src/Probe.cs::Probe.Decide::FileSystemInfo.LastWriteTimeUtc x1",
-            "src/Probe.cs::Probe.Decide::HttpClient.GetStringAsync x1",
-            "src/Probe.cs::Probe.Decide::HttpClientJsonExtensions.GetFromJsonAsync x1",
-            "src/Probe.cs::Probe.Decide::Process.GetProcesses x1",
-            "src/Probe.cs::Probe.Decide::file-open x1",
-            "src/Probe.cs::Probe.Decide::open:ProcessStartInfo x1",
-            "src/Probe.cs::Probe.Decide::wire:<indirect> x1",
-            "src/Probe.cs::Probe.Decide::wire:new.session.probe x1",
-            "src/Probe.cs::Probe.Decide::wire:session.get x2",
-            "src/Probe.cs::Probe.Decide::wire:sessions.subscribe x1",
-            "src/Probe.cs::Probe.Decide::wire:usage.get x1",
-            "src/Probe.cs::Probe.Observe::IHomeAssistant.WatchAsync x1"], rows);
+            "src/Probe.cs::Primary..ctor::file-open x1", "src/Probe.cs::Probe.Decide::File.ReadAllText x3", "src/Probe.cs::Probe.Decide::FileSystemInfo.LastWriteTimeUtc x1",
+            "src/Probe.cs::Probe.Decide::HttpClient.GetStringAsync x1", "src/Probe.cs::Probe.Decide::HttpClientJsonExtensions.GetFromJsonAsync x1", "src/Probe.cs::Probe.Decide::Process.GetProcesses x1",
+            "src/Probe.cs::Probe.Decide::file-open x1", "src/Probe.cs::Probe.Decide::open:ProcessStartInfo x1", "src/Probe.cs::Probe.Decide::wire:<indirect> x1",
+            "src/Probe.cs::Probe.Decide::wire:new.session.probe x1", "src/Probe.cs::Probe.Decide::wire:session.get x2", "src/Probe.cs::Probe.Decide::wire:sessions.subscribe x1",
+            "src/Probe.cs::Probe.Decide::wire:usage.get x1", "src/Probe.cs::Probe.Observe::IHomeAssistant.WatchAsync x1", "src/Probe.cs::Reader..ctor::file-open x1"], rows);
     }
 
     static string[] Census((string Path, string Text)[] files)
@@ -180,7 +172,8 @@ public sealed class RosterSideReadCensusTests
                         if (binding.Symbol is null && binding.CandidateSymbols.IsEmpty)
                         {
                             var receiver = node switch { MemberAccessExpressionSyntax access => access.Expression, MemberBindingExpressionSyntax => node.Ancestors().OfType<ConditionalAccessExpressionSyntax>().First().Expression, _ => null };
-                            var readName = node switch { MemberAccessExpressionSyntax access => access.Name.Identifier.ValueText, MemberBindingExpressionSyntax access => access.Name.Identifier.ValueText, _ => "" };
+                            // Unbound bare names used as calls, arguments or method groups can be hidden reads too.
+                            var readName = node switch { MemberAccessExpressionSyntax access => access.Name.Identifier.ValueText, MemberBindingExpressionSyntax access => access.Name.Identifier.ValueText, SimpleNameSyntax simple when simple.Parent is InvocationExpressionSyntax && simple.Identifier.ValueText != "nameof" || simple.Parent is ArgumentSyntax { Parent.Parent: not InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } } } || model.GetTypeInfo(simple).ConvertedType is { TypeKind: TypeKind.Delegate } or { SpecialType: SpecialType.System_Object or SpecialType.System_Delegate or SpecialType.System_MulticastDelegate } => simple.Identifier.ValueText, _ => "" };
                             var kind = receiver is null ? TypeKind.Unknown : model.GetTypeInfo(receiver).Type?.TypeKind;
                             if (kind == TypeKind.Dynamic || readName.Length > 0 && readName is not ("GetType" or "GetHashCode" or "Equals" or "ToString"))
                                 Add(node, "unresolved:" + readName);
@@ -193,15 +186,19 @@ public sealed class RosterSideReadCensusTests
                                 SourceReads.Contains(member.Name))
                                 Add(node, "ISessionSource." + member.Name);
                             else if (type?.ToDisplayString() is "System.IO.File" or "System.IO.Directory" or "System.IO.FileInfo" or "System.IO.DirectoryInfo" or "System.IO.FileSystemInfo" or "System.IO.RandomAccess" or
-                                "System.IO.Stream" or "System.IO.FileStream" or "System.IO.TextReader" or "System.IO.StreamReader" or "System.IO.BinaryReader" ||
+                                "System.IO.Stream" or "System.IO.FileStream" or "System.IO.TextReader" or "System.IO.StreamReader" or "System.IO.BinaryReader" or
+                                "System.IO.FileSystemWatcher" or "System.IO.FileSystemEventArgs" or "System.IO.RenamedEventArgs" ||
                                 type?.BaseType?.ToDisplayString() is "System.IO.Stream" or "System.IO.TextReader")
                             {
-                                if (member.Name.StartsWith("Read", StringComparison.Ordinal) ||
-                                    member.Name.StartsWith("Enumerate", StringComparison.Ordinal) ||
-                                    member.Name.StartsWith("Get", StringComparison.Ordinal) ||
-                                    member is IPropertySymbol || member.Name is "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenText" or "OpenHandle" or "Exists" or "Refresh" or "ResolveLinkTarget")
+                                if (member.Name.Contains("Read", StringComparison.Ordinal) || member.Name.StartsWith("Enumerate", StringComparison.Ordinal) ||
+                                    member.Name.StartsWith("Get", StringComparison.Ordinal) || member is IPropertySymbol or IEventSymbol ||
+                                    member.Name.StartsWith("Peek", StringComparison.Ordinal) || member.Name is "WaitForChanged" or "CopyTo" or "CopyToAsync" or "OpenRead" or "Open" or "OpenText" or "OpenHandle" or "Exists" or "Refresh" or "ResolveLinkTarget")
                                     Add(node, type.Name + "." + member.Name);
                             }
+                            else if (member is IMethodSymbol json && !json.Name.StartsWith("Serialize", StringComparison.Ordinal) &&
+                                json.ContainingNamespace.ToDisplayString().StartsWith("System.Text.Json", StringComparison.Ordinal) &&
+                                json.Parameters.Any(parameter => parameter.Type.ToDisplayString() == "System.IO.Stream"))
+                                Add(node, type!.Name + "." + member.Name);
                             else if (type is not null && (type.ToDisplayString() == "AgentBridge.HomeAssistant.IHomeAssistant" ||
                                 type.AllInterfaces.Any(i => i.ToDisplayString() == "AgentBridge.HomeAssistant.IHomeAssistant")) &&
                                 member is IMethodSymbol or IPropertySymbol &&
@@ -220,7 +217,8 @@ public sealed class RosterSideReadCensusTests
                                 Add(node, "Path.Exists");
                         }
                     }
-                    if (node is BaseObjectCreationExpressionSyntax creation && model.GetTypeInfo(creation).Type is { } createdType)
+                    // Derived readers open through base(...) chaining, not `new`.
+                    if (node switch { BaseObjectCreationExpressionSyntax => model.GetTypeInfo(node).Type, PrimaryConstructorBaseTypeSyntax primary => model.GetTypeInfo(primary.Type).Type, ConstructorInitializerSyntax => model.GetSymbolInfo(node).Symbol?.ContainingType, _ => null } is { } createdType)
                     {
                         if (createdType.ToDisplayString() is "System.IO.FileStream" or "System.IO.StreamReader") { Add(node, "file-open"); }
                         else if (createdType.ToDisplayString() == "System.Diagnostics.ProcessStartInfo") { Add(node, "open:ProcessStartInfo"); }
@@ -252,11 +250,11 @@ public sealed class RosterSideReadCensusTests
                 void Add(SyntaxNode node, string api)
                 {
                     var owner = node.Ancestors().OfType<BaseTypeDeclarationSyntax>().FirstOrDefault()?.Identifier.ValueText ?? "Program";
-                    var member = node.Ancestors().FirstOrDefault(n => n is MemberDeclarationSyntax and not BaseTypeDeclarationSyntax);
+                    var member = node.Ancestors().FirstOrDefault(n => n is BaseListSyntax or MemberDeclarationSyntax and not BaseTypeDeclarationSyntax);
                     var name = member switch
                     {
                         MethodDeclarationSyntax method => method.Identifier.ValueText,
-                        ConstructorDeclarationSyntax => ".ctor",
+                        ConstructorDeclarationSyntax or BaseListSyntax => ".ctor",
                         PropertyDeclarationSyntax property => property.Identifier.ValueText,
                         FieldDeclarationSyntax field => field.Declaration.Variables.First().Identifier.ValueText,
                         _ => "<top-level>"
