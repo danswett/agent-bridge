@@ -22,6 +22,10 @@ public sealed class FleetHostBuildTests
     [InlineData("0.1.10001.0+commit", false, true)]
     [InlineData("0.1.10000.0-preview", false, false)]
     [InlineData(null, false, true)]
+    [InlineData("unavailable", false, true)]
+    [InlineData("publishing", false, true)]
+    [InlineData("account-changed", false, false)]
+    [InlineData("off", false, false)]
     [InlineData("0.1.9999.0", true, true)]
     [InlineData("0.1.10000.0", false, false)]
     public async Task Placement_skips_old_builds_and_rechecks_the_selected_host_build(string? version, bool stale, bool peerSelected)
@@ -33,6 +37,8 @@ public sealed class FleetHostBuildTests
         var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
         var link = new Link();
         var roster = new Roster(version, stale, now, downgrade: version == Minimum && !peerSelected);
+        var authorityRefusal = version is "account-changed" or "off";
+        var unknown = stale || version is null or "unavailable" or "publishing";
         var sends = new List<string>();
         var logs = new List<string>();
         var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
@@ -45,19 +51,23 @@ public sealed class FleetHostBuildTests
             }, log: logs.Add)
         { BuildRoster = roster, MinimumHostVersion = Minimum };
         var receipt = await adapter.RunAsync(caller, input);
-        if (roster.Downgrade)
+        if (authorityRefusal)
+        {
+            Assert.Empty(sends); Assert.Equal("unavailable", receipt.Reason); Assert.Null(receipt.Target);
+        }
+        else if (roster.Downgrade)
         {
             Assert.Empty(sends); Assert.Equal("policy", receipt.Reason); Assert.Equal(Peer, receipt.Target);
         }
         else { Assert.Equal(peerSelected ? Peer : Self, Assert.Single(sends)); }
-        if (!peerSelected || version is null || stale)
+        if (!authorityRefusal && (!peerSelected || unknown))
         {
             var warning = Assert.Single(logs, l => l.Contains(Peer) && l.Contains(Minimum));
-            Assert.Contains(stale || version is null ? "unknown" : roster.Downgrade ? "0.1.9999.0" : version, warning);
+            Assert.Contains(unknown ? "unknown" : roster.Downgrade ? "0.1.9999.0" : version!, warning);
             Assert.Contains(Minimum, receipt.PlacementReason);
         }
         Assert.True(Assert.Single(LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!.All()).Finished);
-        Assert.Equal(roster.Downgrade ? 1 : peerSelected ? 2 : 0, link.Reads);
+        Assert.Equal(authorityRefusal ? 0 : roster.Downgrade ? 1 : peerSelected ? 2 : 0, link.Reads);
     }
 
     static FleetPlacementCandidate Candidate(string id, double queue = 0) => new(id,
@@ -93,11 +103,21 @@ public sealed class FleetHostBuildTests
         public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<FleetMachine>>([]);
         public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
         {
+            if (version is "unavailable" or "publishing" or "off")
+            {
+                throw new InvalidOperationException(version switch
+                {
+                    "unavailable" => "refused: local fleet registry unavailable: not-ready",
+                    "publishing" => "refused: local fleet registry update is still being published",
+                    _ => "refused: off: own-account messaging is off or killed"
+                });
+            }
             var observed = downgrade && ++reads > 1 ? "0.1.9999.0" : version;
             FleetMachine Machine(string id, string? build, bool old = false) => new(id, true, [], Name: "fake-host",
                 HasRegistryRecord: true, Order: ("1234567890abcdef", 1, now))
             { Health = build is null ? null : new(new(build, old ? now.AddMinutes(-2) : now), null) };
-            return Task.FromResult(new FleetRosterSnapshot("fixture-account", [Machine(Self, Minimum), Machine(Peer, observed, stale)]));
+            return Task.FromResult(new FleetRosterSnapshot(version == "account-changed" ? "wrong-account" : "fixture-account",
+                [Machine(Self, Minimum), Machine(Peer, observed, stale)]));
         }
     }
 }

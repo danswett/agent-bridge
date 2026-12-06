@@ -145,10 +145,19 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             {
                 if (BuildRoster is null) { return null; }
                 using var fresh = RegistryReads.Scope(true);
-                var snapshot = await BuildRoster.ReadScopedAsync(deadline.Token);
-                if (snapshot.FleetScope != account) { throw new InvalidOperationException("fleet build roster changed account"); }
-                return (Dictionary<string, FleetHostBuild>)snapshot.CompleteRead(() => snapshot.Machines
-                    .ToDictionary(m => m.Id, m => FleetHostBuild.Read(m, MinimumHostVersion, time.GetUtcNow()), StringComparer.Ordinal));
+                try
+                {
+                    var snapshot = await BuildRoster.ReadScopedAsync(deadline.Token);
+                    if (snapshot.FleetScope != account) { throw new InvalidOperationException("fleet build roster changed account"); }
+                    return (Dictionary<string, FleetHostBuild>)snapshot.CompleteRead(() => snapshot.Machines
+                        .ToDictionary(m => m.Id, m => FleetHostBuild.Read(m, MinimumHostVersion, time.GetUtcNow()), StringComparer.Ordinal));
+                }
+                catch (InvalidOperationException e) when (e.Message.StartsWith("refused: local fleet registry unavailable: ", StringComparison.Ordinal)
+                    || e.Message == "refused: local fleet registry update is still being published")
+                {
+                    log?.Invoke("fleet placement: build registry unavailable; remote builds unknown");
+                    return new(StringComparer.Ordinal);
+                }
             }
             string? buildWarning = null;
             var reported = new HashSet<string>(StringComparer.Ordinal);
@@ -195,6 +204,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (target is null) { requests.Refuse(key, "target-offline"); return Refuse("target-offline"); }
             if (!Compatible(target, await ReadBuilds()))
             { placement = buildWarning; return Refuse("policy"); }
+            placement = buildWarning ?? choice.Reason;
             var fresh = await Observe(target);
             if (!ReferenceEquals(roster, link.AuthenticatedPresence)) { return Refuse("target-offline"); }
             if (!Current() || fresh.DeviceId != target

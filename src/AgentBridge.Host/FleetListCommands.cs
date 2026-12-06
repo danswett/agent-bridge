@@ -11,8 +11,12 @@ public static class FleetListCommands
     public const string Usage = "agent-bridge-host fleet list [--json] [--profile <name>]";
     internal sealed record Snapshot(List<JsonElement> Sessions, List<JsonElement> Machines);
 
-    public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
-        Func<LocalEndpoint, Task<LocalChannel>>? connect = null)
+    public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
+        Func<LocalEndpoint, Task<LocalChannel>>? connect = null) =>
+        RunAsync(args, root, output, error, connect, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"));
+
+    internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
+        Func<LocalEndpoint, Task<LocalChannel>>? connect, string? token)
     {
         var rest = args.ToList();
         var p = rest.IndexOf("--profile");
@@ -25,8 +29,8 @@ public static class FleetListCommands
         {
             var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
             await using var channel = await (connect is null ? LocalClient.ConnectAsync(endpoint) : connect(endpoint));
-            return await ExecuteAsync(rest, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"),
-                async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync()) : await channel.CallAsync(op, data));
+            return await ExecuteAsync(rest, output, error, token,
+                async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync(), ProtocolJson.Options) : await channel.CallAsync(op, data));
         }
         catch (Exception e) when (SessionsFindCommands.Failure(e))
         { return SessionsFindCommands.Report("connect", e, rest.Contains("--json"), output, error, "fleet list"); }

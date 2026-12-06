@@ -76,6 +76,9 @@ becomes outdated is refused without replacement. The source host's executing
 build is known directly. Missing, stale or unverifiable build evidence is
 explicitly `unknown`, with a warning, not invented compatibility or authority.
 Warnings name the exact host ID, observed version (or `unknown`) and minimum in
-the host log and `placementReason`. Existing grants, trust, capacity, freshness
+the host log; `placementReason` retains one bounded warning. A registry that is
+not ready or is publishing an update also warns that remote builds are unknown;
+account, connection, membership and kill-switch refusals are never downgraded.
+Existing grants, trust, capacity, freshness
 and uncertainty gates still apply. No roster, probe or launch wire fields change;
 this does not update or restart any live host.
