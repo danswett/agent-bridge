@@ -626,13 +626,18 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      headroom. Local planning/offline dpkg install, browser downloads, setup and tests are
      outside these network retry budgets; dpkg is deliberately not wrapped in the network
      timeout. These fakes establish bounds/branches, not hosted cold-run success.
-     To prove that fallback once without waiting for a slow mirror, make a new commit of its own on a throwaway branch from `main` (an empty one,
-     `git commit --allow-empty`, with the usual trailers), push the branch, never open a pull
-     request at that commit, and run
-     `gh workflow run full.yml --ref <branch> -f force-apt-fallback=true` (the run tests that branch's tip: no input names a commit)
+     To prove that fallback once without waiting for a slow mirror, run it at a commit `main` already proved: FULL tests a commit only
+     with a successful FAST push run on `main` at that exact commit (the `trigger` job's commit step, for a run by hand too), so a throwaway
+     branch's own new commit never reaches `pwa-ui`. Take an older `main` commit, never `main`'s head, whose FAST push run succeeded
+     (the newest `headSha` from `gh run list --workflow ci.yml --branch main --event push --status success --json headSha` that is not
+     `main`'s head) and that is no open pull request's head; `--ref` runs that commit's own `full.yml`, so it must already have this
+     input (wait for `main` to move past the commit that added it); push a throwaway branch at exactly that commit, with no commit of its own
+     (`git push origin <sha>:refs/heads/<branch>`), never open a pull request from it, and run
+     `gh workflow run full.yml --ref <branch> -f force-apt-fallback=true` (the run tests that branch's tip: no input names a commit;
+     Pages, the release train and `full-red` read only FULL runs on `main`, so a run on the branch is none of theirs)
      (`pwa-ui` moved to `full.yml` in S2 piece 5c, #4104; `full.yml`'s dispatch takes this one boolean and no commit input, #4254). Its `trigger` job fails any
-     run by hand, before a job runs, that asks for the fallback on `main` or a tag, or on `main`'s
-     head or any open pull request's, and one that does not ask for it unless it is on the `main` ref: its checks, `full-gate` among them,
+     run by hand, before a job runs, that asks for the fallback on `main` or a tag, or at `main`'s
+     head or any open pull request's, or at a commit without that FAST run, and one that does not ask for it unless it is on the `main` ref: its checks, `full-gate` among them,
      land on the commit, and the merge rule reads the latest run per head, so on a pull
      request's head they would stand in for its own run. One started there by mistake still
      leaves a failed CI run on that head, and since the merge rule takes the newest run,

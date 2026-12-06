@@ -234,33 +234,41 @@ public class FullWorkflowTests
         Assert.Equal("${{ github.event_name == 'workflow_dispatch' && inputs.force-apt-fallback }}", Scalar(ui["with"], "force-apt-fallback"));
     }
 
-    // The guard step, run for real under bash with a stub gh: a run by hand without the flag is on main; with it, on a branch's own new commit that is neither main's head nor an open pull request's.
-    static (int Code, string Output) RunGuard(string force, string refName, string sha, string mainHead, string openPrHeads = "")
+    // The guard step, run for real under bash with a stub gh: a run by hand without the flag is on main; with it, on a branch at a commit that is neither main's head nor an open pull request's.
+    // With fastRun, the trigger's commit step runs after it, as in the job, and the stub answers its FAST lookup with that line (empty: no such run, as the API's jq select gives).
+    static (int Code, string Output) RunGuard(string force, string refName, string sha, string mainHead, string openPrHeads = "", bool mainFails = false, bool pullsFail = false, string? fastRun = null)
     {
         var bash = OperatingSystem.IsWindows() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "/bin/bash";
-        var step = ((YamlSequenceNode)((YamlMappingNode)Jobs("full.yml")["trigger"])["steps"]).Children.OfType<YamlMappingNode>()
-            .Single(s => s.Children.ContainsKey("name") && Scalar(s, "name").StartsWith("A run by hand is", StringComparison.Ordinal));
+        var steps = ((YamlSequenceNode)((YamlMappingNode)Jobs("full.yml")["trigger"])["steps"]).Children.OfType<YamlMappingNode>().ToList();
+        var guard = steps.Single(s => s.Children.ContainsKey("name") && Scalar(s, "name").StartsWith("A run by hand is", StringComparison.Ordinal));
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"guard-{Guid.NewGuid():N}")).FullName;
-        var script = "gh() { case \"$*\" in *git/ref/heads/main*) echo \"$MAIN\";; *pulls*) printf '%s\\n' $PR_HEADS;; esac; }\n" + Scalar(step, "run");
+        // A failed request exits nonzero with no output, the way gh does, so a missing `|| fail` would let an empty answer through.
+        var stub = "gh() { case \"$*\" in *git/ref/heads/main*) [ -z \"$MAIN_FAILS\" ] || return 1; echo \"$MAIN\";; *pulls*) [ -z \"$PULLS_FAIL\" ] || return 1; printf '%s\\n' $PR_HEADS;;"
+            + " *ci.yml/runs*) if [ -n \"$FAST\" ]; then printf '%s\\n' \"$FAST\"; fi;; esac; }\n";
+        var script = fastRun is null ? stub + Scalar(guard, "run")
+            : stub + "(\n" + Scalar(guard, "run") + "\n) || exit $?\n(\n" + Scalar(steps.Single(s => s.Children.ContainsKey("id") && Scalar(s, "id") == "commit"), "run") + "\n)";
         var start = new System.Diagnostics.ProcessStartInfo(bash, ["-c", script]) { RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (var (key, value) in new[] { ("FORCE", force), ("REF", refName), ("SHA", sha), ("REPO", "o/r"), ("GH_TOKEN", "x"), ("MAIN", mainHead), ("PR_HEADS", openPrHeads), ("RUNNER_TEMP", dir) })
+        foreach (var (key, value) in new[] { ("FORCE", force), ("REF", refName), ("SHA", sha), ("REPO", "danswett/agent-bridge"), ("GH_TOKEN", "x"), ("MAIN", mainHead), ("PR_HEADS", openPrHeads),
+                     ("MAIN_FAILS", mainFails ? "1" : ""), ("PULLS_FAIL", pullsFail ? "1" : ""), ("FAST", fastRun ?? ""), ("RUNNER_TEMP", dir),
+                     ("EVENT", "workflow_dispatch"), ("REF_SHA", sha), ("GITHUB_OUTPUT", Path.Combine(dir, "out")), ("GITHUB_STEP_SUMMARY", Path.Combine(dir, "summary")) })
             start.Environment[key] = value;
         using var p = System.Diagnostics.Process.Start(start)!;
         var output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
         p.WaitForExit();
-        return (p.ExitCode, output);
+        var outFile = Path.Combine(dir, "out");
+        return (p.ExitCode, output + (File.Exists(outFile) ? File.ReadAllText(outFile) : ""));
     }
 
-    [Theory]
+    [Theory, Trait("Category", "Process")]
     [InlineData("false", "refs/heads/main", "own", true)]                 // a normal run by hand: on main
     [InlineData("false", "refs/heads/topic", "own", false)]               // not for a branch without the flag
     [InlineData("", "refs/heads/topic", "own", false)]
     [InlineData("true", "refs/heads/main", "own", false)]                 // the proof never on main
     [InlineData("true", "refs/tags/v1", "own", false)]                    // nor on a tag
-    [InlineData("true", "refs/heads/topic", "own", true)]                 // a branch's own new commit
-    [InlineData("true", "refs/heads/topic", "main", false)]               // main's head is not new
+    [InlineData("true", "refs/heads/topic", "own", true)]                 // a branch at a commit that is neither main's head nor an open pull request's
+    [InlineData("true", "refs/heads/topic", "main", false)]               // not at main's head
     [InlineData("true", "refs/heads/topic", "pr", false)]                 // an open pull request's head would stand in for its own run
-    public void A_run_by_hand_is_on_main_or_a_fallback_proof_on_a_branchs_own_new_commit(string force, string refName, string commit, bool accepted)
+    public void A_run_by_hand_is_on_main_or_a_fallback_proof_on_a_branch_off_mains_head_and_every_open_pull_requests(string force, string refName, string commit, bool accepted)
     {
         string own = new('c', 40), main = new('a', 40), pr = new('b', 40);
         var sha = commit switch { "main" => main, "pr" => pr, _ => own };
@@ -270,11 +278,38 @@ public class FullWorkflowTests
         Assert.True(accepted == (code == 0), output);
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Process")]
     public void The_guard_refuses_a_proof_when_it_cannot_read_main_or_the_open_pull_requests()
     {
-        Assert.NotEqual(0, RunGuard("true", "refs/heads/topic", new string('c', 40), "").Code);
-        Assert.NotEqual(0, RunGuard("true", "refs/heads/topic", new string('c', 40), new string('a', 40), "not-a-sha").Code);
+        string sha = new('c', 40), main = new('a', 40);
+        // a request that succeeds with malformed data
+        Assert.NotEqual(0, RunGuard("true", "refs/heads/topic", sha, "").Code);
+        Assert.NotEqual(0, RunGuard("true", "refs/heads/topic", sha, main, "not-a-sha").Code);
+        // a request that fails, with no output: an empty list of open pull requests would otherwise admit any commit
+        Assert.NotEqual(0, RunGuard("true", "refs/heads/topic", sha, main, mainFails: true).Code);
+        Assert.NotEqual(0, RunGuard("true", "refs/heads/topic", sha, main, pullsFail: true).Code);
+    }
+
+    /// <summary>
+    /// The proof's path through both trigger steps together (quality/README.md section 4.7): the guard keeps it off main's head and every open pull request's, and the commit step still
+    /// tests only a commit with a successful FAST push run on main at that exact commit. So the proof runs on a throwaway branch at an older main commit that has one; a branch's own new
+    /// commit passes the guard but never reaches pwa-ui.
+    /// </summary>
+    [Fact, Trait("Category", "Process")]
+    public void A_fallback_proof_reaches_the_jobs_only_at_an_older_main_commit_with_a_successful_FAST_push_run()
+    {
+        string older = new('d', 40), main = new('a', 40), pr = new('b', 40), fresh = new('c', 40);
+
+        var proof = RunGuard("true", "refs/heads/proof", older, main, pr, fastRun: FastRun(older));
+        var freshGuardOnly = RunGuard("true", "refs/heads/proof", fresh, main, pr);
+        var freshCommit = RunGuard("true", "refs/heads/proof", fresh, main, pr, fastRun: "");
+        var atMainHead = RunGuard("true", "refs/heads/proof", main, main, pr, fastRun: FastRun(main));
+        var atPrHead = RunGuard("true", "refs/heads/proof", pr, main, pr, fastRun: FastRun(pr));
+
+        Assert.Equal(0, proof.Code);
+        Assert.Contains($"tested={older}", proof.Output, StringComparison.Ordinal);
+        Assert.Equal(0, freshGuardOnly.Code);
+        Assert.All(new[] { freshCommit, atMainHead, atPrHead }, r => { Assert.NotEqual(0, r.Code); Assert.DoesNotContain("tested=", r.Output, StringComparison.Ordinal); });
     }
 
     [Fact]
