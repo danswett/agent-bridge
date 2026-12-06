@@ -429,6 +429,21 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal("revokedAuthority", f.Scheduler.Query(big, "target", sender).Code);
     }
 
+    [Fact]
+    public async Task An_unreadable_zero_composer_budget_keeps_the_head_pending_without_a_refusal()
+    {
+        using var f = new Fake(dispatch: true) { ComposerBudget = 0 };
+        var sender = new DeliverySender("agent"); var id = Guid.NewGuid();
+        f.Scheduler.Offer(id, "target", sender, "body", () => true);
+        var writes = f.Disk.Count;
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal((DeliveryOfferState.Pending, writes), (f.Scheduler.Query(id, "target", sender).State, f.Disk.Count));
+        Assert.Empty(f.Causes);
+        f.ComposerBudget = 16 * 1024;
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(id, "target", sender).State);
+    }
+
     [Theory]
     [InlineData(" /command")]
     [InlineData("!command")]
