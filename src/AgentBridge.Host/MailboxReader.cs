@@ -70,7 +70,7 @@ internal sealed class MailboxReader
         var ordered = unread.Where(e => e.Class == "owner").Concat(unread.Where(e => e.Class == "system"))
             .Concat(unread.Where(e => e.Class == "agent").GroupBy(e => e.Accepted.Mailbox!.SenderId).SelectMany(g => g));
         var token = "p" + RandomNumberGenerator.GetHexString(16, lowercase: true);
-        var (summary, expired) = Summary(entries);
+        var (summary, expired) = Summary(entries, bound);
         // Escaping is per character, so a reply's size is its wrapper plus the escaped size of each piece of text;
         // more=false is the longer flag, so this bounds the reply that is finally sent.
         int Size(long last, int text) =>
@@ -90,13 +90,9 @@ internal sealed class MailboxReader
             chosen.Add((e, frame));
         }
         var text = new StringBuilder();
-        foreach (var (cls, _) in Sections)
-        {
-            var mine = chosen.Where(c => c.Entry.Class == cls).ToArray();
-            if (mine.Length == 0) { continue; }
-            text.Append(Heading(cls));
-            foreach (var c in mine) { text.Append(c.Frame).Append("\n\n"); }
-        }
+        // chosen is already in section order (owner, system, agent), so grouping keeps it.
+        foreach (var g in chosen.GroupBy(c => c.Entry.Class))
+        { text.Append(Heading(g.Key)); foreach (var c in g) { text.Append(c.Frame).Append("\n\n"); } }
         if (chosen.Count == 0) { text.Append("No unread messages.\n\n"); }
         var last = chosen.Count > 0 ? top : Math.Min(limit, entries.Select(e => e.M).DefaultIfEmpty(0).Max());
         text.Append(summary).Append(End(token, last, more));
@@ -128,26 +124,15 @@ internal sealed class MailboxReader
 
     // Served but not yet committed: expiry must never drop, expire or re-send these. Takes only the gate, so
     // expiry may call it while holding the store's session lock.
-    internal IReadOnlySet<Guid> InFlight(string session)
-    {
-        lock (gate)
-        {
-            var open = journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Id).ToHashSet();
-            return pages.Where(p => p.Bound.Id == session && !p.Committed).SelectMany(p => p.Ids)
-                .Concat(held.Where(h => h.Bound.Id == session).Select(h => h.Id)).Where(open.Contains).ToHashSet();
-        }
-    }
+    internal IReadOnlySet<Guid> InFlight(string session) { lock (gate) { return journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Id)
+        .Intersect(pages.Where(p => p.Bound.Id == session && !p.Committed).SelectMany(p => p.Ids).Concat(held.Where(h => h.Bound.Id == session).Select(h => h.Id))).ToHashSet(); } }
 
     // A page belongs to the binding it was served to: a new incarnation or account of the session never sees it.
     Page? Find(InboxSession bound, string token) => token == "last"
         ? pages.LastOrDefault(p => p.Bound == bound && !p.Empty) ?? pages.LastOrDefault(p => p.Bound == bound)
         : pages.FirstOrDefault(p => p.Bound == bound && p.Token == token);
 
-    InboxReply Refuse(string reason, string ids)
-    {
-        log($"inbox read refused: reason={reason} {ids}");
-        return new(Refused: reason);
-    }
+    InboxReply Refuse(string reason, string ids) { log($"inbox read refused: reason={reason} {ids}"); return new(Refused: reason); }
 
     // The named session and the caller's process ancestry must resolve to the same one live session. Start
     // times match within a second, as AgentAncestry does, since sessions and process chains read them apart.
@@ -172,8 +157,7 @@ internal sealed class MailboxReader
         var f = e.Accepted.Mailbox!;
         var item = load(e.Id);
         // SameOffer binds the blob's target, class, sender, account, process and body to the record; the record to the caller.
-        if (item is null || item.Request != e.Id || journal.SameOffer(item, e.Class) != true || f.Account != bound.Account ||
-            f.Pid != bound.Process.Id || f.StartedAt != bound.Process.StartedAt?.UtcTicks)
+        if (item is null || item.Request != e.Id || journal.SameOffer(item, e.Class) != true || !Owns(bound, f))
         {
             log($"inbox message held: session={bound.Id} seq=m{e.M} id={e.Id:D}");
             return null;
@@ -184,10 +168,12 @@ internal sealed class MailboxReader
             $"[ab:from={h.From}|id={h.Id}|seq={h.Seq}|at={h.At:yyyy-MM-ddTHH:mm:sszzz}|pri={h.Priority}|n={h.N}] {body}");
     }
 
-    // Count only per class and complete sender id (clipped only as a label), largest first; reported once, on commit.
-    (string Text, Guid[] Ids) Summary(MailboxEntry[] entries)
+    // The journal record's authenticated account, pid and exact start: a message or expiry is only its own binding's.
+    static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && f.Pid == b.Process.Id && f.StartedAt == b.Process.StartedAt?.UtcTicks;
+    // Only the binding's own, counted per class and complete sender id (clipped only as a label), largest first; reported once, on commit.
+    (string Text, Guid[] Ids) Summary(MailboxEntry[] entries, InboxSession bound)
     {
-        var expired = entries.Where(e => e.State == "dropped" && e.Reason == "ttl" && !reported.Contains(e.Id)).ToArray();
+        var expired = entries.Where(e => e.State == "dropped" && e.Reason == "ttl" && Owns(bound, e.Accepted.Mailbox!) && !reported.Contains(e.Id)).ToArray();
         var senders = expired.GroupBy(e => (e.Class, Id: e.Class == "system" ? "system" : e.Accepted.Mailbox!.SenderId ?? ""))
             .Select(g => (Sender: Clip(g.Key.Id), Count: g.Count())).OrderByDescending(g => g.Count).ThenBy(g => g.Sender, StringComparer.Ordinal).ToArray();
         var text = new StringBuilder();

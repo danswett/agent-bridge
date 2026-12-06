@@ -211,6 +211,18 @@ public sealed class MailboxReaderTests : IDisposable
     }
 
     [Fact]
+    public void Expiries_are_summarized_and_acknowledged_only_by_the_account_and_incarnation_they_were_sent_to()
+    {
+        Offer("agent", "x", sender: "a"); Offer("agent", "x", sender: "b", account: "other"); Offer("agent", "x", sender: "c", at: started.AddTicks(1));
+        var mine = live[0]; store.Commit("s1", journal.Mailbox("s1").Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray());
+        string Expired(InboxSession bound) { live[0] = bound; var page = reader.Read("s1", InS1); Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
+            return string.Concat(Regex.Matches(page.Text!, "expired from=(.)").Select(m => m.Groups[1].Value)); }
+        // Committing the other account's and incarnation's pages leaves this binding's own expiry unreported.
+        Assert.Equal(("b", "c"), (Expired(mine with { Account = "other" }), Expired(mine with { Process = new(42, started.AddTicks(1)) })));
+        Assert.Equal(("a", ""), (Expired(mine), Expired(mine)));
+    }
+
+    [Fact]
     public void A_message_failing_any_fence_is_held_logged_by_id_and_never_shown_nor_any_body_after_a_torn_purge()
     {
         var good = Offer("agent", "good words");
