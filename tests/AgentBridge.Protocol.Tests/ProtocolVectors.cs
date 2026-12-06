@@ -26,8 +26,12 @@ public static class ProtocolVectors
     // sends a client under "Malformed records", any other by ProtocolJson.Options.
     public static object Read(string direction, string file, Type type, JsonNode json) =>
         IsJournal(type) ? JournalRead(type, json)
+        : type == typeof(RelayMessageReceipt) ? json.Deserialize<ReceiptVector>(ProtocolJson.Options)!
         : ReadLeniently(direction, file) ? Received.Read(JsonSerializer.SerializeToElement(json), type)
         : json.Deserialize(type, file == "diagnostics.json" ? StrictDiagnostics : ProtocolJson.Options)!;
+
+    // The abstract local result has no wire discriminator; only the vector replay needs a concrete carrier.
+    sealed record ReceiptVector(RelayMessageCorrelation Correlation) : RelayMessageReceipt(Correlation);
 
     // As the Windows app reads a snapshot (MachineDiagnosisViewModel): every field without a
     // default required, and null only where the record allows it.
@@ -133,7 +137,7 @@ public static class ProtocolVectors
         History(catalog.File("history.json", "v1-history.md", "A session's earlier turns, a page at a time, for the conversation pane."));
         Diagnostics(catalog.File("diagnostics.json", "v1-diagnostics.md", "Diagnosing a machine from a person's device: its health and its content-free journal (#737)."));
         AgentPrincipals(catalog.File("agent-principals.json", "local-pipe.md#agent-principals-agenthello", "An agent session opening its local pipe connection as itself (Windows, local pipe only)."));
-        DeliveryRecords(catalog.File("delivery.json", "../message-delivery.md", "Local delivery envelope helpers, not channel requests or sender authority."));
+        DeliveryRecords(catalog.File("delivery.json", "../message-delivery.md", "Local delivery envelope and typed relay result helpers, not channel requests or sender authority."));
         foreach (var d in KnownDifferences.All) { catalog.Differs(d); }
         return catalog.Build();
     }
@@ -150,6 +154,19 @@ public static class ProtocolVectors
             .Valid("verified-delivery", new(body, header))
             .Valid("unverified-console", new("console"))
             .Valid("length-mismatch", new("console", LengthMismatch: true));
+        var correlation = new RelayMessageCorrelation("12345", MachineId, Guid.Parse(Request), SessionId);
+        f.Record<RelayMessageCorrelation>("local").Valid("bound-operation", correlation);
+        f.Record<RelayMessageReceipt>("local").Valid("bound-operation", new ReceiptVector(correlation));
+        f.Record<RelayMessageQueued>("local").Valid("queued", new(correlation));
+        f.Record<RelayMessageAtHost>("local").Valid("delivered-to-host", new(correlation));
+        f.Record<RelayMessageAtSession>("local").Valid("delivered-to-session", new(correlation));
+        f.Record<RelayMessageFailed>("local").Valid("failed", new(correlation, "target-ended"));
+        f.Record<RelayMessageUnknown>("local")
+            .Valid("unknown", new(correlation, null))
+            .Valid("future-state", new(correlation, "future-state"));
+        f.Record<RelayMessageExpiredRetention>("local").Valid("expired-retention", new(correlation));
+        f.Record<RelayMessageUnavailable>("local").Valid("unavailable", new(correlation));
+        f.Record<RelayMessageRefused>("local").Valid("refused", new(correlation, "unsupported"));
     }
 
     static void MachineLoadRecords(VectorFileBuilder f)
