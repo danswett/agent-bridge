@@ -49,31 +49,40 @@ public sealed class RelayMessageSocket : IAsyncDisposable
         JsonElement message;
         try { using var document = JsonDocument.Parse(frame); message = document.RootElement.Clone(); }
         catch (JsonException) { await RefuseAsync("bad-request", lifetime.Token); return; }
-        var type = message.ValueKind == JsonValueKind.Object && message.TryGetProperty("t", out var t) &&
-            t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+        var type = Text(message, "t");
+        // Disabled messaging refuses before approval, so a pending approval cannot hang an unsupported put.
+        if (handlers is null) { await RefuseAsync("unsupported", lifetime.Token, message); return; }
         if (type == "message-put")
         {
             bool host;
             try { host = peer.Kind == "host" && await peer.ApprovedAsync(lifetime.Token).WaitAsync(lifetime.Token); }
             catch (Exception e) when (!lifetime.IsCancellationRequested &&
                 e is IOException or TimeoutException or OperationCanceledException)
-            { await RefuseAsync("unavailable", lifetime.Token); return; }
+            { await RefuseAsync("unavailable", lifetime.Token, message); return; }
             await peer.SendAsync(await ingress.HandleAsync(peer.Account, peer.Device, host, message, lifetime.Token),
                 lifetime.Token);
         }
-        else if (handlers is not null && type is "message-subscribe" or "message-ack")
-        { await handlers.HandleAsync(message, lifetime.Token); }
-        else { await RefuseAsync("unsupported", lifetime.Token); }
+        else if (type is "message-subscribe" or "message-ack") { await handlers.HandleAsync(message, lifetime.Token); }
+        else { await RefuseAsync("unsupported", lifetime.Token, message); }
     }
 
-    Task RefuseAsync(string code, CancellationToken ct)
+    // A parsed frame keeps its request and validated lowercase host, as ingress and the handlers do;
+    // only a frame that never parsed is refused with empty correlation.
+    Task RefuseAsync(string code, CancellationToken ct, JsonElement? message = null)
     {
         log.LogWarning("Relay message socket refused: {Code}", code);
+        var request = message is { } m && Guid.TryParse(Text(m, "request"), out var id) ? id : Guid.Empty;
+        var target = message is { } parsed ? Text(parsed, "host") : null;
+        var host = target is not null && Wire.IsDeviceId(target) ? target.ToLowerInvariant() : null;
         return peer.SendAsync(new Dictionary<string, object?>
         {
-            ["t"] = "message-result", ["host"] = null, ["request"] = Guid.Empty, ["state"] = null, ["error"] = code
+            ["t"] = "message-result", ["host"] = host, ["request"] = request, ["state"] = null, ["error"] = code
         }, ct);
     }
+
+    static string? Text(JsonElement message, string name) =>
+        message.ValueKind == JsonValueKind.Object && message.TryGetProperty(name, out var value) &&
+        value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
     public async ValueTask DisposeAsync()
     {

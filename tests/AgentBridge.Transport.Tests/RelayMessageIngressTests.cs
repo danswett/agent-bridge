@@ -240,6 +240,46 @@ public class RelayMessageIngressTests
     }
 
     [Fact]
+    public async Task Message_socket_with_messaging_disabled_refuses_put_and_ack_without_waiting_for_approval_and_keeps_correlation()
+    {
+        var store = new Store(); await using var app = await App(store, enabled: false);
+        var peer = new Peer(World.Id("T")) { Hold = new() };
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        var request = Guid.NewGuid();
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request))).WaitAsync(TimeSpan.FromSeconds(5));
+        Correlated(await peer.Next(), "unsupported", request);
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(
+            new { t = "message-ack", request, host = World.Id("T").ToUpperInvariant(), session = "a" }));
+        Correlated(await peer.Next(), "unsupported", request);
+        Assert.Equal(0, peer.Approvals);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    [Fact]
+    public async Task Message_socket_approval_failure_refuses_a_parsed_put_with_its_correlation_but_not_an_unparsed_frame()
+    {
+        var store = new Store(); await using var app = await App(store);
+        var peer = new Peer(World.Id("H")) { Fail = new TimeoutException() };
+        await using var socket = app.Services.GetRequiredService<RelayMessageSockets>().Attach(peer);
+        var request = Guid.NewGuid();
+        await socket.HandleAsync(JsonSerializer.SerializeToUtf8Bytes(Put(request)));
+        Correlated(await peer.Next(), "unavailable", request);
+        await socket.HandleAsync("{\"t\":\"message-put\""u8.ToArray());
+        var unparsed = await peer.Next();
+        Refused(unparsed, "bad-request");
+        Assert.Equal(Guid.Empty, unparsed.GetProperty("request").GetGuid());
+        Assert.Equal(JsonValueKind.Null, unparsed.GetProperty("host").ValueKind);
+        Assert.Empty(store.Inner.Names);
+    }
+
+    static void Correlated(JsonElement reply, string code, Guid request)
+    {
+        Refused(reply, code);
+        Assert.Equal(request, reply.GetProperty("request").GetGuid());
+        Assert.Equal(World.Id("T").ToLowerInvariant(), reply.GetProperty("host").GetString());
+    }
+
+    [Fact]
     public async Task Message_socket_disconnect_during_token_ignoring_approval_ends_the_put_without_custody()
     {
         var store = new Store(); await using var app = await App(store);
@@ -258,11 +298,16 @@ public class RelayMessageIngressTests
         public readonly CancellationTokenSource Disconnect = new();
         public int Approvals;
         public TaskCompletionSource<bool>? Hold;
+        public Exception? Fail;
         public string Account => "7";
         public string Device => device;
         public string Kind => kind;
         public CancellationToken Disconnected => Disconnect.Token;
-        public Task<bool> ApprovedAsync(CancellationToken ct) { Interlocked.Increment(ref Approvals); return Hold?.Task ?? Task.FromResult(approved); }
+        public Task<bool> ApprovedAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref Approvals);
+            return Fail is { } e ? Task.FromException<bool>(e) : Hold?.Task ?? Task.FromResult(approved);
+        }
         public Task SendAsync(object control, CancellationToken ct)
         { sent.Writer.TryWrite(JsonSerializer.SerializeToElement(control)); return Task.CompletedTask; }
         // A worker tick may re-offer the head; callers name the control they expect next.
