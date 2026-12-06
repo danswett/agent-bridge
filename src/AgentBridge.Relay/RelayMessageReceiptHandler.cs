@@ -26,7 +26,7 @@ public sealed class RelayMessageReceiptHandler(RelayMessageQueue queue, IRelayMe
             lifetime.Token.ThrowIfCancellationRequested();
             if (peer.Kind != "host" || !Wire.IsDeviceId(peer.Device) ||
                 string.IsNullOrWhiteSpace(peer.Principal) || peer.Principal.Length > 256 ||
-                !await peer.ApprovedAsync(lifetime.Token))
+                !await peer.ApprovedAsync(lifetime.Token).WaitAsync(lifetime.Token))
             { throw new RelayQueueException("not-approved"); }
             if (Text(message, "t") != "message-receipt" || request == Guid.Empty ||
                 host is null || !Wire.IsDeviceId(host))

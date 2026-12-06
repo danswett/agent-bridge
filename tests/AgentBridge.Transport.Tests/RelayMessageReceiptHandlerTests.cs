@@ -149,6 +149,24 @@ public class RelayMessageReceiptHandlerTests
         Assert.DoesNotContain("private storage", result.GetRawText());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Caller_cancel_or_disconnect_ends_a_lookup_whose_approval_ignores_cancellation(bool disconnect)
+    {
+        var store = new Store(); var request = await store.Seed("queued");
+        using var caller = new CancellationTokenSource(); using var socket = new CancellationTokenSource();
+        var pending = new TaskCompletionSource();
+        var peer = new Peer { BeforeApproval = () => pending.Task, Disconnected = socket.Token };
+        var handler = new RelayMessageReceiptHandler(Queue(store), peer,
+            NullLogger<RelayMessageReceiptHandler>.Instance);
+        var lookup = handler.HandleAsync(JsonSerializer.SerializeToElement(
+            new { t = "message-receipt", request, host = Host }), caller.Token);
+        await (disconnect ? socket : caller).CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => lookup.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Empty(peer.Replies);
+    }
+
     [Fact]
     public async Task Delayed_host_ack_and_duplicate_put_preserve_a_terminal_outcome()
     {
@@ -169,7 +187,7 @@ public class RelayMessageReceiptHandlerTests
         public string Kind { get; init; } = "host";
         public bool Approved { get; init; } = true;
         public Func<Task>? BeforeApproval { get; set; }
-        public CancellationToken Disconnected => CancellationToken.None;
+        public CancellationToken Disconnected { get; init; }
         public readonly List<JsonElement> Replies = [];
         public async Task<bool> ApprovedAsync(CancellationToken ct)
         {
