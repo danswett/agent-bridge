@@ -30,7 +30,7 @@ public sealed partial class DeliveryJournal
     readonly HashSet<string> held = new(StringComparer.Ordinal);
     int mailboxRejected;
     // A rejected record's UUID is unauthenticated, so the UUID it replaced is unknown: after replay any
-    // rejection refuses every new mailbox or typed route. Intact entries still read and drop.
+    // rejection refuses every new mailbox or typed route and holds every unread entry.
     bool mailboxDamaged;
 
     internal MailboxEntry[] Mailbox(string? session = null)
@@ -110,6 +110,8 @@ public sealed partial class DeliveryJournal
         // An open batch is a crash cut, unless damage elsewhere may have been its commit record.
         if (mailboxRejected > 0) { Hold(openBatches.Values.SelectMany(b => b).Select(x => x.Header.Id)); }
         mailboxDamaged = mailboxRejected > 0;
+        // A rejected terminal may have closed any entry, so no unread entry can be trusted as unread.
+        if (mailboxDamaged) { Hold(mailbox.Keys.ToArray()); }
         if (mailbox.Count > 0 || mailboxRejected > 0 || openBatches.Count > 0)
         {
             log($"mailbox replay: messages={mailbox.Count}, uncommitted batches={openBatches.Count}, held={held.Count}" +
