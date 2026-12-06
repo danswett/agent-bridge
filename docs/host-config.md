@@ -460,7 +460,8 @@ is not an object, leaves keep-awake off; an interval that is not a whole number 
 `agentMessaging`, a `remote` that is not exactly `"off"` or `"own-account"`, a `scope` that is not exactly `"off"` or `"same-person"` (read as off, and reported), an `agentMessaging`
 that is not an object, or a section without `remote` or `scope` that has any problem, is off (never the default
 on), and an `allowAllTargets` that is not `true` or `false` is `false`.
-An `allowAllTargetSessions` that is not a list enables no allow-all sessions; invalid entries are
+An `allowAllTargetSessions` that is not a list admits no session through the list (the separate
+`allowAllLaunchedTargets` grant, on when absent, still applies unless set `false`); invalid entries are
 ignored and said. `config set` refuses to write any of these values. By these rules a setting someone may have meant
 as off is not read as on; a misspelt or misplaced name is caught only as far as the next paragraphs say.
 

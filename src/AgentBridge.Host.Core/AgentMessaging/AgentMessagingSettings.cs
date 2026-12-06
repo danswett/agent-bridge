@@ -150,7 +150,7 @@ public sealed record AgentMessagingSettings
         }
         if (s.TryGetProperty("allowAllTargetSessions", out var targets) && targets.ValueKind != JsonValueKind.Null)
         {
-            if (targets.ValueKind != JsonValueKind.Array) { problems.Add("agentMessaging.allowAllTargetSessions is not a list, so no allow-all sessions are enabled"); }
+            if (targets.ValueKind != JsonValueKind.Array) { problems.Add("agentMessaging.allowAllTargetSessions is not a list, so no session is admitted by the list (allowAllLaunchedTargets is separate)"); }
             else
             {
                 var sessions = new List<string>();
