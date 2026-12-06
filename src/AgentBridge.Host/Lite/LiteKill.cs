@@ -55,8 +55,9 @@ public sealed class LiteKill : ILiteMode
 
     internal Func<AgentMessagingSettings, bool> CaptureMode()
     {
-        var checkpoint = ReadEpoch();
-        return settings => ReadEpoch() == checkpoint && !off && !latched && !held
+        var checkpoint = ReadEpoch(out var open);
+        var inhibited = open < checkpoint || off || latched || held;
+        return settings => ReadEpoch() == checkpoint && !inhibited && !off && !latched && !held
             && settings.RemoteEnabled && (settings.RemoteKeyOn || checkpoint == 0);
     }
 
@@ -268,9 +269,11 @@ public sealed class LiteKill : ILiteMode
         return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("epoch", out var e) && e.ValueKind == JsonValueKind.Number && e.TryGetInt64(out epoch) && epoch > 0;
     }
 
-    long ReadEpoch(bool baseline = false)
+    long ReadEpoch(bool baseline = false) => ReadEpoch(out _, baseline);
+    long ReadEpoch(out long open, bool baseline = false)
     {
         long n;
+        open = 0; // The epoch of this read's own record if readable and not held; below the result means not to be trusted as open.
         try
         {
             var path = Path.Combine(folder, FileName);
@@ -288,6 +291,7 @@ public sealed class LiteKill : ILiteMode
                 return Interlocked.Read(ref seen);
             }
             held = kept;
+            open = kept ? 0 : n;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {

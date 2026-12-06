@@ -876,9 +876,10 @@ public sealed class AgentLiteDeliveryTests
         Assert.True(mode(snapshot));
         if (change == "off") { kill.TurnOff("synthetic config write failure"); }
         else File.WriteAllText(Path.Combine(folder, LiteKill.FileName), change == "malformed"
-            ? "{broken" : change == "held" ? """{"epoch":1,"held":true}""" : """{"epoch":1}""");
+            ? "{broken" : change == "held" ? """{"epoch":2,"held":true}""" : """{"epoch":1}""");
         if (change is "held" or "malformed") { mode = kill.CaptureMode(); }
         Assert.False(mode(snapshot));
+        if (change == "held") { var file = Path.Combine(folder, LiteKill.FileName); File.WriteAllText(file, """{"epoch":2}"""); Assert.False(mode(snapshot)); File.WriteAllText(file, """{"epoch":1}"""); Assert.False(kill.CaptureMode()(snapshot)); }
         if (change == "epoch-explicit")
         {
             Assert.True(kill.CaptureMode()(snapshot));

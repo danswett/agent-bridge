@@ -125,7 +125,7 @@ footer; an idle-required handoff retains its no-turn guard unless the background
 above was positively verified and remains so through Enter. Each fence snapshots shared
 settings once, including the production mode and allowlist checks, while checking every
 member's authority and revocation. Each mode checkpoint precedes its settings read;
-every member rechecks the live kill epoch against that checkpoint and checks live off/held/latch state.
+every member rechecks the live kill epoch against that checkpoint and off/held/latch state both live and as that checkpoint's own read found it (a record older than one seen counts as held).
 Delivered requires the recorded prompt to retain the exact framed text and every separator,
 without trimming or whitespace collapsing.
 
