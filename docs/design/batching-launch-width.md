@@ -11,6 +11,8 @@ Read at [main 6e62fc9cb3d8c5b315e202dc2666f640e5456b48](https://github.com/dansw
 The issue's reversible ruling accepts best-effort batching at 100 columns,
 including one message per idle boundary. It is not a universal one-message cap:
 an oversized head can wait without typing, and a fitting prefix can contain more.
+Since https://github.com/danswett/agent-bridge/issues/5875, a head larger than a
+readable composer is refused once as `tooLargeToVerify`; a zero budget still waits.
 [LaunchedConsoleSize](../../src/AgentBridge.Host.Delivery/Launch/LaunchedConsoleSize.cs)
 requests 100 columns at launch and first read, not a composer byte budget.
 
