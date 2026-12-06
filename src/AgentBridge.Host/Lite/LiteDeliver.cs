@@ -101,9 +101,9 @@ public sealed class LiteDeliver(
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
         var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
         var receiver = Receiver;
-        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal) :
-                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal);
+        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, int? budget = null) =>
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerBudget: budget) :
+                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerBudget: budget);
         Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
         try
         {
@@ -173,7 +173,10 @@ public sealed class LiteDeliver(
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
             var durable = incarnation is null ? null : new DeliveryQueueItem(request, id, target, sender, laneBody,
                 body.Account, incarnation, time.GetUtcNow());
-            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable));
+            // #5876: the first answer is all this sender hears, so every new offer reads the composer now; a cached size missed cold targets
+            // and shrunk windows. A readable too-small box refuses (tooLargeToVerify) at Offer; an unreadable one (0) never does. Offer rechecks every fence after this await.
+            var budget = await ComposerBudgetAsync(pid, ct);
+            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, budget));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         var composer = await ComposerAsync(session, pid, busyQueue, ct);
@@ -416,6 +419,13 @@ public sealed class LiteDeliver(
             return read.Readings(session);
         }
         catch (Exception e) when (e is not OperationCanceledException) { log($"lite screen read failed: {e.GetType().Name}"); return (null, null); }
+    }
+
+    // The readable composer budget as the lane's handoff sizes it (CopilotInputBoxReader.Budget); 0 when the box cannot be read now.
+    async Task<int> ComposerBudgetAsync(int pid, CancellationToken ct)
+    {
+        try { return (await injector.ReadScreenAsync(pid, ct)).Rows is { } rows && SubmitGuard.ReadCopilot(rows).Box is { } box ? CopilotInputBoxReader.Budget(box) : 0; }
+        catch (Exception e) when (e is not OperationCanceledException) { log($"lite screen read failed: {e.GetType().Name}"); return 0; }
     }
 
     // The arm this delivery made, to put back only while it is still the one waiting.
