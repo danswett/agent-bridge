@@ -13,6 +13,27 @@ not inside the app. A tray notification or inline status reports refusals and pa
 foreground activation. Disconnected or stale sessions cannot be shown.
 Session consoles start at a fixed 160 columns by 50 rows, clamped to the display's largest console window, so hidden launches do not trip Copilot's under-80-column reply Narrow check.
 
+**Queued messages** ([#4891](https://github.com/danswett/agent-bridge/issues/4891)):
+each visible Sessions row requests one queue snapshot and shows a count badge only
+when the host reports an available queue with a positive count. A row first shown
+before its remote snapshot is confirmed waits for confirmation; a visible row gets
+one fresh read after reconnecting, while hidden rows wait until shown. **Queue** appears
+beside Details and Tools in the inspector, or as a session tab in narrower windows.
+Opening it or changing its selected session reads `session.get` with `include: "queue"`
+again; no queue polling or push subscription is added. Ordinary session updates
+do not erase the separately fetched snapshot. Disconnection, a replaced connection
+or a failed read clears it; missing queue metadata means an older, unsupported host,
+not an empty queue.
+
+The read-only view lists the unverified sender display, queued time in the viewer's
+local zone, age at snapshot, priority, UTF-8 byte size and first-line preview.
+**Copy text (preview only)** copies only that preview, never full message text.
+An omitted-entries note accompanies a truncated snapshot. This is the host's pending
+lane, not the terminal queue or proof of delivery. Newer hosts can recover durable
+pending entries; this view does not show durability or fetch full text.
+Deliver-now, promote and discard await host operations; backlog colours await
+[#4877](https://github.com/danswett/agent-bridge/issues/4877)'s thresholds.
+
 ```
  AgentBridge.exe (WinUI 3, unpackaged)          agent-bridge-host.exe serve
  ┌──────────────────────────────┐   local pipe  ┌───────────────────────────┐
@@ -50,8 +71,8 @@ show only a positive, available, current count; unsupported, unavailable, empty,
 stale or detached snapshots never claim zero. Rows wait for confirmation and read
 once after reconnecting, while hidden rows wait until shown. Ordinary updates and
 clock ticks do not refetch a current snapshot; there is no timer or queue subscription.
-The snapshot stays separate from the subscribed session record. A complete Queue
-inspector/tab and queue actions are not present in this stage
+The snapshot stays separate from the subscribed session record. The read-only Queue
+inspector/tab above uses that same snapshot; delivery actions are not present
 ([queued-messages issue](https://github.com/danswett/agent-bridge/issues/4891)).
 
 ## Local crash evidence
