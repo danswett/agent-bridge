@@ -81,8 +81,8 @@ public sealed class LiteDeliver(
         var sawHold = false;
         void Resolve()
         {
-            session = source.Get(target);
-            if (session is null && FromNodeId(target, out sawHold) is { } resolved) { id = resolved; byNode = true; session = source.Get(id); }
+            session = source.GetForDelivery(target);
+            if (session is null && FromNodeId(target, out sawHold) is { } resolved) { id = resolved; byNode = true; session = source.GetForDelivery(id); }
         }
         if (Lane is null) { Resolve(); }
         // The host lane (S4) carries Copilot targets only, and only while the flag is on; a Claude send, or flag off, stays on the legacy idle-typing path.
@@ -101,9 +101,9 @@ public sealed class LiteDeliver(
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
         var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason);
         var receiver = Receiver;
-        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal) :
-                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal);
+        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, int? budget = null) =>
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerBudget: budget) :
+                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerBudget: budget);
         Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
         try
         {
@@ -169,11 +169,14 @@ public sealed class LiteDeliver(
             bool Revoked() => account?.Invoke() is { Length: > 0 } signedIn && signedIn != body.Account ||
                 incarnation is not null && source.ProcessOf(id) is { Id: > 0, StartedAt: not null } live && live != incarnation;
             bool Current() => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id) &&
-                source.Get(id) is { Agent: AgentKind.Copilot, Question: null } live && live.ProcessId == pid &&
+                source.GetForDelivery(id) is { Agent: AgentKind.Copilot, Question: null } live && live.ProcessId == pid &&
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
             var durable = incarnation is null ? null : new DeliveryQueueItem(request, id, target, sender, laneBody,
                 body.Account, incarnation, time.GetUtcNow());
-            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable));
+            // #5876: the first answer is all this sender hears, so every new offer reads the composer now; a cached size missed cold targets
+            // and shrunk windows. A readable too-small box refuses (tooLargeToVerify) at Offer; an unreadable one (0) never does. Offer rechecks every fence after this await.
+            var budget = await ComposerBudgetAsync(pid, ct);
+            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, budget));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         var composer = await ComposerAsync(session, pid, busyQueue, ct);
@@ -186,7 +189,7 @@ public sealed class LiteDeliver(
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.
         // A node id is resolved again: a sibling or a hold that appeared while the composer was read
         // makes it ambiguous now, whatever it named a moment ago.
-        if (source.Get(id) is not { } now || now.ProcessId != pid || (byNode && FromNodeId(target) != id)) { return Refused(byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession); }
+        if (source.GetForDelivery(id) is not { } now || now.ProcessId != pid || (byNode && FromNodeId(target) != id)) { return Refused(byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession); }
         if (!Ready(now, busyQueue)) { return Refused(LiteCodes.Busy, now.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         // Busy-Claude queue (#3856): one relay message per session at a time. A held slot or a full store refuses before any key, with its own code
         // (never busy, which would allow the one HA fallback and so bypass the cap).
@@ -416,6 +419,13 @@ public sealed class LiteDeliver(
             return read.Readings(session);
         }
         catch (Exception e) when (e is not OperationCanceledException) { log($"lite screen read failed: {e.GetType().Name}"); return (null, null); }
+    }
+
+    // The readable composer budget as the lane's handoff sizes it (CopilotInputBoxReader.Budget); 0 when the box cannot be read now.
+    async Task<int> ComposerBudgetAsync(int pid, CancellationToken ct)
+    {
+        try { return (await injector.ReadScreenAsync(pid, ct)).Rows is { } rows && SubmitGuard.ReadCopilot(rows).Box is { } box ? CopilotInputBoxReader.Budget(box) : 0; }
+        catch (Exception e) when (e is not OperationCanceledException) { log($"lite screen read failed: {e.GetType().Name}"); return 0; }
     }
 
     // The arm this delivery made, to put back only while it is still the one waiting.

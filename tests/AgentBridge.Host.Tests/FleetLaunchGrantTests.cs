@@ -242,8 +242,8 @@ public sealed class FleetLaunchGrantTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task A_granted_script_still_refuses_scope_overrides_and_an_untraceable_pipe()
+    [Theory, InlineData(null), InlineData("[]"), InlineData("""["fleet-kusto","fleet-ado"]""")]
+    public async Task A_granted_script_still_refuses_scope_overrides_and_an_untraceable_pipe(string? profiles)
     {
         Config();
         var store = new AgentCredentials(folder, "machine");
@@ -263,6 +263,14 @@ public sealed class FleetLaunchGrantTests : IDisposable
         var roled = await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, LaunchProtocol.Launch,
             JsonSerializer.SerializeToElement(Request with { SessionRole = "one-shot" }, ProtocolJson.Options)));
         Assert.Contains("ancestry", roled.Message);   // sessionRole is a field a fleet launch may carry
+        if (profiles is not null)
+        {
+            var profiled = JsonSerializer.SerializeToNode(Request, ProtocolJson.Options)!.AsObject();
+            profiled["mcpProfiles"] = System.Text.Json.Nodes.JsonNode.Parse(profiles);
+            var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, LaunchProtocol.Launch,
+                JsonSerializer.SerializeToElement(profiled, ProtocolJson.Options)));
+            Assert.Contains("ancestry", refusal.Message);
+        }
     }
 
     sealed class Channel : IProtocolChannel

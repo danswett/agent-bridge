@@ -44,15 +44,43 @@ public sealed class ChunkedBlobParityTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task An_oversize_blob_write_is_refused_before_any_excess_byte_reaches_disk(bool synchronous)
+    public async Task A_chunk_crossing_the_announced_size_is_rejected_whole(bool synchronous)
+    {
+        using var output = new MemoryStream();
+        using var bounded = new BlobWriteStream(output, 3);
+        bounded.WriteByte(1);
+        byte[] chunk = [2, 3, 4];
+
+        if (synchronous) { Assert.Throws<InvalidDataException>(() => bounded.Write(chunk)); }
+        else { await Assert.ThrowsAsync<InvalidDataException>(() => bounded.WriteAsync(chunk).AsTask()); }
+
+        Assert.Equal(new byte[] { 1 }, output.ToArray());
+    }
+
+    [Theory]
+    [InlineData("byte")]
+    [InlineData("array")]
+    [InlineData("span")]
+    [InlineData("async-array")]
+    [InlineData("async-memory")]
+    [InlineData("begin-write")]
+    public async Task An_oversize_blob_write_is_refused_before_any_excess_byte_reaches_disk(string write)
     {
         var bytes = FileBytes();
         var excessWritten = false;
         var source = new Source(async (output, ct) =>
         {
             await output.WriteAsync(bytes, ct);
-            if (synchronous) { output.WriteByte(1); }
-            else { await output.WriteAsync(new byte[] { 1 }, ct); }
+            byte[] excess = [1];
+            switch (write)
+            {
+                case "byte": output.WriteByte(1); break;
+                case "array": output.Write(excess, 0, 1); break;
+                case "span": output.Write(excess.AsSpan()); break;
+                case "async-array": await output.WriteAsync(excess, 0, 1, ct); break;
+                case "async-memory": await output.WriteAsync(excess.AsMemory(), ct); break;
+                case "begin-write": output.EndWrite(output.BeginWrite(excess, 0, 1, null, null)); break;
+            }
             excessWritten = true;
         });
         using var f = new Fixture();
