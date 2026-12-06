@@ -6,19 +6,21 @@ namespace AgentBridge.Host;
 // reserved, handed off or settled, moves; it lands as `mailboxed` and so is never typed again.
 public sealed partial class DeliveryJournal
 {
-    internal bool Migratable(string session, DeliveryQueueItem item)
+    // A system notice is typed from "system"; any other class from its sender. The acceptance time must be journaled.
+    internal bool Migratable(string session, DeliveryQueueItem item, string cls)
     {
         lock (gate)
         {
-            return !mailboxDamaged && item.Target == session &&
-                Recoverable((session, item.Request.ToString("D")), item.Request, item.Body) is { } typed &&
-                typed.Header.From == item.Sender.From;
+            var id = (session, item.Request.ToString("D"));
+            return !mailboxDamaged && item.Target == session && acceptedAt.ContainsKey(id) &&
+                Recoverable(id, item.Request, item.Body) is { } typed &&
+                typed.Header.From == (cls == "system" ? "system" : item.Sender.From);
         }
     }
 
     // One committed batch: a crash before its commit record applies none of it, so every item stays typed.
-    // Each entry keeps its typed priority and its lane acceptance time, from which the TTL counts; an agent or
-    // system item already past `cutoff` expires in the same batch, so no page ever serves it.
+    // Each entry keeps its typed priority and its journaled enqueue time (milliseconds, kept across demotions), from
+    // which the TTL counts; an agent or system item already past `cutoff` expires in the same batch, so no page ever serves it.
     internal void Migrate(string session, IReadOnlyList<(DeliveryQueueItem Item, string Class, long Size)> items, DateTimeOffset cutoff)
     {
         lock (gate)
@@ -29,9 +31,9 @@ public sealed partial class DeliveryJournal
             var expired = new List<DeliveryJournalRecord>();
             foreach (var (item, cls, size) in items)
             {
-                if (!Migratable(session, item)) { throw new InvalidOperationException("Migration lacks a recoverable typed item."); }
+                if (!Migratable(session, item, cls)) { throw new InvalidOperationException("Migration lacks a recoverable typed item."); }
                 var typed = latest[(session, item.Request.ToString("D"))];
-                var at = DateTimeOffset.FromUnixTimeMilliseconds(typed.Header.At.ToUnixTimeMilliseconds());
+                var at = acceptedAt[(session, item.Request.ToString("D"))];
                 var (header, body) = DeliveryEnvelope.Prepare(new(cls == "system" ? "system" : item.Sender.From,
                     typed.Header.Id, "m" + ++m, item.At, typed.Header.Priority, 0), item.Body);
                 members.Add(Sealed(session, header, "mailboxed", body, new("mailbox", m, cls, item.Sender.Id, item.Account,

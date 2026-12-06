@@ -351,8 +351,9 @@ delivery; unread mailbox messages stay readable until read, expired or purged.
 
 #5934 supplies the unwired move (`DeliveryLaneScheduler.MigrateToMailbox` over `MailboxStore.Migrate`);
 #5865 calls it under the setting, reader proof and gate. Items move in typed lane order. An item the
-caps refuse, or one not provably pending (a lane class its authenticated owner flag contradicts, for
-example), stays typed and in order. Overdue agent and system items expire in that same batch;
+caps refuse, or one not provably pending (a lane class its authenticated owner flag or typed `From`
+contradicts, for example), stays typed and in order, as does a granted urgent agent item with its fence.
+Acceptance time is the journaled enqueue (milliseconds, kept across demotion); overdue agent and system items expire in that same batch;
 mail already overdue in the mailbox expires first, and the move waits a millisecond.
 
 ## 6. Person-only inbox commands

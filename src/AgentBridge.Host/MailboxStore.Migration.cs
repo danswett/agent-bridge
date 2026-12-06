@@ -25,7 +25,7 @@ internal sealed partial class MailboxStore
             var moving = new List<(DeliveryQueueItem, string, long)>();
             foreach (var (item, name, size) in sized)
             {
-                var reason = !OwnerMatches(name, item.Sender) || !journal.Migratable(session, item) || !save(item) ? "invalid"
+                var reason = !OwnerMatches(name, item.Sender) || !journal.Migratable(session, item, name) || !save(item) ? "invalid"
                     : total + size > caps.Store + (name == "owner" ? caps.OwnerReserve : 0) ? "storeFull" : null;
                 if (reason is not null) { log($"mailbox migration kept typed: id={item.Request:D} reason={reason} class={name}"); continue; }
                 moving.Add((item, name, size));

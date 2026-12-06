@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -39,11 +40,13 @@ public sealed class MailboxMigrationTests : IDisposable
         new(Guid.NewGuid(), S, S, sender, body, "account", new(42, time.GetUtcNow().AddHours(-1)), time.GetUtcNow());
 
     // As the typed route holds it: a journaled enqueue in the lane under its class, and the shared payload blob.
-    DeliveryQueueItem Typed(DeliverySender sender, string body, DeliveryClass? cls = null)
+    // A host notice is typed from "system", as the lane's notices are.
+    DeliveryQueueItem Typed(DeliverySender sender, string body, DeliveryClass? cls = null, string? from = null)
     {
         var item = Item(sender, body);
         blobs[item.Request] = item;
-        Assert.True(lane.Enqueue(S, new(sender.From, item.Request.ToString("D"), null, time.GetUtcNow(), "normal", 0), body,
+        from ??= cls == DeliveryClass.System ? "system" : sender.From;
+        Assert.True(lane.Enqueue(S, new(from, item.Request.ToString("D"), null, time.GetUtcNow(), "normal", 0), body,
             cls ?? MailboxSenderClass.Of(sender)));
         time.Advance(TimeSpan.FromSeconds(1));
         return item;
@@ -153,6 +156,54 @@ public sealed class MailboxMigrationTests : IDisposable
         time.Advance(TimeSpan.FromMilliseconds(1));
         Assert.Equal(1, Migrate(store));
         Assert.All(journal.Mailbox(S), e => Assert.Equal(("dropped", "ttl"), (e.State, e.Reason)));
+    }
+
+    [Fact]
+    public void A_granted_urgent_agent_offer_stays_typed_with_its_authority_fence_while_a_plain_offer_moves()
+    {
+        var receiver = new GrantAudience(new string('a', 32), "profile");
+        var person = new DeliverySender("person", Owner: true);
+        var now = time.GetUtcNow();
+        journal.ReceivingAccount = () => person.Id;
+        journal.IssuePriority(new(Guid.NewGuid(), "agent", new("person", receiver.Device, "verified-person-proof", now,
+            new string('b', 64)), receiver, now, now.AddHours(2), 3), person, receiver, () => true, now);
+        var offering = new DeliveryLaneScheduler(journal, new DeliveryGate(time), _ => (true, true),
+            (_, _, _) => throw new InvalidOperationException("typed"), _ => { }, time)
+        { Dispatch = (_, _) => throw new InvalidOperationException("typed") };
+        var agent = new DeliverySender("agent");
+        var urgent = Item(agent, "urgent words"); var plain = Item(agent, "plain words");
+        blobs[urgent.Request] = urgent; blobs[plain.Request] = plain;
+        offering.Offer(urgent.Request, S, agent, urgent.Body, () => true, priority: new("urgent", "stop wrong work"), receiver: receiver);
+        offering.Offer(plain.Request, S, agent, plain.Body, () => true);
+        Assert.Equal("urgent", journal.PendingRecords(S)[0].Header.Priority);
+        Assert.Equal(1, offering.MigrateToMailbox(S, Store(), id => blobs.GetValueOrDefault(id)));
+        Assert.Equal([plain.Request], journal.Mailbox(S).Select(e => e.Id));
+        Assert.Equal([urgent.Request], Pending(journal));
+        Assert.Equal([S], offering.PendingTargets());
+    }
+
+    [Fact]
+    public void A_host_notice_typed_from_system_moves_as_system_and_a_system_lane_item_typed_from_an_agent_stays_typed()
+    {
+        var notice = Typed(new("host"), "notice words", DeliveryClass.System);
+        var posing = Typed(new("host"), "posing words", DeliveryClass.System, new DeliverySender("host").From);
+        Assert.Equal(1, Migrate(Store()));
+        Assert.Equal([(notice.Request, "system")], journal.Mailbox(S).Select(e => (e.Id, e.Class)));
+        Assert.Equal([posing.Request], Pending(journal));
+    }
+
+    [Fact]
+    public void Migrated_mail_keeps_its_millisecond_acceptance_time_even_after_a_demotion()
+    {
+        time.Advance(TimeSpan.FromMilliseconds(750));
+        var accepted = time.GetUtcNow();
+        var item = Typed(new("peer"), "agent words");
+        // The framing header holds whole seconds only; the lane's demotion re-records the item later still.
+        var typed = journal.PendingRecords(S).Single();
+        Assert.NotEqual(accepted, typed.Header.At);
+        journal.Write(S, typed.Header, item.Body, DeliveryState.Demoted, reason: "owner words waiting");
+        Assert.Equal(1, Migrate(Store()));
+        Assert.Equal(accepted, journal.Mailbox(S).Single().Accepted.RecordedAt);
     }
 
     [Fact]
