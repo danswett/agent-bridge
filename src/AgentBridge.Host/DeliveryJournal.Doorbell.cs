@@ -17,6 +17,9 @@ public sealed partial class DeliveryJournal
         lock (gate) { return rings.TryGetValue(session, out var list) ? [.. list] : []; }
     }
 
+    // A rejected record may have been a pending ring of any session; doorbells stay parked (recovery is a later leaf).
+    internal bool RingsDamaged { get { lock (gate) { return mailboxRejected > 0; } } }
+
     // Flushed before any key, so a crash after it recovers the ring as pending and never re-types it.
     internal DoorbellRing Ring(string session, DoorbellRing ring) => AppendRing(session, ring, "ring", null,
         new("doorbell", ring.Last, Pid: ring.Pid, StartedAt: ring.StartedAt, Tag: ring.Tag, First: ring.First, Position: ring.Position));

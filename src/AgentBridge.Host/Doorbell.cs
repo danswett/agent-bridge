@@ -66,7 +66,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         lock (store.SessionLock(target.Session))
         {
             var rings = journal.Rings(target.Session);
-            if (rings.Any(r => r.Pending)) { return "doorbell-parked"; }
+            if (journal.RingsDamaged || rings.Any(r => r.Pending)) { return "doorbell-parked"; }
             var unread = journal.Mailbox(target.Session).Where(e => e.State == "mailboxed").ToArray();
             if (unread.Length == 0) { return "nothing-unread"; }
             if (rings.LastOrDefault() is { State: "ring-settled" } last && !Answered(target.Session, last) &&
@@ -144,7 +144,8 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         var entries = journal.Mailbox(session);
         var read = entries.Where(e => e.State == "read").Select(e => e.Closed!.Value).DefaultIfEmpty().Max();
         // Partial as of the read's commit: entries closed later (read, dropped or expired) were still unread then.
-        var partial = rings.LastOrDefault(r => r.At <= read) is { } before && entries.Any(e => e.M <= before.Last && !(e.Closed <= read));
+        var partial = rings.LastOrDefault(r => r.At <= read) is { } before &&
+            entries.Any(e => e.State != "held" && e.M <= before.Last && !(e.Closed <= read));
         var index = rings.Count(r => r.At > read && r.State == "ring-settled") - (partial ? 0 : 1);
         return (read > last.Closed!.Value ? read : last.Closed.Value) + Backoff[Math.Clamp(index, 0, Backoff.Length - 1)];
     }

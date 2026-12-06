@@ -67,12 +67,8 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal(149, worst.Length);
         Assert.All(worst, c => Assert.InRange(c, ' ', '~'));
         Assert.Equal(new DoorbellPointer(99, 999, 99_999_999, 99_999_999, S), Doorbell.Parse(worst));
-        Assert.Null(Doorbell.Format(new(1, 3, 1, 100_000_000, S)));
-        Assert.Null(Doorbell.Format(new(100, 3, 1, 2, S)));
-        Assert.Null(Doorbell.Format(new(1, 1000, 1, 2, S)));
-        Assert.Null(Doorbell.Format(new(1, 3, 5, 2, S)));
-        Assert.Null(Doorbell.Format(new(1, 3, 1, 2, S.ToUpperInvariant())));
-        Assert.Null(Doorbell.Format(new(1, 3, 1, 2, "s1 --through m9")));
+        Assert.All(new DoorbellPointer[] { new(1, 3, 1, 100_000_000, S), new(100, 3, 1, 2, S), new(1, 1000, 1, 2, S), new(1, 3, 5, 2, S),
+            new(1, 3, 1, 2, S.ToUpperInvariant()), new(1, 3, 1, 2, "s1 --through m9") }, p => Assert.Null(Doorbell.Format(p)));
         Assert.Null(Doorbell.Parse(worst.Replace("--through m99999999", "--through m1")));
         Assert.Null(Doorbell.Parse(worst + " "));
     }
@@ -174,6 +170,8 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal("doorbell-parked", recovered.Check(target, new(false, true, false, true, time.GetUtcNow())));
         Assert.Equal((2, 1), (composer.Asked, composer.Entered));
         Assert.Single(composer.Typed);
+        using var damaged = Journal(lines.Select(l => Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(l).Replace("\"ring\"", "\"ring-settled\""))));
+        Assert.Equal(("doorbell-parked", 1), (Open(damaged).Item2.Ring(target, 8), composer.Typed.Count));
     }
 
     [Fact]
@@ -190,8 +188,7 @@ public sealed class DoorbellTests : IDisposable
         using var reopened = Journal(lines.ToArray()); var (_, recovered) = Open(reopened);
         var old = Assert.Single(reopened.Rings(S));
         var oldText = Doorbell.Format(new(old.Tag, old.N, old.First, old.Last, S))!;
-        var since = time.GetUtcNow();
-        time.Advance(TimeSpan.FromSeconds(119));
+        var since = time.GetUtcNow(); time.Advance(TimeSpan.FromSeconds(119));
         Assert.Equal("doorbell-parked", recovered.Check(target, Clear(since)));
         time.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal("doorbell-parked", recovered.Check(target with { Pid = 43 }, Clear(since)));
