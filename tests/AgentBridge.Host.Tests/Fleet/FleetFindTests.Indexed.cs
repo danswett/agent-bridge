@@ -174,7 +174,7 @@ public sealed partial class FleetFindTests
     [Fact]
     public void The_machine_index_preserves_lookup_results_for_duplicates_stale_rows_and_machine_pins()
     {
-        var row = new FleetSession(Node, "renamed", "idle", Started, SessionId: Uuid);
+        var row = new FleetSession(Node, "renamed", "errored", Started, SessionId: Uuid);
         var stale = row with { Evidence = SessionEvidence.Read(Body(new { stale = true })) };
         var machines = System.Collections.Immutable.ImmutableArray.Create(
             M("a", true, null, truncated: true),

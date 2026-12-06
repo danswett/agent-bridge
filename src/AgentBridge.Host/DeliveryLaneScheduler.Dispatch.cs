@@ -159,10 +159,12 @@ internal sealed partial class DeliveryLaneScheduler
         var lanes = sessions[session];
         lanes.Urgent.RemoveAll(i => i.Header.Id == id);
         lanes.Queueable.RemoveAll(i => i.Header.Id == id);
+        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); }
     }
 
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
+        if (CanResume(session)) { return await ResumeParkedAsync(session); }
         using var admission = gate.TryEnterDelivery();
         var attempt = Guid.NewGuid();
         Item item; Item[] batch; SubmitKey submit; Authority authority;
@@ -280,6 +282,13 @@ internal sealed partial class DeliveryLaneScheduler
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
             }
             if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
+            if (result.ResumeHandoff is { } resume && !journal.Uncertain)
+                lock (sync)
+                {
+                    var since = time.GetUtcNow();
+                    parked[session] = new(resume, handedOff.Select(member => member.Header.Id).ToArray(),
+                        new("composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
+                }
             foreach (var header in unconfirmed) { Unconfirmed(header); }
             return LaneResult.Unconfirmed;
         }
@@ -302,7 +311,7 @@ internal sealed partial class DeliveryLaneScheduler
             lock (sync)
             {
                 dispatching.Remove(session);
-                foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
+                if (!parked.ContainsKey(session)) foreach (var member in handedOff) { fences.Remove((session, member.Header.Id)); }
             }
         }
 

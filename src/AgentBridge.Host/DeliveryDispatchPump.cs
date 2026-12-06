@@ -18,6 +18,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         public ITimer? Timer;
         public bool Dirty, Running;
         public int Delay = 250, Epoch;
+        public string? Deferral;
     }
     // Session discovery lives for the host run: replacing a pump or toggling the flag cannot clear journal/worker uncertainty.
     static readonly ConditionalWeakTable<ISessionSource, Run> runs = new();
@@ -106,6 +107,9 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 if (!Current(session, slot) || !Available() || !lane.Enabled()) { return; }
                 var result = await scheduler.DeliverNextAsync(session);
                 // Handed-off UUIDs are already removed and journaled; only later items may reach the next screen refresh.
+                var reason = scheduler.ReadDeferral(session)?.LaneError;
+                if (reason is not null && reason != slot.Deferral) log($"lane parked {session} reason={reason}; retry at safe point");
+                slot.Deferral = reason;
                 if (!Current(session, slot) || !Available() || !lane.HasPending(session)) { return; }
                 lock (run.Sync)
                 {
