@@ -286,7 +286,8 @@ public sealed class InstallReleaseWaitTests : IAsyncLifetime
             if (quitting) { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => update.WaitAsync(TimeSpan.FromSeconds(5))); }
             else
             {
-                await FinishAsync(update, () => true, clock);
+                // Only fast-forward the file scan, not the fake host's asynchronous pipe stop.
+                await FinishAsync(update, () => !begun, clock);
                 Assert.True(begun);
                 Assert.Single(host.Sent(HostOps.Stop));
             }

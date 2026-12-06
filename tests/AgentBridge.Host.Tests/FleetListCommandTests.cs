@@ -87,13 +87,21 @@ public sealed class FleetListCommandTests
         {
             Assert.Contains(op, new[] { "hello", "agent.hello", "fleet.list" });
             return Task.FromResult(op == "fleet.list"
-                ? Page(pages++ == 0 ? [Session(A), Session(A, state: "dead"), Session(A, stale: true), Session(A, online: false), Session(A, name: null)] : [Session(B)],
+                ? Page(pages++ == 0 ? [Session(A, state: "errored"), Session(A, state: "dead"), Session(A, stale: true), Session(A, online: false), Session(A, name: null)] : [Session(B)],
                     [Machine(A), Machine(B)], pages - 1, 2, 6) : Json(new { }));
         });
         Assert.Equal(expected, code);
-        var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(matches, lines.Length);
-        foreach (var line in lines) { using var document = JsonDocument.Parse(line); Assert.Equal(name, document.RootElement.GetProperty("name").GetString()); }
+        using var document = JsonDocument.Parse(output.ToString());
+        var result = document.RootElement;
+        Assert.Equal(expected switch { 0 => "found", 3 => "notFound", _ => "ambiguous" }, result.GetProperty("result").GetString());
+        var candidates = expected switch
+        {
+            0 => new[] { result.GetProperty("session") },
+            4 => result.GetProperty("candidates").EnumerateArray().ToArray(),
+            _ => []
+        };
+        Assert.Equal(matches, candidates.Length);
+        foreach (var candidate in candidates) { Assert.Equal(name, candidate.GetProperty("name").GetString()); }
         if (expected == 4) { Assert.Contains(A, output.ToString()); Assert.Contains(B, output.ToString()); Assert.Contains("ambiguous", error.ToString()); }
     }
 
